@@ -52,7 +52,8 @@ class RecordingHost:
             assert first["backend"] == "antigravity" and first["session"] == eid
             assert first["result_boundary"] == json.loads(params["labels"]["result_boundary"])
             assert first["result_boundary"]["message_uuid"] == first["message_id"]
-            assert first["result_boundary"]["marker"] in first["text"]
+            if getattr(self, "require_result_marker", True):
+                assert first["result_boundary"]["marker"] in first["text"]
             self.rows.setdefault(eid, {
                 **params, "execution_id": eid, "host_uuid": params["host_uuid"], "generation": 1,
                 "backend": "antigravity", "role": "worker", "phase": "running" if self.setup else "starting",
@@ -220,6 +221,52 @@ def test_unclosed_preload_failure_never_replaces_a_possible_owner(host, monkeypa
     assert len(host.rows) == 1 and not host.writes
 
 
+@pytest.mark.parametrize("interrupted", [
+    {"owner": "gone", "phase": "attention"},
+    {"owner": "unknown", "phase": "unknown"},
+    {"owner": "owned", "phase": "attention",
+     "protocol_unknown_reason": "observer attached during incomplete native setup; setup is not replayed"},
+], ids=["owner gone", "owner unknown", "protocol unknown reason"])
+def test_wait_ready_stops_polling_interrupted_closing_failed_start(host, interrupted):
+    eid = launch()
+    host.rows[eid].update(
+        ready=False, state="closing failed start",
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False},
+        reasons=["Native MCP preload failed before first input: context deadline exceeded"],
+        **interrupted)
+    sleeps = []
+
+    def no_spin(_):
+        sleeps.append(1)
+        if len(sleeps) >= 3:
+            raise AssertionError("wait_ready spun on an interrupted closing failed start")
+
+    with pytest.raises(oc_backend.SeatError) as caught:
+        oc_agy.wait_ready(host, eid, sleep=no_spin)
+    assert not isinstance(caught.value, oc_agy.McpPreloadFailed)
+    assert sleeps == []
+
+
+def test_wait_ready_polls_owned_closing_failed_start_until_closed(host):
+    eid = launch()
+    host.rows[eid].update(
+        ready=False, owner="owned", phase="attention", state="closing failed start",
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False})
+    laps = []
+
+    def progress(_):
+        laps.append(1)
+        if len(laps) == 2:
+            host.rows[eid]["start_failure"]["closed"] = True
+            host.rows[eid]["owner"] = "gone"
+            host.rows[eid]["state"] = "setup failed"
+
+    with pytest.raises(oc_agy.McpPreloadFailed) as caught:
+        oc_agy.wait_ready(host, eid, sleep=progress)
+    assert caught.value.execution_id == eid
+    assert len(laps) == 2
+
+
 def test_allocation_callback_records_native_identity_before_delivery(host):
     events = []
 
@@ -231,6 +278,26 @@ def test_allocation_callback_records_native_identity_before_delivery(host):
     eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
     assert events == [{"session": eid, "socket": SOCKET, "agent": ALIAS}]
     assert len(host.writes) == 1
+
+
+def test_start_quick_agy_socket_result_false_omits_result_instructions(host):
+    host.require_result_marker = False
+    brief = "**Never** write in Workflowy (no `## Result`: write answer.md only)."
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM,
+                              attachment=brief, socket_result=False)
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    row = host.rows[eid]
+    assert brief in first["text"]
+    assert "When you land this assignment's ## Result or PARTIAL" not in first["text"]
+    assert "Result execution:" not in first["text"]
+    assert first["result_boundary"]["execution_id"] == eid
+    assert json.loads(row["labels"]["result_boundary"]) == first["result_boundary"]
+
+
+def test_backend_resume_capability_fact():
+    assert oc_seat.backend_supports_resume("ses_abc123") is True
+    assert oc_seat.backend_supports_resume("cc-00000000-1111-2222-3333-444444444444") is True
+    assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is False
 
 
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):
@@ -668,3 +735,41 @@ def test_result_transport_unknown_and_no_map_attachment_input_remain_exact(host)
     def unavailable(_):
         raise OSError("Socket transport unavailable")
     assert oc_agy.collection(record, read=unavailable)[0] == 5
+
+
+def test_collection_reads_structured_result_header_fields_and_rejects_fakes(host):
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    boundary = json.loads(record["labels"]["result_boundary"])
+    mid = boundary["message_uuid"]
+
+    # Structured Result header fields immediately after ## Result / ## PARTIAL collect cleanly.
+    for header in (
+        f"execution_id: {eid}\nmessage_uuid: {mid}\n",
+        f"message_uuid: {mid}\nexecution_id: {eid}\n",
+        f"execution_id: {eid}\nfirst_input: {mid}\n",
+        f"Result execution: {eid} | input: {mid}\n",
+        f"Result execution: {eid} - first_input {mid}\n",
+    ):
+        host.socket_note = f"Task\n\n## Result\n{header}\nTyped attribution landed.\n"
+        code, text = oc_agy.collection(record)
+        assert code == 0 and "Typed attribution landed." in text
+
+    # Structured header in body/quote/fence or with conflicting/wrong fields is rejected.
+    for bad in (
+        f"Old prose.\nexecution_id: {eid}\nmessage_uuid: {mid}\n",
+        f"> execution_id: {eid}\n> message_uuid: {mid}\n",
+        f"```yaml\nexecution_id: {eid}\nmessage_uuid: {mid}\n```\n",
+        f"execution_id: agy-{uuid.uuid4()}\n{boundary['marker']}\n",
+        f"execution_id: {eid}\nmessage_uuid: {uuid.uuid4()}\n",
+    ):
+        host.socket_note = f"Task\n\n## Result\n{bad}\nShould not collect.\n"
+        assert oc_agy.collection(record)[0] == 4
+
+
+def test_oc_agy_wait_has_no_terminal_side_channel():
+    import inspect
+    assert "terminal" not in inspect.signature(oc_agy.wait).parameters
+    with pytest.raises(TypeError):
+        oc_agy.wait("agy-" + str(uuid.uuid4()), max_s=0, terminal={})

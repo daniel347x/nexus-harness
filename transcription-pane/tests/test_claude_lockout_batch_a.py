@@ -328,6 +328,10 @@ class ArchivedAuthorityTests(FacadeFixture):
                 call()
             self.assertEqual(caught.exception.status, 'stale-generation')
         # The resumed generation is a fresh live target, judged on its own.
+        now = self.facade.clock() + 11
+        self.facade.clock = self.facade.claude_list.clock = lambda: now
+        self.facade.claude_list.request_view('week')
+        self.facade.claude_list.follow()
         resumed_address, _ = self.address(OLD)
         resumed = self.facade.events(**resumed_address)
         self.assertTrue(resumed['targetRef'])

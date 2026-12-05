@@ -1,13 +1,8 @@
-"""The Programs list's held rows (HeldRows; DECISION [ap:VHLWIW], clarifications [ap:BQKQDF] 97 and 102).
+"""The single App follower over a real Catalog, with the old walk as a test-only oracle.
 
-Over a real core's Catalog (the Reader off: the core answers v1 and ``changes`` from its cards, the same code the
-Reader runs), the held answer of ``_host_list`` equals today's walk row for row and in order, at the same frozen
-instant, through every kind of write: a finished record's record-only change, a tombstone, a record entering the
-window and one leaving it as time passes, a live record finishing and one starting, a program gaining an old member,
-a member changing program, an old record becoming kept, a resident card's settled age, a wider view. A new store
-token, a version that went back and a new host process each drop everything and refill; a failed read answers
-nothing; a write made while a window is read whole comes back in the next ``changes``, because that version is taken
-first; and the host answers a ``since`` above its version with no rows and its own version, never a refusal.
+The original fixture helpers remain shared with the full display-row oracle. These checks retain the
+host-write sequence, version-before-fill rule and indexed window rule, while replacing the deleted
+per-request HeldRows behavior with snapshot publication, last-good answers and diffing refills.
 """
 import scratch_settings  # noqa: F401  (first: the pane's tests never read live settings)
 import asyncio
@@ -30,6 +25,7 @@ from claude_live import HELD_PROBE_SINCE, ClaudeFacade  # noqa: E402
 from claude_reader import ClaudeReader, ReaderError  # noqa: E402
 from oc_history_settings import load  # noqa: E402
 from universe import UniverseEvidence  # noqa: E402
+from claude_list_oracle import OracleFacade  # noqa: E402
 
 from claude_headless.catalog import rules  # noqa: E402
 from claude_headless.host import Host, list_view  # noqa: E402
@@ -130,7 +126,7 @@ class CatalogClient:
         return self.edit(method, params, answer) if self.edit is not None else answer
 
 
-class HeldRowsTests(unittest.TestCase):
+class ClaudeListFollowTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -142,12 +138,15 @@ class HeldRowsTests(unittest.TestCase):
         self.settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
                                 lock_dir=str(Path(self.temp.name) / 'locks'))
         self.held_client, self.walk_client = CatalogClient(self.host), CatalogClient(self.host, follows=False)
-        self.held, self.walk = self.facade(self.held_client), self.facade(self.walk_client)
+        self.held, self.walk = self.facade(self.held_client), self.facade(self.walk_client, oracle=True)
 
-    def facade(self, client):
+    def facade(self, client, oracle=False):
         evidence = UniverseEvidence(settings=self.settings, ledger=lambda: {})
-        return ClaudeFacade(ClaudeReader([]), client, universe_state=evidence, clock=self.clock,
-                            spawn=lambda work: work())
+        facade = (OracleFacade if oracle else ClaudeFacade)(ClaudeReader([]), client,
+                    universe_state=evidence, clock=self.clock, spawn=lambda work: work())
+        facade.claude_list.autostart = False
+        self.addCleanup(facade.claude_list.close)
+        return facade
 
     def put(self, value):
         self.host.store.put('sessions', value['native_uuid'], value)
@@ -160,19 +159,24 @@ class HeldRowsTests(unittest.TestCase):
         millisecond first, as between two real requests: v1 caches a window's walk plan under its first page's clock,
         so a frozen clock would let today's walk reuse an earlier request's plan."""
         self.clock.value += 0.001
-        held, walked = self.held._host_list(view=view), self.walk._host_list(view=view)
+        store = self.held.claude_list
+        store.request_view(view)
+        store.follow()
+        walked = self.walk._host_list(view=view)
+        executions = store.snapshot.members[view]
+        held = [store.rows[r['execution_id']] for r in walked if r['execution_id'] in executions]
         self.assertTrue(walked)
-        self.assertEqual([r['execution_id'] for r in held], [r['execution_id'] for r in walked])
-        self.assertEqual(json.dumps(held, sort_keys=True), json.dumps(walked, sort_keys=True))
+        self.assertEqual(sorted(executions), sorted(r['execution_id'] for r in walked))
+        self.assertEqual([store._bytes(r) for r in held], [store._bytes(r) for r in walked])
         return held
 
     def whole_reads(self):
-        """The held client's v1 reads of a window or of program cores (a follow reads only live and changes)."""
+        """The follower's whole window or program selections, separate from its changes feed."""
         return [p for m, p in self.held_client.calls if m == 'list' and not p.get('cursor')
                 and ('window_days' in p or 'programs' in p)]
 
     def steady(self, view='week'):
-        """One more Programs request reads no window or program core whole, and still answers as the walk does."""
+        """One more follow reads no broad selector and remains equal to the old walk."""
         before = len(self.whole_reads())
         rows = self.same(view)
         self.assertEqual(len(self.whole_reads()), before)
@@ -180,7 +184,7 @@ class HeldRowsTests(unittest.TestCase):
 
     def test_the_held_answer_is_the_walk_through_every_kind_of_write(self):
         rows = self.same()
-        self.assertIsNotNone(self.held.held_rows.identity)
+        self.assertIsNotNone(self.held.claude_list.host_store)
         self.assertGreater(len(rows), 100)  # the week window is read whole in several pages, once
         self.steady()
         selected = {rules.program_of(r) for r in rows} - {None}
@@ -239,7 +243,7 @@ class HeldRowsTests(unittest.TestCase):
         self.same('week')
         self.steady('week')
 
-    def test_a_resident_card_no_longer_kept_is_read_again_with_the_live_set(self):
+    def test_resident_elapsed_ages_are_as_of_the_row_observation_not_a_change(self):
         shown = {r['execution_id'] for r in self.same()}
         value = next(r for r in self.records if not r.get('archived') and r['owner'] == 'gone'
                      and r.get('last_activity_at', 0) > NOW - 5 * DAY and not r['pending_message_uuids']
@@ -249,10 +253,16 @@ class HeldRowsTests(unittest.TestCase):
         self.host.sessions[session.sid] = session
         self.put(session.record)  # its card is resident now, and the record is still proved gone (not kept)
         self.steady()
+        snapshot = self.held.claude_list.snapshot
+        mine = snapshot.rows.get(value['execution_id'])
+        age, observed, version = mine['liveState']['settled_age_seconds'], mine['observedAt'], snapshot.version
         self.mono.value += 45  # its settled age is a measurement: a fresh read sees it grow, with no card write
-        rows = self.steady()
-        mine = next(r for r in rows if r['execution_id'] == value['execution_id'])
-        self.assertEqual(mine['settled_age_seconds'], 75)
+        self.steady()
+        snapshot = self.held.claude_list.snapshot
+        mine = snapshot.rows.get(value['execution_id'])
+        self.assertEqual((mine['liveState']['settled_age_seconds'], mine['observedAt'], snapshot.version),
+                         (age, observed, version))
+        self.assertFalse(any(m == 'list' and p.get('live') for m, p in self.held_client.calls))
         del self.host.sessions[session.sid]
         self.host.catalog.touch(session.sid)
         rows = self.steady()
@@ -276,18 +286,19 @@ class HeldRowsTests(unittest.TestCase):
                 self.put(value)
                 written.append(True)
         self.held_client.before = write_mid_walk
-        self.held._host_list()
+        self.held.claude_list.request_view('week')
+        self.held.claude_list.follow()
         self.assertTrue(written)
         calls = self.held_client.calls
         probe = next(i for i, (m, p) in enumerate(calls) if m == 'changes')
         self.assertEqual(calls[probe][1], {'since': HELD_PROBE_SINCE, 'fields': 'card', 'limit': 1})
         first_window = next(i for i, (m, p) in enumerate(calls) if m == 'list' and 'window_days' in p)
         self.assertLess(probe, first_window)  # the version is taken before the window is read whole
-        held = self.held.held_rows.rows[target['execution_id']]
+        held = self.held.claude_list.rows[target['execution_id']]
         self.assertNotIn('pending_escalations', held)  # read on the first page, before the write
         self.held_client.before = None
         self.steady()
-        held = self.held.held_rows.rows[target['execution_id']]
+        held = self.held.claude_list.rows[target['execution_id']]
         self.assertEqual(held['pending_escalations'], [{'id': 'late'}])  # and back by the next changes
 
     def test_the_host_answers_a_since_above_its_version_with_its_own_version(self):
@@ -300,7 +311,7 @@ class HeldRowsTests(unittest.TestCase):
         self.assertGreaterEqual(answer['version'], head['version'])
         self.assertEqual(answer['version'], self.held_client.call('changes', since=answer['version'])['version'])
 
-    def test_another_store_a_version_gone_back_or_a_new_host_process_refills(self):
+    def test_store_and_reversed_version_reset_but_a_warm_process_only_refills(self):
         self.same()
         baseline = len(self.whole_reads())
 
@@ -308,23 +319,32 @@ class HeldRowsTests(unittest.TestCase):
             if method == 'changes':
                 answer['store'] = 'a rebuilt catalog'
             return answer
-        for edit in (store,
-                     lambda method, params, answer: ({**answer, 'version': params['since'] - 1}
-                                                     if method == 'changes' and params['since'] != HELD_PROBE_SINCE
-                                                     else answer),
-                     lambda method, params, answer: ({**answer, 'process_witness': {'pid': 1, 'start_ticks': 2}}
-                                                     if method == 'health' else answer)):
+        for kind, edit in (('store', store),
+                     ('version', lambda method, params, answer: ({**answer, 'version': params['since'] - 1}
+                                                      if method == 'changes' and params['since'] != HELD_PROBE_SINCE
+                                                      else answer)),
+                     ('process', lambda method, params, answer: ({**answer, 'process_witness': {'pid': 1, 'start_ticks': 2}}
+                                                      if method == 'health' else answer))):
             with self.subTest(edit=edit):
+                previous = self.held.claude_list.instance
                 self.held_client.edit = edit
+                if kind == 'process':
+                    self.clock.value += 11
                 self.same()
-                self.assertGreater(len(self.whole_reads()), baseline)  # dropped and read whole again
+                self.assertGreater(len(self.whole_reads()), baseline)
+                if kind == 'process':
+                    self.assertEqual(self.held.claude_list.instance, previous)
+                else:
+                    self.assertNotEqual(self.held.claude_list.instance, previous)
                 baseline = len(self.whole_reads())
                 self.held_client.edit = None
+                if kind == 'process':
+                    self.clock.value += 11
                 self.same()  # and back: each change of identity refills once more
                 baseline = len(self.whole_reads())
                 self.steady()
 
-    def test_a_failed_read_answers_nothing_and_the_next_request_follows_on(self):
+    def test_a_failed_follow_serves_the_last_good_list_then_follows_on(self):
         self.same()
         value = self.stored(next(r for r in self.records if r['owner'] == 'gone'
                                  and r.get('last_activity_at', 0) > NOW - 5 * DAY))
@@ -335,18 +355,27 @@ class HeldRowsTests(unittest.TestCase):
             if method == 'changes':
                 raise OSError('host gone')
         self.held_client.before = fail
-        with self.assertRaises(ReaderError) as raised:
-            self.held._host_list()
-        self.assertEqual((raised.exception.code, raised.exception.status), (502, 'read-failure'))
+        version = self.held.claude_list.snapshot.version
+        self.held.claude_list.follow()
+        answer = self.held.sessions(storeRef=self.held.store_ref, since=version)
+        self.assertEqual(answer['version'], version)
+        self.assertEqual(answer['sessions'], [])
+        self.assertEqual(answer['host']['state'], 'not-answering')
         self.held_client.before = None
         self.steady()
 
-    def test_a_host_without_questions_keeps_todays_walk(self):
+    def test_a_host_without_questions_refills_on_the_follower_cadence(self):
         self.held_client.edit = lambda method, params, answer: (
             {k: v for k, v in answer.items() if k != 'questions'} if method == 'health' else answer)
         self.same()
         self.assertFalse(any(m == 'changes' for m, _ in self.held_client.calls))
-        self.assertIsNone(self.held.held_rows.identity)
+        self.assertIsNone(self.held.claude_list.host_store)
+        before = len(self.whole_reads())
+        self.steady()
+        self.assertEqual(len(self.whole_reads()), before)
+        self.clock.value += 11
+        self.same()
+        self.assertGreater(len(self.whole_reads()), before)
 
 
 class WindowRuleTests(unittest.TestCase):

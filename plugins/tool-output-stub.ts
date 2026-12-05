@@ -160,11 +160,12 @@ function formatCommand(command: string, max = MAX_COMMAND_DISPLAY): string {
   return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max)}…`
 }
 
-function resolveShellStatus(meta: Record<string, unknown>, attrState?: string) {
+function resolveShellStatus(meta: Record<string, unknown>) {
+  // Status is decided strictly from OpenCode's typed message.metadata fields (never from XML text attributes).
   const rawState =
     typeof meta.state === "string" && meta.state.trim()
       ? meta.state.trim().toLowerCase()
-      : attrState?.trim().toLowerCase() || undefined
+      : undefined
   const signal = typeof meta.signal === "string" && meta.signal.trim() ? meta.signal.trim() : undefined
   const timedOut = meta.timeout === true
   const killed = meta.killed === true
@@ -211,7 +212,7 @@ function resolveShellStatus(meta: Record<string, unknown>, attrState?: string) {
 //   id=opc-tool-output-stub@guardBackgroundShells,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Replaces oversized background shell synthetic messages in prepared session requests with a deterministic tail-sampled stub pointing at our retained tool-output copy and its SHA-256, state, exit status, and command; fails open on any error.,
+//   comment=Replaces oversized background shell synthetic messages in prepared session requests with a deterministic tail-sampled stub pointing at our retained tool-output copy and its SHA-256, state/exit from typed message.metadata alone (never text attributes), and command; fails open on any error.,
 // ]
 export function guardBackgroundShells(event: any, options: GuardOptions = {}): void {
   try {
@@ -232,10 +233,21 @@ export function guardBackgroundShells(event: any, options: GuardOptions = {}): v
         if (Buffer.byteLength(body, "utf8") <= limit) continue
 
         const meta = message.metadata as Record<string, unknown>
-        const status = resolveShellStatus(meta, parsed?.attrState)
+        const status = resolveShellStatus(meta)
         const saved = saver(body, { dir: options.dir, deterministic: true })
-        const rawCommand = parsed?.command ?? (typeof meta.command === "string" ? meta.command : undefined)
+        const rawCommand =
+          typeof meta.command === "string"
+            ? meta.command
+            : typeof message.description === "string"
+              ? message.description
+              : parsed?.command
         const command = rawCommand ? formatCommand(rawCommand) : "unknown"
+        const shellId =
+          typeof meta.jobID === "string"
+            ? meta.jobID
+            : typeof meta.shellID === "string"
+              ? meta.shellID
+              : parsed?.id ?? ""
         const stub = stubText("shell", body, saved.bytes, `guard ${fmt(limit)} bytes`, saved.path, {
           label: status.label,
           tail: true,
@@ -247,7 +259,7 @@ export function guardBackgroundShells(event: any, options: GuardOptions = {}): v
           rerunNote: "Do NOT re-run the background command.",
         })
         const replaced = parsed
-          ? `${parsed.prefix}<${parsed.tag} id="${parsed.id}" state="${status.finalState}" command="${formatCommand(parsed.command, MAX_COMMAND_ATTR)}">\n${stub}\n</${parsed.closeTag}>`
+          ? `${parsed.prefix}<${parsed.tag} id="${shellId}" state="${status.finalState}" command="${formatCommand(rawCommand ?? "", MAX_COMMAND_ATTR)}">\n${stub}\n</${parsed.closeTag}>`
           : stub
         if (!copied) copied = event.messages.slice()
         copied[i] = { ...message, content: [{ type: "text", text: replaced }, ...others] }

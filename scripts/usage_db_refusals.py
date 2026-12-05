@@ -34,6 +34,7 @@ from pathlib import Path
 import re
 import time
 
+import allocator_providers as provider_table
 from oc_backend import GUARD_JOURNAL
 from usage_db_store import state_get, state_put, upsert_refusal
 
@@ -42,132 +43,31 @@ PROXY_LOG = (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "sta
 PROXY_LOG_SCHEMA = 2          # the request-log record schema this loader reads; a greater one resets the cursor
 MATCH_WINDOW_S = 10.0         # a refusal the proxy and OpenCode both saw: same session within this many seconds
 
-# The proxy's route names → the provider id stored on calls; single-account Coding Plan routes name
-# their own pool. Every other route keeps the account unknown: never today's credential backwards.
-ROUTE_PROVIDER = {"anthropic": "anthropic", "openrouter": "openrouter", "google": "google",
-                  "moonshotai": "moonshotai", "kimi": "kimi-code-plan-global", "zai": "zai-coding-plan",
-                  "go": "opencode-go", "openai": "openai"}
+# The proxy's route names → the provider id stored on calls; read from the unified provider table.
+ROUTE_PROVIDER = provider_table.route_providers()
 PROVIDER_ROUTE = {v: k for k, v in ROUTE_PROVIDER.items()}
 SINGLE_ACCOUNT = {"kimi-code-plan-global": "main", "zai-coding-plan": "main", "opencode-go": "main"}
-
-# The codes to classify (CAST [ap:DDXU5A], the stop signs). Kinds: window_used_up, concurrency,
-# risk_control, capacity, auth, claude_guard, other. A code in hand wins; then the provider's
-# message; then the proxy's coarse body kind; then the HTTP status.
-ZAI_WINDOW_CODES = {"1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321"}   # 5-hour / weekly windows
-ZAI_CONCURRENCY_CODES = {"1302"}                                                      # the plan's rate/concurrency limit
-ZAI_CAPACITY_CODES = {"1305"}                                                         # overloaded
-KIMI_RISK_CONTROL_TEXT = "concurrent request limit"
-KIMI_CONCURRENCY_TEXT = "receiving too many requests"
-KIMI_CAPACITY_TEXT = "engine is currently overloaded"
-GO_WINDOW_TEXT = ("gousagelimiterror", "freeusagelimiterror", "budgetlimiterror", "creditlimitexceeded", "insufficient_quota")
-GO_CAPACITY_TEXT = ("at capacity", "prefill_cap_refused", "ttft_admission_refused")
-XAI_WINDOW_TEXT = ("quota", "usage limit", "limit exhausted")
-CHATGPT_WINDOW_CODES = {"subscription_sharing_usage_limit_exceeded"}
-CONTENT_POLICY_TEXT = ("cyber_policy", "content policy", "content filtering", "content_policy", "cybersecurity")
-REFUSAL_BODY_MARKERS = GO_WINDOW_TEXT + GO_CAPACITY_TEXT + XAI_WINDOW_TEXT + CONTENT_POLICY_TEXT + (
-    KIMI_RISK_CONTROL_TEXT, KIMI_CONCURRENCY_TEXT, KIMI_CAPACITY_TEXT, "fair usage policy",
-    "usage limit reached", "subscription_sharing_usage_limit_exceeded", "rate limit", "too many requests")
-COARSE_KIND = {"fair_use": "risk_control", "risk_control": "risk_control", "account_limit": "window_used_up",
-               "transient": "concurrency", "capacity": "capacity"}
-
-CODE_QUOTED_RE = re.compile(r'"code"\s*:\s*"([^"]+)"')
-CODE_NUMBER_RE = re.compile(r'"code"\s*:\s*"?(\d+)')
-GO_LABEL_RE = re.compile(r"\[(prefill_cap_refused|ttft_admission_refused)\]")
 
 
 # @beacon[
 #   id=usage-db-refusals@classify_refusal,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classifies one refusal event by the provider's own code (CAST's stop signs: z.ai 1302/1305/1308/1310/1313/1316-1321, Moonshot's messages, Go's typed limits, ChatGPT's usage limit), then its message, then the proxy's coarse body kind, then the HTTP status; unknowns are other, never guessed.,
+#   comment=Delegates refusal classification to the unified provider table in config/allocator-providers.json (allocator_providers.classify_refusal): provider code first, table text when no decisive code exists, proxy coarse kind, then HTTP status; unknowns are other.,
 # ]
 def classify_refusal(provider, status=None, code=None, text="", coarse=None):
-    """The refusal kind for one refusal event: the provider's own code decides, then its message
-    (error parts keep one; proxy lines keep only their coarse kind), then the coarse kind, then
-    the HTTP status. ``provider`` takes either spelling (route name or stored provider id)."""
-    provider = ROUTE_PROVIDER.get(provider, provider)
-    code = str(code) if code is not None else None
-    text = (text or "").lower()
-    if provider == "zai-coding-plan":
-        if code == "1313":
-            return "risk_control"
-        if code == "1302":
-            return "concurrency"
-        if code == "1305":
-            return "capacity"
-        if code in ZAI_WINDOW_CODES:
-            return "window_used_up"
-        if "fair usage policy" in text:
-            return "risk_control"
-        if code and re.fullmatch(r"1\d{3}", code):
-            return "other"      # z.ai's namespace, not one the CAST classifies: 1113 no balance, 1309/1311/1314/1315 plan
-    elif provider in ("kimi-code-plan-global", "moonshotai"):
-        if KIMI_RISK_CONTROL_TEXT in text:
-            return "risk_control"
-        if KIMI_CONCURRENCY_TEXT in text:
-            return "concurrency"
-        if KIMI_CAPACITY_TEXT in text:
-            return "capacity"
-    elif provider == "opencode-go":
-        marker = (code or "").lower()
-        if status == 402 or any(k in marker for k in GO_WINDOW_TEXT) or any(k in text for k in GO_WINDOW_TEXT):
-            return "window_used_up"
-        if any(k in marker for k in GO_CAPACITY_TEXT) or any(k in text for k in GO_CAPACITY_TEXT):
-            return "capacity"
-    elif provider == "openai":
-        if code in CHATGPT_WINDOW_CODES:
-            return "window_used_up"
-        if (code and code in CONTENT_POLICY_TEXT) or any(k in text for k in CONTENT_POLICY_TEXT):
-            return "risk_control"
-        if "usage limit" in text:
-            return "window_used_up"
-    elif provider == "xai":
-        if any(k in text for k in XAI_WINDOW_TEXT):
-            return "window_used_up"
-    elif provider == "anthropic":
-        if "overloaded" in text:
-            return "capacity"
-    if coarse and coarse in COARSE_KIND:
-        return COARSE_KIND[coarse]
-    if status == 401 or status == 403:
-        return "auth"
-    if status == 402:
-        return "window_used_up"
-    if status == 429:
-        return "window_used_up" if code in ZAI_WINDOW_CODES else "concurrency"
-    return "other"
+    """The refusal kind for one refusal event, read from the unified provider refusal table."""
+    return provider_table.classify_refusal(provider, status=status, code=code, text=text, coarse=coarse)
 
 
-def is_refusal_error(error_type, status, body):
-    """Whether an OpenCode error part is a provider refusal (the pool said no) and not a bug,
-    a dropped connection or an abort: 429/401/402/403 always, other statuses only with a known
-    refusal marker in the stored body. Plain 5xx is a provider failure, not a refusal."""
-    if error_type in ("aborted", "provider.transport", "provider.internal", "provider.invalid-output"):
-        return False
-    if status in (429, 401, 402, 403):
-        return True
-    if status is None:
-        return False
-    text = (body or "").lower()
-    return any(k in text for k in REFUSAL_BODY_MARKERS)
+def is_refusal_error(error_type, status, body, provider=None):
+    """Whether an OpenCode error part is a provider refusal according to the unified provider table."""
+    return provider_table.is_refusal_error(error_type, status, body, provider=provider)
 
 
-def provider_code_of(body):
-    """The provider's own code in a stored response body: its JSON ``code`` field (any error
-    object), or Go's typed marker; None when the body names none."""
-    text = body or ""
-    found = CODE_QUOTED_RE.search(text) or CODE_NUMBER_RE.search(text)
-    if found:
-        return found.group(1)
-    low = text.lower()
-    if any(k in low for k in GO_WINDOW_TEXT):
-        return "GoUsageLimitError"
-    label = GO_LABEL_RE.search(text)
-    if label:
-        return label.group(1)
-    if any(k in low for k in GO_CAPACITY_TEXT):
-        return "cell_at_capacity"
-    return None
+def provider_code_of(body, provider=None):
+    """The provider's own code in a stored response body, via the shared provider code extractor."""
+    return provider_table.extract_provider_code(body, provider=provider)
 
 
 def _log_timestamp(line):
@@ -339,13 +239,14 @@ def ingest_error_parts(db, source_path, since, until):
         source.close()
     for row in rows:
         status = row["status"]
-        if not isinstance(status, int) or not is_refusal_error(row["error_type"], status, row["body"]):
+        provider = row["provider"]
+        if (status is not None and not isinstance(status, int)) or not is_refusal_error(
+                row["error_type"], status, row["body"], provider=provider):
             continue
         at = row["time_created"] / 1000
         if at < since:
             continue
-        provider = row["provider"]
-        code = provider_code_of(row["body"])
+        code = provider_code_of(row["body"], provider=provider)
         kind = classify_refusal(provider, status, code, row["body"])
         fields = {"id": "opencode:" + row["id"], "timestamp": at, "provider": provider,
                   "account": SINGLE_ACCOUNT.get(provider), "route": PROVIDER_ROUTE.get(provider),

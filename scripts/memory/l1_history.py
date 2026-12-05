@@ -22,6 +22,7 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from oc_steer import ADDS_LABEL, LABEL_HEAD, LABEL_TAIL, SENDER_PATTERN
+from sqlite_errors import is_sqlite_locked
 from usage_db_turns import RECOVERY_RX
 from memory import chunking, edges, refs
 from memory.store import digest, get_meta, set_meta
@@ -316,7 +317,7 @@ def history_rows(*, after: int = 0, archive_path=None, bodies: bool = True) -> l
             finally:
                 db.close()
         except sqlite3.OperationalError as error:
-            if "locked" not in str(error).lower() or attempt == 3:
+            if not is_sqlite_locked(error) or attempt == 3:
                 raise
             time.sleep(1)
     return []

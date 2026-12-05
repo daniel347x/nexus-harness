@@ -357,6 +357,12 @@ class TargetWireContractTests(unittest.TestCase):
         self.temp.cleanup()
 
     def request(self, route):
+        if route == '/api/claude/sessions':
+            now = self.reader.clock() + 11
+            self.reader.clock = self.reader.claude_list.clock = lambda: now
+            self.reader.claude_list.autostart = False
+            self.reader.claude_list.request_view('week')
+            self.reader.claude_list.follow()
         connection = self.http_client.HTTPConnection('127.0.0.1', self.port, timeout=15)
         connection.request('GET', route)
         response = connection.getresponse()

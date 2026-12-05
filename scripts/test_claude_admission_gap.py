@@ -40,8 +40,10 @@ class AdmissionHost(FakeHost):
                                         system_prompt='scratch', resume=method == 'resume', admission_id=admission_id))
             if mode == 'missing-found':
                 self.records[eid] = live(execution_id=eid, native_uuid=eid[3:], account=dict(self.account))
+            from claude_headless.errors import error_code, error_dict
             raise B.SeatError(f'❌ Claude host {method}: ValueError: {refused.value}',
-                              lost=mode == 'missing-ambiguous')
+                              lost=mode == 'missing-ambiguous',
+                              code=error_code(refused.value), error=error_dict(refused.value))
         if mode == 'lost-before':
             raise B.SeatError(f'❌ Claude host {method}: IPC response lost', B.EXIT_UNKNOWN, lost=True)
         if mode == 'other-refusal':

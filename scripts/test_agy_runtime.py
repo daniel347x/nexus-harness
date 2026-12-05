@@ -793,10 +793,18 @@ def test_smoke_driver_uses_only_ordinary_commands_and_never_repeats_quick(tmp_pa
     manifest.write_text(json.dumps(private))
     commands = []
 
+    import oc_receipt
     def invoke(argv, **kwargs):
         commands.append(argv)
+        if 'quick' in argv:
+            assert '--json' in argv
+            out = execution + '\n' + oc_receipt.format_receipt(oc_receipt.build_receipt(
+                'ok', session=execution, socket=private['socket'], agent=private['agent'],
+                allocation='created', ignited=True)) + '\n'
+        else:
+            out = execution + '\n'
         return SimpleNamespace(returncode=2 if 'wait' in argv else 0,
-                               stdout=(execution + '\n').encode(), stderr=b'')
+                               stdout=out.encode(), stderr=b'')
 
     assert oc_agy_worker_smoke.run(manifest, invoke=invoke) == 2
     assert oc_agy_worker_smoke.run(manifest, invoke=invoke) == 2

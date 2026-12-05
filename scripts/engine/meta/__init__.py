@@ -169,9 +169,14 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card and its resume: R7; Dan's pause record, U03, with pause.changed when a re-read finds it changed, never at a program's first sight), its children, its card alone (a write under it: a create's parent, or an edit's node above its target in its ancestors) or one socket (its status, landing marks and node) once; the existing children loop infers only absent AP kinds, with unknown stored once and typing errors caught separately; when a read could not reach Workflowy or typing failed the journal's cursor stays for the next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); a turn end in a program reads its card's local file again (_turn_end_cards: oc.sh card publishes it after the edit the journal records, and the turn ends after the command returned, so a finish written in that turn is indexed before its turn end is decided, I0OST4); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=Read the three feeds once per keeper pass with independent failure reporting. Journal births become source birth rows before the existing first-sight inference in the same meta transaction; births replace guesses only and unreadable facts leave inference running. Existing ownership input phase registry card children socket history rehydration turn-end pause and export rules remain with their original owners; unread Workflowy observations retain their cursor. Returns did and errors.,
     # ]
     def step(self, now: float | None = None) -> dict:
+        """Read feeds once; persist birth kinds before fallback inference in the same meta transaction.
+
+        Birth facts override guesses only, never deliberate retypes or earlier
+        births. An unreadable fact leaves inference and every other feed running.
+        """
         now = self.clock() if now is None else now
         index.ensure(self.store)
         report: dict = {"did": [], "errors": []}
@@ -180,6 +185,7 @@ class Meta:
         moved: dict[str, tuple] = {}
         changed: dict[str, dict] = {}
         inferred: dict[str, dict] = {}
+        births: list[dict] = []
         carriers: dict[str, set] = {}
         inputs: dict[tuple, tuple] = {}
         attempted: set[tuple] = set()
@@ -276,6 +282,22 @@ class Meta:
                                                                 (cursors.get("workflowy") or {}).get("cursor")))
         if journal is not None:
             moved["workflowy"] = (journal.cursor, None)
+            if any(line.get("births") for line in journal.items):
+                try:
+                    record_kinds.ensure(self.store)
+                    nodes = {}
+                    try:
+                        _, snapshot = (self.snapshot or record_kinds.read_snapshot)()
+                        nodes = {row["id"]: row for row in snapshot}
+                    except (OSError, ValueError):
+                        pass  # Indexed roots still recover the program; no new Workflowy read.
+                    for row in index.programs(self.store):
+                        nodes.setdefault(row["root_id"], {"name": f"{row['handle']} #prog-root"})
+                    births = record_kinds.birth_rows(self.store, journal.items, nodes=nodes, now=now,
+                                                    findings=report["errors"])
+                except Exception as error:  # noqa: BLE001 — unreadable birth facts leave inference alone
+                    report["errors"].append(f"record kinds births: {type(error).__name__}: "
+                                            f"{' '.join(str(error).split())[:200]}")
 
         looked = {name: (cursors.get(name) or {}).get("at") for name in ("claude", "opencode")}
         plan = self._plan(changed, now, report, silent, looked)
@@ -296,6 +318,12 @@ class Meta:
 
         self._pending, self._silent_now = {}, None
         with self.store.write("meta") as tx:
+            if births:
+                try:
+                    record_kinds.put(tx, births, findings=report["errors"])
+                except Exception as error:  # noqa: BLE001 — birth reading cannot stop the step
+                    report["errors"].append(f"record kinds births put: {type(error).__name__}: "
+                                            f"{' '.join(str(error).split())[:200]}")
             if inferred:
                 try:
                     record_kinds.put(tx, list(inferred.values()))

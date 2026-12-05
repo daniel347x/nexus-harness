@@ -1620,3 +1620,65 @@ def test_a_run_with_fixed_seat_choices_never_reads_live_posture(monkeypatch):
     asyncio.run(research.prepare_seats(run, ["gatherer"], progress=lambda **kw: events.append(kw)))
     assert events == []
     assert run["seatChoices"] == {"gatherer": ["quick-grok47sub-xhigh"]}
+
+
+def test_neon_gatherer_runs_under_no_chinese_rule(tmp_path, monkeypatch):
+    wf = FakeWF()
+    run = run_record(tmp_path, target="[ap:SWSMP1]", noChinese=True, choices=("quick-neon-xhigh",))
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[usable_manifest(False, tmp_path)])
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert [launch["agent"] for launch in seats.launches] == ["quick-neon-xhigh"]
+    assert result["investigator"]["agent"] == "quick-neon-xhigh"
+
+
+def test_exit_unknown_from_collection_on_done_turn_settles_without_rearm_spin(tmp_path, monkeypatch):
+    """oc_agy.wait returning EXIT_UNKNOWN (5) from collection on an already-done turn settles from turn_end phase."""
+    wf = FakeWF()
+    run = run_record(tmp_path, choices=("quick-neon-xhigh",))
+    seats = FakeSeats(monkeypatch, wf, script=((5, "done"),), manifests=[usable_manifest(False, tmp_path)])
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert len(seats.waits) == 1
+    assert result["investigator"]["end"] == {"phase": "done", "category": None}
+    assert run["seats"]["gatherer"][0]["observed"]["waitExit"] == 5
+
+
+def test_backend_without_resume_capability_skips_nudge_socket_and_moves_to_next_rung(tmp_path, monkeypatch):
+    wf = FakeWF(sockets=["[ap:FIRST]", "[ap:SECOND]", "[ap:UNEXPECTED]"])
+    run = run_record(tmp_path, choices=("quick-neon-xhigh", "quick-grok47sub-xhigh"))
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")),
+                      manifests=[None, usable_manifest(False, tmp_path)])
+    # Use a real agy- session handle on rung 0 (resume capability False) without touching backend names in research.
+    orig_start = seats.start
+
+    def start_with_agy(**kwargs):
+        sid = orig_start(**kwargs)
+        if kwargs["agent"] == "quick-neon-xhigh":
+            agy_sid = "agy-11111111-2222-3333-4444-555555555555"
+            kwargs["allocated"](session=agy_sid, socket=kwargs["socket"], agent=kwargs["agent"])
+            return agy_sid
+        return sid
+
+    monkeypatch.setattr(research.seat, "start_quick", start_with_agy)
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert seats.resumes == []
+    assert [c["name"] for c in wf.captures] == [c["name"] for c in wf.captures if "finish the deliverable" not in c["name"]]
+    assert len(wf.captures) == 2
+    first = run["seats"]["gatherer"][0]
+    assert first["resumeCapability"] == {"backend": "antigravity", "supported": False}
+    assert "nudgeSocket" not in first and first["failed"] is True
+    assert result["investigator"]["agent"] == "quick-grok47sub-xhigh"
+
+
+def test_trim_research_skips_trim_socket_when_backend_lacks_resume_capability(tmp_path, monkeypatch):
+    manifest = tmp_path / "research-manifest.txt"
+    manifest.write_text("ap [ap:PKT001]\n", encoding="utf-8")
+    seated = dict(sessionId="agy-11111111-2222-3333-4444-555555555555",
+                  gathererSocket="[ap:GATHER]", manifestPath=str(manifest))
+    resumed = []
+    monkeypatch.setattr(research.seat, "cmd_resume", lambda args: resumed.append(args) or 0)
+    wf = FakeWF()
+    run = run_record(tmp_path, **seated)
+    with pytest.raises(research.ResearchError, match="does not support follow-up turns; the owner drops oldest-first"):
+        asyncio.run(research.trim_research(run, {"text": "S" * 1_000, "items": []}, target_characters=500, wf=wf))
+    assert wf.captures == [] and resumed == []
+    assert run["seats"]["gatherer"][-1]["trim"]["resumeCapability"] == {"backend": "antigravity", "supported": False}

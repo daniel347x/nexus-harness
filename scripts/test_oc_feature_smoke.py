@@ -286,11 +286,15 @@ class World:
         args = list(argv[2:])
         self.calls.append(args)
         verb = args[0]
+        import oc_receipt
         if verb == "dispatch":
             sid = self.base_session()
             code = self.knobs.get("dispatch_exit", 0)
+            rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+                "ok" if code == 0 else "failed", session=sid, socket=SOCKETS["prepass"],
+                agent=AGENT, root=PROGRAM, allocation="created", ignited=(code == 0)))
             return code, (f"🚀 LEAD SEAT {sid} · {AGENT} (openai/gpt-6.1-sol-fast · xhigh) · fresh, no seat base · "
-                          f"socket {SOCKETS['prepass']} · PRE-PASS\n"), ""
+                          f"socket {SOCKETS['prepass']} · PRE-PASS\n{rec}\n"), ""
         if verb == "fork":
             base = args[args.index("--base") + 1]
             socket = args[args.index("--socket") + 1]
@@ -298,8 +302,11 @@ class World:
             variant = args[args.index("--variant") + 1] if "--variant" in args else "xhigh"
             sid = self.make_fork(job, base, socket, variant)
             code = 1 if self.knobs.get("fork_exit") == job else 0
+            rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+                "ok" if code == 0 else "failed", session=sid, socket=socket,
+                agent=AGENT, root=PROGRAM, allocation="created", ignited=(code == 0)))
             return code, (f"🚀 SEAT {sid} · forked from {base} ({AGENT}|openai/gpt-6.1-sol-fast · {variant}) · "
-                          f"socket {socket}\n   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0\n"), ""
+                          f"socket {socket}\n   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0\n{rec}\n"), ""
         if verb == "resume":
             base = args[1]
             self.resumed = True
@@ -317,8 +324,10 @@ class World:
                           text="Extension read. GAMMA-EXT"),
                 idle(self.mid(), created + 3)])
             self.refresh(base)
+            rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+                "ok", session=base, socket=socket, agent=AGENT, root=PROGRAM, allocation=None, ignited=True))
             return 0, (f"🧮 {base} · seat · {AGENT}|openai/gpt-6.1-sol-fast · context 1,000 / 872,000 tokens = 0%\n"
-                       f"📨 FOLLOW-UP sent to {base} · socket {socket} · xhigh · clause [ap:BQP053]\n"), ""
+                       f"📨 FOLLOW-UP sent to {base} · socket {socket} · xhigh · clause [ap:BQP053]\n{rec}\n"), ""
         if verb == "wait":
             sid = args[1]
             if self.knobs.get("running") == "extension" and self.resumed and sid == self.base_id:

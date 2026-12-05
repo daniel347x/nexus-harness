@@ -1278,6 +1278,115 @@ def test_health_warm_names_each_generation_once_and_honestly(tmp_path):
         asyncio.run(scenario())
 
 
+def test_adopted_idle_session_keeps_settled_since_and_collects_after_remaining_time(tmp_path):
+    """A warm restart preserves an idle session's monotonic settled_since on the same boot, does not persist
+    stale settled_age_seconds, reports the cumulative settled age through state/Catalog, and lets the collector
+    close the process after only the remaining span (with its live native readback)."""
+    from claude_headless.collection import collect_session
+
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        sid = row['native_uuid']
+        scratch.wait(lambda: scratch.state(row).get('settled_age_seconds') is not None)
+        scratch.stop_host(signal.SIGTERM)
+        assert witness(row['pid']) == row['process_witness']
+        record = host_store_record(scratch, row)
+        saved = record.get('settled_since')
+        assert type(saved) in (int, float) and saved > 0
+        assert 'settled_age_seconds' not in record
+        # Qualify this fixture record for collection so the adopted host proves end-to-end collection too.
+        record['launch'] = {**record.get('launch', {}), 'collector_envelope': {'eligible': True}}
+        record['native_effective_settings'] = {
+            'autoCompactEnabled': False, 'idleCompaction': False, 'autoMemoryEnabled': False, 'fastMode': False,
+            'env': {'DISABLE_CRON': '1', 'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '1'}}
+        record['native_effective_settings_generation'] = record['generation']
+        write_record(scratch, record)
+
+        clock = [saved + 10790.0]
+
+        async def scenario():
+            async with serving(scratch, monotonic=lambda: clock[0], collection_threshold=10800) as host:
+                session = host.sessions[sid]
+                assert session.settled_since == saved
+                assert session.record['settled_since'] == saved
+                assert 'settled_age_seconds' not in host.store.get('sessions', sid)
+                await caught_up(host, session)
+                assert session.settled_since == saved  # gap_readback preserves the adopted settled clock
+                state = await host.dispatch({'method': 'state', 'params': {'execution_id': row['execution_id']}})
+                assert state['settled_age_seconds'] == pytest.approx(10790.0)
+                assert not await collect_session(host, session)  # 10 s short of the 3-hour span
+                clock[0] = saved + 10805.0  # only 15 s elapsed on the replacement host
+                assert await collect_session(host, session)
+                await until(lambda: session.record.get('owner') == 'gone')
+                assert session.record['close_reason'] == 'collected'
+                assert session.record['settled_since'] is None
+                assert session.record['collection_proof']['settled_age_seconds'] >= 10800
+        asyncio.run(scenario())
+
+
+def test_adopted_settled_since_resets_on_gap_work_rejects_invalid_and_persists_reset_clear(tmp_path):
+    """reset_settlement persists settled_since=None on disk; gap work frames clear a restored settled_since during
+    catch-up; invalid/out-of-range saved settled_since values fall back to a fresh countdown."""
+    from claude_headless.collection import collect_session
+
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        sid = row['native_uuid']
+        scratch.wait(lambda: scratch.state(row).get('settled_age_seconds') is not None)
+        scratch.stop_host(signal.SIGTERM)
+        saved = host_store_record(scratch, row)['settled_since']
+        assert type(saved) in (int, float) and saved > 0
+
+        # 1. reset_settlement clears settled_since on disk, not only in memory.
+        clock = [saved + 500.0]
+
+        async def clear_check():
+            async with serving(scratch, monotonic=lambda: clock[0]) as host:
+                session = host.sessions[sid]
+                await caught_up(host, session)
+                assert session.settled_since == saved
+                session.reset_settlement()
+                assert session.settled_since is None
+                assert session.record['settled_since'] is None
+                assert host.store.get('sessions', sid)['settled_since'] is None
+        asyncio.run(clear_check())
+
+        # 2. Invalid saved values (future, negative, bool, non-numeric) are ignored safely.
+        for bad in (clock[0] + 100.0, -1.0, True, 'not-a-number'):
+            record = host_store_record(scratch, row)
+            record['settled_since'] = bad
+            write_record(scratch, record)
+
+            async def invalid_check():
+                async with serving(scratch, monotonic=lambda: clock[0]) as host:
+                    session = host.sessions[sid]
+                    assert session.settled_since == clock[0]
+                    assert session.record['settled_since'] == clock[0]
+            asyncio.run(invalid_check())
+
+        # 3. Work emitted while no host was running resets the restored settled_since during catch-up.
+        record = host_store_record(scratch, row)
+        record['settled_since'] = saved
+        write_record(scratch, record)
+        gap_frame = line({'type': 'assistant', 'uuid': 'gap-work-assistant', 'parent_tool_use_id': None, 'message': {
+            'id': 'm-gap', 'role': 'assistant', 'model': 'claude-haiku-5-5',
+            'content': [{'type': 'text', 'text': 'worked in the gap'}]}})
+        emit(row, gap_frame)
+        scratch.wait(lambda: b'gap-work-assistant' in Path(row['run_dir'], 'stdout.bin').read_bytes())
+        clock[0] = saved + 20000.0
+
+        async def gap_work_check():
+            async with serving(scratch, monotonic=lambda: clock[0], collection_threshold=10800) as host:
+                session = host.sessions[sid]
+                await caught_up(host, session)
+                assert session.settled_since != saved
+                assert session.record['settled_since'] != saved
+                assert not await collect_session(host, session)
+        asyncio.run(gap_work_check())
+
+
 def cli(run, stubborn=False):
     """Inert CLI on real stdio: answers controls, echoes input, holds a turn open on request."""
     mute, state, tasks = set(), 'idle', []

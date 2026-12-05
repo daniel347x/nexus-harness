@@ -483,13 +483,23 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_a_quota_429_is_not_retried(self):
-        opener, calls = self.opener(http_error(429, {"message": "Your quota is exhausted"}))
+        opener, calls = self.opener(http_error(429, {"status": "quota_exceeded", "message": "Your quota is exhausted"}))
         with self.assertRaises(ra.ReadAloudError) as error:
             ra.ElevenLabsVoice(opener, lambda _: self.fail("a quota 429 never retries")).synthesize(
                 self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-quota"))
         self.assertIn("exceeded", str(error.exception))
         self.assertEqual(len(calls), 1)
+
+    def test_a_429_with_quota_words_but_non_quota_status_still_retries(self):
+        opener, calls = self.opener(
+            http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
+            Reply(b"ok", {"character-cost": "4"}),
+        )
+        sleeps = []
+        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
+                         (b"ok", 4))
+        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
 
     def test_a_429_then_a_200_is_retried_after_the_widgets_first_delay(self):
         opener, calls = self.opener(http_error(429, {"message": "slow down"}), Reply(b"ok", {"character-cost": "3"}))

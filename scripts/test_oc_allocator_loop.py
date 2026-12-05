@@ -3579,7 +3579,7 @@ def test_start_dry_run_first_refusal_and_never_resend(fixture, tmp_path, monkeyp
     assert len(calls) == 2
     assert calls[0][-1] == "--dry-run"
     assert "--dry-run" not in calls[1]
-    assert calls[1] == fixture["programs"]["programs"][0]["start"]
+    assert calls[1] == fixture["programs"]["programs"][0]["start"] + ["--json"]
     assert saved["programs"]["[ap:EXAMPLE]"]["started_root"] == "[ap:EXAMPLE]"
     run_fixture(fixture, tmp_path, state=saved)
     assert len([args for args in calls if args[0] == "launch"]) == 2
@@ -4363,8 +4363,12 @@ def test_stateful_rootless_entry_is_not_started_twice_after_reorder(fixture, tmp
     p.update(program=None, key="queue:1", start=["quick", "--title", "fixture quick"])
     fixture["prices"]["programs"]["queue:1"] = fixture["prices"]["programs"].pop("[ap:EXAMPLE]")
     calls = []
+    import oc_receipt
+    rec_line = oc_receipt.format_receipt(oc_receipt.build_receipt("ok", root="[ap:NEWROOT]"))
     monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append(args) or
-                        {"exit_code": 0, "stdout": "✅ root AP-ID: [ap:NEWROOT]", "stderr": "", "error": None})
+                        {"exit_code": 0, "stdout": f"✅ root AP-ID: [ap:NEWROOT]\n{rec_line}\n", "stderr": "", "error": None})
+    # Prose-only output without a Contract C receipt never recovers a root.
+    assert loop.started_root({"result": {"exit_code": 0, "stdout": "✅ root AP-ID: [ap:NEWROOT]\n"}}) is None
     state = seeded(fixture)
     state.update(mode="acting", acting_on=["*"])
     _, state, _ = run_fixture(fixture, tmp_path, state=state)
@@ -4558,8 +4562,12 @@ def test_crash_recovers_quick_root_from_receipt_without_another_birth(fixture, t
     state = seeded(fixture)
     state.update(mode="acting", acting_on=["*"])
     calls = []
+    import oc_receipt
+    rec_line = oc_receipt.format_receipt(oc_receipt.build_receipt("ok", root="[ap:NEWROOT]"))
     monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append(args) or
-                        {"exit_code": 0, "stdout": "✅ root AP-ID: [ap:NEWROOT]", "stderr": "", "error": None})
+                        {"exit_code": 0, "stdout": f"✅ root AP-ID: [ap:NEWROOT]\n{rec_line}\n", "stderr": "", "error": None})
+    # Prose-only output without a Contract C receipt never recovers a root.
+    assert loop.started_root({"result": {"exit_code": 0, "stdout": "✅ root AP-ID: [ap:NEWROOT]\n"}}) is None
     def crash(at):
         if at == "after_action":
             raise RuntimeError("simulated power loss")

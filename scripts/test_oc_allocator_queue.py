@@ -37,7 +37,9 @@ class Page:
             if self.conflicts:
                 self.conflicts -= 1
                 self.note = self.note.replace("seat allocator", "seat allocator, hand edit")
-                return json.dumps({"success": False, "error": "search match not found"})
+                return json.dumps({"success": True, "no_op": True, "note_changed": False,
+                                   "edits_requested": 1, "edits_applied": 0, "edits_noop": 1,
+                                   "edit_results": [{"ordinal": 1, "matched": False}]})
             assert self.note.count(params["note_search"]) == 1
             self.note = self.note.replace(params["note_search"], params["note_replace"], 1)
         return json.dumps({"success": True, "changed": True})

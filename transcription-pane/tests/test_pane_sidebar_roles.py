@@ -124,12 +124,14 @@ class RenameRoute(unittest.TestCase):
         self.names = SessionNames(Path(self.temp.name) / 'names.json')
         self.host = FleetHost([host_record(MANAGER, cwd=MANAGERS)])
         self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host, names=self.names)
+        self.reader.claude_list.autostart = False
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self):
+        self.reader.claude_list.close()
         self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
         self.temp.cleanup()
 
@@ -151,6 +153,8 @@ class RenameRoute(unittest.TestCase):
                             {'schemaVersion': 1, 'backend': 'claude', 'uuid': MANAGER, 'name': name, **fields})
 
     def row(self):
+        self.reader.claude_list.request_view('week')
+        self.reader.claude_list.follow()
         status, page = self.request('/api/claude/sessions')
         self.assertEqual(status, 200, page)
         return next(r for r in page['sessions'] if r['uuid'] == MANAGER)
@@ -171,7 +175,7 @@ class RenameRoute(unittest.TestCase):
         self.assertIsNone(self.names.get(MANAGER))
         self.assertNotIn('sessionLabel', self.row())
         self.assertEqual([m for m, _ in self.host.calls if m not in ('list', 'state', 'health')], [])
-        self.assertEqual(sum(m == 'health' for m, _ in self.host.calls), 3)  # one per row() inventory
+        self.assertEqual(sum(m == 'health' for m, _ in self.host.calls), 1)  # names dirty rows without another host read
 
     def test_the_rename_route_takes_one_uuid_and_one_printable_name_only(self):
         for name, fields in (('x' * 81, {}), ('tab\there', {}), ('ok', {'uuid': 'not-a-uuid'}),

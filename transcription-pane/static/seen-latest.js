@@ -63,7 +63,17 @@
   function headWake(first, history = false) {
     if (userText(first)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
     if (history && first?.kind === 'task') return {icon: '⚙', kind: 'task', label: firstLine(taskLabel(first.text, true)) || 'Background task'};
-    // A native notice (live OpenCode): a shell run names its command, a skill its name (else its id).
+    // Prefer typed wake metadata emitted by opencode_conversation.message_rows; fall back to reduced text only when absent (History).
+    const wake = first?.wake;
+    if (wake && typeof wake === 'object') {
+      if (wake.kind === 'shell') return {...commandWake(wake.command || ''), kind: 'shell'};
+      if (wake.kind === 'skill') return {icon: '🧩', kind: 'skill', label: firstLine(wake.name || '') || 'Skill'};
+      if (wake.kind === 'subagent') return {icon: '🤖', kind: 'subagent', label: firstLine(wake.description || '') || 'Subagent'};
+      if (wake.kind === 'notice') {
+        const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
+        return {icon: 'ⓘ', kind: 'notice', label: firstLine(text) || 'Notice'};
+      }
+    }
     if (first?.kind === 'shell') return {...commandWake(/^command: (.*)$/m.exec(String(first.text || ''))?.[1] || ''), kind: 'shell'};
     if (first?.kind === 'skill') {
       const text = String(first.text || ''), name = /"name":\s*"([^"]*)"/.exec(text)?.[1] || /"skill":\s*"([^"]*)"/.exec(text)?.[1] || '';
@@ -71,7 +81,8 @@
     }
     if (first?.kind === 'synthetic' || first?.kind === 'system') {
       const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
-      const agent = /<subagent\b[^>]*\bdescription="([^"]*)"/.exec(text), shell = /<shell\b[^>]*\bcommand="([^"]*)"/.exec(text);
+      const agent = /<(?:subagent|background-result\s+kind="subagent")\b[^>]*\bdescription="([^"]*)"/.exec(text);
+      const shell = /<(?:shell|background-result\s+kind="shell")\b[^>]*\bcommand="([^"]*)"/.exec(text);
       if (agent) return {icon: '🤖', kind: 'subagent', label: firstLine(decode(agent[1])) || 'Subagent'};
       if (shell) return {...commandWake(decode(shell[1])), kind: 'shell'};
       return {icon: 'ⓘ', kind: 'notice', label: firstLine(text) || 'Notice'};

@@ -160,7 +160,7 @@ def test_failure_of_exact_archive_child_is_retained_and_shown_at_manager_start(t
     folder = schedule.schedule_dir()
     assert schedule.scheduled_run(folder, clock()) == 23
     assert schedule.scheduled_run(folder, clock(hour=21)) == 0
-    assert launched.read_text().splitlines() == ["archive_daily --apply --sweep-apply",
+    assert launched.read_text().splitlines() == ["archive_daily --apply --sweep-apply --json",
                                                  "archive_schedule --deliver 2026-11-23"]
     notice = schedule.notice_path(folder, clock().date())
     assert schedule.pending(notice)
@@ -189,9 +189,13 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
         archive_states={"_error": "archive catalog unavailable"},
     )
     attempts = []
+    import oc_receipt
     launcher = tmp_path / "launcher.sh"
-    launcher.write_text('test "$*" = "archive_daily --apply --sweep-apply" || exit 2\n'
-                        'printf "📦 Finished the fixture batch · report %s\\n" "$FIXTURE_RECEIPT"\n',
+    receipt_line = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", report={"path": str(receipt)}))
+    launcher.write_text('test "$*" = "archive_daily --apply --sweep-apply --json" || exit 2\n'
+                        'printf "📦 Finished the fixture batch · report %s\\n" "$FIXTURE_RECEIPT"\n'
+                        f"printf '%s\\n' '{receipt_line}'\n",
                         encoding="utf-8")
     monkeypatch.setenv("FIXTURE_RECEIPT", str(receipt))
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
@@ -212,7 +216,7 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
 
 def test_preview_does_not_claim_a_slot_or_notify(tmp_path, monkeypatch):
     launcher = tmp_path / "launcher.sh"
-    launcher.write_text('test "$#" = 1 && test "$1" = archive_daily\n')
+    launcher.write_text('test "$*" = "archive_daily --json"\n')
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "cuts.jsonl"))
     assert schedule.main([]) == 0
@@ -229,7 +233,7 @@ def test_the_scheduled_apply_runs_the_sweep_applying_and_a_preview_never_does(tm
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
     assert schedule.run_archive(apply=True) == (0, None, "")
     assert schedule.run_archive(apply=False) == (0, None, "")
-    assert calls.read_text().splitlines() == ["archive_daily --apply --sweep-apply", "archive_daily"]
+    assert calls.read_text().splitlines() == ["archive_daily --apply --sweep-apply --json", "archive_daily --json"]
     # archive_daily takes the wired command whole under its own lock: both switches reach its run, and --apply alone
     # still leaves the sweep a dry run.
     seen = []

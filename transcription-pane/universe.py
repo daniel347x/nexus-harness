@@ -130,14 +130,16 @@ class UniverseEvidence:
     def publish(self, backend, rows):
         snapshot = tuple(rows)
         with self.lock:
-            self._rows[backend] = snapshot
+            if self._rows[backend] != snapshot:
+                self._rows[backend] = snapshot
 
     def publish_idle(self, backend, activity, as_of_ms):
         snapshot = tuple({'key': 'activity:' + backend + ':' + core, 'program': core,
                           'idle_at': last_at, 'idle_as_of': as_of_ms}
                          for core, last_at in activity.items())
         with self.lock:
-            self._idle[backend] = snapshot
+            if self._idle[backend] != snapshot:
+                self._idle[backend] = snapshot
 
     def snapshot(self, *, claude=None, opencode=None):
         with self.lock:

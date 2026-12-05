@@ -61,7 +61,7 @@ def answer_agent_choice(requested=None, *, no_chinese=False) -> str:
 
     An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else Opus): a headless
     boom never stops because a flag was mistyped. Under the no-Chinese rule a choice outside the allow-list
-    (Anthropic, OpenAI, xAI) warns too and becomes the env agent when that is allowed, else Opus."""
+    (Anthropic, OpenAI, xAI, Antigravity) warns too and becomes the env agent when that is allowed, else Opus."""
     explicit = (requested or "").strip()
     env = (os.environ.get(ANSWER_AGENT_ENV) or "").strip()
     known = research._registered_quick
@@ -619,7 +619,8 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
             target = seat_target(window, (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"])
             return research._start_one(row, socket=row["socket"], title="Boom answer · " + title,
                                        log_path=log, allocated=allocated, launcher=LAUNCHER, default_row=DEFAULT_ROW,
-                                       target=target, attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"))
+                                       target=target, socket_result=False,
+                                       attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"))
 
         async def check(row):
             text = Path(row["deliverable"]).read_text(encoding="utf-8")

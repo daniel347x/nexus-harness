@@ -11,7 +11,7 @@ const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:
 const envelope=t=>({...t,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:t});
 const response=(data,status=200)=>({ok:status<400,status,text:async()=>JSON.stringify(data)});
 const row=t=>({...t,state:'ready',scopes:[{label:'main',scopeRef:t.scopeRef}]});
-const MANAGERS='/api/claude/sessions?details=0&native=0&role=Manager';
+const exactRow=executionId=>'/api/claude/sessions?details=0&native=0&executionId='+encodeURIComponent(executionId);
 
 test('host selection/reload binds session identity despite leaf replacement and transcript growth',async()=>{
   const f=pane(),old=target(),next={...old,leafRef:ref('F'),leafUuid:'22222222-2222-4222-8222-222222222222'};
@@ -74,9 +74,8 @@ test('stale generation stays blocked and one click reselects only the same ready
   f.api.state.backend='claude';f.api.state.claudeTargetHint=old;f.box.value='unsaved dictation 😀';
   f.api.state.claudeSend={target:old,uncertain:true,messageUuid:'retained-operation'};
   const calls=[];f.ctx.fetch=async url=>{calls.push(url);
-    // Recovery pages the light Manager list (the Manager list's own read), never the whole inventory.
-    if(url===MANAGERS)return response({schemaVersion:1,backend:'claude',sessions:[{...row(fresh),executionId:'cc-other',uuid:'other'}],hasMore:true,nextCursor:ref('C')});
-    if(url===MANAGERS+'&cursor='+ref('C'))return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});
+    // Recovery and the click each read the same exact row, never the Manager list.
+    if(url===exactRow(old.executionId))return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false});
     if(url.startsWith('/api/claude/target?sessionRef='))return response(envelope(fresh)); // authority, never a history page
     if(url==='/api/claude/target?targetRef='+fresh.targetRef)return response(envelope(fresh));
     throw new Error('unexpected '+url);
@@ -248,7 +247,7 @@ test('U11: the same pinned envelopes decide the same way on the desktop and the 
 });
 
 // Dan, 2026-11-28: after a pane-server restart every Refine said "host handle expired; reselect" and nothing repaired it.
-// A Refine meeting the dead handle now starts a Send's recovery (block, then rediscover through the light Manager list,
+// A Refine meeting the dead handle now starts a Send's recovery (block, then rediscover through one exact row read,
 // then rebind), says so in plain words with the text kept, and never re-runs itself.
 test('a Refine meeting its Manager\'s expired handle (pane-server restart) starts the recovery a Send starts, text kept, no retry',async()=>{
   const f=pane(),old=target(),fresh={...old,targetRef:ref('N'),sessionRef:ref('K'),scopeRef:ref('P')};
@@ -256,7 +255,7 @@ test('a Refine meeting its Manager\'s expired handle (pane-server restart) start
   let open;const gate=new Promise(r=>open=r),calls=[];
   f.ctx.fetch=async url=>{calls.push(url);
     if(url.includes('targetRef='+old.targetRef))return response({schemaVersion:1,backend:'claude',status:'stale',error:'host handle expired; reselect'},409);
-    if(url===MANAGERS){await gate;return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false,status:'complete'});}
+    if(url===exactRow(old.executionId)){await gate;return response({schemaVersion:1,backend:'claude',sessions:[row(fresh)],hasMore:false,status:'complete'});}
     if(url.startsWith('/api/claude/target?sessionRef='+fresh.sessionRef)||url==='/api/claude/target?targetRef='+fresh.targetRef)return response(authority(fresh));
     throw new Error('unexpected '+url);};
   assert.equal(await f.api.refine(),'failed');
@@ -272,8 +271,8 @@ test('a Refine meeting its Manager\'s expired handle (pane-server restart) start
   assert.equal(f.box.value,'dictated words to refine');
   // One context read and no provider call: the Refine was not retried by itself.
   assert.equal(calls.filter(u=>u.startsWith('/api/claude/context?')).length,1);assert.ok(calls.every(u=>!u.startsWith('https://')));
-  // The walk read the Manager rows alone, never the whole inventory.
-  assert.ok(calls.some(u=>u===MANAGERS));assert.ok(calls.filter(u=>u.startsWith('/api/claude/sessions')).every(u=>u===MANAGERS),calls.join('\n'));
+  // Recovery read the one exact row, never a Manager or whole-inventory walk.
+  assert.ok(calls.some(u=>u===exactRow(old.executionId)));assert.ok(calls.filter(u=>u.startsWith('/api/claude/sessions')).every(u=>u===exactRow(old.executionId)),calls.join('\n'));
 });
 test('a Claude read\'s refusal never passes for the provider rejecting the Refine key',async()=>{
   const f=pane(),t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;f.box.value='words';

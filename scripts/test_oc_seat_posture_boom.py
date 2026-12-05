@@ -73,3 +73,39 @@ def test_a_legacy_claim_stays_rung_zero_even_if_the_family_is_now_at_a_wall(read
     run = {"seats": {"gatherer": [{"agent": "quick-grok47sub-xhigh", "session": "ses_existing"}]}}
     asyncio.run(research.prepare_seats(run, ["gatherer"]))
     assert run["seatChoices"]["gatherer"] == ["quick-grok47sub-xhigh", "quick-glm54sub-max"]
+
+
+def test_deepseek_by_room_triggers_on_boom_gatherers_after_walled_rungs():
+    ladders = {
+        "boom_gatherers": {
+            "preferred": ["grok47sub-xhigh"],
+            "acceptable": ["glm54sub-max", "ds41opendesign-flash", "ds41ollama-flash",
+                           "ds41cmdcode-flash", "ds41go-flash"],
+        }
+    }
+    # Both Grok and GLM walled: open DeepSeek pools choose coldest band (cold < on line < hot), skipping walled go.
+    bands = {"grok": "wall", "glm": "wall", "opendesign": "hot", "ollama": "on line", "cmdcode": "cold", "go": "wall"}
+    assert research.seat_choices("gatherer", reading=(bands, ladders)) == [
+        "quick-ds41cmdcode-flash", "quick-ds41ollama-flash"]
+    # Equal coldest bands break ties by ladder order (ollama precedes cmdcode).
+    tie_bands = {"grok": "wall", "glm": "wall", "opendesign": "hot", "ollama": "cold", "cmdcode": "cold", "go": "wall"}
+    assert research.seat_choices("gatherer", reading=(tie_bands, ladders)) == [
+        "quick-ds41ollama-flash", "quick-ds41cmdcode-flash"]
+    # Grok open, GLM walled: rung 0 is Grok, rung 1 triggers by-room among open DeepSeek pools.
+    mixed = {"grok": "cold", "glm": "wall", "opendesign": "hot", "ollama": "on line", "cmdcode": "cold", "go": "wall"}
+    assert research.seat_choices("gatherer", reading=(mixed, ladders)) == [
+        "quick-grok47sub-xhigh", "quick-ds41cmdcode-flash"]
+
+
+def test_antigravity_neon_allowed_under_no_chinese_rule(monkeypatch):
+    import oc_view_find
+    assert "antigravity" in research.NON_CHINESE_PROVIDERS
+    assert research.non_chinese_model("antigravity/gemini-4-neon#xhigh")
+    assert research.non_chinese_model({"providerID": "antigravity", "id": "gemini-4-neon"})
+    assert research.non_chinese_agent("quick-neon-xhigh")
+    started = []
+    monkeypatch.setattr(research, "_start_one", lambda launch, **kw: started.append(launch) or "agy-00000000-1111-2222-3333-444444444444")
+    sid, launch = oc_view_find.launch_finder("quick-neon-xhigh", socket="[ap:FIND01]", title="Find",
+                                             log_path="/tmp/find.log", no_chinese=True)
+    assert sid == "agy-00000000-1111-2222-3333-444444444444"
+    assert launch["agent"] == "quick-neon-xhigh" and started[0]["model"].startswith("antigravity/")

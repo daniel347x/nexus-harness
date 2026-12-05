@@ -438,7 +438,7 @@ test('U31-P8 dead handle starts existing recovery',async()=>{
     calls.push(String(url));
     if (String(url).includes('targetRef='+old.targetRef)) return u31Response(
       {schemaVersion:1,backend:'claude',status:'stale',error:'host handle expired; reselect'},409);
-    if (url === '/api/claude/sessions?details=0&native=0&role=Manager') {
+    if (url === '/api/claude/sessions?details=0&native=0&executionId='+encodeURIComponent(old.executionId)) {
       await gate;return u31Response({schemaVersion:1,backend:'claude',status:'complete',hasMore:false,
         sessions:[{...fresh,state:'ready',scopes:[{label:'main',scopeRef:fresh.scopeRef}]}]});
     }

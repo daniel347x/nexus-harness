@@ -2337,15 +2337,17 @@ def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(l
     import sqlite3
     import subprocess
     import time
+    from oc_usage_db import EXIT_LOCKED
     commands = []
     def build(command, **kw):
         commands.append(command)
         assert "timeout" not in kw
         if failure == "twice" or failure == "collision" and len(commands) == 1:
-            return subprocess.CompletedProcess(command, 1, "", "database is locked")
+            return subprocess.CompletedProcess(command, EXIT_LOCKED, "", "database is locked")
         bad = failure == "receipt" or failure == "receipt_collision" and len(commands) == 1
-        receipt = {"since": 0, "until": time.time(), "turns": {
-            "failure": "database is locked" if failure == "receipt_collision" else "Unreadable transcript"} if bad else {}}
+        turns_err = ({"failure": "database is locked", "failure_code": "sqlite_locked"}
+                     if failure == "receipt_collision" else {"failure": "Unreadable transcript"})
+        receipt = {"since": 0, "until": time.time(), "turns": turns_err if bad else {}}
         if failure == "unreadable":
             receipt["turns"] = {"warnings": {"unreadable_sources": 1}}
         with sqlite3.connect(ledger_db) as db:

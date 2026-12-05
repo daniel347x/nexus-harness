@@ -30,7 +30,8 @@ class ManagerHost(InertHost):
     def call(self, method, **params):
         if method == 'steer':
             if not getattr(self, 'steers', True):
-                raise ValueError('unknown method')
+                from claude_headless.errors import UNKNOWN_METHOD, coded
+                raise coded(ValueError('unknown method'), UNKNOWN_METHOD)
             self.calls.append((method, params))
             if params['generation'] != self.record['generation']:
                 raise ValueError('wrong generation')

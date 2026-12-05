@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import test_universe_inventory as fixtures
-from claude_live import ClaudeFacade
+from claude_live import ClaudeFacade, HOST_INVENTORY_PAGE
 from claude_reader import ClaudeReader
 from oc_history_settings import load
 from oc_pins import SessionPins
@@ -39,47 +39,64 @@ class SidebarLoad(unittest.TestCase):
         settings = replace(load(), library_dir=str(Path(self.scratch.name) / 'library'),
                            lock_dir=str(Path(self.scratch.name) / 'locks'))
         self.universe = UniverseEvidence(settings=settings, ledger=lambda: {})
+        self.now = [fixtures.NOW]
 
     def facade(self, host):
-        return ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.scratch.name}]), host,
-            universe_state=self.universe, clock=lambda: fixtures.NOW, spawn=lambda work: None)
+        facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.scratch.name}]), host,
+            universe_state=self.universe, clock=lambda: self.now[0])
+        facade.claude_list.autostart = False
+        self.addCleanup(facade.claude_list.close)
+        return facade
+
+    def follow(self, facade, *views):
+        for view in ('week',) + views:
+            facade.claude_list.request_view(view)
+        facade.claude_list.follow()
 
     def test_inventory_reuses_one_health_reply_and_forwards_only_caption_facts(self):
         wanted = {'rows_behind_sets': 3, 'loop_lag_ms_max_60s': 2500}
         host = LoadHost([fixtures.record(1, days=1)], {'load': {
             **wanted, 'rows_behind_events': 1234, 'startup': {'bound_at': 10}, 'free_bytes': 999}})
         facade = self.facade(host)
+        self.follow(facade)
         reply = facade.sessions(storeRef=facade.store_ref)
         self.assertEqual(reply['hostLoad'], wanted)
         self.assertEqual(len(reply['sessions']), 1)
         self.assertEqual(sum(method == 'health' for method, _ in host.calls), 1)
         host.health = {'load': {'rows_behind_sets': 0, 'loop_lag_ms_max_60s': 0}}
+        self.assertEqual(facade.sessions(storeRef=facade.store_ref)['hostLoad'], wanted)
+        self.now[0] += 11
+        self.follow(facade)
         self.assertEqual(facade.sessions(storeRef=facade.store_ref)['hostLoad'], host.health['load'])
         self.assertEqual(sum(method == 'health' for method, _ in host.calls), 2)
         self.assertFalse(any(method in ('send', 'steer', 'rows', 'replay') for method, _ in host.calls))
 
-    def test_all_and_manager_inventories_observe_load_but_live_and_continuations_do_not_add_calls(self):
-        host = LoadHost([fixtures.record(n, days=1, role='Manager', live=True) for n in range(1, 105)],
+    def test_every_answer_carries_load_and_requests_do_not_add_host_calls(self):
+        host = LoadHost([fixtures.record(n, days=1, role='Manager', live=True)
+                         for n in range(1, HOST_INVENTORY_PAGE + 6)],
                         {'load': {'rows_behind_sets': 2, 'loop_lag_ms_max_60s': 0}})
         facade = self.facade(host)
+        self.follow(facade, 'all', 'live')
+        self.assertEqual(sum(method == 'health' for method, _ in host.calls), 1)
         for params in ({'view': 'all'}, {'role': 'Manager'}):
             host.calls.clear()
             first = facade.sessions(storeRef=facade.store_ref, **params)
             self.assertEqual(first['hostLoad']['rows_behind_sets'], 2)
-            self.assertEqual(sum(method == 'health' for method, _ in host.calls), 1)
+            self.assertEqual(host.calls, [])
             self.assertTrue(first['hasMore'])
             second = facade.sessions(cursor=first['nextCursor'], storeRef=facade.store_ref, **params)
-            self.assertNotIn('hostLoad', second)  # A continuation cannot clear its first page's observation.
-            self.assertEqual(sum(method == 'health' for method, _ in host.calls), 1)
+            self.assertEqual(second['hostLoad'], first['hostLoad'])
+            self.assertEqual(host.calls, [])
         host.calls.clear()
-        self.assertNotIn('hostLoad', facade.sessions(storeRef=facade.store_ref, live=True))
+        self.assertEqual(facade.sessions(storeRef=facade.store_ref, live=True)['hostLoad']['rows_behind_sets'], 2)
         self.assertEqual(sum(method == 'health' for method, _ in host.calls), 0)
 
     def test_old_missing_malformed_or_failed_health_keeps_inventory_and_no_caption(self):
         host = LoadHost([fixtures.record(1, days=1)])
-        facade = self.facade(host)
         for health, error in (({}, False), ({'load': None}, False), ({'load': []}, False), ({}, True)):
             host.health, host.health_error = health, error
+            facade = self.facade(host)
+            self.follow(facade, 'all')
             for params in ({}, {'view': 'all'}, {'role': 'Manager'}):
                 reply = facade.sessions(storeRef=facade.store_ref, **params)
                 self.assertIsNone(reply['hostLoad'])
@@ -88,6 +105,7 @@ class SidebarLoad(unittest.TestCase):
     def test_health_observation_holds_neither_control_nor_history_lane(self):
         host = LoadHost([fixtures.record(1, days=1)], {'load': {'rows_behind_sets': 2}})
         facade = self.facade(host)
+        facade.claude_list.autostart = True
         entered, release = threading.Event(), threading.Event()
         original = host.call
         def held(method, **params):
@@ -117,15 +135,17 @@ class SidebarLoad(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(replies[0]['hostLoad']['rows_behind_sets'], 2)
 
-    def test_concurrent_inventory_health_receipts_are_operation_local_not_a_shared_cache(self):
+    def test_concurrent_inventory_requests_share_one_follower_health_observation(self):
         host = LoadHost([fixtures.record(1, days=1)])
         facade = self.facade(host)
-        barrier, original = threading.Barrier(2), host.call
+        facade.claude_list.autostart = True
+        entered, release, original = threading.Event(), threading.Event(), host.call
         def observed(method, **params):
             reply = original(method, **params)
             if method == 'health':
-                barrier.wait(timeout=3)
-                reply['load'] = {'rows_behind_sets': int(threading.current_thread().name),
+                entered.set()
+                self.assertTrue(release.wait(3))
+                reply['load'] = {'rows_behind_sets': 7,
                                  'loop_lag_ms_max_60s': 0}
             return reply
         host.call = observed
@@ -138,11 +158,15 @@ class SidebarLoad(unittest.TestCase):
         threads = [threading.Thread(target=inventory, name=name) for name in ('2', '7')]
         for thread in threads:
             thread.start()
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(sum(method == 'health' for method, _ in host.calls), 1)
+        release.set()
         for thread in threads:
             thread.join(4)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(errors, [])
-        self.assertEqual({name: value['rows_behind_sets'] for name, value in replies.items()}, {'2': 2, '7': 7})
+        self.assertEqual({name: value['rows_behind_sets'] for name, value in replies.items()}, {'2': 7, '7': 7})
+        self.assertEqual(sum(method == 'health' for method, _ in host.calls), 1)
 
 
 if __name__ == '__main__':

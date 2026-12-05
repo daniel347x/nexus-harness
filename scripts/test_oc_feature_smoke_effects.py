@@ -120,16 +120,12 @@ def test_real_returned_allocation_survives_late_owner_failures(tmp_path, monkeyp
         if args[0] != "fork" or args[args.index("--socket") + 1] != SOCKETS[target]:
             return original(argv, timeout)
         world.calls.append(list(args))
-        out = io.StringIO()
-        a = SimpleNamespace(base=world.base_id, socket=SOCKETS[target], model=None, parent_seat=None,
-                            force=False, target=None, title=None, no_wait=True, timeout=60,
-                            variant="high" if late == "switch" else None)
-        with redirect_stdout(out):
-            try:
-                oc_seat.cmd_fork(a)
-            except SystemExit as e:
-                return 1, out.getvalue(), str(e)
-        pytest.fail("the selected late native owner must fail")
+        out, err = io.StringIO(), io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = oc_seat.main(list(args))
+        assert rc != 0, "the selected late native owner must fail"
+        return rc, out.getvalue(), err.getvalue()
 
     monkeypatch.setattr(smoke.Smoke, "_transport", transport)
     assert engine.run() == 2
@@ -139,8 +135,7 @@ def test_real_returned_allocation_survives_late_owner_failures(tmp_path, monkeyp
     assert not engine.cleanup["unresolved"]
     assert prompts == ([allocations[0]] if late == "send" else [])
     assert not any(args[0] == "wait" and args[1] == allocations[0] for args in world.calls)
-    if late == "retag":
-        assert "re-tag" in engine.sessions[target]["how"]
+    assert "late failure" in engine.sessions[target]["how"]
 
 
 @pytest.mark.parametrize("phase,mode", [

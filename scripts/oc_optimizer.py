@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_optimizer.py — the wall-clock optimizer's scripts: the digest, and the pass's start, end, skip and status.
 
-    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]
+    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]
     bash …/oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 3h|none [--why-file F]
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
     bash …/oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F
@@ -9,16 +9,20 @@
     bash …/oc.sh optimizer digest "[ap:ROOT]" [--since 2026-12-03T16:45Z] [--until 2026-12-04T13:40Z] [--json] [--out DIR]
     bash …/oc.sh optimizer sweep [--dry-run] · fleet [--dry-run] · install [--dry-run]
 
-The wall-clock optimizer (design [ap:G6ZET3]; manual [ap:3XGMY1]) is a frontier seat the Conductor starts every few
-hours to find any way the program could finish sooner. `start` is the one command: it refuses while a pass runs (exit
-2), builds the digest, picks the seat from the `wallclock_optimizers` ladder (exit 3 when no rung is open), writes the
-socket and its prompt, starts the seat --no-wait and prints the background wait. The pass ends with `done`, which says
-when the next is due; `skip` is the Conductor's recorded exception; `release` is the operator's word that a pass which
-cannot settle holds its slot no longer (a native pass the host shows never ran is released without it); `status` says
-what is due where. `sweep` is the oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the
-Manager's or the Desk's word): it reminds an overdue program's Conductor, tells the inbox after two unanswered
-reminders, and starts `fleet`, the once-over across programs, every six hours while two or more programs run. It starts
-nothing inside a program.
+The wall-clock optimizer (design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]) is a frontier seat the Conductor starts
+in two modes: `clock` (default, every few hours to find any way the program could finish sooner) and `tower` (control
+tower outside the program clearing mapped-source specifications at takeoff and landing). `start` is the one command: in
+clock mode it refuses while a pass runs (exit 2), builds the digest, picks the seat from the `wallclock_optimizers`
+ladder (exit 3 when no rung is open), writes the socket and its prompt, starts the seat --no-wait and prints the
+background wait. With `--mode tower` it uses the same frontier ladder and `--row ANALYST.wallclock` support stamp,
+builds no digest, writes a Tower takeoff/landing prompt, leaves clock-mode pass state (`last_start`, `last_done`, `skip`,
+`reminders`) and the hot list untouched, and never calls `done` (recorded under `tower_history` so `pass_timing` keeps
+clock cadence isolated). Clock passes end with `done`, which says when the next is due; `skip` is the Conductor's
+recorded exception; `release` is the operator's word that a pass which cannot settle holds its slot no longer (a native
+pass the host shows never ran is released without it); `status` says what is due where. `sweep` is the
+oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the Manager's or the Desk's word): it reminds
+an overdue program's Conductor, tells the inbox after two unanswered reminders, and starts `fleet`, the once-over across
+programs, every six hours while two or more programs run. It starts nothing inside a program.
 
 The digest (§3) is where a program's hours went, in one file, built by script so the frontier pass reads instead of
 gathers: the critical path (when no primary worker was working, and what else ran then), per-session time with the
@@ -360,6 +364,7 @@ LADDER = "wallclock_optimizers"       # the seat ladders page's ladder for this 
 DEFAULT_LADDER = {"preferred": ["sol61-xhigh", "opus55-xhigh"], "acceptable": ["sol61-max", "opus55-max"],
                   "last_resort": []}  # design §4, used only when the page has no such ladder
 TIERS = ("preferred", "acceptable", "last_resort")
+MODES = ("clock", "tower")
 MANUAL = "[ap:3XGMY1]"
 FIRST_PASS_AFTER_S = 2 * 3600         # a program's first pass is due once it has run this long
 NO_DONE_NEXT_S = 2 * 3600             # a pass that ended without `done` (its seat died): the next is due this long after
@@ -589,7 +594,7 @@ def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
 #   id=oc-optimizer@pass_timing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Share pass timing between status and the doorbell: a busy or waiting session or an unreleased native socket keeps the current pass, unless that pass is released (the host shows it never ran, or the operator's release record in the state file names it); finished records never become due. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence. Carries the newest finished pass's hot list even when a newer start never finished.,
+#   comment=Share pass timing between status and the doorbell: a busy or waiting session or an unreleased native socket keeps the current pass, unless that pass is released (the host shows it never ran, or the operator's release record in the state file names it); finished records never become due. Excludes recorded Tower-mode sessions (tower_history) so Tower passes never block or reset clock cadence. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence. Carries the newest finished pass's hot list even when a newer start never finished.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
     """→ {state, due_at, last, why, running, released, hot_list}: state is running · finished · skipped · none · due ·
@@ -598,7 +603,8 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
     shows never ran ({session, by: host, why}; native_pass) or one the operator released ({session, by: operator, at,
     why, read}; cmd_release). `hot_list`: the newest finished pass's ({handle, done_at, session}), kept when a newer
     start never finished."""
-    passes = facts.get("passes") or []
+    tower = {s.get("session") for s in (st.get("tower_history") or []) if isinstance(s, dict) and s.get("session")}
+    passes = [p for p in (facts.get("passes") or []) if p.get("sid") not in tower]
     releases = st.get("releases") if isinstance(st.get("releases"), dict) else {}
     released = []
     for p in passes:
@@ -778,14 +784,48 @@ def _title(name: str) -> str:
     return re.sub(r"^\s*(?:⚡\s*QUICK PROGRAM|PROGRAM)\s*·\s*", "", text).strip()
 
 
-def socket_title(since: float, agent: str) -> str:
-    """The pass's socket title (design §9): ⚡ QUICK · WALL-CLOCK OPTIMIZER · since ‹HH:MM› UTC · ‹agent›."""
-    return f"⚡ QUICK · WALL-CLOCK OPTIMIZER · since {time.strftime('%H:%M', time.gmtime(since))} UTC · {agent}"
+def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
+    """The pass's socket title: clock mode (design §9) or Tower mode (design [ap:MYMMK5] §4)."""
+    stamp = time.strftime("%H:%M", time.gmtime(since))
+    if mode == "tower":
+        return f"⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · {stamp} UTC · {agent}"
+    return f"⚡ QUICK · WALL-CLOCK OPTIMIZER · since {stamp} UTC · {agent}"
 
 
-def compose_prompt(*, program: str, records: dict, since: float | None, until: float, digest_path: str,
-                   previous: dict | None, blocks: list, line_error: str | None, closed, note: str | None) -> str:
-    """The pass's socket note: the prompt template of the Conductor-side draft [ap:65EZ1F] §7, filled in."""
+def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
+                   digest_path: str | None = None, previous: dict | None = None, blocks: list,
+                   line_error: str | None, closed, note: str | None, mode: str = "clock") -> str:
+    """The pass's socket note: clock mode ([ap:65EZ1F] §7 + specific doubts) or Tower mode ([ap:MYMMK5] §4)."""
+    plan = records.get("plan")
+    plan_line = (f"the job {plan}" if records.get("quick") else f"ConductorState {plan}") if plan else "none recorded"
+    maps = ", ".join(records.get("maps") or []) or (f"see the StageConfiguration {records['stage']}"
+                                                     if records.get("stage") else "none recorded")
+    newest = next(((where, b) for where, b in reversed(blocks) if isinstance(b, dict)), None)
+    if newest:
+        line = " ".join(str(newest[1].get("last_line") or json.dumps(newest[1], ensure_ascii=False)).split())[:300]
+        alloc = f"{line} (from {newest[0]})"
+    else:
+        alloc = f"none recorded{f' (unreadable: {line_error})' if line_error else ''}"
+    alloc += f" · closed: {', '.join(sorted(closed)) or 'none'}"
+    title = _title(records.get("name") or "")
+    note_text = note.strip() if note and note.strip() else "nothing"
+    if mode == "tower":
+        return "\n".join([
+            "session_role: WALLCLOCK_OPTIMIZER",
+            (f"You are this program's wall-clock optimizer in **Tower mode** (takeoff and landing). Read your manual first: {MANUAL} (§6). "
+             "You sit outside the program as a control tower: not an audit, no code or specification edits, and no design proposals of your own. "
+             "Grill the specification author in `grill-me` frontier rounds using `CODEBASE-DESIGN.md` vocabulary (the deletion test first at landing), "
+             "and write your clearance ruling (`cleared` or `not cleared`, with unanswered questions and any curation pass ordered or started) in `## Result` of this socket."),
+            "",
+            f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
+            f"Plan: {plan_line}",
+            f"Project Maps: {maps}",
+            f"Allocator line: {alloc}",
+            f"From the Conductor: {note_text}",
+            "",
+            f"Run every oc_* command as bash {HERE / 'oc.sh'} ‹name›.",
+            "End with your clearance ruling (`cleared` or `not cleared`) in `## Result` of this socket; never overwrite the clock-mode `🏎️ Wall-clock hot list` and never call `oc.sh optimizer done`.",
+        ]) + "\n"
     hot = records.get("hot_list")
     home = (f"📁 Working notes {records['working']['uuid'][:8]}" if records.get("working") else "the root " + program)
     if hot and hot.get("older"):
@@ -797,24 +837,14 @@ def compose_prompt(*, program: str, records: dict, since: float | None, until: f
         hot_line = f"none yet (create `🏎️ Wall-clock hot list` beneath {home})"
     prev = (f"{previous.get('session') or '—'}, ended {_iso(previous.get('ended')) or 'without done'}"
             if previous else "none")
-    plan = records.get("plan")
-    plan_line = (f"the job {plan}" if records.get("quick") else f"ConductorState {plan}") if plan else "none recorded"
-    maps = ", ".join(records.get("maps") or []) or (f"see the StageConfiguration {records['stage']}"
-                                                     if records.get("stage") else "none recorded")
     tests = records.get("tests") or {}
     tests_line = (" · ".join(f"{k} {tests[k]}" for k in ("protocol", "cadence", "run_from") if tests.get(k))
                   or "none recorded")
-    newest = next(((where, b) for where, b in reversed(blocks) if isinstance(b, dict)), None)
-    if newest:
-        line = " ".join(str(newest[1].get("last_line") or json.dumps(newest[1], ensure_ascii=False)).split())[:300]
-        alloc = f"{line} (from {newest[0]})"
-    else:
-        alloc = f"none recorded{f' (unreadable: {line_error})' if line_error else ''}"
-    alloc += f" · closed: {', '.join(sorted(closed)) or 'none'}"
-    title = _title(records.get("name") or "")
     return "\n".join([
         "session_role: WALLCLOCK_OPTIMIZER",
-        f"You are this program's wall-clock optimizer. Read your manual first: {MANUAL}. It is your whole job: accept no rule as fixed, and your Act-now items are rulings.",
+        (f"You are this program's wall-clock optimizer (clock mode). Read your manual first: {MANUAL}. "
+         "Press its specific doubts against Dan's L1/L2 words in the memory, weigh every non-L1/L2 rule by level "
+         "(ordering ruled-out records deleted from Workflowy), and write your Act-now items as rulings."),
         "",
         f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
         f"Window: since {_iso(since) or 'the first worker'} (the last pass, or the first worker's start) until {_iso(until)}",
@@ -825,7 +855,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None, until: f
         f"Project Maps (the test must-read is there; their standing rules, like every rule an agent set, are yours to question: manual §0): {maps}",
         f"Tests: {tests_line}",
         f"Allocator line: {alloc}",
-        f"From the Conductor: {note.strip() if note and note.strip() else 'nothing'}",
+        f"From the Conductor: {note_text}",
         "",
         f"Run every oc_* command as bash {HERE / 'oc.sh'} ‹name›.",
         f"End with: oc.sh optimizer done \"{program}\" --hot-list \"{hot['handle'] if hot else '[ap:H]'}\" "
@@ -851,20 +881,21 @@ def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> 
 
 
 def seat_command(agent: str, socket: str, program: str | None) -> list[str]:
-    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait, with --program for a
+    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait --json, with --program for a
     program's pass and without it for the once-over, which belongs to no program."""
     return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
-            *(["--program", program] if program else []), "--row", ROW, "--no-wait"]
+            *(["--program", program] if program else []), "--row", ROW, "--no-wait", "--json"]
 
 
 def start_seat(agent: str, socket: str, program: str | None) -> tuple[str | None, str, int]:
-    """oc_seat.sh quick … --row ANALYST.wallclock --no-wait → (its session id, its output, its exit code)."""
+    """oc_seat.sh quick … --row ANALYST.wallclock --no-wait --json → (its session id, its output, its exit code)."""
+    from oc_receipt import split_receipt
     done = subprocess.run(seat_command(agent, socket, program), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=SEAT_START_S)
-    out = (done.stdout or "") + (done.stderr or "")
-    launch = next((line for line in out.splitlines() if line.lstrip().startswith("🚀")), "")
-    found = SID.search(launch) or SID.search(out)
-    return (found[1] if found else None), out, done.returncode
+    display, receipt = split_receipt(done.stdout or "")
+    out = display + (done.stderr or "")
+    session = receipt.get("session") if isinstance(receipt, dict) else None
+    return (session if isinstance(session, str) and session else None), out, done.returncode
 
 
 def wait_line(sid: str) -> str:
@@ -881,17 +912,24 @@ def _read_text(path: str | None) -> str | None:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]: the Conductor's one command for a wall-clock optimizer pass. Refuses while a pass runs (exit 2, naming it); reads the root, Working notes, hot list and StageConfiguration tests; picks the seat (choose_seat over the wallclock_optimizers ladder, the posture's bands and the program's closed families; exit 3 when no rung is open); builds the digest since the last pass; writes the socket ⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · agent (#prog-recon, beneath Working notes or the root) with its prompt; starts oc_seat.sh quick --row ANALYST.wallclock --no-wait; records the start; prints the socket, session and background wait. --dry-run reads only.,
+#   comment=oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]: the Conductor's one command for a wall-clock optimizer pass (clock mode, default) or a Tower takeoff/landing clearance seat (--mode tower). Clock mode refuses while a clock pass runs (exit 2, naming it), builds the digest since the last pass, writes ⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · agent (#prog-recon), and records last_start/history while clearing skip/reminders. Tower mode uses the same frontier ladder (choose_seat; exit 3 when no rung is open) and --row ANALYST.wallclock support stamp, builds no digest, writes ⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · agent (#prog-recon), and records only tower_history so clock cadence and hot-list state stay untouched. --dry-run reads only.,
 # ]
-def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False) -> int:
+def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False,
+              mode: str = "clock") -> int:
+    if mode not in MODES:
+        print(f"❌ --mode {mode!r}: choose clock or tower")
+        return 2
+    tower = mode == "tower"
     now = _now()
     st = load_state(program)
-    facts = program_facts(program, known=pass_sessions(st))
-    timing = pass_timing(st, facts, now)
-    if timing["state"] == "running":
-        print(f"⛔ a wall-clock optimizer pass already runs in {program}: {timing['running']} "
-              f"(collect it: {wait_line(timing['running'])}). Nothing started.")
-        return 2
+    facts, timing = None, None
+    if not tower:
+        facts = program_facts(program, known=pass_sessions(st))
+        timing = pass_timing(st, facts, now)
+        if timing["state"] == "running":
+            print(f"⛔ a wall-clock optimizer pass already runs in {program}: {timing['running']} "
+                  f"(collect it: {wait_line(timing['running'])}). Nothing started.")
+            return 2
     try:
         records = program_records(program)
     except Exception as e:  # noqa: BLE001
@@ -908,9 +946,13 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         passed = []
     else:
         seat, passed = choose_seat(ladders, bands, closure.families, call_families())
-    print(f"🏎️ Wall-clock optimizer · {program} · {'quick' if records['quick'] else 'full'} · "
-          f"{_title(records['name'])[:90]}")
-    print(f"   last pass: {timing['last'] and timing['last'].get('session') or 'none'} · {timing['why']}")
+    if tower:
+        print(f"🗼 The Tower · wall-clock optimizer · {program} · {'quick' if records['quick'] else 'full'} · "
+              f"{_title(records['name'])[:90]}")
+    else:
+        print(f"🏎️ Wall-clock optimizer · {program} · {'quick' if records['quick'] else 'full'} · "
+              f"{_title(records['name'])[:90]}")
+        print(f"   last pass: {timing['last'] and timing['last'].get('session') or 'none'} · {timing['why']}")
     print(f"   posture {at or 'unreadable' + (f' ({band_error})' if band_error else '')} · ladder "
           f"{LADDER} from {source if ladder_rungs(ladders)[1] else 'the built-in default'} · closed: "
           f"{', '.join(sorted(closure.families)) or 'none'}"
@@ -922,19 +964,26 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         return 3
     print(f"   seat: {seat['agent']} ({seat['tier']}" + (f", {seat['family']} {seat['band']}" if seat.get('family') else "")
           + ")" + (f" · passed over: {'; '.join(passed)}" if passed else ""))
-    previous = timing["last"]
-    since = (previous or {}).get("started")
     parent = records["working"]["uuid"] if records.get("working") else program
-    if dry_run:
-        core = re.sub(r"[^0-9A-Za-z]", "", program.replace("[ap:", ""))
-        digest_path, window_since = f"{STATE}/{core}/‹stamp›/digest.md", since or facts.get("first_started")
+    digest_path, window_since = None, None
+    if tower:
+        title = socket_title(now, seat["agent"], mode="tower")
+        prompt = compose_prompt(program=program, records=records, blocks=blocks, line_error=line_error,
+                                closed=closure.families, note=note, mode="tower")
     else:
-        path, d = digest(program, int(since * 1000) if since else None)
-        digest_path, window_since = str(path), (d["window"]["since"] or 0) / 1000 or since
-        print(f"   digest: {digest_path}")
-    title = socket_title(window_since or now, seat["agent"])
-    prompt = compose_prompt(program=program, records=records, since=window_since, until=now, digest_path=digest_path,
-                            previous=previous, blocks=blocks, line_error=line_error, closed=closure.families, note=note)
+        previous = timing["last"]
+        since = (previous or {}).get("started")
+        if dry_run:
+            core = re.sub(r"[^0-9A-Za-z]", "", program.replace("[ap:", ""))
+            digest_path, window_since = f"{STATE}/{core}/‹stamp›/digest.md", since or facts.get("first_started")
+        else:
+            path, d = digest(program, int(since * 1000) if since else None)
+            digest_path, window_since = str(path), (d["window"]["since"] or 0) / 1000 or since
+            print(f"   digest: {digest_path}")
+        title = socket_title(window_since or now, seat["agent"])
+        prompt = compose_prompt(program=program, records=records, since=window_since, until=now,
+                                digest_path=digest_path, previous=previous, blocks=blocks, line_error=line_error,
+                                closed=closure.families, note=note)
     if dry_run:
         print(f"   socket (not written): {title} #prog-recon beneath {parent}")
         print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
@@ -957,6 +1006,17 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"❌ the seat did not start (exit {code}); the socket {socket} is written. Start it by hand:\n   "
               + " ".join(seat_command(seat["agent"], socket, program)) + f"\n{tail}")
         return 1
+    if tower:
+        entry = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"]}
+        st["tower_history"] = ([entry] + list(st.get("tower_history") or []))[:20]
+        save_state(program, st)
+        print(f"🚀 Tower started: {sid} · {seat['agent']} · socket {socket}")
+        print(f"🛎️ Collect it beside your wait, in the background (Claude Code Bash run_in_background: true; OpenCode "
+              f"background: true); exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+        print(f"   Record it as support (quick_state.support, or ConductorState in_flight): the Tower · "
+              f"{socket} · {sid}. Its Result carries its takeoff/landing clearance ruling (cleared or not cleared); "
+              "it leaves the clock-mode hot list and `oc.sh optimizer done` untouched.")
+        return 0
     st["last_start"] = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"], "digest": digest_path,
                         "since": window_since}
     st["history"] = ([st["last_start"]] + list(st.get("history") or []))[:20]
@@ -1684,9 +1744,12 @@ def _since_default(program: str) -> int | None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh optimizer", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="verb", required=True)
-    s = sub.add_parser("start", help="start a wall-clock optimizer pass: digest, seat, socket, --no-wait start, "
-                                     "and the background wait to collect it (exit 2 a pass runs, 3 no rung open)")
+    s = sub.add_parser("start", help="start a wall-clock optimizer pass (clock mode, default: digest, seat, socket, "
+                                     "--no-wait start; exit 2 a pass runs, 3 no rung open) or a Tower takeoff/landing "
+                                     "clearance seat (--mode tower: no digest, leaves clock state untouched)")
     s.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
+    s.add_argument("--mode", choices=MODES, default="clock",
+                   help="clock (default: wall-clock pass with digest and hot list) or tower (specification takeoff/landing clearance, no digest or hot list)")
     s.add_argument("--note-file", help="what only the Conductor knows (what comes next, a suspicion), passed verbatim "
                                        "into the prompt; - reads stdin")
     s.add_argument("--agent", help="another frontier seat (a quick-* agent), as a StageConfiguration "
@@ -1733,7 +1796,8 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.verb == "start":
-        return cmd_start(_handle(args.program), agent=args.agent, note=_read_text(args.note_file), dry_run=args.dry_run)
+        return cmd_start(_handle(args.program), agent=args.agent, note=_read_text(args.note_file),
+                         dry_run=args.dry_run, mode=args.mode)
     if args.verb == "done":
         return cmd_done(_handle(args.program), args.hot_list, args.next, _read_text(args.why_file))
     if args.verb == "skip":

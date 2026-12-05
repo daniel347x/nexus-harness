@@ -12,7 +12,7 @@ import math
 import time
 from datetime import datetime, timedelta, timezone
 
-from allocator_providers import load_provider_data
+from allocator_providers import load_provider_data, window_conversion_spec
 
 
 def number(value):
@@ -76,19 +76,13 @@ def _reserve_shares(accounts, total, weights, selected):
 
 def _conversion(account, raw, data):
     provider, aid = account.get("provider"), account["id"]
-    if provider == "kimi" and raw.get("kind") == "rolling_5h":
-        parent = next((w for w in account.get("windows") or []
-                       if w.get("kind") == "monthly" and w.get("scope", "account") == "account"), None)
-        spec = data.get("conversions", {}).get("kimi", {})
-        ratio = number(spec.get("five_hour_to_monthly"))
-    elif provider == "claude" and raw.get("scope") == "model" and "fable" in str(raw.get("model")).lower():
-        parent = next((w for w in account.get("windows") or []
-                       if w.get("kind") == "weekly" and w.get("scope", "account") == "account"), None)
-        spec = data.get("conversions", {}).get("claude", {})
-        ratio = number(spec.get("fable_to_weekly"))
-    else:
+    resolved = window_conversion_spec(provider, raw, data)
+    if resolved is None:
         return None
-    if not parent or not ratio or ratio <= 0:
+    parent_kind, spec, ratio = resolved
+    parent = next((w for w in account.get("windows") or []
+                   if w.get("kind") == parent_kind and w.get("scope", "account") == "account"), None)
+    if not parent:
         return None
     return {"parent": f"{aid}/{parent['id']}", "ratio": ratio,
             "direction": "window_points_per_parent_point", "basis": spec.get("basis", "estimate"),

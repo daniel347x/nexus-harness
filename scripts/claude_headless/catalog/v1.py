@@ -367,7 +367,8 @@ def list_v1(db, params, **context):
                     or card(db, after) is None or card(db, upper) is None):
                 raise ValueError
         except (ValueError, TypeError, AttributeError, UnicodeError) as error:
-            raise ValueError('invalid or stale list cursor') from error
+            from ..errors import INVALID_LIST_CURSOR, coded
+            raise coded(ValueError('invalid or stale list cursor'), INVALID_LIST_CURSOR) from error
     selection = Selection(params, selection_now)
     limit = params.get('limit', 100)
     if type(limit) is not int or limit < 1:
@@ -418,7 +419,8 @@ def state_v1(db, params, **context):
     sid = native_id(params['execution_id'])
     found = stored_record(db, sid)
     if found is None:
-        raise ValueError('unknown exact execution ID')
+        from ..errors import EXECUTION_NOT_FOUND, coded
+        raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
     entry = card(db, sid) or {'resident': 0, 'attention': None}
     row = render(context, entry, found[1])
     row['last_synthetic_result'] = last_background_result(db, row['native_uuid'])

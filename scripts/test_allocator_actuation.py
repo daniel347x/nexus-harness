@@ -387,17 +387,20 @@ def test_unreadable_running_envelope_never_claims_zero_lines(monkeypatch, stdout
      "registry row to reserve (node.edit on the root note):\n- number: 2\n"
      "ignition (fixed sentence):\n  Read the Conductor page.\n"
      "title: '[ap:MDQ6N8]-002'\nnote edit: append after the sessions block\n"
-     "DRY RUN — nothing written to Workflowy, no session created, nothing sent.", "", 0, "dry run"),
-    ("❌ registry row -001 session ses_live is still BUSY\n",
+     "DRY RUN — nothing written to Workflowy, no session created, nothing sent.\n"
+     '{"receipt":1,"outcome":"dry_run","session":null,"socket":null,"agent":"conductor","root":"[ap:MDQ6N8]","row":2,"allocation":null,"ignited":false,"bound":false,"predecessor":null,"report":null,"tools":null,"checks_failed":null,"error":null}',
+     "", 0, "dry run"),
+    ("❌ registry row -001 session ses_live is still BUSY\n"
+     '{"receipt":1,"outcome":"failed","session":null,"socket":null,"agent":"conductor","root":"[ap:MDQ6N8]","row":null,"allocation":null,"ignited":false,"bound":false,"predecessor":null,"report":null,"tools":null,"checks_failed":null,"error":{"code":"busy","message":"busy"}}',
      "no second active conductor while the first may still be running — nothing written", 1, "refused"),
     ("", "one of --seeded | --resume | --self-resume is required", 1, "refused"),
-    ("unrecognized output", "", 0, "unknown"),
+    ("DRY RUN — prose without receipt must not decide dry run", "", 0, "unknown"),
 ])
 def test_start_is_always_the_launchers_literal_dry_run(monkeypatch, stdout, stderr, code, state):
     a = module()
     calls = stub(monkeypatch, a, stdout, stderr, code)
     result = a.dry_run_start(PROGRAM)
-    assert calls[0][0] == ["bash", "scripts/oc.sh", "launch", PROGRAM, "--dry-run"]
+    assert calls[0][0] == ["bash", "scripts/oc.sh", "launch", PROGRAM, "--dry-run", "--json"]
     assert len(calls) == 1
     assert result["state"] == state
     assert result["stdout"] == stdout and result["stderr"] == stderr

@@ -76,6 +76,7 @@ from . import catalog
 from . import host as _host  # host.py imports this module; Host is read at run time, never at import
 from .catalog.cards import Cards
 from .store import Store
+from .errors import OPERATION_FAILED, failure_envelope
 from .wire import write_packet
 
 # The verb table, fixed by §6. Everything else (every verb that changes anything, health, context_status and
@@ -148,13 +149,15 @@ PAGE_FIELDS = ('accepted', 'to_reader', 'to_core', 'held', 'refused_not_running'
 PAGE_BYTES = 4096
 _PAGE_AT = {field: 8 * index for index, field in enumerate(PAGE_FIELDS)}
 
-ONE_REQUEST ={'ok': False, 'error': 'ValueError', 'message': 'one request per connection'}
-OVERSIZE = {'ok': False, 'error': 'oversize_response', 'message': 'response exceeds 64 MiB; read raw records in slices'}
+ONE_REQUEST = {'ok': False, 'error': 'ValueError', 'message': 'one request per connection', 'code': OPERATION_FAILED}
+OVERSIZE = {'ok': False, 'error': 'oversize_response', 'message': 'response exceeds 64 MiB; read raw records in slices',
+            'code': OPERATION_FAILED}
 
 
 def unavailable(message):
-    """The refusal a required client retries and an observer reports as a host gap. Its message never says "cursor"
-    or "gap": the unchanged Manager App turns those words into its 409 gap."""
+    """The refusal a required client retries and an observer reports as a host gap. Keeps its exact 3-key
+    wire shape (Contract C §1, amended [ap:S1WYLR]) so old readers and key-set checks keep working while
+    new decoders map it to code ``reader_unavailable``. Its message never says "cursor" or "gap"."""
     return {'ok': False, 'error': 'ReaderUnavailable', 'message': message}
 
 
@@ -163,11 +166,9 @@ class StatementCut(RuntimeError):
 
 
 def envelope(error):
-    """The core's error reply, exactly as ``Host.connection`` builds it: the exception's type name, its text only for a
-    ValueError or RuntimeError."""
-    return {'ok': False, 'error': type(error).__name__,
-            'message': str(error) if isinstance(error, (ValueError, RuntimeError))
-            else 'infrastructure failure; inspect state/private records'}
+    """The core's error reply, exactly as ``Host.connection`` builds it (Contract C §1, [ap:S1WYLR]):
+    legacy exception type name and public message plus semantic ``code`` and optional ``extra``."""
+    return failure_envelope(error)
 
 
 class _Collect:
@@ -2200,7 +2201,8 @@ class _Reader:
             except OSError:
                 conn.peer = None
         if method not in READER_VERBS:
-            self._send(conn, reply_bytes({'ok': False, 'error': 'ValueError', 'message': 'not a Reader verb'}))
+            self._send(conn, reply_bytes({'ok': False, 'error': 'ValueError', 'message': 'not a Reader verb',
+                                          'code': OPERATION_FAILED}))
             return
         jobs = self._jobs_for(conn)
         if jobs is self.bulk_jobs:

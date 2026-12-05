@@ -15,8 +15,8 @@ import uuid as uuid_module
 from typing import Protocol
 
 from .lexical import (BODY_LIMIT, SOURCE_LIMIT, SLASH_COMMAND, ReaderError, call_facts,
-                      digest, parse_record, preview_data, projection, result_projection,
-                      scalar, thinking_projection, unwrap_paste)
+                      digest, parse_record, permitted_prose, preview_data, projection,
+                      result_projection, scalar, thinking_projection, unwrap_paste)
 
 
 BLOCK_INDEX_LIMIT = 100_000
@@ -592,11 +592,8 @@ def scope_for(fields):
 
 
 def permitted(text, user=False):
-    # A message of Dan's that starts with a path (`/mnt/e/…`) or `!` is prose; only a
-    # slash-command-shaped first word (`/compact`) is a command, not conversation.
-    value = text.lstrip()
-    return not value.startswith(('<command-', '<local-command-', '<system-reminder>',
-                                 '<bash-input>', '<bash-stdout>')) and not (user and SLASH_COMMAND.match(value))
+    """Delegate to the one shared Claude transcript prose filter in lexical.permitted_prose."""
+    return permitted_prose(text, user=user)
 
 
 def frame_prose(fields, content, row):

@@ -24,6 +24,45 @@ def unwrap_paste(text):
 # A user message that is a slash command (`/compact`, `/model opus`), never a path like `/mnt/e/…`.
 SLASH_COMMAND = re.compile(r"/[A-Za-z][A-Za-z0-9_:.-]*(?=\s|$)")
 
+# Claude Code's text-only transcript scaffolding wrappers (emitted inside non-isMeta user records,
+# e.g. tool-result turns with trailing <system-reminder> or TUI slash/bash echoes). One reader for
+# rows.py, claude_reader.py and oc_history.py.
+CLAUDE_WRAPPER_PREFIXES = (
+    "<command-",
+    "<local-command-",
+    "<system-reminder>",
+    "<bash-input>",
+    "<bash-stdout>",
+)
+CLAUDE_INTERRUPT_MARKER = "[Request interrupted by user]"
+
+
+def is_system_reminder(text: str) -> bool:
+    """True when a Claude transcript text block is a text-only <system-reminder> wrapper."""
+    return isinstance(text, str) and text.lstrip().startswith("<system-reminder>")
+
+
+def permitted_prose(text: str, user: bool = False) -> bool:
+    """True when a Claude transcript text block is genuine prose rather than a text-only wrapper or slash command."""
+    if not isinstance(text, str):
+        raise ValueError("invalid text block")
+    value = text.lstrip()
+    return not value.startswith(CLAUDE_WRAPPER_PREFIXES) and not (user and SLASH_COMMAND.match(value))
+
+
+def claude_user_origin(record: dict, text: str) -> str | None:
+    """Typed turnOrigin/origin.kind first, else the one text-only interrupt marker fallback."""
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    turn_origin = record.get("turnOrigin")
+    origin_kind = origin.get("kind")
+    if turn_origin == "task_notification" or origin_kind == "task-notification":
+        return "task-notification"
+    if turn_origin == "interrupt" or origin_kind == "interrupt":
+        return "interrupt"
+    if isinstance(text, str) and CLAUDE_INTERRUPT_MARKER in text:
+        return "interrupt"
+    return None
+
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}\Z")
 EFFORT_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 
@@ -46,9 +85,10 @@ def call_facts(model, effort, per_turn, api_error=False):
 
 
 class ReaderError(Exception):
-    def __init__(self, code, status, message):
+    def __init__(self, code, status, message, *, error=None):
         super().__init__(message)
         self.code, self.status = code, status
+        self.error = error
 
 
 def digest(data):

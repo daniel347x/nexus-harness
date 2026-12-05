@@ -124,6 +124,8 @@ class SimDaemon:
             return json.dumps(self.delete(params))
         if verb == "archives.list":
             names = sorted(p.name for p in self.library.glob("*.json"))
+            if (params or {}).get("detail") == "full":
+                return json.dumps({"success": True, "files": [{"file": n, "state": "dormant"} for n in names]})
             return "📦 Archive folder\n" + "\n".join(f"{n} · dormant · dormant · name: x" for n in names)
         raise AssertionError(verb)
 

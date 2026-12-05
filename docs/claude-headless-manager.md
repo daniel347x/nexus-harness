@@ -1003,6 +1003,15 @@ preflight and connect waiting do not consume it, and reconnect retains its sixty
 response observer. Losing an HTTP response only starts receipt observation, never another
 Send or cancellation of native work.
 
+The App's Claude lists are snapshot reads, not host polls: one follower follows `changes`,
+builds changed rows once and serves each tab's `since` token from its own change log.
+During a warm host restart, it serves the last list with `host.state: not-answering`, then
+`filling`, and diffs the refill without invalidating tab tokens. `host.rowsAsOf` is the last
+complete follow; `stalled` means the App's reader is behind, not that the host is down.
+Only the first fill waits for rows, Managers before the week. Exact `executionId` or `uuid`
+lookups replace whole-list searches. Visible turn details retain `/api/claude/turns`; host
+list replies do not read transcripts, even with `details=1`. Protocol: [ap:FVLKUJ].
+
 An existing host connection refreshes its capability health after an observed gap. Paged
 list cursors belong to one host incarnation: a stale continuation restarts the same
 read-only selection once, discarding the old prefix. Event and receipt cursors remain

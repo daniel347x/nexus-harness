@@ -720,7 +720,7 @@ its typed end and size check return directly to oldest-first drops, spending no 
 **The standing account's gatherer** uses that same lifecycle and ladder as a question.
 `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names a registered quick agent; model and level come from its file.
 **Under the no-Chinese rule** (read again by the owner, so an old receipt cannot drop it) only allow-listed
-providers start (`anthropic`, `openai`, `xai`); a disallowed explicit agent does not start. The company-facing
+providers start (`anthropic`, `openai`, `xai`, `antigravity`); a disallowed explicit agent does not start. The company-facing
 gatherer ladder uses Haiku instead of GLM. The brief allows helpers only on `quick-haiku55-high`, and a helper
 seen on another provider is named on the account's
 investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
@@ -1598,7 +1598,13 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
   children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
   most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
-  (only one live carrier) and `seen_at`, never its kind. Typing failures are reported without stopping the pass.
+  (only one live carrier) and `seen_at`, never its kind. The step also reads NEXUS journal `births`: explicit
+  `record_kind` values become `source: birth` rows, replacing `inferred` or `backfill`, never `retype` or another
+  birth. An unlisted word is stored as `unknown` with the word retained in `rule`; a derivative copies its source's
+  stored kind. A missing or unreadable birth leaves inference running. `kindless [--since TIME] [--json]` lists
+  kindless program births from the journal, grouped by creator; TIME is epoch seconds or ISO time. It is the
+  evidence for changing NEXUS's `record_kind_policy` from `warn` to `require`. Typing failures are reported without
+  stopping the pass.
   Reads return no
   stored answer when the Overlay is missing or unreadable, so a caller retains its own Workflowy reading. Nothing
   writes kinds into Workflowy. `anchor_ids` supplies the shared leading-only, case-insensitive AP reader and its
@@ -2155,14 +2161,21 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 ## The wall-clock optimizer: `oc.sh optimizer`
 
 A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1, Opus 5.5 or Neon at xhigh, by room) that a
-program's Conductor starts every two to six hours to find any way the program could finish sooner; it rewrites the
-program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority
-[ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
+program's Conductor starts in two modes: **clock mode** (default, every two to six hours to find any way the program
+could finish sooner; rewrites `🏎️ Wall-clock hot list`) and **Tower mode** (`--mode tower`, clearing non-trivial
+specifications on mapped source at takeoff and landing; reports in its socket without touching the hot list or clock
+cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code:
+`scripts/oc_optimizer.py`.
 
-- `start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]`: refuses while a pass runs (exit 2); builds the digest;
-  picks the first open rung (not closed by the program's allocator line, not at its wall; exit 3 when none); writes the
-  socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `📁 Working notes` or the
-  root) with its prompt; starts `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait.
+- `start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
+  while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
+  line, not at its wall; exit 3 when none); writes the socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›`
+  (#prog-recon, beneath `📁 Working notes` or the root) with its prompt; starts
+  `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait. With `--mode tower`, picks from
+  the same frontier ladder (exit 3 when no rung is open) without blocking on a running clock pass, builds no telemetry
+  digest, writes `⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · ‹agent›` (#prog-recon) with a Tower
+  takeoff/landing prompt, records only `tower_history` in the program state file (leaving clock-mode `last_start`,
+  `last_done`, `skip`, `reminders`, hot list and `done` untouched), and prints the background wait.
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--json]`: the pass state, one
   JSON per program in `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads
@@ -2282,7 +2295,11 @@ Ultra $200 allowances and assumed first-use resets, never a measured Google quot
 no room or band. `oc.sh usage_neon [--json]` reads the same meter; `docs/usage-db.md` explains its coverage and
 calibration ([ap:NVRZK6]). Account identity is unknown, and Dan switches native
 accounts by hand. It remains selectable when the measured Claude and GPT families are short, subject to the
-ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias.
+ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias. Explicit
+`--model antigravity/gemini-4-neon --variant xhigh` Conductor routing, admission and
+`execution: {backend: antigravity, id: "agy-…"}` registry binding (`role: worker`, labels
+`standing_role: conductor` + `result_required: "false"`, never reusing `kind`) are wired in the CLI/registry
+foundation (Piece A); Conductor prompt/launch remains Piece B.
 Separately, Kimi Code launches and idle-seat resumes refuse at four
 open seats (exit 10, no override), naming each counted program, role and session plus the same-level Sol fallback.
 Open means active, retrying, pending input or waiting on an own background shell, or an idle Conductor on a

@@ -21,7 +21,6 @@ UNIT = "oc-archive-daily"
 UNIT_DIR = Path("/etc/systemd/system")
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
-RECEIPT_LINE = re.compile(r" report (.+/daily-\d{8}T\d{6}Z\.json)$")
 MANAGER_ACTION = ("Fix only the Needs a fix section under Dan's standing ruling [ap:G5MLJR]: edit any record (a ConductorState or any "
                   "Anchor Point, its Conductor alive or dead), or forklift an Opus 5.5 program to do it; halt only "
                   "when a fix is dangerous or ambiguous. The next daily slot (19:00 UTC) archives what is then clean; "
@@ -109,26 +108,30 @@ def install(folder, unit_dir, now, *, user=None, home=None):
 
 
 def run_archive(apply):
-    """Invoke the unmodified archive CLI and take the receipt pointer from this child, not the newest file.
+    """Invoke the archive CLI with --json and take report.path from this child's Contract C receipt.
 
     The scheduled apply (the timer's slot) also applies each program's freeze sweep, explicitly: `archive_daily
     --apply --sweep-apply` (MasterSpec §11.6, the daily installed with the sweep applying). A preview stays a plain
     `archive_daily` dry run, and archive_daily's own --apply still never implies the sweep."""
+    from oc_receipt import split_receipt
     command = ["/bin/bash", str(LAUNCHER), "archive_daily"]
     if apply:
         command += ["--apply", "--sweep-apply"]
-    receipt, last = None, ""
+    command.append("--json")
+    chunks: list[str] = []
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as child:
         for raw in child.stdout:
             print(raw, end="", flush=True)
-            line = raw.rstrip()
-            if line:
-                last = line
-            match = RECEIPT_LINE.search(line) if line.startswith("📦 ") else None
-            if match:
-                receipt = Path(match[1]).resolve()
-        return child.wait(), receipt, last
+            chunks.append(raw)
+        code = child.wait()
+    display, rec = split_receipt("".join(chunks))
+    lines = [line.rstrip() for line in display.splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    report = rec.get("report") if isinstance(rec, dict) else None
+    report_path = report.get("path") if isinstance(report, dict) else None
+    receipt = Path(report_path).resolve() if isinstance(report_path, str) and report_path else None
+    return code, receipt, last
 
 
 # @beacon[

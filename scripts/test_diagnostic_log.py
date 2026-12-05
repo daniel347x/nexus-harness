@@ -3,6 +3,7 @@ import ctypes
 import gzip
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -169,6 +170,10 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert "running" in call("status").stdout
         assert log.stat().st_size <= D.MAX_BYTES
         assert log.read_bytes().endswith(b"newest server diagnostic\n")
+        assert re.fullmatch(
+            rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} newest server diagnostic",
+            log.read_bytes().splitlines()[-1],
+        )
         Path(env["REFUSE"]).touch()
         assert call("restart", "--max", "0").returncode == 3
         assert int(pidfile.read_text()) == first
@@ -182,7 +187,7 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert not pidfile.exists()
         assert len(set(Path(env["COLLECTOR_PIDS"]).read_text().splitlines())) == 2
     finally:
-        for pid in servers:
+        for pid in {*servers, *(int(p) for p in ([pidfile.read_text().strip()] if pidfile.exists() else []) if p.isdigit())}:
             try:
                 os.kill(pid, 15)
             except ProcessLookupError:

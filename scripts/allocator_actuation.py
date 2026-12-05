@@ -293,7 +293,7 @@ def count_lines_from_running(program, running, *, invocation=None) -> dict:
 #   id=allocator-actuation@dry_run_start,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Calls only launch ROOT --dry-run, preserving its printed plan or exact refusal; never creates or starts a session.,
+#   comment=Calls only launch ROOT --dry-run --json, deciding state from the Contract C receipt outcome (dry_run, failed or unknown) while preserving the printed human plan as display; never creates or starts a session.,
 # ]
 def dry_run_start(program) -> dict:
     """Return the launcher's literal dry run, including missing-input refusals.
@@ -302,11 +302,20 @@ def dry_run_start(program) -> dict:
     inputs before it can plan a start; Stage 2's queue bridge must supply them.
     A quick program's ignition is the launcher's responsibility, not ours.
     """
+    from oc_receipt import split_receipt
     handle, _ = _program(program)
-    result = _invoke(["launch", handle, "--dry-run"])
-    text = result["stdout"] + "\n" + result["stderr"]
-    dry = "DRY RUN" in text and result["exit_code"] == 0
-    state = "dry run" if dry else "refused" if result["exit_code"] not in (0, None) else "unknown"
+    result = _invoke(["launch", handle, "--dry-run", "--json"])
+    stdout_display, receipt = split_receipt(result.get("stdout") or "")
+    outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
+    if result["exit_code"] == 0 and outcome == "dry_run":
+        state = "dry run"
+    elif outcome == "unknown":
+        state = "unknown"
+    elif outcome == "failed" or (outcome is None and result["exit_code"] not in (0, None)):
+        state = "refused"
+    else:
+        state = "unknown"
+    text = stdout_display + "\n" + result["stderr"]
     plan = {}
     for key, pattern in {
         "title": r"^title:\s*(.*?)\s+(?:host launch:|POST /api/session body:)",
@@ -315,7 +324,7 @@ def dry_run_start(program) -> dict:
         "registry_row": r"registry row to reserve[^\n]*\n(.*?)(?=\n-{10,})",
         "ignition": r"ignition \(fixed sentence[^\n]*\n\s*(.*?)(?=\n-{10,})",
     }.items():
-        if match := re.search(pattern, result["stdout"], flags=re.M | (re.S if key in ("registry_row", "ignition") else 0)):
+        if match := re.search(pattern, stdout_display, flags=re.M | (re.S if key in ("registry_row", "ignition") else 0)):
             plan[key] = match[1].strip()
     # Short synthetic/older transcripts may not carry separator lines.
     if not plan.get("registry_row") and (match := re.search(r"registry row to reserve[^\n]*\n(- number: [^\n]+)", text)):

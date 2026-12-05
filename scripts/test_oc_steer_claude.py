@@ -502,8 +502,9 @@ def test_queue_deadline_is_clean_only_for_a_manager_notification(steer_env, monk
 
 def test_a_turn_that_starts_between_look_and_send_is_never_delivered_twice(steer_env):
     eid, rec = conductor(steer_env)
+    from claude_headless.errors import OWN_TURN_BUSY
     busy = oc_backend.SeatError("❌ Claude host send: RuntimeError: busy: the Manager is working on its own turn; "
-                                "wait or interrupt")
+                                "wait or interrupt", code=OWN_TURN_BUSY)
     steer_env.host.fail["send"] = busy                                       # refused, nothing delivered: steer instead
     code, out = steer(steer_env)
     assert code == 0 and "steering it instead" in out and steer_env.host.sent == []
@@ -1175,18 +1176,21 @@ def test_deliver_and_claude_send_pass_only_if_idle_only_to_a_host_that_advertise
 
 def test_the_hosts_sendbusy_reply_is_seatbusy_and_every_other_busy_stays_a_seaterror(tmp_path):
     from claude_headless.client import HostError
+    from claude_headless.errors import RETRY_ACTIVE, SEND_BUSY
 
     class Refusing:
-        def __init__(self, text):
-            self.text = text
+        def __init__(self, text, *, code=None, extra=None):
+            self.text, self.code, self.extra = text, code, extra
 
         def call(self, method, **params):
-            raise HostError(self.text)
-    typed = oc_backend.HostConnection(tmp_path / "h.sock", Refusing("SendBusy: busy: wake_due: a wake-up turn is due"))
+            raise HostError(self.text, code=self.code, extra=self.extra)
+    typed = oc_backend.HostConnection(tmp_path / "h.sock",
+        Refusing("SendBusy: busy: wake_due: a wake-up turn is due", code=SEND_BUSY, extra={"reason": "wake_due"}))
     with pytest.raises(oc_backend.SeatBusy) as caught:
         typed.call("send", execution_id="cc-1")
     assert caught.value.reason == "wake_due" and isinstance(caught.value, oc_backend.SeatError)
-    plain = oc_backend.HostConnection(tmp_path / "h.sock", Refusing("RuntimeError: busy: native retry unsettled"))
+    plain = oc_backend.HostConnection(tmp_path / "h.sock",
+        Refusing("RuntimeError: busy: native retry unsettled", code=RETRY_ACTIVE))
     with pytest.raises(oc_backend.SeatError) as caught:
         plain.call("send", execution_id="cc-1")
     assert not isinstance(caught.value, oc_backend.SeatBusy) and caught.value.exit_code == oc_backend.EXIT_ERROR

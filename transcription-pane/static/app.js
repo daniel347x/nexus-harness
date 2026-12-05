@@ -557,35 +557,30 @@ function hostSessionMatches(a, b) {
 //   id=opc-pane@currentManagerRow,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Recovery's rediscovery of the same registered Manager (blockClaudeTarget, recoverClaudeTarget, reselectCurrentManager): pages the light Manager list (details=0&native=0&role=Manager, the desktop Manager list's own read, so the server shares one walk), never the whole inventory, and returns its ready row, or its collected/ended row as a reconnectable target; otherwise null, noting a same-workspace successor. Its row checks are unchanged.,
+//   comment=Recovery's rediscovery of the same registered Manager (blockClaudeTarget, recoverClaudeTarget, reselectCurrentManager): one exact executionId row read (details=0&native=0, from the App's store or one indexed host read), never a list walk, returning its ready row, or its collected/ended row as a reconnectable target; otherwise null, offering the row's advertised same-workspace successor. Its row checks are unchanged.,
 // ]
 async function currentManagerRow(hint, current) {
   if (hint?.source !== 'host' || hint.role !== 'Manager' || hint.executionId !== 'cc-'+hint.uuid) return null;
-  const seen = new Set(), candidates = []; let cursor = null;
-  do {
-    // The Manager rows alone, as the Manager list reads them: the same fields, a few KB, no native history pages.
-    const data = await claudeRequest('/api/claude/sessions?details=0&native=0&role=Manager'+(cursor ? '&cursor='+encodeURIComponent(cursor) : ''));
-    if (!current()) return null;
-    if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('Manager inventory schema invalid');
-    candidates.push(...data.sessions.filter(r=>r.source==='host' && r.role==='Manager' && r.executionId==='cc-'+r.uuid && r.state==='ready' && r.capabilities?.nativeInput===true && r.capabilities?.controls===true && targetRefValid(r.sessionRef) && targetRefValid(r.scopes?.find(s=>s.label==='main')?.scopeRef)));
-    const row = data.sessions.find(r=>r.source === 'host' && r.executionId === hint.executionId);
-    if (row) {
-      const ready = candidates.find(r=>r.executionId===hint.executionId && r.uuid===hint.uuid && Number.isSafeInteger(r.generation) && r.generation>0);
-      // The same conversation, collected or proved ended, stays selectable: its row is
-      // a reconnectable Send target (Send reconnects it), never a silent other Manager.
-      const reconnectable = !ready && row.role === 'Manager' && row.uuid === hint.uuid &&
-        (row.lifecycle === 'sleeping' || row.lifecycle === 'ended') && row.capabilities?.reconnect === true &&
-        Number.isSafeInteger(row.generation) && row.generation > 0 &&
-        targetRefValid(row.sessionRef) && targetRefValid(row.scopes?.find(s=>s.label==='main')?.scopeRef) ? row : null;
-      if (current()) state.claudeSuccessor = ready || reconnectable ? null : candidates.find(r=>r.executionId!==hint.executionId && typeof row.cwd==='string' && r.cwd===row.cwd) || null;
-      return ready || reconnectable || null;
-    }
-    if (!data.hasMore) return null;
-    cursor = data.nextCursor;
-    if (!targetRefValid(cursor) || seen.has(cursor)) throw new Error('Manager inventory did not advance');
-    seen.add(cursor);
-  } while (current());
-  return null;
+  // One exact row, never the week's list: the App answers this from its store or one indexed host read.
+  const data = await claudeRequest('/api/claude/sessions?details=0&native=0&executionId='+encodeURIComponent(hint.executionId));
+  if (!current()) return null;
+  if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('Manager inventory schema invalid');
+  const row = data.sessions.find(r=>r.source === 'host' && r.executionId === hint.executionId);
+  if (!row) return null;
+  const ready = row.role === 'Manager' && row.executionId === 'cc-'+row.uuid && row.uuid === hint.uuid && row.state === 'ready' &&
+    row.capabilities?.nativeInput === true && row.capabilities?.controls === true &&
+    Number.isSafeInteger(row.generation) && row.generation > 0 &&
+    targetRefValid(row.sessionRef) && targetRefValid(row.scopes?.find(s=>s.label==='main')?.scopeRef) ? row : null;
+  // The same conversation, collected or proved ended, stays selectable: its row is
+  // a reconnectable Send target (Send reconnects it), never a silent other Manager.
+  const reconnectable = !ready && row.role === 'Manager' && row.uuid === hint.uuid &&
+    (row.lifecycle === 'sleeping' || row.lifecycle === 'ended') && row.capabilities?.reconnect === true &&
+    Number.isSafeInteger(row.generation) && row.generation > 0 &&
+    targetRefValid(row.sessionRef) && targetRefValid(row.scopes?.find(s=>s.label==='main')?.scopeRef) ? row : null;
+  // The successor the host advertises on this row (kept current by the store); its own executionId read
+  // happens only when reselect actually uses it, never a list walk.
+  if (current()) state.claudeSuccessor = ready || reconnectable ? null : row.successor || null;
+  return ready || reconnectable || null;
 }
 // @beacon[
 //   id=opc-pane@blockClaudeTarget,
@@ -2395,7 +2390,7 @@ async function openNewManager(here = false) {
 //   id=opc-pane@newManagerRuntime,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager and sub-session share the runtime picker; an OpenCode catalog read visibly loads and reports its true failure without a new timeout. Model and thinking survive re-reads, MCP status stays informational and the current Manager is untouched.,
+//   comment=New Manager and sub-session share the runtime picker; an OpenCode catalog read shows its loading line at once and gets a 12 s App-observation signal whose timeout says the App did not answer, never that OpenCode is down. Model and thinking survive re-reads, MCP status stays informational and the current Manager is untouched.,
 // ]
 async function newManagerRuntime() {
   const openCode=nm('manager-new-runtime')?.value === 'opencode';
@@ -2404,15 +2399,20 @@ async function newManagerRuntime() {
   if (nm('opencode-new-settings')) nm('opencode-new-settings').hidden=!openCode;
   if (!openCode) return true;
   newManagerStatus('Loading OpenCode models…');
+  // The browser's own 12 s budget on this GET: an abort is the App not answering, not an OpenCode failure.
+  const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),12000);
   try {
-    const data=await openCodeManagerApi().request('launch-defaults'); state.ocLaunchCatalog=data.models;
+    const data=await openCodeManagerApi().request('launch-defaults',undefined,ctrl.signal); state.ocLaunchCatalog=data.models;
     fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),data.models);
     const agent=nm('opencode-new-agent'), previous=agent?.value;
     agent?.replaceChildren(...data.agents.map(a=>new Option(a,a)));
     if (agent && data.agents.includes(previous)) agent.value=previous;
     newManagerStatus('OpenCode · explicit catalog model · MCP '+(data.mcp ? data.mcp.map(m=>(m.name || m.id)+': '+m.status).join(', ') : 'state unknown (not a launch gate)'));
     return true;
-  } catch (e) { newManagerStatus('OpenCode catalog: '+e.message,true); return false; }
+  } catch (e) {
+    newManagerStatus(ctrl.signal.aborted ? 'OpenCode catalog: the App did not answer in 12 s' : 'OpenCode catalog: '+e.message,true);
+    return false;
+  } finally { clearTimeout(timer); }
 }
 // @beacon[
 //   id=opc-pane@launchOpenCodeManager,
@@ -3003,18 +3003,16 @@ async function sendOpeningOpenCode(sessionId, text) {
   } catch (e) { if (state.sending === flight) openingNotSent(text, e.message); }
   finally { if (state.sending === flight) state.sending=false; renderTarget(); }
 }
+// @beacon[
+//   id=opc-pane@launchedManagerRow,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=One exact uuid row read for a pane-launched Manager, from the App's store or one indexed host read; null while it does not exist yet. Never a list walk.,
+// ]
 async function launchedManagerRow(uuid) {
-  const seen = new Set(); let cursor = null;
-  do {
-    const data = await claudeRequest('/api/claude/sessions'+(cursor ? '?cursor='+encodeURIComponent(cursor) : ''));
-    if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('session inventory schema invalid');
-    const row = data.sessions.find(r => r.source === 'host' && r.uuid === uuid);
-    if (row) return row;
-    if (!data.hasMore) return null;
-    cursor = data.nextCursor;
-    if (!targetRefValid(cursor) || seen.has(cursor)) return null;
-    seen.add(cursor);
-  } while (true);
+  const data = await claudeRequest('/api/claude/sessions?details=0&native=0&uuid='+encodeURIComponent(uuid));
+  if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('session inventory schema invalid');
+  return data.sessions.find(r => r.source === 'host' && r.uuid === uuid) || null;
 }
 // @beacon[
 //   id=opc-pane@adoptLaunchedManager,
@@ -3187,13 +3185,17 @@ function claudeEnvelope(data, t) {
   if (reason) { const error = new Error('native response validation failed: '+reason+'; draft retained'); error.targetValidation = true; throw error; }
   return data;
 }
+// One page-local diagnostics id, never stored, shared with sessions.js and m.js when they load first.
+const PANE_TAB_ID = globalThis.opcPaneTabId ??= (globalThis.crypto?.randomUUID?.() || 'pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
 async function claudeRequest(url, body, budgetMs = 12000, onTransport) {
   // This is only an HTTP observation budget. Aborting it cannot cancel an accepted host operation.
   // null sets no browser timer: an unjournaled required POST the server waits out a host restart for.
   const ctrl = new AbortController(), timer = budgetMs === null ? null : setTimeout(()=>ctrl.abort(),budgetMs);
   try {
+    const headers = {...(url.startsWith('/api/claude/sessions') ? {'X-Pane-Tab':PANE_TAB_ID} : {}),
+      ...(body === undefined ? {} : {'Content-Type':'application/json'})};
     const transport = fetch.bind(globalThis), options = {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:ctrl.signal,
-      ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})};
+      ...(Object.keys(headers).length ? {headers} : {}), ...(body === undefined ? {} : {body:JSON.stringify(body)})};
     // Preparation (including serialization) can throw without invoking transport. Once invoked,
     // even a synchronous fetch failure is possibly posted, never evidence the host received it.
     onTransport?.();

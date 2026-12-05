@@ -50,6 +50,44 @@ def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_rou
     assert not B.is_agy_handle("12345678-0000-4000-8000-000000000000")
 
 
+def test_antigravity_provider_routing_and_agy_launch_choice():
+    s_switch = S(OC_CLAUDE_BACKEND="opencode")
+    assert B.backend_for("antigravity/gemini-4-neon") == "antigravity"
+    assert B.backend_for("antigravity/gemini-4-neon#xhigh", settings=s_switch) == "antigravity"
+    assert B.backend_for({"providerID": "antigravity", "id": "gemini-4-neon"}, settings=s_switch) == "antigravity"
+    # Provider is checked first: other providers naming gemini-4-neon stay on OpenCode
+    assert B.backend_for("google/gemini-4-neon") == "opencode"
+    assert B.backend_for("openrouter/google/gemini-4-neon") == "opencode"
+    # Unknown model under antigravity/* refuses loudly instead of falling through to OpenCode
+    with pytest.raises(SeatError, match="unsupported antigravity model.*gemini-4-neon"):
+        B.backend_for("antigravity/gemini-4-other")
+
+    expected = {"model": "gemini-4-neon", "effort": "xhigh", "variant": "xhigh",
+                "agent": "quick-neon-xhigh", "model_ref": "antigravity/gemini-4-neon#xhigh"}
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", "xhigh") == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", None) == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon") == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", None) == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", "xhigh") == expected
+    assert B.agy_launch_choice("gemini-4-neon", None) == expected
+    assert B.agy_launch_choice("gemini-4-neon", "xhigh") == expected
+
+    with pytest.raises(SeatError, match="conflicts"):
+        B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", "high")
+    for bad_model, bad_variant in (
+        ("antigravity/gemini-4-neon", "high"),
+        ("antigravity/gemini-4-neon", "max"),
+        ("antigravity/gemini-4-neon", ""),
+        ("antigravity/gemini-4-neon#high", None),
+        ("antigravity/other-model", "xhigh"),
+        ("google/gemini-4-neon", "xhigh"),
+        ("anthropic/claude-opus-5-5", "xhigh"),
+        ("", "xhigh"),
+    ):
+        with pytest.raises(SeatError, match="gemini-4-neon.*xhigh"):
+            B.agy_launch_choice(bad_model, bad_variant)
+
+
 def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
     B._announced.clear()
     s = S({"claude_backend": "opencode"})
@@ -136,7 +174,8 @@ class ListHost:
             for r in self.records:
                 if "cc-" + r["native_uuid"] == params["execution_id"]:
                     return r
-            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID")
+            from claude_headless.errors import EXECUTION_NOT_FOUND
+            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID", code=EXECUTION_NOT_FOUND)
         raise AssertionError(method)
 
 
@@ -455,16 +494,22 @@ def test_connect_reports_absent_old_and_unknown_hosts_loudly(tmp_path):
 
 
 def test_host_errors_keep_their_message_and_mark_lost_replies(tmp_path):
-    from claude_headless.client import HostError
+    from claude_headless.client import HostError, HostReplyLost
     host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostError("RuntimeError: busy: x")))
     with pytest.raises(SeatError) as e:
         host.call("send")
     assert "busy: x" in str(e.value) and not e.value.lost
+    # A plain HostError whose message contains "IPC response lost" is not transport loss; only transport types are.
     host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostError(
         "IPC response lost: query exact receipt; NEVER repeat uncertain Send")))
     with pytest.raises(SeatError) as e:
         host.call("send")
-    assert e.value.lost
+    assert not e.value.lost
+    host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostReplyLost(
+        "IPC response lost: query exact receipt; NEVER repeat uncertain Send")))
+    with pytest.raises(SeatError) as e:
+        host.call("send")
+    assert e.value.lost and e.value.exit_code == B.EXIT_UNKNOWN
     host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: BrokenPipeError()))
     with pytest.raises(SeatError) as e:
         host.call("send")

@@ -237,7 +237,7 @@ def test_http_errors_are_sanitized_and_input_400_detected(status):
     delays = []
     def fail(req, timeout):
         raise HTTPError(embed.URL, status, SENTINEL, {}, io.BytesIO(
-            json.dumps({"error": "input " + SENTINEL}).encode()))
+            json.dumps({"error": {"code": "invalid_input", "param": "input", "message": SENTINEL}}).encode()))
     with pytest.raises(embed.EmbeddingError) as caught:
         http_client(fail, delays).embed([["a"]])
     assert str(caught.value) == str(status)
@@ -248,11 +248,18 @@ def test_http_errors_are_sanitized_and_input_400_detected(status):
 def test_token_limit_error_is_classified_without_exposing_provider_body():
     def fail(req, timeout):
         raise HTTPError(embed.URL, 400, SENTINEL, {}, io.BytesIO(
-            json.dumps({"error": "maximum token count exceeded " + SENTINEL}).encode()))
+            json.dumps({"error": {"code": "context_length_exceeded", "message": SENTINEL}}).encode()))
     with pytest.raises(embed.EmbeddingError) as caught:
         http_client(fail).embed([["a"]])
-    assert caught.value.request_too_large
+    assert caught.value.request_too_large and not caught.value.input_rejected
     assert str(caught.value) == "400" and SENTINEL not in str(caught.value)
+    # Prose alone without a structured error.code/param never sets input_rejected or request_too_large.
+    def prose_only(req, timeout):
+        raise HTTPError(embed.URL, 400, SENTINEL, {}, io.BytesIO(
+            json.dumps({"error": {"message": "maximum input token count exceeded"}}).encode()))
+    with pytest.raises(embed.EmbeddingError) as plain:
+        http_client(prose_only).embed([["a"]])
+    assert not plain.value.request_too_large and not plain.value.input_rejected
 
 
 def test_token_limit_repacking_keeps_context_order_targets_and_usage(db, cfg, monkeypatch):

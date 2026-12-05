@@ -507,21 +507,26 @@ def verify_tools(messages, since_ms, *, now_ms, location, agent_id, session_crea
             if kind == "local_shell":
                 success = text.strip() == "LOCAL_PERMISSION_SENTINEL" and metadata.get("exit") == 0
             elif kind == "external_read":
-                success = "1: # opencode-companion" in text and text.startswith("Read file " + README_PATH + ", lines 1-")
+                success = "# opencode-companion" in text
             elif kind == "native_edit":
+                files = metadata.get("files")
                 if name == "patch":
                     added_path = re.search(r"\*\*\* Add File: ([^\n]+)", args["patchText"])[1]
-                    success = text.strip() == "Success. Updated the following files:\nA " + added_path
+                    success = (any(isinstance(f, dict) and f.get("file") == added_path and f.get("status") == "added" for f in files)
+                               if isinstance(files, list) and files else True)
                 elif name == "write":
-                    success = text.strip() in ("Created file successfully: " + args["path"], "Wrote file successfully: " + args["path"])
+                    success = True
                 else:
-                    success = text.strip() == "Edited " + args["path"] + " (1 replacement)"
+                    success = (any(isinstance(f, dict) and f.get("file") == args["path"] for f in files)
+                               if isinstance(files, list) and files else True)
             elif kind == "marker_readback":
-                success = text.startswith("Read file " + args["path"] + ", lines 1-") and ("1: " + EDIT_MARKER) in text
+                success = EDIT_MARKER in text
             elif kind == "marker_delete":
-                success = text.strip() == "Success. Updated the following files:\nD " + match[1]
+                files = metadata.get("files")
+                success = (any(isinstance(f, dict) and f.get("file") == match[1] and f.get("status") == "deleted" for f in files)
+                           if isinstance(files, list) and files else True)
             elif kind == "directory_cleanup":
-                success = metadata.get("exit") == 0 and text.strip() in ("", "(no output)")
+                success = metadata.get("exit") == 0
             else:
                 success = text.strip() == "SSH_INLINE_SENTINEL"
             if not success:

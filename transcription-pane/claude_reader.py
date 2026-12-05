@@ -31,7 +31,7 @@ from claude_headless.lexical import (  # noqa: E402,F401 -- compatibility re-exp
     BODY_LIMIT, SOURCE_LIMIT, PREVIEW_DATA_LIMIT, PREVIEW_DATA_NODES, PREVIEW_DATA_DEPTH,
     PASTE_WRAPPER, SLASH_COMMAND, MODEL_ID, EFFORT_LEVEL, ReaderError, digest, Span,
     parse_record, scalar, projection, preview_data, result_projection, thinking_projection,
-    unwrap_paste, call_facts,
+    unwrap_paste, call_facts, permitted_prose,
 )
 
 PAGE_LIMIT = 8 * 1024 * 1024
@@ -963,15 +963,10 @@ class ClaudeReader:
                             scalar(fields, "agentId", "string") == record.scope[6:])
             if not sdk_input and not child_prompt and (origin is None or scalar(origin.members(), "kind", "string") != "human"):
                 return ""
-        def permitted(value):
-            if not isinstance(value, str):
-                raise ValueError("invalid text block")
-            markers = ("<command-", "<local-command-", "<system-reminder>", "<bash-input>", "<bash-stdout>")
-            # A path (`/mnt/e/…`) or a leading `!` is Dan's prose; only a slash-command-shaped word is a command.
-            return not value.lstrip().startswith(markers) and not (record.kind == "user" and SLASH_COMMAND.match(value.lstrip()))
+        is_user = record.kind == "user"
         if content.kind == "string":
-            prose = content.scalar if permitted(content.scalar) else ""
-            if record.kind == "user":
+            prose = content.scalar if permitted_prose(content.scalar, is_user) else ""
+            if is_user:
                 prose = unwrap_paste(prose)
         else:
             pieces = []
@@ -979,12 +974,11 @@ class ClaudeReader:
                 b = block.members()
                 if scalar(b, "type", "string") == "text":
                     value = scalar(b, "text", "string")
-                    if permitted(value):
+                    if permitted_prose(value, is_user):
                         pieces.append(value)
             prose = "\n\n".join(pieces)
         # Native command/internal output strings are not human conversation context (a path is).
-        if record.kind == "user" and (SLASH_COMMAND.match(prose.lstrip()) or
-                                      prose.lstrip().startswith(("<command-", "<local-command-", "<system-reminder>"))):
+        if is_user and not permitted_prose(prose, True):
             return ""
         return prose
 
@@ -1216,11 +1210,6 @@ class ClaudeReader:
                 while len(self.label_paths) > LABEL_CACHE_FILES:
                     self.label_paths.popitem(last=False)
         return found[0], found[1]
-
-    def created_for_uuid(self, uuid, cwd=None):
-        """A host session's creation time from its own native transcript, or None."""
-        sid, path = self._host_transcript(uuid, cwd)
-        return self.transcript_created(sid, path) if sid is not None else None
 
     # @beacon[
     #   id=opc-pane@ClaudeReader.label_sessions,

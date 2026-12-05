@@ -367,7 +367,10 @@ def test_a_failed_meter_never_falls_back_to_the_estimate_that_read_twice_as_used
         fetch=server, credential_get=credential_get, now=NOW, cache_dir=tmp_path / "cache", **kwargs))
     reading = subs.read_usage("commandcode:main")
     assert reading["status"] == "auth_needed" and reading["ok"] is False and reading["stale"] is False
-    assert reading["windows"] == [] and reading["provider_data"] == {}
+    assert reading["windows"] == [] and reading["provider_data"] == {"error_status": 403}
+    # A 401 whose prose happens to mention "403" does not trigger the Cloudflare 1010 note.
+    fake_401 = {**reading, "error": "HTTP 401 (not 403)", "provider_data": {"error_status": 401}}
+    assert "Cloudflare 1010" not in "\n".join(cmdcode.render_cmdcode(fake_401))
     assert reading["capabilities"]["model_families"] == ["commandcode/"]
     assert subs.read_usage("ledger:commandcode")["status"] == "disabled"
 

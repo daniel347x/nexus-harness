@@ -33,11 +33,161 @@ def positive_count(value, *, zero=True):
     return type(value) is int and value >= (0 if zero else 1)
 
 
+class _TranscriptFailure(ValueError):
+    """Typed transcript observation failure carrying continuity and step-gap facts."""
+    def __init__(self, message, *, continuity_lost=False, step_gap=False):
+        super().__init__(message)
+        self.continuity_lost = continuity_lost
+        self.step_gap = step_gap
+
+
+_BG_TASK_KEYS = ('background_task_id', 'backgroundTaskId', 'task_id', 'taskId')
+_BG_TASK_DICT_KEYS = ('background_task', 'backgroundTask', 'task')
+_TASK_COMPLETION_DICT_KEYS = ('task_completion', 'taskCompletion', 'task')
+_TASK_OUTCOME_KEYS = ('outcome', 'task_outcome', 'taskOutcome', 'task_status', 'taskStatus')
+_TASK_OUTCOMES = {
+    'finished': 'finished',
+    'completed': 'finished',
+    'done': 'finished',
+    'canceled': 'was canceled',
+    'cancelled': 'was canceled',
+    'was canceled': 'was canceled',
+    'was cancelled': 'was canceled',
+}
+_SYSTEM_MESSAGE_HEADER = (
+    'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+    'It is provided by the system as important information to pay attention to.\n\n'
+    '<SYSTEM_MESSAGE>\n')
+_RECEIPT_ID_KEYS = (
+    'message_uuid', 'messageUuid',
+    'rpc_id', 'rpcId',
+    'request_id', 'requestId',
+    'input_id', 'inputId',
+    'prompt_id', 'promptId',
+    'receipt_id', 'receiptId',
+)
+
+
+def _read_background_task(row, expected_task):
+    """Typed-first async-start task id reader with one flagged text fallback for agy 1.5.25."""
+    has_typed = False
+    typed_id = None
+    for key in _BG_TASK_KEYS:
+        if key in row:
+            has_typed = True
+            if isinstance(row[key], str) and row[key]:
+                typed_id = row[key]
+                break
+    if not has_typed:
+        for key in _BG_TASK_DICT_KEYS:
+            if key in row:
+                has_typed = True
+                value = row[key]
+                if isinstance(value, dict):
+                    for subkey in ('id', 'task_id', 'taskId'):
+                        if isinstance(value.get(subkey), str) and value[subkey]:
+                            typed_id = value[subkey]
+                            break
+                elif isinstance(value, str) and value:
+                    typed_id = value
+                break
+    if has_typed:
+        return expected_task if typed_id == expected_task else None
+    # Flagged external-runtime fallback: native agy 1.5.25 emits no typed task marker on GENERIC RUNNING rows.
+    content = row.get('content')
+    if isinstance(content, str) and re.match(
+            r'\ACreated At: [^\r\n]+\nTool is running as a background task with task id: ' +
+            re.escape(expected_task) + r'(?:\n|\Z)', content):
+        return expected_task
+    return None
+
+
+def _read_task_completion(candidate, expected_task):
+    """Typed-first task completion outcome reader with one flagged SYSTEM_MESSAGE fallback for agy 1.5.25."""
+    has_typed = False
+    task_id = None
+    sender = None
+    outcome = None
+    for key in ('task_id', 'taskId'):
+        if key in candidate:
+            has_typed = True
+            if isinstance(candidate[key], str) and candidate[key]:
+                task_id = candidate[key]
+    if 'sender' in candidate:
+        has_typed = True
+        if isinstance(candidate['sender'], str) and candidate['sender']:
+            sender = candidate['sender']
+    for key in _TASK_OUTCOME_KEYS:
+        if key in candidate:
+            has_typed = True
+            if isinstance(candidate[key], str):
+                outcome = _TASK_OUTCOMES.get(candidate[key].strip().lower())
+    for key in _TASK_COMPLETION_DICT_KEYS:
+        if key in candidate:
+            has_typed = True
+            value = candidate[key]
+            if isinstance(value, dict):
+                if task_id is None:
+                    for subkey in ('id', 'task_id', 'taskId'):
+                        if isinstance(value.get(subkey), str) and value[subkey]:
+                            task_id = value[subkey]
+                            break
+                if sender is None and isinstance(value.get('sender'), str) and value['sender']:
+                    sender = value['sender']
+                if outcome is None:
+                    for subkey in ('outcome', 'status', 'task_outcome', 'taskOutcome'):
+                        if isinstance(value.get(subkey), str):
+                            outcome = _TASK_OUTCOMES.get(value[subkey].strip().lower())
+                            if outcome is not None:
+                                break
+    if has_typed:
+        matched_id = task_id if task_id is not None else sender
+        if matched_id != expected_task:
+            return None
+        if sender is not None and sender != expected_task:
+            return None
+        return outcome
+    # Flagged external-runtime fallback: native agy 1.5.25 emits no typed task_id/outcome fields on SYSTEM_MESSAGE rows.
+    text = candidate.get('content')
+    if not isinstance(text, str) or not text.endswith('\n</SYSTEM_MESSAGE>'):
+        return None
+    pattern = (re.escape(_SYSTEM_MESSAGE_HEADER) + r'\[Message\] timestamp=\S+ sender=' + re.escape(expected_task) +
+               r' priority=MESSAGE_PRIORITY_(?:HIGH|LOW) content=Task id "' + re.escape(expected_task) +
+               r'" (?P<outcome>finished|was canceled) with result:\n')
+    match = re.match(pattern, text)
+    return match['outcome'] if match else None
+
+
+def _row_receipt_ids(row):
+    """Extract optional additive typed receipt/echo identifiers from a native transcript row."""
+    ids = []
+    for container in (row, row.get('echo'), row.get('receipt')):
+        if not isinstance(container, dict):
+            continue
+        for key in _RECEIPT_ID_KEYS:
+            value = container.get(key)
+            if isinstance(value, str) and value and value not in ids:
+                ids.append(value)
+    return ids
+
+
+def _row_payload_texts(row):
+    """Extract optional additive typed unwrapped payload texts from a native transcript row."""
+    typed = row.get('payload_texts')
+    if isinstance(typed, list) and all(isinstance(item, str) for item in typed):
+        return list(typed)
+    for key in ('user_request', 'userRequest'):
+        value = row.get(key)
+        if isinstance(value, str):
+            return [value]
+    return None
+
+
 # @beacon[
 #   id=opc@AgyTranscript,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Retain exact native bytes including generic errors and positively sealed async starts, keep ordinary RUNNING rows pending, preserve strict prefix hashes and qualify only completed model usage without settling background work.,
+#   comment=Retain exact native bytes including generic errors/invalids, parallel tool batches flushed in completion order, and positively sealed async starts; pass typed continuity_lost and step-gap facts to unavailable without matching reason text, preserve optional typed row receipt/payload fields, keep strict prefix hashes, and qualify only completed model usage without settling background work.,
 # ]
 class Transcript:
     """One source identity and committed prefix per frontend generation.
@@ -61,35 +211,37 @@ class Transcript:
             'generation': self.generation, 'offset': 0, 'prefix_sha256': digest(b''),
             'native_session_id': self.record.get('native_session_id')}
 
-    def unavailable(self, reason, source=None):
+    def unavailable(self, reason, source=None, *, continuity_lost=False,
+                    committed_prefix_intact=False, committed_last_step=None):
         current = dict(source or self.source(), ok=False, pending=False, prefix_ok=False, reason=reason)
-        if any(fragment in reason for fragment in (
-                'prefix continuity', 'file was replaced', 'repeat or reorder', 'capture differs', 'step gap')):
+        if continuity_lost:
             current['continuity_lost'] = True
+        if committed_prefix_intact and type(committed_last_step) is int:
+            current['committed_prefix_intact'] = True
+            current['committed_last_step'] = committed_last_step
+        else:
+            current.pop('committed_prefix_intact', None)
+            current.pop('committed_last_step', None)
         self.store.agy_put('source', self.sid, current, self.generation)
         return current
 
     def rows(self):
-        return [entry['normalized'] for entry in self.store.agy_records('native', self.sid)
-                if entry['generation'] == self.generation]
+        return sorted((entry['normalized'] for entry in self.store.agy_records('native', self.sid)
+                       if entry['generation'] == self.generation), key=lambda row: row['step_index'])
 
     def background_task(self, row):
-        """Recognize only the native async-start header for this exact conversation and step."""
+        """Recognize only a task-matched native async start for this exact conversation and step."""
+        if (row.get('type') != 'GENERIC' or row.get('source') != 'MODEL' or
+                row.get('status') != 'RUNNING'):
+            return None
         native, step = self.record['native_session_id'], row['step_index']
-        task = native + '/task-' + str(step)
-        content = row.get('content')
-        if (row.get('type') == 'GENERIC' and row.get('source') == 'MODEL' and
-                row.get('status') == 'RUNNING' and isinstance(content, str) and re.match(
-                    r'\ACreated At: [^\r\n]+\nTool is running as a background task with task id: ' +
-                    re.escape(task) + r'(?:\n|\Z)', content)):
-            return task
-        return None
+        return _read_background_task(row, native + '/task-' + str(step))
 
     # @beacon[
     #   id=opc@agy_background_settlement,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Settle only task-matched native async starts using later contiguous complete progress or an exact system completion; retain the evidence cursor without treating sealed start bytes as finished background work.,
+    #   comment=Settle only task-matched native async starts using typed task id/outcome fields first (with one flagged agy 1.5.25 SYSTEM_MESSAGE fallback) or later contiguous complete progress; retain the evidence cursor without treating sealed start bytes as finished background work.,
     # ]
     def background_settlement(self, row, lines, position):
         """Prove immutable async start bytes, not background work settlement.
@@ -104,13 +256,6 @@ class Transcript:
         if task is None:
             return None
         step, async_prefix = row['step_index'], True
-        header = (
-            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
-            'It is provided by the system as important information to pay attention to.\n\n'
-            '<SYSTEM_MESSAGE>\n')
-        pattern = (re.escape(header) + r'\[Message\] timestamp=\S+ sender=' + re.escape(task) +
-                   r' priority=MESSAGE_PRIORITY_(?:HIGH|LOW) content=Task id "' + re.escape(task) +
-                   r'" (?P<outcome>finished|was canceled) with result:\n')
         for line in lines:
             end = position + len(line)
             try:
@@ -122,20 +267,18 @@ class Transcript:
                     not isinstance(candidate.get('type'), str) or
                     not isinstance(candidate.get('source'), str) or
                     (candidate.get('status') not in ('DONE', 'RUNNING') and not (
-                        candidate.get('status') == 'ERROR' and candidate['type'] == 'GENERIC')) or
+                        candidate.get('status') in ('ERROR', 'INVALID') and candidate['type'] == 'GENERIC')) or
                     any(candidate.get(key) is True for key in
                         ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
                 return None
-            text = candidate.get('content')
             if (candidate['type'] == 'SYSTEM_MESSAGE' and candidate['source'] == 'SYSTEM' and
-                    candidate['status'] == 'DONE' and isinstance(text, str) and
-                    text.endswith('\n</SYSTEM_MESSAGE>')):
-                match = re.match(pattern, text)
-                if match:
+                    candidate['status'] == 'DONE'):
+                outcome = _read_task_completion(candidate, task)
+                if outcome is not None:
                     return {'kind': 'matching task completion', 'task_id': task,
                             'step_index': candidate['step_index'],
                             'cursor': f'{self.generation}:{position}:{end}:{digest(line)}',
-                            'outcome': match['outcome']}
+                            'outcome': outcome}
             if candidate['status'] == 'RUNNING':
                 async_prefix = async_prefix and self.background_task(candidate) is not None
             elif async_prefix:
@@ -172,10 +315,10 @@ class Transcript:
                 raw = file.read()
                 after_stat = os.fstat(file.fileno())
             if source.get('path') not in (None, str(path)) or source.get('file_identity') not in (None, identity):
-                return self.unavailable('native transcript file was replaced', source)
+                return self.unavailable('native transcript file was replaced', source, continuity_lost=True)
             offset = source.get('offset', 0)
             if len(raw) < offset or digest(raw[:offset]) != source['prefix_sha256']:
-                return self.unavailable('native transcript prefix continuity was lost', source)
+                return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
             if (after_stat.st_dev, after_stat.st_ino) != (stat.st_dev, stat.st_ino):
                 return self.unavailable('native transcript source changed during observation', source)
         except OSError as error:
@@ -186,22 +329,112 @@ class Transcript:
         parsed, position, pending_reason = [], offset, None
         old_rows = self.rows()
         last_step = old_rows[-1]['step_index'] if old_rows else -1
+        committed_last_step = last_step
         epoch = self.record.get('context_epoch', 0)
+
+        def build_entry(row, line, row_pos, row_end, current_epoch, settlement=None):
+            step = row['step_index']
+            kind, origin, status = row['type'], row['source'], row['status']
+            cursor = f'{self.generation}:{row_pos}:{row_end}:{digest(line)}'
+            normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
+                          'status': status, 'content_texts': content_texts(row.get('content')),
+                          'model': row.get('model')}
+            receipt_ids = _row_receipt_ids(row)
+            if receipt_ids:
+                normalized['receipt_ids'] = receipt_ids
+            payload_texts = _row_payload_texts(row)
+            if payload_texts is not None:
+                normalized['payload_texts'] = payload_texts
+            if kind == 'CHECKPOINT':
+                current_epoch += 1
+            entry = {'generation': self.generation, 'native_session_id': native,
+                     'context_epoch': current_epoch, 'normalized': normalized,
+                     'status': status, 'created_at': row.get('created_at'),
+                     'arrival_at': arrival, 'offset': row_pos, 'end': row_end,
+                     'input_tokens': row.get('input_tokens'),
+                     'cache_read_tokens': row.get('cache_read_tokens'),
+                     'output_tokens': row.get('output_tokens')}
+            if settlement is not None:
+                entry['background_settlement'] = settlement
+            if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
+                expected = self.record['choices'].get('native_model_id')
+                if expected and row.get('model') != expected:
+                    self.record['native_model_mismatch'] = {
+                        'expected': expected, 'actual': row.get('model'), 'cursor': cursor,
+                        'reason': 'native invocation model differs from this generation applied readback'}
+                else:
+                    self.record.pop('native_model_mismatch', None)
+            return entry, current_epoch
+
         try:
             lines = suffix.splitlines(keepends=True)
-            for index, line in enumerate(lines):
+            index = 0
+            while index < len(lines):
+                line = lines[index]
                 next_position = position + len(line)
                 row = json.loads(line.decode('utf-8'))
                 if not isinstance(row, dict) or type(row.get('step_index')) is not int:
                     raise ValueError('native record lacks an integer step identity')
                 step = row['step_index']
-                if step <= last_step:
-                    raise ValueError('native complete records repeat or reorder a step')
-                if step != last_step + 1:
-                    raise ValueError('native complete prefix has a step gap')
                 kind, origin = row.get('type'), row.get('source')
                 if not isinstance(kind, str) or not isinstance(origin, str):
                     raise ValueError('native record lacks type or source provenance')
+                if step <= last_step:
+                    raise _TranscriptFailure('native complete records repeat or reorder a step', continuity_lost=True)
+                if step != last_step + 1:
+                    if kind != 'GENERIC':
+                        raise _TranscriptFailure('native complete prefix has a step gap',
+                                                 continuity_lost=True, step_gap=True)
+                    # Parallel tool batches flush completed GENERIC steps in completion order
+                    # (e.g. an immediate INVALID schema rejection before a sibling tool finishes).
+                    # Accept a complete, duplicate-free permutation of [last_step+1..last_step+k];
+                    # pause pending if still mid-batch at EOF; fail on a true gap before non-GENERIC.
+                    batch, seen_steps = [], set()
+                    scan_idx, scan_pos = index, position
+                    batch_complete, batch_pending = False, None
+                    while scan_idx < len(lines):
+                        scan_line = lines[scan_idx]
+                        scan_end = scan_pos + len(scan_line)
+                        cand = json.loads(scan_line.decode('utf-8'))
+                        if not isinstance(cand, dict) or type(cand.get('step_index')) is not int:
+                            raise ValueError('native record lacks an integer step identity')
+                        cand_kind, cand_origin = cand.get('type'), cand.get('source')
+                        if not isinstance(cand_kind, str) or not isinstance(cand_origin, str):
+                            raise ValueError('native record lacks type or source provenance')
+                        if cand_kind != 'GENERIC':
+                            raise _TranscriptFailure('native complete prefix has a step gap',
+                                                     continuity_lost=True, step_gap=True)
+                        cand_step = cand['step_index']
+                        if cand_step <= last_step or cand_step in seen_steps:
+                            raise _TranscriptFailure('native complete records repeat or reorder a step',
+                                                     continuity_lost=True)
+                        if any(cand.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
+                            raise ValueError('native record explicitly marks incomplete or cropped content')
+                        cand_status = cand.get('status')
+                        if cand_status == 'RUNNING':
+                            batch_pending = 'native parallel step pending: RUNNING at step ' + str(cand_step)
+                            break
+                        if cand_status not in ('DONE', 'ERROR', 'INVALID'):
+                            raise ValueError('native record has an unsupported completion status')
+                        seen_steps.add(cand_step)
+                        batch.append((cand, scan_line, scan_pos, scan_end))
+                        scan_pos, scan_idx = scan_end, scan_idx + 1
+                        if seen_steps == set(range(last_step + 1, last_step + 1 + len(batch))):
+                            batch_complete = True
+                            break
+                    if batch_pending is not None:
+                        pending_reason = batch_pending
+                        break
+                    if not batch_complete:
+                        pending_reason = 'native parallel step pending before step ' + str(step)
+                        break
+                    for row_cand, row_line, row_pos, row_end in sorted(batch, key=lambda item: item[0]['step_index']):
+                        entry, epoch = build_entry(row_cand, row_line, row_pos, row_end, epoch)
+                        parsed.append(entry)
+                    last_step += len(batch)
+                    position = scan_pos
+                    index = scan_idx
+                    continue
                 status = row.get('status')
                 settlement = None
                 if status == 'RUNNING':
@@ -209,37 +442,20 @@ class Transcript:
                     if settlement is None:
                         pending_reason = 'native record is pending: RUNNING at step ' + str(step)
                         break  # Later ordinary rows cannot bridge a mutable gap.
-                elif status != 'DONE' and not (status == 'ERROR' and kind == 'GENERIC'):
+                elif status != 'DONE' and not (status in ('ERROR', 'INVALID') and kind == 'GENERIC'):
                     raise ValueError('native record has an unsupported completion status')
                 if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
                     raise ValueError('native record explicitly marks incomplete or cropped content')
-                cursor = f'{self.generation}:{position}:{next_position}:{digest(line)}'
-                normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
-                              'status': status, 'content_texts': content_texts(row.get('content')),
-                              'model': row.get('model')}
-                if kind == 'CHECKPOINT':
-                    epoch += 1
-                entry = {'generation': self.generation, 'native_session_id': native,
-                         'context_epoch': epoch, 'normalized': normalized,
-                         'status': row['status'], 'created_at': row.get('created_at'),
-                         'arrival_at': arrival, 'offset': position, 'end': next_position,
-                         'input_tokens': row.get('input_tokens'),
-                         'cache_read_tokens': row.get('cache_read_tokens'),
-                         'output_tokens': row.get('output_tokens')}
-                if settlement is not None:
-                    entry['background_settlement'] = settlement
-                if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
-                    expected = self.record['choices'].get('native_model_id')
-                    if expected and row.get('model') != expected:
-                        self.record['native_model_mismatch'] = {
-                            'expected': expected, 'actual': row.get('model'), 'cursor': cursor,
-                            'reason': 'native invocation model differs from this generation applied readback'}
-                    else:
-                        self.record.pop('native_model_mismatch', None)
+                entry, epoch = build_entry(row, line, position, next_position, epoch, settlement=settlement)
                 parsed.append(entry)
                 last_step, position = step, next_position
+                index += 1
         except (UnicodeError, ValueError, KeyError, TypeError) as error:
-            return self.unavailable(str(error), source)
+            lost = isinstance(error, _TranscriptFailure) and error.continuity_lost
+            intact = isinstance(error, _TranscriptFailure) and error.step_gap and (bool(old_rows) or offset == 0)
+            return self.unavailable(str(error), source, continuity_lost=lost,
+                                    committed_prefix_intact=intact,
+                                    committed_last_step=committed_last_step if intact else None)
         # Only the contiguous settled prefix becomes immutable evidence. An
         # ordinary RUNNING row can still change in place, including its length.
         # A positively sealed async start admits the original RUNNING bytes,
@@ -255,7 +471,9 @@ class Transcript:
                 with capture.open('r+b') as file:
                     existing = file.read()
                     if existing != raw[:offset]:
-                        return self.unavailable('retained native transcript capture differs from its committed prefix', source)
+                        return self.unavailable(
+                            'retained native transcript capture differs from its committed prefix',
+                            source, continuity_lost=True)
                     file.write(suffix)
                     file.flush()
                     os.fsync(file.fileno())

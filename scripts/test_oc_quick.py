@@ -174,6 +174,21 @@ class Ignition(unittest.TestCase):
             self.assertNotIn(oc_common.IGNITION_ROOT, s)
             self.assertNotIn("INIT", s)
 
+    def test_a_deepseek_conductor_carries_its_model_stamp(self):
+        # QUICK PROGRAM's *Your model* section routes from this trailing sentence (Conductor -001's extension,
+        # [desk:DR-20261205-184]): without it a quick DeepSeek Conductor never reaches its block.
+        s = oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", False, 1, False,
+                                             "opendesign/deepseek-v4.1-flash", "max")
+        self.assertTrue(s.endswith(" Your model: DeepSeek (opendesign/deepseek-v4.1-flash, max); harness: OpenCode."))
+
+    def test_no_model_stamps_nothing_and_keeps_todays_bytes(self):
+        bare = ("You are the CONDUCTOR. Read " + oc_common.QUICK_PAGE + " and follow it. Quick program at "
+                "[ap:ROOT01]; its job is [ap:JOB001]. Read all three in full, in one parallel batch. "
+                "Registry session number 001. human_present: false.")
+        self.assertEqual(oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", False, 1, False), bare)
+        self.assertEqual(oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", False, 1, False, None, None),
+                         bare)
+
 
 @pytest.mark.parametrize("brief", [None, "[ap:BRIEF1]"])
 @pytest.mark.parametrize("maps", [[], ["[ap:K8FSEV]", "[ap:MAP002]"]])
@@ -281,7 +296,11 @@ def full_launch(tmp_path, monkeypatch):
         commands.append(cmd)
         return result
 
-    result = SimpleNamespace(returncode=0, stdout="sid: ses_conductor\n", stderr="")
+    import oc_receipt
+    _rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session="ses_conductor", agent="conductor", root="[ap:ROOT01]", row=1,
+        allocation="created", ignited=True, bound=True))
+    result = SimpleNamespace(returncode=0, stdout=f"sid: ses_conductor\n{_rec}\n", stderr="")
     monkeypatch.setattr(oc_quick, "Workflowy", WF)
     monkeypatch.setattr(oc_quick, "wf_call", call)
     monkeypatch.setattr(oc_quick, "write_birth", card)
@@ -434,6 +453,89 @@ def test_native_worker_runtime_admission_uses_the_host_not_an_installed_agent(mo
     assert seen == [{"wait": False}]
 
 
+def test_antigravity_conductor_admission_probes_host_skips_opencode_catalog_and_refuses_bad_choice(monkeypatch, capsys):
+    import oc_agy
+    import oc_backend
+    seen = []
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: seen.append(kw) or object())
+    opencode_calls = []
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: opencode_calls.append((ref, kw)))
+    # Full program (no worker) with Neon Conductor: admits via agy_launch_choice + oc_agy.connect, zero OpenCode catalog calls
+    assert oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "xhigh") is None
+    assert seen == [{"wait": False}] and opencode_calls == []
+    # Quick program with OpenCode worker + Neon Conductor: only worker hits OpenCode catalog
+    assert oc_quick.check_runtimes("quick-sol61-fast-high", "antigravity/gemini-4-neon", "xhigh") == "opencode"
+    assert len(opencode_calls) == 1 and opencode_calls[0][1]["agent"] == "quick-sol61-fast-high"
+    # Unsupported variant is refused loudly before OpenCode catalog
+    opencode_calls.clear()
+    with pytest.raises(SystemExit) as refused:
+        oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "high")
+    assert refused.value.code == oc_backend.EXIT_ERROR and opencode_calls == []
+    assert "gemini-4-neon" in capsys.readouterr().err
+    # Failed host probe refuses loudly with EXIT_NO_HOST, never falls back to OpenCode
+    def absent(**_kw):
+        raise oc_backend.SeatError("❌ the running host does not expose the fresh Antigravity worker interface.",
+                                   oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_agy, "connect", absent)
+    with pytest.raises(SystemExit) as failed_probe:
+        oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "xhigh")
+    assert failed_probe.value.code == oc_backend.EXIT_NO_HOST and opencode_calls == []
+    assert "Antigravity" in capsys.readouterr().err
+
+
+def test_launch_result_recognises_every_conductor_id_and_rejects_prose():
+    import oc_receipt
+    agy = "agy-12345678-1234-4234-8234-1234567890ab"
+    cc = "cc-12345678-1234-4234-8234-1234567890ab"
+    for sid in (agy, cc, "ses_abc123"):
+        confirmed = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session=sid, allocation="created", ignited=True, bound=True))
+        got_confirmed, got_created, display, rec = oc_quick.launch_result(f"LAUNCHED · ⚡ test\n{confirmed}\n")
+        assert got_confirmed == sid and got_created is None and display.strip() == "LAUNCHED · ⚡ test" and rec["session"] == sid
+        unconfirmed = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "failed", session=sid, allocation="created", ignited=False, bound=False))
+        got_confirmed, got_created, _, _ = oc_quick.launch_result(f"CREATED {sid}\n{unconfirmed}\n")
+        assert got_confirmed is None and got_created == sid
+    # Prose-only output without a Contract C receipt never confirms or claims creation.
+    assert oc_quick.launch_result(f"LAUNCHED · ⚡ test\n  sid: {agy}\n")[:2] == (None, None)
+    assert oc_quick.launch_result(f"CREATED {agy}  title: 't'\n")[:2] == (None, None)
+
+
+def test_antigravity_conductor_dry_run_admits_and_real_launch_explicitly_refuses_until_piece_b(tmp_path, monkeypatch):
+    import oc_agy
+    import oc_seat_posture
+    job = tmp_path / "job.md"
+    job.write_text("## Task\nCheck admission.\n", encoding="utf-8")
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: object())
+    monkeypatch.setattr(oc_seat_posture, "posture_lines", lambda *a, **k: [])
+
+    async def fake_check(a, text):
+        return {"parent": {"uuid": "parent-uuid"}, "maps": [], "skyview": None}
+
+    monkeypatch.setattr(oc_quick, "check", fake_check)
+    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "362"})
+    monkeypatch.setattr(oc_quick, "create_home", lambda *a, **k: pytest.fail("must not write on dry-run or refusal"))
+    monkeypatch.setattr(oc_quick, "write_root", lambda *a, **k: pytest.fail("must not write on dry-run or refusal"))
+    monkeypatch.setattr(oc_quick.subprocess, "run", lambda *a, **k: pytest.fail("must not invoke oc_launch until Piece B"))
+
+    base_argv = ["oc_quick.py", "--full", "--parent", "[ap:DOCK01]", "--title", "neon-check",
+                 "--job", str(job), "--row", "IMPL.primary", "--authority", AUTH,
+                 "--purpose", "Check Neon Conductor admission.", "--no-map",
+                 "--model", "antigravity/gemini-4-neon", "--variant", "xhigh"]
+
+    # Dry run succeeds after admitting via agy_launch_choice + oc_agy.connect
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "argv", base_argv + ["--dry-run"])
+    with contextlib.redirect_stdout(out):
+        assert oc_quick.main() == 0
+    assert "Conductor antigravity/gemini-4-neon#xhigh" in out.getvalue() and "DRY RUN" in out.getvalue()
+
+    # Non-dry-run refuses explicitly before any Workflowy write or oc_launch call
+    monkeypatch.setattr(sys, "argv", base_argv)
+    with pytest.raises(SystemExit, match="Antigravity Conductor launch is not yet supported"):
+        oc_quick.main()
+
+
 class LaunchOrder(unittest.TestCase):
     """main's order of writes and starts: fork and fresh start the primary worker before the Conductor; scouted leaves
     it to the Conductor. Every Workflowy, session and subprocess step is stubbed."""
@@ -462,9 +564,13 @@ class LaunchOrder(unittest.TestCase):
             return "agy-12345678-1234-4234-8234-123456789abc" if worker_agent == "quick-neon-xhigh" else "ses_worker"
 
         def conductor(cmd, **kw):
+            import oc_receipt
             self.assertEqual(cmd[cmd.index("--name") + 1], f"⚡ {title}")
             events.append("conductor")
-            return argparse.Namespace(returncode=0, stdout=f"sid: {self.CONDUCTOR}\n", stderr="")
+            rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+                "ok", session=self.CONDUCTOR, agent="conductor", root="[ap:ROOT01]", row=1,
+                allocation="created", ignited=True, bound=True))
+            return argparse.Namespace(returncode=0, stdout=f"sid: {self.CONDUCTOR}\n{rec}\n", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp) / "job.md"
@@ -683,7 +789,11 @@ class ProjectMaps(unittest.TestCase):
              patch.object(oc_seat, "refuse_claude_fork"), patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
              patch.object(oc_quick, "oc_messages", return_value=[{"id": "msg_boundary"}]), \
              patch.object(oc_quick.subprocess, "run", return_value=argparse.Namespace(returncode=0,
-                          stdout=f"sid: {LaunchOrder.CONDUCTOR}", stderr="")) as conductor, \
+                          stdout=f"sid: {LaunchOrder.CONDUCTOR}\n" + __import__("oc_receipt").format_receipt(
+                              __import__("oc_receipt").build_receipt(
+                                  "ok", session=LaunchOrder.CONDUCTOR, agent="conductor", root="[ap:ROOT01]",
+                                  row=1, allocation="created", ignited=True, bound=True)) + "\n",
+                          stderr="")) as conductor, \
              contextlib.redirect_stdout(out):
             if "missing" in flags:
                 with self.assertRaisesRegex(SystemExit, "does not resolve.*nothing written"):
@@ -1222,7 +1332,11 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
     def conductor(*args, **kwargs):
         check_star()
         events.append('conductor')
-        return SimpleNamespace(returncode=0, stdout=f'sid: {LaunchOrder.CONDUCTOR}', stderr='')
+        import oc_receipt
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session=LaunchOrder.CONDUCTOR, agent="conductor", root="[ap:ROOT01]", row=1,
+            allocation="created", ignited=True, bound=True))
+        return SimpleNamespace(returncode=0, stdout=f'sid: {LaunchOrder.CONDUCTOR}\n{rec}\n', stderr='')
 
     monkeypatch.setattr(oc_quick, 'Workflowy', Workflowy)
     monkeypatch.setattr(oc_quick, 'check', check)
@@ -1446,7 +1560,12 @@ class SkyViewLaunch(unittest.TestCase):
              patch.object(oc_quick, "write_root", return_value=True) as write, \
              patch.object(oc_seat, "start_quick", return_value="ses_worker") as fresh, \
              patch.object(oc_quick.subprocess, "run", return_value=argparse.Namespace(
-                 returncode=0, stdout=f"sid: {LaunchOrder.CONDUCTOR}", stderr="")) as conductor, \
+                 returncode=0,
+                 stdout=f"sid: {LaunchOrder.CONDUCTOR}\n" + __import__("oc_receipt").format_receipt(
+                     __import__("oc_receipt").build_receipt(
+                         "ok", session=LaunchOrder.CONDUCTOR, agent="conductor", root="[ap:ROOT01]",
+                         row=1, allocation="created", ignited=True, bound=True)) + "\n",
+                 stderr="")) as conductor, \
              contextlib.redirect_stdout(out):
             if refused:
                 with self.assertRaisesRegex(SystemExit, refused):

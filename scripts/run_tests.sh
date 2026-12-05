@@ -7,6 +7,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TEST_VENV="$HOME/.local/share/opencode-companion/test-venv"
 export PYTHONDONTWRITEBYTECODE=1
+# Clear inherited host script paths so worktree runs (including pytest-xdist workers)
+# import the checkout under test rather than the primary checkout; tests may still set either locally.
+unset PYTHONPATH AGY_SCRIPTS
 
 if [ "${1:-}" = "--setup" ]; then
     shift

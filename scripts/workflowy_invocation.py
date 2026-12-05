@@ -386,6 +386,39 @@ def not_sent(exc):
     return all(_not_sent_one(item) for item in leaves)
 
 
+_SDK_INVALID_REQUEST = -32600
+_SDK_CONNECTION_CLOSED = -32000
+
+
+def _sdk_session_terminated(error: dict) -> bool:
+    """One reader for the MCP SDK's session-terminated rejection: typed data.code first, else text-only ErrorData.
+
+    mcp.client.streamable_http synthesizes ErrorData(code=-32600, message='Session terminated') with no data field.
+    """
+    data = error.get("data")
+    if isinstance(data, dict) and data.get("code") in {"session_terminated", "session_not_found"}:
+        return True
+    message = error.get("message")
+    return (error.get("code") == _SDK_INVALID_REQUEST and isinstance(message, str)
+            and message.lower() in {"session terminated", "session not found"})
+
+
+def _sdk_stream_ended_item(item) -> bool:
+    """One reader for the MCP SDK's abandoned SSE stream error: typed data.code first, else text-only ErrorData.
+
+    mcp.client.streamable_http reuses CONNECTION_CLOSED (-32000) for both daemon-restart 'Connection closed'
+    and 'SSE stream ended ...', with no data field distinguishing them.
+    """
+    error = as_dict(getattr(item, "error", None))
+    data = error.get("data")
+    if isinstance(data, dict) and data.get("code") == "sse_stream_ended":
+        return True
+    message = error.get("message")
+    if error.get("code") == _SDK_CONNECTION_CLOSED and isinstance(message, str):
+        return "sse stream ended" in message.lower()
+    return "sse stream ended" in str(item).lower()
+
+
 def _not_sent_one(exc):
     if isinstance(exc, TransportFailure):
         return exc.not_sent
@@ -398,9 +431,7 @@ def _not_sent_one(exc):
     # SDKs can preserve the server's JSON-RPC rejection instead of synthesizing
     # "Session terminated" from HTTP 404. Require the invalid-request envelope,
     # not an application/tool error or an exception merely quoting these words.
-    message = error.get("message")
-    return (error.get("code") == -32600 and isinstance(message, str)
-            and message.lower() in {"session terminated", "session not found"})
+    return _sdk_session_terminated(error)
 
 
 def transport_loss(exc):
@@ -412,16 +443,18 @@ def transport_loss(exc):
             return True
         if type(item).__module__.split(".")[0] in {"httpx", "httpx2", "httpcore", "httpcore2", "anyio"}:
             return True
+        if _sdk_session_terminated(as_dict(getattr(item, "error", None))) or _sdk_stream_ended_item(item):
+            return True
         text = str(item).lower()
         if any(s in text for s in ("session terminated", "session task", "connection closed",
-                                   "closed resource", "sse stream ended", "failed to parse json response",
+                                   "closed resource", "failed to parse json response",
                                    "server returned an error response", "timed out", "session is not running", "client is not connected")):
             return True
     return False
 
 
 def _stream_ended(exc):
-    return any("sse stream ended" in str(item).lower() for item in _leaves(exc))
+    return any(_sdk_stream_ended_item(item) for item in _leaves(exc))
 
 
 def _report_lost_reply(client, family, verb, params, attempt, sent_at, exc):

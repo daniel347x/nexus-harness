@@ -168,7 +168,7 @@ class PaneFixture:
             stdout, stderr = child.communicate(timeout=30)
         except subprocess.TimeoutExpired:
             child.kill()
-            child.communicate(timeout=30)
+            child.wait(timeout=5)
             raise
         finally:
             self.adopt_detached()

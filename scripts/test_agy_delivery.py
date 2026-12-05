@@ -510,3 +510,72 @@ def test_pending_frontier_does_not_hide_a_checkpoint_before_complete_acceptance(
         assert phase(record, owner.report()) == 'attention'
     finally:
         store.db.close()
+
+
+def test_original_error_typed_is_error_takes_precedence_over_error_text():
+    from claude_headless.agy_delivery import original_error
+    wf_call = {'name': 'mcp_workflowy_node', 'args': {'verb': 'read', 'params': {}}}
+    other_call = {'name': 'run_command', 'args': {}}
+    # Typed is_error=True proves error even with empty or omitted error text.
+    assert original_error({'is_error': True, 'error': '', 'toolCall': wf_call}) == {
+        'state': 'error', 'native_error': ''}
+    assert original_error({'isError': True, 'toolCall': wf_call}) == {
+        'state': 'error', 'native_error': None}
+    assert original_error({'toolCall': {**other_call, 'isError': True}, 'error': ''}) == {
+        'state': 'error', 'native_error': ''}
+    # Typed is_error=False wins over text truthiness, while preserving unknown upstream Workflowy status.
+    assert original_error({'is_error': False, 'error': 'ignored prose', 'toolCall': other_call}) == {
+        'state': 'not_error', 'native_error': 'ignored prose'}
+    assert original_error({'is_error': False, 'toolCall': other_call}) == {
+        'state': 'not_error', 'native_error': None}
+    assert original_error({'is_error': False, 'error': '', 'toolCall': wf_call}) == {
+        'state': 'unknown', 'native_error': ''}
+    # Fallback without typed is_error/isError keeps agy 1.5.25 string behavior.
+    assert original_error({'error': 'tool failed', 'toolCall': wf_call}) == {
+        'state': 'error', 'native_error': 'tool failed'}
+    assert original_error({'error': '', 'toolCall': other_call}) == {
+        'state': 'not_error', 'native_error': ''}
+
+
+def test_retained_reference_typed_artifact_and_changed_input_markers(tmp_path):
+    record = record_at(tmp_path)
+    base = post(tmp_path, record, b'typed body', step=2)
+    expected_path, expected_uri = retained_reference(base)
+
+    # Typed artifact/reference fields decide even with completely reworded result text.
+    for extra in (
+        {'outputFile': str(expected_path)},
+        {'retained_reference': expected_uri},
+        {'artifact': {'uri': expected_uri}},
+        {'artifact': {'path': str(expected_path)}},
+    ):
+        payload = {**base, 'result': 'Completely reworded preview without any banner.', **extra}
+        assert retained_reference(payload) == (expected_path, expected_uri)
+
+    # Typed inline markers skip banner parsing altogether.
+    assert retained_reference({**base, 'truncated': False}) is None
+    assert retained_reference({**base, 'outputFile': None}) is None
+
+    # Typed truncated=True without a reference or recognized banner raises loudly.
+    with pytest.raises(ValueError, match='unrecognized native retained-output framing'):
+        retained_reference({**base, 'truncated': True, 'result': 'Reworded preview without URI.'})
+
+    # Typed reference still enforces exact artifact root and step correlation.
+    wrong_step = {**base, 'outputFile': str(expected_path), 'stepIdx': 99}
+    with pytest.raises(ValueError, match='step'):
+        retained_reference(wrong_step)
+
+    # Typed changed-input marker tolerates a reworded leading notice (no English notice words).
+    reworded_notice = 'Hook updated payload before execution.\n\n'
+    banner_only = base['result']
+    reworded_payload = {**base, 'result': reworded_notice + banner_only}
+    assert retained_reference({**reworded_payload, 'argumentsModified': True}) == (expected_path, expected_uri)
+    assert retained_reference(reworded_payload, arguments_modified=True) == (expected_path, expected_uri)
+    assert retained_reference({**reworded_payload, 'changedArgumentsNotice': reworded_notice.strip()}) == (
+        expected_path, expected_uri)
+
+    # Typed arguments_modified=False forbids stripping a leading notice paragraph.
+    notice_payload = post(tmp_path, record, b'typed body', step=2,
+                          notice='Note: Tool arguments were modified: params.\n\n')
+    with pytest.raises(ValueError, match='unrecognized native retained-output framing'):
+        retained_reference(notice_payload, arguments_modified=False)

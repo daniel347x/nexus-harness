@@ -102,11 +102,13 @@ def close(host):
 
 def old_call(host):
     """K0's ``call``: v1 from the old path, with the wire's error form."""
+    from claude_headless.errors import error_dict
+
     def call(method, **params):
         try:
             return base.ask(host, method, params, old=True)
         except Exception as error:
-            raise HostError(f'{type(error).__name__}: {error}') from error
+            raise HostError(f'{type(error).__name__}: {error}', error=error_dict(error)) from error
     return call
 
 

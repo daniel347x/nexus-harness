@@ -1135,3 +1135,13 @@ def test_a_saved_chinese_rung_is_refused_before_any_start_under_the_no_chinese_r
     assert result["status"] == "unavailable" and result["text"] is None
     assert "is not allowed under the no-Chinese rule; not started." in result["error"]
     assert boom.seat.starts == []
+
+
+def test_answerer_start_opts_out_of_socket_result_instructions(tmp_path, monkeypatch):
+    """prepare_answer forbids writing ## Result in Workflowy; answer() tells start_quick socket_result=False."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")],
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-neon-xhigh"]}, noChinese=True))
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert boom.seat.starts[0]["socket_result"] is False
+    assert "**Never** write in Workflowy (no `## Result`" in boom.seat.starts[0]["attachment"]

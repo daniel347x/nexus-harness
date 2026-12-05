@@ -840,7 +840,7 @@ class _ExplainCard:
         name_file = Path(self.cfg["state_dir"]) / "desk/explain" / (self.rid + ".name")
         dock = self.cfg["desk_reports"]["dock"]
         argv = ["--about", dock, "--under", dock, "--trigger", "desk", "--name-file", str(name_file),
-                "--brief-file", "-"]
+                "--json", "--brief-file", "-"]
         if self.report["id"]:
             argv += ["--reuse", f"[ap:{self.report['id']}]"]
         name_file.write_text(name + "\n", encoding="utf-8")
@@ -849,22 +849,28 @@ class _ExplainCard:
             code, stdout, stderr = self.door(argv, brief, fds=(fd,))
         finally:
             name_file.unlink(missing_ok=True)
-        ident = re.search(r"^🖼️ report \[ap:([A-Z0-9]{6})\]", stdout, re.M)
-        folder = re.search(r"^folder[ \t]+(.+)$", stdout, re.M)
-        command = re.search(r"^start[ \t]+(.+)$", stdout, re.M)
-        if code or not (ident and folder and command):
+        from oc_common import ap_core
+        from oc_receipt import read_receipt
+        receipt = read_receipt(stdout)
+        report = receipt.get("report") if isinstance(receipt, dict) and receipt.get("outcome") == "ok" else None
+        raw_id = report.get("id") if isinstance(report, dict) else None
+        ident = ap_core(raw_id) if isinstance(raw_id, str) else None
+        folder = report.get("folder") if isinstance(report, dict) else None
+        start_argv = report.get("start") if isinstance(report, dict) else None
+        valid_start = isinstance(start_argv, list) and bool(start_argv) and all(isinstance(a, str) for a in start_argv)
+        if code or not (ident and isinstance(folder, str) and folder.strip() and valid_start):
             reason = (_explain_error(stderr) or _explain_error(stdout) or
                       f"html open exited {code} with no output") if code else (
                           "html open printed no readable receipt: " + (_explain_error(stdout) or "nothing"))
             return None, reason
-        self.report["id"] = ident[1]
-        directory = Path(folder[1].strip())
+        self.report["id"] = ident.upper()
+        directory = Path(folder.strip())
         try:
             directory = directory.relative_to(Path(self.cfg["nexus_data"]))
         except ValueError:
             pass
         self.report["folder"] = str(directory)
-        return shlex.split(command[1]), None
+        return list(start_argv), None
 
     def visit(self, fd):
         try:
@@ -913,10 +919,15 @@ class _ExplainCard:
                 except Exception as error:
                     return self.fail(f"could not tell whether a writer already started on {socket}: " + _explain_error(error))
             argv[argv.index("--agent") + 1] = self.cfg["desk_reports"]["writer"]
-            argv.append("--no-map")
+            if "--json" not in argv:
+                argv.append("--json")
+            if "--no-map" not in argv:
+                argv.append("--no-map")
             code, stdout, stderr = self.start(argv)
-            printed = re.search(r"^⚡ QUICK .*?\b((?:ses_|cc-)[A-Za-z0-9_-]+) ·", stdout, re.M)
-            sid = printed[1] if printed and printed[1] not in prior else None
+            from oc_receipt import read_receipt
+            receipt = read_receipt(stdout)
+            session = receipt.get("session") if isinstance(receipt, dict) else None
+            sid = session if isinstance(session, str) and session and session not in prior else None
             if not sid:
                 try:
                     sessions = [s for s in self.socket_sessions(socket) if s not in prior]

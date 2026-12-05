@@ -34,9 +34,10 @@ plugin calls `/api/tags` and `/api/show` under the base URL); the cloud `ollama-
 
 `ROUTES` in `proxy/oc_payload_proxy.py`: add `"‹prefix›": "https://‹upstream origin›"` (origin only; the path stays in
 the config's `baseURL`), and name the provider in the module docstring's wire-up paragraph. If the provider has a stop
-sign of its own (a risk-control 429, quota codes that must reach the fallback at once), add a classifier beside
-`kimi_429_kind` / `zai_429_kind`, register it in `ROUTE_429_KIND`, give it `route_max_retries` in `RETRY_DEFAULTS`, and
-test it in `scripts/test_oc_payload_proxy.py`. Every other route retries 408/429/5xx for about 25 minutes. A provider
+sign of its own (a risk-control 429, quota codes that must reach the fallback at once), add its codes and any fallback
+markers to `refusals.providers` in `config/allocator-providers.json` (shared with `scripts/usage_db_refusals.py`
+through `scripts/allocator_providers.py`), register its route wrapper in `ROUTE_429_KIND` or `ROUTE_ERROR_KIND`, give
+it `route_max_retries` in `RETRY_DEFAULTS`, and test it in `scripts/test_oc_payload_proxy.py`. Every other route retries 408/429/5xx for about 25 minutes. A provider
 whose transient refusals arrive under another status registers in `ROUTE_ERROR_KIND` instead, whose classifier reads
 every error body: OpenCode Go's (`go_refusal_kind`) retries its "cell is at capacity" HTTP 400 like a 429, honouring
 its "retry shortly (after N s)", within `route_retry_budget_s` (150 s from the request's arrival), then passes the
@@ -271,11 +272,13 @@ calls therefore read high. Open Design's row is its 0.5-times Coding Plan drain 
 OpenCode config, so the ledger compares directly with its $600 credit allowance. No allocator peak policy changes
 are part of this hookup.
 
-The peak clocks, the models either peak doubles, and every other provider-policy value (the maker families and their
-real model spellings, the allocator's no-Chinese rule and standing seat caps, its daily reserves, landing aim, hard cap and
-documented conversions) are data, in `config/allocator-providers.json` (schema `allocator-providers/1`), read by
-`scripts/allocator_providers.py`. Change policy there, never in the scripts; `scripts/test_allocator_providers.py`
-holds the shape.
+The peak clocks, the models either peak doubles, the unified provider refusal table (shared by `proxy/oc_payload_proxy.py`,
+`scripts/usage_db_refusals.py`, `scripts/usage_db_sources.py`, `scripts/usage_db_login.py` and `scripts/oc_subscriptions.py`),
+and every other provider-policy value (the maker families and their real model spellings, display labels, model variants
+and twins, Claude subscription plan tokens, the allocator's no-Chinese rule and standing seat caps, its daily reserves,
+landing aim, hard cap and documented conversions) are data, in `config/allocator-providers.json` (schema
+`allocator-providers/1`), read by `scripts/allocator_providers.py`. Change policy there, never in the scripts;
+`scripts/test_allocator_providers.py` holds the shape.
 
 ## 6 · The Rate Card
 
