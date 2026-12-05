@@ -606,6 +606,12 @@
     flush(open);
     const out = c.write(p.id, { mode, through }); if (out.refused) say(open, out.refused, true); return out;
   }
+  // @beacon[
+  //   id=opc-pane@noteComposerPaint,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Paint the shared note's controls from its core pill and ownership. Keep the completed writer outcome visible while its block picker awaits selection; a queued core write is not still provider work. Pending failures and local-save feedback keep their existing owners.,
+  // ]
   function paint() {
     if (!current) return;
     const open = current, c = composer(), s = c.state(), p = shownPill(open);
@@ -634,7 +640,7 @@
         : c.status(p.id).replace(/^(Refine failed:.*) · words kept\.$/, '$1 · your note is unchanged.');
       say(open, text, true);
     }
-    else if (p?.work.length) say(open, c.status(p.id));
+    else if (p?.work.length && !open.picker) say(open, c.status(p.id));
     open.local.textContent = c.storageError() ? 'not kept locally' : '';
     open.takeBack.hidden = s.owner;
     if (!open.microphone.title.includes('ElevenLabs')) open.microphone.title += ' · ElevenLabs Scribe';
