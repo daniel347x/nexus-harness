@@ -423,13 +423,24 @@ def test_full_runtime_admission_never_reads_a_worker(monkeypatch):
         native.assert_called_once_with(parse_model_ref("openai/gpt-6.1-sol#high"))
 
 
+def test_native_worker_runtime_admission_uses_the_host_not_an_installed_agent(monkeypatch):
+    import oc_agy
+    seen = []
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: seen.append(kw) or object())
+    monkeypatch.setattr(oc_seat, "agent_model", lambda *_a: pytest.fail("native alias has no agent file"))
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *_a, **_k: pytest.fail("not an OpenCode worker"))
+    monkeypatch.setattr(oc_quick, "validate_claude_conductor", lambda *_a, **_k: None)
+    assert oc_quick.check_runtimes("quick-neon-xhigh", "anthropic/claude-opus-5-5", "xhigh") == "antigravity"
+    assert seen == [{"wait": False}]
+
+
 class LaunchOrder(unittest.TestCase):
     """main's order of writes and starts: fork and fresh start the primary worker before the Conductor; scouted leaves
     it to the Conductor. Every Workflowy, session and subprocess step is stubbed."""
     CONDUCTOR = "cc-12345678-1234-1234-1234-123456789abc"
     MSGS = [{"type": "user", "id": "u1"}, {"type": "assistant", "id": "a1"}]
 
-    def launch(self, route: str, title: str = "t") -> tuple[list[str], str, int]:
+    def launch(self, route: str, title: str = "t", worker_agent: str | None = None) -> tuple[list[str], str, int]:
         events, notes = [], []
 
         async def check(a, job_text):
@@ -448,7 +459,7 @@ class LaunchOrder(unittest.TestCase):
         def worker(**kw):
             self.assertEqual(kw["title"], title)
             events.append("worker")
-            return "ses_worker"
+            return "agy-12345678-1234-4234-8234-123456789abc" if worker_agent == "quick-neon-xhigh" else "ses_worker"
 
         def conductor(cmd, **kw):
             self.assertEqual(cmd[cmd.index("--name") + 1], f"⚡ {title}")
@@ -460,6 +471,8 @@ class LaunchOrder(unittest.TestCase):
             job.write_text("## Task\nthree rows instead of two\n", encoding="utf-8")
             argv = ["oc_quick.py", "--parent", "[ap:DOCK01]", "--title", title, "--job", str(job), "--route", route,
                     "--authority", AUTH, "--purpose", "Why Dan wants it.", "--board", "", "--row", "RESEARCH.measure"] + (["--fork-from", "ses_mgr"] if route == "fork" else [])
+            if worker_agent:
+                argv += ["--worker", worker_agent]
             with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes"), \
                  patch.object(oc_quick, "check", check), patch.object(oc_quick, "create_home", create_home), \
                  patch.object(oc_quick, "write_root", write_root), \
@@ -483,6 +496,13 @@ class LaunchOrder(unittest.TestCase):
                 self.assertEqual(events, ["home", "worker", "root_note", "conductor"])
                 _, state = oc_common.quick_policy(text)
                 self.assertEqual((state["state"], state["worker_sessions"]), ("running", ["ses_worker"]))
+
+    def test_native_fresh_worker_reaches_start_and_is_recorded_without_an_agent_file(self):
+        events, text, rc = self.launch("fresh", worker_agent="quick-neon-xhigh")
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["home", "worker", "root_note", "conductor"])
+        _, state = oc_common.quick_policy(text)
+        self.assertEqual(state["worker_sessions"], ["agy-12345678-1234-4234-8234-123456789abc"])
 
     def test_scouted_leaves_the_worker_to_the_conductor(self):
         events, text, rc = self.launch("scouted")

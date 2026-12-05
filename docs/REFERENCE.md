@@ -1154,6 +1154,9 @@ Use a fresh socket each time and keep one large Workflowy read pending at a time
 reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
 concern at 95% (473,387), separately from the reported 1,048,576 native window. These are advice, not refusals.
 The native runtime can compact to a summary; the 100% compaction override has no verified effective readback.
+`oc.sh quick --route fresh --worker quick-neon-xhigh` also admits the alias; its Conductor still uses an existing
+Claude or OpenCode route. Native callers retain their own worker/helper identity in outgoing asks and steers,
+including when their host record is unreadable; they never become Dan's terminal or a Manager.
 
 A top-level session (every seat, quick worker, helper, fork and Conductor) never notifies whoever started it; only
 a background wait the caller started itself wakes it. So every script that leaves a session running prints one line
