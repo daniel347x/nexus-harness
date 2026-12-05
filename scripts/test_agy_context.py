@@ -178,3 +178,73 @@ def test_context_adapter_empty_schema_and_private_generation(tmp_path):
         bad['params']['arguments'] = args
         assert 'error' in agy_context_mcp.handle(bad, bound, '/unused', call=call)
     assert len(seen) == 1
+
+
+def test_completed_generic_error_is_a_tool_fact_not_a_model_usage_call(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        rows = [model_row(), {'step_index': 2, 'status': 'ERROR', 'source': 'MODEL',
+                             'type': 'GENERIC', 'content': 'synthetic ordinary tool error',
+                             'input_tokens': 999999, 'cache_read_tokens': 999999, 'output_tokens': 999999}]
+        payload = source_at(tmp_path, record, rows)
+        observer = Transcript(store, record)
+        source = observer.observe(payload)
+        assert source['ok'] and not source['pending'] and source['last_step'] == 2
+        assert observer.rows()[-1]['status'] == 'ERROR'
+        assert observer.rows()[-1]['content_texts'] == ['synthetic ordinary tool error']
+        report = context_report(store, record, Delivery(store, record))
+        assert report['ok'] and report['occupancy'] == 120
+        assert report['invocation']['step_index'] == 1
+        with Path(payload['transcriptPath']).open('ab') as file:
+            file.write((json.dumps(model_row(3, input_tokens=200)) + '\n').encode())
+        assert observer.observe(payload)['last_step'] == 3
+        assert context_report(store, record, Delivery(store, record))['occupancy'] == 220
+        # ERROR on a model response must not become a completed usage invocation.
+        with Path(payload['transcriptPath']).open('ab') as file:
+            file.write((json.dumps(model_row(4, status='ERROR')) + '\n').encode())
+        bad = observer.observe(payload)
+        assert not bad['ok'] and not bad['pending']
+        assert context_report(store, record, Delivery(store, record))['occupancy'] is None
+        assert observer.rows()[-1]['step_index'] == 3
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('tail', ['RUNNING', 'partial JSON'])
+def test_pending_frontier_commits_only_stable_rows_and_resumes_without_a_gap(tmp_path, tail):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        payload = source_at(tmp_path, record, [model_row()])
+        observer = Transcript(store, record)
+        assert observer.observe(payload)['ok']
+        path = Path(payload['transcriptPath'])
+        stable = {'step_index': 2, 'status': 'DONE', 'type': 'GENERIC',
+                  'source': 'MODEL', 'content': 'synthetic completed tool result'}
+        running = {**stable, 'step_index': 3, 'status': 'RUNNING', 'content': 'mutable'}
+        with path.open('ab') as file:
+            file.write((json.dumps(stable) + '\n').encode())
+            if tail == 'RUNNING':
+                file.write((json.dumps(running) + '\n' + json.dumps(model_row(4)) + '\n').encode())
+            else:
+                file.write(b'{"step_index":3')
+        pending = observer.observe(payload)
+        assert not pending['ok'] and pending['pending'] and pending['prefix_ok']
+        assert not pending.get('continuity_lost') and pending['last_step'] == 2
+        assert [row['step_index'] for row in observer.rows()] == [0, 1, 2]
+        retained = Path(pending['capture_path']).read_bytes()
+        assert retained == path.read_bytes()[:pending['offset']]
+        assert hashlib.sha256(retained).hexdigest() == pending['prefix_sha256']
+        assert context_report(store, record, Delivery(store, record))['occupancy'] is None
+        # Native completion may rewrite every uncommitted byte and its offsets.
+        completed = {**running, 'status': 'DONE', 'content': 'a longer completed native tool result'}
+        path.write_bytes(retained + (json.dumps(completed) + '\n' +
+                                    json.dumps(model_row(4, input_tokens=200)) + '\n').encode())
+        resumed = observer.observe(payload)
+        assert resumed['ok'] and not resumed['pending'] and resumed['last_step'] == 4
+        assert [row['step_index'] for row in observer.rows()] == [0, 1, 2, 3, 4]
+        assert context_report(store, record, Delivery(store, record))['occupancy'] == 220
+        assert Path(resumed['capture_path']).read_bytes() == path.read_bytes()
+    finally:
+        store.db.close()

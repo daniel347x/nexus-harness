@@ -121,7 +121,7 @@ def retained_reference(payload):
 #   id=opc@AgyDelivery,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Commit immutable per-call originals and manifests before pointers, every eligible pending result before one injection response, then native acceptance and consuming-invocation proofs independently; uncertain callbacks never replay source effects or semantic input.,
+#   comment=Own per-call originals plans and proofs from the completed native prefix, qualify a pending suffix separately from failed delivery and current residency, and never replay source effects or semantic input.,
 # ]
 class Delivery:
     """The insertion part of one existing host-owned Antigravity execution."""
@@ -246,7 +246,7 @@ class Delivery:
         return partition_utf8(raw)
 
     def prepare(self, payload, callback_id, *, continuity, watermark):
-        """One durable ordered batch per observed boundary; late results remain queued."""
+        """One batch at a complete boundary; late or pending-frontier results stay queued."""
         existing = self.store.agy_get('batch', self.sid, callback_id)
         if existing:
             return existing['response']
@@ -261,6 +261,8 @@ class Delivery:
         if not eligible:
             return {}
         if not continuity.get('ok'):
+            if continuity.get('pending') and continuity.get('prefix_ok') and not continuity.get('continuity_lost'):
+                return {}  # The same retained queue waits for a verified native boundary.
             for result in eligible:
                 result.update(state='unknown', residency='unknown',
                               reason='cannot prepare insertion without continuous native prefix: ' +
@@ -318,11 +320,27 @@ class Delivery:
                     self.put(result)
 
     def reconcile(self, rows, continuity):
-        """Pure P3 proof plus current residency; never reinsert or repeat a source call."""
+        """Use the stable prefix while qualifying a pending or failed observation.
+
+        No mutable suffix can prove current residency, acceptance or a new
+        consuming invocation. Completed prefix rows can still prove historical
+        delivery. Existing failures are not cleared by pending work.
+        """
+        pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
+                       not continuity.get('continuity_lost'))
+        for result in self.results():
+            result['observation_pending'] = pending
+            if pending:
+                result.update(observation_reason=continuity['reason'])
+            else:
+                result.pop('observation_reason', None)
+            self.put(result)
         for batch in self.store.agy_records('batch', self.sid):
             for rid in batch['result_ids']:
                 result = self.store.agy_get('result', self.sid, rid)
-                if not continuity.get('ok'):
+                if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
+                    continue  # Pending work is not a disposition of a known failure.
+                if not continuity.get('ok') and not pending:
                     result.update(state='unknown', residency='unknown',
                                   reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
                     self.put(result)
@@ -353,9 +371,13 @@ class Delivery:
                                    row['step_index'] > batch['after_step'] for row in rows)
                 later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
                                       row['step_index'] > batch['after_step'] for row in rows)
+                observed = proof.get('native_order') or []
+                pending_ranges = (pending and not proof.get('intervening_checkpoint') and
+                                  observed == list(range(len(observed))) and
+                                  all(entry['count'] <= 1 for entry in proof['range_occurrences']))
                 if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
-                        not later_sdk_input and
-                        result['state'] in ('prepared', 'emitted')):
+                        (not later_sdk_input or pending_ranges) and
+                        result['state'] in ('prepared', 'emitted', 'accepted')):
                     state, reason = result['state'], result['reason']
                 result.update(state=state, reason=reason, proof=proof,
                               residency='full original observed' if state == 'delivered' else
@@ -409,12 +431,20 @@ class Delivery:
                 batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
             self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
         self.reconcile_inline(rows, continuity)
+        if pending:
+            for result in self.results():
+                result['residency'] = 'unverified beyond the completed native prefix'
+                self.put(result)
 
     def reconcile_inline(self, rows, continuity):
+        pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
+                       not continuity.get('continuity_lost'))
         for result in self.results():
             if result.get('route') != 'inline':
                 continue
-            if not continuity.get('ok'):
+            if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
+                continue
+            if not continuity.get('ok') and not pending:
                 result.update(state='unknown', residency='unknown',
                               reason='inline native source continuity is unavailable: ' +
                               continuity.get('reason', 'unknown'))
@@ -451,12 +481,17 @@ class Delivery:
         boundary or batch, plus whole-history state counts. Full range receipts
         stay in the operator view and Store. This avoids recursively returning
         large proof arrays through the context MCP result, whose native output
-        behavior is intentionally unchanged.
+        behavior is intentionally unchanged. Pending observation qualifies current
+        residency without erasing historical receipts or concealing real failures.
         """
         results = [{key: value for key, value in result.items() if key not in
                     ('tool_args', 'pointer', 'manifest')} for result in self.results()]
         incomplete = [r['result_id'] for r in results if r.get('required') and
-                      r['state'] not in ('delivered',)]
+                       (r['state'] != 'delivered' or r.get('observation_pending'))]
+        source = self.store.agy_get('source', self.sid, self.record['generation']) or {}
+        observation_pending = bool(any(r.get('observation_pending') for r in results) or
+                                   source.get('pending') and source.get('prefix_ok') and
+                                   not source.get('continuity_lost'))
         coverage = self.record.get('hook_coverage') or {}
         coverage_known = coverage.get('state') == 'observed' and not coverage.get('missing')
         counts = {}
@@ -471,7 +506,8 @@ class Delivery:
                        latest_batch is not None and result.get('batch_id') == latest_batch]
             keys = ('result_id', 'native_session_id', 'tool_call_id', 'tool_name', 'original_error',
                     'source_bytes', 'source_sha256', 'state', 'reason', 'residency', 'route',
-                    'required', 'batch_id', 'context_epoch', 'generation', 'delivered_at_invocation')
+                     'required', 'batch_id', 'context_epoch', 'generation', 'delivered_at_invocation',
+                     'observation_pending', 'observation_reason')
             compact_results = []
             for result in results:
                 item = {key: result[key] for key in keys if key in result}
@@ -490,7 +526,11 @@ class Delivery:
             results = compact_results
         return {'results': results, 'required_incomplete': bool(incomplete),
                 'incomplete_result_ids': incomplete,
-                'complete': not incomplete and coverage_known,
+                'complete': not incomplete and coverage_known and not observation_pending,
+                'observation_pending': observation_pending,
+                'observation_reason': (source.get('reason') or next((
+                    r.get('observation_reason') for r in results if r.get('observation_pending')), None)
+                                       if observation_pending else None),
                 'hook_coverage_known': coverage_known,
                 'reason': None if coverage_known else 'native hook coverage is unknown or incomplete',
                 'total_results': total, 'states': counts,
