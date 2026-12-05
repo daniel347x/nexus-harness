@@ -1701,6 +1701,14 @@ inspection (potentially large; redirect to a file). Result tails and numeric wai
 Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
 
+Native transcript continuity belongs to `claude_headless.agy_context.Transcript`. Ordinary `RUNNING`
+rows and partial tails stay outside its pinned prefix. A background command can leave a permanent
+`GENERIC / RUNNING` async start; the owner admits those original bytes only after a complete native
+`SYSTEM_MESSAGE` matches the same conversation, task and start step as finished or canceled.
+Later ordinary steps or an async start alone are not that evidence. Every admitted byte still
+participates in strict prefix SHA-256 continuity. This frontier correction does not settle native
+turns, input receipts, tasks or wakes; the existing phase and required-delivery checks still do that.
+
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
 lives in `oc_client.py`. Two modules:

@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from zoneinfo import ZoneInfo
 
@@ -36,12 +37,15 @@ def positive_count(value, *, zero=True):
 #   id=opc@AgyTranscript,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Verify and retain the stable completed native prefix including generic tool errors, stop before mutable records or trailing bytes without claiming continuity loss, and qualify only completed model usage.,
+#   comment=Retain the exact native prefix including generic errors and background RUNNING rows with matching system completion evidence, stop before still-mutable records, preserve strict prefix hashes and qualify only completed model usage.,
 # ]
 class Transcript:
     """One source identity and committed prefix per frontend generation.
 
-    A mutable row or partial tail stays beyond the committed frontier. Completed
+    A mutable row or partial tail stays beyond the committed frontier. A native
+    background RUNNING row can instead be a permanent async start record: only
+    its exact task's system completion can settle it here, without changing the
+    recorded status or claiming native turn/task/wake settlement. Completed
     generic ERROR rows are tool facts, not successful model usage or turn errors.
     Replacement, changed prefixes and malformed records are unavailable facts;
     they are never silently treated as a new empty trajectory.
@@ -68,8 +72,64 @@ class Transcript:
         return [entry['normalized'] for entry in self.store.agy_records('native', self.sid)
                 if entry['generation'] == self.generation]
 
+    # @beacon[
+    #   id=opc@agy_background_completion,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Match an exact native task and step from async start framing to a DONE system completion in the same contiguous snapshot; lookahead is evidence only and cannot admit intervening mutable rows.,
+    # ]
+    def background_completion(self, row, lines, position):
+        """Match native async start and terminal system framing in this same snapshot.
+
+        Lookahead supplies evidence, never rows across a mutable gap. Every
+        intervening record must have contiguous identity and complete framing.
+        The main observe loop still owns admission, exact capture and hashing.
+        Neither a later ordinary step nor the async start alone is completion.
+        """
+        native, step = self.record['native_session_id'], row['step_index']
+        task = native + '/task-' + str(step)
+        content = row.get('content')
+        if (row.get('type') != 'GENERIC' or row.get('source') != 'MODEL' or
+                not isinstance(content, str) or not re.match(
+                    r'\ACreated At: [^\r\n]+\nTool is running as a background task with task id: ' +
+                    re.escape(task) + r'(?:\n|\Z)', content)):
+            return None
+        header = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+            'It is provided by the system as important information to pay attention to.\n\n'
+            '<SYSTEM_MESSAGE>\n')
+        pattern = (re.escape(header) + r'\[Message\] timestamp=\S+ sender=' + re.escape(task) +
+                   r' priority=MESSAGE_PRIORITY_(?:HIGH|LOW) content=Task id "' + re.escape(task) +
+                   r'" (?P<outcome>finished|was canceled) with result:\n')
+        for line in lines:
+            end = position + len(line)
+            try:
+                candidate = json.loads(line.decode('utf-8'))
+            except (UnicodeError, ValueError):
+                return None
+            if (not isinstance(candidate, dict) or type(candidate.get('step_index')) is not int or
+                    candidate['step_index'] != step + 1 or
+                    not isinstance(candidate.get('type'), str) or
+                    not isinstance(candidate.get('source'), str) or
+                    (candidate.get('status') not in ('DONE', 'RUNNING') and not (
+                        candidate.get('status') == 'ERROR' and candidate['type'] == 'GENERIC')) or
+                    any(candidate.get(key) is True for key in
+                        ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
+                return None
+            text = candidate.get('content')
+            if (candidate['type'] == 'SYSTEM_MESSAGE' and candidate['source'] == 'SYSTEM' and
+                    candidate['status'] == 'DONE' and isinstance(text, str) and
+                    text.endswith('\n</SYSTEM_MESSAGE>')):
+                match = re.match(pattern, text)
+                if match:
+                    return {'task_id': task, 'step_index': candidate['step_index'],
+                            'cursor': f'{self.generation}:{position}:{end}:{digest(line)}',
+                            'outcome': match['outcome']}
+            step, position = candidate['step_index'], end
+        return None
+
     def observe(self, payload, *, arrival=None):
-        """Commit a contiguous completed prefix; qualify pending suffixes without skipping them."""
+        """Commit the exact settled prefix, requiring task-matched evidence for async RUNNING."""
         source = self.source()
         if source.get('continuity_lost'):
             return source  # No automatic new parse origin after a lost native trajectory.
@@ -111,7 +171,8 @@ class Transcript:
         last_step = old_rows[-1]['step_index'] if old_rows else -1
         epoch = self.record.get('context_epoch', 0)
         try:
-            for line in suffix.splitlines(keepends=True):
+            lines = suffix.splitlines(keepends=True)
+            for index, line in enumerate(lines):
                 next_position = position + len(line)
                 row = json.loads(line.decode('utf-8'))
                 if not isinstance(row, dict) or type(row.get('step_index')) is not int:
@@ -125,10 +186,13 @@ class Transcript:
                 if not isinstance(kind, str) or not isinstance(origin, str):
                     raise ValueError('native record lacks type or source provenance')
                 status = row.get('status')
+                completion = None
                 if status == 'RUNNING':
-                    pending_reason = 'native record is pending: RUNNING at step ' + str(step)
-                    break  # Later complete rows cannot bridge a mutable gap.
-                if status != 'DONE' and not (status == 'ERROR' and kind == 'GENERIC'):
+                    completion = self.background_completion(row, lines[index + 1:], next_position)
+                    if completion is None:
+                        pending_reason = 'native record is pending: RUNNING at step ' + str(step)
+                        break  # Later ordinary rows cannot bridge a mutable gap.
+                elif status != 'DONE' and not (status == 'ERROR' and kind == 'GENERIC'):
                     raise ValueError('native record has an unsupported completion status')
                 if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
                     raise ValueError('native record explicitly marks incomplete or cropped content')
@@ -145,6 +209,8 @@ class Transcript:
                          'input_tokens': row.get('input_tokens'),
                          'cache_read_tokens': row.get('cache_read_tokens'),
                          'output_tokens': row.get('output_tokens')}
+                if completion is not None:
+                    entry['background_completion'] = completion
                 if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
                     expected = self.record['choices'].get('native_model_id')
                     if expected and row.get('model') != expected:
@@ -157,9 +223,10 @@ class Transcript:
                 last_step, position = step, next_position
         except (UnicodeError, ValueError, KeyError, TypeError) as error:
             return self.unavailable(str(error), source)
-        # Only the contiguous completed prefix becomes immutable evidence. A
-        # RUNNING row can be rewritten in place, including its length and all
-        # following offsets, without changing any previously committed byte.
+        # Only the contiguous settled prefix becomes immutable evidence. An
+        # ordinary RUNNING row can still change in place, including its length.
+        # A task-matched async completion admits the original RUNNING bytes,
+        # never a fabricated DONE row; any later change still loses continuity.
         end, suffix = position, raw[offset:position]
         if pending_reason is None and end < len(raw):
             pending_reason = 'native transcript has a partial trailing record'

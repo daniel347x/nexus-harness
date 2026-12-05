@@ -18,7 +18,7 @@ from claude_headless.client import Client, HostError
 from claude_headless.host import Host
 from claude_headless.seat_prompt import SEPARATOR
 from claude_headless.store import Store
-from test_agy_context import model_row, record_at, source_at
+from test_agy_context import background_rows, model_row, record_at, source_at
 from test_agy_delivery import post, recording_pure
 from claude_headless.agy_context import Transcript
 from claude_headless.agy_delivery import Delivery, canonical, sha
@@ -394,6 +394,63 @@ def test_settled_pending_frontier_is_unknown_not_done(observation_owner, monkeyp
     receipt['responded'] = True
     owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
     assert wait() == 5
+
+
+def test_background_completion_restores_delivery_context_and_ordinary_wait(
+        observation_owner, monkeypatch, tmp_path):
+    owner = observation_owner
+    wait = observation_wait(owner, monkeypatch, tmp_path)
+    rows = background_rows()[17:]
+    native = owner.record['native_session_id']
+    for row in rows:
+        row['step_index'] -= 13
+        if 'content' in row:
+            row['content'] = row['content'].replace(
+                '00000000-0000-4000-8000-000000000001', native).replace('/task-17', '/task-4')
+    with owner.path.open('ab') as file:
+        file.write(b''.join((json.dumps(row) + '\n').encode() for row in rows[:3]))
+    # A later required result cannot be injected while the start has no completion.
+    delivery = owner.session.delivery
+    delivery.retain(post(tmp_path, owner.record, b'neutral later required source',
+                         call='neutral later call', step=5), 10)
+    pending = owner.runtime.state(owner.record['execution_id'])
+    assert pending['context']['occupancy'] is None and pending['delivery']['observation_pending']
+    assert delivery.prepare({'initialNumSteps': 7}, 'before completion',
+                            continuity=pending['context']['source'], watermark=10) == {}
+    assert delivery.results()[-1]['state'] == 'retained'
+    assert wait() == 2
+    # The original RUNNING bytes stay unchanged; native appends its task completion.
+    with owner.path.open('ab') as file:
+        file.write(b''.join((json.dumps(row) + '\n').encode() for row in rows[3:]))
+    progressed = owner.runtime.state(owner.record['execution_id'])
+    assert progressed['context']['ok'] and progressed['context']['occupancy'] == 120
+    assert not progressed['delivery']['observation_pending'] and progressed['phase'] == 'running'
+    response = delivery.prepare({'initialNumSteps': 9}, 'after completion',
+                                continuity=progressed['context']['source'], watermark=10)
+    assert response['injectSteps']
+    delivery.emitted('after completion', sha(canonical(response).encode()), 10)
+    with owner.path.open('ab') as file:
+        for step, message in enumerate(response['injectSteps'], 9):
+            file.write((json.dumps({'step_index': step, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
+                                    'status': 'DONE', 'content': message['userMessage']}) + '\n').encode())
+        file.write((json.dumps(model_row(9 + len(response['injectSteps']), input_tokens=300)) + '\n').encode())
+    delivered = owner.runtime.state(owner.record['execution_id'])
+    assert delivered['context']['occupancy'] == 320 and delivered['delivery']['complete']
+    assert all(result['state'] == 'delivered' for result in delivered['delivery']['results'])
+    assert owner.session.transcript.rows()[4]['status'] == 'RUNNING'
+    # Frontier settlement is not native task, wake, input or turn settlement.
+    owner.record.update(own_turn='idle', active_response=None, fully_idle=False, wake_pending=True,
+                        final_response={'stopReason': 'end_turn'},
+                        tasks={'coverage': 'complete', 'items': [{'id': 'neutral task', 'state': 'running'}]})
+    receipt = owner.runtime.store.agy_get('receipt', owner.record['host_uuid'], owner.mid)
+    receipt['responded'] = True
+    owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
+    assert wait() == 2
+    owner.record['tasks']['items'] = []
+    assert wait() == 2
+    owner.record.update(wake_pending=False, fully_idle=True)
+    assert wait() == 0
+    assert len(owner.runtime.store.agy_records('batch', owner.record['host_uuid'])) == 2
 
 
 def test_complete_append_and_private_hooks(tmp_path):
