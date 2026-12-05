@@ -265,7 +265,7 @@ class MemoryJournal:
         return f"memory:{len(self.lines)}"
 
     def read(self, cursor: str):
-        start = int(str(cursor).rpartition(":")[2] or 0)
+        start = int(str(cursor or "").rpartition(":")[2] or 0)
         return [(f"memory:{i}", e) for i, e in enumerate(self.lines[start:], start)], f"memory:{len(self.lines)}"
 
 
