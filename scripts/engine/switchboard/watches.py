@@ -38,7 +38,7 @@ import json
 import time
 
 from ..meta.rules import (CAUSES, HUMAN_POINTER, MANAGER_SENDERS, NOTICE_SENDERS, PEER_SENDERS,  # noqa: F401
-                          RESUME_KINDS, cause, open_waits, reanchor)   # Meta's reading rules (spec VXED27 §6; U04)
+                          RESUME_KINDS, backend_of, cause, open_waits, reanchor)   # Meta's rules (VXED27 §6; U04)
 from ..seats.policy import LOG_ONLY as LOG_ONLY_CLASS   # the delivery table's class: journalled, never rung
 from ..store import Store
 from . import death
@@ -69,6 +69,7 @@ TAKEN = ("steer.arrived", "seat.ended", "conductor.seated")   # Meta's events a 
 LOG_ONLY = ("relay", "ask", "resume", "notice", "peer")
 STALL = ("dan", "manager", "unknown")   # also the order a turn's cause is chosen in: the most-ringing, most specific
 STEERS = ("dan", "manager")          # a steer: after one, a program that had already finished only rests (§17, S-D)
+LIVE_WRITER = "native writer may still be active; do not start a replacement"   # an occupied agy- target's attention
 SAID = {"relay": "the inbox's relay of the primary's answer", "ask": "a question (oc.sh ask)",
         "dan": "Dan's ruling", "manager": "a Manager's steer", "resume": "a launch or resume",
         "notice": "a notice", "peer": "a message from its program", "unknown": "an input of unknown cause"}
@@ -402,7 +403,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its told once key, the open episode's stop identity, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; an episode Program Core reads ended (a positive ending it kept, S3ICPQ A1) tells nothing for its own keys, so the same question asked after it is a new halt; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its told once key, the open episode's stop identity, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; an episode Program Core reads ended (a positive ending it kept, S3ICPQ A1) tells nothing for its own keys, so the same question asked after it is a new halt; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass. An agy- seat (Neon Piece 1): its landing counts only as its own collection rule allows (_facts), otherwise attention; attention while its writer may be live carries LIVE_WRITER (never start a replacement), and a host restart that closed its native pipe is named on an attention ring, never rested.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -509,7 +510,8 @@ class Watches:
             mark.pop("hang_rang", None)
             return update(self.store, w["id"], mark=mark, **({"state": "open"} if w["state"] == "rang" else {})), None
         mark["pending"] = {"event": e["id"], "phase": e.get("phase"), "at": float(e.get("at") or now),
-                           "reasons": list(e.get("reasons") or [])}
+                           "reasons": list(e.get("reasons") or []),
+                           **({"native": e["native"]} if isinstance(e.get("native"), dict) else {})}
         mark.pop("hang_rang", None)
         return update(self.store, w["id"], mark=mark), None
 
@@ -568,10 +570,17 @@ class Watches:
                                "ORDER BY id DESC LIMIT 1", (w["target"], int(pending.get("event") or 0)))
         return (json.loads(rows[0]["body"]).get("cause") if rows and rows[0]["body"] else None) or "unknown"
 
-    def _facts(self, w: dict) -> dict:
+    # @beacon[
+    #   id=engine-sb@_facts,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records (U04 waits, stop, Seal; quick_state, the card) and its Result socket's marks; a seat's own socket's marks. An agy- seat (Neon Piece 1) is checked as its own collection checks it (_native): its landing counts only on a done turn with required delivery complete and a newest Result or PARTIAL attributed to this execution and first input; else attention, and unreadable coverage or socket is doubt. What Meta cannot give is named in why (doubt rings).,
+    # ]
+    def _facts(self, w: dict, pending: dict | None = None) -> dict:
         """The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records
-        (quick_state, the 📇 card, stale before this run) and its Result socket's marks; a seat's own socket's marks.
-        What Meta cannot give is named in ``why`` (doubt rings)."""
+        (quick_state, the 📇 card, stale before this run) and its Result socket's marks; a seat's own socket's marks,
+        an Antigravity seat's checked against its turn end's stored host facts (``_native``). What Meta cannot give is
+        named in ``why`` (doubt rings)."""
         facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
                  "card": None, "why": []}
         if w.get("conductor") and w.get("program"):
@@ -616,7 +625,35 @@ class Watches:
         if socket:
             facts["socket"] = socket
             self._marks(socket, facts, "socket")
+        if backend_of(w.get("target")) == "antigravity":
+            self._native(w, facts, pending or {})
         return facts
+
+    def _native(self, w: dict, facts: dict, pending: dict) -> None:
+        """An Antigravity seat's turn end, checked as its own collection checks it (``oc_agy.collection``: one rule with
+        ``seat wait``, its attribution ``oc_agy.result_boundary_matches``) over the stored host facts Meta journalled
+        with the turn end and its socket's note read through Meta. Only a done turn's landing can count (``oc_agy.wait``
+        collects only a done turn); with required delivery complete and the newest Result or PARTIAL attributed to this
+        execution and first input it counts. Otherwise the landing never counts: no current Result, one not attributed
+        (a reused socket's older Result) or required delivery incomplete is ``native['attention']``; delivery coverage,
+        the boundary or the socket unreadable is doubt."""
+        native = pending.get("native")
+        facts["native"] = native = dict(native) if isinstance(native, dict) else None
+        if native is None:
+            facts["why"].append("its native turn end carries no stored host facts")
+            return
+        if pending.get("phase") != "done":
+            facts["landed"], facts["heading"] = "none", None
+            return
+        import oc_agy
+        record = {"execution_id": w["target"], "socket": native.get("socket"), "last_input_uuid": native.get("last_input"),
+                  "labels": {"result_boundary": native.get("boundary")}, "delivery": native.get("delivery")}
+        code, said = oc_agy.collection(record, read=self.meta.note)
+        if code == oc_agy.EXIT_UNKNOWN:
+            facts["why"].append(said)
+        elif code != 0:
+            native["attention"] = said
+            facts["landed"], facts["heading"] = "none", None
 
     def _lifecycle(self, program: str) -> dict | None:
         try:
@@ -645,7 +682,8 @@ class Watches:
         episode anchor; a new open wait the durable record already told, or one carrying a decision, rests; an untold
         one rings once, its once key recorded after the ring; then the stop transition records the stop."""
         pending = mark.pop("pending")
-        facts = self._facts(w)
+        facts = self._facts(w, pending)
+        native = facts.get("native")   # an agy- seat's stored host facts at its turn end (Neon Piece 1), else None
         episode = facts.get("stop") or {}
         anchor = episode["anchor"] if episode.get("ended") is None and isinstance(episode.get("anchor"), int) else \
             int(float(pending["at"]))   # the open episode's anchor, else this stop's (U04 §6.7, B31ZYM 1)
@@ -663,7 +701,7 @@ class Watches:
             found = [f for f in found if f != "halt"]
         snap["finish"] = held(w.get("facts"), snap)   # kept with the facts: the finish this watch has said
         why = self._cause(w, mark, pending)
-        phase, reasons = pending.get("phase"), pending.get("reasons") or []
+        phase, reasons = pending.get("phase"), list(pending.get("reasons") or [])
         mark["classified"] = pending["event"]
         mark.pop("hang_rang", None)
         mark["causes"] = []   # the next turn's inputs start afresh (with none, its cause is the newest input's)
@@ -679,6 +717,8 @@ class Watches:
             kind = found[0]
         elif phase in ("failed", "attention"):   # an error stop (seat.failed), or another stop to look at
             kind = phase
+        elif (native or {}).get("attention"):    # an agy- seat done without its own Result or complete delivery
+            kind, reasons = "attention", [native["attention"], *reasons]
         elif turn == "waiting":
             kind, said = "waiting", "; ".join(reasons) or "idle, waiting on its own background work"
         elif new and not untold:   # a halt the record already told, or the Docket's own decisions (§6.7)
@@ -698,6 +738,13 @@ class Watches:
             named = death.stop_cause(w["target"], float(pending["at"]), death.restarts(world))
             if named:
                 kind, said = "rested", f"its stop was {named}"
+        if native is not None and kind in ("stalled", "attention"):   # a host restart closed its pipe: never a rest
+            closed = death.native_restart(w["target"], float(pending["at"]), death.restarts(world))
+            if closed:
+                kind, reasons = "attention", [*reasons, f"{closed} closed its native pipe: the job did not finish"]
+        if native is not None and native.get("occupied") is not False and kind in ("attention", "failed", "stalled",
+                                                                                    "unreadable"):
+            reasons = [*reasons[:1], LIVE_WRITER, *reasons[1:]]   # its writer may still run: never replace it
         event = EVENT_OF[kind]
         verdict = world["classify"](event, w)
         closing = "closed" if turn == "gone" else None

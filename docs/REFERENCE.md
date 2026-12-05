@@ -1327,7 +1327,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
 - **Watches** (the engine's, `engine.switchboard.watches`, spec [ap:D0GOY0] §15; the inbox arms nothing): every
   Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's, a self-resume) registers its program, owned by the
   Manager on duty and resolved when it rings, whether or not the inbox covers; by hand, `watch (SESSION | "[ap:PROG]")
-  [--program "[ap:P]"] [--by WHO]`, `unwatch`, `watches [--json]` (the keeper, and each live watch). The keeper looks
+  [--program "[ap:P]"] [--by WHO]` (SESSION `cc-…`, `ses_…` or an exact `agy-‹uuid›`), `unwatch`, `watches [--json]`
+  (the keeper, and each live watch). An `agy-` seat rings `finished` only on a done turn whose required delivery is
+  complete and whose socket's newest Result or PARTIAL carries its own attribution line (`oc_agy.collection`'s rule);
+  anything else is attention, and attention while its native writer may still run says so: never start a replacement.
+  Its last words are that Result, or the host's reasons; never a `seat wait` on it. The keeper looks
   at each watched Conductor or seat every pass, follows a handover to the program's newest Conductor, and journals each
   new input with its **cause**, read from its send stamp: the inbox's relay, a question (`oc.sh ask`), Dan's ruling, a
   Manager's steer, a launch or resume, a notice, a message from inside the program, or unknown. A turn end **rings only
@@ -1556,8 +1560,13 @@ closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.js
 Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]), two steps of the keeper's pass on the
 same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
 program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
-a cursor), from three feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the NEXUS write
-journal) into an index in the store that `oc.sh meta rebuild` can drop. Durable record kinds live separately in
+a cursor), from four feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the host's stored
+Antigravity cards, the NEXUS write journal) into an index in the store that `oc.sh meta rebuild` can drop. An `agy-`
+session (a native Neon seat) is a first-class session: its state is the host's stored phase (`UNKNOWN` while the host is
+unsure or silent; `busy` while its card reads attention with its writer not proved settled; `ended` once its owner is
+gone), read through `changes`, `select` and `inputs` only, never the host's `state`. A host that does not advertise
+`antigravity_feed` leaves the feed `not offered` (its cursor row: `silent: host predates antigravity_feed`), which
+changes nothing for Claude, OpenCode or Workflowy. Durable record kinds live separately in
 `engine.meta.records` (`meta.records`, independent of the index); rebuilding the index never drops kinds or retype
 history. A source it cannot read is `UNKNOWN` in the
 answer's coverage, never idle or gone. **The Switchboard** (`scripts/engine/switchboard/`) acts on what Program Core

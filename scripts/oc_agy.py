@@ -363,12 +363,28 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
     mark = oc_socket_wait.landed(note)
     if mark is None:
         return EXIT_ATTENTION, "Native work ended without a current socket Result or PARTIAL."
+    if not result_boundary_matches(note, boundary["marker"], mark):
+        return EXIT_ATTENTION, "Native work ended without a Result attributed to this execution and first input."
+    return 0, oc_socket_wait.result_tail(note, mark[1], len(note))
+
+
+# @beacon[
+#   id=oc-agy@result_boundary_matches,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The one Result-attribution rule, collection's and so the engine watch's (Neon Piece 1): the first non-empty line after the newest landed Result or PARTIAL heading equals the launch boundary's marker exactly; an older report's quoted marker, a source citation, an unrelated note edit or a note with no landing never matches. Pure.,
+# ]
+def result_boundary_matches(note: str, marker: str, mark: tuple | None = None) -> bool:
+    """Whether the note's newest landed Result or PARTIAL is attributed to ``marker`` (``mark``: that landing as the
+    caller already read it, ``oc_socket_wait.landed``)."""
+    import oc_socket_wait
+    mark = mark if mark is not None else oc_socket_wait.landed(note)
+    if mark is None:
+        return False
     # Attribution must be the first content after the actual landed heading, not
     # an old Result's quoted example, a source citation or an unrelated note edit.
     first = next((line.strip() for line in note.splitlines()[mark[1] + 1:] if line.strip()), None)
-    if first != boundary["marker"]:
-        return EXIT_ATTENTION, "Native work ended without a Result attributed to this execution and first input."
-    return 0, oc_socket_wait.result_tail(note, mark[1], len(note))
+    return first == marker
 
 
 # @beacon[

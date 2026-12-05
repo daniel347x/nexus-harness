@@ -502,8 +502,33 @@ def card_session(card: dict) -> dict:
 # ------------------------------------------------------------------------------ the current-Conductor rule (§4, R9)
 
 def backend_of(session: str | None) -> str:
-    """The backend a session id names: ``cc-…`` is Claude Code, every other id OpenCode."""
-    return "claude" if str(session or "").startswith("cc-") else "opencode"
+    """The backend a session id names: ``cc-…`` is Claude Code, ``agy-…`` Antigravity (the host's native seats, Neon
+    Piece 1), every other id OpenCode."""
+    text = str(session or "")
+    return "claude" if text.startswith("cc-") else "antigravity" if text.startswith("agy-") else "opencode"
+
+
+# @beacon[
+#   id=engine-meta@agy_session,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The Antigravity adapter's twin of session_of (Neon Piece 1 IA22MR §3.3): one host AgyCard as an OpenCode-shaped session, its relationships in OpenCode's spelling through the one vocabulary (vocab.metadata_of over the card's stored launch labels and launch facts: program, socket, parent seat, kind, quick, Conductor, Manager Session, seat role, line), backend antigravity, model antigravity/‹model› with its effort, created and updated in ms. Never a Manager (is_manager).,
+# ]
+def agy_session(card: dict) -> dict:
+    """One host AgyCard → an OpenCode-shaped session dict (backend ``antigravity``)."""
+    from .vocab import metadata_of
+    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+    md = {"backend": "antigravity", **metadata_of({"labels": labels, "role": card.get("role"),
+                                                   "program": card.get("program"), "socket": card.get("socket"),
+                                                   "parent": card.get("parent")}), "variant": card.get("effort")}
+    created = _ms(card.get("created"))
+    model = {"providerID": "antigravity", "id": card.get("model") or "?"}
+    if card.get("effort"):
+        model["variant"] = card["effort"]
+    return {"id": card.get("id"), "backend": "antigravity", "title": labels.get("title") or "",
+            "agent": card.get("agent"), "model": model,
+            "time": {"created": created, "updated": _ms(card.get("recency")) or created},
+            "metadata": {k: v for k, v in md.items() if v not in (None, "")}}
 
 
 class ConductorUnknown(LookupError):
@@ -1922,8 +1947,11 @@ def rebuild_reading(view) -> dict:
 
 
 def is_manager(session: dict) -> bool:
-    """The one Manager test (``oc_running.is_manager_session``, kept as the authority behind ``place``)."""
+    """The one Manager test (``oc_running.is_manager_session``, kept as the authority behind ``place``); an Antigravity
+    session is never a Manager (Neon Piece 1: no Manager runs on a native seat)."""
     from oc_running import is_manager_session
+    if isinstance(session, dict) and "antigravity" in (session.get("backend"), metadata(session).get("backend")):
+        return False
     return is_manager_session(session)
 
 

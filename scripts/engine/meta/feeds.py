@@ -13,6 +13,10 @@ in-memory adapter (tests and the budgets).
   [ap:AFOLBN]; Claude through this pass's host connection), in Meta's words (``_ended``): a turn its backend ended on
   an error is ``failed`` ([ap:Q6S2S2]), an authorized interrupt ``attention``; a backend that cannot be read decides
   nothing (UNKNOWN: read again next pass).
+- **Antigravity** (``HostAntigravity``, Neon Piece 1 [ap:IA22MR] §3.3, contract [ap:BSHD66]): the host's stored native
+  cards (``changes``), the Claude catalog's cursor rule in Antigravity's own key space (``read_antigravity``); on a
+  change only, the stored input receipts and the card's phase. Stored facts only, never the host's ``state``; a host
+  that does not advertise ``antigravity_feed`` raises ``FeedUnsupported``: the feed is not offered, and decides nothing.
 - **Workflowy** (``JournalFeed``): the daemon's write journal (``oc_export.Journal``), whole lines from a
   ``file:offset`` cursor, across the month's file boundary.
 - **Records** (``Records``): a program root's note and registry, its children's titles, a socket's note, its 📇 card
@@ -42,6 +46,14 @@ REPLAY_PAGES = 20           # pages one read walks at most (10,000 events, minut
 REPLAY_STEP = 2048          # the first step back from the newest input's own event, in the host's event numbers (every
                             # session's), doubled until an older event of this session is found: a few probes
 REPLAY_SLACK = 30.0         # seconds a walk starts before the card Meta last indexed: a wall-clock step on the host
+AGY_LIMIT = 200             # Antigravity cards per host page (Piece 1, [ap:IA22MR] §3.3)
+AGY_PAGES = 5               # pages per pass at most: a cold start catches up over passes, as Claude's does
+AGY_ABSENT = "host predates antigravity_feed"   # why the feed is not offered (its cursor row says so: silent)
+
+
+class FeedUnsupported(RuntimeError):
+    """A source that does not offer this feed (a host that predates it, or no adapter): the feed is not offered. Its
+    cursor row says why; it is no error (the keeper's report stays clean) and it decides nothing."""
 
 
 @dataclass
@@ -74,6 +86,17 @@ def read_claude(port, cursor: dict | None, *, limit: int = CLAUDE_LIMIT, pages: 
     version = page.get("version")
     return FeedRead(rows, {"v": int(version) if version is not None else 0, "store": page.get("store")},
                     reset=reset or bool(page.get("fallback")), complete=not page.get("has_more"))
+
+
+# @beacon[
+#   id=engine-meta@read_antigravity,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The Antigravity feed's cursor rule (Neon Piece 1 IA22MR §3.3, contract BSHD66 Q2): the host's stored cards changed since the cursor's version in (version, execution) order, at most AGY_PAGES pages of AGY_LIMIT. The host's changes is the Claude catalog's contract in Antigravity's own key space, so read_claude's one rule reads it: complete through the last row while has_more is set, else the store's own version; a changed store identity is a reset (resync from 0). → FeedRead.,
+# ]
+def read_antigravity(port, cursor: dict | None, *, limit: int = AGY_LIMIT, pages: int = AGY_PAGES) -> FeedRead:
+    """Every Antigravity card changed since the cursor's version (``read_claude``'s rule, the same contract)."""
+    return read_claude(port, cursor, limit=limit, pages=pages)
 
 
 def read_opencode(port, cursor: float | None, *, pages: int = OPENCODE_PAGES) -> FeedRead:
@@ -246,6 +269,104 @@ class MemoryOpenCode:
 
     def select(self, by: str, value: str) -> list[dict]:
         return [s for s in self.sessions.values() if _core(((s.get("metadata") or {}).get(by))) == _core(value)]
+
+
+AGY_CARD = ("id", "execution_id", "backend", "native_session_id", "generation", "version", "agy_version", "updated_at",
+            "role", "agent", "model", "effort", "program", "socket", "parent", "labels", "created", "recency",
+            "last_input_uuid", "last_input_at", "owner", "durability", "state", "phase", "occupied", "busy", "ready",
+            "archived", "own_turn", "fully_idle", "wake_pending", "tasks", "pending_inputs", "delivery",
+            "terminal_error", "reasons")   # the merged host's AgyCard (Runtime.card), key for key
+
+
+# @beacon[
+#   id=engine-meta@MemoryAntigravity,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The host's stored Antigravity reads in memory, for the antigravity feed's tests (Neon Piece 1): the merged host's exact shapes behind call("antigravity", operation=…) and health (antigravity_feed, or a host that predates it): Runtime.card's AgyCard keys (busy derived from the phase as the host derives it); changes → {store, version, has_more, rows} in (version, execution) order, version complete through the last row while has_more, else the head; select → {store, rows} by program or parent verbatim, socket by its core, execution_id exact; inputs → {complete, inputs} in accepted order strictly after seen through newest, incomplete for an unknown boundary. Every put or receipt advances the version. Read through HostAntigravity, the production adapter; state, receipt and list are refused (the feed reads stored facts only).,
+# ]
+class MemoryAntigravity:
+    """The host's stored Antigravity records in memory, answered in the merged host's shapes (see the beacon)."""
+
+    def __init__(self, *, store: str = "agy-store-1", feed: bool = True):
+        self.store, self.head, self.down = store, 0, False
+        self.cards: dict[str, dict] = {}
+        self.receipts: dict[str, list] = {}
+        self.calls: list[str] = []
+        self.health = {"protocol_version": 1, "antigravity": 1, "antigravity_interface": 1}
+        if feed:
+            self.health["antigravity_feed"] = 1
+
+    def put(self, eid: str, **fields) -> dict:
+        """One stored write of ``eid`` (any agy_put): its card at the next version, ``fields`` over its last."""
+        self.head += 1
+        card = {**(self.cards.get(eid) or _agy_card(eid)), **fields, "id": eid, "execution_id": eid,
+                "version": self.head, "agy_version": self.head, "updated_at": fields.get("updated_at", self.head)}
+        card["busy"] = card["phase"] in ("starting", "running")
+        self.cards[eid] = card
+        return card
+
+    def take_input(self, eid: str, uid: str, stamp: dict | None = None, *, at: float, consumed: bool = True) -> None:
+        """One input's stored receipt (its stamp as sent), and the card naming it as the newest input."""
+        self.receipts.setdefault(eid, []).append({"message_uuid": uid, "generation": 1, "accepted_at": at,
+                                                  "status": "responded" if consumed else "accepted",
+                                                  "consumed": consumed, "completed": consumed, "stamp": stamp})
+        self.put(eid, last_input_uuid=uid, last_input_at=at)
+
+    def call(self, method: str, *, wait=None, **params):
+        if self.down:
+            raise ConnectionError("the host does not answer")
+        if method == "health":
+            return dict(self.health)
+        op = params.pop("operation", None)
+        if method != "antigravity" or op not in ("changes", "select", "inputs"):
+            raise AssertionError(f"the antigravity feed reads stored facts only, never {method} {op}")
+        self.calls.append(op)
+        return getattr(self, "_" + op)(**params)
+
+    def _changes(self, since=0, limit=200) -> dict:
+        if type(since) is not int or since < 0 or type(limit) is not int or limit < 1:
+            raise ValueError("since is a nonnegative version and limit a positive integer")
+        rows = sorted((c for c in self.cards.values() if c["version"] > since), key=lambda c: (c["version"], c["id"]))
+        more = len(rows) > limit
+        rows = rows[:limit]
+        return {"store": self.store, "version": rows[-1]["version"] if more else self.head, "has_more": more,
+                "rows": [dict(c) for c in rows]}
+
+    def _select(self, by, value) -> dict:
+        if by not in ("program", "socket", "parent", "execution_id") or not isinstance(value, str):
+            raise ValueError("select is by program, socket, parent or execution_id, with a text value")
+        key = "execution_id" if by == "execution_id" else by
+        same = (lambda c: _core(c.get("socket")) == _core(value)) if by == "socket" else (lambda c: c.get(key) == value)
+        return {"store": self.store, "rows": [dict(c) for _, c in sorted(self.cards.items()) if same(c)]}
+
+    def _inputs(self, execution_id, seen=None, newest=None) -> dict:
+        if execution_id not in self.cards:
+            return {"complete": False, "inputs": []}
+        rows = sorted(self.receipts.get(execution_id) or [], key=lambda r: (r["accepted_at"], r["message_uuid"]))
+        at = {r["message_uuid"]: i for i, r in enumerate(rows)}
+        if (seen is not None and seen not in at) or (newest is not None and newest not in at):
+            return {"complete": False, "inputs": []}
+        start, end = (at[seen] + 1 if seen is not None else 0), (at[newest] + 1 if newest is not None else len(rows))
+        if end < start:
+            return {"complete": False, "inputs": []}
+        return {"complete": True, "inputs": [
+            {"id": r["message_uuid"], "generation": r["generation"], "accepted_at": r["accepted_at"],
+             "status": r["status"], "consumed": r["consumed"], "completed": r["completed"], "stamp": r["stamp"],
+             "read": r["consumed"]} for r in rows[start:end]]}
+
+
+def _agy_card(eid: str) -> dict:
+    """A fresh worker's stored card before its first write: running, owned, its writer live."""
+    return {"id": eid, "execution_id": eid, "backend": "antigravity", "native_session_id": None, "generation": 1,
+            "version": 0, "agy_version": 0, "updated_at": None, "role": "worker", "agent": "quick-neon-xhigh",
+            "model": "gemini-4-neon", "effort": "xhigh", "program": None, "socket": None, "parent": None,
+            "labels": {}, "created": None, "recency": None, "last_input_uuid": None, "last_input_at": None,
+            "owner": "owned", "durability": "verified", "state": "ready", "phase": "running", "occupied": True,
+            "busy": True, "ready": True, "archived": False, "own_turn": "running", "fully_idle": False,
+            "wake_pending": None, "tasks": {"coverage": "complete", "count": 0}, "pending_inputs": [],
+            "delivery": {"complete": False, "required_incomplete": False, "observation_pending": False,
+                         "hook_coverage_known": True, "incomplete_count": 0, "source": "stored host delivery report"},
+            "terminal_error": None, "reasons": []}
 
 
 class MemoryJournal:
@@ -519,6 +640,69 @@ class ServerOpenCode:
         return [s for s in oc_sessions() if _core(((s.get("metadata") or {}).get(by))) == _core(value)]
 
 
+# @beacon[
+#   id=engine-meta@HostAntigravity,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Meta's Antigravity adapter over the live host (Neon Piece 1 IA22MR §3.3, contract BSHD66 and the owner's stored-only rulings): one host connection per Meta, a view's single fast attempt; antigravity_feed feature-detected from the connection's health before every read, a host without it read for health again (a restart may bring it) and then refused with FeedUnsupported (the feed is not offered). Stored facts only, never the host's state or receipt, which observe: changes; select (cards by program, socket, parent or exact execution id); inputs (the stored receipts after the last seen, each stamp read; an unknown boundary is the doubt rule); session (select by execution id) and phase (that stored card through seat_turn.turn_end, in Meta's words: a structured non-interrupted terminal_error is failed, a legacy string or interrupted attention, an absent id gone).,
+# ]
+class HostAntigravity:
+    """The live host's stored Antigravity cards (one connection per Meta, as ``HostClaude``); ``host``: a connection
+    to read through instead (tests: ``MemoryAntigravity``)."""
+
+    def __init__(self, host=None):
+        self._conn = host
+
+    def _host(self):
+        if self._conn is None:
+            import oc_backend
+            self._conn = oc_backend.connect(require_seats=False, wait=False)
+        if (self._conn.health or {}).get("antigravity_feed") != 1:
+            self._conn.call("health", wait=False)      # read again: a host restarted since may advertise it now
+            if (self._conn.health or {}).get("antigravity_feed") != 1:
+                raise FeedUnsupported(AGY_ABSENT)
+        return self._conn
+
+    def _call(self, operation: str, **params):
+        return self._host().call("antigravity", operation=operation, wait=False, **params)
+
+    def changes(self, since: int, limit: int) -> dict:
+        page = self._call("changes", since=int(since), limit=int(limit))
+        if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+            raise ValueError("the host's Antigravity changes page is malformed")
+        return page
+
+    def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
+        """The inputs after ``seen`` through ``newest`` from their stored receipts, oldest first, each with its send
+        stamp (read: its receipt was read); a boundary the host does not hold is the doubt rule: the newest, unread."""
+        got = self._call("inputs", execution_id=sid, seen=seen, newest=newest)
+        listed = got.get("inputs") if isinstance(got, dict) else None
+        if not isinstance(listed, list) or got.get("complete") is not True:
+            return ([{"id": newest, "stamp": None, "read": False}] if newest else []), False
+        return [{"id": i.get("id"), "stamp": i.get("stamp"), "read": True, "consumed": i.get("consumed")}
+                for i in listed if isinstance(i, dict)], True
+
+    def phase(self, sid: str) -> tuple[str, list[str]]:
+        """Its stored card's phase and reasons through ``seat_turn.turn_end`` (the card held: nothing read twice); an id
+        the host does not hold is gone (Meta's notion, never a host phase)."""
+        from seat_turn import turn_end
+        card = self.session(sid)
+        if card is None:
+            return "gone", ["No such Antigravity host record."]
+        return _ended(turn_end(sid, record=card))
+
+    def session(self, sid: str) -> dict | None:
+        rows = self.select("execution_id", sid)
+        return rows[0] if rows else None
+
+    def select(self, by: str, value: str) -> list[dict]:
+        got = self._call("select", by=by, value=value)
+        rows = got.get("rows") if isinstance(got, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("the host's Antigravity select answer is malformed")
+        return [r for r in rows if isinstance(r, dict) and _matches(r, by, value)]
+
+
 class LibraryJournal:
     """The daemon's write journal in the Manager Library (``workflowy/state/activity-YYYY-MM.jsonl``)."""
 
@@ -631,9 +815,9 @@ class LibraryHistory:
 
 
 def production() -> dict:
-    """The live adapters: {claude, opencode, journal, records, history}."""
-    return {"claude": HostClaude(), "opencode": ServerOpenCode(), "journal": LibraryJournal(),
-            "records": WorkflowyRecords(), "history": LibraryHistory()}
+    """The live adapters: {claude, opencode, antigravity, journal, records, history}."""
+    return {"claude": HostClaude(), "opencode": ServerOpenCode(), "antigravity": HostAntigravity(),
+            "journal": LibraryJournal(), "records": WorkflowyRecords(), "history": LibraryHistory()}
 
 
 def _core(value) -> str | None:
