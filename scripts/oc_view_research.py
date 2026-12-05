@@ -1,44 +1,19 @@
-"""The boom's gatherer: visible evidence selection for any build over the budget (and every tool-mode build), not a
-run owner.
+"""The boom's gatherer and shared seat lifecycle, not a run owner.
 
-``gather_research(run, bundle, packet=None, wf=None, progress=None)`` is the async
-adapter used by oc_view_run. It prepares host-readable inputs, captures its own
-socket in the caller's receipt Dock (gathererParent), starts one registered quick seat
-(default ``quick-grok47sub-high``; model and level come from that agent's file),
-and renders its file manifest through oc_pack. It never writes an
-account, publishes an answer, owns a cache, or decides whether research is due.
-Its first message carries the frame inline (frame_part: the packet's
-orientation, the card whole, the SkyView and the current Briefs, as the writer
-gets them). The caller still supplies orientation, the prior model
-account, current material and the effective hint to the one sealed writer. Under the no-Chinese rule (the
-run's --no-chinese, or a company-facing program in NO_CHINESE_PROGRAMS) no
-Chinese-provider model starts: a Grok refusal falls back to Haiku, not GLM.
+Every role uses a typed turn end and the file the boom consumes. Running and unknown re-arm; usable output is used,
+labelled incomplete after attention or gone. A clean missing deliverable gets one same-seat nudge; otherwise one
+fallback rung is available. Error text is diagnosis only. Claims and native allocation callbacks make restarts
+adopt rather than repeat starts. A second seat has its own socket and output path.
 
-The optional callback is called as ``progress(**receipt_updates)``; synchronous
-and async callbacks are accepted. Updates include phase, gathererSocket,
-manifestPath, logPath, gathererInputs, gatheringAction, usage, failure
-gathererRecovery, and the actual sessionId as soon as start_quick announces it,
-before prompt delivery finishes. ``run['resumeGatherer'] is True`` explicitly
-collects the recorded seat/socket/manifest without rewriting its input files;
-the owner clears that flag and old identities before a new fullOwed cycle.
-Native launch/wait chatter goes only to the owned log. A wait's
-540-second observation window is rearmed on exit 2 without a total research
-deadline. Native idle is not account/publication readiness.
+gather_research prepares the existing standing or tool brief and inline frame, then renders the manifest through
+the owner's render_manifest or render_handoff. At least one usable rendered item is required in both modes. The
+named boom_gatherers ladder and one posture snapshot choose seats before spending; explicit agents are rung 0.
+The no-Chinese start allow-list and company-facing ladder preserve that named property.
 
-Tool mode (``run["tools"]``, the run's tool_numbers; specification [ap:GMOCN3] §6) gives the
-gatherer its own brief (prepare_research's tool form: the job by route, outside or select; the
-frame, the earlier questions and the question inline in its first message; asking the program's
-agents; the dossier and ``earlier N``; ``view_run --measure``), its own default and start fallback
-(``quick-grok47sub-xhigh``; ``quick-glm54sub-max``, under the rule ``quick-haiku55-xhigh``,
-OC_VIEW_RESEARCH_FALLBACK), and renders its manifest by node identity into packet evidence
-(``text``) and outside material (``outsideText``) through render_handoff, the render the owner
-and ``view_run --measure`` share.
-
-Packet dictionaries carry self-contained text plus hint, manifest, items,
-coverage and dependencies. Saved manifest files may have a sibling
-``<file>.provenance.json`` recording source/query parameters, windows, clocks,
-archive origin and paging; these facts are carried forward, not probed for
-freshness. ResearchError.details retains useful run/seat/file recovery facts.
+progress(**receipt_updates), sync or async, saves seats plus the existing phase, identity, input, usage and recovery
+fields. Native chatter stays in the owned log. 540-second observations re-arm on exits 2 and 5 without a deadline.
+The caller still owns account cadence, the sealed writer, publication and scratch cleanup. Saved source provenance
+and per-item coverage remain the renderer's facts, not a second freshness probe.
 """
 from __future__ import annotations
 
@@ -52,7 +27,7 @@ import os
 import re
 import shlex
 import sys
-import urllib.error
+import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,28 +36,27 @@ import oc_backend
 import oc_common as common
 import oc_pack as pack
 import oc_seat as seat
+import oc_seat_posture as posture
+from seat_turn import TurnEnd, turn_end
 
 
-DEFAULT_RESEARCH_AGENT = "quick-grok47sub-high"
+DEFAULT_RESEARCH_AGENT = "quick-grok47sub-xhigh"
 RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
-# A Grok start refusal falls back here once. Never the CAST row's Sol fallback.
-GROK_START_FALLBACK = "quick-glm54sub-high"
 # The no-Chinese rule (--no-chinese, OC_VIEW_NO_CHINESE=1, or a program below): no Chinese-provider model runs for
 # the boom. Company-facing programs carry it automatically, whoever starts the boom (CAST [ap:DDXU5A]'s exception):
 # root AP core -> root UUID. The providers are an allow-list, so a new Chinese provider never slips through.
 NO_CHINESE_PROGRAMS = {"SWSMP1": "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"}  # Sample Swarm
 NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
-NO_CHINESE_FALLBACK = "quick-haiku55-high"  # a Grok start refusal under the rule; CAST's company-facing helper
+COMPANY_HELPER_AGENT = "quick-haiku55-high"
 NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai")
-# Tool mode's gatherer ([ap:GMOCN3] §6.4, §10): its default (research_agent_choice(tools=True); the sealed boom keeps
-# DEFAULT_RESEARCH_AGENT) and its one start fallback (research_fallback), GLM's highest level and, under the rule, Haiku.
-TOOL_RESEARCH_AGENT = "quick-grok47sub-xhigh"
-TOOL_START_FALLBACK = "quick-glm54sub-max"
-TOOL_NO_CHINESE_FALLBACK = "quick-haiku55-xhigh"
-RESEARCH_FALLBACK_ENV = "OC_VIEW_RESEARCH_FALLBACK"
-# The tool-mode gatherer's legwork helpers: CAST's helper default; under the no-Chinese rule NO_CHINESE_FALLBACK only.
+# The gatherer's legwork helpers keep their own CAST rule.
 DEFAULT_HELPER_AGENT = "quick-ds41go-flash"
 HELPER_AGENT_ENV = "OC_VIEW_HELPER_AGENT"
+BOOM_ROLES = {
+    "gatherer": ("boom_gatherers", "researchAgent", RESEARCH_AGENT_ENV, DEFAULT_RESEARCH_AGENT),
+    "answerer": ("boom_answerers", "answerAgent", "OC_VIEW_ANSWER_AGENT", "quick-opus55-xhigh"),
+    "finder": ("helpers", "agent", "OC_VIEW_FIND_AGENT", DEFAULT_HELPER_AGENT),
+}
 ALREADY_IN_PACKET = "already in the packet"     # a packet record on the direct route: left out of the hand-off
 NO_SUCH_EARLIER = "no such earlier question"    # an `earlier N` the run did not offer
 # A long `symbol` line's coverage reason: oc_pack's default is beacon.snippet's guarded call (291), a true partial.
@@ -93,8 +67,6 @@ OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in it
 RESEARCH_INCOMPLETE = "Research incomplete"
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
-# A provider refusal: quota or payment (429/402, xAI's spending-limit / out-of-credits words) or a 5xx.
-_START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b|spending-limit|out of credits")
 _WINDOW_KEYS = ("start_line", "end_line", "offset", "limit")
 _BODY_KEYS = {"text", "body", "note", "content", "rendered", "renderedtext", "currenttext", "account"}
 
@@ -108,7 +80,7 @@ class ResearchError(RuntimeError):
 
 
 def _registered_quick(agent: str) -> bool:
-    return bool(_QUICK_AGENT.fullmatch(agent or "")) and (seat.REPO / "agents" / "agent" / f"{agent}.md").is_file()
+    return bool(_QUICK_AGENT.fullmatch(agent or "")) and bool(posture.model_of_agent(agent))
 
 
 def non_chinese_model(model) -> bool:
@@ -122,7 +94,7 @@ def non_chinese_model(model) -> bool:
 
 
 def non_chinese_agent(agent) -> bool:
-    return _registered_quick(agent) and non_chinese_model(seat.agent_model(agent))
+    return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent))
 
 
 def company_facing(*handles) -> bool:
@@ -151,61 +123,77 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolves the research investigator from an explicit name, OC_VIEW_RESEARCH_AGENT or the built-in default (the sealed boom quick-grok47sub-high, tool mode quick-grok47sub-xhigh with tools=True: the one place --research-agent's default lives); an unknown name warns and uses the default, never refuses; under the no-Chinese rule a Chinese-provider choice warns and becomes a non-Chinese default.,
+#   comment=Resolve the gatherer from an explicit agent or its environment twin then the named boom ladder and posture. Standing accounts and questions share this choice; unavailable readings warn and use ladder order or the built-in default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
-    """The investigator for this research call. A missing name is the env, then the built-in default:
-    DEFAULT_RESEARCH_AGENT, or TOOL_RESEARCH_AGENT in tool mode (`tools` truthy).
+    """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
+    return seat_choices("gatherer", value, no_chinese=no_chinese)[0]
 
-    An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else
-    Grok). This never raises: a headless boom must not stop because a flag was mistyped. Under the
-    no-Chinese rule a Chinese-provider (non-allow-listed) choice warns too and becomes the env agent
-    when that is non-Chinese, else Grok.
-    """
-    default = TOOL_RESEARCH_AGENT if tools else DEFAULT_RESEARCH_AGENT
-    explicit = (value or "").strip() if value is not None else ""
-    env = (os.environ.get(RESEARCH_AGENT_ENV) or "").strip()
-    if explicit and _registered_quick(explicit):
-        agent = explicit
-    elif explicit:
-        agent = env if _registered_quick(env) else default
-        print(f"⚠️  research agent {explicit!r} is not a registered quick agent; using {agent}", file=sys.stderr)
-    elif env and _registered_quick(env):
-        agent = env
+
+def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
+    """Up to two distinct seats, chosen once from measured walls and the named ladder, never error wording."""
+    name, _, env, default = BOOM_ROLES[role]
+    if reading is None:
+        bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
+        ladders, source = ({}, "posture check off") if posture.disabled() else posture.read_ladders()
+        if why or (source != posture.LADDERS_PAGE and not posture.disabled()):
+            print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
     else:
-        if env:
-            print(f"⚠️  research agent {env!r} is not a registered quick agent; using {default}",
-                  file=sys.stderr)
-        agent = default
-    if no_chinese and not non_chinese_agent(agent):
-        safe = env if non_chinese_agent(env) else default
-        print(f"⚠️  research agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
-        agent = safe
-    return agent
+        bands, ladders = reading
+    bands, ladders = bands or {}, ladders or {}
+    if not posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name):
+        if not posture.disabled():
+            print(f"⚠️ Boom ladder {name} is unreadable; using its built-in default.", file=sys.stderr)
+        builtin = COMPANY_HELPER_AGENT if role == "finder" and no_chinese else default
+        ladders = {**ladders, name: {"preferred": [builtin]}}
+    families, chosen = posture.call_families(), []
+    for agent in (value, os.environ.get(env)):
+        agent = str(agent or "").strip()
+        if agent and _registered_quick(agent):
+            chosen.append(agent)
+            if bands.get(posture.family_of(posture.model_of_agent(agent), families)) == "wall":
+                print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
+            break
+        if agent:
+            print(f"⚠️ Boom {role} {agent!r} is not a registered quick agent; using the next default.", file=sys.stderr)
+    rungs = posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name)
+    while len(chosen) < 2:
+        remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
+        available = {name: {"preferred": remaining}}
+        first_model = posture.seat_model(remaining[0]) if remaining else None
+        pick = posture.step_down("", (), available, families, ladder_name=name,
+                                 model=first_model if posture.family_of(first_model, families) in posture.DEEPSEEK_POOLS
+                                 else None, bands=bands)
+        if not pick:
+            break
+        chosen.append(pick.agent)
+    if not chosen:
+        raise ResearchError(f"No open rung on the boom {name} ladder; nothing started.")
+    return chosen
 
 
-def research_fallback(*, no_chinese=False) -> str:
-    """Tool mode's one start fallback for a Grok gatherer refused before a session exists: OC_VIEW_RESEARCH_FALLBACK
-    when it names a registered quick agent (allowed under the rule), else quick-glm54sub-max, or under the no-Chinese
-    rule quick-haiku55-xhigh. The sealed boom keeps _launch_gatherer's own GROK_START_FALLBACK / NO_CHINESE_FALLBACK."""
-    default = TOOL_NO_CHINESE_FALLBACK if no_chinese else TOOL_START_FALLBACK
-    env = (os.environ.get(RESEARCH_FALLBACK_ENV) or "").strip()
-    if not env:
-        return default
-    if not _registered_quick(env) or (no_chinese and not non_chinese_agent(env)):
-        print(f"⚠️  research fallback {env!r} is not a registered quick agent"
-              + (" allowed under the no-Chinese rule" if no_chinese and _registered_quick(env) else "")
-              + f"; using {default}", file=sys.stderr)
-        return default
-    return env
+async def prepare_seats(run, roles, *, progress=None):
+    """Freeze one posture/ladders reading and each role's choices on the run before spending any seat."""
+    plans = run.setdefault("seatChoices", {})
+    missing = [role for role in roles if role not in plans]
+    if not missing:
+        return
+    bands, at, why = ({}, None, None) if posture.disabled() else await asyncio.to_thread(posture.read_bands)
+    ladders, source = ({}, "posture check off") if posture.disabled() else await asyncio.to_thread(posture.read_ladders)
+    if why or (source != posture.LADDERS_PAGE and not posture.disabled()):
+        print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
+    for role in missing:
+        plans[role] = seat_choices(role, run.get(BOOM_ROLES[role][1]), no_chinese=run_no_chinese(run),
+                                   reading=(bands, ladders))
+    await _notify(progress, seatChoices=plans, seatPosture={"bands": bands, "at": at, "warning": why, "ladders": source})
 
 
 def helper_agent_choice(value=None, *, no_chinese=False) -> str:
     """The tool-mode gatherer's legwork helper: an explicit name (--helper-agent), else OC_VIEW_HELPER_AGENT, else
     CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
-    is always NO_CHINESE_FALLBACK (quick-haiku55-high), whatever was asked."""
+    is always COMPANY_HELPER_AGENT (quick-haiku55-high), whatever was asked."""
     if no_chinese:
-        return NO_CHINESE_FALLBACK
+        return COMPANY_HELPER_AGENT
     for name, source in ((value, "helper agent"), (os.environ.get(HELPER_AGENT_ENV), "helper agent")):
         name = (name or "").strip()
         if name and _registered_quick(name):
@@ -216,31 +204,11 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
 
 
 def research_launch(agent: str) -> dict:
-    """Model and level from the agent file, the same pins ``start_quick`` would derive. No second table."""
-    model = seat.agent_model(agent)
-    variant = seat.agent_variant(agent)
+    """Model and level from the native registry or agent file, as start_quick derives them; no second table."""
+    native = oc_backend.native_quick_worker(agent)
+    model = f"{native['backend']}/{native['model']}" if native else seat.agent_model(agent)
+    variant = native["effort"] if native else seat.agent_variant(agent)
     return {"agent": agent, "model": f"{model}#{variant}" if variant else model, "variant": variant}
-
-
-def _grok_launch(launch: dict) -> bool:
-    model = str(launch.get("model") or "")
-    return model.startswith("xai/") or "grok" in str(launch.get("agent") or "")
-
-
-def _start_refusal(error) -> bool:
-    """A refusal visible on the start call itself: quota 429/402, a 5xx, or OpenCode unreachable."""
-    if isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError)):
-        return True
-    return bool(_START_REFUSAL.search(str(error)))
-
-
-def _first_turn_refusal(launch, terminal: dict, manifest_path) -> bool:
-    """The same Grok refusal seen one turn later: the seat started, the provider refused its first reply (a wall
-    with overage off reads 'out of credits'), and no manifest exists. Tool mode then falls back once, as at start."""
-    manifest = Path(manifest_path)
-    return bool(launch and not launch.get("fallback") and _grok_launch(launch) and terminal.get("reason")
-                and _start_refusal(terminal["reason"])
-                and not (manifest.is_file() and manifest.read_text(encoding="utf-8").strip()))
 
 
 def _model_text(value) -> str | None:
@@ -265,7 +233,7 @@ def investigator_of(launch: dict, usage=None) -> dict:
 
 
 def investigator_line(info) -> str | None:
-    """Render the investigator's provenance and any confirmed research cutoff."""
+    """Render the actual ladder seats and typed incomplete category; their words are diagnosis only."""
     if not isinstance(info, dict):
         return None
     incomplete = info.get("researchIncomplete")
@@ -276,13 +244,21 @@ def investigator_line(info) -> str | None:
     who = f"{pinned} ({agent})" if agent and pinned != agent else pinned
     line = f"Investigated by {who}"
     if info.get("fallback") and info.get("requested") and info.get("requested") != agent:
-        line += f"; {info['requested']} refused at start, fell back once"
+        previous = (info.get("seats") or [{}])[0]
+        line += f"; {info['requested']} ended {(previous.get('end') or {}).get('phase') or 'without a usable manifest'}, fell back once"
+        diagnostic = "; ".join(previous.get("reasons") or [])
+        if diagnostic:
+            line += ": " + diagnostic
     if info.get("noChinese"):
         line += "; no Chinese model (the no-Chinese rule)"
     if info.get("chineseHelpers"):
         line += "; ⚠️ yet a helper ran on a Chinese model: " + ", ".join(map(str, info["chineseHelpers"]))
     if incomplete:
         line += "; " + RESEARCH_INCOMPLETE
+        end = info.get("end") or {}
+        line += f" ({end.get('category') or end.get('phase') or 'unknown'})"
+        if info.get("reasons"):
+            line += ": " + "; ".join(info["reasons"])
     return line
 
 
@@ -444,6 +420,7 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     account entry: the standing account's own previous account (a question is
     never a delta). `run["threadFile"]` is a follow-up's earlier-questions block,
     which the writer also receives. There is exactly one output manifest path.
+    A fallback's gathererAttempt selects a distinct manifest and dossier path in the same run scratch.
     `packet` (an older stored gathering) is accepted for compatibility and unused:
     the fresh deterministic packet supersedes it.
 
@@ -462,7 +439,8 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
-    manifest_path = str(scratch / "research-manifest.txt")
+    suffix = f"-{run['gathererAttempt'] + 1}" if run.get("gathererAttempt") else ""
+    manifest_path = str(scratch / f"research-manifest{suffix}.txt")
     delta = run.get("kind") == "delta" and isinstance(base, dict) and isinstance(base.get("account"), dict)
     packet_text = _lf(str(bundle.get("text") or ""))
     packet_path = _write(scratch / "deterministic-packet.txt", packet_text)
@@ -554,7 +532,7 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
         "checked evidence. No steers, rulings, direction, acceptance or changes to the target's work.",
         "Write only your own scratch artifacts, own socket receipt, permitted helper artifacts and recorded Q&A. "
         + ("No Chinese model may run for this target (the no-Chinese rule). Start a helper only as "
-         f"{NO_CHINESE_FALLBACK}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
+         f"{COMPANY_HELPER_AGENT}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
          "usual helper default says. " if run_no_chinese(run) else
          "Useful legwork helpers may follow the harness's current CAST rules. ")
         + "Never write target/source/code records, move archives, refresh map/cache, restart a service or open a "
@@ -600,7 +578,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     [ap:547BDB] §0, §2): the same input files, the brief (the socket's note), and the first message's attachment
     (the brief, the frame, the earlier questions, the question last). A tool answer is a question: never a delta.
     Who is waiting on the answer (oc_view_answer.waiting_paragraph: the asking prompt author or program session, never
-    to be asked or paused) goes just before the asking paragraph and into the chained-ask request."""
+    to be asked or paused) goes just before the asking paragraph and into the chained-ask request.
+    A fallback's output paths are distinct; the packet and all source inputs stay shared."""
     from oc_view_answer import DAN_ON_ASKING, chained_ask_request, waiting_paragraph, waiting_seats
     from oc_view_cache import CHARS_PER_TOKEN, opus_tokens
     from oc_view_story import TOC_CONVENTIONS
@@ -610,7 +589,8 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     if not scratch.is_absolute():
         raise ResearchError("Research scratch must be an absolute host-readable directory.", scratch=str(scratch))
     scratch.mkdir(parents=True, exist_ok=True)
-    manifest_path, dossier_path = str(scratch / "research-manifest.txt"), str(scratch / "dossier.md")
+    suffix = f"-{run['gathererAttempt'] + 1}" if run.get("gathererAttempt") else ""
+    manifest_path, dossier_path = str(scratch / f"research-manifest{suffix}.txt"), str(scratch / f"dossier{suffix}.md")
     packet_text = _lf(str(bundle.get("text") or ""))
     packet_path = _write(scratch / "deterministic-packet.txt", packet_text)
     _write(Path(packet_path + ".provenance.json"), _json(_source_catalog(bundle)))
@@ -753,7 +733,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
         "Conductor, which decides.",
         "Write only your own scratch artifacts, own socket receipt, permitted helper artifacts and recorded Q&A. "
         + ("No Chinese model may run for this target (the no-Chinese rule). Start a helper only as "
-           f"{NO_CHINESE_FALLBACK}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
+            f"{COMPANY_HELPER_AGENT}, never DeepSeek, GLM, Kimi, Qwen or any other Chinese-provider model, whatever the "
            "usual helper default says. " if no_chinese else
            f"Legwork helpers are welcome for wide reading: start them with `--agent "
            f"{helper_agent_choice(run.get('helperAgent'))}` (CAST's outage fallbacks if it fails to start). ")
@@ -817,36 +797,9 @@ async def _notify(progress, **updates):
             await value
 
 
-class _SeatLog:
-    """Keep library output private and observe only the actual allocation announcement."""
-
-    def __init__(self, stream, allocated):
-        self.stream, self.allocated, self.pending, self.seen = stream, allocated, "", False
-
-    def write(self, text):
-        count = self.stream.write(text)
-        self.stream.flush()
-        self.pending += text
-        for line in self.pending.splitlines():
-            match = re.match(r"^⚡ QUICK WORKER ((?:ses_|cc-)[A-Za-z0-9_-]+)\s", line)
-            if match and not self.seen:
-                self.seen = True
-                self.allocated(match.group(1))
-        if "\n" in self.pending:
-            self.pending = self.pending.rsplit("\n", 1)[-1]
-        return count
-
-    def flush(self):
-        self.stream.flush()
-
-    def __getattr__(self, name):
-        return getattr(self.stream, name)
-
-
-def _quiet_call(log_path, function, *args, allocated=None, **kwargs):
+def _quiet_call(log_path, function, *args, **kwargs):
     with Path(log_path).open("a", encoding="utf-8", newline="\n") as stream:
-        output = _SeatLog(stream, allocated) if allocated else stream
-        with redirect_stdout(output), redirect_stderr(output):
+        with redirect_stdout(stream), redirect_stderr(stream):
             return function(*args, **kwargs)
 
 
@@ -1307,52 +1260,164 @@ def _gathering_action(run, prepared, items):
     return "delta-select" if prepared.get("delta") else "select"
 
 
-def _launch_gatherer(agent, *, socket, title, log_path, allocated, session_known, no_chinese=False, fallback=None,
-                     attachment=None, target=None):
-    """Start the chosen seat. A Grok refusal before any session id falls back once, never to GPT: to `fallback`
-    when given (tool mode: research_fallback), else the sealed boom's GLM, under the no-Chinese rule its Haiku; no
-    launch whose model is not allow-listed ever starts. `attachment` and `target` reach the seat (_start_one)."""
-    requested = agent
-    fallback = fallback or (NO_CHINESE_FALLBACK if no_chinese else GROK_START_FALLBACK)
+async def _capture_socket(wf, parent, name, content):
+    reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name,
+                                                    "content": content, "ap_id": "auto"})
+    data = json.loads(reply) if isinstance(reply, str) else reply
+    handle = (data.get("detail") or {}).get("ap_id") or data.get("ap_id")
+    if data.get("success") is False or not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", str(handle or "")):
+        raise ResearchError("Boom socket capture returned no acknowledged AP-ID.", capture=data)
+    return handle
 
-    def start(launch):
-        if no_chinese and not non_chinese_model(launch["model"]):
-            raise SystemExit(f"{launch['agent']} ({launch['model']}) is not allowed under the no-Chinese rule; not started")
-        return _start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated,
-                          attachment=attachment, target=target)
 
-    launch = research_launch(agent)
-    try:
-        sid = start(launch)
-    except (SystemExit, Exception) as error:
-        if session_known() or not _grok_launch(launch) or not _start_refusal(error) or not _registered_quick(fallback):
-            raise
-        print(f"⚠️  {requested} refused at start ({error}); falling back once to {fallback}, not to GPT",
-              file=sys.stderr)
-        launch = research_launch(fallback)
+def _session_on_socket(row):
+    """The claimed socket's backend identity, or proved absence; unreadable discovery raises, never means absent."""
+    backend = seat.seat_backend(row["agent"], None)
+    if backend == "claude":
+        found = seat.oc_claude.sessions_on_socket(row["socket"])
+    elif backend == "antigravity":
+        found = seat.oc_agy.sessions_on_socket(row["socket"])
+    else:
+        found = [s for s in common.oc_sessions()
+                 if oc_backend.same_socket((s.get("metadata") or {}).get("socket"), row["socket"])]
+    return (found[0].get("id") or found[0].get("execution_id")) if found else None
+
+
+async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
+    """Only typed done, attention or gone closes a turn; exits 2 and 5 always re-arm without a decision."""
+    while True:
         try:
-            sid = start(launch)
-        except (SystemExit, Exception) as fallback_error:
-            raise SystemExit(f"{requested} refused at start ({error}); fallback {fallback} also failed: "
-                             f"{fallback_error}") from fallback_error
-        launch["fallback"] = True
-    launch["requested"] = requested
-    launch.setdefault("fallback", False)
-    if no_chinese:
-        launch["noChinese"] = True
-    return sid, launch
+            code = await asyncio.to_thread(_quiet_call, log, seat.wait_any, row["session"], seconds)
+        except (SystemExit, Exception) as error:
+            code = None
+            row["waitError"] = str(error) or type(error).__name__
+        turn = await asyncio.to_thread(turn_end, row["session"])
+        row["observed"] = {"phase": turn.phase, "at": time.time(), "waitExit": code, "reasons": list(turn.reasons)}
+        if code not in (2, 5) and ((code in (0, 4) and turn.phase in ("done", "attention")) or turn.phase == "gone"):
+            reasons = list(row.get("reasons") or [])
+            row.update(end={"phase": turn.phase, "category": (turn.error or {}).get("category")},
+                       reasons=reasons + [r for r in turn.reasons if r not in reasons],
+                       error=(turn.error or {}).get("text"))
+            if row["error"] and row["error"] not in row["reasons"]:
+                row["reasons"].append(row["error"])
+            await save()
+            return turn
+        if turn.phase == "unknown" or code == 5:
+            row.setdefault("unknownSince", time.time())
+        await save()
+        if not rearm:
+            return None
+        if code is None:
+            await asyncio.sleep(5)
+
+
+# @beacon[
+#   id=oc-view-research@seat_lifecycle,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat; otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
+# ]
+async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
+                         seconds=WAIT_SECONDS, rearm=True, start_only=False):
+    """The design's four rows; callbacks only prepare a role's files, start its seat and read its deliverable."""
+    await prepare_seats(run, [role], progress=progress)
+    rows = run.setdefault("seats", {}).setdefault(role, [])
+
+    async def save():
+        await _notify(progress, seats=copy.deepcopy({**run["seats"], role: rows}))
+
+    while True:
+        row = rows[-1] if rows else None
+        if row is None or row.get("failed"):
+            choices = run["seatChoices"][role]
+            if len(rows) >= min(2, len(choices)):
+                detail = "; ".join(f"{r['agent']} ended {r.get('end')}: {r.get('deliverableError')}; "
+                                   + "; ".join(r.get("reasons") or []) for r in rows)
+                raise ResearchError(f"Boom {role} has no usable deliverable and no next open rung. {detail}", seats=run["seats"])
+            row = {"rung": len(rows), **research_launch(choices[len(rows)]), "session": None, "socket": None,
+                   "startedAt": None, "end": None, "deliverable": None, "nudged": False, "reasons": []}
+            await prepare(row, rows[0]["socket"] if rows else None)
+            rows.append(row)
+            await save()  # the claim precedes every start
+        if not row["session"] and not row.get("failed"):
+            if row["startedAt"] is not None:  # a restarted owner must adopt, never repeat the claimed start
+                try:
+                    row["session"] = await asyncio.to_thread(_session_on_socket, row)
+                except (SystemExit, Exception) as error:
+                    row["observed"] = {"phase": "unknown", "at": time.time(), "error": str(error)}
+                    await save()
+                    if not rearm:
+                        return None
+                    await asyncio.sleep(5)
+                    continue
+                if not row["session"]:
+                    row.update(failed=True, end={"phase": "gone", "category": "start failed"},
+                               deliverableError="No session on its claimed socket.")
+                    await save()
+                    continue
+            else:
+                if run_no_chinese(run) and not non_chinese_model(row["model"]):
+                    raise ResearchError(f"{row['agent']} ({row['model']}) is not allowed under the no-Chinese rule; not started.")
+                row["startedAt"] = time.time()
+                await save()
+                loop = asyncio.get_running_loop()
+
+                def allocated(**identity):
+                    row["session"] = identity["session"]
+                    asyncio.run_coroutine_threadsafe(save(), loop).result()
+
+                try:
+                    row["session"] = await asyncio.to_thread(start, row, allocated)
+                except (SystemExit, Exception) as error:
+                    row["reasons"].append(str(error) or type(error).__name__)
+                    await save()
+                    continue  # known session is waited; otherwise reconcile the socket before any fallback
+                await save()
+        if start_only:
+            return row, None
+        if not row["end"]:
+            if seconds <= 0 or await _settled(row, log, save, seconds=seconds, rearm=rearm) is None:
+                return None
+        try:
+            value = await check(row)
+            row.update(usable=True, deliverableError=None)
+        except (OSError, ValueError, ResearchError) as error:
+            value = None
+            row.update(usable=False, deliverableError=str(error) or type(error).__name__)
+        await save()
+        if row["usable"]:
+            return row, value  # done uses it; attention or gone uses it labelled incomplete by the caller
+        if row["end"]["phase"] == "done" and not row["nudged"]:
+            prefix = {"gatherer": "🔬 Boom research", "answerer": "🧰 Boom answer", "finder": "✍️ Boom finder"}[role]
+            row["nudgeSocket"] = await _capture_socket(
+                wf, row["socket"], prefix + " · finish the deliverable",
+                f"Your {role} deliverable at {row['deliverable']} is missing or unusable "
+                f"({row['deliverableError']}). Write it now. The task and output paths are unchanged.")
+            row.update(nudged=True, end=None)
+            await save()  # a restart collects this seat rather than sending this turn twice
+            args = SimpleNamespace(sid=row["session"], socket=row["nudgeSocket"], model=None, variant=None,
+                                   extend=False, check_only=False, force=True, window=None, land_by=None,
+                                   no_wait=True, timeout=WAIT_SECONDS)
+            try:
+                code = await asyncio.to_thread(_quiet_call, log, seat.cmd_resume, args)
+                if code:
+                    row["reasons"].append(f"Nudge resume exit {code}.")
+            except (SystemExit, Exception) as error:
+                row["reasons"].append(str(error) or type(error).__name__)
+            await save()
+            continue
+        row["failed"] = True
+        await save()
 
 
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
                attachment=None, target=None):
-    """One boom seat through oc_seat.start_quick: the gatherer (its launch stamp oc_view.research · MGR_TOOL.boom), or
-    the finder (oc_view_find passes oc_view.find · MGR_TOOL.finder). An `attachment` (a gatherer's frame; in tool
-    mode with its brief, the earlier questions and the question) and a context `target` are passed by name only when
-    given, so a start without them (the finder's) is exactly as before."""
+    """One boom start with a structured allocation callback, pinned agent and optional inline material."""
     extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
+    if not oc_backend.native_quick_worker(launch["agent"]):
+        extra.update(model=launch["model"], variant=launch["variant"])
     return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
-                       model=launch["model"], variant=launch["variant"], program=None, parent_seat=None,
-                       lookup_conductor=False, map_handles=[], title=title, launcher=launcher,
+                       program=None, parent_seat=None, lookup_conductor=False, map_handles=[], title=title, launcher=launcher,
                        default_row=default_row, **extra)
 
 
@@ -1374,141 +1439,89 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or recollects one programless gatherer and returns its rendered manifest native usage and investigator provenance. Keeps the one Grok start fallback to GLM or Haiku under the no-Chinese rule; in tool mode a Grok seat refused in its first reply (out of credits at a wall) with no manifest gets the same one fallback. Tool mode renders by identity and keeps usable evidence from a confirmed native cutoff with Research incomplete; a cutoff with no usable evidence still fails.,
+#   comment=Gather through the shared boom seat lifecycle in both modes. Claim and adopt each ladder seat; require the owner's manifest render to contain usable evidence, nudge once on a clean missing hand-off and fall back once on failure. A second seat has its own socket manifest and dossier. Return rendered evidence usage and typed incomplete provenance; words never decide success.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:
-    """Gather selected actual bodies for oc_view_run's existing render/write tail.
-
-    Only the gatherer's own socket is captured here. Account cache, sealed
-    generation, publication and terminal readiness belong to the caller.
-    A missing manifest after a stopped gatherer is a failure, never approval.
-    Explicit resumeGatherer collects the same recorded seat and leaves all input
-    files unchanged. A stale sessionId alone never implies a resume or a new run.
-    The investigator is ``run['researchAgent']`` when the caller resolved one, else
-    the flag/env/default choice. Its model and level come from the agent file.
-    A Grok start that refuses before a session exists falls back once to GLM; in tool mode, so does a Grok seat
-    whose provider refuses its first reply (out of credits at a wall) before any manifest exists.
-    The no-Chinese rule (run_no_chinese: the run record's or the program's) is
-    applied here again, whoever requested the run: no Chinese model starts.
-    Every start carries its first-message attachment (the frame inline).
-    Tool mode (`run["tools"]`, the run's tool_numbers, with its route and job)
-    writes the tool brief, starts the seat with its attachment and
-    `target` (a context fraction; None: the agent's own profile), falls back by
-    research_fallback, and renders through render_handoff. Only tool mode can
-    collect usable evidence after a confirmed cutoff of its own gatherer turn.
-    """
-    no_chinese = run_no_chinese(run)
+    """The existing briefs and renderer, with one typed lifecycle for standing accounts and questions."""
     tools = run.get("tools") if isinstance(run.get("tools"), dict) else None
-    resuming = run.get("resumeGatherer") is True
-    prepared = _existing_inputs(run) if resuming else prepare_research(run, bundle, base=base, tools=tools)
-    recovery = {key: prepared[key] for key in ("manifestPath", "logPath", "baselinePath", "packetPath")}
-    recovery.update(runId=run["runId"], result=run.get("result"), resumeGatherer=resuming,
-                    sessionId=run["sessionId"] if resuming else None,
-                    gathererSocket=run["gathererSocket"] if resuming else None)
+    log = str(pack.host_path(str(run["scratch"])) / "gatherer.log")
+    pack.host_path(str(run["scratch"])).mkdir(parents=True, exist_ok=True)
     owned = None
     usage = {"gatherer": {"status": "unavailable", "sessionId": None}, "helpers": []}
+
+    async def report(**updates):
+        rows = (updates.get("seats") or run.get("seats") or {}).get("gatherer") or []
+        if rows:
+            row = rows[-1]
+            updates.update(sessionId=row["session"], gathererSocket=row["socket"], manifestPath=row["deliverable"],
+                           logPath=log, gathererInputs=row["inputs"])
+        run.update(updates)
+        await _notify(progress, **updates)
+
     try:
         if wf is None:
             owned = common.Workflowy()
             wf = await owned.__aenter__()
-        if resuming:
-            socket, sid = run["gathererSocket"], run["sessionId"]
-        else:
-            reply = await wf.call("anchor", "point.capture", {
-                "parent_handle": run.get("gathererParent") or run["result"],
-                "name": "🔬 Boom research · " + str(run.get("title") or "program"),
-                "content": prepared["prompt"], "ap_id": "auto"})
-            captured = json.loads(reply) if isinstance(reply, str) else reply
-            socket = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
-            if captured.get("success") is False or not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", str(socket or "")):
-                raise ResearchError("Research socket capture returned no acknowledged AP-ID.", capture=captured)
-            recovery["gathererSocket"] = socket
-        await _notify(progress, phase="gathering", gathererSocket=socket,
-                      manifestPath=prepared["manifestPath"], logPath=prepared["logPath"],
-                      gathererInputs={key: value for key, value in prepared.items() if key not in ("prompt", "attachment")})
-        loop = asyncio.get_running_loop()
+        if run.get("resumeGatherer") and not (run.get("seats") or {}).get("gatherer"):
+            inputs = _existing_inputs(run)  # adopt pre-lifecycle receipts as well
+            run.setdefault("seats", {})["gatherer"] = [{
+                "rung": 0, **research_launch(run.get("researchAgent") or DEFAULT_RESEARCH_AGENT),
+                "session": run["sessionId"], "socket": run["gathererSocket"], "startedAt": time.time(),
+                "end": None, "deliverable": inputs["manifestPath"], "inputs": inputs, "nudged": False, "reasons": []}]
 
-        def allocated(sid):
-            recovery["sessionId"] = sid
-            asyncio.run_coroutine_threadsafe(_notify(progress, sessionId=sid, phase="gathering"), loop).result()
+        async def prepare(row, parent):
+            prepared = prepare_research({**run, "gathererAttempt": row["rung"]}, bundle, base=base, tools=tools)
+            row["deliverable"] = prepared["manifestPath"]
+            Path(row["deliverable"]).unlink(missing_ok=True)
+            if prepared.get("dossierPath"):
+                Path(prepared["dossierPath"]).unlink(missing_ok=True)
+            row["socket"] = await _capture_socket(wf, parent or run.get("gathererParent") or run["result"],
+                                                "🔬 Boom research · " + str(run.get("title") or "program"),
+                                                prepared["prompt"])
+            brief = _write(pack.host_path(str(run["scratch"])) / f"gatherer-brief-{row['rung']}.md", prepared["prompt"])
+            row["inputs"] = {**{k: v for k, v in prepared.items() if k not in ("prompt", "attachment")}, "briefPath": brief}
 
-        launch = None
-        if not resuming:
-            sid, launch = await asyncio.to_thread(
-                _launch_gatherer, research_agent_choice(run.get("researchAgent"), no_chinese=no_chinese, tools=tools),
-                socket=socket, title="Boom research · " + str(run.get("title") or "program"), log_path=prepared["logPath"],
-                allocated=allocated, session_known=lambda: recovery.get("sessionId"), no_chinese=no_chinese,
-                attachment=prepared.get("attachment"),
-                **({"fallback": research_fallback(no_chinese=no_chinese), "target": target} if tools else {}))
-            recovery["investigator"] = investigator_of(launch)
-            await _notify(progress, investigator=recovery["investigator"])
-        if recovery["sessionId"] != sid:
-            recovery["sessionId"] = sid
-            await _notify(progress, sessionId=sid, phase="gathering")
-        async def collect(sid):
-            while True:
-                terminal = {"socket": socket}
-                code = await asyncio.to_thread(_quiet_call, prepared["logPath"], seat.wait_any, sid, WAIT_SECONDS,
-                                               **({"terminal": terminal} if tools else {}))
-                if code != 2:
-                    return code, terminal
+        def start(row, allocated):
+            return _start_one(row, socket=row["socket"], title="Boom research · " + str(run.get("title") or "program"),
+                              log_path=log, allocated=allocated, target=target,
+                              attachment=Path(row["inputs"]["attachmentPath"]).read_text(encoding="utf-8"))
 
-        code, terminal = await collect(sid)
-        fallback = research_fallback(no_chinese=no_chinese) if tools else None
-        if tools and _first_turn_refusal(launch, terminal, prepared["manifestPath"]) and _registered_quick(fallback):
-            print(f"⚠️  {launch['agent']} refused in its first turn ({terminal['reason']}); falling back once to "
-                  f"{fallback}, not to GPT", file=sys.stderr)
-            requested, refusal = launch.get("requested") or launch.get("agent"), terminal["reason"]
-            recovery["sessionId"] = None
-            sid, launch = await asyncio.to_thread(
-                _launch_gatherer, fallback, socket=socket, title="Boom research · " + str(run.get("title") or "program"),
-                log_path=prepared["logPath"], allocated=allocated, session_known=lambda: recovery.get("sessionId"),
-                no_chinese=no_chinese, attachment=prepared.get("attachment"), fallback=fallback, target=target)
-            launch.update(fallback=True, requested=requested, refusal=refusal)
-            recovery["investigator"] = investigator_of(launch)
-            await _notify(progress, investigator=recovery["investigator"])
-            if recovery["sessionId"] != sid:
-                recovery["sessionId"] = sid
-                await _notify(progress, sessionId=sid, phase="gathering")
-            code, terminal = await collect(sid)
-        incomplete = (tools is not None and code in (0, oc_backend.EXIT_ATTENTION)
-                      and (bool(terminal.get("reason")) or terminal.get("finish") == "length"))
-        usage = await asyncio.to_thread(_quiet_call, prepared["logPath"], _collect_native_usage, sid)
-        if launch:
-            if no_chinese:  # the brief forbids it; a breach is shown on the account, never hidden
-                launch["chineseHelpers"] = [helper.get("sessionId") for helper in usage.get("helpers") or []
-                                            if helper.get("model") and not non_chinese_model(helper["model"])]
-            recovery["investigator"] = investigator_of(launch, usage)
-        if code != 0 and not incomplete:
-            raise ResearchError(f"Research gatherer could not be collected (native wait exit {code}); its known seat is retained.",
-                                nativeWaitExit=code)
-        manifest_file = Path(prepared["manifestPath"])
-        if not manifest_file.is_file() or not manifest_file.read_text(encoding="utf-8").strip():
-            raise ResearchError("Research gatherer stopped without a nonempty manifest file; no source approval was invented."
-                                + (f" Its turn ended: {terminal['reason']}" if terminal.get("reason") else ""))
-        manifest = manifest_file.read_text(encoding="utf-8")
-        await _notify(progress, phase="rendering", sessionId=sid, usage=usage,
-                      investigator=recovery.get("investigator"))
-        rendered = (await render_handoff(run, manifest, bundle, wf=wf) if tools else
-                    await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
-                                          coverage=bundle.get("coverage")))
-        if incomplete:
-            if not any(row["status"] in ("rendered", "partial") and section[2].strip()
-                       for row, section in zip(rendered["items"], rendered["sections"])):
-                raise ResearchError("Research gatherer stopped without usable evidence in its manifest.")
-            recovery["investigator"] = {**(recovery.get("investigator") or run.get("investigator") or {}),
-                                        "researchIncomplete": True}
-        action = _gathering_action(run, prepared, rendered["items"])
-        await _notify(progress, phase="rendering", gatheringAction=action)
-        rendered.update(usage=usage, sessionId=sid, gathererSocket=socket,
-                        gatheringAction=action, artifacts=recovery,
-                        investigator=recovery.get("investigator"))
+        async def check(row):
+            manifest = Path(row["deliverable"]).read_text(encoding="utf-8")
+            rendered = (await render_handoff(run, manifest, bundle, wf=wf) if tools else
+                        await render_manifest(manifest, wf=wf, name=str(run.get("title") or "Boom research"),
+                                              coverage=bundle.get("coverage")))
+            if not any(item["status"] in ("rendered", "partial") and section[2].strip()
+                       for item, section in zip(rendered["items"], rendered["sections"])):
+                raise ResearchError("The manifest renders without usable evidence.")
+            return rendered
+
+        await report(phase="gathering")
+        row, rendered = await seat_lifecycle(run, "gatherer", prepare=prepare, start=start, check=check,
+                                            wf=wf, log=log, progress=report)
+        sid = row["session"]
+        usage = await asyncio.to_thread(_quiet_call, log, _collect_native_usage, sid)
+        launch = {**row, "requested": run["seats"]["gatherer"][0]["agent"], "fallback": row["rung"] > 0,
+                  "noChinese": run_no_chinese(run)}
+        if run_no_chinese(run):
+            launch["chineseHelpers"] = [h.get("sessionId") for h in usage.get("helpers") or []
+                                       if h.get("model") and not non_chinese_model(h["model"])]
+        investigator = {**investigator_of(launch, usage), "end": row["end"], "reasons": row["reasons"],
+                        "seats": copy.deepcopy(run["seats"]["gatherer"])}
+        if row["end"]["phase"] != "done":
+            investigator["researchIncomplete"] = True
+        action = _gathering_action(run, row["inputs"], rendered["items"])
+        await report(phase="rendering", gatheringAction=action, usage=usage, investigator=investigator)
+        recovery = {key: run.get(key) for key in ("runId", "result", "manifestPath", "logPath", "sessionId",
+                                                 "gathererSocket", "resumeGatherer")}
+        recovery.update({key: row["inputs"].get(key) for key in ("baselinePath", "packetPath")})
+        rendered.update(usage=usage, sessionId=sid, gathererSocket=row["socket"], gatheringAction=action,
+                        artifacts=recovery, investigator=investigator)
         return rendered
     except (SystemExit, Exception) as error:
-        if recovery["sessionId"] and usage["gatherer"].get("sessionId") is None:
-            usage = await asyncio.to_thread(_quiet_call, prepared["logPath"], _collect_native_usage, recovery["sessionId"])
-        details = {**recovery, "usage": usage, **(error.details if isinstance(error, ResearchError) else {})}
+        details = {key: run.get(key) for key in ("sessionId", "gathererSocket", "manifestPath", "logPath", "seats")}
+        details.update(usage=usage, **(error.details if isinstance(error, ResearchError) else {}))
         try:
             await _notify(progress, usage=usage, gathererRecovery=details)
         except Exception as receipt_error:
@@ -1523,11 +1536,12 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The ceiling guard's one trim-to-N turn: a child socket under the gatherer's socket with per-item rendered sizes, a follow-up to the same seat, then the re-rendered manifest; any failure raises so the owner drops oldest-first instead. In tool mode (run["tools"]) the turn covers the whole hand-off (packet selection and outside material, text plus outsideText) in the gatherer's own words (gather, never answer; trim, window or summarize in its dossier; measure again with view_run --measure) and re-renders through render_handoff with the packet the owner froze (research-input.json).,
+#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter. Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
 # ]
 async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
     """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.
 
+    A trim spends no nudge or fallback: the original manifest is already usable ([ap:2NMEPF]).
     Tool mode (`run["tools"]`; `bundle` is its render_handoff result): the target covers the whole hand-off (its
     packet selection and its outside material, "text" plus "outsideText"), the turn is worded for the gatherer's
     tool-mode job, and the rewritten manifest is rendered again by render_handoff with the frozen packet."""
@@ -1536,6 +1550,15 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
         raise ResearchError("The trim turn needs the gatherer's recorded seat, socket, manifest and a source connection.")
     tools = isinstance(run.get("tools"), dict)
     log_path = str(pack.host_path(str(run.get("logPath") or Path(str(run["scratch"])) / "gatherer.log")))
+    rows = run.setdefault("seats", {}).setdefault("gatherer", [])
+    if not rows:  # a receipt created before the lifecycle was introduced
+        rows.append({"rung": 0, **research_launch(run.get("researchAgent") or DEFAULT_RESEARCH_AGENT),
+                     "session": sid, "socket": socket, "startedAt": time.time(), "end": {"phase": "done", "category": None},
+                     "deliverable": manifest, "nudged": False, "reasons": [], "inputs": run.get("gathererInputs") or {}})
+    turn = rows[-1].setdefault("trim", {"session": sid, "socket": run.get("trimSocket"), "end": None, "reasons": []})
+
+    async def save():
+        await _notify(progress, seats=copy.deepcopy({**run["seats"], "gatherer": rows}), trimSocket=turn.get("socket"))
     if tools:
         launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
         handed = len(bundle.get("text") or "") + len(bundle.get("outsideText") or "")
@@ -1563,25 +1586,23 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
             "Rendered sizes, in manifest order:\n" + "\n".join(sizes),
             "Then put a one-line receipt under ## Result in this socket."])
     try:
-        reply = await wf.call("anchor", "point.capture", {
-            "parent_handle": socket, "name": "✂️ Boom trim · " + str(run.get("title") or "program"),
-            "content": content, "ap_id": "auto"})
-        captured = json.loads(reply) if isinstance(reply, str) else reply
-        child = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
-        if not child:
-            raise ResearchError("The trim socket capture returned no AP-ID.")
-        await _notify(progress, phase="gathering", trimSocket=child)
-        args = SimpleNamespace(sid=sid, socket=child, model=None, variant=None, extend=False, check_only=False,
-                               force=False, window=None, land_by=None, no_wait=True, timeout=WAIT_SECONDS)
-        code = await asyncio.to_thread(_quiet_call, log_path, seat.cmd_resume, args)
-        if code:
-            raise ResearchError(f"The gatherer did not take the trim turn (resume exit {code}).")
-        while True:
-            code = await asyncio.to_thread(_quiet_call, log_path, seat.wait_any, sid, WAIT_SECONDS)
-            if code != 2:
-                break
-        if code != 0:
-            raise ResearchError(f"The trim turn could not be collected (native wait exit {code}).")
+        if not turn["socket"]:
+            turn["socket"] = await _capture_socket(wf, socket, "✂️ Boom trim · " + str(run.get("title") or "program"), content)
+            await save()  # claim before resume; a restarted owner collects, never repeats the turn
+            args = SimpleNamespace(sid=sid, socket=turn["socket"], model=None, variant=None, extend=False,
+                                   check_only=False, force=False, window=None, land_by=None,
+                                   no_wait=True, timeout=WAIT_SECONDS)
+            try:
+                code = await asyncio.to_thread(_quiet_call, log_path, seat.cmd_resume, args)
+                if code:
+                    turn["reasons"].append(f"Trim resume exit {code}.")
+            except (SystemExit, Exception) as error:
+                turn["reasons"].append(str(error) or type(error).__name__)
+        if not turn["end"]:
+            await _settled(turn, log_path, save)
+        # Conductor's reading [ap:2NMEPF]: an already usable manifest needs deterministic drops, not another seat.
+        if turn["end"]["phase"] != "done":
+            raise ResearchError(f"The trim turn ended {turn['end']}; the owner drops oldest-first.", trim=turn)
         text = pack.host_path(str(manifest)).read_text(encoding="utf-8")
     except ResearchError:
         raise
@@ -1597,5 +1618,7 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
     else:
         coverage = (bundle.get("coverage") or {}).get("deterministic", bundle.get("coverage"))
         rendered = await render_manifest(text, wf=wf, name=str(run.get("title") or "Boom research"), coverage=coverage)
+    if len(rendered.get("text") or "") + len(rendered.get("outsideText") or "") > target_characters:
+        raise ResearchError("The trimmed manifest remains over target; the owner drops oldest-first.", trim=turn)
     rendered["trimmed"] = True
     return rendered

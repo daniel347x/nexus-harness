@@ -288,15 +288,12 @@ def reply_ap(j: dict) -> str | None:
 
 
 # The job template's SkyView line ([ap:XUWU84]: `SkyView: [ap:‹SKYVIEW›]` under ## Purpose). Its value opens with one
-# handle: an AP-ID, a UUID or its 8-hex segment; the rest of the line is commentary. A fence (oc_socket_wait's rule)
-# holds examples; the first Result or PARTIAL heading (oc_view_story.RESULT: where the boom's assignment ends) is the
-# report body. Neither is ever read for a declaration.
+# handle: an AP-ID, a UUID or its 8-hex segment; the rest of the line is commentary. The shared landing reader and
+# fence scan separate examples and the first Result or PARTIAL from the assignment. Neither is read for a declaration.
 SKYVIEW_LINE = re.compile(r"^(?:\*\*|__)?SkyView[ \t]*:(?:\*\*|__)?[ \t]*(.*?)[ \t]*$", re.I)
 SKYVIEW_HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])|[0-9a-f]{8}(?![\w-])",
                             re.I)
-_FENCE = re.compile(r"^[ \t]*(```|~~~)")
 _HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t#]*$")
-_RESULT = re.compile(r"^#{1,3}\s+(?:Result|PARTIAL)\b", re.I)
 
 
 def skyview_declarations(job_text: str) -> list[dict]:
@@ -306,15 +303,15 @@ def skyview_declarations(job_text: str) -> list[dict]:
     A declaration is a line opening `SkyView:` in the job's Purpose section (a heading whose first word is Purpose:
     the template's `## Purpose`) or above the job's first heading (a socket's header line); a SkyView line anywhere
     else, inside a fence, or after the first Result or PARTIAL heading is not one."""
-    found, section, fenced = [], "head", False
-    for number, line in enumerate((job_text or "").splitlines(), 1):
-        if _FENCE.match(line):
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
-        if _RESULT.match(line):
+    from oc_landing import read_landing, scan_note
+    boundary = read_landing(job_text, first=True).line
+    lines, _blocks, hidden = scan_note(job_text or "")
+    found, section = [], "head"
+    for index, line in enumerate(lines):
+        if boundary is not None and index >= boundary:
             break
+        if index in hidden:
+            continue
         heading = _HEADING.match(line)
         if heading:
             section = "purpose" if re.match(r"purpose\b", re.sub(r"^[\W_]+", "", heading.group(1)), re.I) else "other"
@@ -322,7 +319,7 @@ def skyview_declarations(job_text: str) -> list[dict]:
         m = SKYVIEW_LINE.match(line) if section in ("head", "purpose") else None
         if m:
             handle = SKYVIEW_HANDLE.match(m.group(1).lstrip("*_` "))
-            found.append({"line": number, "value": m.group(1), "handle": handle.group(0) if handle else None})
+            found.append({"line": index + 1, "value": m.group(1), "handle": handle.group(0) if handle else None})
     return found
 
 

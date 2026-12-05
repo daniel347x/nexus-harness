@@ -467,8 +467,8 @@ def _packet_note(state: dict, packet: dict) -> str:
              f"your own made from {to} (never {packet['range']['worktree']}: the relay owns its branch), "
              f"commit them only to the scratch branch `check/{R.series_core(state['series'])}-{piece}-{number}` and "
              f"run them; remove that worktree when you are done (the branch stays as evidence).\n")
-    note += ("3. Write `## Check` in this note: each finding with its reproduction (the test, the command, "
-             "observed, expected), or \"no finding\"; then what you did not reach.\n")
+    note += ("3. Land with `## Result`, then write `## Check` in this note: each finding with its reproduction "
+             "(the test, the command, observed, expected), or \"no finding\"; then what you did not reach.\n")
     note += (f"4. End with exactly one line: `PIECE CHECK · {piece} · accept | repair: cheap | "
              f"repair: frontier | contract · ‹why, in one line›`. accept: nothing reproduced that later "
              f"pieces would build on wrongly. repair: cheap: a reproduced defect a cheap implementer can "
@@ -771,12 +771,12 @@ def _record_failure(store, state, current, status, detail, *, advance_agent) -> 
 
 def _land_check(store, runtime, state, current) -> dict:
     import oc_relay as R
+    from oc_landing import read_landing
     _, note = runtime.read(current["socket"])
     try:
         verdict = parse_piece_check(note, piece=current["piece"])
     except ReturnRuleError as exc:
-        has_report = bool(re.search(r"(?m)^##\s+Check\b", note)) or bool(
-            re.search(r"(?m)^\s*PIECE CHECK · ", note))
+        has_report = read_landing(note).state != "none"
         if not has_report and not current.get("followup_sent"):
             return _record_failure(store, state, current, "no_report",
                                    "The checker landed no report", advance_agent=False)

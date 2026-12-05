@@ -209,9 +209,11 @@ def _account_session(s: dict) -> dict:
 
 
 def helper_result(note: str) -> str:
-    """A helper socket's `## Result` section (what the helper wrote), else the whole note."""
-    m = re.search(r"^## Result[ \t]*\n(.*)", note or "", re.S | re.M)
-    return (m.group(1) if m else (note or "")).strip()
+    """The newest Result/PARTIAL body from the shared landing reader, else the whole note."""
+    from oc_landing import read_landing
+    marker = read_landing(note)
+    return ("".join((note or "").splitlines(keepends=True)[marker.line + 1:])
+            if marker.state != "none" else (note or "")).strip()
 
 
 # ----------------------------------------------------------------------------- the model

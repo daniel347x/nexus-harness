@@ -2081,6 +2081,41 @@ class ToolBuild:
                                    quota=quota or (lambda: (None, "Fixture quota")), clock=lambda: 11000))
 
 
+def test_boom_ladders_are_saved_before_the_answering_rung_quota_check(tools_env, monkeypatch):
+    import oc_seat_posture as posture
+    calls = []
+    monkeypatch.setattr(posture, "disabled", lambda: False)
+    monkeypatch.setattr(posture, "read_bands", lambda: (calls.append("bands") or {"grok": "wall"}, "now", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({
+        "boom_answerers": {"preferred": ["sol61-high"]},
+        "boom_gatherers": {"preferred": ["grok47sub-xhigh"], "acceptable": ["glm54sub-max"]}}, posture.LADDERS_PAGE))
+    cache = tools_env.cache
+    observed = tool_observe(cache)
+    run = cache.load_run(observed["update"]["runId"])
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run, quota=lambda: pytest.fail("The resolved answering rung is not Claude."))
+    assert result["state"] == "ready"
+    assert calls == ["bands"]
+    assert build.answer_runs[0]["seatChoices"]["answerer"] == ["quick-sol61-high"]
+    assert build.answer_runs[0]["seatChoices"]["gatherer"] == ["quick-glm54sub-max"]
+
+
+def test_a_walled_answering_ladder_stops_before_any_gatherer_spend(tools_env, monkeypatch):
+    import oc_seat_posture as posture
+    monkeypatch.setattr(posture, "disabled", lambda: False)
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"claude": "wall"}, "now", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({
+        "boom_answerers": {"preferred": ["opus55-xhigh"]},
+        "boom_gatherers": {"preferred": ["grok47sub-xhigh"]}}, posture.LADDERS_PAGE))
+    cache = tools_env.cache
+    observed = tool_observe(cache)
+    run = cache.load_run(observed["update"]["runId"])
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run)
+    assert result["state"] == "failed" and "No open rung" in result["error"]
+    assert build.gatherers == build.prompts == []
+
+
 @pytest.fixture
 def tools_env(cache, monkeypatch):
     import oc_view_research

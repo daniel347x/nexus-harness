@@ -153,6 +153,16 @@ def eid_of(host):
 def test_logged_preload_failure_retries_only_one_never_written_start(host, monkeypatch, capsys, failures):
     original = host.call
     launches = []
+    allocations = []
+
+    def allocated(**identity):
+        allocations.append(identity)
+        assert identity["session"] == launches[-1]
+        assert host.rows[identity["session"]]["ready"] is True
+        assert not host.writes
+
+    def start():
+        return oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
 
     def call(method, **params):
         answer = original(method, **params)
@@ -172,13 +182,15 @@ def test_logged_preload_failure_retries_only_one_never_written_start(host, monke
     monkeypatch.setattr(host, "call", call)
     if failures == 2:
         with pytest.raises(oc_agy.McpPreloadFailed) as caught:
-            launch()
+            start()
         assert caught.value.reason_code == "mcp_preload_failed"
         assert caught.value.execution_id == launches[-1]
     else:
-        assert launch() == launches[-1]
+        assert start() == launches[-1]
     assert len(launches) == 2 and launches[0] != launches[1]
     assert len(host.writes) == 2 - failures
+    assert allocations == ([] if failures == 2 else [
+        {"session": launches[-1], "socket": SOCKET, "agent": ALIAS}])
     assert capsys.readouterr().out.count("retrying once") == 1
     for eid in launches[:failures]:
         first = json.loads(oc_seat.first_input_path(eid).read_text())
@@ -206,6 +218,19 @@ def test_unclosed_preload_failure_never_replaces_a_possible_owner(host, monkeypa
         launch()
     assert not isinstance(caught.value, oc_agy.McpPreloadFailed)
     assert len(host.rows) == 1 and not host.writes
+
+
+def test_allocation_callback_records_native_identity_before_delivery(host):
+    events = []
+
+    def allocated(**identity):
+        events.append(identity)
+        assert identity["session"] in host.rows
+        assert host.writes == []
+
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
+    assert events == [{"session": eid, "socket": SOCKET, "agent": ALIAS}]
+    assert len(host.writes) == 1
 
 
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):
@@ -581,10 +606,16 @@ def test_current_attributed_result_collects_by_id_and_socket_without_removing_hi
     host.socket_note += f"\n{heading}\n\n{boundary['marker']}\nCurrent assignment report.\n"
     monkeypatch.setattr(oc_socket_wait, "boom_wait", lambda *a, **k: None)
     capsys.readouterr()
-    assert oc_seat.main(["wait", eid, "--max", "0"]) == 0
-    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == 0
+    # Main's shared landing contract accepts literal level-two headings, not bold text.
+    expected = 4 if heading == "**PARTIAL**" else 0
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == expected
+    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == expected
     output = capsys.readouterr().out
-    assert "Current assignment report." in output and "Previous report retained" not in output
+    if expected == 0:
+        assert "Current assignment report." in output
+    else:
+        assert "NEEDS ATTENTION" in output and "Current assignment report." not in output
+    assert "Previous report retained" not in output
     assert host.socket_note.startswith(old) and len(host.writes) == 1
 
 

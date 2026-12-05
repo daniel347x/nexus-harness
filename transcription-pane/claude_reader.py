@@ -1226,24 +1226,27 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.label_sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Keep transcript-derived Manager sub-session letters using independent display-head caches; host rows never acquire history_lock or replace their host creation stamp. Native handle lookup alone takes the conversation lock briefly.,
+    #   comment=Keep Manager sub-session letters through independent display-head caches; only a host row still needing its Manager label locates a transcript, never an already labelled or non-Manager host row. Host creation stamps and conversation locking stay unchanged.,
     # ]
     def label_sessions(self, rows):
         """Attach `sessionLabel` and `createdAt` to primary inventory rows in place (display only).
 
-        Native rows use their own contained transcript; host rows locate the native
-        transcript of their UUID (cwd hint first; a miss is retried after a minute).
-        Children are named by their parent in the sidebar and are skipped. A host row that
-        carries its host `createdAt` unchanged. Host labels never acquire the conversation lock.
+        Native rows use their own contained transcript. A host row locates its transcript
+        only when it still needs a Manager label; its host creation stamp is unchanged.
+        Children are named by their parent and skipped. Host labels never acquire the
+        conversation lock, and non-Manager host pages do no cosmetic transcript lookup.
         """
         for row in rows:
             if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
                 continue  # children are named and placed by their parent
             try:
+                needs_label = not row.get("sessionLabel") and row.get("displayRole") in (None, "manager", "unknown")
                 if row.get("source") == "host":
-                    sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
-                    if sid is None:
-                        continue
+                    sid, path = None, None
+                    if needs_label:
+                        sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
+                        if sid is None:
+                            continue
                 else:
                     with self.lock:
                         sid, path = self._get(row.get("sessionRef"), "session")
@@ -1253,7 +1256,7 @@ class ClaudeReader:
                         row["createdAt"] = created
                 # A worker's or Conductor's first message often names the Manager Session it
                 # serves: that token names Managers (and unknown-role history) only.
-                if not row.get("sessionLabel") and row.get("displayRole") in (None, "manager", "unknown"):
+                if needs_label:
                     label = self.session_label(sid, path)  # a launch name already wins
                     if label:
                         row["sessionLabel"] = label

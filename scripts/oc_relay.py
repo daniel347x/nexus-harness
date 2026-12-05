@@ -54,6 +54,7 @@ import yaml
 import relay_file_records as file_records
 
 from oc_common import prose_flag
+from oc_landing import read_landing
 
 
 class FormError(ValueError):
@@ -308,14 +309,13 @@ def open_piece(value: str, pieces: list[dict]) -> str:
 #   id=oc-relay@parse_addendum,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Parses only the newest Result addendum and checks its required fields and caps.,
+#   comment=Uses the shared landing reader to locate only the newest Result addendum, then checks its required fields and caps.,
 # ]
 def parse_addendum(note: str) -> tuple[dict, str]:
     """Read only this leg's newest Result, never an addendum carried in its prompt."""
-    import oc_socket_wait
-    marker = oc_socket_wait.landed(note)
-    require(marker is not None and marker[0] == "Result", "The newest marker must be ## Result")
-    own = "".join(note.splitlines(keepends=True)[marker[1] + 1:])
+    marker = read_landing(note)
+    require(marker.state == "result", "The newest marker must be ## Result")
+    own = "".join(note.splitlines(keepends=True)[marker.line + 1:])
     block, fence = yaml_form(own, "addendum")
     require(len(fence.text) <= 1500, "The addendum block exceeds 1,500 characters")
     value = block["addendum"]
@@ -1190,11 +1190,10 @@ def row_w2(ctx: Landing) -> Check:
 
 
 def row_l1(ctx: Landing) -> Check:
-    import oc_socket_wait
     if missing := unavailable("L1", ctx.note):
         return missing
-    marker = oc_socket_wait.landed(ctx.note.value)
-    return Check("L1", "pass") if marker and marker[0] == "Result" else Check(
+    marker = read_landing(ctx.note.value)
+    return Check("L1", "pass") if marker.state == "result" else Check(
         "L1", "stop", "crashed", "The newest socket marker is not ## Result")
 
 

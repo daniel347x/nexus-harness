@@ -155,6 +155,31 @@ class PhoneInventoryTests(unittest.TestCase):
                                  ({'last_activity_at': 300}, 300), ({}, 0)):
             self.assertEqual(self.reader._record_created(fields), expected)
 
+    def test_host_rows_without_a_missing_manager_label_do_not_locate_transcripts(self):
+        rows = [
+            {'source': 'host', 'uuid': 'worker', 'displayRole': 'worker', 'createdAt': 123},
+            {'source': 'host', 'uuid': 'conductor', 'displayRole': 'conductor', 'createdAt': 234},
+            {'source': 'host', 'uuid': 'manager', 'displayRole': 'manager',
+             'sessionLabel': 'Manager-Session-999-b', 'createdAt': 345},
+        ]
+        with patch.object(self.history, '_host_transcript',
+                          side_effect=AssertionError('no native field is needed')):
+            self.assertIs(self.history.label_sessions(rows), rows)
+        self.assertEqual([row['createdAt'] for row in rows], [123, 234, 345])
+        self.assertEqual(rows[-1]['sessionLabel'], 'Manager-Session-999-b')
+
+    def test_unlabelled_manager_still_locates_its_own_label_without_a_creation_read(self):
+        manager = record(1)
+        self.native_transcript(manager['native_uuid'])
+        row = {'source': 'host', 'uuid': manager['native_uuid'], 'cwd': manager['cwd'],
+               'displayRole': 'manager', 'createdAt': 123}
+        with patch.object(self.history, '_host_transcript', wraps=self.history._host_transcript) as locate, \
+                patch.object(self.history, 'transcript_created',
+                             side_effect=AssertionError('the host creation is already known')):
+            self.history.label_sessions([row])
+        self.assertEqual(locate.call_count, 1)
+        self.assertEqual((row['createdAt'], row['sessionLabel']), (123, 'Manager-Session-999'))
+
     def test_list_request_logs_one_timing_line_without_changing_the_answer(self):
         self.install([record(1)])
         output = StringIO()
