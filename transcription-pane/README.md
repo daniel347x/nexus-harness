@@ -1289,11 +1289,13 @@ renderer/parser and exact raw hash witnesses still read every body; nothing is c
 Refine context is unchanged. Bytes live only for this reader operation. An older host is never sent
 the verb; a refusal, skipped large frame or incomplete hint uses the existing paged per-frame `raw`
 path, so the pane works before the host's next guarded restart too.
-A read deadline returns 502 `read-failure` (*pane host read deadline; native execution untouched*):
+A transport read deadline returns 502 `read-failure` (*pane host read deadline; native execution untouched*):
 it publishes nothing, discards no stored row set and never starts replay from event zero. Last-good
 history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
 Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
-observer budget. Neither path changes native execution or Refine's frozen-prose checks.
+observer budget. A completed answer is returned even if the App finished it after that budget;
+there is no after-the-fact deadline discard, including after the replay retry.
+Neither path changes native execution or Refine's frozen-prose checks.
 History has its own lane, separate from Manager Send, state, selection and controls. Each operation
 owns its observer deadline and row/frame staging; the host transport receives a per-call budget,
 never shared mutable deadline state. Shared handle/index maps use only short sections, never IPC.

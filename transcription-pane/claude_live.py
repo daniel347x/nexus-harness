@@ -535,10 +535,10 @@ def _operation_field(name):
 #   id=opc-pane@reader_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Nested reads share only their own thread-local budget and staging; queued observation checks its viewer at the history start, only real rows failures retry, and deadlines never discard retained indexes or publish unfinished reads.,
+#   comment=Nested reads share their thread-local transport budget and staging; queued observation checks its viewer before starting, only real rows failures retry, and completed answers are returned even when late. Unfinished reads never publish or discard retained indexes.,
 # ]
 def reader_operation(fn=None, *, lane='history'):
-    """Own one observer budget on the history, control, or lock-free observation lane."""
+    """Own one transport budget on the chosen lane; never discard a completed answer for lateness."""
     if fn is None:
         return lambda operation: reader_operation(operation, lane=lane)
     @wraps(fn)
@@ -562,8 +562,6 @@ def reader_operation(fn=None, *, lane='history'):
             try:
                 try:
                     value = fn(self, *args, **kwargs)
-                    if time.monotonic() > self._deadline:
-                        raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 except (RowsUnavailable, TimeoutError, ReaderError) as error:
                     if depth != 0:
                         raise
@@ -586,8 +584,6 @@ def reader_operation(fn=None, *, lane='history'):
                     # outer budget (the offline comparison tool supplies infinity).
                     self._deadline = max(self._deadline, time.monotonic() + 12)
                     value = fn(self, *args, **kwargs)
-                    if time.monotonic() > self._deadline:
-                        raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 if depth == 0:
                     self._publish_rows(value, fn.__name__)
                 return value

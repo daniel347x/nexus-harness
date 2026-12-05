@@ -19,6 +19,31 @@ from test_claude_reader import SESSION, record, uid
 
 
 class OperationStateTests(unittest.TestCase):
+    def test_completed_answer_is_returned_after_budget_including_the_existing_replay_retry(self):
+        for retry in (False, True):
+            with self.subTest(replay_retry=retry):
+                reader = live.ClaudeFacade(ClaudeReader([]), object())
+                clock, attempts = SlowClock(), []
+                answer = {'sessions': ['the complete answer']}
+
+                @live.reader_operation(lane=None)
+                def observe(owner):
+                    attempts.append(owner._deadline)
+                    if retry and len(attempts) == 1:
+                        raise live.RowsUnavailable(EX, 'inert rows failure')
+                    clock.now += 13
+                    return answer
+
+                with patch.object(live, 'time', clock), \
+                        patch.object(reader, '_discard_rows') as discard, \
+                        patch.object(reader, '_publish_rows') as publish:
+                    self.assertIs(observe(reader), answer)
+                self.assertEqual(len(attempts), 2 if retry else 1)
+                self.assertEqual(discard.call_count, int(retry))
+                publish.assert_called_once_with(answer, 'observe')
+                self.assertIsNone(reader._deadline)
+                self.assertEqual(reader._read_depth, 0)
+
     def test_all_observer_fields_are_thread_local_and_leave_the_callers_override_alone(self):
         reader = live.ClaudeFacade(ClaudeReader([]), object())
         reader._deadline = float('inf')  # existing offline comparison-tool seam
