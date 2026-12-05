@@ -164,7 +164,7 @@ class RowSetCounters:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only bytes and exact Send receipts on one database and commit funnel; Antigravity records and native events use dedicated tables outside Claude Catalog, account and row walks. Raw fsync precedes projection. Claude inventories retain their undecodable-row isolation and exact lookups, with independent alarms and observations unchanged.,
+#   comment=Private append-only bytes and exact Send receipts on one commit funnel; dedicated Antigravity records carry an atomic backend-only version and indexed launch selectors outside Claude Catalog and sessions. Raw fsync precedes projection and existing Claude inventory isolation remains unchanged.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -259,7 +259,17 @@ class Store:
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL,
           body TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS agy_events_by_owner ON agy_events(host_uuid,seq);
+        CREATE TABLE IF NOT EXISTS agy_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS agy_versions(
+          host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL, updated_at REAL,
+          program TEXT, socket TEXT, parent TEXT);
+        CREATE INDEX IF NOT EXISTS agy_versions_by_version ON agy_versions(version,host_uuid);
+        CREATE INDEX IF NOT EXISTS agy_versions_by_program ON agy_versions(program,host_uuid);
+        CREATE INDEX IF NOT EXISTS agy_versions_by_socket ON agy_versions(socket,host_uuid);
+        CREATE INDEX IF NOT EXISTS agy_versions_by_parent ON agy_versions(parent,host_uuid);
+        INSERT OR IGNORE INTO agy_meta VALUES ('version','0');
         ''')
+        self.seed_agy_versions()
         indexing = None if indexed else round(time.monotonic() - started, 3)
         if indexing is not None and not self.db.execute('SELECT EXISTS(SELECT 1 FROM events)').fetchone()[0]:
             indexing = None  # a new, empty store: nothing was migrated
@@ -595,19 +605,101 @@ class Store:
         return json.loads(row[0]) if row else None
 
     # @beacon[
+    #   id=opc@Store.seed_agy_versions,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Seed indexed native versions once for pre-feed executions without rewriting their records or Claude tables; historical last-write times stay unknown until an execution is actually written.,
+    # ]
+    def seed_agy_versions(self):
+        """Index pre-feed executions once; their historical last-write time is unknown, not now."""
+        if self.db.execute("SELECT 1 FROM agy_meta WHERE key='seeded'").fetchone():
+            return
+        from .catalog.rules import socket_core
+        version = self.agy_version()
+        for sid, text in self.db.execute(
+                "SELECT host_uuid, body FROM agy_records WHERE kind='execution' AND record_key='' ORDER BY host_uuid"):
+            record = json.loads(text)
+            version += 1
+            self.db.execute('INSERT INTO agy_versions VALUES (?,?,?,?,?,?)',
+                            (sid, version, None, record.get('program'), socket_core(record.get('socket')),
+                             record.get('parent')))
+        self.db.execute("UPDATE agy_meta SET value=? WHERE key='version'", (str(version),))
+        self.db.execute("INSERT INTO agy_meta VALUES ('seeded','1')")
+
+    def agy_version(self):
+        """The Antigravity store's complete-through head, independent of native event cursors."""
+        return int(self.db.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0])
+
+    # @beacon[
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Commit an Antigravity execution, exact input or delivery record on the existing connection and transaction funnel; dedicated tables never enter Claude Catalog, account, row or collector walks.,
+    #   comment=Atomically commit any Antigravity record and advance its owner's backend-only change version; execution writes also retain last-write time and indexed exact launch facts. Rollback includes the version and no Claude table or Catalog hook is touched.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
-        """The same Store and durability boundary, with an explicitly separate backend key space."""
+        """One transaction for the record, version and selectors; events are not the change cursor."""
         if kind not in ('execution', 'receipt', 'control', 'hook', 'call', 'result',
                         'batch', 'source', 'native'):
             raise ValueError('unsupported Antigravity record kind')
-        self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
-                        (kind, host_uuid, str(key), json.dumps(body, ensure_ascii=False)))
-        self.commit()
+        text = json.dumps(body, ensure_ascii=False)
+        with self.batch():
+            self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
+            version = self.agy_version()
+            self.db.execute('INSERT INTO agy_versions(host_uuid,version) VALUES (?,?) '
+                            'ON CONFLICT(host_uuid) DO UPDATE SET version=excluded.version', (host_uuid, version))
+            if kind == 'execution' and str(key) == '':
+                from .catalog.rules import socket_core
+                self.db.execute('UPDATE agy_versions SET updated_at=?, program=?, socket=?, parent=? WHERE host_uuid=?',
+                                (time.time(), body.get('program'), socket_core(body.get('socket')),
+                                 body.get('parent'), host_uuid))
+            self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
+                            (kind, host_uuid, str(key), text))
+
+    # @beacon[
+    #   id=opc@Store.agy_changes,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read one indexed page of changed native executions ordered by version and host UUID, honoring the caller's limit without another cap; while more rows remain the cursor is complete through the last returned version, otherwise through the store head.,
+    # ]
+    def agy_changes(self, since=0, limit=200):
+        """The Catalog's complete-through semantics, in Antigravity's separate key space."""
+        if type(since) is not int or since < 0:
+            raise ValueError('since is a nonnegative Antigravity version')
+        if type(limit) is not int or limit < 1:
+            raise ValueError('limit is a positive integer')
+        rows = self.db.execute(
+            "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
+            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+            'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
+        more = len(rows) > limit
+        entries = [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows[:limit]]
+        return {'store': self.identity, 'version': entries[-1]['version'] if more else self.agy_version(),
+                'has_more': more, 'rows': entries}
+
+    # @beacon[
+    #   id=opc@Store.agy_select,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read native executions from their launch selector indexes or host primary key; program and parent compare verbatim, socket uses the existing Catalog socket_core rule, with no history scan or implicit row cap.,
+    # ]
+    def agy_select(self, by, value):
+        """Read exact indexed launch facts; socket uses the Catalog's normalization, parent never does."""
+        from .catalog.rules import socket_core
+        if by not in ('program', 'socket', 'parent', 'execution_id'):
+            raise ValueError('select is by program, socket, parent or execution_id')
+        if not isinstance(value, str):
+            raise ValueError('select value is text')
+        if by == 'execution_id':
+            from .antigravity import host_id
+            column, key = 'host_uuid', host_id(value)
+        else:
+            column, key = by, socket_core(value) if by == 'socket' else value
+        index = '' if by == 'execution_id' else f' INDEXED BY agy_versions_by_{by}'
+        rows = self.db.execute(
+            f"SELECT r.body, v.version, v.updated_at FROM agy_versions AS v{index} "
+            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+            f'WHERE v.{column}=? ORDER BY v.host_uuid', (key,)).fetchall()
+        return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
 
     def agy_get(self, kind, host_uuid, key=''):
         row = self.db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',

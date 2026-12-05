@@ -1701,6 +1701,59 @@ inspection (potentially large; redirect to a file). Result tails and numeric wai
 Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
 
+A gone native owner never reports its historical own turn as running: positive settled completion
+still gives `done`, otherwise `attention` explains the unsettled exit. `own_turn` remains history.
+Socket occupancy is the stored-fact projection `oc_agy.socket_occupied(record)`, not another phase
+oracle. Gone releases only with matching host `owner_evidence`: the recorded process witness was
+checked absent and the existing run-directory owner lock was checked unheld. A missing witness,
+run directory or lock supplies no absence proof; unknown ownership remains occupied. These checks
+belong to native exit and reconstruction, never to a feed or CLI read.
+
+**Stored Antigravity feed** (`health.antigravity_feed: 1`, contract [ap:BSHD66]): the same
+`antigravity` method adds three read-only operations, also admitted while the host is stopping:
+
+| Operation | Parameters | Answer |
+| --- | --- | --- |
+| `changes` | `since=0`, `limit=200` (nonnegative version, positive row limit; no additional cap) | `{store, version, has_more, rows: [AgyCard]}` |
+| `select` | `by: program \| socket \| parent \| execution_id`, text `value` | `{store, rows: [AgyCard]}` |
+| `inputs` | exact `execution_id`, optional receipt UUIDs `seen`, `newest` | `{complete, inputs}` |
+
+`agy_put` atomically advances a backend-only version on every native record kind, including
+plain execution saves that have no event. `agy_meta` and `agy_versions` are separate from Claude's
+Catalog, cards and sessions. Changes are ordered by `(version, host_uuid)`; the returned `version`
+is complete through the last row while `has_more`, otherwise through the store's head, exactly
+like Catalog `changes`. Pass it as the next `since`; a different `store` identity needs a full resync.
+Selection compares the stored program AP handle and parent launch string verbatim (Claude and
+OpenCode parents work); only socket uses Catalog `socket_core` normalization. Selection has no age window.
+
+An AgyCard carries `id`, `execution_id`, `backend`, `native_session_id`, `generation`, `role`, `agent`,
+`model`, `effort`, `program`, `socket`, `parent`, `labels`, `created`, `recency`, `last_input_uuid`,
+`last_input_at`, `owner`, `durability`, `state`, `phase`, `occupied`, `busy`, `ready`, `archived`,
+`own_turn`, `fully_idle`, `wake_pending`, `tasks: {coverage, count}`, `pending_inputs`,
+`delivery: {complete, required_incomplete, observation_pending, incomplete_count, hook_coverage_known, source}`,
+`terminal_error` and `reasons`. Freshness is explicit: `version` and `agy_version` are the row's native
+change version; `updated_at` is the stored execution's last-write time in epoch seconds, null for
+pre-feed history until its next write. `created` and `recency` also use epoch seconds.
+`busy` means phase starting or running; attention can be not busy yet still occupied.
+Phase keeps its six native values; a missing id is an empty selection, never a new native phase.
+
+Cards project stored host facts and `Delivery.report` only, even for live rows: no transcript stat/read,
+context report, observation, reconciliation, receipt mutation or delivery refresh. Hooks, ACP and the
+existing explicit state/context operations retain observation ownership; file progress alone does not
+advance a feed card until an owner stores it. Delivery `source` is `stored host delivery report`, read
+with the card's version and last-write time. `Delivery(create=False)` makes no filesystem calls and leaves
+the report unchanged: unknown stored coverage is incomplete, while positive stored receipts retain their
+qualification even if an artifact directory is now absent. Input rows are ordered by `(accepted_at, message_uuid)`,
+strictly after `seen` through `newest` inclusive (omitted boundaries mean the beginning/end).
+Each row is `{id, generation, accepted_at, status, consumed, completed, stamp, read}`, with `read`
+projecting native consumption. Missing or reversed boundaries, or an absent execution, return
+`complete: false` and no inputs; no input text is exposed.
+
+Terminal errors are `{category, message}` or null. Categories are `provider`, `protocol`, `runtime`,
+`delivery`, `interrupted` and `unknown`; legacy strings still read as runtime errors, never inferred
+interruptions. Explicit native cancellation can report interrupted. Existing operation defaults and
+shapes otherwise remain unchanged.
+
 Fresh Antigravity frontends now use the existing FIFO/file channels. A host warm restart reattaches the
 **same live ACP process**, native conversation, generation, private context binding and applied choices;
 it does not call native resume/load/fork, set choices again or send another prompt. The inherited owner

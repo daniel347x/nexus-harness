@@ -121,14 +121,15 @@ def retained_reference(payload):
 #   id=opc@AgyDelivery,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own per-call originals plans and proofs from the completed native prefix, qualify a pending suffix separately from failed delivery and current residency, and never replay source effects or semantic input.,
+#   comment=Own per-call originals plans and proofs from the completed native prefix; create=False provides the same stored report without filesystem work, while normal owners keep private artifacts and pending observation remains distinct from failure and residency.,
 # ]
 class Delivery:
     """The insertion part of one existing host-owned Antigravity execution."""
-    def __init__(self, store, record):
+    def __init__(self, store, record, *, create=True):
         self.store, self.record = store, record
         self.sid = record['host_uuid']
-        self.root = private_dir(Path(record['run_dir']) / 'results')
+        root = Path(record['run_dir']) / 'results'
+        self.root = private_dir(root) if create else root
 
     def results(self):
         return self.store.agy_records('result', self.sid)

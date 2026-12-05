@@ -4930,7 +4930,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=Route one additive antigravity operation through the existing service and dedicated ACP owner before Claude dispatch; existing Catalog reads, native controls, accounts, observations and exact Send barriers retain their contracts. Health merges attached capabilities. After SIGTERM only read-only verbs enter while already admitted writers drain.,
+#   comment=Route Antigravity through its dedicated owner before Claude dispatch, including stored changes select and inputs while stopping; existing Catalog reads, native controls, accounts, observations and exact Send barriers retain their contracts and health merges attached capabilities.,
     # ]
     async def dispatch(self, packet, reply=None):
         method, params = packet.get('method'), packet.get('params', {})
@@ -4938,7 +4938,7 @@ class Host:
             raise ValueError('params must be object')
         if method == 'antigravity':
             operation = params.get('operation')
-            if self.stopping and operation not in ('state', 'list', 'receipt', 'context'):
+            if self.stopping and operation not in ('state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs'):
                 raise RuntimeError('host stopping; mutating work not admitted')
             return await self.antigravity.dispatch(**params)
         if self.stopping and method not in {

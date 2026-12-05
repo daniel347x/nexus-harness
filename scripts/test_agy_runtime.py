@@ -531,7 +531,8 @@ def test_setter_ack_is_not_applied_readback(tmp_path):
         try:
             _, session = await rig.launch()
             assert not session.record['choices']['verified']
-            assert 'readback' in session.record['terminal_error']
+            assert session.record['terminal_error']['category'] == 'runtime'
+            assert 'readback' in session.record['terminal_error']['message']
             assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'attention'
         finally:
             await rig.finish()

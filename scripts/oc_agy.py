@@ -280,16 +280,28 @@ def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
 #   id=oc-agy@socket_occupied,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Project ordinary socket occupancy from the host's independent ownership turn task wake response and input facts, retaining live attention owners while releasing positively settled attention or done records.,
+#   comment=Project socket occupancy from stored host facts only: gone releases solely on matching checked process absence and an unheld existing owner lock; unknown remains occupied and owned records retain their positive idle and empty-work rule.,
 # ]
 def socket_occupied(record: dict) -> bool:
     """Project socket occupancy, not lifecycle: attention can coexist with a live writer.
 
-    Release needs the host's positive idle/empty work facts and known ownership.
+    Gone needs the host's recorded process check and unheld existing owner lock.
+    Without that proof even settled gone records stay occupied. Owned records
+    retain the positive idle/empty work rule.
     This performs no native observation, recovery or phase transition.
     """
     if record.get("owner") not in ("owned", "gone") or record.get("durability") != "verified":
         return True
+    if record.get("owner") == "gone":
+        evidence = record.get("owner_evidence")
+        return not (
+            isinstance(evidence, dict) and bool(record.get("process_witness")) and
+            evidence.get("process_witness") == record["process_witness"] and
+            evidence.get("generation") == record.get("generation") and
+            bool(record.get("run_dir")) and evidence.get("run_dir") == record["run_dir"] and
+            evidence.get("process_checked") is True and evidence.get("process_absent") is True and
+            evidence.get("lock_held") is False
+        )
     tasks = record.get("tasks") or {}
     if not isinstance(tasks, dict):
         return True
