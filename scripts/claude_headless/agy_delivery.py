@@ -1,0 +1,498 @@
+"""Per-call Workflowy text delivery inside the existing native host owner.
+
+This module owns artifacts and local insertion receipts, not Workflowy effects,
+native input or model invocation. The codec and captured-trajectory verifier
+are the independent pure P3 modules; neither is duplicated here.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+from urllib.parse import unquote, urlsplit
+import uuid
+
+from .store import private_dir, private_file
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def immutable(path, raw):
+    if path.exists():
+        if path.read_bytes() != raw:
+            raise ValueError('immutable result artifact differs from its committed bytes')
+    else:
+        private_file(path, raw)
+
+
+def workflowy_call(call):
+    """Recognize both advertised native MCP routes, without matching other tools."""
+    name, args = call.get('name'), call.get('args') or {}
+    if not isinstance(args, dict):
+        return False
+    return (isinstance(name, str) and name.startswith('mcp_workflowy_') or
+            name == 'call_mcp_tool' and args.get('ServerName') == 'workflowy')
+
+
+def original_error(payload):
+    """Keep the native field without claiming an opaque Workflowy operation succeeded.
+
+    Empty native error proves runtime success only. Workflowy upstream error
+    provenance remains unknown unless supplied; its returned bytes are unchanged.
+    """
+    error = payload.get('error')
+    if 'error' not in payload or not isinstance(error, str):
+        return {'state': 'unknown', 'native_error': None}
+    state = 'error' if error else 'unknown' if workflowy_call(payload.get('toolCall') or {}) else 'not_error'
+    return {'state': state, 'native_error': error}
+
+
+_BANNER = re.compile(
+    r"The tool's output was truncated due to being too long\. You can find the full output "
+    r"in a file at (?P<uri>file://[^\r\n]+)\.\r?\n\r?\n"
+    r"Here is a preview with the middle of the output truncated:\r?\n")
+_NOTICE = re.compile(r'\A(?:\[[^\r\n]*\]|(?:Note|Notice):[^\r\n]*|[^\r\n]+)\r?\n*')
+
+
+# @beacon[
+#   id=opc@agy_retained_reference,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Consume the actual native truncation banner and supplied artifact root with call and step correlation; tolerate only a leading changed-argument notice and never guess or scan an output file.,
+# ]
+def retained_reference(payload):
+    """Return (path, exact URI), None for inline, or raise for ambiguous framing.
+
+    The path comes only from the recognized native banner. Checking the step
+    directory verifies that reference; it never constructs a replacement path.
+    """
+    text = payload.get('result')
+    if not isinstance(text, str):
+        raise ValueError('native tool result is not complete text')
+    match = _BANNER.match(text)
+    if match is None:
+        # PreToolUse overwrites prepend the native changed-argument notice.
+        # Source text elsewhere is never searched for a file URI.
+        notice = _NOTICE.match(text)
+        if notice and re.search(r'(?i)\barguments?\b', notice.group()) and re.search(
+                r'(?i)\b(modified|changed|overwritten)\b', notice.group()):
+            match = _BANNER.match(text, notice.end())
+        if match is None:
+            paragraph = re.search(r'\r?\n\r?\n', text)
+            prefix = text[:paragraph.end()] if paragraph else ''
+            if (prefix and re.search(r'(?i)\barguments?\b', prefix) and
+                    re.search(r'(?i)\b(modified|changed|overwritten)\b', prefix)):
+                match = _BANNER.match(text, paragraph.end())
+    if match is None:
+        if text.startswith("The tool's output was truncated") or (
+                'truncated' in text[:300].lower() and 'file://' in text[:600]):
+            raise ValueError('unrecognized native retained-output framing')
+        return None
+    uri = match.group('uri')
+    parsed = urlsplit(uri)
+    if parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost') or parsed.query or parsed.fragment:
+        raise ValueError('native retained-output reference is not a local file URI')
+    root = Path(payload.get('artifactDirectoryPath', ''))
+    path = Path(unquote(parsed.path))
+    if not root.is_absolute() or not path.is_absolute():
+        raise ValueError('native artifact root or output path is not absolute')
+    native = payload.get('conversationId')
+    step = payload.get('stepIdx')
+    if not isinstance(native, str) or root.name != native or type(step) is not int or step < 0:
+        raise ValueError('native output reference lacks matching conversation and step metadata')
+    resolved_root, resolved = root.resolve(), path.resolve()
+    if not resolved.is_relative_to(resolved_root) or path.is_symlink():
+        raise ValueError('native retained-output reference leaves its supplied artifact root')
+    parts = resolved.relative_to(resolved_root).parts
+    if (len(parts) != 4 or parts[:2] != ('.system_generated', 'steps') or
+            parts[2] != str(step) or parts[3] != 'output.txt'):
+        raise ValueError('native retained-output reference does not identify this completed step')
+    return resolved, uri
+
+
+# @beacon[
+#   id=opc@AgyDelivery,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Commit immutable per-call originals and manifests before pointers, every eligible pending result before one injection response, then native acceptance and consuming-invocation proofs independently; uncertain callbacks never replay source effects or semantic input.,
+# ]
+class Delivery:
+    """The insertion part of one existing host-owned Antigravity execution."""
+    def __init__(self, store, record):
+        self.store, self.record = store, record
+        self.sid = record['host_uuid']
+        self.root = private_dir(Path(record['run_dir']) / 'results')
+
+    def results(self):
+        return self.store.agy_records('result', self.sid)
+
+    def put(self, result):
+        self.store.agy_put('result', self.sid, result, result['result_id'])
+
+    def failure(self, payload, reason, cursor):
+        call = payload.get('toolCall') or {}
+        key = sha(canonical([self.record.get('native_session_id'), call.get('id'), cursor]).encode())
+        result = {'result_id': 'unresolved-' + key, 'native_session_id': payload.get('conversationId'),
+                  'tool_call_id': call.get('id'), 'tool_name': call.get('name'),
+                  'original_error': original_error(payload), 'route': 'unresolved',
+                  'state': 'incomplete', 'reason': reason, 'required': workflowy_call(call),
+                  'completion_cursor': cursor, 'source_bytes': None, 'source_sha256': None,
+                  'context_epoch': self.record.get('context_epoch', 0),
+                  'generation': self.record['generation'], 'residency': 'unknown'}
+        self.put(result)
+        return result
+
+    def retain(self, payload, cursor):
+        """Retain exact original bytes and identity before returning any pointer."""
+        call = payload.get('toolCall') or {}
+        native = self.record.get('native_session_id')
+        if not call.get('id') or payload.get('conversationId') != native:
+            self.failure(payload, 'tool boundary lacks this native conversation and call identity', cursor)
+            return {}
+        is_workflowy = workflowy_call(call)
+        try:
+            reference = retained_reference(payload)
+            if reference:
+                path, uri = reference
+                raw = path.read_bytes()
+            else:
+                raw, uri = payload['result'].encode('utf-8'), None
+        except (OSError, ValueError, KeyError, UnicodeError) as error:
+            self.failure(payload, str(error), cursor)
+            return {}
+        digest = sha(raw)
+        source_key = [native, call['id'], digest]
+        rid = 'result-' + str(uuid.uuid5(uuid.NAMESPACE_URL, canonical(source_key)))
+        prior = self.store.agy_get('result', self.sid, rid)
+        if prior is not None:
+            identity = {'tool_name': call.get('name'), 'tool_args': call.get('args'),
+                        'original_error': original_error(payload), 'native_step_index': payload.get('stepIdx'),
+                        'generation': self.record['generation']}
+            if any(prior.get(key) != value for key, value in identity.items()):
+                prior.update(state='unknown', residency='unknown',
+                             reason='matching source bytes arrived with a conflicting native tool boundary',
+                             conflicting_boundary=identity)
+                self.put(prior)
+                return {}
+            return {'overwriteResult': prior['pointer']} if prior.get('pointer') else {}
+        folder = private_dir(self.root / rid)
+        artifact = folder / 'original.bin'
+        immutable(artifact, raw)
+        result = {
+            'result_id': rid, 'source_key': source_key, 'native_session_id': native,
+            'tool_call_id': call['id'], 'tool_name': call.get('name'),
+            'tool_args': call.get('args'), 'original_error': original_error(payload),
+            'source_bytes': len(raw), 'source_sha256': digest, 'artifact_path': str(artifact),
+            'native_reference': uri, 'artifact_root': payload.get('artifactDirectoryPath'),
+            'transcript_reference': payload.get('transcriptPath'),
+            'native_step_index': payload.get('stepIdx'), 'completion_cursor': cursor,
+            'context_epoch': self.record.get('context_epoch', 0), 'generation': self.record['generation'],
+            'state': 'retained', 'residency': 'not yet observed',
+            'route': 'injected' if reference and is_workflowy else 'native preview' if reference else 'inline',
+            'required': is_workflowy and original_error(payload)['state'] != 'error',
+            'reason': 'original retained; native acceptance and consuming invocation are not yet observed'}
+        # A second source for one completed call is a visible conflict, not a replacement.
+        conflicts = [r for r in self.results() if r.get('tool_call_id') == call['id'] and
+                     r.get('native_session_id') == native and r.get('source_sha256') not in (None, digest)]
+        if conflicts:
+            result.update(state='incomplete', reason='same native call returned changed source bytes',
+                          conflicting_result_ids=[r['result_id'] for r in conflicts])
+            for previous in conflicts:
+                previous.update(state='unknown', residency='unknown',
+                                reason='conflicting source bytes observed for the same native tool call')
+                self.put(previous)
+        try:
+            raw.decode('utf-8')
+        except UnicodeError:
+            result.update(state='incomplete', reason='original preserved; unsupported non-UTF-8 text result',
+                          route='unsupported text')
+        if result['state'] == 'retained' and result['route'] == 'injected':
+            from .agy_result_codec import partition_utf8
+            chunks = partition_utf8(raw)
+            manifest = {key: result[key] for key in ('result_id', 'source_bytes', 'source_sha256')}
+            manifest['chunks'] = [{k: v for k, v in c.items() if k != 'text'} for c in chunks]
+            immutable(folder / 'manifest.json', (canonical(manifest) + '\n').encode())
+            result.update(manifest=manifest, manifest_path=str(folder / 'manifest.json'))
+            result['pointer'] = (
+                f"Tool call {call['id']}, result {rid}: retained, not yet delivered. "
+                f"Original: {len(raw)} UTF-8 bytes, SHA-256 {digest}; {artifact}. "
+                "All ordered ranges will be injected automatically before the next model invocation "
+                "as this tool call's data. Do not rerun the tool or request pages. Consult the bound "
+                "context_status delivery report after this read and before claiming complete consumption.")
+        if result['route'] == 'native preview':
+            result.update(required=False, state='retained',
+                          reason='non-Workflowy result retains native preview and file behavior; whole delivery unclaimed')
+        self.put(result)  # Artifact and manifest precede the committed pointer.
+        return {'overwriteResult': result['pointer']} if result.get('pointer') else {}
+
+    @staticmethod
+    def origin(result):
+        return {key: result[key] for key in (
+            'native_session_id', 'tool_call_id', 'result_id', 'tool_name', 'original_error',
+            'source_bytes', 'source_sha256', 'context_epoch')}
+
+    def chunks(self, result):
+        from .agy_result_codec import partition_utf8
+        raw = Path(result['artifact_path']).read_bytes()
+        if len(raw) != result['source_bytes'] or sha(raw) != result['source_sha256']:
+            raise ValueError('immutable result original is missing or changed')
+        return partition_utf8(raw)
+
+    def prepare(self, payload, callback_id, *, continuity, watermark):
+        """One durable ordered batch per observed boundary; late results remain queued."""
+        existing = self.store.agy_get('batch', self.sid, callback_id)
+        if existing:
+            return existing['response']
+        after = payload.get('initialNumSteps')
+        if type(after) is not int or after < 0:
+            raise ValueError('PreInvocation has no valid native step watermark')
+        after -= 1
+        eligible = sorted((r for r in self.results() if r['state'] == 'retained' and
+                           r['route'] == 'injected' and r['completion_cursor'] <= watermark and
+                           type(r.get('native_step_index')) is int and r['native_step_index'] <= after),
+                          key=lambda r: (r['completion_cursor'], r['tool_call_id']))
+        if not eligible:
+            return {}
+        if not continuity.get('ok'):
+            for result in eligible:
+                result.update(state='unknown', residency='unknown',
+                              reason='cannot prepare insertion without continuous native prefix: ' +
+                              continuity.get('reason', 'source unavailable'))
+                self.put(result)
+            return {}
+        if 'last_step' in continuity and continuity['last_step'] != after:
+            for result in eligible:
+                result.update(state='unknown', residency='unknown',
+                              reason='PreInvocation step watermark does not match the continuous native prefix')
+                self.put(result)
+            return {}
+        from .agy_result_codec import render_chunks
+        messages = []
+        for result in eligible:
+            if result['context_epoch'] != self.record.get('context_epoch', 0):
+                result.update(state='compacted', residency='summary only',
+                              reason='native checkpoint preceded this pending insertion')
+                self.put(result)
+                continue
+            messages.extend(render_chunks(self.origin(result), self.chunks(result)))
+        selected = [r for r in eligible if r['state'] == 'retained']
+        if not selected:
+            return {}
+        response = {'injectSteps': [{'userMessage': text} for text in messages]}
+        batch = {'batch_id': callback_id, 'native_session_id': self.record['native_session_id'],
+                 'generation': self.record['generation'], 'context_epoch': self.record.get('context_epoch', 0),
+                 'callback': payload, 'after_step': after, 'native_prefix': continuity,
+                 'watermark': watermark, 'result_ids': [r['result_id'] for r in selected],
+                 'response': response, 'response_sha256': sha(canonical(response).encode()),
+                 'state': 'prepared', 'reason': 'exact response committed; hook emission is not acceptance'}
+        with self.store.batch():
+            self.store.agy_put('batch', self.sid, batch, callback_id)
+            for result in selected:
+                result.update(state='prepared', batch_id=callback_id,
+                              reason='ordered ranges prepared; native acceptance is not yet observed')
+                self.put(result)
+        return response
+
+    def emitted(self, callback_id, response_hash, at):
+        batch = self.store.agy_get('batch', self.sid, callback_id)
+        if batch is None:
+            return
+        if batch['response_sha256'] != response_hash:
+            raise ValueError('hook emitted a response different from its committed plan')
+        with self.store.batch():
+            batch.update(emitted_at=at)
+            if batch['state'] == 'prepared':
+                batch.update(state='emitted')
+            self.store.agy_put('batch', self.sid, batch, callback_id)
+            for rid in batch['result_ids']:
+                result = self.store.agy_get('result', self.sid, rid)
+                if result['state'] == 'prepared':
+                    result.update(state='emitted', reason='hook response emitted; native acceptance still unproved')
+                    self.put(result)
+
+    def reconcile(self, rows, continuity):
+        """Pure P3 proof plus current residency; never reinsert or repeat a source call."""
+        for batch in self.store.agy_records('batch', self.sid):
+            for rid in batch['result_ids']:
+                result = self.store.agy_get('result', self.sid, rid)
+                if not continuity.get('ok'):
+                    result.update(state='unknown', residency='unknown',
+                                  reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
+                    self.put(result)
+                    continue
+                try:
+                    from .agy_delivery_evidence import verify_native_delivery
+                    proof = verify_native_delivery(self.origin(result), self.chunks(result), rows, batch['after_step'])
+                except (OSError, ValueError) as error:
+                    result.update(state='incomplete', reason=str(error), residency='unknown')
+                    self.put(result)
+                    continue
+                state = proof['state']
+                # A later checkpoint changes residency, not the immutable past consuming receipt.
+                delivered_at = result.get('delivered_at_invocation')
+                if proof.get('delivered') and delivered_at is None:
+                    result['delivered_at_invocation'] = proof['next_invocation']
+                    delivered_at = result['delivered_at_invocation']
+                checkpoints = [row for row in rows if row['type'] == 'CHECKPOINT' and
+                               delivered_at and row['step_index'] > delivered_at['step_index']]
+                if checkpoints:
+                    state = 'compacted'
+                    reason = 'historical delivery retained; a later native checkpoint changed current residency'
+                else:
+                    reason = proof['reason']
+                # While a callback is still before any model call, zero accepted ranges
+                # are pending, not a fictional failure and not permission to re-emit.
+                later_model = any(row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL' and
+                                   row['step_index'] > batch['after_step'] for row in rows)
+                later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
+                                      row['step_index'] > batch['after_step'] for row in rows)
+                if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
+                        not later_sdk_input and
+                        result['state'] in ('prepared', 'emitted')):
+                    state, reason = result['state'], result['reason']
+                result.update(state=state, reason=reason, proof=proof,
+                              residency='full original observed' if state == 'delivered' else
+                              'summary only' if state == 'compacted' else 'not proven')
+                self.put(result)
+            states = [self.store.agy_get('result', self.sid, rid)['state'] for rid in batch['result_ids']]
+            batch_results = [self.store.agy_get('result', self.sid, rid) for rid in batch['result_ids']]
+            if (rows and batch_results and all(state in ('accepted', 'delivered') for state in states) and
+                    all(r.get('proof', {}).get('accepted') for r in batch_results)):
+                # P3 proves each result. P1 additionally owns the queue's
+                # cross-result order. Read proof cursors in observed row order;
+                # never sort conflicting native evidence into the prepared plan.
+                at_cursor, expected = {}, []
+                for result in batch_results:
+                    expected.extend((result['result_id'], chunk['index'])
+                                    for chunk in result['manifest']['chunks'])
+                    for occurrence in result['proof']['range_occurrences']:
+                        if occurrence['count'] == 1 and len(occurrence['cursors']) == 1:
+                            at_cursor.setdefault(occurrence['cursors'][0], []).append(
+                                (result['result_id'], occurrence['index']))
+                observed = [identity for row in rows for identity in at_cursor.get(row.get('cursor'), [])]
+                ambiguous = any(len(identities) != 1 for identities in at_cursor.values())
+                if ambiguous or observed != expected:
+                    failed_state = 'unknown' if ambiguous else 'incomplete'
+                    reason = ('cross-result native order is ambiguous at a shared proof cursor' if ambiguous else
+                              'native cross-result order differs from the committed batch')
+                    states = [failed_state] * len(states)
+                    batch.update(state=failed_state, reason=reason, native_batch_order=observed)
+                    for result in batch_results:
+                        result.update(state=failed_state, reason=reason, native_batch_order=observed)
+                        self.put(result)
+            invocations = [self.store.agy_get('result', self.sid, rid).get('proof', {}).get('next_invocation')
+                           for rid in batch['result_ids']]
+            if (states and all(state == 'delivered' for state in states) and
+                    any(invocation != invocations[0] for invocation in invocations)):
+                states = ['incomplete'] * len(states)
+                for rid in batch['result_ids']:
+                    result = self.store.agy_get('result', self.sid, rid)
+                    result.update(state='incomplete', reason='batch ranges did not precede one shared native invocation')
+                    self.put(result)
+                batch.update(state='incomplete', reason='results crossed different native invocation boundaries')
+            if states and all(state == 'delivered' for state in states):
+                batch.update(state='delivered')
+            elif states and all(state in ('accepted', 'delivered') for state in states):
+                batch.update(state='accepted')
+            elif 'compacted' in states:
+                batch.update(state='compacted', reason='native checkpoint changed required batch residency')
+            elif 'unknown' in states:
+                batch.update(state='unknown', reason='at least one result has uncertain native delivery')
+            elif 'incomplete' in states:
+                batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
+            self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
+        self.reconcile_inline(rows, continuity)
+
+    def reconcile_inline(self, rows, continuity):
+        for result in self.results():
+            if result.get('route') != 'inline':
+                continue
+            if not continuity.get('ok'):
+                result.update(state='unknown', residency='unknown',
+                              reason='inline native source continuity is unavailable: ' +
+                              continuity.get('reason', 'unknown'))
+                self.put(result)
+                continue
+            step = result.get('native_step_index')
+            boundary = next((row for row in rows if row['step_index'] == step and
+                             row['type'] == 'GENERIC' and row['source'] == 'MODEL'), None)
+            invocation = next((row for row in rows if boundary and row['step_index'] > step and
+                               row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'), None)
+            try:
+                raw = Path(result['artifact_path']).read_bytes()
+                if len(raw) != result['source_bytes'] or sha(raw) != result['source_sha256']:
+                    raise ValueError('inline original bytes changed')
+                text = raw.decode('utf-8')
+            except (OSError, UnicodeError, ValueError):
+                result.update(state='incomplete', reason='inline original is unavailable or changed')
+                self.put(result)
+                continue
+            if boundary and any(text in value for value in boundary['content_texts']) and invocation:
+                result.setdefault('delivered_at_invocation', {
+                    key: invocation[key] for key in ('cursor', 'step_index', 'model')})
+                checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in rows)
+                result.update(state='compacted' if checkpoint else 'delivered',
+                              reason='native inline boundary and subsequent invocation observed' if not checkpoint else
+                              'native checkpoint changed inline result residency',
+                              residency='summary only' if checkpoint else 'full original observed')
+                self.put(result)
+
+    def report(self, *, compact=False):
+        """Every unresolved result remains visible; compact status is not a result-data cap.
+
+        The model-facing view carries all incomplete results and the latest
+        boundary or batch, plus whole-history state counts. Full range receipts
+        stay in the operator view and Store. This avoids recursively returning
+        large proof arrays through the context MCP result, whose native output
+        behavior is intentionally unchanged.
+        """
+        results = [{key: value for key, value in result.items() if key not in
+                    ('tool_args', 'pointer', 'manifest')} for result in self.results()]
+        incomplete = [r['result_id'] for r in results if r.get('required') and
+                      r['state'] not in ('delivered',)]
+        coverage = self.record.get('hook_coverage') or {}
+        coverage_known = coverage.get('state') == 'observed' and not coverage.get('missing')
+        counts = {}
+        for result in results:
+            counts[result['state']] = counts.get(result['state'], 0) + 1
+        total = len(results)
+        if compact and results:
+            newest = max(results, key=lambda r: r.get('completion_cursor', -1))
+            latest_batch = newest.get('batch_id')
+            results = [result for result in results if result['result_id'] == newest['result_id'] or
+                       result['result_id'] in incomplete or
+                       latest_batch is not None and result.get('batch_id') == latest_batch]
+            keys = ('result_id', 'native_session_id', 'tool_call_id', 'tool_name', 'original_error',
+                    'source_bytes', 'source_sha256', 'state', 'reason', 'residency', 'route',
+                    'required', 'batch_id', 'context_epoch', 'generation', 'delivered_at_invocation')
+            compact_results = []
+            for result in results:
+                item = {key: result[key] for key in keys if key in result}
+                proof = result.get('proof')
+                if proof:
+                    item['proof'] = {key: proof.get(key) for key in (
+                        'accepted', 'delivered', 'reason', 'next_invocation', 'intervening_checkpoint',
+                        'reconstructed_bytes', 'reconstructed_sha256')}
+                    ranges = proof.get('range_occurrences') or []
+                    cursors = [cursor for entry in ranges for cursor in entry.get('cursors', [])]
+                    item['proof'].update(range_count=len(ranges),
+                                         exact_once_ranges=sum(entry.get('count') == 1 for entry in ranges),
+                                         first_range_cursor=cursors[0] if cursors else None,
+                                         last_range_cursor=cursors[-1] if cursors else None)
+                compact_results.append(item)
+            results = compact_results
+        return {'results': results, 'required_incomplete': bool(incomplete),
+                'incomplete_result_ids': incomplete,
+                'complete': not incomplete and coverage_known,
+                'hook_coverage_known': coverage_known,
+                'reason': None if coverage_known else 'native hook coverage is unknown or incomplete',
+                'total_results': total, 'states': counts,
+                'view': 'all incomplete results and the latest boundary or batch' if compact else 'complete operator inventory',
+                'source': 'native boundary receipts, not hook stdout'}

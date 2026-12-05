@@ -8,6 +8,19 @@
  * page, rather than a surface borrowing the parent page's composer. Native
  * localStorage and storage events are never replaced.
  */
+// [ap:HMTXHN], amended by [ap:IV0RH4]: a native event can wake its recorder
+// before the shell's later listener runs. Observe the public owner transition,
+// without a timer; the page's existing collection horizon bounds a missing one.
+function ownerLost(editor) {
+  return new Promise(resolve => {
+    let done = false, stop = null;
+    stop = editor.c.subscribe(state => {
+      if (state.owner) return;
+      done = true; stop?.(); resolve();
+    });
+    if (done) stop();
+  });
+}
 globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(checks) {
   'use strict';
   const BASE = new URL('../static/', location.href);
@@ -1161,7 +1174,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
       b.state().owner && b.pill(id).text === 'Newer owner words.' &&
       b.saved().pills.find(p => p.id === id).text === 'Newer owner words.', () => ownershipDetails(a, b));
     const eventsB = b.events.rows.length;
-    a.click('.opc-composer-take-back'); await b.events.at(eventsB);
+    a.click('.opc-composer-take-back'); await b.events.at(eventsB); await ownerLost(b);
     check('Reply core ownership · explicit take-back reads the latest words without merging or importing',
       a.state().owner && !b.state().owner && a.box().value === 'Newer owner words.' && a.shown().id === id, () => ownershipDetails(a, b));
     a.input('Newest words after take-back.'); b.input('Former owner late attempted write.');
@@ -1176,7 +1189,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
       !a.state().order['reply:' + TURN].includes(id) && a.state().bin === id &&
       a.pill(id).text === 'Newest words after take-back.');
     const at = a.events.rows.length;
-    b.open(); b.click('.opc-composer-take-back'); await a.events.at(at);
+    b.open(); b.click('.opc-composer-take-back'); await a.events.at(at); await ownerLost(a);
     b.input('Latest words in the other direction.'); a.input('Late write in the first document.');
     check('Reply core ownership · both native storage-event directions reject the former owner late write after take-back',
       !a.state().owner && b.state().owner && b.box().value === 'Latest words in the other direction.' &&
@@ -1213,7 +1226,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
       b.saved().pills.find(p => p.id === blocks[0].id).text === 'Newest words in the first pill only.' &&
       b.saved().pills.find(p => p.id === blocks[1].id).text === 'Second distinct words.', () => ownershipDetails(a, b));
     a.reopen(); const event = b.events.rows.length;
-    a.click('.opc-composer-take-back'); await b.events.at(event);
+    a.click('.opc-composer-take-back'); await b.events.at(event); await ownerLost(b);
     a.pick(blocks[1].id);
     check('Reply core ownership · take-back reads each latest block separately rather than importing or merging stale words',
       a.box().value === 'Second distinct words.' &&

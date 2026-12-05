@@ -164,7 +164,7 @@ class RowSetCounters:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; raw fsync precedes each read batch and its committed caches. Session inventories omit undecodable rows without changing their bytes while exact lookup still raises; independent alarms and observations retain exact obligations.,
+#   comment=Private append-only bytes and exact Send receipts on one database and commit funnel; Antigravity records and native events use dedicated tables outside Claude Catalog, account and row walks. Raw fsync precedes projection. Claude inventories retain their undecodable-row isolation and exact lookups, with independent alarms and observations unchanged.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -248,6 +248,17 @@ class Store:
           PRIMARY KEY(sid, scope, n));
         CREATE TABLE IF NOT EXISTS row_incidents(sid TEXT, n INTEGER, body TEXT NOT NULL, PRIMARY KEY(sid, n));
         CREATE TABLE IF NOT EXISTS row_sets(sid TEXT PRIMARY KEY, body TEXT NOT NULL);
+        -- Antigravity uses this same connection and commit funnel, never Claude's
+        -- sessions, Catalog hooks, rows, account walks or effects receipts.
+        CREATE TABLE IF NOT EXISTS agy_records(
+          kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
+          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
+        CREATE INDEX IF NOT EXISTS agy_records_by_owner ON agy_records(host_uuid,kind);
+        CREATE TABLE IF NOT EXISTS agy_events(
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
+          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL,
+          body TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS agy_events_by_owner ON agy_events(host_uuid,seq);
         ''')
         indexing = None if indexed else round(time.monotonic() - started, 3)
         if indexing is not None and not self.db.execute('SELECT EXISTS(SELECT 1 FROM events)').fetchone()[0]:
@@ -582,6 +593,42 @@ class Store:
             row = self.db.execute(f'SELECT body FROM {table} WHERE sid=? AND {column}=?',
                                   (sid, key)).fetchone()
         return json.loads(row[0]) if row else None
+
+    # @beacon[
+    #   id=opc@Store.agy_put,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Commit an Antigravity execution, exact input or delivery record on the existing connection and transaction funnel; dedicated tables never enter Claude Catalog, account, row or collector walks.,
+    # ]
+    def agy_put(self, kind, host_uuid, body, key=''):
+        """The same Store and durability boundary, with an explicitly separate backend key space."""
+        if kind not in ('execution', 'receipt', 'control', 'hook', 'call', 'result',
+                        'batch', 'source', 'native'):
+            raise ValueError('unsupported Antigravity record kind')
+        self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
+                        (kind, host_uuid, str(key), json.dumps(body, ensure_ascii=False)))
+        self.commit()
+
+    def agy_get(self, kind, host_uuid, key=''):
+        row = self.db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
+                              (kind, host_uuid, str(key))).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def agy_records(self, kind, host_uuid=None):
+        """Complete matching records or an explicit decode error; never a cropped inventory."""
+        sql, args = 'SELECT body FROM agy_records WHERE kind=?', (kind,)
+        if host_uuid is not None:
+            sql += ' AND host_uuid=?'
+            args += (host_uuid,)
+        return [json.loads(row[0]) for row in self.db.execute(sql + ' ORDER BY rowid', args)]
+
+    def agy_event(self, host_uuid, generation, kind, body=None, *, at=None):
+        """Independent native cursors without feeding ACP frames to Claude's projector."""
+        row = self.db.execute('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
+                              (host_uuid, generation, time.time() if at is None else at, kind,
+                               json.dumps(body or {}, ensure_ascii=False)))
+        self.commit()
+        return row.lastrowid
 
     def put(self, table, sid, body, key=None):
         if table == 'sessions' and self.depth:

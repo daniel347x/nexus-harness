@@ -39,6 +39,17 @@ def test_anthropic_routes_to_claude_everything_else_to_opencode():
         B.backend_for({"providerID": "anthropic"}, settings=s)
 
 
+def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_routes():
+    assert B.backend_for("quick-neon-xhigh", settings=S(OC_CLAUDE_BACKEND="opencode")) == "antigravity"
+    choice = B.native_quick_worker("quick-neon-xhigh")
+    assert (choice["model"], choice["effort"]) == ("gemini-4-neon", "xhigh")
+    assert not (B.AGENT_DIR / "quick-neon-xhigh.md").exists()
+    assert B.backend_for("google/gemini-4-neon") == "opencode"
+    assert B.backend_for("openrouter/google/gemini-4-neon") == "opencode"
+    assert B.is_agy_handle("agy-12345678")
+    assert not B.is_agy_handle("12345678-0000-4000-8000-000000000000")
+
+
 def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
     B._announced.clear()
     s = S({"claude_backend": "opencode"})

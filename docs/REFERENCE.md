@@ -1140,6 +1140,17 @@ Scripts and Workflowy instructions apply immediately; edited agent prompts activ
 
 ## The wake line: nothing wakes whoever started a session but its own wait
 
+Fresh Neon workers use the same commands: `oc.sh seat quick --agent quick-neon-xhigh --socket "[ap:JOB]"
+--program "[ap:PROG]" --no-wait`, then `seat wait agy-UUID`, `seat info agy-UUID`, `seat socket "[ap:JOB]"`
+or `seat wait --socket "[ap:JOB]"`. The host-only alias is in `config/native-quick-workers.json`, not CAST or
+an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
+conversation id is separate. Native setup, durable first-input admission and native consumption are separate facts.
+Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
+Info and wait retain delivery state, source/call identities and proof/residency qualifications; a pointer is not
+delivery. Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
+they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
+qualification remain the integration owner's, not a side effect of a seat command.
+
 A top-level session (every seat, quick worker, helper, fork and Conductor) never notifies whoever started it; only
 a background wait the caller started itself wakes it. So every script that leaves a session running prints one line
 (`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
