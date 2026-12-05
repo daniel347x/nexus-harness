@@ -6,19 +6,34 @@
   const assets = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js',
     'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js'];
   let serial = 0;
+  const observations = globalThis.composerNoteObservations = { events: [], scenario: null, stage: null };
+  const progress = (stage, detail = {}) => {
+    observations.stage = stage; observations.events.push({ stage, ...detail });
+    globalThis.composerNoteProgress?.();
+  };
   const assert = (truth, message) => { if (!truth) throw new Error(message); };
   const loadedFrame = async parent => {
-    const frame = parent.ownerDocument.createElement('iframe'), loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
-    frame.srcdoc = '<!doctype html><body></body>'; parent.append(frame); await loaded; return frame;
+    progress('Creating a blank frame');
+    const frame = parent.ownerDocument.createElement('iframe'), loaded = new Promise(resolve => {
+      const ready = () => {
+        if (frame.contentDocument?.body?.dataset.composerNoteFrame !== 'ready') return;
+        frame.removeEventListener('load', ready); resolve();
+      };
+      frame.addEventListener('load', ready);
+    });
+    frame.srcdoc = '<!doctype html><body data-composer-note-frame="ready"></body>'; parent.append(frame); await loaded; return frame;
   };
   async function actor(storage, writerOnly) {
+    progress('Creating the neutral actor parent', { writerOnly });
     // A neutral intermediate document has no composer. This makes the inner
     // document a standalone owner through the product's ordinary get() rule,
     // rather than borrowing the test page's composer as an application frame.
     const outer = await loadedFrame(document.body);
     outer.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px';
+    progress('Creating the actor document');
     const frame = await loadedFrame(outer.contentDocument.body), w = frame.contentWindow, d = w.document;
     const id = 'composer note actor ' + ++serial, calls = [], writes = [], saves = [], notices = [];
+    progress('Connecting actor storage', { id });
     let refineEntered = null, writerEntered = null;
     const connection = storage.connect(id, change => {
       const event = new w.Event('storage');
@@ -39,10 +54,12 @@
     };
     w.confirm = () => true;
     for (const file of assets) {
+      progress('Loading an actor module', { id, file });
       await new Promise((resolve, reject) => {
         const script = d.createElement('script'); script.src = new URL('../static/' + file, location.href);
         script.onload = resolve; script.onerror = () => reject(new Error('Could not load ' + file)); d.body.append(script);
       });
+      progress('Actor module loaded', { id, file });
     }
     const realCore = w.opcRefineCore;
     w.opcRefineCore = { ...realCore, callWithRetry: options => new Promise((resolve, reject) => {
@@ -51,6 +68,7 @@
     }) };
     w.opcRefineSettings = () => ({ provider: 'anthropic', model: 'fixture', apiKey: 'inert fixture key', thinking: 'medium', historyMode: 'whole', budgetKb: 50 });
     const E = w.opcNoteEditor, c = w.opcComposer.get();
+    progress('Actor composer acquired', { id, owner: c.state().owner });
     E.configure({ notify: (text, error) => notices.push({ text, error }) });
     const out = {
       w, d, c, E, calls, writes, saves, notices, connection,
@@ -80,6 +98,7 @@
     });
   }
   async function originActor(hostname) {
+    progress('Creating an independent origin actor', { hostname });
     // The neutral parent keeps the same-origin actor from borrowing the page
     // composer. Both actors use native origin-local storage, not makeStorage.
     const outer = await loadedFrame(document.body);
@@ -93,15 +112,19 @@
       if (event.data?.type === 'composer note origin ready') { ready(event.origin); return; }
       if (event.data?.type !== 'composer note origin reply') return;
       const request = pending.get(event.data.id); if (!request) return;
+      progress('Independent origin action returned', { hostname, id: event.data.id, error: event.data.error || null });
       pending.delete(event.data.id);
       if (event.data.error) request.reject(new Error(event.data.error)); else request.resolve(event.data.value);
     };
     outer.contentWindow.addEventListener('message', message);
     frame.src = url.href; outer.contentDocument.body.append(frame);
+    progress('Waiting for the independent origin actor', { hostname });
     const origin = await started;
+    progress('Independent origin actor ready', { origin });
     return {
       origin,
       request(action, fields = {}) {
+        progress('Waiting for an independent origin action', { hostname, action });
         const id = ++sequence;
         return new Promise((resolve, reject) => {
           pending.set(id, { resolve, reject });
@@ -112,10 +135,16 @@
     };
   }
   async function runComposerNoteRecovery(record, { writerOnly = false } = {}) {
+    const originalRecord = record;
+    record = (name, passed) => {
+      progress('Recording a recovery result', { name, passed });
+      return originalRecord(name, passed);
+    };
     const H = globalThis.ConversationHarness, prefix = writerOnly ? 'Composer writer page · ' : 'Composer note page · ';
     const actors = new Set();
     const make = async storage => { const made = await actor(storage, writerOnly); actors.add(made); return made; };
     const scenario = async (name, run) => {
+      observations.scenario = name; progress('Starting a recovery scenario', { name });
       try { await run(); record(prefix + name, true); }
       catch (error) { record(prefix + name + ': ' + (error.stack || error.message), false); }
       finally { for (const made of actors) made.remove(); actors.clear(); }
@@ -123,15 +152,21 @@
     await scenario('reload starts no work and explicit retry keeps the captured base and retained id', async () => {
       const storage = H.makeStorage({ 'opc_note_draft_v1:legacy': 'untouched legacy bytes' }), a = await make(storage);
       let entered; const admitted = new Promise(resolve => { entered = resolve; }), key = 'session:composer-reload';
+      progress('Opening the held Save note');
       a.open(key, 'original base', (text, capture) => { entered(capture); return new Promise(() => {}); });
+      progress('Waiting for the first Save admission');
       a.type('Uncertain note words.'); const id = a.pill(key).id; a.tap('.opc-note-save'); const first = await admitted;
+      progress('The first Save was admitted');
       assert(!a.E.isOpen() && a.saved(id).sendId === first.operationId, 'Save closed and kept its retained id before acknowledgement');
       a.remove(); actors.delete(a);
       const b = await make(storage), received = [];
+      progress('Opening the restored note without starting work');
       b.open(key, 'newer fetched base', (text, capture) => { received.push(capture); return true; });
       assert(b.box().value === 'Uncertain note words.' && !received.length, 'Reload keeps words and starts no work');
       assert(b.pill(key).sendId === first.operationId && b.pill(key).meta.base === 'original base', 'Reload retains the id and original base');
+      progress('Waiting for the explicit retry acknowledgement');
       b.tap('.opc-note-save'); await b.c.settled();
+      progress('The explicit retry settled');
       assert(received[0].operationId === first.operationId && received[0].retry === true && received[0].base === 'original base', 'Explicit retry sends the same operation');
       assert(!b.c.state().pills[id], 'Only acknowledgement removes the submission');
       assert(storage.getItem('opc_note_draft_v1:legacy') === 'untouched legacy bytes', 'Old keys are neither imported nor changed');

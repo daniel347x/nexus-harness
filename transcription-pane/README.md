@@ -3608,6 +3608,8 @@ reserved lower-right column while the keyboard is down: the main draft's end-car
 behaviour, never a blur. Focus alone does not hide it; the measured keyboard does. The reply view uses the same `textEntry`.
 Notes are multi-line, up to 16,000 characters. Each shared window shows one note pill from the page composer;
 its text, original base, one Undo, work and retained Save id live only in `pane_composer_v1`.
+If another tab owns the composer, a previously unopened note still shows its saved text read-only;
+**Take back** reads the latest snapshot before making that note editable.
 There is no old-draft import, separate note store, parked result, Recovery or versions browser.
 Desktop Recent-root notes keep their inline words owner until the desktop migration.
 

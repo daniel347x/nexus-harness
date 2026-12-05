@@ -39,6 +39,15 @@ globalThis.opcContextBootstrap = (async () => {
   // U31 T6: the optional context service (loaded conditionally just above) is in place before the page acts.
   await globalThis.opcContextBootstrap;
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const publishProgress=()=>{
+    document.body.dataset.testPassed='false';
+    document.getElementById('results').textContent=JSON.stringify({status:'In progress; page acceptance is not complete.',checks,
+      progress:globalThis.composerNoteObservations},null,2);
+  };
+  const appendCheck=checks.push.bind(checks);
+  checks.push=(...entries)=>{const count=appendCheck(...entries);publishProgress();return count;};
+  globalThis.composerNoteProgress=publishProgress;
+  publishProgress();
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const E=globalThis.opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea');
   const $=sel=>editor()?.querySelector(sel),$$=sel=>[...(editor()?.querySelectorAll(sel) || [])],status=()=>$('.opc-note-status')?.textContent || '';

@@ -23,6 +23,15 @@
 // provider call is stubbed (opcRefineCore.callWithRetry); everything else is the real refine-core.js and refine-defaults.js.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const publishProgress=()=>{
+    document.body.dataset.testPassed='false';
+    document.getElementById('results').textContent=JSON.stringify({status:'In progress; page acceptance is not complete.',checks,
+      progress:globalThis.composerNoteObservations},null,2);
+  };
+  const appendCheck=checks.push.bind(checks);
+  checks.push=(...entries)=>{const count=appendCheck(...entries);publishProgress();return count;};
+  globalThis.composerNoteProgress=publishProgress;
+  publishProgress();
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const E=globalThis.opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea');
   // The real core shell the window runs on: fixture reset is ordinary public close/delete events, and the old C8 draft

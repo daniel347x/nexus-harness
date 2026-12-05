@@ -609,7 +609,10 @@
   function paint() {
     if (!current) return;
     const open = current, c = composer(), s = c.state(), p = shownPill(open);
-    if (!s.stack.includes(open.boxId)) { close(false); return; }
+    if (!s.stack.includes(open.boxId) && s.owner) { close(false); return; }
+    // Another tab may own the core before this note has ever had a pill here.
+    // Show the fetched saved note read-only; only Take back creates its pill.
+    if (!p && !s.owner) { open.box.value = open.noteText; open.box.readOnly = true; }
     open.retained.paint(s);
     const head = p?.work[0], frozen = ['waiting', 'sending'].includes(p?.phase);
     const refining = ['refine', 'chunk'].includes(head?.kind);
@@ -673,7 +676,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open any shared note host over its core pill and original base on both devices. Save and RA&S close at admission; rows derive pending or failed status from core work. Retained operations stay selectable after reopen and late acknowledgement leaves later words alone. Cancel discards changed edits into the one bin without a question; confirmed Delete uses empty Save with Undo. Only the new snapshot restores words, never old edit records.,
+  //   comment=Open any shared note host over its core pill and original base on both devices. A previously unseen note remains readable without claiming another tab's core; explicit Take back opens it on the latest snapshot. Save and RA&S close at admission; rows derive pending or failed status from core work. Retained operations stay selectable after reopen and late acknowledgement leaves later words alone. Cancel discards changed edits into the one bin without a question; confirmed Delete uses empty Save with Undo. Only the new snapshot restores words, never old edit records.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null, base } = args;
@@ -684,7 +687,7 @@
     const c = composer(), boxId = 'note:' + (key || 'anonymous-' + ++serial), saved = String(text ?? '');
     c.openBox(boxId, 'note', { key, title: String(title) }, String(title));
     const pill = c.state().pills[c.state().shown[boxId]];
-    if (!pill.meta || !Object.hasOwn(pill.meta, 'base')) {
+    if (pill && (!pill.meta || !Object.hasOwn(pill.meta, 'base'))) {
       c.type(pill.id, saved); c.annotate(pill.id, { base: typeof base === 'string' ? base : saved });
     }
     const layer = el('div', 'opc-note-editor'), panel = el('div', 'opc-note-panel'), work = noteContext?.item && !config.sheet ? el('div', 'opc-note-work') : panel;
