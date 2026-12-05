@@ -247,7 +247,7 @@ def build_launch(record, binding):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one official ACP process and input writer inside the existing host, with independent raw drains, whole append setup, applied choice readback, exact input receipts and hook-supplied native observation; no Claude frame projection or semantic replay.,
+#   comment=Own one official ACP process and input writer inside the existing host, using the production Syncer.durable fence before native writes, with independent raw drains, whole append setup, applied choice readback, exact input receipts and hook-supplied observation; no Claude frame projection or semantic replay.,
 # ]
 class Native:
     """One ACP writer and independent raw drains under the existing Host owner."""
@@ -274,8 +274,9 @@ class Native:
         return self.store.agy_event(self.sid, self.record['generation'], kind, body)
 
     async def durable(self):
+        """Use the existing Store/Syncer commit fence; inline commits are already synced."""
         if self.host.syncer is not None:
-            await self.host.syncer.barrier()
+            await self.host.syncer.durable()
 
     async def setup(self):
         """Initialize, new, bind, set choices, verify actual options, then admit prompts."""
@@ -754,7 +755,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Attach fresh ACP workers to the existing host socket, Store, owner locks and serve lifecycle; retain separate host and native identities, exact Send receipts, one hook/injection owner and truthful native phase without Claude account or Catalog walks.,
+#   comment=Attach fresh ACP workers to the existing host socket, Store, owner locks and serve lifecycle, fencing hook responses with the production Syncer.durable interface; retain separate host and native identities, exact Send receipts, one hook/injection owner and truthful phase without Claude account or Catalog walks.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -998,7 +999,7 @@ class Runtime:
         hook['response_sha256'] = sha(hook['response_text'].encode())
         self.store.agy_put('hook', sid, hook, key)
         if self.host.syncer is not None:
-            await self.host.syncer.barrier()
+            await self.host.syncer.durable()
         return {'callback_id': key, 'response_text': hook['response_text']}
 
     async def pre_tool(self, session, payload, raw, response, cursor):
