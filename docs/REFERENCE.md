@@ -2205,7 +2205,10 @@ closed. One `🎛️` line names the choice and why; unreadable posture starts a
 closures still bind. Only a ladder with no open rung stops it. A worker's start is never retargeted.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
 Compiled routes carry `launch: quick`; dispatch, manifest bases, native forks and Conductor launches cannot use it.
-Posture shows its `neon` family as unmetered: quota is unknown, not cold, free or unlimited, and Dan switches native
+Posture reads its `neon` family from a labelled local estimate of completed native planner calls, with provisional
+Ultra $200 allowances and assumed first-use resets, never a measured Google quota. Unknown or failed reads give
+no room or band. `oc.sh usage_neon [--json]` reads the same meter; `docs/usage-db.md` explains its coverage and
+calibration ([ap:NVRZK6]). Account identity is unknown, and Dan switches native
 accounts by hand. It remains selectable when the measured Claude and GPT families are short, subject to the
 ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias.
 Separately, Kimi Code launches and idle-seat resumes refuse at four

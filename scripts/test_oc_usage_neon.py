@@ -1,0 +1,216 @@
+"""Offline Neon reader checks: exact local sources, disjoint counts, cache and honest unknowns."""
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_usage_neon as neon
+
+NOW = 1_800_000_000.0
+NATIVE = "native-conversation"
+HOST = "host-execution"
+
+
+def row(step=1, at=NOW - 3600, fresh=1_000_000, cached=2_000_000, output=100_000):
+    return {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "step_index": step,
+            "model": "gemini-4-neon-xhigh", "created_at": at,
+            "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}
+
+
+def put(db, kind, key, body, host=HOST):
+    db.execute("INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)", (kind, host, key, json.dumps(body)))
+    db.commit()
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    path = tmp_path / "host.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE agy_records (kind TEXT, host_uuid TEXT, record_key TEXT, body TEXT,"
+               " PRIMARY KEY(kind,host_uuid,record_key))")
+    transcript = tmp_path / "transcript_full.jsonl"
+    transcript.write_text(json.dumps(row()) + "\n")
+    put(db, "execution", "", {"native_session_id": NATIVE, "native_tier": {"name": "Google AI Ultra"}})
+    put(db, "receipt", "input", {"write_intent": True, "status": "responded"})
+    put(db, "source", "1", {"native_session_id": NATIVE, "path": str(transcript)})
+    native = row()
+    put(db, "native", "1:0:100:hash", {
+        "native_session_id": NATIVE, "normalized": {key: native[key] for key in
+                                                  ("type", "source", "step_index", "model")},
+        **{key: native[key] for key in ("status", "created_at", "input_tokens",
+                                      "cache_read_tokens", "output_tokens")}})
+    monkeypatch.setattr(neon, "HOST_DB", path)
+    yield db, transcript, tmp_path / "cache"
+    db.close()
+
+
+def read(source, **kwargs):
+    return neon.neon_usage(now=NOW, cache_dir=source[2], **kwargs)
+
+
+def test_native_counts_are_priced_once_and_every_assumption_is_named(source):
+    reading = read(source)
+    assert reading["ok"] and reading["estimated"] and not reading["stale"]
+    assert reading["account"]["identity"] is None
+    assert reading["provider_data"]["totals"]["5h"]["api_value_usd"] == pytest.approx(4.8)
+    assert reading["windows"][0]["percent_used"] == pytest.approx(4.8 / 330 * 100)
+    assert reading["windows"][1]["percent_used"] == pytest.approx(4.8 / 1139 * 100)
+    assert reading["provider_data"]["native_invocations"] == reading["provider_data"]["host_invocations"] == 1
+    text = "\n".join(neon.render_neon(reading))
+    for phrase in ("estimated", "reset times are assumed", "account identity unknown", "read low", "read high"):
+        assert phrase in text
+    assert "1,139" in text and "330" in text
+
+
+def test_duplicate_generations_and_host_corroboration_never_add_spend(source):
+    db, _, _ = source
+    body = json.loads(db.execute("SELECT body FROM agy_records WHERE kind='native'").fetchone()[0])
+    body["generation"] = 2
+    put(db, "native", "2:0:100:another-hash", body)
+    assert read(source)["provider_data"]["totals"]["weekly"]["calls"] == 1
+
+
+def test_later_native_calls_survive_a_stalled_host_prefix(source):
+    db, transcript, _ = source
+    put(db, "source", "1", {"native_session_id": NATIVE, "path": str(transcript),
+                           "ok": False, "reason": "native record is not complete"})
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "GENERIC", "source": "MODEL", "status": "RUNNING"}) + "\n")
+        stream.write(json.dumps(row(step=3)) + "\n")
+    reading = read(source)
+    assert reading["ok"]
+    assert reading["provider_data"]["native_invocations"] == 2
+    assert reading["provider_data"]["host_invocations"] == 1
+
+
+def test_native_system_messages_and_compaction_are_not_added_as_planner_spend(source):
+    _, transcript, _ = source
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE"}) + "\n")
+        stream.write(json.dumps(row(step=9) | {"type": "CHECKPOINT", "source": "SYSTEM", "model": None}) + "\n")
+    reading = read(source)
+    assert reading["ok"] and reading["provider_data"]["totals"]["5h"]["calls"] == 1
+    assert any("compaction" in note and "not calibrated" in note for note in reading["notes"])
+
+
+def test_unchanged_files_use_the_scalar_cache_but_no_transcript_content_is_saved(source, monkeypatch):
+    _, transcript, cache = source
+    data = row()
+    data["content"] = "PRIVATE TRANSCRIPT CONTENT MUST NOT LEAVE THIS FILE"
+    transcript.write_text(json.dumps(data) + "\n")
+    assert read(source)["ok"]
+    original = Path.open
+
+    def no_second_transcript_parse(self, *args, **kwargs):
+        assert self != transcript
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_second_transcript_parse)
+    reading = read(source)
+    assert reading["ok"] and reading["provider_data"]["cache_hits"] == 1
+    assert "PRIVATE TRANSCRIPT CONTENT" not in (cache / "neon-native-scalars.json").read_text()
+
+
+def test_a_file_change_reparses_the_file(source):
+    _, transcript, _ = source
+    assert read(source)["ok"]
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2)) + "\n")
+    reading = read(source)
+    assert reading["ok"] and reading["provider_data"]["cache_hits"] == 0
+    assert reading["provider_data"]["totals"]["5h"]["calls"] == 2
+
+
+def test_an_unfinished_tail_is_pending_not_unknown(source):
+    _, transcript, _ = source
+    with transcript.open("ab") as stream:
+        stream.write(b'{"type": "PLANNER_RESPONSE", "output_tokens":')
+    assert read(source)["ok"]
+    assert read(source)["provider_data"]["totals"]["5h"]["calls"] == 1
+
+
+@pytest.mark.parametrize("mutation", [
+    {"input_tokens": None}, {"cache_read_tokens": -1}, {"output_tokens": True},
+    {"model": "some-other-model"}, {"source": None}, {"created_at": "not a clock"},
+    {"step_index": None}, {"status": "ERROR"}, {"type": "NEW_MODEL_RESPONSE"},
+])
+def test_malformed_completed_invocations_are_unknown_not_zero(source, mutation):
+    _, transcript, _ = source
+    transcript.write_text(json.dumps(row() | mutation) + "\n")
+    reading = read(source)
+    assert not reading["ok"] and reading["status"] == "unavailable"
+    assert reading["windows"] == [] and "unknown" in reading["error"]
+
+
+def test_a_complete_malformed_line_is_unknown(source):
+    _, transcript, _ = source
+    with transcript.open("a") as stream:
+        stream.write("{not json}\n")
+    assert not read(source)["ok"]
+
+
+def test_failed_read_after_success_never_reuses_the_old_number_as_fresh(source):
+    _, transcript, _ = source
+    assert read(source)["ok"]
+    transcript.unlink()
+    reading = read(source)
+    assert not reading["ok"] and reading["status"] == "unavailable" and reading["windows"] == []
+    assert reading["observed_at"] is None
+
+
+def test_unknown_source_shape_and_missing_database_do_not_create_a_database(source, tmp_path, monkeypatch):
+    db, _, _ = source
+    db.execute("DELETE FROM agy_records WHERE kind='source'")
+    db.commit()
+    assert not read(source)["ok"]
+    absent = tmp_path / "absent.sqlite3"
+    monkeypatch.setattr(neon, "HOST_DB", absent)
+    assert not read(source)["ok"] and not absent.exists()
+
+
+def test_unsubmitted_launches_need_no_transcript_and_do_not_add_spend(source):
+    put(source[0], "execution", "", {"native_session_id": "never-submitted"}, host="unsubmitted")
+    assert read(source)["ok"]
+
+
+def test_conflicting_host_counts_are_unknown(source):
+    db, _, _ = source
+    body = json.loads(db.execute("SELECT body FROM agy_records WHERE kind='native'").fetchone()[0])
+    body["input_tokens"] += 1
+    put(db, "native", "changed", body)
+    assert not read(source)["ok"]
+
+
+def test_no_completed_calls_in_the_current_window_never_means_cold(source):
+    assert not neon.neon_usage(now=NOW + 5 * 3600, cache_dir=source[2])["ok"]
+
+
+def test_empty_history_never_means_cold(source):
+    db, transcript, _ = source
+    db.execute("DELETE FROM agy_records WHERE kind='native'")
+    db.commit()
+    transcript.write_text("")
+    assert not read(source)["ok"]
+
+
+def test_first_use_windows_reopen_only_on_a_completed_positive_cost_call():
+    calls = [neon._call(row(at=NOW - 10 * 3600), NATIVE),
+             neon._call(row(step=2, at=NOW - 4 * 3600), NATIVE)]
+    parsed = neon.parse_neon(calls, NOW)
+    assert parsed["windows"][0]["resets_at"] == NOW + 3600
+    assert parsed["provider_data"]["totals"]["5h"]["calls"] == 1
+    assert parsed["provider_data"]["totals"]["weekly"]["calls"] == 2
+
+
+def test_zero_cost_calls_do_not_open_an_allowance_window():
+    call = neon._call(row(fresh=0, cached=0, output=0), NATIVE)
+    with pytest.raises(neon.api.ProviderError, match="room is unknown"):
+        neon.parse_neon([call], NOW)
+
+
+def test_neon_entry_point_never_uses_an_api_key_or_a_network_reader(source, monkeypatch):
+    monkeypatch.setattr(neon.api, "active_api_key", lambda *a, **kw: pytest.fail("No credential read"))
+    assert read(source, fetch=lambda *a, **kw: pytest.fail("No network read"))["ok"]

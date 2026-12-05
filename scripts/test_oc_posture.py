@@ -47,6 +47,10 @@ def state_dir(tmp_path, monkeypatch):
     state.mkdir()
     monkeypatch.setattr(posture, "STATE_DIR", state)
     monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "absent-subscriptions.json"))
+    monkeypatch.setattr(posture, "neon_usage", lambda **kwargs: {
+        "ok": False, "source": "estimated · offline fixture", "notes": ["Estimate; account identity unknown."],
+        "error": "No local fixture records; room is unknown", "windows": [], "age_seconds": None,
+    })
     return state
 
 
@@ -133,12 +137,52 @@ def test_native_family_is_visible_without_fabricated_quota(tmp_path):
     finally:
         conn.close()
     neon = family(report, "neon")
-    assert neon["band"] is None and neon["windows"] == [] and neon["decided_by"] is None
-    assert neon["meter"] == "unmetered"
-    assert "unknown" in neon["note"] and "by hand" in neon["note"]
+    assert neon["band"] is None and neon["decided_by"] is None
+    assert neon["meter"] == "estimate" and neon["estimated"]
+    assert all(w["stale"] for w in neon["windows"])
     text = posture.render(report)
-    assert "neon unmetered" in text
-    assert "not free or unlimited" in text
+    assert "neon unknown (estimated)" in text
+    assert "No local fixture records; room is unknown" in text
+
+
+@pytest.mark.parametrize("points, expected", [(0.1, "cold"), (0.5, "on line"), (20, "hot"), (95, "wall")])
+def test_neon_estimate_uses_the_existing_band_math(tmp_path, monkeypatch, points, expected):
+    from oc_usage_neon import parse_neon, _call
+    # One hour of measured calls in a fresh assumed period: weekly burn drives the band.
+    tokens = round(points / 100 * 1139 / 3 * 1_000_000)
+    parsed = parse_neon([_call({
+        "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+        "model": "gemini-4-neon-xhigh", "step_index": 1, "created_at": M1 - HOUR,
+        "input_tokens": tokens, "cache_read_tokens": 0, "output_tokens": 0,
+    }, "native-fixture")], M1)
+    reading = {"ok": True, "stale": False, "age_seconds": 0, "source": "estimated · fixture", **parsed}
+    monkeypatch.setattr(posture, "neon_usage", lambda **kwargs: reading)
+    conn = f3_ledger(tmp_path / "estimated-native.db")
+    try:
+        report = build(conn, replay=False, cards={})
+    finally:
+        conn.close()
+    neon = family(report, "neon")
+    assert neon["band"] == expected and neon["estimated"]
+    assert all(w["estimated"] and all(l["estimated"] for l in w["logins"]) for w in neon["windows"])
+    assert f"neon {expected} (estimated)" in posture.render(report)
+    # The unchanged allocator reader consumes this same machine band.
+    import oc_seat_posture
+    from types import SimpleNamespace
+    monkeypatch.setattr(oc_seat_posture.subprocess, "run",
+                        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(report)))
+    bands, _, error = oc_seat_posture.read_bands()
+    assert error is None and bands["neon"] == expected
+
+
+def test_historical_posture_never_reads_todays_neon_estimate(tmp_path, monkeypatch):
+    monkeypatch.setattr(posture, "neon_usage", lambda **kwargs: pytest.fail("No live source during replay"))
+    conn = f3_ledger(tmp_path / "replay-native.db")
+    try:
+        report = build(conn, replay=True)
+    finally:
+        conn.close()
+    assert not any(row["family"] == "neon" for row in report["families"])
 
 
 def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkeypatch):

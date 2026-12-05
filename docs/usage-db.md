@@ -96,6 +96,30 @@ disabled; its old rows remain history. Configured real Go coverage excludes
 those estimates from the allocator, and the Tokens pane joins the estimate to
 the same subscription rather than drawing a second account.
 
+Neon's basic allocator meter is separate from this call ledger: `oc.sh posture`
+reads `oc_usage_neon.py` on the subscription-reader seam. It prices completed
+Neon planner calls in exact native transcript paths recorded by our host's hooks,
+corroborated by the host's retained invocation rows. Only token scalars are cached
+by path, size and modification time; no transcript content is copied. There is no
+credential read, native quota command, backend request, polling loop or host change.
+`oc.sh usage_neon [--json]` reads the same estimate; ordinary `oc.sh usage` and this
+database's Neon call ingestion are not wired in by this bounded meter.
+
+Every Neon band and reading is labelled **estimated**. The provisional Ultra $200
+calibration is $330 API value per five hours and $1,139 weekly, with $3 fresh input,
+$0.15 cache read and $15 output per million tokens ([ap:XFNFQR]). First-use anchors
+are reconstructed from retained completed calls and reset times are assumed, not
+reported by Google. Existing posture pacing and worst-window weighting are unchanged.
+Account identity is unknown: outside-host use can make the estimate read low;
+manual switches pool both accounts and can make it read high. Native compaction
+records are not counted as planner calls; their debit is not calibrated. Missing
+history, unreadable files, malformed complete records or conflicting counts yield
+unknown, never cold or an old number relabelled fresh. An unfinished trailing line
+is still pending. The native transcript format is undocumented, so format changes
+must fail visibly. A sanctioned account quota fraction, reset and matching token
+interval would replace these provisional allowances and anchors. Details and the
+later audit handoff: [ap:NVRZK6].
+
 All three are quiet on success; `journalctl --user -u usage-db-sample -u usage-db-build -u usage-db-backup`
 shows their runs. The meter readings exist only here, and old calls cannot be
 rebuilt once their sessions are trimmed, so the backup matters. `usage_db backup`
