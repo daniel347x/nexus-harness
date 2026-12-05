@@ -32,10 +32,16 @@
   }
   function mark(key, status, token) {
     if (typeof key !== 'string' || !key) return;
-    const before = statuses.get(key);
-    if (before?.status === status && before?.token === token) return;
-    if (status) statuses.set(key, { status, token }); else statuses.delete(key);
-    for (const fn of [...watchers]) { try { fn(key, status || ''); } catch (_) { watchers.delete(fn); } }
+    const next = status || '', before = statuses.get(key);
+    if ((before?.status || '') === next && (!next || before?.token === token)) return;
+    if (next) statuses.set(key, { status: next, token }); else statuses.delete(key);
+    for (const fn of [...watchers]) { try { fn(key, next); } catch (_) { watchers.delete(fn); } }
+  }
+  function replyReceived(error) {
+    if (!error) return true;
+    if (error.received === false || error.status === 0) return false;
+    if (error.received === true || (typeof error.status === 'number' && error.status > 0)) return true;
+    return error.name !== 'TypeError';
   }
   function holdAwake() { try { const release = config.awake?.(); return typeof release === 'function' ? release : () => {}; } catch (_) { return () => {}; } }
   function say(open, text, error = false, extra = '') {
@@ -425,7 +431,7 @@
   //   id=opc-pane@noteComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register each note's context Refine final structure writer and Save ports on the page composer. The pill alone owns base Undo words and retained operation id. Refine keeps its context cost and thinking feedback; the ordinary writer releases its provider screen hold before the picker. Save calls the existing saver and afterSave only on acknowledgement. No local settlement journal recorder lane or idle structure pass.,
+  //   comment=Register each note's context Refine final structure writer and Save ports on the page composer. The pill alone owns base Undo words and retained operation id. Refine keeps its context cost and thinking feedback; the ordinary writer releases its provider screen hold before the picker. Save calls the existing saver, distinguishes unreceived lost replies from decided refusals, and runs afterSave only on acknowledgement. No local settlement journal recorder lane or idle structure pass.,
   // ]
   function register(open) {
     const c = composer(), core = globalThis.opcRefineCore;
@@ -475,7 +481,14 @@
         const capture = { text: context.text, key: open.key, editId: context.pill, operationId: context.sendId,
           retry: meta.attemptedId === context.sendId, ...(typeof meta.base === 'string' ? { base: meta.base } : {}) };
         c.annotate(context.pill, { attemptedId: context.sendId });
-        const result = await open.saver(context.text, capture);
+        let result;
+        try { result = await open.saver(context.text, capture); }
+        catch (error) {
+          if (!replyReceived(error)) {
+            throw new Error('The reply did not arrive: ' + (error?.message || 'unknown error') + ' · your text is kept here. Save again sends the same operation.');
+          }
+          throw error;
+        }
         if (result === false || result?.ok === false) throw new Error(result?.error || 'Not saved.');
         try { open.afterSave?.(result && result !== true ? result : { ok: true }); } catch (error) { console.error('note after-save', error); }
         return { acknowledged: true };
@@ -518,15 +531,16 @@
     const through = composer().state().pills[context.pill]?.work.find(j => j.id === context.job.id)?.through;
     if (through) return writerNoteText(blocks, kind);
     if (current?.boxId !== open.boxId) throw cancelled();
-    return pickBlocks(current, blocks, kind, context.signal, done, mode);
+    return pickBlocks(current, blocks, kind, context, done, mode);
   }
   // @beacon[
   //   id=opc-pane@noteEditorPicker,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The note writer picker awaits one immutable answer in the running core write job after its provider screen hold is released. OK returns checked sealed text and preserves the existing count and outcome feedback. Cancel or Close rejects it with core words kept. The picker stores no current text version or parked result.,
+  //   comment=The note writer picker awaits one immutable answer in the running core write job after its provider screen hold is released. OK returns checked sealed text and preserves the existing count and outcome feedback. Interactive Cancel Escape or Close synchronously cancels the core write job with words kept and no failed row mark. The picker stores no current text version or parked result.,
   // ]
-  function pickBlocks(open, blocks, kind, signal, heading, mode) {
+  function pickBlocks(open, blocks, kind, context, heading, mode) {
+    const signal = context.signal;
     return new Promise((resolve, reject) => {
       const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
       sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
@@ -537,13 +551,21 @@
       const cancel = el('button', 'opc-note-button opc-note-picker-cancel', 'Cancel'), ok = el('button', 'opc-note-button opc-note-picker-ok', 'OK');
       cancel.type = ok.type = 'button'; let ended = false;
       const finish = (text, error) => {
-        if (ended) return; ended = true; sheet.remove(); open.picker = null; open.cancelPicker = null; open.acceptPicker = null; signal.removeEventListener('abort', abort);
+        if (ended) return; ended = true; sheet.remove(); open.picker = null; open.cancelPicker = null; open.acceptPicker = null; signal.removeEventListener('abort', onAbort);
         if (error) reject(error); else resolve(text);
       };
-      const abort = () => finish(null, Object.assign(new Error('Claude’s blocks were closed; your note is unchanged.'), { userCanceled: true }));
-      open.cancelPicker = abort;
+      const dismiss = (fromUser = false) => {
+        if (ended) return;
+        finish(null, Object.assign(new Error('Claude’s blocks were closed; your note is unchanged.'), { userCanceled: true }));
+        if (fromUser) {
+          if (composer().state().pills[context.pill]?.work[0]?.id === context.job.id) composer().cancelSend(context.pill);
+          if (current === open) say(open, 'Claude’s blocks were closed; your note is unchanged.');
+        }
+      };
+      const onAbort = () => dismiss(false);
+      open.cancelPicker = () => dismiss(true);
       open.acceptPicker = () => { void writerNoteText(blocks, kind).then(text => finish(text), error => finish(null, error)); };
-      cancel.addEventListener('click', abort);
+      cancel.addEventListener('click', () => dismiss(true));
       ok.addEventListener('click', () => {
         const chosen = blocks.filter((_, i) => ticks[i].checked);
         void writerNoteText(chosen, kind).then(text => {
@@ -559,7 +581,7 @@
       count(); actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', heading + '. Check the ones to keep: OK makes them the note.'), list, actions);
       open.picker = sheet; open.work.append(sheet);
       paint();
-      signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
+      signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort();
     });
   }
   function scope(open, mode) {
@@ -610,7 +632,7 @@
   //   id=opc-pane@noteComposerPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Paint the shared note's controls from its core pill and ownership. Keep the completed writer outcome visible while its block picker awaits selection; a queued core write is not still provider work. Pending failures and local-save feedback keep their existing owners.,
+  //   comment=Paint the shared note's controls from its core pill and ownership. Keep the completed writer outcome visible while its block picker awaits selection; format open-window writer failures and lost-reply saves plainly while preserving closed-window RA&S Refine & Save stopped host notices and local-save feedback.,
   // ]
   function paint() {
     if (!current) return;
@@ -636,8 +658,15 @@
       open.writerChip.disabled = head?.kind === 'write';
     }
     if (p?.note) {
-      const text = p.note.startsWith('Refine cancelled;') ? 'Refine cancelled; your note is unchanged.'
-        : c.status(p.id).replace(/^(Refine failed:.*) · words kept\.$/, '$1 · your note is unchanged.');
+      let text;
+      if (p.note.startsWith('Refine cancelled;')) text = 'Refine cancelled; your note is unchanged.';
+      else if (p.note.startsWith('The reply did not arrive:')) text = p.note;
+      else if (p.note.startsWith('The note writer failed: ')) {
+        const why = p.note.slice('The note writer failed: '.length).replace(/ · words kept\.$/, '');
+        text = why.startsWith('Claude can’t write this note:') ? why + ' · your note is unchanged.'
+          : why.startsWith('Claude couldn’t write the note:') ? (/your note is unchanged\.$/.test(why) ? why : why + ' · your note is unchanged.')
+          : 'Claude couldn’t write the note: ' + why + ' · your note is unchanged.';
+      } else text = c.status(p.id).replace(/^(Refine failed:.*) · words kept\.$/, '$1 · your note is unchanged.');
       say(open, text, true);
     }
     else if (p?.work.length && !open.picker) say(open, c.status(p.id));
@@ -661,7 +690,8 @@
         mark(open.key, 'failed', failed.id);
         if (announced.get(failed.id) !== failed.note) {
           const kept = failed.note.includes('words kept') ? failed.note : failed.note + ' · words kept.';
-          announced.set(failed.id, failed.note); notify(open.name + ': ' + kept + ' Open the note to save it again.', { error: true });
+          const prefix = failed.note.startsWith('Refine failed:') ? 'Refine & Save stopped · ' : '';
+          announced.set(failed.id, failed.note); notify(prefix + open.name + ': ' + kept + ' Open the note to save it again.', { error: true });
         }
       } else if (current?.boxId === boxId) mark(open.key, '', null);
       else if (statuses.get(open.key)?.status === 'pending') mark(open.key, '', null);
