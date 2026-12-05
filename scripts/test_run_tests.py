@@ -215,7 +215,7 @@ def test_parallel_runs_the_parallel_pass_then_the_exclusive_group_alone(sandbox)
     first, second = pytest_calls(sandbox)
     root = Path(json.loads(result.stdout.splitlines()[0])["tmp"]).parent
     assert first == ["-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", f"--basetemp={root}/pytest",
-                     "-n", "4", "--dist", "loadfile", "-m", "not exclusive", "tests/a file.py", "-rfE"]
+                     "-n", "4", "--dist", "worksteal", "-m", "not exclusive", "tests/a file.py", "-rfE"]
     assert second == ["-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", f"--basetemp={root}/pytest-exclusive",
                       "-m", "exclusive", "tests/a file.py", "-rfE"]
     assert "--parallel" not in first + second and not root.exists()
