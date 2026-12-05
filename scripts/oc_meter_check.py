@@ -25,6 +25,15 @@ from usage_db_store import DEFAULT_DB
 
 LOOKBACK = 14 * 86400
 STATE = Path.home() / ".local/state/opencode-companion/meter-check.json"
+# OpenCode appends a call's row when its step starts and writes its usage, finish and completion together when
+# the step closes or fails (core/src/session/message-updater.ts). Until then the row has none of the three: a step
+# still open at its source, streaming or running its tools, which the next build revisits. It is not yet an
+# uncertainty. One open longer than OPEN_STEP_S has lost its process mid-step and counts again: a day sits well
+# above the longest step on record (12.6 hours), and it only delays the notice for that rare abandoned step.
+OPEN_STEP_S = 86400
+OPEN_STEP = "(finish IS NULL AND error_code IS NULL AND duration_ms IS NULL AND timestamp>:open_since)"
+UNPRICED = "api_proxy_usd IS NULL AND usage_known=1"
+UNKNOWN_USAGE = "api_proxy_usd IS NULL AND COALESCE(usage_known,0)!=1 AND NOT " + OPEN_STEP
 REASONS = {
     "unregistered_route": "no registry account covers this provider and model; subscription or cash use is unknown",
     "unregistered_account": "the recorded billing identity has no matching reader account in the current registry",
@@ -44,7 +53,7 @@ def _key(kind, account, provider, model, billing):
 #   id=oc-meter-check@check_coverage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Compare observed provider model and billing identities with enabled registry reader and ledger coverage; real account meters need no call prices while ledger gaps distinguish missing allowances missing prices and unknown usage. Read queries only and never infer a login from the active selector.,
+#   comment=Compare observed provider model and billing identities with enabled registry reader and ledger coverage; real account meters need no call prices while ledger gaps distinguish missing allowances missing prices and unknown usage; a step still open at its source whose usage the next build brings is no finding. Read queries only and never infer a login from the active selector.,
 # ]
 def check_coverage(db, accounts, *, since, until, capabilities=None, aliases=None):
     """Check declared meter coverage, not meter freshness, correctness or unrecorded traffic.
@@ -52,7 +61,8 @@ def check_coverage(db, accounts, *, since, until, capabilities=None, aliases=Non
     Ledger meters deliberately match providers, exactly as oc_usage_ledger._spend
     does today; they do not filter billing_account. Reader matches use saved labels
     or credential references. A singleton route with no billing identity is
-    labelled as route coverage, not proof of a historical login.
+    labelled as route coverage, not proof of a historical login. A call whose step
+    is still open at its source has no usage yet and is neither gap nor finding.
     """
     import oc_subscriptions as subs
     aliases = aliases or {}
@@ -61,14 +71,12 @@ def check_coverage(db, accounts, *, since, until, capabilities=None, aliases=Non
     rows = db.execute(
         "SELECT provider, model, COALESCE(billing_account,''), COUNT(*), "
         "COALESCE(SUM(api_proxy_usd),0), MIN(timestamp), MAX(timestamp), "
-        "SUM(api_proxy_usd IS NULL AND usage_known=1), "
-        "SUM(api_proxy_usd IS NULL AND COALESCE(usage_known,0)!=1), "
-        "MIN(CASE WHEN api_proxy_usd IS NULL AND usage_known=1 THEN timestamp END), "
-        "MAX(CASE WHEN api_proxy_usd IS NULL AND usage_known=1 THEN timestamp END), "
-        "MIN(CASE WHEN api_proxy_usd IS NULL AND COALESCE(usage_known,0)!=1 THEN timestamp END), "
-        "MAX(CASE WHEN api_proxy_usd IS NULL AND COALESCE(usage_known,0)!=1 THEN timestamp END) "
-        "FROM calls WHERE timestamp>=? AND timestamp<? GROUP BY provider,model,COALESCE(billing_account,'')",
-        (since, until)).fetchall()
+        f"SUM({UNPRICED}), SUM({UNKNOWN_USAGE}), "
+        f"MIN(CASE WHEN {UNPRICED} THEN timestamp END), MAX(CASE WHEN {UNPRICED} THEN timestamp END), "
+        f"MIN(CASE WHEN {UNKNOWN_USAGE} THEN timestamp END), MAX(CASE WHEN {UNKNOWN_USAGE} THEN timestamp END) "
+        "FROM calls WHERE timestamp>=:since AND timestamp<:until "
+        "GROUP BY provider,model,COALESCE(billing_account,'')",
+        {"since": since, "until": until, "open_since": until - OPEN_STEP_S}).fetchall()
     gaps = {}
     covered_calls = total = 0
 
@@ -196,14 +204,16 @@ def write_state(path, state):
 
 
 def _growth(db, gap, since, until):
-    where = ["provider IS ?", "model IS ?", "timestamp>=?", "timestamp<?"]
-    values = [gap.get("provider"), gap.get("model"), since, until]
+    where = ["provider IS :provider", "model IS :model", "timestamp>=:since", "timestamp<:until"]
+    values = {"provider": gap.get("provider"), "model": gap.get("model"), "since": since, "until": until}
     if gap.get("billing_account") is not None:
-        where.append("COALESCE(billing_account,'')=?")
-        values.append(gap["billing_account"])
-    if gap["kind"] in ("missing_price", "unknown_usage"):
-        where.extend(["api_proxy_usd IS NULL", "COALESCE(usage_known,0)" +
-                      ("=1" if gap["kind"] == "missing_price" else "!=1")])
+        where.append("COALESCE(billing_account,'')=:billing")
+        values["billing"] = gap["billing_account"]
+    if gap["kind"] == "missing_price":
+        where.append(UNPRICED)
+    elif gap["kind"] == "unknown_usage":
+        where.append(UNKNOWN_USAGE)   # the calls the check itself counts; a step still open grows nothing
+        values["open_since"] = until - OPEN_STEP_S
     return db.execute("SELECT COUNT(*), COALESCE(SUM(api_proxy_usd),0) FROM calls WHERE " +
                       " AND ".join(where), values).fetchone()
 

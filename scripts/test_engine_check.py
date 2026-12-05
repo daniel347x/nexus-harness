@@ -116,7 +116,8 @@ def test_a_hung_keeper_is_told_to_the_primary_at_once_never_through_the_inbox(wo
                               f"but no pass since {oc_engine._hhmm(T - 6 * M)} (5 minutes).")   # 5 min 59.5 s
     assert message.endswith("(from Engine check, not Dan)")   # the engine check's, never Dan's
     for words in ("no inbox batches, no program rings, no check-in or allocator wakes", "oc.sh engine status",
-                  "sudo systemctl restart oc-engine", "tells you once more, when passes resume"):
+                  f"in one command: {oc_engine.LAUNCHER} engine restart", "sudo systemctl restart oc-engine",
+                  "tells you once more, when passes resume"):
         assert words in message
     assert inbox_items() == {}                                  # never an item of the inbox's queue
     told = oc_engine.recall()["outage"]["told"]
@@ -480,6 +481,27 @@ def test_a_dry_run_and_a_drill_send_nothing_and_change_nothing(world, capsys):
     assert look(world, T)["sent"]["outcome"] == "delivered" and len(world.sent) == 1
 
 
+def test_a_hung_or_unreadable_keepers_alarm_carries_the_one_capture_then_restart_command(world):
+    """[ap:16HJLP]: before a hung keeper is restarted, what it is stuck on is saved. The alarm names one command that
+    captures first, then restarts; a keeper with no process to capture keeps its own remedy."""
+    from engine.capture import default_folder
+    from oc_steer import MANAGER_CAP
+    for kind in ("hung", "unreadable"):
+        text = oc_engine.drill(kind, T, patience=QUICK)["text"]
+        fix = [line for line in text.splitlines() if "engine restart" in line]
+        assert len(fix) == 1 and fix[0].startswith(f"Capture it, then restart it, in one command: "
+                                                   f"{oc_engine.LAUNCHER} engine restart")
+        assert str(default_folder()) in fix[0] and "sudo systemctl restart oc-engine" in fix[0]
+        assert "stacks" in fix[0] and "asyncio tasks" in fix[0] and "why the capture failed" in fix[0]
+        assert len(text) <= MANAGER_CAP - 300          # the send's cap, with room for a long store error
+    for kind, remedy in (("stopped", "sudo systemctl restart oc-engine"),
+                         ("restarting", "sudo systemctl restart oc-engine"),
+                         ("frozen", "sudo systemctl thaw oc-engine")):
+        text = oc_engine.drill(kind, T, patience=QUICK)["text"]
+        assert remedy in text and "engine restart" not in text
+    assert world.sent == []
+
+
 def test_a_send_refused_before_it_was_handed_over_is_owed_and_tried_again(world, monkeypatch):
     import oc_steer
     beat(T - 10 * M)
@@ -528,17 +550,18 @@ def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_t
 
 def test_unit_state_is_one_systemctl_reading(monkeypatch):
     shown = ("LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nFreezerState=frozen\n"
-             "NRestarts=3\nResult=success\nActiveEnterTimestamp=@1796094811\n")
+             "NRestarts=3\nResult=success\nActiveEnterTimestamp=@1796094811\nMainPID=772125\n")
     calls = []
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: calls.append(argv) or
                         subprocess.CompletedProcess(argv, 0, shown, ""))
     assert oc_engine.unit_state() == {"installed": True, "enabled": "enabled", "active": "active", "sub": "running",
                                       "frozen": True, "restarts": 3, "result": "success", "since": 1796094811.0,
-                                      "started": None}
+                                      "started": None, "main_pid": 772125}
     assert calls[0][:4] == ["systemctl", "show", "oc-engine.service", "--timestamp=unix"]
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
-        argv, 0, "LoadState=not-found\nActiveState=inactive\nNRestarts=0\nActiveEnterTimestamp=\n", ""))
-    assert oc_engine.unit_state("oc-engine-check.timer")["installed"] is False
+        argv, 0, "LoadState=not-found\nActiveState=inactive\nNRestarts=0\nActiveEnterTimestamp=\nMainPID=0\n", ""))
+    reading = oc_engine.unit_state("oc-engine-check.timer")
+    assert reading["installed"] is False and reading["main_pid"] is None      # no main process: none, never pid 0
 
 
 # ---------------------------------------------------------------------------------------------- the background jobs
