@@ -396,7 +396,7 @@ def mcp_preload_outcome(record):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer and exact receipts on channels or legacy pipes; close a positively logged failed MCP preload before first input, retain typed never-written facts, and preserve normal projection and warm ownership.,
+#   comment=Own one ACP writer and exact receipts on channels or legacy pipes; bind session/new identity in frame order; close a positively logged failed MCP preload before first input with typed never-written facts; commit frames and offsets, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
 # ]
 class Native:
     """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
@@ -778,7 +778,7 @@ class Native:
         self.record['tasks'] = tasks
 
     def project(self, frame, cursor):
-        """ACP events are native facts, never Claude frames or input acknowledgements."""
+        """Bind session/new in frame order; ACP updates never establish native identity or acknowledge input."""
         identity = frame.get('id')
         control = (self.store.agy_get('control', self.sid, identity)
                    if isinstance(identity, (str, int)) else None)
@@ -789,6 +789,13 @@ class Native:
             control.update(response=frame, response_cursor=cursor, response_at=time.time(), status='responded')
             self.store.agy_put('control', self.sid, control, identity)
             self.record['last_rpc_cursor'] = cursor
+            if control.get('method') == 'session/new':
+                native = (frame.get('result') or {}).get('sessionId')
+                if isinstance(native, str) and native:
+                    # The stdout loop can project the next update before the
+                    # RPC waiter resumes. Setup still validates the response
+                    # and its agreement with any SessionStart candidate.
+                    self.record['native_session_id'] = native
             if control.get('method') == 'session/prompt':
                 self.prompt_response(identity, frame, cursor)
             future = self.pending.pop(identity, None)
@@ -800,7 +807,8 @@ class Native:
             self.save()
             return
         params = frame.get('params') or {}
-        if params.get('sessionId') not in (None, self.record.get('native_session_id')):
+        known = self.record.get('native_session_id')
+        if known is not None and params.get('sessionId') not in (None, known):
             self.record['protocol_unknown_reason'] = 'ACP update names another native conversation'
             self.save()
             return
@@ -1020,7 +1028,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same ACP owner with checked process and channel identities; serve indexed stored-only native cards and accepted inputs beside existing explicit observation paths, without feed reconciliation or another lifecycle oracle.,
+#   comment=Launch and reattach the same checked ACP owner; retract only a retained-stream-disproved identity mismatch during reconstruction, and serve stored-only cards and inputs without another lifecycle oracle.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -1072,10 +1080,11 @@ class Runtime:
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
 
     def reconstruct(self, record):
-        """Attach the witnessed frontend through its exact current channels, never stored ids alone."""
+        """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
         sid = record['host_uuid']
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
+        self.retract_identity_mismatch(record)
         evidence = record['owner_evidence'] = owner_evidence(record)
         alive = bool(record.get('process_witness') and evidence.get('observed_process') == record['process_witness'])
         held = evidence['lock_held'] is True
@@ -1132,6 +1141,47 @@ class Runtime:
                 record.update(owner='unknown', ownership_reason='same-owner attachment is unverified: ' + str(error))
         self.store.agy_put('execution', sid, record)
         self.warm[category].append(record['execution_id'])
+
+    # @beacon[
+    #   id=opc@Runtime.retract_identity_mismatch,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=At reconstruction retract only the exact launch-race latch when every retained UTF-8 newline-delimited stdout frame names no foreign conversation; journal the snapshot hash and counts without replay.,
+    # ]
+    def retract_identity_mismatch(self, record):
+        """Parse headers with the stdout owner's framing; disprove only this latch, never ownership."""
+        reason = 'ACP update names another native conversation'
+        native = record.get('native_session_id')
+        if record.get('protocol_unknown_reason') != reason or not isinstance(native, str) or not native:
+            return
+        if record.get('unretained_stdout_bytes'):
+            return
+        try:
+            raw = (Path(record['run_dir']) / 'stdout.bin').read_bytes()
+            if not raw.endswith(b'\n') or len(raw) < (record.get('acp_offsets') or {}).get('stdout', 0):
+                return
+            frames, named = 0, 0
+            for line in raw.split(b'\n')[:-1]:
+                frame = json.loads(line.decode('utf-8'))
+                if not isinstance(frame, dict):
+                    return
+                params = frame.get('params')
+                if params is None:
+                    params = {}
+                if not isinstance(params, dict) or params.get('sessionId') not in (None, native):
+                    return
+                frames += 1
+                named += params.get('sessionId') is not None
+        except (OSError, ValueError, TypeError):
+            return
+        if not named:
+            return  # An empty or missing named-update history does not disprove the latch.
+        with self.store.batch():
+            record.pop('protocol_unknown_reason')
+            self.store.agy_event(record['host_uuid'], record['generation'], 'native identity mismatch retracted',
+                {'reason': reason, 'native_session_id': native, 'stream': 'stdout',
+                 'bytes': len(raw), 'sha256': sha(raw), 'frames': frames, 'named_frames': named})
+            self.store.agy_put('execution', record['host_uuid'], record)
 
     def state(self, execution_id):
         sid = host_id(execution_id)

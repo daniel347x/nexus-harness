@@ -1797,6 +1797,14 @@ The successor restores hook transcript references, Workflowy invocation associat
 per-call delivery records. Accepted ranges and historical consuming invocations remain evidence, not
 new input or permission to inject again. A late response reconciles its original input receipt.
 
+The `session/new` response binds native conversation identity in frame order, before the RPC waiter
+resumes, so a same-chunk update cannot be mistaken for a foreign conversation. An update alone does
+not establish identity; once known, a different conversation still latches unknown. At reconstruction,
+only the exact old mismatch reason can be retracted: the complete retained stdout snapshot must name
+no foreign conversation, with no missing committed prefix or known retention loss. Missing, partial or
+unreadable evidence leaves the reason unchanged. Retraction journals the snapshot hash and frame counts;
+it replays no frame or input and changes no ownership, delivery or completion fact.
+
 Hooks and bound context calls wait before connecting across the host gap; a possibly written request
 is never retried. Missing replies, unwritten input and partial or uncertain insertion retain their actual
 qualification without replay. `health.antigravity_warm` reports this start's adopted, ended, legacy pipe
