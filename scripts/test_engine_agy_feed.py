@@ -534,8 +534,122 @@ def test_oc_meta_shows_three_backends_and_the_feed_decides_only_its_own_answers(
     assert oc_meta._silent({"claude": "ok", "antigravity": "silent since x: SeatError"})
 
 
-def test_result_boundary_matches_is_the_one_attribution_rule():
+def test_read_result_attribution_is_the_one_attribution_rule():
+    import oc_socket_wait
     text = note(("## Result", marker()))
-    assert oc_agy.result_boundary_matches(text, marker())
-    assert not oc_agy.result_boundary_matches(text, marker(OTHER))
-    assert not oc_agy.result_boundary_matches(note(), marker())
+    mark = oc_socket_wait.landed(text)
+    assert mark is not None
+    assert oc_agy.read_result_attribution(text, mark[1]) == {"execution_id": AGY, "message_uuid": MID}
+    other = note(("## Result", marker(OTHER)))
+    other_mark = oc_socket_wait.landed(other)
+    assert oc_agy.read_result_attribution(other, other_mark[1]) == {"execution_id": OTHER, "message_uuid": MID}
+    assert oc_socket_wait.landed(note()) is None
+
+
+def test_neon_conductor_registry_row_is_recognized_by_acting_conductor_acting_row_and_inbox_watch(monkeypatch, tmp_path):
+    """D2.2 regression: a Neon Conductor registry row (`execution: {backend: antigravity, id: agy-<uuid>}`) with
+    `role: worker`, `labels.standing_role: conductor` and `labels.result_required: 'false'` (never keyed on `kind`) is
+    recognised by `rules.acting_conductor`, `rules.acting_row` and `oc_inbox_agent.watch`, while legacy
+    `opencode_session_id: agy-...` stays rejected (Piece A [ap:2Y33HX])."""
+    from test_engine_seats import wired
+
+    row = {"number": 1, "state": "active", "execution": {"backend": "antigravity", "id": AGY2}}
+    root_note = (
+        "```yaml\nprogram_interface:\n  seal: null\n  sessions:\n    - number: 1\n      state: active\n"
+        f"      execution:\n        backend: antigravity\n        id: {AGY2}\n"
+        "policy:\n  profile: quick\nquick_state:\n  state: running\n```\n"
+    )
+    conductor_labels = {
+        "program": PROG, "program_core": "PROG01", "kind": "seat",
+        "standing_role": "conductor", "result_required": "false", "registry_n": 1,
+        "title": f"{PROG}-001 · Neon Conductor",
+    }
+
+    env = Agy()
+    env.records.roots[PROG] = {"name": f"{PROG} ⚡ QUICK · Neon Conductor demo #prog-root", "note": root_note,
+                               "id": "root-neon-cond", "registry": [row], "children": []}
+    env.host.take_input(AGY2, MID, LAUNCH, at=T0 - 29)
+    env.host.put(AGY2, role="worker", program=PROG, socket=None, labels=conductor_labels,
+                 created=T0 - 30, recency=T0 - 29, phase="running")
+    env.step(T0)
+
+    # Indexed and fresh ProgramView both recognise the Neon Conductor row via acting_conductor and acting_row
+    for view in (env.meta.program(PROG), env.meta.program(PROG, fresh=True)):
+        cond, why = rules.acting_conductor(view)
+        assert why == "" and cond == {"session": AGY2, "number": 1, "state": "busy"}
+        found_row, row_why = rules.acting_row(view, [row])
+        assert row_why == "" and found_row == row
+
+    # Antigravity outage → UNKNOWN, never 'no live session'
+    env.host.down = True
+    env.step(T0 + 5)
+    cond_down, why_down = rules.acting_conductor(env.meta.program(PROG))
+    assert cond_down is None and why_down.startswith("UNKNOWN:") and "antigravity" in why_down
+    row_down, row_why_down = rules.acting_row(env.meta.program(PROG), [row])
+    assert row_down is None and row_why_down.startswith("UNKNOWN:")
+    env.host.down = False
+    env.step(T0 + 10)
+
+    # Legacy opencode_session_id with agy- id is rejected (Piece A [ap:2Y33HX] contract)
+    legacy_row = {"number": 1, "state": "active", "opencode_session_id": AGY2}
+    legacy_env = Agy()
+    legacy_env.records.roots[PROG] = {"name": f"{PROG} ⚡ QUICK · legacy #prog-root", "note": root_note,
+                                      "id": "root-legacy", "registry": [legacy_row], "children": []}
+    legacy_env.host.put(AGY2, role="worker", program=PROG, socket=None, labels=conductor_labels,
+                        created=T0 - 30, recency=T0 - 29, phase="running")
+    legacy_env.step(T0)
+    assert rules.acting_conductor(legacy_env.meta.program(PROG))[0] is None
+    assert "no registry row is bound" in rules.acting_conductor(legacy_env.meta.program(PROG))[1]
+    assert rules.acting_row(legacy_env.meta.program(PROG), [legacy_row])[0] is None
+
+    # oc_inbox_agent.describe_target & watch recognise standing_role='conductor' (keeping role='worker'), NOT kind
+    _over(monkeypatch, env.host)
+    seats_inst, _ = wired()
+    monkeypatch.setattr(inbox, "seats", lambda: seats_inst)
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env.meta)
+
+    desc = inbox.describe_target(AGY2)
+    assert (desc["target"], desc["program"], desc["socket"], desc["conductor"], desc["why"]) == \
+        (AGY2, PROG, None, True, None)
+
+    # Negative guards: kind='conductor' WITHOUT standing_role is NOT a Conductor; R10 fork_source='conductor' is NOT
+    env.host.put(OTHER, role="worker", program=PROG, socket=SOCK,
+                 labels={"program": PROG, "kind": "conductor", "result_required": "false"}, phase="running")
+    assert inbox.describe_target(OTHER)["conductor"] is False
+    env.host.put(OTHER, role="worker", program=PROG, socket=SOCK,
+                 labels={"program": PROG, "standing_role": "conductor", "fork_source": "conductor"}, phase="running")
+    assert inbox.describe_target(OTHER)["conductor"] is False
+
+    # watch(agy-id) and watch([ap:PROG]) each register conductor=True on AGY2 (and reuse on the same store)
+    by_sid = inbox.watch(AGY2, now=T0 + 15, state_dir=tmp_path)
+    assert by_sid["registered"] is True and by_sid["already"] is False
+    assert (by_sid["watch"]["target"], by_sid["watch"]["program"], by_sid["watch"]["conductor"]) == (AGY2, PROG, True)
+
+    reused = inbox.watch(PROG, now=T0 + 16, state_dir=tmp_path)
+    assert reused["registered"] is True and reused["already"] is True and reused["watch"]["target"] == AGY2
+
+    seats_prog, _ = wired()
+    monkeypatch.setattr(inbox, "seats", lambda: seats_prog)
+    by_prog = inbox.watch(PROG, now=T0 + 16, state_dir=tmp_path)
+    assert by_prog["registered"] is True and by_prog["already"] is False
+    assert (by_prog["watch"]["key"], by_prog["watch"]["target"], by_prog["watch"]["program"],
+            by_prog["watch"]["conductor"]) == ("PROG01", AGY2, PROG, True)
+
+    # A watched Neon Conductor ending a turn cleanly (result_required='false', no worker socket) uses program records
+    # and last_words does not fail on one-shot socket collection
+    done_note = (
+        "```yaml\nprogram_interface:\n  seal: null\n  sessions:\n    - number: 1\n      state: active\n"
+        f"      execution:\n        backend: antigravity\n        id: {AGY2}\n"
+        f"policy:\n  profile: quick\nquick_state:\n  state: done\n  result: \"{SOCK}\"\n```\n"
+    )
+    W.register(env.store, key="PROG01", target=AGY2, program=PROG, conductor=True, now=T0)
+    env.records.roots[PROG]["note"] = done_note
+    env.socket("## Result\nAll done.\n", SOCK)
+    env.feeds["journal"].lines.append({"outcome": "accepted", "kind": "edit", "target": "root-neon-cond"})
+    env.host.put(AGY2, **SETTLED)
+    env.step(T0 + 20)
+    env.step(T0 + 55)   # past HANDOVER_GRACE (30 s): decides the Neon Conductor's turn end from program records
+    assert env.rings and (env.rings[-1]["kind"], env.rings[-1]["event"]) == ("result", "socket.landed")
+
+    code, out = inbox.last_words(AGY2)
+    assert code == 0 and f"{AGY2} done" in out and "result_required=false" not in out

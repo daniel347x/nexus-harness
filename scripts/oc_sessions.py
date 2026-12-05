@@ -1130,8 +1130,11 @@ def busy_count(states: dict[str, str]) -> str:
 
 
 def coverage_note(coverage: dict) -> str:
-    """Meta's coverage when a source is not ok (the snapshot then says what its answers rest on), else ''."""
-    off = {k: v for k, v in (coverage or {}).items() if str(v) != "ok"}
+    """Meta's coverage when a source is degraded or incomplete (the snapshot then says what its answers rest on),
+    else ''. A feed that is not offered (e.g. antigravity on a host or Meta without it) never warns; a real outage
+    (silent), staleness or incomplete backfill still does."""
+    off = {k: v for k, v in (coverage or {}).items()
+           if str(v) != "ok" and not str(v).startswith("not offered")}
     return "⚠️ Meta: " + " · ".join(f"{k} {v}" for k, v in off.items()) if off else ""
 
 

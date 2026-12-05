@@ -574,7 +574,7 @@ class Watches:
     #   id=engine-sb@_facts,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records (U04 waits, stop, Seal; quick_state, the card) and its Result socket's marks; a seat's own socket's marks. An agy- seat (Neon Piece 1) is checked as its own collection checks it (_native): its landing counts only on a done turn with required delivery complete and a newest Result or PARTIAL attributed to this execution and first input; else attention, and unreadable coverage or socket is doubt. What Meta cannot give is named in why (doubt rings).,
+    #   comment=The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records (U04 waits, stop, Seal; quick_state, the card) and its Result socket's marks (an agy- Conductor keeps its stored native facts for live-writer and pipe-closure rings without one-shot socket collection); a seat's own socket's marks. An agy- seat (Neon Piece 1) is checked as its own collection checks it (_native): its landing counts only on a done turn with required delivery complete and a newest Result or PARTIAL attributed to this execution and first input; else attention, and unreadable coverage or socket is doubt. What Meta cannot give is named in why (doubt rings).,
     # ]
     def _facts(self, w: dict, pending: dict | None = None) -> dict:
         """The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records
@@ -584,6 +584,8 @@ class Watches:
         facts = {"kind": None, "state": None, "result": None, "question": None, "landed": None, "heading": None,
                  "card": None, "why": []}
         if w.get("conductor") and w.get("program"):
+            if backend_of(w.get("target")) == "antigravity" and isinstance((pending or {}).get("native"), dict):
+                facts["native"] = dict(pending["native"])
             try:
                 records = self.meta.program(w["program"]).records
             except Exception as error:  # noqa: BLE001
@@ -631,7 +633,7 @@ class Watches:
 
     def _native(self, w: dict, facts: dict, pending: dict) -> None:
         """An Antigravity seat's turn end, checked as its own collection checks it (``oc_agy.collection``: one rule with
-        ``seat wait``, its attribution ``oc_agy.result_boundary_matches``) over the stored host facts Meta journalled
+        ``seat wait``, its attribution ``oc_agy.read_result_attribution``) over the stored host facts Meta journalled
         with the turn end and its socket's note read through Meta. Only a done turn's landing can count (``oc_agy.wait``
         collects only a done turn); with required delivery complete and the newest Result or PARTIAL attributed to this
         execution and first input it counts. Otherwise the landing never counts: no current Result, one not attributed

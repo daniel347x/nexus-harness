@@ -110,3 +110,43 @@ def test_a_named_program_is_shown_alone_with_no_unattributed_group(snapshot):
     meta = meta_indexed(roots=ROOTS, opencode=SESSIONS)
     progs, rest, _, _ = snapshot(meta, ["[ap:PROGAA]"])
     assert [p.handle for p in progs] == [P] and rest == []
+
+
+def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent(snapshot):
+    """D2.1 regression: 'not offered' never warns in coverage_note; a real antigravity outage ('silent') still must."""
+    from engine.meta import feeds as F
+
+    # Pure coverage_note checks across all 'not offered' reasons vs real outages
+    for reason in (
+        "not offered",
+        "not offered: no Antigravity adapter on this Meta",
+        "not offered: host predates antigravity_feed",
+        "not offered: this store's keeper predates the antigravity feed",
+    ):
+        assert S.coverage_note({"claude": "ok", "opencode": "ok", "antigravity": reason, "workflowy": "ok"}) == ""
+
+    silent = "silent since 2026-12-05 22:00 UTC: ConnectionError: host down"
+    assert S.coverage_note(
+        {"claude": "ok", "opencode": "ok", "antigravity": silent, "workflowy": "ok"}
+    ) == f"⚠️ Meta: antigravity {silent}"
+
+    # Real Meta + HostAntigravity + MemoryAntigravity end-to-end: predating host → no warning; host down → warns
+    meta_old = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    meta_old.feeds["antigravity"] = F.HostAntigravity(F.MemoryAntigravity(feed=False))
+    meta_old.step(T0 + 5)
+    _, _, _, cov_old = snapshot(meta_old)
+    assert cov_old["antigravity"].startswith("not offered:")
+    assert S.coverage_note(cov_old) == ""
+
+    meta_down = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    host = F.MemoryAntigravity(feed=True)
+    meta_down.feeds["antigravity"] = F.HostAntigravity(host)
+    meta_down.step(T0 + 5)
+    _, _, _, cov_ok = snapshot(meta_down)
+    assert cov_ok["antigravity"] == "ok" and S.coverage_note(cov_ok) == ""
+
+    host.down = True
+    meta_down.step(T0 + 10)
+    _, _, _, cov_down = snapshot(meta_down)
+    assert cov_down["antigravity"].startswith("silent since ")
+    assert S.coverage_note(cov_down).startswith("⚠️ Meta: antigravity silent since ")

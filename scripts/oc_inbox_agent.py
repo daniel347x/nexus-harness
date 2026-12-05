@@ -957,9 +957,12 @@ def describe_target(handle: str) -> dict:
 
 
 def _describe_agy(handle: str) -> dict:
-    """An agy- seat's own program and socket (Neon Piece 1, [ap:IA22MR] §3.3), read through Meta's Antigravity adapter:
-    the host's stored card by its exact id (``select``, never ``state``); never a Conductor. An id that is not exact,
-    or that the host does not hold, is watched as given with why; the host's failure is the caller's to name."""
+    """An agy- seat's own program, socket and Conductor role (Neon Piece 1, [ap:IA22MR] §3.3; Neon Conductor contract),
+    read through Meta's Antigravity adapter: the host's stored card by its exact id (``select``, never ``state``).
+    A Neon Conductor keeps ``role: worker`` and carries ``labels.standing_role == 'conductor'`` (never keyed on
+    ``labels.kind``, whose values are ``seat``/``helper``; a Conductor fork with ``fork_source == 'conductor'`` is not
+    a Conductor). An id that is not exact, or that the host does not hold, is watched as given with why; the host's
+    failure is the caller's to name."""
     import oc_agy
     from engine.meta.feeds import HostAntigravity
     from oc_stamp import ap_handle
@@ -972,8 +975,13 @@ def _describe_agy(handle: str) -> dict:
         return {"target": eid, "program": None, "conductor": False, "why": "the host holds no such Antigravity record"}
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     socket = card.get("socket")
-    return {"target": eid, "program": _ap(card.get("program") or labels.get("program")),
-            "socket": ap_handle(socket) or socket, "conductor": False, "why": None}
+    is_conductor = (
+        labels.get("fork_source") != "conductor"
+        and (card.get("role") == "conductor" or labels.get("standing_role") == "conductor")
+    )
+    return {"target": eid,
+            "program": _ap(card.get("program") or labels.get("program") or labels.get("program_core")),
+            "socket": ap_handle(socket) or socket, "conductor": is_conductor, "why": None}
 
 
 # @beacon[
@@ -1090,11 +1098,17 @@ def last_words(target: str) -> tuple[int, str]:
         return 5, f"(its last words could not be read: {' '.join(str(exc).split())[:120]})"
 
 
+def _result_not_required(card: dict) -> bool:
+    value = (card.get("labels") or {}).get("result_required")
+    return value is False or (isinstance(value, str) and value.strip().lower() == "false")
+
+
 def _agy_words(target: str) -> tuple[int, str]:
     """An agy- seat's last words without its transcript or a wait (Neon Piece 1): its stored card (Meta's Antigravity
-    adapter, select by exact id), then on a done turn its attributed socket Result (``oc_agy.collection``: this
-    execution's own Result or PARTIAL, never an older one) as its final text after `seat wait`'s divider; otherwise the
-    host's reasons, and the collection's, as attention lines (``   - …``) and no final text. → (exit code, output)."""
+    adapter, select by exact id), then on a done turn (unless ``labels.result_required`` is false, e.g. a Neon
+    Conductor) its attributed socket Result (``oc_agy.collection``: this execution's own Result or PARTIAL, never an
+    older one) as its final text after `seat wait`'s divider; otherwise the host's reasons, and the collection's, as
+    attention lines (``   - …``) and no final text. → (exit code, output)."""
     import oc_agy
     from engine.meta.feeds import HostAntigravity
     try:
@@ -1103,7 +1117,7 @@ def _agy_words(target: str) -> tuple[int, str]:
             return 1, f"(no Antigravity host record {target})"
         phase, reasons = str(card.get("phase") or "unknown"), [str(r) for r in card.get("reasons") or []]
         code = {"done": 0, "attention": 4, "starting": 2, "running": 2, "waiting": 2}.get(phase, 5)
-        if phase == "done":
+        if phase == "done" and not _result_not_required(card):
             code, said = oc_agy.collection(card)
             if code == 0:
                 return 0, f"{target} done · attributed Result\n{'─' * 40}\n{said}"
