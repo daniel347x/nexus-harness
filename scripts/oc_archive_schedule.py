@@ -138,7 +138,7 @@ def run_archive(apply):
 #   id=oc-archive-schedule@report_issues,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Read one apply receipt into needs-a-fix held-on-purpose and waiting-on-Dan sections using the shared notice classifier. Preserve every named hold failure size warning and catalog problem without treating Keep or paused programs as repairs. Ordinary quick age holds remain silent; the default flattened list keeps older callers compatible.,
+#   comment=Read one apply receipt into needs-a-fix held-on-purpose and waiting-on-Dan sections using the shared notice classifier. Preserve every named hold failure size warning and catalog problem without treating Keep, paused programs or keeps caused only by an unreachable session host (retries at the next run) as repairs. Ordinary quick age holds remain silent; the default flattened list keeps older callers compatible.,
 # ]
 def report_issues(report, *, grouped=False):
     """Classify the existing batch outcomes; grouped=True supplies the notice's three distinct sections."""
@@ -169,7 +169,12 @@ def report_issues(report, *, grouped=False):
                         line += "; no repair is requested"
                     groups[category].append(line)
             if outcome == "cut" and row["moved"] < row["planned"]:
-                issues.append(f"{name}: cut {row['moved']} of {row['planned']} planned subtrees; see the recheck log")
+                if alerts.host_unreachable(row):
+                    groups["held_on_purpose"].append(
+                        f"{name}: cut {row['moved']} of {row['planned']} planned subtrees "
+                        "(the rest kept while a host did not answer; retries at the next run)")
+                else:
+                    issues.append(f"{name}: cut {row['moved']} of {row['planned']} planned subtrees; see the recheck log")
             if outcome == "archived" and row.get("file") and not states.get("_error"):
                 file = re.split(r"[/\\]", row["file"])[-1]
                 if states.get(file) not in ("active", "dormant"):

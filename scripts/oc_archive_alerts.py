@@ -234,19 +234,42 @@ def surfaced(report):
 HINT = "This is a hint. It might not be correct."
 
 
+def host_unreachable(row):
+    """True when a keep or partial cut was caused only by an unreachable session host, never another fault."""
+    def only_host(text):
+        text = str(text)
+        return (text.startswith("live sessions unclear: ")
+                and any(s in text for s in ("host does not answer", "OpenCode sessions unreadable"))
+                and not any(s in text for s in ("resolves to no node", "nodes of the program")))
+
+    outcome, holds = row.get("outcome"), row.get("holds") or []
+    if outcome == "held" and holds and all(only_host(h) for h in holds):
+        return True
+    recheck = (outcome == "cut" and (row.get("moved") or 0) < (row.get("planned") or 0)) or (
+        outcome == "held" and holds == ["all planned frozen roots were kept by their recheck"])
+    if not recheck:
+        return False
+    kept = [line.rsplit(" — ", 1)[1] for line in (row.get("log") or "").splitlines()
+            if line.startswith("KEPT NOW (") and " — " in line]
+    expected = (row.get("planned") or 0) - (row.get("moved") or 0)
+    return bool(kept) and (expected <= 0 or len(kept) == expected) and all(only_host(k) for k in kept)
+
+
 # @beacon[
 #   id=oc-archive-alerts@notice_class,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix Keep and ordinary protection waits are held on purpose and a full program with known empty work days and no live work or release waits on Dan's word. Dan's pause (U03 2UPBBM §6.5, A4) is his own mark, never a question back to him: a quick seal held with hold_kind paused is silent like the age hold, and a full program's row carrying paused is held on purpose, never waiting on Dan (a fault in it still needs a fix). Unknown or mixed faulty evidence never becomes a deliberate hold.,
+#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix, Keep, ordinary protection waits, keeps caused only by an unreachable session host (retries at the next run) and a run whose sweep just froze pages are held on purpose, and a full program with known empty work days and no live work or release waits on Dan's word. Dan's pause (U03 2UPBBM §6.5, A4) is his own mark, never a question back to him: a quick seal held with hold_kind paused is silent like the age hold, and a full program's row carrying paused is held on purpose, never waiting on Dan (a fault in it still needs a fix). Unknown or mixed faulty evidence never becomes a deliberate hold.,
 # ]
 def notice_class(row, section="programs"):
     """needs_a_fix, held_on_purpose, waiting_on_dan, or None for the ordinary quick age or pause hold.
 
     Only structured facts from the plan establish inactivity. Old receipts without them remain unclassified faults,
-    not a guessed release request. Dan's pause is his own word, so a program it holds is never asked about again:
-    silent as a quick seal's hold, held on purpose as a full program (unless a fault needs a fix whatever the pause).
-    These labels neither authorize nor perform a release, seal, freeze or delete.
+    not a guessed release request. A keep caused only by an unreachable session host reads as retrying at the next
+    run (held_on_purpose), while standing_holds still escalates a large hold persisting past a day. Dan's pause is
+    his own word, so a program it holds is never asked about again: silent as a quick seal's hold, held on purpose as
+    a full program (unless a fault needs a fix whatever the pause). These labels neither authorize nor perform a
+    release, seal, freeze or delete.
     """
     outcome = row.get("outcome")
     if section == "quick_seals" and outcome == "held":
@@ -254,8 +277,10 @@ def notice_class(row, section="programs"):
             return None
         if row.get("hold_kind") == "keep" or str(row.get("why") or "").startswith("explicit Keep mark"):
             return "held_on_purpose"
-    if section != "programs" or hold_class(row):
+    if section != "programs":
         return "needs_a_fix"
+    if hold_class(row):
+        return "held_on_purpose" if host_unreachable(row) else "needs_a_fix"
     if outcome == "quick" or row.get("paused"):
         return "held_on_purpose"
     facts, wait = row.get("freeze_facts") or {}, row.get("waiting") or {}
@@ -269,7 +294,8 @@ def notice_class(row, section="programs"):
             and not any(s.get("live") for s in facts["live"])
             and not (facts.get("release") or {}).get("released")):
         return "waiting_on_dan"
-    if wait.get("roots") and by and by <= ordinary:
+    if (wait.get("roots") and by and by <= ordinary) or (
+            not (row.get("sweep") or {}).get("error") and (row.get("sweep") or {}).get("frozen")):
         return "held_on_purpose"
     return "needs_a_fix"
 
@@ -290,7 +316,7 @@ def still_large(row):
 #   id=oc-archive-alerts@program_issue,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Name every retained program with archived and remaining size and its cause. Held-on-purpose lines name ripe material under the 1 MiB cut line as well as protection waits. Only needs-a-fix lines carry repair hints; ordinary waits and programs waiting on Dan's word never request a repair or authorize a release. A program Dan has paused reads paused by Dan since …, its Release his choice, no seal offered; an unpaused one waiting on Dan offers leave it as it is, ⏸ Pause, Release or Seal, none inferred.,
+#   comment=Name every retained program with archived and remaining size and its cause. Held-on-purpose lines name ripe material under the 1 MiB cut line, keeps caused only by an unreachable host (retries at the next run), fresh sweep freezes and ordinary protection waits. Only needs-a-fix lines carry repair hints; ordinary waits and programs waiting on Dan's word never request a repair or authorize a release. A program Dan has paused reads paused by Dan since …, its Release his choice, no seal offered; an unpaused one waiting on Dan offers leave it as it is, ⏸ Pause, Release or Seal, none inferred.,
 # ]
 def program_issue(row, extra=""):
     """A named sized line; a repair hint only for a fault, never for a deliberate or inactive-program wait; never a
@@ -311,6 +337,9 @@ def program_issue(row, extra=""):
         hint = ("leave it as it is, or ask Dan whether to ⏸ Pause it, Release its already-frozen pages or Seal the "
                 "program; no pause, release or seal is inferred")
         return f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why} · Choice: {hint}"
+    if category == "held_on_purpose" and hold_class(row) and host_unreachable(row):
+        return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
+                "kept while a host did not answer · retries at the next run")
     if category == "held_on_purpose" and row.get("paused"):
         from program_cards import since_day
         pause = row["paused"] if isinstance(row["paused"], dict) else {}
@@ -320,8 +349,12 @@ def program_issue(row, extra=""):
         return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
                 f"{said} · Release of its already-frozen pages stays his choice · no seal is offered")
     if category == "held_on_purpose":
-        why = ("a quick program leaves whole when sealed, never by a cut" if row.get("outcome") == "quick" else
-               "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {})))
+        if row.get("outcome") == "quick":
+            why = "a quick program leaves whole when sealed, never by a cut"
+        elif not (row.get("waiting") or {}).get("by") and (row.get("sweep") or {}).get("frozen"):
+            why = f"sweep froze {row['sweep']['frozen']} pages this run; waiting out their window"
+        else:
+            why = "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {}))
         if row.get("outcome") == "nothing_to_cut" and 0 < (row.get("eligible") or 0) < MIB:
             why += f"; {mib(row['eligible'])} ripe, under the 1 MiB cut line"
         return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"

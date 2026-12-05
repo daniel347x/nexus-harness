@@ -469,13 +469,14 @@ def matches(rows, root_id, *, window):
 #   id=oc-freeze-sweep@gate,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=§7.3's gate for one match, or None when nothing holds it: already frozen, a control record, a pin inside it, a live or unclear session's socket at, inside or above it (CF-21 rev 5, oc_freeze.socket_overlap: the whole socket subtree in both directions; a sibling is not held), sessions or a socket that cannot be read, unreadable facts, no work day, or the rule's window.,
+#   comment=§7.3's gate for one match, or None when nothing holds it: already frozen, a control record, a pin inside it, a live or unclear session's socket at, inside or above it (CF-21 rev 5, oc_freeze.socket_overlap: the whole socket subtree in both directions; a sibling is not held), sessions or a socket that cannot be read, unreadable facts, no work day, or the rule's window. A confirmed standing release (§5.5: no work write after it and the journal after it read whole) satisfies the work-day wait for matches whose last write is at or before the release.,
 # ]
 def gate(match, *, rows, root_id, control, pinned, frozen, live, sockets, facts, zone, now=None):
     """§7.3's gate for one match, or None when nothing holds it: 'already frozen', 'control record', 'pin',
     'live socket' (the socket is the match or inside it), 'live socket (above it: …)' (the match lies beneath a live
-    or unclear socket, CF-21), the unclear readings, 'facts unreadable', 'no work day', or 'window k/n'. `sockets` is
-    oc_freeze.live_sockets: every live socket resolved to its node, whatever form it was recorded in."""
+    or unclear socket, CF-21), the unclear readings, 'facts unreadable', 'no work day', or 'window k/n'. A confirmed
+    standing release (§5.5) satisfies the work-day wait when the match's last write is at or before the release.
+    `sockets` is oc_freeze.live_sockets: every live socket resolved to its node, whatever form it was recorded in."""
     by_id = {row["id"]: row for row in rows}
     chain, current = [], match["row"].get("parent_id")
     while current in by_id and current not in chain:
@@ -505,10 +506,15 @@ def gate(match, *, rows, root_id, control, pinned, frozen, live, sockets, facts,
     if match["last"] is None:
         return "no work day (no record time)"
     days = oc_freeze.waited(match["last"], facts["work"]["days"], zone=zone, now=now)
-    if days == 0:
-        return "no work day"
     if days < match["needs"]:
-        return f"window {days}/{match['needs']} work days"
+        release, work = facts.get("release") or {}, facts["work"]
+        rel_at = oc_freeze._epoch(release.get("at")) if release.get("released") else None
+        if (rel_at is not None and match["last"] <= rel_at
+                and (work.get("last") is None or work["last"] <= rel_at)
+                and (work.get("last_unknown") or 0) <= rel_at and not work.get("untimed")
+                and not facts.get("problems")):
+            return None
+        return "no work day" if days == 0 else f"window {days}/{match['needs']} work days"
     return None
 
 
