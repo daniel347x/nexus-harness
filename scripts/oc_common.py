@@ -228,6 +228,9 @@ def resolve_session_id(handle: str, sessions: list[dict] | None = None, fuzzy: b
     """The ONE resolver for an OpenCode session id typed by a person or an agent → the session dict. See the rules
     above. Prints `↻ session id corrected: X → Y` when it fixes a near miss; raises SystemExit (with the closest
     sessions, or the server's address when it cannot be listed) when it cannot resolve."""
+    if str(handle or "").strip().strip("`'\"").startswith("agy-"):
+        raise SystemExit(f"❌ {handle} is an Antigravity host id, not an OpenCode session. Use seat info or seat wait "
+                         "on that exact id; this command does not fall through to another backend.")
     if sessions is None:
         try:
             sessions = oc_sessions()

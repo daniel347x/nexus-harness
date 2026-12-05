@@ -371,6 +371,19 @@ def spawn(argv, *, run_dir, cwd, env, lock_fd, timing=None):
             os.close(fd)
 
 
+async def spawn_pipes(argv, *, run_dir, cwd, env, lock_fd):
+    """The existing host's ordinary-pipe fallback, with the same cwd and owner lock.
+
+    Antigravity's bounded fresh-worker route uses this after its recorded FIFO
+    check: session/close acknowledged but did not end its O_RDWR FIFO frontend.
+    This lane deliberately promises no warm native adoption.
+    """
+    return await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True, pass_fds=(lock_fd,))
+
+
 # @beacon[
 #   id=opc@channels.attach,
 #   slice_labels=opc-basic,opc-claude-restart,

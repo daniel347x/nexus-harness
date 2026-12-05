@@ -2504,13 +2504,13 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open and reconstruct the exclusive Store, rows and exact ownership; attach the Catalog, metrics, front door, Reader, agenda (contract rev 1 §10) and the rows projection before reconstruction: inline installs the append projection, file mode (line R1) none. No record is held at open: the walk goes by index (walk_at_start: unsettled cards, what the agenda names, what another writer touched; a restage for a line A body or derivation bump too, under line E's settled stamp), else, during a first build, a restage whose start_settled changed or that nothing vouches for, or after an older writer, every record, each read by its key and kept nowhere (that whole walk notes the sids each card selection picks, cards_where's answer while no card does); tombstones and finished records (finished_at_start) are skipped and counted in startup, undecodable ones named; the start's retained heap is frozen once the start is done, in both rows modes (StartHeapFrozen, a serve part). Only the primary host routes live sign-in notices; injected login observations let disposable hosts prove recovery without real credentials.,
+    #   comment=Open the exclusive Store and attach existing Catalog, metrics, front door, Reader, agenda, rows and sync lifecycle before Claude reconstruction; attach fresh Antigravity ownership on the same socket and connection with dedicated tables outside every Claude walk. Claude startup retains its indexed settled-card skips, per-key reads, undecodable-row disclosure and frozen startup heap. Only the primary host routes live sign-in notices.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
-                 login_observer=None):
+                 login_observer=None, agy_launch_builder=None):
         import math
         from .accounts import observe_login
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
@@ -2581,6 +2581,12 @@ class Host:
         # Contract rev 1 §10's seams: what attached modules add to health and run with serve; each attach answers None
         # (nothing attached) or its module's object, attached before reconstruction so its record writes are seen.
         self.health_parts, self.serve_parts = [], []
+        # Same service and Store, deliberately separate ACP ownership and tables:
+        # Claude Catalog, account, collector and supervisor walks cannot see these records.
+        from .antigravity import Runtime as AntigravityRuntime
+        self.antigravity = AntigravityRuntime(self, builder=agy_launch_builder)
+        self.health_parts.append(self.antigravity.health)
+        self.serve_parts.append(self.antigravity)
         self.syncer = syncer.attach(self)  # line R2 (R2.2, R2.6): first, so a raised store_epoch precedes every other
         self.catalog = catalog.attach(self)
         self.metrics = metrics.attach(self)
@@ -2650,6 +2656,8 @@ class Host:
             self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
                 key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
                     'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
+        for record in self.store.agy_records('execution'):
+            self.reconstruct(record)
         self.startup['reconstruct_ms'] = round((time.monotonic() - reconstruct_at) * 1000, 3)
         self.startup['stream_ends_seeded'] = self.store.db.execute(
             'SELECT COALESCE(MAX(rowid), 0) FROM stream_ends').fetchone()[0] - stream_ends_before
@@ -3321,9 +3329,13 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation in one record batch: a channels record goes to adoption first (adopted or left uncertain with nothing else written); otherwise witness/UUID-lock ownership, proved-no-process launch_failed, stream ends, raw gaps, receipts and the one proved-loss classifier commit once or roll back together. Uncertain claims never replay or turn missing worked history into empty genesis; the caller marks a failure after rollback.,
+    #   comment=Route Antigravity records to their separate native owner without Claude recovery; Claude channels still go to adoption first, then witness and UUID-lock reconciliation, raw gaps, exact receipts and the existing proved-loss classifier commit together. No uncertain owner replays input or becomes an empty conversation.,
     # ]
     def reconstruct(self, record):
+        """Route native ownership explicitly; ACP never enters Claude adoption or recovery."""
+        if record.get('backend') == 'antigravity':
+            self.antigravity.reconstruct(record)
+            return
         if record.get('archived'):
             return
         syncer.rederive(self, record)  # line R2 (R2.13): after a group run that did not stop cleanly, its volatile keys
@@ -4918,12 +4930,17 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability: native controls, accounts and observations (watch coverage is the engine's, oc-engine.service). list, state, program_activity and the six questions answer from the Catalog's cards once every record has one (the old path until then, and while a batch is open); health merges every attached module's health_parts; send and steer carry their connection's one-shot reply to the Send's barrier (line R2, clarification 125(b)); under group sync receipt, session's last_receipt, permission_receipt and a pending control_receipt are answered only after the barrier covering what they report (clarifications 141, 143: syncer.unsynced_acceptance; they wait, never refuse); after SIGTERM only read-only verbs enter while admitted writers drain.,
+#   comment=Route one additive antigravity operation through the existing service and dedicated ACP owner before Claude dispatch; existing Catalog reads, native controls, accounts, observations and exact Send barriers retain their contracts. Health merges attached capabilities. After SIGTERM only read-only verbs enter while already admitted writers drain.,
     # ]
     async def dispatch(self, packet, reply=None):
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
+        if method == 'antigravity':
+            operation = params.get('operation')
+            if self.stopping and operation not in ('state', 'list', 'receipt', 'context'):
+                raise RuntimeError('host stopping; mutating work not admitted')
+            return await self.antigravity.dispatch(**params)
         if self.stopping and method not in {
                 'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
@@ -4934,7 +4951,7 @@ class Host:
             from .collection import NATIVE_PROOF
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
-                     'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
+                     'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
@@ -5353,7 +5370,7 @@ class Host:
     #   id=opc@Host.begin_shutdown,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=SIGTERM's single host-only cut: stop listening (with line B's door, the shared listening socket shut down first, so every new connect is refused at once whatever the door's state) and admitting mutations, pause channel readers and scheduling, then drain already queued writer frames. Never close native input, retire, interrupt or signal a session.,
+    #   comment=SIGTERM stops the existing listener and new mutations, pauses channel readers and scheduling, then drains admitted Claude and Antigravity writer frames. It never closes native input, retires, interrupts or signals a useful native session.,
     # ]
     def begin_shutdown(self):
         if self.stopping:
@@ -5368,7 +5385,7 @@ class Host:
             self.supervisor_task.cancel()
         for task in self.collection_tasks.values():
             task.cancel()
-        for session in self.sessions.values():
+        for session in (*self.sessions.values(), *self.antigravity.sessions.values()):
             if session.on_channels:
                 session.process.pause()
 
@@ -5376,14 +5393,19 @@ class Host:
     #   id=opc@Host.drain_and_exit,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Finish the single writers' admitted queues and asyncio pipe buffers for at most 30 seconds, journal exact stuck session IDs on a cut, then os._exit without subprocess-transport cleanup or any native action.,
+    #   comment=Finish both backends' single-writer admitted queues and pipe buffers under the existing host-departure budget, journal exact stuck owners on a cut, then os._exit without subprocess cleanup or a native action; this is not a worker turn deadline.,
     # ]
     async def drain_and_exit(self):
+        def owners():
+            return (*self.sessions.values(), *self.antigravity.sessions.values())
+
         async def drain():
             while any(session.writer_busy or not session.writes.empty() or channels.pending_write_bytes(session.process)
-                      for session in self.sessions.values()):
+                      for session in owners() if session.process is not None):
                 await asyncio.sleep(.01)  # host-exit observation only; never a native deadline
-            for session in list(self.sessions.values()):
+            for session in owners():
+                if session.process is None:
+                    continue
                 try:
                     await session.process.stdin.drain()
                 except (BrokenPipeError, ConnectionResetError):
@@ -5391,7 +5413,9 @@ class Host:
         try:
             await asyncio.wait_for(drain(), HOST_DRAIN_SECONDS)
         except asyncio.TimeoutError:
-            for session in list(self.sessions.values()):
+            for session in owners():
+                if session.process is None:
+                    continue
                 if session.writer_busy or not session.writes.empty() or channels.pending_write_bytes(session.process):
                     try:
                         session.event('host_write_drain_cut', {'seconds': HOST_DRAIN_SECONDS,

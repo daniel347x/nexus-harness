@@ -189,6 +189,16 @@ def claude(start: Start, **own) -> tuple[dict, dict]:
     return labels, record
 
 
+def antigravity(start: Start, **own) -> tuple[dict, dict]:
+    """Reuse the relationship vocabulary with only the native launch ABI's three record fields.
+
+    Native ownership stays in the host. The Conductor relationship is already a
+    label; it is not an extra parameter to the locked Antigravity launch method.
+    """
+    labels, record = claude(start, **own)
+    return labels, {key: record[key] for key in ("program", "socket", "parent")}
+
+
 # @beacon[
 #   id=engine-meta@metadata_of,
 #   slice_labels=opc-engine,

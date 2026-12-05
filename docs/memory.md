@@ -61,6 +61,7 @@ the context block and to the exact source message, using the source conversation
 identity; the block links to the message it summarizes.
 Explicitly labelled Manager coordination stays out of level 1 even when the
 transport stored it as a user message.
+Neon/agy (Antigravity) sessions are excluded from memory ingest at every level until the admission proof in [ap:YRGZ4T] passes: their tool results arrive as injected user-message data, and `l1_history.classify_turn` treats unrecognised user text as Dan's.
 
 The Manager's assistant messages are also searchable at level 3 as
 `assistant-turn`, author `manager`, one document per native History message.
