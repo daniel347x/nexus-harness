@@ -58,6 +58,7 @@ sys.path.insert(0, str(HERE))
 
 REPO = HERE.parent
 AGENT_DIR = REPO / "agents" / "agent"
+NATIVE_QUICK_WORKERS = REPO / "config" / "native-quick-workers.json"
 CONFIG_PATH = HERE / ".oc_config.json"          # the same file oc_common.load_config reads
 DEFAULT_SOCKET = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")   # = claude_headless.host.SOCKET_PATH
 SOCKET_ENV = "OC_CLAUDE_HOST_SOCKET"
@@ -238,17 +239,33 @@ def model_parts(spec: str | dict) -> dict:
 _announced: set = set()
 
 
+def native_quick_worker(agent: str | None) -> dict | None:
+    """A host-only quick alias, not an installed agent or provider route."""
+    if not agent or "/" in agent:
+        return None
+    definitions = json.loads(NATIVE_QUICK_WORKERS.read_text(encoding="utf-8"))
+    choice = definitions.get(agent)
+    return dict(choice) if choice is not None else None
+
+
+def is_agy_handle(handle: str | None) -> bool:
+    """Only an explicit agy- host handle; a bare native UUID is never guessed."""
+    return str(handle or "").strip().strip("`'\"").startswith("agy-")
+
+
 # @beacon[
 #   id=oc-backend@backend_for,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D1 routing: anthropic/* → Claude Code on Max, everything else (openrouter/anthropic included) → OpenCode; the global OC_CLAUDE_BACKEND / claude_backend switch is printed loudly and refuses Claude-only agent files.,
+#   comment=Route host-only native quick aliases first; preserve anthropic to Claude and all other provider routes to OpenCode with the existing loud Claude backend switch.,
 # ]
 def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, announce: bool = True,
                 stream=None) -> str:
-    """'claude' or 'opencode' for an agent name, a model ref string ('provider/model#variant') or a model ref dict.
+    """'antigravity', 'claude' or 'opencode' for a host alias, agent or provider/model reference.
     An agent file without a `model:` line cannot be routed (pass its model ref instead). The Claude settings (the
     switch) are read only for an anthropic/* route, so an OpenCode route never depends on them."""
+    if isinstance(agent_or_model, str) and (native := native_quick_worker(agent_or_model)):
+        return native["backend"]
     pinned = None
     if isinstance(agent_or_model, dict) or "/" in str(agent_or_model):
         provider = model_parts(agent_or_model)["provider"]

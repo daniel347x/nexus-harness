@@ -65,11 +65,14 @@ class TurnEnd:
 #   id=seat-turn@turn_end,
 #   slice_labels=opc-engine,opc-claude-seats,
 #   kind=ast,
-#   comment=The one answer to "how did this session's turn end?", both backends (R10 AFOLBN): → TurnEnd(phase running · waiting · done · attention · recovering · gone · unknown (+ Claude's starting), error None or {category, text} from the backend's own flag (OpenCode's message or idle-marker error, Claude's is_error / terminal_error with the host's category; interrupted kept visible), reasons, evidence). An error is always attention; a backend that cannot be read is unknown, never done. Dispatches by the id to oc_seat._turn_end or oc_claude._turn_end; a caller holding a Claude record or receipt passes it (nothing read twice).,
+#   comment=The shared turn-end dispatch preserves existing backend error semantics and routes explicit Antigravity host ids to its own phase projection. Unreadable native evidence is unknown never done; held records can be passed without another read.,
 # ]
 def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None) -> TurnEnd:
     """How ``session_id``'s newest turn ended (see the module's docstring for the shape and what may be passed)."""
     import oc_backend
+    if oc_backend.is_agy_handle(session_id):
+        import oc_agy
+        return oc_agy._turn_end(session_id, host=host, record=record, receipt=receipt)
     if oc_backend.is_claude_handle(session_id):
         import oc_claude
         return oc_claude._turn_end(session_id, host=host, record=record, receipt=receipt)
