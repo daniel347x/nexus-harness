@@ -118,6 +118,74 @@ def test_no_open_seat_and_unreadable_ladders_are_said_plainly(agents):
     assert "is unreadable" in out[1]
 
 
+# ---------------------------------------------------------------------------------------------- the program's closures
+# [ap:9DRRZU]: the warning never recommends a family closed for the program, and names the seat's own closed family.
+
+def closure(*families, where="ConductorState [ap:ST]"):
+    return sp.Closure({family: [where] for family in families})
+
+
+def test_next_open_skips_a_family_closed_for_the_program(agents):
+    bands = {**OPEN, "chatgpt": "hot"}
+    pick = sp.next_open("implementers", LADDERS, bands, FAMILIES, short_family="chatgpt", agents=agents,
+                        closed={"claude"})
+    assert pick[0] == "glm53sub-max"
+    assert sp.next_open("implementers", LADDERS, bands, FAMILIES, short_family="chatgpt", agents=agents,
+                        closed={"claude", "glm", "grok"}) is None
+
+
+def test_a_hot_worker_names_the_next_rung_that_is_not_closed_or_says_none_was_found(agents):
+    seat, bands = [("implementers", "worker", SOL_FAST)], {**OPEN, "chatgpt": "hot"}
+    out = sp.posture_lines(seat, bands=bands, at="20:10 UTC", ladders=LADDERS, families=FAMILIES, agents=agents,
+                           closure=closure("claude"))
+    assert "reads HOT" in out[1] and "is glm53sub-max (--agent quick-glm53sub-max)" in out[1]
+    assert "opus55" not in out[1]
+    out = sp.posture_lines(seat, bands=bands, at="20:10 UTC", ladders=LADDERS, families=FAMILIES, agents=agents,
+                           closure=closure("claude", "glm", "grok"))
+    assert ("no open seat found on the implementers ladder [ap:UM3CSW] (closed for this program: claude, glm, grok)"
+            in out[1])
+
+
+def test_the_incident_go_and_neon_closed_never_names_quick_neon_xhigh(agents):
+    """[ap:DP6Z2M] item 3: a Go worker read WALL, and its warning named quick-neon-xhigh during Dan's Neon hold."""
+    families = sp.call_families()
+    ladders = {"implementers": {"preferred": ["sol61-xhigh"],
+                                "acceptable": ["opus55-xhigh", "neon-xhigh", "glm53sub-max"]}}
+    bands = {**OPEN, "go": "wall", "claude": "hot", "chatgpt": "hot", "neon": None}
+    seat = [("implementers", "worker", "opencode-go/deepseek-v4.1-flash#max")]
+    unbound = sp.posture_lines(seat, bands=bands, at="14:58 UTC", ladders=ladders, families=families, agents=agents)
+    assert "is neon-xhigh (--agent quick-neon-xhigh)" in unbound[1]          # the hazard, given no closures
+    out = sp.posture_lines(seat, bands=bands, at="14:58 UTC", ladders=ladders, families=families, agents=agents,
+                           closure=closure("go", "neon"))
+    assert "neon" not in " ".join(out)
+    assert out[1].startswith("⚠️🎛️ the worker's subscription family go is CLOSED for this program "
+                             "(ConductorState [ap:ST]) and reads WALL: ")
+    assert "is glm53sub-max (--agent quick-glm53sub-max)" in out[1]
+
+
+@pytest.mark.parametrize("band", ["cold", "on line", "hot", None])
+def test_a_closed_seat_family_is_named_with_where_it_was_read_whatever_its_band(agents, band):
+    out = sp.posture_lines([("implementers", "worker", OPUS)], bands={**OPEN, "claude": band}, at="20:10 UTC",
+                           ladders=LADDERS, families=FAMILIES, agents=agents,
+                           closure=closure("claude", where="the allocator's look"))
+    assert len(out) == 2
+    assert out[1].startswith("⚠️🎛️ the worker's subscription family claude is CLOSED for this program "
+                             "(the allocator's look)")
+    assert ("and reads HOT" in out[1]) == (band == "hot")
+    assert "the next open seat on the implementers ladder [ap:UM3CSW] is sol61-xhigh (--agent quick-sol61-xhigh)" in out[1]
+    assert "Starting as asked" in out[1]
+
+
+def test_an_unreadable_posture_still_names_a_closed_seat_family(agents, monkeypatch):
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    monkeypatch.setattr(sp, "read_bands", lambda: (None, None, "no reading within 25 s"))
+    out = sp.posture_lines([("implementers", "worker", OPUS)], ladders=LADDERS, families=FAMILIES, agents=agents,
+                           closure=closure("claude"))
+    assert out[0].startswith("🎛️ posture unreadable (no reading within 25 s)") and len(out) == 2
+    assert out[1].startswith("⚠️🎛️ the worker's subscription family claude is CLOSED for this program "
+                             "(ConductorState [ap:ST]): the next open seat on the implementers ladder")
+
+
 def test_an_unmetered_or_unknown_family_never_warns(agents):
     out = lines([("implementers", "worker", "opencode-go/deepseek-v4.1-flash#max"),
                  ("implementers", "helper", "mystery/model")], agents, bands=OPEN)
