@@ -1544,7 +1544,9 @@ Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]
 same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
 program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
 a cursor), from three feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the NEXUS write
-journal) into an index in the store that `oc.sh meta rebuild` can drop. A source it cannot read is `UNKNOWN` in the
+journal) into an index in the store that `oc.sh meta rebuild` can drop. Durable record kinds live separately in
+`engine.meta.records` (`meta.records`, independent of the index); rebuilding the index never drops kinds or retype
+history. A source it cannot read is `UNKNOWN` in the
 answer's coverage, never idle or gone. **The Switchboard** (`scripts/engine/switchboard/`) acts on what Program Core
 records: watches, commitments, the death and hang signals, and the rules in `config/switchboard_rules.toml`.
 
@@ -1554,6 +1556,23 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   `backfill [--dry-run]`; `export "[ap:P]"` (rewrites that program's diary and shape); `compare ‹reader› ‹handle›`.
   Every verb takes `--json`. Exit 0 known · 3 a source silent · 4 not found. A count it can read only in part says
   `at least N, unread: ‹backends›`, never 0.
+- **Record kinds** (typed-state contract [ap:K8CN9Y]): `kind "[ap:X]"` reads one stored row; `kinds ["[ap:P]"]
+  [--unknown]` lists stored rows by AP. These are artifact kinds, not the program's `quick|full` mode or its current
+  state. The list is `config/record_kinds.toml`: nineteen program kinds in seven families, `page` and `unknown`, with
+  the Docket's disjoint entry vocabulary alongside. `retype "[ap:X]" KIND --by WHO --why-file F` intentionally changes
+  a kind and appends its actor, old kind, new kind and reason in one transaction; `--by-file` and `--why` are twins,
+  and `-` reads stdin. `backfill-kinds [--snapshot PATH] [--archives DIR] [--dry-run]` judges absent APs once from the
+  daemon's nodes snapshot and the export archives, using tag, exact title, typed note facts, then position; it never
+  re-judges stored rows, including `unknown`. Dry runs open the engine store read-only and create no tables. The
+  Python API is `engine.meta.records.record(store, ap)`, `records(store, program=None, kind=None)`,
+  `unknown(store, program=None)`, `retype(store, ap, kind, by, why)` and
+  `backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False)`. The hourly caller uses
+  `read_snapshot(snapshot=None) -> (path, nodes)` once, then passes that same nodes list as `snapshot` with
+  `archives=False, source="inferred"` over the same live corpus, pages outside programs included. A snapshot path
+  still works, and the default still reads the daemon's manifest. Reads return no
+  stored answer when the Overlay is missing or unreadable, so a caller retains its own Workflowy reading. Nothing
+  writes kinds into Workflowy. `anchor_ids` supplies the shared leading-only, case-insensitive AP reader and its
+  0/1/N carrier lookup; copied names never select an arbitrary UUID.
 - **Waits, milestones and stop** (U04, spec [ap:06TT8A]): beside its unchanged `status`, a program's `records` carry
   `waits` and `milestones` (each `{items, coverage, revision, read_at}`, coverage `ok`, `stale`, `unknown` or
   `conflict`) and `stop`, its halt episode from the card record ([program cards](program-cards.md)). `program` prints

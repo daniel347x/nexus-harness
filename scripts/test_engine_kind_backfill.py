@@ -118,6 +118,17 @@ def test_archives_can_be_disabled_and_source_is_provenance_only(corpus):
         assert records.record(store, "archived") is None
 
 
+def test_preloaded_snapshot_is_shared_without_another_disk_read(corpus, monkeypatch):
+    snapshot, _ = corpus
+    path, nodes = records.read_snapshot(snapshot)
+    assert path == snapshot and len(nodes) == 8
+    monkeypatch.setattr(records, "read_snapshot", lambda *a: pytest.fail("reread the shared snapshot"))
+    with Store.memory() as store:
+        result = records.backfill_kinds(store, snapshot=nodes, archives=False, source="inferred")
+        assert result["inserted"] == 6
+        assert records.record(store, "socket")["source"] == "inferred"
+
+
 def test_cut_ledger_recovers_program_without_a_title_guess(corpus, monkeypatch):
     import oc_archive_cut
     snapshot, archives = corpus

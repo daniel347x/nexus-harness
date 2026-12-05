@@ -160,6 +160,26 @@ def _read_export(path):
     return data.get("archive") or {}, rows
 
 
+# @beacon[
+#   id=engine-meta-records@read_snapshot,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Read the explicit or daemon manifest-named nodes snapshot once without a daemon call or a source write; return its path and nodes so hourly typing and carrier reconciliation share the same observation.,
+# ]
+def read_snapshot(snapshot=None) -> tuple[Path, list]:
+    """Return ``(path, nodes)`` using the existing runtime and manifest lookup."""
+    if snapshot is None:
+        from oc_archive import runtime_path
+        from oc_backup import _nodes_snapshot
+        runtime = runtime_path()
+        snapshot, why = _nodes_snapshot(runtime) if runtime else (None, "no daemon runtime found")
+        if snapshot is None:
+            raise FileNotFoundError(str(why))
+    path = Path(snapshot)
+    _, nodes = _read_export(path)
+    return path, nodes
+
+
 def _ancestors(row, nodes):
     """Walk real parent links nearest first, without a depth cap or a cycle loop."""
     seen = {row["id"]}
@@ -229,7 +249,7 @@ def _epoch(value):
 #   id=engine-meta-records@backfill_kinds,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Type only absent APs once from the daemon snapshot and export archives using the shared classifier and cut ledger provenance; report every ambiguous carrier and tag disagreement and make no schema or write call on a dry run.,
+#   comment=Type absent APs once from a snapshot path or already-read nodes and optional export archives using the shared classifier and cut ledger provenance; source is provenance only and a dry run makes no schema or write call.,
 # ]
 def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False) -> dict:
     """One corpus pass, with a complete report and no source mutations.
@@ -244,18 +264,12 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
               "live": {}, "counts": {}, "families": {}, "rules": {}, "planned": 0, "inserted": 0, "skipped": 0,
               "duplicates": [], "unknowns": [], "tag_findings": [], "outside_evidence": {"total": 0, "recovered": 0,
               "without_program": 0}, "errors": []}
-    if snapshot is None:
-        from oc_archive import runtime_path
-        from oc_backup import _nodes_snapshot
-        runtime = runtime_path()
-        snapshot, why = _nodes_snapshot(runtime) if runtime else (None, "no daemon runtime found")
-        if snapshot is None:
-            report["errors"].append(str(why))
-            return {**report, "elapsed_seconds": time.monotonic() - started}
-    snapshot = Path(snapshot)
-    report["snapshot"] = str(snapshot)
     try:
-        _, live = _read_export(snapshot)
+        if isinstance(snapshot, list):
+            live = snapshot
+        else:
+            path, live = read_snapshot(snapshot)
+            report["snapshot"] = str(path)
     except (OSError, ValueError) as error:
         report["errors"].append(str(error))
         return {**report, "elapsed_seconds": time.monotonic() - started}
