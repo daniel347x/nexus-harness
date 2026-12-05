@@ -85,9 +85,10 @@ def call_facts(model, effort, per_turn, api_error=False):
 
 
 class ReaderError(Exception):
-    def __init__(self, code, status, message):
+    def __init__(self, code, status, message, *, error=None):
         super().__init__(message)
         self.code, self.status = code, status
+        self.error = error
 
 
 def digest(data):

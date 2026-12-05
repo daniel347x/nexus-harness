@@ -374,10 +374,12 @@ def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_
         record = result.get('record') if isinstance(result, dict) else None
         warnings = result.get('warnings') if isinstance(result, dict) else []
     except ReaderError as error:
-        if 'transition in progress' in str(error):
+        from claude_headless.errors import EXECUTION_EXISTS, TRANSITION_IN_PROGRESS, error_code
+        code = error_code(error)
+        if code == TRANSITION_IN_PROGRESS:
             sleep(HOST_TRANSITION_PAUSE_SECONDS)  # the live host's launch gate, shut for a recorded transition
             return None
-        if 'already registered' not in str(error):
+        if code != EXECUTION_EXISTS:
             raise
         # The same browser request reached the host before (lost reply or double click):
         # answer with that first launch, never a second conversation.

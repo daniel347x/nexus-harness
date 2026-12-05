@@ -399,10 +399,11 @@ class HostClaude:
 
     def session(self, sid: str) -> dict | None:
         from claude_headless.client import ask_session
+        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
         try:
             answer = ask_session(self._host(), sid, fields="card")
         except Exception as error:  # noqa: BLE001
-            if "unknown" in str(error).lower():
+            if error_code(error) == EXECUTION_NOT_FOUND:
                 return None
             raise
         return answer.get("row") if isinstance(answer, dict) and "row" in answer else answer

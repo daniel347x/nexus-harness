@@ -77,6 +77,7 @@ def test_rows_changed_since_and_wait(tmp_path):
         refusal = json.loads(exchange(sock, {'method': 'rows_changed',
                                              'params': {'execution_id': eid, 'since': 1, 'since_changed': 2}}))
         assert refusal == {'ok': False, 'error': 'QuestionRefused',
-                           'message': 'since and since_changed name the same stamp: give one'}
+                           'message': 'since and since_changed name the same stamp: give one',
+                           'code': 'question_refused'}
     finally:
         stop_host(sock)

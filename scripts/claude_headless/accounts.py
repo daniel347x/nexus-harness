@@ -422,7 +422,9 @@ def resolve_account(label, *, for_launch=False):
                     'epoch': _read(selector_path()).get('epoch', 0), 'email': status['email']}
     if unreadable:
         raise ValueError(f'Claude account {label} sign-in is unknown; check claude_accounts status')
-    raise ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status')
+    from .errors import NATIVE_LOGIN_MISSING, coded
+    raise coded(ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status'),
+                NATIVE_LOGIN_MISSING)
 
 
 # @beacon[
@@ -733,7 +735,9 @@ def transition_lock(*, root=None, shared=False):
         try:
             fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError('Claude account/host transition in progress; retry after it settles') from None
+            from .errors import TRANSITION_IN_PROGRESS, coded
+            raise coded(RuntimeError('Claude account/host transition in progress; retry after it settles'),
+                        TRANSITION_IN_PROGRESS) from None
         yield
     finally:
         os.close(fd)

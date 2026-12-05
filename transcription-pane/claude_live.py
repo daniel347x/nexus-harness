@@ -46,6 +46,8 @@ from claude_headless.host import list_program, list_recency  # noqa: E402
 from claude_headless.catalog.rules import (in_window as host_in_window, is_kept as host_is_kept,
                                           LIST_WINDOW_DAYS)  # noqa: E402
 from claude_headless.client import HostNotSent, connect_host_socket, list_all  # noqa: E402
+from claude_headless.errors import (INVALID_LIST_CURSOR, OPERATION_FAILED, READER_UNAVAILABLE, UNKNOWN_METHOD,  # noqa: E402
+                                    decode_error, error_code, error_dict)
 from oc_backend import seat_busy  # noqa: E402
 from universe import UniverseEvidence, session_key  # noqa: E402
 
@@ -1010,19 +1012,26 @@ class PaneHostClient:
             if size > 64 * 1024 * 1024:
                 raise ReaderError(413, 'response-limit', 'host IPC response exceeds transport limit')
             reply = json.loads(exact(size))
-            if not reply.get('ok'):
-                message = str(reply.get('message', 'host read refused'))
-                if reply.get('error') == 'ReaderUnavailable':
+            if not isinstance(reply, dict) or type(reply.get('ok')) is not bool:
+                raise ReaderError(502, 'read-failure', 'invalid host envelope')
+            if not reply['ok']:
+                decoded = decode_error(reply)
+                if decoded is None:
+                    raise ReaderError(502, 'read-failure', 'invalid host error envelope')
+                err_obj, legacy_type = decoded
+                message = err_obj['message'] or 'host read refused'
+                if err_obj['code'] == READER_UNAVAILABLE:
                     # The host is up but its Reader is gone or full, and nothing ran (contract §6): the
                     # gap a failed connect is (ClaudeFacade._call). Required callers wait it out in
                     # _through_gap and run again receipt first; observers report it unavailable.
                     raise HostGap(502, 'read-failure',
-                                  f'Claude host reader not answering; the host answered in {(time.monotonic() - started) * 1000:.0f} ms'
-                                  ) from RuntimeError('ReaderUnavailable: ' + message)
-                if reply.get('error') in ('ValueError', 'RuntimeError'):
-                    raise ReaderError(409, 'refused', message)
-                status = 'gap' if 'cursor' in message or 'gap' in message else 'read-failure'
-                raise ReaderError(409 if status == 'gap' else 502, status, message)
+                                  f'Claude host reader not answering; the host answered in {(time.monotonic() - started) * 1000:.0f} ms',
+                                  error=err_obj) from RuntimeError('ReaderUnavailable: ' + message)
+                if (legacy_type in ('ValueError', 'RuntimeError', 'QuestionRefused', 'SendBusy', 'LaunchRefused')
+                        or (legacy_type is None and err_obj['code'] != OPERATION_FAILED)):
+                    raise ReaderError(409, 'refused', message, error=err_obj)
+                status = 'gap' if err_obj['code'] == INVALID_LIST_CURSOR or 'cursor' in message or 'gap' in message else 'read-failure'
+                raise ReaderError(409 if status == 'gap' else 502, status, message, error=err_obj)
             return reply['result']
 
 
@@ -3776,7 +3785,7 @@ class ClaudeFacade:
         except HostNotSent as error:
             raise HostGap(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
         except (RuntimeError, ValueError) as error:
-            raise ReaderError(409, 'refused', str(error)) from error
+            raise ReaderError(409, 'refused', str(error), error=error_dict(error)) from error
         except (OSError, AttributeError) as error:
             raise ReaderError(502, 'uncertain', 'host reply unavailable; query the same receipt, never resend') from error
 
@@ -3869,7 +3878,7 @@ class ClaudeFacade:
                     value = self._command(method, execution_id=executionId, generation=generation,
                         mid=mid, original=fields['original'], submitted=fields['submitted'])
                 except ReaderError as error:
-                    if method == 'steer' and 'unknown method' in str(error):
+                    if method == 'steer' and error_code(error) == UNKNOWN_METHOD:
                         raise ReaderError(409, 'refused', 'this Claude host predates Send while the Manager '
                             'is busy (its guarded restart enables it); nothing was sent') from error
                     raise
@@ -3979,7 +3988,7 @@ class ClaudeFacade:
         except HostNotSent as error:
             raise HostGap(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
         except (RuntimeError, ValueError) as error:
-            raise ReaderError(409, 'refused', str(error)) from error
+            raise ReaderError(409, 'refused', str(error), error=error_dict(error)) from error
         except (OSError, AttributeError) as error:
             # A lost reconnect reply is not an uncertain Send: reconnect is idempotent.
             raise ReaderError(502, 'reply-lost',

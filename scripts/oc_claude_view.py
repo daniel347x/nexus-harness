@@ -194,8 +194,9 @@ def fault_rows(call) -> list[dict]:
     try:
         return pages(ask_inventory, asking, "fault", fields="summary")
     except QuestionRefused as refusal:
-        if any("QuestionRefused: " in str(error) for error in answers):
-            raise HostError(f"inventory by fault refused by the host: {refusal}") from refusal
+        from claude_headless.errors import QUESTION_REFUSED, error_code
+        if any(error_code(error) == QUESTION_REFUSED for error in answers):
+            raise HostError(f"inventory by fault refused by the host: {refusal}", code=QUESTION_REFUSED) from refusal
         return []
 
 

@@ -3683,7 +3683,8 @@ def _restore_claude(original, sources, host, item):
     try:
         state = host.call('state', execution_id=manifest['id'], wait=True)
     except Exception as error:
-        if 'unknown exact execution ID' not in str(error):
+        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
+        if error_code(error) != EXECUTION_NOT_FOUND or getattr(error, 'lost', False):
             raise
         state = None
     if state and state.get('archived') and state.get('forget_pending'):
@@ -3970,7 +3971,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                         try:
                             answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
                         except Exception as error:
-                            if 'unknown method' not in str(error).lower():
+                            from claude_headless.errors import UNKNOWN_METHOD, error_code
+                            if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):
                                 raise
                             plan['host']['forget'] = False
                             result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
@@ -4154,7 +4156,8 @@ def junk():
         try:
             admission = host.call('forget', empty_sid=True, wait=True)
         except SeatError as error:
-            if 'unknown method' not in str(error) or error.lost:
+            from claude_headless.errors import UNKNOWN_METHOD
+            if error.code != UNKNOWN_METHOD or error.lost:
                 raise
             print(needs_restart, flush=True)
             return 1

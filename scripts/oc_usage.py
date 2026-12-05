@@ -1106,7 +1106,8 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
     try:
         account = oc_backend.selected_account() if label is None else oc_backend.account_for_label(label)
     except oc_backend.SeatError as e:
-        if 'no enrolled native Max login currently holds' in str(e):
+        from claude_headless.errors import NATIVE_LOGIN_MISSING
+        if e.code == NATIVE_LOGIN_MISSING:
             reading = {'ok': False, 'needs_login': True, 'local_auth_error': True,
                        'error': f'Claude account {label} needs login: no usable enrolled native login'}
         else:

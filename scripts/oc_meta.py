@@ -642,7 +642,8 @@ def _old_quiescence(rows, program) -> tuple[bool, list[str], set]:
         try:
             st = oc_claude.status(cid)
         except Exception as e:  # noqa: BLE001
-            if not ("no Claude session" in str(e) or "unknown exact execution ID" in str(e)):
+            from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
+            if error_code(e) != EXECUTION_NOT_FOUND or getattr(e, "lost", False):
                 blockers.append(f"{cid}: the Claude host cannot say whether it is idle — not sealing blind")
             continue
         if st["busy"]:

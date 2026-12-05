@@ -25,6 +25,14 @@ _attached = None  # the Catalog attached to this process's core (one core per pr
 class QuestionRefused(ValueError):
     """§4's refusal: a parameter not listed, a missing required one, two keys where one is asked for, or a question
     no index answers (never scanned). A ValueError, so the wire answers it as one."""
+    code = 'question_refused'
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        from ..errors import QUESTION_REFUSED, error_object
+        self.code = QUESTION_REFUSED
+        self.extra = {}
+        self.error = error_object(QUESTION_REFUSED, str(self))
 
 
 # For the core -----------------------------------------------------------------------------------------------------

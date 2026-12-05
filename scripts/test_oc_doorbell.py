@@ -51,7 +51,8 @@ def test_a_claude_manager_is_told_by_its_host_record_and_everyone_else_is_not():
         assert D.identify_caller("x", env, runtime="claude", claude_state=lambda e: {"role": role}) == (None, None)
 
     def unknown(e):
-        raise RuntimeError("❌ Claude host state: ValueError: unknown exact execution ID")
+        from claude_headless.errors import EXECUTION_NOT_FOUND, coded
+        raise coded(RuntimeError("❌ Claude host state: ValueError: unknown exact execution ID"), EXECUTION_NOT_FOUND)
     assert D.identify_caller("x", env, runtime="claude", claude_state=unknown) == (None, None)
 
     def down(e):

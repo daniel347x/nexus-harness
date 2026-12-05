@@ -55,8 +55,10 @@ def test_junk_old_host_needs_only_its_manager_restart_line(monkeypatch, capsys):
 
 
 def test_junk_unknown_method_race_has_the_same_restart_line(monkeypatch, capsys):
+    from claude_headless.errors import UNKNOWN_METHOD
     from oc_backend import SeatError
-    calls = junk_host(monkeypatch, {'implemented': ['forget']}, error=SeatError('ValueError: unknown method'))
+    calls = junk_host(monkeypatch, {'implemented': ['forget']},
+                      error=SeatError('ValueError: unknown method', code=UNKNOWN_METHOD))
     assert h.main(['junk']) == 1
     assert calls == [('health', {}), ('forget', {'empty_sid': True})]
     assert len(capsys.readouterr().out.splitlines()) == 1

@@ -64,7 +64,8 @@ def read_session(session: str, *, resumable: bool = False) -> SessionReading:
             host = connect(require_seats=False, wait=False)
             record = host.call("state", execution_id=session, wait=False)
         except Exception as exc:  # noqa: BLE001 — a failed observation is not a missing session
-            if "unknown exact execution ID" in str(exc):
+            from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
+            if error_code(exc) == EXECUTION_NOT_FOUND and not getattr(exc, "lost", False):
                 return SessionReading(False, "its Claude session is gone")
             return SessionReading(None, f"host unreadable ({one_line(exc)})")
         if not isinstance(record, dict):

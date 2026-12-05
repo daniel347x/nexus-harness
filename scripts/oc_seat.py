@@ -4286,7 +4286,8 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
                 claims[f"attempt:{attempt}"] = {"state": "allocated", "id": eid, "candidate": candidate}
                 save()
                 raise
-            if "cannot be forked now" in str(e):   # the in-lock race an input won between the checks and the lock
+            from claude_headless.errors import FORK_UNAVAILABLE
+            if e.code == FORK_UNAVAILABLE and not e.lost:   # the in-lock race an input won between the checks and the lock
                 raise returns_door.Pending(f"{me} cannot be forked now ({_first_line(e)}); the base's turn must "
                                            "settle first") from None
             if not started and "Nothing started" not in str(e):

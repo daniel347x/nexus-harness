@@ -174,7 +174,8 @@ class ListHost:
             for r in self.records:
                 if "cc-" + r["native_uuid"] == params["execution_id"]:
                     return r
-            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID")
+            from claude_headless.errors import EXECUTION_NOT_FOUND
+            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID", code=EXECUTION_NOT_FOUND)
         raise AssertionError(method)
 
 
@@ -493,16 +494,22 @@ def test_connect_reports_absent_old_and_unknown_hosts_loudly(tmp_path):
 
 
 def test_host_errors_keep_their_message_and_mark_lost_replies(tmp_path):
-    from claude_headless.client import HostError
+    from claude_headless.client import HostError, HostReplyLost
     host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostError("RuntimeError: busy: x")))
     with pytest.raises(SeatError) as e:
         host.call("send")
     assert "busy: x" in str(e.value) and not e.value.lost
+    # A plain HostError whose message contains "IPC response lost" is not transport loss; only transport types are.
     host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostError(
         "IPC response lost: query exact receipt; NEVER repeat uncertain Send")))
     with pytest.raises(SeatError) as e:
         host.call("send")
-    assert e.value.lost
+    assert not e.value.lost
+    host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostReplyLost(
+        "IPC response lost: query exact receipt; NEVER repeat uncertain Send")))
+    with pytest.raises(SeatError) as e:
+        host.call("send")
+    assert e.value.lost and e.value.exit_code == B.EXIT_UNKNOWN
     host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: BrokenPipeError()))
     with pytest.raises(SeatError) as e:
         host.call("send")

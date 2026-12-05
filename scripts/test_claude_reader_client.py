@@ -16,7 +16,7 @@ from claude_headless.catalog import QuestionRefused
 from claude_headless.client import Client, HostError, HostReplyLost, ReaderUnavailable, required_call, unpack
 
 UNAVAILABLE = {'ok': False, 'error': 'ReaderUnavailable', 'message': 'busy'}
-UNKNOWN = {'ok': False, 'error': 'ValueError', 'message': 'unknown method'}
+UNKNOWN = {'ok': False, 'error': 'ValueError', 'message': 'unknown method', 'code': 'unknown_method'}
 
 
 class ScriptedHost:
@@ -110,7 +110,8 @@ def test_the_helpers_ask_the_question_first_and_pass_its_answer_through(scripted
 
 
 def test_a_new_hosts_refusal_and_a_reader_gap_never_fall_back(scripted):
-    refusal = {'ok': False, 'error': 'QuestionRefused', 'message': 'inventory is by exactly one key'}
+    refusal = {'ok': False, 'error': 'QuestionRefused', 'message': 'inventory is by exactly one key',
+               'code': 'question_refused'}
     host = scripted(lambda packet: refusal)
     with pytest.raises(QuestionRefused, match='inventory is by exactly one key'):
         client.ask_inventory(Client(host.path).call, 'program', 'PROG01')
@@ -150,12 +151,13 @@ def test_an_old_hosts_unknown_method_answers_the_old_way_through_either_adapter(
 
 
 BUILDING = {'ok': False, 'error': 'RuntimeError',
-            'message': 'the Catalog is still building its cards: questions are not announced yet'}
+            'message': 'the Catalog is still building its cards: questions are not announced yet',
+            'code': 'questions_not_ready'}
 
 
 def test_a_host_still_building_its_cards_sends_the_helpers_the_old_way(scripted):
-    """Item 24: until every record has its card a new host announces no questions and refuses them with this exact
-    text; the helpers answer the old way there, as on an older host (and on nothing else)."""
+    """Item 24: until every record has its card a new host announces no questions and refuses them with code
+    ``questions_not_ready``; the helpers answer the old way there, as on an older host (and on nothing else)."""
     record = {'execution_id': 'cc-00000000-0000-4000-8000-000000000002',
               'native_uuid': '00000000-0000-4000-8000-000000000002', 'role': 'worker', 'state': 'exited',
               'owner': 'gone', 'labels': {}, 'generation': 1}
@@ -164,7 +166,7 @@ def test_a_host_still_building_its_cards_sends_the_helpers_the_old_way(scripted)
     answer = client.ask_live(Client(host.path).call, fields='record')
     assert answer['fallback'] and answer['rows'] == [record]
     assert [p['method'] for p in host.seen] == ['live', 'list']
-    other = scripted(lambda packet: {**BUILDING, 'message': 'the Catalog is still building'})  # not the exact text
+    other = scripted(lambda packet: {**BUILDING, 'code': 'operation_failed', 'message': 'the Catalog is still building'})
     with pytest.raises(HostError):
         client.ask_live(Client(other.path).call)
     assert [p['method'] for p in other.seen] == ['live']

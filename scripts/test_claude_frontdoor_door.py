@@ -23,7 +23,7 @@ from test_claude_reader_kit import (alive, call, comm, descriptors, exchange, fr
                                     seed_events, start_host, stop_host, until)
 
 SCRIPTS = Path(__file__).resolve().parent
-ONE_REQUEST = b'{"ok":false,"error":"ValueError","message":"one request per connection"}'
+ONE_REQUEST = b'{"ok":false,"error":"ValueError","message":"one request per connection","code":"operation_failed"}'
 
 
 def _door(sock):

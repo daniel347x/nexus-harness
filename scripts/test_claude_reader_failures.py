@@ -21,7 +21,8 @@ from test_claude_reader_kit import (Background, call, case_door_frozen, case_doo
 
 SLOW_SID = '22222222-2222-4222-8222-222222222222'
 CUT = {'ok': False, 'error': 'StatementCut',
-       'message': 'a read statement ran past its 200 ms cut; ask a narrower question'}
+       'message': 'a read statement ran past its 200 ms cut; ask a narrower question',
+       'code': 'operation_failed'}
 # The B6 stand-in's bound: the core's loop must stay free while the Reader/door is killed, frozen,
 # flooded and fed slow callers. A loop the Reader actually blocks shows the 60 s freeze itself (tens
 # of thousands of ms); machine load alone measured 62 ms at load average 20, so a 50 ms bound tripped

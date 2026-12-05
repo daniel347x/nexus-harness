@@ -382,7 +382,8 @@ def _turn_end(execution_id: str, *, host=None, record: dict | None = None, recei
             host = connect(require_seats=False, wait=False)
         return _read_turn(execution_id, host=host, record=record)
     except Exception as error:  # noqa: BLE001 — a host that cannot be read decides nothing
-        if "unknown exact execution ID" in str(error):
+        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
+        if error_code(error) == EXECUTION_NOT_FOUND and not getattr(error, "lost", False):
             return TurnEnd("gone", None, ("its Claude session is gone",))
         return TurnEnd("unknown", None, (f"the Claude host is unreachable: {' '.join(str(error).split())[:200]}",))
 
@@ -573,9 +574,10 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
                             wait=True, **stamp_params(host, stamp), **idle_only)
     except SeatError as e:
         if isinstance(e, SeatBusy):
-            raise SeatBusy(f"{e}\n   ({eid}: nothing was delivered)", e.reason) from None
+            raise SeatBusy(f"{e}\n   ({eid}: nothing was delivered)", e.reason, error=e.error) from None
         if not e.lost:
-            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
+            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code,
+                            code=e.code, error=e.error) from None
         try:
             receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
         except SeatError:
@@ -864,7 +866,8 @@ def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *,
                             authority=f"{SWITCH_AUTHORITY}{why}", **{key: changes[key]})
         except SeatError as e:
             raise SeatError(f"❌ {eid}: {method} {changes[key]} failed: {str(e).splitlines()[0][:300]}. Nothing sent; "
-                            f"inspect `{HINT} info {eid}`.", EXIT_ATTENTION if e.lost else e.exit_code) from None
+                            f"inspect `{HINT} info {eid}`.", EXIT_ATTENTION if e.lost else e.exit_code,
+                            lost=e.lost, code=e.code, error=e.error) from None
         state = (rec or {}).get("state")
         read = (rec or {}).get("readback") or {}
         if state not in ("applied", "no_op_applied", "applied_unverified"):
@@ -898,7 +901,8 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
                             wait=True, **stamp_params(host, stamp))
     except SeatError as e:
         if not e.lost:
-            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
+            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code,
+                            code=e.code, error=e.error) from None
         try:
             receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
         except SeatError:
@@ -972,21 +976,10 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
             return deliver(host, eid, record["generation"], prompt, budget=ack_budget, out=out, poll=poll,
                            sleep=sleep, clock=clock, stamp=stamp)
         except SeatError as error:
-            # These are pre-admission RuntimeError refusals in NativeSession.send, before a receipt or stdin write.
+            # Pre-admission refusal codes from NativeSession.send, before a receipt or stdin write.
             # Other errors (including journal/transport errors after acceptance) do not prove non-delivery.
-            if (not error.lost and str(error).endswith(undelivered)
-                    and str(error).startswith("❌ Claude host send: RuntimeError: ")
-                    and any(str(error).splitlines()[0] == "❌ Claude host send: RuntimeError: " + reason for reason in (
-                        "busy: the Manager is working on its own turn; wait or interrupt",
-                        "busy: the Manager is waiting for a permission answer; wait or interrupt",
-                        "busy: the Manager's current state is not known yet; wait or interrupt",
-                        "native session not initialized and Max-confirmed/ready",
-                        "native stdout EOF; no observed reply channel, input withheld",
-                        "busy: native retry unsettled",
-                        "durability unavailable: Send refused",
-                        "settings pending/unverified or effective choice mismatch; Send withheld "
-                        "(press Re-check settings, or apply the model/thinking again)",
-                    ))):
+            from claude_headless.errors import INPUT_PREADMISSION_CODES
+            if not error.lost and error.code in INPUT_PREADMISSION_CODES:
                 may_have_delivered = False
             raise
 
@@ -995,14 +988,8 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
         try:
             receipt = send(record)
         except SeatError as error:
-            own_turn_refusals = (
-                "the Manager is working on its own turn",
-                "the Manager is waiting for a permission answer",
-                "the Manager's current state is not known yet",
-            )
-            if (may_have_delivered or str(error).splitlines()[0] not in {
-                    f"❌ Claude host send: RuntimeError: busy: {reason}; wait or interrupt"
-                    for reason in own_turn_refusals} or clock() >= deadline):
+            from claude_headless.errors import OWN_TURN_BUSY
+            if may_have_delivered or error.code != OWN_TURN_BUSY or clock() >= deadline:
                 raise
             record = ready()
             if clock() >= deadline:
@@ -1050,21 +1037,23 @@ def launch_refusal(host, error: SeatError, *, socket: str | None, role: str, set
                    account: dict | None) -> SeatError:
     """A host's LaunchRefused in today's words and exit codes: the seat cap's (exit 7, journaled, the busy seats
     listed) or the socket guard's (exit 1); any other error unchanged. Only a launch that raced another reaches it."""
+    from claude_headless.errors import SEAT_CAP, SOCKET_BUSY
     from oc_backend import busy_sessions, counted_seat, seat_cap_refusal
-    text = str(error)
-    if "LaunchRefused: seat_cap" in text:
+    if error.code == SEAT_CAP:
         try:
             busy = [r for r in busy_sessions(host) if counted_seat(r)]
         except SeatError:
             busy = []
         return seat_cap_refusal(busy, (load_settings() if settings is None else settings)["claude_max_seats"],
                                 role=role, account=account)
-    if "LaunchRefused: socket_busy" in text:
+    if error.code == SOCKET_BUSY:
         rows = busy_on_socket(socket or "", host=host)[1]
-        first = rows[0]["id"] if rows else text.partition("socket_busy: ")[2].partition(" ")[0].rstrip(",")
+        blocking = (error.extra or {}).get("sessions") or []
+        first = rows[0]["id"] if rows else (str(blocking[0]) if blocking else "")
         listing = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in rows) or f"   {first} · BUSY"
         return SeatError(f"❌ refusing to start: socket {socket} already has a session that is still running:\n{listing}\n"
-                         f"   Wait for it (`oc_seat wait {first}`), or `--force` only if you are certain.", EXIT_ERROR)
+                         f"   Wait for it (`oc_seat wait {first}`), or `--force` only if you are certain.",
+                         EXIT_ERROR, code=SOCKET_BUSY, error=error.error)
     return error
 
 
@@ -1124,16 +1113,16 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
     names that exact, gone generation. A newer/live/unknown owner is query-only.
     ``attempt`` is the existing owner's admission + quota + one RPC, not a replay engine.
     """
+    from claude_headless.errors import ADMISSION_MISSING, EXECUTION_NOT_FOUND
     try:
         return attempt()
     except SeatError as error:
-        if (error.lost or str(error) != f"❌ Claude host {method}: ValueError: "
-                "account admission must name this exact launch UUID"):
+        if error.lost or error.code != ADMISSION_MISSING:
             raise
     try:
         current = host.call('state', execution_id=eid, wait=True)
     except SeatError as error:
-        if (error.lost or str(error) != '❌ Claude host state: ValueError: unknown exact execution ID'):
+        if error.lost or error.code != EXECUTION_NOT_FOUND:
             raise
         current = None
     if current is None:
@@ -1273,7 +1262,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
                     raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} info {eid}`; "
                                     "never relaunch the same id.", EXIT_UNKNOWN) from None
             else:
-                raise SeatError(f"{e}\n   (nothing started)", e.exit_code) from None
+                raise SeatError(f"{e}\n   (nothing started)", e.exit_code,
+                                code=e.code, error=e.error) from None
     if callable(prompt):
         prompt = prompt()
     if on_id:
@@ -1451,8 +1441,10 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             record, receipt, recovery = (turn.evidence.get(k) for k in ("record", "receipt", "recovery"))
             phase, reasons = turn.word, list(turn.reasons)
         except SeatError as e:
-            if "unknown exact execution ID" in str(e):
-                raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.") from None
+            from claude_headless.errors import EXECUTION_NOT_FOUND
+            if e.code == EXECUTION_NOT_FOUND and not e.lost:
+                raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.",
+                                code=EXECUTION_NOT_FOUND) from None
             phase, reasons = "unknown", [f"the Claude host is unreachable: {str(e).splitlines()[0][:200]}"]
             if e.exit_code == EXIT_NO_HOST:
                 host = None
@@ -1640,8 +1632,9 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     rid = record.get("pending_recovery")
     recovery = _recovery(host, eid, record) if rid else None
     if rid and (recovery or {}).get("status") in ("claimed", "accepted"):
+        from claude_headless.errors import RECOVERY_ACTIVE
         raise SeatError(f"❌ {eid}: automatic recovery {rid} is sending its `continue` right now; `{HINT} wait {eid}`, "
-                        "then follow up", EXIT_RUNNING)
+                        "then follow up", EXIT_RUNNING, code=RECOVERY_ACTIVE)
     if record.get("pending_message_uuids"):
         # An input its ended (or replaced) process can never answer is released by the follow-up itself, as the pane's
         # reconnect does for a Manager (never replayed, effects uncertain); one a live turn may still answer stays, so
@@ -1654,8 +1647,10 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     # A scheduled (or blocked) recovery is superseded below, so it is not "busy" here.
     busy_view = {**record, "pending_recovery": None} if rid else record
     if seat_busy(busy_view):
+        from claude_headless.errors import OWN_TURN_BUSY
         raise SeatError(f"❌ {eid} is busy ({'; '.join(busy_reasons(busy_view)) or record.get('state')}): a follow-up "
-                        f"goes only to an idle seat; `{HINT} wait {eid}` first (Claude Send is idle-only).")
+                        f"goes only to an idle seat; `{HINT} wait {eid}` first (Claude Send is idle-only).",
+                        code=OWN_TURN_BUSY)
     escalations = record.get("pending_escalations") or []
     if escalations and not host_records_escalations(host):
         raise SeatError(f"❌ {eid} has {len(escalations)} pending escalation(s), and this Claude host (started before "

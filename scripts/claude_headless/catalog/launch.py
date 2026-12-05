@@ -13,6 +13,7 @@ ignored; the scripts pass preconditions only while ``health`` announces ``launch
 import json
 
 from . import rules
+from ..errors import OPERATION_FAILED, SEAT_CAP, SOCKET_BUSY, error_object
 
 SEAT_ROLES = ("worker", "helper", "base")   # = oc_backend.SEAT_ROLES: the roles the seat cap counts
 PRECONDITIONS = ("socket_idle", "seats_below")
@@ -32,6 +33,13 @@ _probing = False
 
 class LaunchRefused(RuntimeError):
     """A launch precondition does not hold: ``socket_busy: …`` or ``seat_cap: …`` naming the blocking ids."""
+
+    def __init__(self, message, *, code=OPERATION_FAILED, sessions=None):
+        super().__init__(message)
+        self.code = code
+        self.sessions = list(sessions) if sessions is not None else []
+        self.extra = {'sessions': list(self.sessions)} if sessions is not None else {}
+        self.error = error_object(code, str(self), self.extra)
 
 
 def _cards_answer(host) -> bool:
@@ -98,12 +106,15 @@ def check_launch(host, params) -> None:
             "SELECT sid FROM cards WHERE busy = 1 AND socket = ? AND (role IS NULL OR role != 'Manager') AND sid != ? "
             "ORDER BY sid", (rules.socket_core(socket), own))]
         if busy:
-            raise LaunchRefused(f"socket_busy: {', '.join('cc-' + sid for sid in busy)} still running on {socket}")
+            blocking = ['cc-' + sid for sid in busy]
+            raise LaunchRefused(f"socket_busy: {', '.join(blocking)} still running on {socket}",
+                                code=SOCKET_BUSY, sessions=blocking)
     if below is not None:
         seats = [sid for sid, card in db.execute(
             f"SELECT sid, card FROM cards WHERE busy = 1 AND role IN ({', '.join('?' for _ in SEAT_ROLES)}) "
             "AND sid != ? ORDER BY sid", (*SEAT_ROLES, own)) if not conductor_fork(card)]
         if len(seats) >= below:
-            raise LaunchRefused(f"seat_cap: {len(seats)} busy Claude seat(s), cap {below}: "
-                                + ", ".join("cc-" + sid for sid in seats))
+            blocking = ['cc-' + sid for sid in seats]
+            raise LaunchRefused(f"seat_cap: {len(seats)} busy Claude seat(s), cap {below}: {', '.join(blocking)}",
+                                code=SEAT_CAP, sessions=blocking)
     return None

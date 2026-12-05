@@ -268,7 +268,8 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
                     state = "idle" + (", its process had ended: resumed" if sent["resumed"] else "")
                     return sent["message_uuid"], waited(state, clock() - t0, laps), record, notes
                 except SeatError as e:
-                    if e.lost or not (isinstance(e, SeatBusy) or "busy" in str(e) or e.exit_code == EXIT_RUNNING):
+                    from claude_headless.errors import BUSY_CODES
+                    if e.lost or not (isinstance(e, SeatBusy) or e.code in BUSY_CODES or e.exit_code == EXIT_RUNNING):
                         raise
                     # Nothing was delivered: a turn began between the look and the send. Busy, like any open turn.
                     reason, turn = str(e).splitlines()[0][:200], True

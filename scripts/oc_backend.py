@@ -116,12 +116,29 @@ _AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 
 class SeatError(Exception):
     """A loud refusal or failure with its exit code (see EXIT CODES). `lost` marks an IPC call whose outcome is unknown
-    (the request may have reached the host): query the receipt, never repeat it."""
+    (the request may have reached the host): query the receipt, never repeat it. `code` / `error` preserve the host's
+    or local adapter's canonical Contract C error object."""
 
-    def __init__(self, message: str, exit_code: int = EXIT_ERROR, *, lost: bool = False):
+    def __init__(self, message: str, exit_code: int = EXIT_ERROR, *, lost: bool = False,
+                 code: str | None = None, error: dict | None = None):
         super().__init__(message)
         self.exit_code = exit_code
         self.lost = lost
+        from claude_headless.errors import OPERATION_FAILED, error_object
+        if isinstance(error, dict):
+            self.error = error_object(error.get("code") or code or OPERATION_FAILED,
+                                      error.get("message") if isinstance(error.get("message"), str) else str(message),
+                                      error.get("extra"))
+            self.code = self.error["code"]
+            self.extra = self.error["extra"]
+        elif isinstance(code, str) and code:
+            self.code = code
+            self.extra = {}
+            self.error = error_object(code, str(message))
+        else:
+            self.code = None
+            self.extra = {}
+            self.error = None
 
 
 class _ReaderGap(Exception):
@@ -132,8 +149,10 @@ class SeatBusy(SeatError):
     """The host refused an only-if-idle Send before writing anything (its typed SendBusy: contract [ap:547BDB] §5):
     nothing was delivered, exit 4. `reason` is the host's word: own_turn, pending_input, wake_due or retry."""
 
-    def __init__(self, message: str, reason: str):
-        super().__init__(message, EXIT_ATTENTION)
+    def __init__(self, message: str, reason: str, *, error: dict | None = None):
+        from claude_headless.errors import SEND_BUSY, error_object
+        err = error if isinstance(error, dict) else error_object(SEND_BUSY, message, {"reason": reason})
+        super().__init__(message, EXIT_ATTENTION, code=SEND_BUSY, error=err)
         self.reason = reason
 
 
@@ -434,14 +453,15 @@ class HostConnection:
         self._health_stale = False
 
     def _request(self, method, *, wait, on_reconnect=None, **params):
-        from claude_headless.client import Client
+        from claude_headless.client import Client, ReaderUnavailable
+        from claude_headless.errors import READER_UNAVAILABLE, error_code
         try:
             if isinstance(self.client, Client):
                 return self.client.request(method, connect_wait=wait, on_reconnect=on_reconnect, **params)
             # Existing injected clients are exact call adapters, not socket implementations.
             return self.client.call(method, **params)
         except Exception as error:   # noqa: BLE001 - only the Reader's refusal is recognized here; all else unchanged
-            if type(error).__name__ == "ReaderUnavailable" or str(error).startswith("ReaderUnavailable"):
+            if isinstance(error, ReaderUnavailable) or error_code(error) == READER_UNAVAILABLE:
                 raise _ReaderGap(str(error) or "ReaderUnavailable") from None
             raise
 
@@ -505,11 +525,12 @@ class HostConnection:
             self._health_stale = True
             raise SeatError(f"❌ Claude host {method}: {e}", EXIT_UNKNOWN, lost=True) from None
         except HostError as e:
+            from claude_headless.errors import SEND_BUSY, error_code, error_dict, error_extra
             text = str(e)
-            if text.startswith("SendBusy: "):   # an only-if-idle Send refused before any write: `busy: ‹reason›: …`
-                reason = text[len("SendBusy: "):].removeprefix("busy: ").partition(":")[0].strip()
-                raise SeatBusy(f"❌ Claude host {method}: {text}", reason) from None
-            raise SeatError(f"❌ Claude host {method}: {text}", EXIT_ERROR, lost="IPC response lost" in text) from None
+            if error_code(e) == SEND_BUSY:   # an only-if-idle Send refused before any write
+                reason = str(error_extra(e).get("reason") or "")
+                raise SeatBusy(f"❌ Claude host {method}: {text}", reason, error=error_dict(e)) from None
+            raise SeatError(f"❌ Claude host {method}: {text}", EXIT_ERROR, lost=False, error=error_dict(e)) from None
         except OSError as e:
             raise SeatError(f"❌ Claude host {method}: connection failed mid-call ({type(e).__name__}); the outcome is "
                             "unknown — inspect, never repeat blindly", EXIT_UNKNOWN, lost=True) from None
@@ -551,12 +572,13 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
     call = (lambda method, **params: host.call(method, wait=wait, **params)) if isinstance(host, HostConnection) else host.call
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
+        from claude_headless.errors import EXECUTION_NOT_FOUND
         try:
             call("state", execution_id="cc-" + body)
         except SeatError as e:
-            if "unknown exact execution ID" in str(e):
+            if e.code == EXECUTION_NOT_FOUND and not e.lost:
                 raise SeatError(f"❌ no Claude session cc-{body} on the host at {host.socket_path}. Copy the id from the "
-                                "tool output rather than retyping it.") from None
+                                "tool output rather than retyping it.", code=EXECUTION_NOT_FOUND) from None
             raise
         return "cc-" + body
     if not h.startswith("cc-"):
@@ -577,7 +599,9 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
     if len(hits) == 1:
         return "cc-" + hits[0]
     if not hits:
-        raise SeatError(f"❌ no Claude session on the host matches {handle!r}. Copy the id from the tool output.")
+        from claude_headless.errors import EXECUTION_NOT_FOUND
+        raise SeatError(f"❌ no Claude session on the host matches {handle!r}. Copy the id from the tool output.",
+                        code=EXECUTION_NOT_FOUND)
     raise SeatError(f"❌ {handle!r} is ambiguous ({len(hits)} Claude sessions start with it); give more characters:\n"
                     + "\n".join(f"   cc-{sid}" for sid in hits[:8]))
 
@@ -650,8 +674,10 @@ def account_for_label(label: str) -> dict:
     try:
         account = resolver(label)
     except Exception as e:  # noqa: BLE001 - the selector's own message is the useful one, and it never carries a secret
+        from claude_headless.errors import error_code, error_dict
         detail = str(e) or type(e).__name__
-        raise SeatError(f"❌ cannot read the {label} Claude account: {detail}") from None
+        raise SeatError(f"❌ cannot read the {label} Claude account: {detail}",
+                        code=error_code(e), error=error_dict(e)) from None
     if not isinstance(account, dict):
         raise SeatError(f"❌ the Claude account selector returned no account for {label}")
     return {**DEFAULT_ACCOUNT, **account}

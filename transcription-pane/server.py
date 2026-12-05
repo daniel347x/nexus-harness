@@ -822,8 +822,9 @@ class AccountUsage(ReadingCache):
                 self.retry_at = self._retry_time(claude)
         except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
             with self.lock:
+                from claude_headless.errors import NATIVE_LOGIN_MISSING, error_code
                 detail = str(error) or type(error).__name__
-                if self.view_account and 'no enrolled native Max login currently holds' in detail:
+                if self.view_account and error_code(error) == NATIVE_LOGIN_MISSING:
                     detail = f'Claude account {self.view_account} needs login: no usable enrolled native login'
                 self.error = detail[:300]
         finally:

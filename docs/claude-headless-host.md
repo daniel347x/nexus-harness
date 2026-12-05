@@ -330,7 +330,7 @@ page retains its own existing observer deadline. Only service-readiness probes d
 
 Each call opens one private Unix connection, sends an 8-byte unsigned big-endian byte length plus
 UTF-8 JSON `{"method":...,"params":{...}}`, and receives the same framing with
-`{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...}`. Explicit IPC limit: 64 MiB;
+`{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...,"code":...,"extra"?:...}` (Contract C §1, amended [ap:S1WYLR]: ordinary failures keep the legacy exception type name and public message alongside a semantic snake_case `code` and optional structured `extra`; `ReaderUnavailable` keeps its exact 3-key `{"ok":false,"error":"ReaderUnavailable","message":...}` wire shape so running older clients keep working, while shared decoders normalize dict-`error`, additive `code`/`extra`, and legacy `ReaderUnavailable` into one canonical `{code, message, extra}` object and map uncoded legacy errors to `operation_failed`). Explicit IPC limit: 64 MiB;
 oversize is an error, never a cropped success. Required calls wait through a failed connect before
 any request byte is written; observers retain their own budgets and report UNKNOWN during a gap.
 There is no replay after a write may have happened. A lost Send response
@@ -1622,10 +1622,9 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   since)` (the Reader worker's read-only store stand-in); `host.reader.watch_file(path)` adds a database whose
   `data_version` wakes held callers; `reader.StatementBudget(db)` puts the same per-statement cut on any read
   connection.
-- **The client.** `client.ReaderUnavailable` (a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
+- **The client.** `client.unpack` is the one wire decoder for sync and async calls, preserving the canonical `{code, message, extra}` object on `HostError` and `ReaderUnavailable` (`client.ReaderUnavailable`, a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
   call (`connect_wait`) asks again under the connect-wait rules, an observer makes one attempt. The question helpers ask
-  the question first and answer the old way only where the host does not answer questions now: an older host's exact
-  `unknown method`, or a new host's exact `the Catalog is still building its cards` during its first build.
+  the question first and answer the old way only on typed `unknown_method` or `questions_not_ready` (during the Catalog's first build); `question_refused` re-raises as `QuestionRefused`.
 
 ### Line C1 · seats
 

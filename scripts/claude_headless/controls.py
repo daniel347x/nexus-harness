@@ -528,9 +528,10 @@ def interrupt_settlement(session, request_id, *, payload=None):
 # ---------------------------------------------------------------------------------------------
 
 def _require_alive(session):
+    from .errors import DURABILITY_UNAVAILABLE, coded
     record = session.record
     if record.get('infrastructure_error'):
-        raise RuntimeError('durability unavailable: control withheld')
+        raise coded(RuntimeError('durability unavailable: control withheld'), DURABILITY_UNAVAILABLE)
     if record.get('state') in ('exited', 'exited_draining', 'ownership_unknown', 'input_closing'):
         raise RuntimeError(f"native session state {record.get('state')!r} cannot accept controls")
     process = getattr(session, 'process', None)
@@ -539,20 +540,21 @@ def _require_alive(session):
 
 
 def _require_ready_idle(session):
+    from .errors import CONTROL_BUSY, NATIVE_NOT_READY, coded
     _require_alive(session)
     if session.record.get('state') != 'ready':
-        raise RuntimeError('native session not initialized and Max-confirmed/ready')
+        raise coded(RuntimeError('native session not initialized and Max-confirmed/ready'), NATIVE_NOT_READY)
     if session.pending:
-        raise RuntimeError('busy: model/effort changes are idle-only; wait or explicitly interrupt')
+        raise coded(RuntimeError('busy: model/effort changes are idle-only; wait or explicitly interrupt'), CONTROL_BUSY)
     # The Manager's OWN turn is what a mid-turn switch could split. Background agents/tasks
     # keep the choices they started with, and a scheduled recovery re-checks the settings gate
     # before it sends, so neither blocks a change between turns any more.
     from .host import own_turn_busy
     busy = own_turn_busy(session.record) if isinstance(session.record, dict) else None
     if busy and session.record.get('native_state_required'):
-        raise RuntimeError(f'busy: {busy}; model/effort changes wait for it')
+        raise coded(RuntimeError(f'busy: {busy}; model/effort changes wait for it'), CONTROL_BUSY)
     if session.record.get('native_retry_active'):
-        raise RuntimeError('busy: a native retry is active; model/effort changes wait for it')
+        raise coded(RuntimeError('busy: a native retry is active; model/effort changes wait for it'), CONTROL_BUSY)
 
 
 def _check_generation(session, generation):
@@ -974,8 +976,9 @@ async def _setting_operation(session, method, requested, *, generation, authorit
             if (session.record.get('setting_control_pending') is True and prior_id
                     and prior_state in ('pending', 'replied')
                     and (prior or {}).get('dispatched_generation', session.generation) == session.generation):
-                raise RuntimeError(f'busy: a setting operation is {prior_state} without a native terminal '
-                                   'reply; wait a moment or press Re-check settings')
+                from .errors import CONTROL_BUSY, coded
+                raise coded(RuntimeError(f'busy: a setting operation is {prior_state} without a native terminal '
+                                         'reply; wait a moment or press Re-check settings'), CONTROL_BUSY)
             supersedes = _supersede_prior(session)
             no_op = _matches_effective(requested, session.record.get('controls_effective'))
             if 'model' in requested:
