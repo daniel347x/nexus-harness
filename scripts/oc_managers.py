@@ -222,7 +222,9 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     relays Dan's. Conductor is the host's role `conductor` (Claude), or OpenCode metadata kind
     `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is. A
     Conductor fork (`fork_source: conductor`, oc_seat fork --self) is tested first on both runtimes: a `session` of its
-    program, never a Manager's fork, with no Manager stamp and no Manager steering rights (ruling R10)."""
+    program, never a Manager's fork, with no Manager stamp and no Manager steering rights (ruling R10).
+    Native quick helpers retain the host's worker role and carry kind=helper in immutable labels; native quick
+    identities never acquire Claude Manager-fork relay rights."""
     who = {**caller, "kind": "unknown", "program": None, "socket": None, "conductor_n": None, "lead": None,
            "stamp": None, "fork": False, "result": None, "label": None, "reply": None}
     cid = caller.get("conversation")
@@ -241,12 +243,14 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
         if labels.get("fork_source") == "conductor":   # R10: a Conductor fork is never a Manager's fork
             kind = "session"
-        elif role == "conductor":
+        elif role == "conductor" and caller.get("backend") == "claude":
             kind = "conductor"
-        elif labels.get("kind") == "fork" or labels.get("fork_source") == "manager":
+        elif caller.get("backend") == "claude" and (
+                labels.get("kind") == "fork" or labels.get("fork_source") == "manager"):
             kind, who["stamp"], who["fork"] = "session", norm(labels.get("manager_session")), True
             who["result"] = _ap(labels.get("result"))
-        elif role == "helper":
+        elif role == "helper" or (
+                caller.get("backend") == "antigravity" and labels.get("kind") == "helper"):
             kind, who["lead"] = "helper", rec.get("parent")
         elif role in ("worker", "base"):
             kind = "lead seat" if labels.get("seat_role") == "lead" else "worker"
