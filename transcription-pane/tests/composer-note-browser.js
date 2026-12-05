@@ -105,6 +105,15 @@
     outer.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px';
     const frame = outer.contentDocument.createElement('iframe');
     const url = new URL('composer-note-origin.html', location.href); url.hostname = hostname;
+    // postMessage uses the caller's realm as event.source. Requests must leave
+    // the neutral parent itself, because the child accepts only its own parent.
+    const relay = outer.contentDocument.createElement('script');
+    relay.textContent = `addEventListener('message', event => {
+      if (event.source !== parent || event.origin !== ${JSON.stringify(location.origin)}
+          || event.data?.type !== 'composer note origin relay') return;
+      document.querySelector('iframe').contentWindow.postMessage(event.data.message, ${JSON.stringify(url.origin)});
+    });`;
+    outer.contentDocument.body.append(relay);
     const pending = new Map(); let sequence = 0, ready;
     const started = new Promise(resolve => { ready = resolve; });
     const message = event => {
@@ -128,7 +137,8 @@
         const id = ++sequence;
         return new Promise((resolve, reject) => {
           pending.set(id, { resolve, reject });
-          frame.contentWindow.postMessage({ type: 'composer note origin request', id, action, ...fields }, url.origin);
+          outer.contentWindow.postMessage({ type: 'composer note origin relay',
+            message: { type: 'composer note origin request', id, action, ...fields } }, location.origin);
         });
       },
       remove() { outer.contentWindow.removeEventListener('message', message); outer.remove(); },

@@ -245,7 +245,8 @@
     const shownNote=()=>{const line=rowNote(row());return line&&!line.hidden?text(line):null;};
     const type=value=>{const box=editor().querySelector('textarea');box.value=value;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const edit=()=>{const note=big().querySelector('.opc-whole-note');(note&&!note.hidden?note.querySelector('.opc-item-note-edit'):big().querySelector('.opc-whole-note-add')).click();};
-    const save=async()=>{editor().querySelector('.opc-note-save').click();await until(()=>!editor(),prefix+' note saved');};
+    const noteCore=()=>w.opcComposer.get(),failedPill=()=>{const s=noteCore().state();return (s.order['note:'+key]||[]).map(id=>s.pills[id]).find(p=>p.phase==='failed');};
+    const save=async()=>{const c=noteCore();editor().querySelector('.opc-note-save').click();if(editor())throw Error('Save did not close at admission');await c.settled();};
     let closes=0;const realRead=api.readWhole;api.readWhole=options=>realRead({...options,onClose:info=>{closes++;options.onClose?.(info);}});
     try{
       // A genuinely scrollable ★-only queue, with other rows whose identities, contents and order must survive.
@@ -259,9 +260,9 @@
       const returned=()=>!big()&&host.hidden&&!host.children.length&&stable()&&(!desktop||d.activeElement!==row().querySelector('.round-jump'));
       await open();const addCloses=closes;edit();type('Saved **whole-message** note');let release;S.holdNote=new Promise(r=>release=r);
       editor().querySelector('.opc-note-save').click();await sleep(10);
-      const pending=!!big()&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&closes===addCloses&&stable();
-      S.holdNote=null;release();await until(()=>!editor(),prefix+' add accepted');
-      record(prefix+' D: 📝 → Save waits for success, closes the full view once, shows the note on its row, keeps scroll/★ filter/other rows and '+
+      const pending=!!big()&&!editor()&&w.opcNoteEditor.status(key)==='pending'&&rowNote(row())?.dataset.notePending==='pending'&&closes===addCloses&&stable();
+      S.holdNote=null;release();await noteCore().settled();
+      record(prefix+' D: 📝 → Save closes its window at admission; acknowledgement closes the full view once, shows the note on its row, keeps scroll/★ filter/other rows and '+
         (desktop?'honors the reader’s no-refocus request':'runs Close’s refocus'),
         pending&&returned()&&closes===addCloses+1&&shownNote()==='Saved whole-message note'&&snapshot.top>0&&S.posts.at(-1).text==='Saved **whole-message** note'&&typeof S.posts.at(-1).operationId==='string'&&!('note' in S.posts.at(-1)));
       await open();edit();type('Edited **existing** note');await save();
@@ -271,14 +272,16 @@
         await open();big().querySelector('[data-mode="source"]').click();big().querySelector('.opc-stars-wrap').click();
         const layer=big(),reader=layer.querySelector('.opc-stars-reader'),wrap=layer.querySelector('.opc-stars-reading').dataset.wrap,oldNote=api.noteOf(key),before=closes,posts=S.posts.length;
         edit();type(action+' draft');
+        let failed;
         if(action==='Cancel')editor().querySelector('.opc-note-cancel').click();
         else if(action==='Escape')editor().querySelector('textarea').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-        else{S.failNote=1;editor().querySelector('.opc-note-save').click();await until(()=>/Not saved: fixture disk full/.test(editor()?.querySelector('.opc-note-status').textContent||''),'save refused');}
+        else{S.failNote=1;editor().querySelector('.opc-note-save').click();await until(()=>w.opcNoteEditor.status(key)==='failed','save refused');failed=failedPill();}
         const kept=big()===layer&&layer.querySelector('.opc-stars-reader')===reader&&layer.querySelector('[data-mode="source"]').getAttribute('aria-pressed')==='true'&&
           layer.querySelector('.opc-stars-reading').dataset.wrap===wrap&&api.noteOf(key)===oldNote&&closes===before&&stable()&&
-          (action==='failed Save'?!!editor()&&editor().querySelector('textarea').value===action+' draft':!editor()&&S.posts.length===posts);
-        if(!editor())edit();const restored=editor().querySelector('textarea').value===(action==='Cancel'?oldNote:action+' draft');await save();
-        record(prefix+' D: '+action+' keeps the full view/reader/choices and queue (failure also keeps window/text/reason); only the later successful Save closes it',kept&&restored&&returned()&&closes===before+1);
+          (action==='failed Save'?!editor()&&failed?.text===action+' draft'&&failed.meta.base===oldNote&&typeof failed.sendId==='string'&&/fixture disk full/.test(failed.note)&&rowNote(row())?.dataset.notePending==='failed':!editor()&&S.posts.length===posts);
+        if(!editor())edit();const restored=editor().querySelector('textarea').value===(action==='Cancel'?oldNote:action+' draft')&&
+          (action!=='failed Save'||failedPill()?.id===failed.id&&failedPill()?.sendId===failed.sendId&&/fixture disk full/.test(editor().querySelector('.opc-note-status').textContent));await save();
+        record(prefix+' D: '+action+' keeps the full view/reader/choices and queue (failure closes the window and keeps its recoverable text, base, id and reason); only the later successful Save closes it',kept&&restored&&returned()&&closes===before+1);
       }
       // A successful clear is a successful Save too, not a separate kind of close.
       await open();edit();type('');await save();record(prefix+' D: Save of an empty existing note returns to the unchanged queue with the note removed',returned()&&shownNote()===null);
@@ -286,7 +289,7 @@
         await open();edit();type(replace?'saved after replacement':'saved after Close');let release;S.holdNote=new Promise(r=>release=r);
         editor().querySelector('.opc-note-save').click();await sleep(10);const old=big(),before=closes;
         if(replace)await open();else api.closeReader();const replacement=big();
-        S.holdNote=null;release();await until(()=>!editor(),prefix+' late save');
+        S.holdNote=null;release();await noteCore().settled();
         const untouched=closes===before+1&&stable()&&(replace?!!replacement&&replacement!==old&&big()===replacement:!big()&&host.hidden);
         if(!replace)await open();edit();await save();
         record(prefix+' D: a Save resolving after the full view was '+(replace?'replaced (same item key)':'closed')+' closes nothing else; the current view’s own successful note Save closes it',untouched&&returned()&&closes===before+2);
@@ -638,14 +641,14 @@
     check('phone B: a tap on the note or its link never jumps; the link opens in a new tab '+JSON.stringify(opened),!sheet.hidden&&flashes()===0&&opened.length===1&&opened[0][0]==='https://example.com/docs');
     n39.querySelector('.opc-item-note-edit').click();await sleep(30);
     check('phone B: ✎ opens the Edit Note window on that note, over the sheet, never jumping',!!editor()&&editor().querySelector('textarea').value===NOTE39&&!sheet.hidden&&flashes()===0);
-    const posts=PS.posts.length;typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved');await sleep(40);
+    const posts=PS.posts.length,replyNoteCore=w.opcComposer.get();typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await replyNoteCore.settled();await sleep(40);
     check('phone B: Save posts that reply\'s note once and the row shows it at once; the sheet still open',
       PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).text==='edited from the list'&&typeof PS.posts.at(-1).base==='string'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&noteText(rowNote(li('P39')))==='edited from the list'&&
       !sheet.hidden);
     add39.click();await sleep(30);
     check('phone B: 📝 opens the Edit Note window, empty, titled for Dan\'s message '+JSON.stringify(editor()?.querySelector('.opc-note-title')?.textContent),
       !!editor()&&editor().querySelector('textarea').value===''&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You · P Manager'&&!sheet.hidden);
-    typeNote('his message noted');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved 📝');await sleep(40);
+    typeNote('his message noted');const ownNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await ownNoteCore.settled();await sleep(40);
     check('phone B: Save shows the note under his row and the 📝 leaves',PS.posts.at(-1).key===PR[39].you.star.key&&noteText(rowNote(mine('P39')))==='his message noted'&&
       !shownNode(mine('P39').querySelector(':scope > .round-note-add')));
     const r36=show(list,li('P36')),s36=r36.querySelector('.round-star');await sleep(20);const x36=s36.getBoundingClientRect();
@@ -739,7 +742,7 @@
     big().querySelector('.opc-whole-star').click();await until(()=>PS.stars[PR[35].reply.star.key],'P35 starred');await sleep(30);
     check('phone C: the reader\'s ☆ stars it (its ref posted) and its 📝 appears',PS.posts.at(-1).ref===PR[35].reply.star.ref&&big().querySelector('.opc-whole-star').textContent==='★'&&
       shownNode(big().querySelector('.opc-whole-note-add')));
-    big().querySelector('.opc-whole-note-add').click();await sleep(30);typeNote('noted in the reader');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved in the reader');await sleep(40);
+    big().querySelector('.opc-whole-note-add').click();await sleep(30);typeNote('noted in the reader');const readerNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await readerNoteCore.settled();await sleep(40);
     record('phone C: 📝 → Save closes the full view and shows the note under the row in the list',!big()&&el('stars').hidden&&!sheet.hidden&&
       noteText(rowNote(li('P35')))==='noted in the reader');
     big()?.querySelector('.opc-stars-expanded-close').click();await sleep(20);

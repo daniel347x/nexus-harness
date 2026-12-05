@@ -163,7 +163,7 @@
   //   id=opc-pane-tests@mountConversationShell,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Mounts real editor/sessions or phone/Programs with fixture dependencies and direct-parent wiring; can capture the first native page before a later Following settle and waits for the exact validated destination generation before a scheduled Send.,
+  //   comment=Mounts real editor/sessions or phone/Programs with fixture dependencies and direct-parent wiring; can capture the first native page before a later Following settle and waits for the exact validated destination generation before a scheduled Send. An opt-in note action performs the real Take back before typing; other non-owner note cases remain read-only.,
   // ]
   async function mountConversationShell({device,id,reader,storage=H.makeStorage(),limits={},programs=false,onAsset}) {
     const frame=document.createElement('iframe');frame.className='fixture-shell'+(device==='phone'?' fixture-phone':'');frame.title='Actual '+device+' fixture '+id;document.body.append(frame);
@@ -313,7 +313,11 @@
         }else if(action.type==='markRefresh')await w.opcMarks.kind('round-reads').refresh();
         else if(action.type==='noteOpen'){
           await w.opcItemStars.ready;w.opcItemStars.editNote(action.key);
-          const doc=device==='desktop'?editor.d:d,box=await until(()=>doc.querySelector('.opc-note-text'),'actual Edit Note window');
+          const doc=device==='desktop'?editor.d:d;let box=await until(()=>doc.querySelector('.opc-note-text'),'actual Edit Note window');
+          if(action.takeBack===true){
+            doc.querySelector('.opc-note-editor .opc-composer-take-back').click();
+            box=await until(()=>{const input=doc.querySelector('.opc-note-text');return input&&!input.readOnly?input:null;},'explicit note Take back');
+          }
           if(action.text!==undefined){box.value=action.text;box.dispatchEvent(new box.ownerDocument.defaultView.Event('input',{bubbles:true}));}
         }else if(action.type==='noteSave'||action.type==='noteCancel'||action.type==='noteRefine'||action.type==='noteRAS'){
           const doc=device==='desktop'?editor.d:d;
@@ -2376,7 +2380,10 @@
       const freshMarks=desktop.snapshot();reader.release('old-marks-refresh');await oldRefresh;
       observations.push({probe:'MN5-marks-refresh-reorder',newerReply:freshMarks,olderArrivesLast:desktop.snapshot(),
         future_latest_read:desktop.w.opcMarks.kind('round-reads').explicit(readKey)?.read===true});
-      await desktop.dispatch({type:'noteOpen',key,text:'A note waiting for background Refine'});
+      await desktop.dispatch({type:'noteOpen',key,text:'A note waiting for background Refine',takeBack:true});
+      await until(()=>!other.editor.w.opcComposer.get().state().owner,'former note owner observes Take back');
+      observations.push({probe:'background-note-explicit-take-back',owner:desktop.editor.w.opcComposer.get().state().owner,
+        formerOwner:other.editor.w.opcComposer.get().state().owner,note:desktop.snapshot().noteEditor});
       reader.plan({id:'background-refine',path:'/__fixture__/refine',tab:desktop.id,hold:true});
       await desktop.dispatch({type:'noteRAS'});
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='background-refine'),'inert background Refine request');
@@ -2530,7 +2537,17 @@
       await u24FaultCase('a held desktop tab and other viewers agree on facts during background RA&S',[a,b,phone],async(report,projection)=>{
         await Promise.all([a,b,phone].map(actor=>actor.dispatch({type:'open',source})));
         await b.dispatch({type:'draft',text:'Independent draft while the reply settles'});
-        await a.dispatch({type:'noteOpen',key:noteKey,text:'U24 note awaiting background Refine'});
+        const draftWords='Independent draft while the reply settles',
+          draftBefore=Object.entries(storage.snapshot().entries).filter(([,value])=>value.includes(draftWords));
+        await a.dispatch({type:'noteOpen',key:noteKey,text:'U24 note awaiting background Refine',takeBack:true});
+        await until(()=>!b.editor.w.opcComposer.get().state().owner,'U24 former note owner observes Take back');
+        const draftAfter=storage.snapshot().entries;
+        observations.push({probe:'U24-background-note-explicit-take-back',owner:a.editor.w.opcComposer.get().state().owner,
+          formerOwner:b.editor.w.opcComposer.get().state().owner,draftBefore,
+          draftAfter:Object.fromEntries(draftBefore.map(([key])=>[key,draftAfter[key]])),visibleDraft:b.snapshot().draftText});
+        if(!a.editor.w.opcComposer.get().state().owner||!draftBefore.length||
+            !draftBefore.every(([key,value])=>draftAfter[key]===value)||b.snapshot().draftText!==draftWords)
+          throw Error('U24 explicit note Take back changed the former owner’s exact main draft');
         reader24.plan({id:'u24-note-refine',path:'/__fixture__/refine',tab:a.id,hold:true});
         await a.dispatch({type:'noteRAS'});
         await until(()=>[...reader24.pending.values()].some(p=>p.request.rule==='u24-note-refine'),'U24 inert note Refine');
@@ -3280,7 +3297,10 @@
           dot(a)?.textContent==='○'&&dot(b)?.textContent==='○');
 
         await arm('P4.33 MN9 background RA&S repaints the exact retained note without altering marks',async()=>{
-          await a.dispatch({type:'noteOpen',key:noteKey,text:'A fixture note while the other tab is reading'});
+          await a.dispatch({type:'noteOpen',key:noteKey,text:'A fixture note while the other tab is reading',takeBack:true});
+          await until(()=>!b.editor.w.opcComposer.get().state().owner,'MN9 former note owner observes Take back');
+          observations.push({probe:'P4.33-background-note-explicit-take-back',owner:a.editor.w.opcComposer.get().state().owner,
+            formerOwner:b.editor.w.opcComposer.get().state().owner,note:a.snapshot().noteEditor});
           r.plan({id:'u26-ras',tab:a.id,path:'/__fixture__/refine',hold:true});
           await a.dispatch({type:'noteRAS'});
           await until(()=>pending(r,'u26-ras'),'background fixture Refine held');

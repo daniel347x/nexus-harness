@@ -266,7 +266,8 @@
      const note=key=>item(key)?.querySelector('.opc-stars-note .opc-stars-note-text');
      const menu=key=>item(key).querySelector('.opc-stars-menu'),choose=(key,selector)=>{item(key).querySelector('.opc-stars-more').click();menu(key).querySelector(selector).click();};
     const type=text=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new editorWin.Event('input',{bubbles:true}));};
-    const edit=key=>item(key).querySelector('.opc-stars-note-edit').click(),save=async()=>{editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'review saved');};
+    const noteCore=()=>editorWin.opcComposer.get(),failedPill=key=>{const s=noteCore().state();return (s.order['note:'+key]||[]).map(id=>s.pills[id]).find(p=>p.phase==='failed');};
+    const edit=key=>item(key).querySelector('.opc-stars-note-edit').click(),save=async()=>{const c=noteCore();editor().querySelector('.opc-note-save').click();if(editor())throw Error('Save did not close at admission');await c.settled();};
     await open(peer);item(peer).querySelector('[data-mode="raw"]').click();item(peer).querySelector('.opc-stars-wrap').click();
     const peerBox=item(peer).querySelector('.opc-stars-reading'),peerReader=peerBox.querySelector('[data-region="output"]');peerReader.scrollTop=120;
     const peerTop=peerReader.scrollTop,scroller=host.querySelector('.opc-stars-items');
@@ -276,21 +277,23 @@
     for(const key of [message,call]){
       await open(key);scroller.scrollTop=48;const top=scroller.scrollTop;edit(key);type('Saved **review**\nnext step');
       let release;S.holdNote=new Promise(r=>release=r);editor().querySelector('.opc-note-save').click();await sleep(10);
-      const pending=isOpen(key)&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&unchanged(top);
-      S.holdNote=null;release();await until(()=>!editor(),'review save accepted');
-      record(prefix+': '+S.items[key].entry.kind+' Note → Save waits for success, then folds only that entry with its Markdown note under the head; scroll/filter/scope and the other reader/Raw/Wrap/scroll stay '+
+      const pending=isOpen(key)&&!editor()&&editorWin.opcNoteEditor.status(key)==='pending'&&item(key)?.dataset.notePending==='pending'&&unchanged(top);
+      S.holdNote=null;release();await noteCore().settled();
+      record(prefix+': '+S.items[key].entry.kind+' Note → Save closes its window at admission; acknowledgement then folds only that entry with its Markdown note under the head; scroll/filter/scope and the other reader/Raw/Wrap/scroll stay '+
         JSON.stringify({pending,folded:folded(key),shown:note(key)?.innerText,unchanged:unchanged(top),peerTop,top}),
         pending&&folded(key)&&note(key)?.querySelector('strong')?.textContent==='review'&&note(key)?.innerText.replace(/\n+$/,'')==='Saved review\nnext step'&&unchanged(top)&&peerTop>0&&top>0);
     }
     for(const action of ['Cancel','Escape','failed Save']){
       await open(message);const reader=item(message).querySelector('.opc-stars-reading'),before=api.noteOf(message),posts=S.posts.length;edit(message);type(action+' draft');
+      let failed;
       if(action==='Cancel')editor().querySelector('.opc-note-cancel').click();
       else if(action==='Escape')editor().querySelector('textarea').dispatchEvent(new editorWin.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-      else{S.fail=1;editor().querySelector('.opc-note-save').click();await until(()=>/Not saved:/.test(editor()?.querySelector('.opc-note-status').textContent||''),'failed note');}
+      else{S.fail=1;editor().querySelector('.opc-note-save').click();await until(()=>editorWin.opcNoteEditor.status(message)==='failed','failed note');failed=failedPill(message);}
       const kept=isOpen(message)&&item(message).querySelector('.opc-stars-reading')===reader&&api.noteOf(message)===before&&
-        (action==='failed Save'?!!editor()&&editor().querySelector('textarea').value===action+' draft'&&/no longer where/.test(editor().querySelector('.opc-note-status').textContent):!editor()&&S.posts.length===posts);
-      if(!editor())edit(message);const restored=editor().querySelector('textarea').value===(action==='Cancel'?before:action+' draft');
-      await save();record(prefix+': '+action+' keeps the entry and its reader open (failed Save keeps the window/text/reason); only a later successful Save folds it',kept&&restored&&folded(message)&&isOpen(peer));
+        (action==='failed Save'?!editor()&&failed?.text===action+' draft'&&typeof failed.sendId==='string'&&failed.meta.base===before&&/no longer where/.test(failed.note)&&item(message)?.dataset.notePending==='failed':!editor()&&S.posts.length===posts);
+      if(!editor())edit(message);const restored=editor().querySelector('textarea').value===(action==='Cancel'?before:action+' draft')&&
+        (action!=='failed Save'||failedPill(message)?.id===failed.id&&failedPill(message)?.sendId===failed.sendId&&/no longer where/.test(editor().querySelector('.opc-note-status').textContent));
+      await save();record(prefix+': '+action+' keeps the entry and its reader open (failed Save closes the window and keeps its recoverable text, base, id and reason); only a later successful Save folds it',kept&&restored&&folded(message)&&isOpen(peer));
     }
     // Editing from elsewhere must not inherit the list button's close-on-save behaviour, open OR collapsed.
     api.editNote(message);type('Edited from elsewhere');await save();const collapsed=folded(message)&&note(message)?.innerText.replace(/\n+$/,'')==='Edited from elsewhere';
@@ -299,7 +302,7 @@
     // A Save admitted by an old list cannot close an entry in a newly opened list.
     await open(message);edit(message);type('Saved while the old list closed');let release;S.holdNote=new Promise(r=>release=r);
     editor().querySelector('.opc-note-save').click();await sleep(10);api.closeList();api.openList({host});await open(message);
-    S.holdNote=null;release();await until(()=>!editor(),'old list save');const newListOpen=isOpen(message);edit(message);await save();
+    S.holdNote=null;release();await noteCore().settled();const newListOpen=isOpen(message);edit(message);await save();
     record(prefix+': an old list’s successful Save leaves a new list’s open entry alone; its own Note → Save folds it',newListOpen&&folded(message));
     // RA&S (Refine, then Save) from the inline Note: the window closes at once and the entry folds as though saved (its
     // afterSave), nothing else moving; the refined note then lands under its head. The model call is held here.
@@ -769,7 +772,7 @@
       await choose(keys.noted,'.opc-stars-menu-note');
       const opened=!!editor()&&editor().querySelector('textarea').value==='A note to edit'&&questions.length===0&&item(keys.noted).dataset.open!=='true';
       editor().querySelector('textarea').value='Edited from the menu';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
-      editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'menu note saved');await sleep(20);
+      const menuNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await menuNoteCore.settled();await sleep(20);
       record(prefix+': Edit note opens the Edit Note window on the closed entry with no question; Save keeps it closed with its new note',
         opened&&S.posts.at(-1).key===keys.noted&&S.posts.at(-1).text==='Edited from the menu'&&api.noteOf(keys.noted)==='Edited from the menu'&&item(keys.noted).dataset.open!=='true');
       await choose(keys.plain,'.opc-stars-menu-note');const blank=!!editor()&&editor().querySelector('textarea').value==='';editor().querySelector('.opc-note-cancel').click();await sleep(10);
@@ -1080,7 +1083,7 @@
     check('phone: the list repainting under the window leaves its text alone',starsNote(item(bKey))==='background edit'&&
       w.opcNoteEditor.text()==='ask about flaky tests\nand the retry count'&&d.activeElement===editor()?.querySelector('textarea'));
     delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(10);
-    const notePosts=PS.posts.length;editor().querySelector('.opc-note-save').click();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
+    const notePosts=PS.posts.length,noteCoreBeforeSave=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await noteCoreBeforeSave.settled();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
     const shownNote=item(userKey).querySelector('.opc-stars-note');
     check('phone: Save posts the note once, multi-line, and the entry shows it whole on two lines ['+JSON.stringify(shownNote.textContent)+']',PS.posts.length===notePosts+1&&
       PS.posts.at(-1).text==='ask about flaky tests\nand the retry count'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count'&&
@@ -1114,7 +1117,7 @@
         starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions > button').join('|')==='Show ↗|Note|☆ Star|⋯|▴');
     after.querySelector('.opc-stars-note-edit').click();await sleep(20);
     editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
-    editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
+    const retainedNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await retainedNoteCore.settled();await sleep(20);
     check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).text==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);

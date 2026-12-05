@@ -239,6 +239,7 @@
     mine(55).querySelector('.round-note-add').click();await until(()=>hd.querySelector('.opc-note-editor'),'note editor');
     const editorBox=hd.querySelector('.opc-note-editor textarea');editorBox.value='Pane **note**';editorBox.dispatchEvent(new hw.Event('input',{bubbles:true}));hd.querySelector('.opc-note-save').click();
     await until(()=>!hd.querySelector('.opc-note-editor'),'saved note');
+    await hw.opcComposer.get().settled();
     const notePost=inert.starPosts.at(-1);
     check('📝 Save uses existing note path and repaints without closing pane',notePost?.key===C.R[55].you.star.key&&notePost.text==='Pane **note**'&&typeof notePost.base==='string'&&typeof notePost.operationId==='string'&&notePost.operationId.length>0&&!('note' in notePost)&&mine(55).querySelector('.round-note').textContent.includes('Pane note')&&shown(panel));
     he('history-rounds-starred').click();await frames();check('★ filter never hides unread rounds',list.children.length===120&&he('history-rounds-starred').getAttribute('aria-pressed')==='true');he('history-rounds-starred').click();
