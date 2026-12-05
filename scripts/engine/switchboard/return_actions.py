@@ -183,10 +183,10 @@ def _parent(store: Store, row: dict) -> dict | None:
                           "ORDER BY id DESC LIMIT 1", (int(row["commitment"]),))
         return _view(rows[0]) if rows else None
     tag = str(row.get("rule") or "")
-    if tag.startswith("page:"):
-        operation = ":".join(tag.split(":")[1:-1]) if tag.count(":") > 1 else tag[len("page:"):]
+    if tag.startswith(("page:", "clock:")):
+        parent_tag = tag.rsplit(":", 1)[0] if tag.count(":") > 1 else tag
         rows = store.read("SELECT * FROM sb_actions WHERE kind='run_page' AND rule=? ORDER BY id DESC LIMIT 1",
-                          (f"page:{operation}",))   # the run_page row's own tag, not the bare operation
+                          (parent_tag,))   # the run_page row's own tag: page:OP for a matched row, clock:KEY scheduled
         return _view(rows[0]) if rows else None
     return None
 
@@ -200,7 +200,7 @@ def owned(store: Store, key: str) -> dict | None:
     if row["kind"] in ACTION_KINDS:
         return row
     if row["kind"] == "start_seat":
-        if str(row.get("rule") or "").startswith("page:"):
+        if str(row.get("rule") or "").startswith(("page:", "clock:")):
             return row
         if row.get("commitment"):
             c = commitments.get(store, row["commitment"])

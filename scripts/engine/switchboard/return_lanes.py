@@ -31,8 +31,10 @@ child. No file outside ``engine/`` reaches the store; outside scripts use ``oc.s
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import time
+from datetime import datetime
 
 from ..meta.rules import acting_conductor, conductor_now
 from ..store import Store
@@ -217,6 +219,18 @@ def _switch(store: Store) -> dict:
     return {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
 
 
+def _same_clock_plan(stored: dict, item: dict) -> bool:
+    """Whether a stored schedule item and a new one carry the same authored plan (contract §6.8): the instant's
+    text, the action, the operation and the rule id — never the claim state, which stays whatever it is."""
+    for field in ("at_text", "at", "action", "operation", "rule_id"):
+        a, b = (stored or {}).get(field), (item or {}).get(field)
+        if a is None and b is None:
+            continue
+        if a != b:
+            return False
+    return True
+
+
 checks.CHECKS.update({f.__name__: f for f in (
     return_outcome_available, return_rule_matches, prepared_target_ready, return_clock_due)})
 
@@ -299,7 +313,7 @@ def _is_off(dial) -> bool:
 #   id=engine-sb@ReturnLanes,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.11): arm() and custody updates merge inside the existing short Store transaction. event() records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims and notices through their original children, with no new queue or poller. An arm racing closure joins a live watch or opens its successor. Native and Workflowy I/O stay outside custody transactions.,
+#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction, and an authored after:{at} rule is stored once per rule as a waiting schedule item (a start's commitment armed with no after-session, never in the arm record's commitments map). event() records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Native and Workflowy I/O stay outside custody transactions.,
 # ]
 class ReturnLanes:
     """The return lanes on one board. ``world`` (tests) is the board's own: ``alive`` replaces a claimant-liveness
@@ -409,12 +423,20 @@ class ReturnLanes:
         return {"watch": w["id"], "watches": [w["id"]], "record": record, "program": program}
 
     def _commit_then(self, made: dict, *, by: str, now: float) -> dict:
-        """One target's authored starts as commitments, after every arm record of the request is written: a
-        ``job:KEY`` or ``wait:KEY`` after resolves its own watch; a ``rule:ID`` after waits for its producing start
-        (its commitment when that start is established, never before its id exists)."""
+        """One target's authored starts as commitments and its authored clock rules as stored schedule items, after
+        every arm record of the request is written: a ``job:KEY`` or ``wait:KEY`` after resolves its own watch; a
+        ``rule:ID`` after waits for its producing start (its commitment when that start is established, never before
+        its id exists); an ``after: {at}`` rule is stored once per authored rule (contract §6.8), a start's
+        commitment kept out of the arm record's commitments map so a matched return can never fire it."""
         record, program = made["record"], made["program"]
-        commitment_map, pending = {}, {}
+        commitment_map, pending, clock_commitments = {}, {}, []
         for rule in record["then"].get("rules") or []:
+            if rule["after"].get("kind") == "clock":
+                if rule["action"]["kind"] in ("page", "start"):
+                    cid = self._schedule_authored_clock(program, record, rule, by=by, now=now)
+                    if cid is not None:
+                        clock_commitments.append(cid)
+                continue          # a clock rule of action none/wake/rearm keeps today's behaviour: never scheduled
             if rule["action"]["kind"] != "start":
                 continue
             after = rule["after"]
@@ -431,13 +453,12 @@ class ReturnLanes:
             elif after["kind"] == "rule":
                 pending[rule["id"]] = rule
                 continue
-            else:                                         # a clock rule's schedule is stored, not a commitment
-                continue
             cid = self._commit_start(program, rule, after=after_session, by=by, now=now)
             commitment_map[rule["id"]] = cid
         if commitment_map or pending:
             self._merge_arm(record, commitments=commitment_map, pending=pending)
-        return {"commitments": list(commitment_map.values()), "commitment_map": commitment_map}
+        return {"commitments": [*commitment_map.values(), *clock_commitments],
+                "commitment_map": commitment_map}
 
     def _record_of_label(self, program: str, operation: str, key):
         """The armed record of one label of this operation (a ``job:KEY`` after), with its watch row."""
@@ -488,17 +509,62 @@ class ReturnLanes:
                              body={"after": after, "author_socket": None, "rule_id": rule["id"]})
         return c["id"]
 
+    def _schedule_authored_clock(self, program: str, record: dict, rule: dict, *, by: str, now: float) -> int | None:
+        """One authored clock rule's stored schedule item (contract §6.8): the instant beside its authored text, and
+        the plan its execution needs — its page or socket, the arming operation, its rule id and arm key — one item
+        per authored rule, never per target. A start kind is armed first through the existing owners (its
+        ``return_start`` commitment with no after-session); its id rides the item and the arm's returned list, never
+        the arm record's commitments map."""
+        action = rule["action"]
+        at_text = rule["after"]["at"]
+        at = datetime.fromisoformat(at_text.replace("Z", "+00:00")).timestamp()
+        operation, label, rule_id = record["operation"], record["label"], rule["id"]
+        key = "at-" + hashlib.sha256(json.dumps([operation, rule_id]).encode()).hexdigest()[:16]
+        commitment = None
+        if action["kind"] == "start":
+            commitment = self._commit_start(program, rule, after=None, by=by, now=now)
+            plan_action = {"kind": "start", "socket": action["socket"]}
+        else:
+            plan_action = {"kind": "page", "page": action["page"]}
+        item = {"at": at, "at_text": at_text, "action": plan_action, "operation": operation, "label": label,
+                "arm_key": f"{operation}:{label}", "rule_id": rule_id, "target": record.get("target"),
+                "state": "waiting"}
+        if commitment is not None:
+            item["commitment"] = commitment
+        self.schedule(program, key, item, now=now)
+        return commitment
+
     def schedule(self, program: str, key: str, item: dict, *, now: float | None = None) -> dict:
         """One scheduled clock start, stored on the program's return watch (contract §6.8): the instant, its claim
-        state and its action. A past instant is due on the next pass; restarting fires the same key once."""
-        w = next((w for w in watches.live(self.store) if w.get("rule") == RETURN_WATCH_RULE
-                  and _core(w.get("program")) == _core(program)), None)
-        if w is None:
-            raise ReturnRuleError(f"{program} holds no return watch to schedule on; arm its targets first.",
-                                  code="missing_reference", field="after.at")
-        scheduled = dict(w.get("scheduled") or {})
-        scheduled[key] = {**item, "state": "waiting", "armed_at": time.time() if now is None else now}
-        return watches.update(self.store, w["id"], scheduled=scheduled)
+        state and its action — once per key, insert-if-absent across every watch of the program, closed rows
+        included, so a fan-out's second target and a re-arm adopt the stored item and never reset a fired or failed
+        one; a different plan under the same key is an input conflict. A past instant is due on the next pass;
+        restarting fires the same key once."""
+        rows = self.store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,))
+        with self.store.write("sb"):
+            for r in rows:
+                w = watches.view(r)
+                if _core(w.get("program")) != _core(program):
+                    continue
+                existing = (w.get("scheduled") or {}).get(key)
+                if existing is None:
+                    continue
+                if not _same_clock_plan(existing, item):
+                    rule_field = f"then.rules[{(item or {}).get('rule_id') or key}].after.at"
+                    raise ReturnRuleError(
+                        f"{program}'s clock rule {(item or {}).get('rule_id') or key} is already scheduled with a "
+                        "different plan; the same clock identity adopts only an identical plan.",
+                        code="input_conflict", field=rule_field)
+                return {**w, "scheduled": dict(w.get("scheduled") or {})}
+            live = [watches.view(r) for r in rows if watches.view(r).get("state") != "closed"
+                    and _core(watches.view(r).get("program")) == _core(program)]
+            target = next(iter(live), None)
+            if target is None:
+                raise ReturnRuleError(f"{program} holds no return watch to schedule on; arm its targets first.",
+                                      code="missing_reference", field="after.at")
+            scheduled = dict(target.get("scheduled") or {})
+            scheduled[key] = {**item, "state": "waiting", "armed_at": time.time() if now is None else now}
+            return watches.update(self.store, target["id"], scheduled=scheduled)
 
     # -- the event routing (the pass; store and /proc only)
 
@@ -800,34 +866,97 @@ class ReturnLanes:
     def clock(self, rule, program: str, fired: int, now: float, world: dict) -> list[str]:
         """``return_clock``'s own timer case (contract §6.8): each due stored item fires once through its own child,
         keyed by the scheduled key — a restart, missed passes, off/on and a Manager's suspension preserve one
-        scheduled key. A start item fires through its armed commitment's own checks (an admission, cap or P9 failure
-        reaches lane 2 with the failed check and receipt); no due item means no action child."""
+        scheduled key, and every due item leaves ``waiting`` exactly once, in the pass that handles it, by a merge
+        against committed custody. A page item intends its ``run_page`` child with its stored plan in the process
+        evidence (the child executes the whole U1 operation, its per-job rows under the row's own tag); a start item
+        fires through its stored commitment's own checks (an admission, cap or P9 failure reaches lane 2 with the
+        failed check and receipt); an item that cannot run sends one lane-2 notice from the pass, exactly once —
+        never a silent failed close and never the old queued line alone. No due item means no action child."""
         said = []
         for item in due_items(self.store, program, now):
             action = item.get("action") or {}
-            if action.get("kind") == "start":
-                c = commitments.armed_on(self.store, action.get("socket") or item.get("target"))
-                if c is None or c.get("rule") not in RETURN_COMMITMENT_RULES:
-                    digest.add(self.store, program, f"{program}'s scheduled start {item['key']} has no armed "
-                                                    f"commitment on its socket; nothing was started.", now=now)
+            kind = action.get("kind")
+            key = item["key"]
+            rule_id = item.get("rule_id") or "?"
+            at_text = item.get("at_text") or str(item.get("at") or "?")
+            if kind == "start":
+                c = self._scheduled_commitment(item, action)
+                if c is None:
+                    self._scheduling_failed(item, "start", key, rule_id, at_text,
+                                            f"its commitment {item.get('commitment')} is gone"
+                                            if item.get("commitment") else
+                                            "no armed return-start commitment on its socket",
+                                            fired=fired, now=now)
                     continue
                 said += self.fire_start(c, {"id": fired, "kind": "timer.fired"}, {"id": fired}, now, world)
+                self._mark_scheduled(item, "fired", now=now)    # the commitment's later state is its owner's
                 continue
-            kind = "run_page" if action.get("kind") == "page" else "route_return"
-            row = actions.intend(self.store, "run_page" if kind == "run_page" else "route_return", event=None,
-                                 rule=f"clock:{item['key']}", program=program,
-                                 target=str(item.get("target") or ""), now=now)
-            if row is None:
-                continue                                   # its child or the settler owns the key already
-            watches.update(self.store, item["watch"],
-                           scheduled={**(self._scheduled(item["watch"]) or {}), **{item["key"]:
-                                           {**item, "state": "fired", "fired_at": now}}})
-            row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "scheduled": item["key"]})
-            if row is not None:
-                return_actions.intend_once(self.store, row)
-                self._spawn(row, now=now)
-                said.append(f"{program}: scheduled item {item['key']} is due: its child took it")
+            if kind == "page":
+                if not action.get("page"):
+                    self._scheduling_failed(item, "page", key, rule_id, at_text,
+                                            "its stored plan names no page", fired=fired, now=now)
+                    continue
+                row = actions.intend(self.store, "run_page", event=None, rule=f"clock:{key}", program=program,
+                                     target=str(item.get("target") or ""), now=now)
+                self._mark_scheduled(item, "fired", now=now)    # exactly once, even when its child owns the key
+                if row is None:
+                    continue                                    # its child or the settler owns the key already
+                row = return_actions.annotate(self.store, row["id"],
+                                              process={"intent": "spawn", "scheduled": key,
+                                                       "page": action.get("page"), "operation": item.get("operation"),
+                                                       "rule": rule_id})
+                if row is not None:
+                    return_actions.intend_once(self.store, row)
+                    self._spawn(row, now=now)
+                    said.append(f"{program}: scheduled item {key} is due: its child took it")
+                continue
+            self._scheduling_failed(item, kind or "page", key, rule_id, at_text,
+                                    f"the action kind {kind!r} is not a schedulable kind", fired=fired, now=now)
         return said
+
+    def _scheduled_commitment(self, item: dict, action: dict):
+        """A scheduled start item's armed return-start commitment (contract §6.8): its stored id first, the socket's
+        armed arrangement as the direct-schedule fallback — armed, and a U2 return rule, or nothing."""
+        cid = item.get("commitment")
+        c = commitments.get(self.store, cid) if cid else None
+        if c is not None and c.get("state") == "armed" and c.get("rule") in RETURN_COMMITMENT_RULES:
+            return c
+        held = commitments.armed_on(self.store, action.get("socket") or item.get("target"))
+        if held is not None and held.get("rule") in RETURN_COMMITMENT_RULES:
+            return held
+        return None
+
+    def _mark_scheduled(self, item: dict, state: str, *, now: float | None = None, **extra) -> bool:
+        """One scheduled item leaves ``waiting`` exactly once (contract §6.8; Leg 9 custody): the merge rereads the
+        committed watch row inside the short sb transaction and changes only that item's key — a fired or failed
+        item is never touched again."""
+        now = time.time() if now is None else now
+        with self.store.write("sb"):
+            scheduled = self._scheduled(item["watch"])
+            current = (scheduled or {}).get(item["key"])
+            if not scheduled or current is None or current.get("state") != "waiting":
+                return False              # another pass handled it: never reset a fired or failed item
+            mark = {**current, "state": state}
+            if state == "fired":
+                mark["fired_at"] = now
+            mark.update(extra)
+            scheduled[item["key"]] = mark
+            watches.update(self.store, item["watch"], scheduled=scheduled)
+            return True
+
+    def _scheduling_failed(self, item: dict, kind: str, key: str, rule_id, at_text: str, check: str, *, fired,
+                           now: float | None = None) -> None:
+        """A due scheduled item that cannot run (contract §6.8): one lane-2 notice from the pass with the exact
+        failure and receipt — the engine's indexed view, never a fresh read in it; undelivered, the line is held for
+        the successor. The item is marked failed, so later passes add no notice, line or child for that key."""
+        now = time.time() if now is None else now
+        program = item.get("program")
+        text = (f"{program}'s scheduled {kind} {key} (rule {rule_id}, due {at_text}) could not run: {check}. "
+                "Nothing was started.")
+        got = deliver(self.sb, program, text, event=fired, rule=f"return:clock:{key}", now=now, fresh=False)
+        if "delivered" not in got:
+            digest.add(self.store, program, text, held=True, now=now)   # never a lost notice: the successor's first
+        self._mark_scheduled(item, "failed", now=now, why=check, notice=got)   # message carries it
 
     def _scheduled(self, watch_id: int) -> dict | None:
         rows = self.store.read("SELECT body FROM sb_watches WHERE id=?", (watch_id,))
@@ -1018,7 +1147,8 @@ def _retain_delivery(store: Store, row: dict, w: dict, episode: dict, delivery: 
 
 
 def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="handled", handled_at=None):
-    """Finish this route and decide closure atomically with concurrent arms and candidates."""
+    """Finish this route and decide closure atomically with concurrent arms and candidates; a watch holding a
+    waiting scheduled item stays open (contract §6.8) — fired and failed items never hold a watch open."""
     with store.write("sb"):
         patch = {"route_action": episode.get("route_action"), "state": state, "hold": None}
         if handled_at is not None:
@@ -1031,7 +1161,9 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
             consumed.update(w.get("return_arms") or {})
         outstanding = any(old.get("state") in ("claimed", "routing", "waking", "owned") for old in episodes)
         if not outstanding and not current.get("pending_episode") \
-                and not (set(current.get("return_arms") or {}) - consumed):
+                and not (set(current.get("return_arms") or {}) - consumed) \
+                and not any(item.get("state") == "waiting"
+                            for item in (current.get("scheduled") or {}).values()):
             watches.close_row(store, w["id"], now=now)
 
 
@@ -1931,24 +2063,35 @@ def _classify_first_input(store: Store, c: dict, known: str, *, now=None) -> dic
 #   id=engine-sb@return_page_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.11): invoke or resume the same U1 operation through execute_step, never its start separately. Keep each job's P9 identity and the operation, identity, journal and receipt link. Exceptions retain this owner. Unproved jobs have no once outcome; settlement resumes U1 once, then a still-unproved receipt is escalated once and waits on the Conductor without respawning. Running with a native id finishes; a supplied failed receipt is consumed without inventing native-refusal proof.,
+#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.8, 6.11): invoke or resume the same U1 operation through execute_step, never its start separately — a matched page:OP row and a scheduled clock:KEY row (its stored plan rides its process evidence) alike. Keep each job's P9 identity and the operation, identity, journal and receipt link. Exceptions retain this owner. Unproved jobs have no once outcome; settlement resumes U1 once, then a still-unproved receipt is escalated once and waits on the Conductor without respawning. Running with a native id finishes; a supplied failed receipt is consumed without inventing native-refusal proof. A clock row whose stored plan names no page or operation sends one exact notice instead of a silent close.,
 # ]
 def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False, run_operation=None) -> str:
     """Resume one exact U1 operation and preserve every per-job receipt and known waiter.
 
     Neither an exception nor an unknown job writes a successful once outcome. A later settlement re-enters
     execute_step's journal; if that owner still cannot prove a start, deliver one exact escalation and wait on
-    judgment, without polling, replacing the target, or respawning a delivered escalation on every pass.
+    judgment, without polling, replacing the target, or respawning a delivered escalation on every pass. A
+    scheduled row (``rule = clock:KEY``) runs its stored plan from its process evidence; its per-job rows carry
+    the row's own tag.
     """
     tag = str(row.get("rule") or "")
-    operation = tag[len("page:"):] if tag.startswith("page:") else None
     program = row.get("program")
-    arms, labels = _page_arms(store, program, operation)
     evidence = row.get("evidence") or {}
     attention = evidence.get("page_attention")
     if attention:
         return _page_attention_notice(store, row, attention, program=program, now=now)
-    page = (evidence.get("process") or {}).get("page") or evidence.get("page")
+    process = evidence.get("process") or {}
+    if tag.startswith("clock:"):
+        # a scheduled PAGE row: its stored plan rides its process evidence (contract §6.8). A row whose evidence
+        # names no page or operation ran nothing: one exact notice, and its once outcome is proved (nothing ran).
+        if not process.get("page") or not process.get("operation"):
+            return _scheduled_page_missing_plan(store, row, act, program, tag[len("clock:"):], tag, now=now)
+        operation = process.get("operation")
+        page = process.get("page")
+    else:
+        operation = tag[len("page:"):] if tag.startswith("page:") else None
+        page = process.get("page") or evidence.get("page")
+    arms, labels = _page_arms(store, program, operation)
     arm = next(iter(arms.values()), None)
     page = page or (arm or {}).get("page")
     if not page:
@@ -1960,11 +2103,11 @@ def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False,
         if t.get("socket"):
             job_sockets[t.get("job")] = t["socket"]
     for job, socket in sorted(job_sockets.items()):
-        start = actions.intend(store, "start_seat", event=None, rule=f"page:{operation}:{job}", program=program,
+        start = actions.intend(store, "start_seat", event=None, rule=f"{tag}:{job}", program=program,
                                target=str(socket), now=now)
         if start is not None:
             return_actions.intend_once(store, start)
-    started = _started_rows(store, operation)
+    started = _started_rows(store, tag)
     _update_evidence(store, row, operation=operation, page=page, jobs=started, labels=labels)
     try:
         receipt = (run_operation(page, {"commitment_labels": labels, "jobs": started}) if run_operation is not None
@@ -2018,6 +2161,24 @@ def _page_attention_notice(store: Store, row: dict, attention: dict, *, program,
                     owner="conductor" if "delivered" in got and not other_pending else "child")
 
 
+def _scheduled_page_missing_plan(store: Store, row: dict, act, program: str, key: str, tag: str, *,
+                                 now=None) -> str:
+    """A scheduled PAGE row whose stored plan names no page or operation ran nothing (contract §6.8): one exact
+    notice through the existing wake owner — delivered, this once outcome is proved failed, because nothing ran;
+    held or unknown, the row keeps that notice pending, the way ``_page_attention_notice`` does. A matched
+    ``page:`` row keeps its own branch."""
+    now = time.time() if now is None else now
+    sb = _child_board(store)
+    text = (f"{program}'s scheduled page {key} could not run: its stored plan names no page or operation. "
+            "Nothing was started.")
+    got = _resume_notice(sb, store, row, program, text, event=None, rule=f"return:{tag}:failed", now=now)
+    if "delivered" in got:
+        return _close(store, row, act, "failed",
+                      {"why": "its stored plan names no page or operation", "notice": got}, now=now)
+    return _pending(store, row, {"why": "its stored plan names no page or operation", "notice": got},
+                    owner="conductor" if "delivered" in got else "child")
+
+
 def _page_arms(store: Store, program: str, operation: str | None) -> tuple[dict, dict]:
     """The armed records naming this operation, and each job's P9 identity: its socket's armed commitment's label."""
     arms, labels = {}, {}
@@ -2051,10 +2212,11 @@ def _invoke_operation(store: Store, page: str, labels: dict) -> dict:
     return asyncio.run(go())
 
 
-def _started_rows(store: Store, operation: str | None) -> list[dict]:
-    """The per-job start rows already intended for this operation (its child claimed them before its effects)."""
+def _started_rows(store: Store, tag: str) -> list[dict]:
+    """The per-job start rows already intended under this row's own tag (its child claimed them before its
+    effects): ``page:OP:JOB`` for a matched row, ``clock:KEY:JOB`` for a scheduled one."""
     rows = store.read("SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE ? ORDER BY id",
-                      (f"page:{operation}:%",))
+                      (f"{tag}:%",))
     return [{"job": (return_actions._view(r).get("rule") or "").split(":")[-1], "start": r["key"], "row_id": r["id"]}
             for r in rows]
 
