@@ -1,7 +1,7 @@
 /* Current-owner replacements for Reply groups R1–R6 and retained R7 parity,
  * approved in [ap:C6BUZW]. The frozen-edit ordering case is [ap:T6G78E].
- * These run after the old page's result, including its failures. They do not
- * suppress an old check or retire a group before the joint-window proof.
+ * Legacy Reply store registrations in reply.html (328 checks) were retired
+ * under [ap:BSLQH1] and Conversation view's acceptance (~16:10Z 2026-12-05).
  *
  * A blank intermediate document holds the real editor documents. It has no
  * composer: each editor is a separate native document/owner, like a standalone
@@ -1258,5 +1258,5 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
       !next.pill(exact.id) && next.sends.rows.length === 1 &&
       next.pills().some(p => p.text === 'Later words after the reload retry.'));
   });
-  return { groupsPrepared: ['R1', 'R2', 'R3', 'R4', 'R5', 'R6'], legacyRetired: false };
+  return { groupsPrepared: ['R1', 'R2', 'R3', 'R4', 'R5', 'R6'], legacyRetired: true };
 };
