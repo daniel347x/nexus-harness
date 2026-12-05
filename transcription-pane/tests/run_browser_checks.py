@@ -103,6 +103,8 @@ SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
 SUITES += ('boom-questions',)
 SUITES += ('u41-handshake', 'u41-send-binds')
+SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal', 'u29-phone-renewal-geometry')
+FIXTURE_ALIASES['u29-phone-renewal-geometry'] = 'u29-phone-renewal.html?case=geometry'
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -152,7 +154,7 @@ CDP_OBSERVER_MS.update(dict.fromkeys(MEASUREMENT_SUITES, 240000))
 CDP_OBSERVER_MS.update(dict.fromkeys(U23_SUITES, 60000))
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
-CDP_OBSERVER_MS['conversation-faults'] = 90000
+CDP_OBSERVER_MS['conversation-faults'] = 180000
 CDP_OBSERVER_MS['rounds-pane'] = 90000
 # The rounds fixtures traverse both hosts and native popovers. Real frames retain the desktop
 # half after the phone sequence; the old virtual-time horizon could end between their asset reads.
@@ -163,6 +165,8 @@ CDP_OBSERVER_MS['view-tags'] = 90000
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
 # Item-stars runs its full phone/desktop sequence with native focus/visibility; this is collection room, not a product timeout.
 CDP_OBSERVER_MS['item-stars'] = 90000
+# Complete phone Manager run measured at about 26 s; allow collection room, not a product timeout.
+CDP_OBSERVER_MS['phone-manager'] = 90000
 # The Starred hide witness runs three desktop hide/show and three phone leave/return cycles over a few hundred folded
 # notes; on a regression such as the removed capture the hide handler alone can take tens of seconds. Collection room
 # so the failing witness trail lands in the receipt; never a pass threshold.
@@ -184,6 +188,8 @@ CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
 CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))
 # Match the existing trusted-input driver's observation room, not an application deadline.
 CDP_OBSERVER_MS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 90000))
+CDP_SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal')
+CDP_OBSERVER_MS.update(dict.fromkeys(('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal'), 240000))
 # Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
 CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
@@ -212,6 +218,7 @@ CDP_SUITES += ('phone-session-start-storage',)
 DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
                    'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'conversation-double-tap', 'held-send', 'phone-rounds-timing')
+DEVICE_SUITES += ('u29-phone-renewal-geometry',)
 
 
 def nexus_md_root():

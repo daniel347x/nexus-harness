@@ -23,7 +23,7 @@
   const archive=(S,session,key,call=false)=>{
     const events=Array.from({length:550},(_,n)=>({seq:n,uuid:'history-u'+n,recordRef:'history-r'+n,kind:n%2?'assistant':'user',status:'stored',
       text:n===230?'Annual report: the exact saved item':'History message '+n,calls:[],time:1760000000+n}));
-    if(call){events[230].kind='assistant';events[230].calls=[{id:'prt_report',block:0,name:'Bash',status:'stored',archived:true,previewData:{command:'annual report'},star:{key,ref:'history-tool'}}];}
+    if(call){events[230].kind='assistant';events[230].calls=[{id:'prt_report',callRef:'history-r230_0',block:0,name:'Bash',status:'stored',archived:true,previewData:{command:'annual report'},star:{key,ref:'history-tool'}}];}
     else events[230].star={key,ref:'history-message'};
     const a={key:session,sessionRef:'h-'+session,scopeRef:'h-main',title:'Annual report conversation',events};S.archives[session]=a;return a;
   };
@@ -837,6 +837,7 @@
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const contextService = await read('context-service.js');
+    const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, itemStars, editRecords, noteEditor, noteCSS, glareCSS, marks]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'item-stars.js', 'edit-records.js', 'note-editor.js', 'note-editor.css', 'glare.css', 'marks.js'].map(read));
     // U23: a query flag runs one piece's checks over this fixture's real frames instead of the whole suite.
     const piece=new URLSearchParams(location.search).get('u23');
@@ -924,10 +925,10 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
-    const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+    const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging&&!chat().paintDue;
     // A row's own prose, without the controls the reply's end keeps in its last line (the ● and the ↩ at its room).
     const rowText=node=>{const p=node?.querySelector('.m-prose');if(!p)return '';const c=p.cloneNode(true);c.querySelectorAll('.m-read-room').forEach(x=>x.remove());return c.textContent.trim();};
     const rowOf=text=>[...el('messages').children].find(n=>rowText(n)===text);
@@ -1261,9 +1262,9 @@
     await until(()=>settled()&&d.querySelector('.m-flash'),'jump to B');await sleep(30);
     const flashed=d.querySelector('.m-flash');
     check('phone: Show in conversation opens another Manager read-only at exactly the starred row: viewed, not selected, the draft and saved target as they were '+
-      JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,from:chat().from,flashed:flashed?.querySelector('.m-prose')?.textContent}),
+      JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,lo:chat().top,hi:chat().hi,flashed:flashed?.querySelector('.m-prose')?.textContent}),
       api.state.viewing?.executionId===B.executionId&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched'&&
-      rowText(flashed)==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('target').hidden);
+      rowText(flashed)==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().top<=5&&chat().hi>=5&&!el('target').hidden);
     // Show from the collapsed row left it collapsed: the ★ tab comes back to the same list.
     el('view-starred').click();await sleep(30);
     check('phone: after Show from a collapsed entry the ★ tab comes back to the list, the entry still collapsed',api.state.view==='starred'&&!sheet.hidden&&item(bKey)&&!item(bKey).dataset.open);
@@ -1296,7 +1297,7 @@
     await until(()=>settled()&&chat().reader.backend==='history','History tail');
     api.starred('all');await sleep(30);await openItem(reportKey);item(reportKey).querySelector('.opc-stars-show').click();await sleep(160);
     record('phone: from the ★ list while reading History, live 443 resolves to History 230, outside its newest page',
-      chat()?.reader.backend==='history'&&chat()?.from===210&&rowText(d.querySelector('.m-flash'))==='Annual report: the exact saved item'&&sheet.hidden&&
+      chat()?.reader.backend==='history'&&chat()?.top<=230&&rowText(d.querySelector('.m-flash'))==='Annual report: the exact saved item'&&sheet.hidden&&
       PS.readerCalls.some(r=>r.backend==='history'&&r.address[0]===reportSession)&&PS.stars[reportKey].seq===443&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     const ocSession='opencode:ses_report123456',ocKey='item:'+ocSession+'@msg_report/prt_report',ho=archive(PS,ocSession,ocKey,true);
     PS.items[ocKey]={entry:{kind:'call',backend:'opencode',seq:443,excerpt:'Annual tool'},body:{kind:'call',name:'Bash',input:'annual report'}};

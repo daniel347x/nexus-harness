@@ -6039,7 +6039,7 @@ window.opcHelpContent = {
               ['**Every 6 hours**: 00:20, 06:20, 12:20, 18:20', '`oc.sh backup run --tier 6h`', 'The usage database and the Claude host\'s database.', '`wsl-backup-6h.timer`'],
               ['**Every day**, 04:30', '`oc.sh usage_db backup`', 'The usage database\'s own copy, into the Manager Library.', '`usage-db-backup.timer`, a user timer'],
               ['**Every day**, 05:15', '`oc.sh backup run --tier daily --library`', 'The daily base, then Git, then the Library set.', '`wsl-backup-daily.timer`'],
-              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: sweep, cut, export, delete. It runs `oc.sh archive_daily --apply --sweep-apply`, so the sweep freezes too. It fires only while this timer is enabled.', '`oc-archive-daily.timer`'],
+              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: cut, sweep, export, delete. It runs `oc.sh archive_daily --apply --sweep-apply`, so the sweep freezes too. It fires only while this timer is enabled.', '`oc-archive-daily.timer`'],
               ['**Every day**, while the App runs', '`oc.sh history sweep`', 'The month\'s image in the Library, then trimming.', 'None: the Manager App starts it'],
               ['**Every week**, Sunday 05:45', '`oc.sh backup verify`', 'Proves that every kind of copy reads back.', '`wsl-backup-weekly.timer`'],
               ['**Always on**', 'The tripwire\'s watcher', 'Watches the 17 sentinels in the WSL home.', '`oc-tripwire.service`'],
@@ -6966,7 +6966,7 @@ window.opcHelpContent = {
               {title: 'What the sweep freezes', lines: [
                 '- A piece whose own closing record is an accepted [[FINAL]]: the scope it closes. A closing record still marked as a draft counts only with the decision that accepted it, at the same revision. A title alone never counts.',
                 '- Steer and closed records, finished Navigator accounts and Conductor Reports, one work day old.',
-                '- A worker\'s page whose last real `## Result` or `## PARTIAL` heading is a Result, untouched for two work days. A heading inside a quoted or fenced example does not count, and a title that says continues, continuing, DISPATCHED, RUNNING, PARTIAL or HELD keeps the page out.',
+                '- A worker\'s page whose newest real marker heading (`## Result`, `## PARTIAL` or `## Continuation`) is a Result, untouched for two work days. A heading inside a quoted or fenced example does not count. The title is never read for state.',
                 '- A completed decision, a settled verdict or a completed handoff, wherever it is filed, untouched for two work days. Not one whose own record says it is a draft or partial, and not a verdict still pending.',
                 '- Any other page directly in the program\'s Working notes, whatever its title, once five complete work days have passed since anything under it was written. Never the Working notes folder itself, and never a page deeper down by this rule.',
               ]},
@@ -7029,7 +7029,7 @@ window.opcHelpContent = {
           {
             id: 'ab-y-daily', cat: 'ab-clock', name: 'The daily archive', cmd: 'oc.sh archive_daily --apply',
             in: 'One run wraps the sweep, the cut, the export and the delete. It happens every day while the archive\'s timer is on, and not at all while it is off.',
-            lives: 'When it runs, at 19:00 UTC: for each running full program, the freeze sweep first (the timer\'s run applies it, so it freezes what nothing holds), then the cut\'s plan, and it cuts when the plan is not held and at least 1 MiB has ripened. It seals the quick programs that are done and quiet. Then it exports and deletes every pending cut and every sealed program, in one batch, checking each frozen page after its one cache refresh.',
+            lives: 'When it runs, at 19:00 UTC: for each running full program, it plans and cuts when the plan is not held and at least 1 MiB has ripened, then applies the freeze sweep for the next day, even after a held or failed plan. Nothing frozen today can ripen today. It seals the quick programs that are done and quiet. Then it exports and deletes every pending cut and every sealed program, in one batch, checking each frozen page after its one cache refresh.',
             back: '**Every day**, by a system timer, while that timer is enabled. No Manager has to check in.',
             brief: [
               {title: 'When a program is cut', lines: [

@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8');
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const {pane} = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static/' + name), 'utf8');
@@ -185,7 +186,7 @@ function phone() {
   ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options); if (ctx.failNext) throw new Error('fixture provider down'); return {text:'Check the overnight test run.',cache:null}; }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
-  vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
+  vm.runInContext(__u29Model + '\n' + __u13Reader + '\n' + __u23Selection + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
   const api = ctx.api; api.drafts().load();
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   return {ctx, api, el, calls, launches};
@@ -300,7 +301,7 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
     return new Promise(resolve => { release = () => resolve({text:'Check the overnight test run.',cache:null}); }); }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
-  vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
+  vm.runInContext(__u29Model + '\n' + __u13Reader + '\n' + __u23Selection + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
   const api = ctx.api; api.drafts().load();
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   if (opencode) {

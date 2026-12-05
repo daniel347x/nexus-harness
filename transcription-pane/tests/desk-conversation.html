@@ -153,7 +153,7 @@
     const phoneScripts=[transport,files['vendor/marked.umd.js'],files['vendor/purify.min.js'],files['message-markdown.js'],records,previews,
       files['tool-reading.js'],files['vendor/highlight.min.js'],files['diff-view.js'],files['refine-defaults.js'],files['refine-core.js'],
       files['refine-settings.js'],files['context-service.js'],files['refine-view.js'],files['seen-latest.js'],files['quota-halt.js'],files['manager-order.js'],
-      files['conversation-selection.js'],files['conversation-reader.js'],files['m.js']+'\nwindow.fixtureApi=phoneManager;',files['handle-links.js']];
+      files['conversation-selection.js'],files['conversation-reader.js'],files['conversation.js'],files['m.js']+'\nwindow.fixtureApi=phoneManager;',files['handle-links.js']];
     const phoneLoaded=new Promise(resolve=>phone.onload=resolve);phone.srcdoc=inline(files['m.html'],[files['m.css'],files['diff-view.css']],phoneScripts);
     await phoneLoaded;pw=phone.contentWindow;await until(()=>pw.fixtureApi,'phone API');phoneApi=pw.fixtureApi;
     await until(()=>phoneApi.state.managers.length,'phone Manager list');await phoneApi.selectManager(pw.fixtureSession.executionId);

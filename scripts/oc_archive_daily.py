@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The daily archive run: sweep and cut full programs, seal quiet done quick programs, archive sealed heads and cuts.
+"""The daily archive run: cut then sweep full programs, seal quiet done quick programs, archive sealed heads and cuts.
 
     oc.sh archive_daily                         dry run: show sweeps, cuts, quick seals and sealed archives
     oc.sh archive_daily --apply                 apply the cuts, seals and archives in one batch (never the sweep)
@@ -8,9 +8,10 @@
     oc.sh archive_daily --sealed-only           skip cuts and pending pieces; use --limit N for a smaller batch
     oc.sh archive_daily --export-only [--apply] only the archive step, e.g. after attended `oc.sh archive_cut --apply`
 
-For each full program, first its freeze sweep (MasterSpec [ap:NMAS6N] §7.3, `oc.sh freeze_sweep`): a dry run unless
---sweep-apply, whose per-program summary is what is quiet and not frozen (G7); --apply alone never applies it. Then
-its cut (§6, `oc.sh archive_cut`): only ripe frozen roots move, read from the freeze facts, never from a note (A-2).
+For each full program, first its cut (§6, `oc.sh archive_cut`): only ripe frozen roots move, read from the freeze
+facts, never from a note (A-2). Then its freeze sweep (§7.3, `oc.sh freeze_sweep`), even after a held or failed plan:
+a dry run unless --sweep-apply, whose summary is what is quiet and not frozen (G7); --apply alone never applies it.
+Nothing frozen today can ripen today; the plan never sees this run's new freezes against its pre-sweep inventory.
 A program is held only when its register, journal, live sessions or inventory cannot be read (A-3), and it moves
 when at least --min-mib would.
 
@@ -113,7 +114,7 @@ def sweep_summary(data):
 #   id=oc-archive-daily@run_sweep,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The daily's call of the freeze sweep before a program's plan (§7.3): oc_freeze_sweep.sweep over the inventory the cut just read, a dry run unless --sweep-apply (archive_daily --apply alone never applies it); its output goes to the program's log and its summary into the row. It never stops the cut.,
+#   comment=The daily's freeze sweep after a full program's plan and cut, including a held or failed plan: oc_freeze_sweep.sweep over the cut's original inventory, where moved roots are already frozen and gate themselves out. Dry run unless --sweep-apply (archive_daily --apply alone never applies it); its output goes to the program's log and its summary into the row.,
 # ]
 async def run_sweep(wf, program, root, rows, args, log):
     apply = bool(getattr(args, "sweep_apply", False))
@@ -141,12 +142,13 @@ async def discover(wf, failures):
 #   id=oc-archive-daily@one_program,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One full program's sweep facts and cut plan; retain the plan's structured work days release and live-session facts for notice classification rather than guessing from logs. A full program Dan's pause holds (oc_seal_status.pause_hold: Program Core asked fresh only for a root holding a pause block, no answer counting as in force) carries paused {since, why} on its row, so the notice holds it on purpose and never offers a Seal; its cut still follows the release's and the work days' own rules. Cut only clean ripe material above the existing floor. Quick records never become a full cut; held and failed rows keep their size and exact reason.,
+#   comment=Plan and cut one full program before its sweep, so this run's new freezes never look like missing marks in the plan's earlier inventory. Sweep even after a held or failed plan; retain structured work days release and live-session facts for the notice. A full program Dan's pause holds (oc_seal_status.pause_hold: Program Core asked fresh only for a root holding a pause block, no answer counting as in force) carries paused {since, why} on its row, so the notice holds it on purpose and never offers a Seal; its cut still follows the release's and the work days' own rules. Cut only clean ripe material above the existing floor. Quick programs are never cut or swept; held and failed rows keep their size and exact reason.,
 # ]
 async def one_program(wf, program, args):
-    """Sweep, plan and cut; retain structured freeze facts (and Dan's pause) for the notice and report a failed
-    recheck as held."""
+    """Plan and cut, then sweep even on a held or failed plan; keep the notice's structured facts (and Dan's pause)
+    and recheck holds."""
     log, row = io.StringIO(), {"program": program}
+    sweep_inventory = None
     try:
         with redirect_stdout(log):
             root, parent, rows, interface = await cut.read_program(wf, program)
@@ -162,7 +164,7 @@ async def one_program(wf, program, args):
         paused = await oc_seal_status.pause_hold(found.group(1), root.get("note")) if found else None
         if paused:    # Dan's pause (§5.4, A4): the notice's fact; the cut below follows its own rules unchanged
             row["paused"] = paused
-        row["sweep"] = await run_sweep(wf, program, root, rows, args, log)
+        sweep_inventory = (root, rows)
         facts = await cut.read_facts(wf, program, root, rows, interface)
         with redirect_stdout(log):
             plan = cut.plan_cut(root, rows, facts, interface=interface)
@@ -192,6 +194,8 @@ async def one_program(wf, program, args):
         pass
     except (InventoryIncomplete, ValueError, RuntimeError, KeyError, OSError) as error:
         row.update(outcome="error", error=f"{type(error).__name__}: {str(error)[:300]}")
+    if sweep_inventory is not None:
+        row["sweep"] = await run_sweep(wf, program, *sweep_inventory, args, log)
     row["tree_bytes"] = await alerts.tree_bytes(wf, program)
     row["log"] = log.getvalue()
     return row
@@ -483,7 +487,7 @@ async def daily(args):
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run.,
+#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the post-cut freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run.,
 # ]
 def main(argv=None):
     """Run the archive preview or apply it under the existing cut lock."""
@@ -491,8 +495,8 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="apply cuts, quick seals and archives (default: dry run); "
                         "never the freeze sweep")
     parser.add_argument("--sweep-apply", action="store_true",
-                        help="let each program's freeze sweep (oc.sh freeze_sweep) freeze what it matches before its "
-                             "plan; without it the sweep is a dry run, whatever --apply says")
+                         help="let each full program's freeze sweep (oc.sh freeze_sweep) freeze what it matches after its "
+                              "plan and cut; without it the sweep is a dry run, whatever --apply says")
     parser.add_argument("--program", action="append", metavar="HANDLE", help="only this program (repeatable)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export-only", action="store_true", help="only the archive step for pending cuts")

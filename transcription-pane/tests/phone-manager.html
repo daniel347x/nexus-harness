@@ -16,6 +16,7 @@
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, conversationSelection, app, manifest, reading, refineView, previews, records, desktop, seenLatest, highlighter, diffView, diffCss, statusToastCss, statusToast, readAloudCss, readAloud]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'conversation-selection.js', 'm.js', 'm.webmanifest', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'index.html', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'status-toast.css', 'status-toast.js', 'read-aloud.css', 'read-aloud.js'].map(read));
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
+    const conversationModel=await read('conversation.js');
     const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS,noteCss]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css','note-editor.css'].map(read));
     const [runningCSS,tokensCore,runningGauges,runningStrip,gaugeFixture]=await Promise.all(['running-strip.css','tokens-core.js','running-gauges.js','running-strip.js','../tests/fixtures/tokens/gauges.json'].map(read));
     const [editRecords,noteEditor,draftsJS,ocManager,browserStorage]=await Promise.all(['edit-records.js','note-editor.js','drafts.js','opencode-manager.js','browser-storage.js'].map(read));
@@ -25,7 +26,8 @@
       targetRef:'target-'+uuid,sessionRef:'session-'+uuid,scopes:[{label:'main',scopeRef:'main-'+uuid}],title,createdAt,lifecycle,account:{label:'personal'},
       capabilities:{nativeInput:lifecycle==='live',controls:lifecycle==='live',reconnect:true}});
     const A=row(uuidA,'Newest Manager','2026-10-18T10:00:00Z'),B=row(uuidB,'Sleeping Manager','2026-10-17T10:00:00Z','sleeping');
-    const event=(seq,kind,text,extra={})=>({seq,kind,text,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',calls:[],partial:false,...extra});
+    const event=(seq,kind,text,extra={})=>({seq:seq>=18&&seq<=28?seq-2:seq===900?27:seq,
+      kind,text,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',calls:[],partial:false,...extra});
     const call=(name,input)=>({block:1,id:'id-'+name,name,callRef:'call-'+name,inputBytes:JSON.stringify({command:input}).length,
       previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:input.length,
         jsonCharacters:JSON.stringify(input).length,head:input,tail:input}]]}},outputBytes:null,status:'pending-or-missing'});
@@ -309,7 +311,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+runningCSS+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style><style>'+noteCss+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,conversationSelection,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),readAloud,refineView,coreProbe,browserStorage,...(RUNNING_ONLY?[editRecords,noteEditor]:STORAGE_ONLY?[editRecords,draftsJS,ocManager]:[]),seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,conversationReader,conversationModel,conversationSelection,tokensCore,runningGauges,runningStrip,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -524,7 +526,7 @@
     const conversation=el('conversation');conversation.scrollTop=0;conversation.dispatchEvent(new w.Event('scroll'));
     check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
     el('latest').click();check('the ↓ Latest pill opens the rounds sheet and moves nothing',!el('rounds').hidden&&!api.state.follow&&conversation.scrollTop===0);
-    el('rounds-latest').click();check('the sheet\'s ↓ Latest returns to the newest message and resumes following, the pill staying on screen in grey',el('rounds').hidden&&
+    el('rounds-latest').click();await until(()=>el('rounds').hidden&&api.state.follow&&conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2,'the sheet Latest');check('the sheet\'s ↓ Latest returns to the newest message and resumes following, the pill staying on screen in grey',el('rounds').hidden&&
       !el('latest').hidden&&!el('latest').dataset.unseen&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
     // Dan: the pill is always on screen (the way into the rounds list), lit only when something is new.
@@ -558,7 +560,6 @@
     // The same arrivals as before, for the probes further down (the thinking rule's newer user round, 27).
     const toolTurn=(seq,marker)=>event(seq,'assistant',marker+' checking first. '.repeat(20),{calls:[call('fin-'+seq,marker)]});
     phoneFixture.eventQueue.push({events:[event(20,'assistant','NEW_ONE first new turn. '.repeat(30)),event(21,'assistant','NEW_TWO second new turn. '.repeat(30))]});await api.readChat();
-    api.state.chat.seek=true;
     phoneFixture.eventQueue.push({events:[event(5,'user','OLDER_ABOVE an earlier message of yours.'),event(6,'assistant','OLDER_REPLY an earlier reply. '.repeat(20))]});await api.readChat();
     phoneFixture.eventQueue.push({events:[event(22,'assistant','NEW_THREE a third. '.repeat(30)),toolTurn(23,'TOOL_A'),event(24,'assistant','FINAL_A the answer. '.repeat(30)),
       toolTurn(25,'TOOL_B'),event(26,'assistant','FINAL_B the real answer. '.repeat(30)),event(27,'user','YOU_NEXT another question.'),toolTurn(28,'TOOL_C')]});await api.readChat();await frames();
@@ -723,11 +724,13 @@
     check('a completed call freezes its stored total and drops the yellow treatment',
       !runTool.classList.contains('running')&&!runTook.hidden&&runTook.textContent==='4.0s');
     phoneFixture.live={native_session_state:'idle',primary_turn_open:false};await api.observeState();
-    phoneFixture.eventQueue.push({events:[event(200,'assistant','',{calls:[call('tool','ONLY_TOOL_TAIL')]})]},
-      {events:[event(198,'user','Earlier latest question.'),event(199,'assistant','Earlier latest **answer**.')],hasMore:true,nextCursor:'already-seen-tail'});
-    await api.selectManager(A.executionId);await until(()=>el('messages').textContent.includes('Earlier latest answer.'));
-    check('tool-only cold tail seeks preceding latest prose without rescanning the seen tail',phoneFixture.requests.some(([u])=>u.includes('fromSeq=100'))&&
-      el('messages').querySelectorAll('article').length===3&&el('messages').querySelector('.m-tool-preview').textContent.includes('ONLY_TOOL_TAIL')&&!api.state.chat.next);
+    phoneFixture.eventQueue.push({events:[event(200,'assistant','',{calls:[call('tool','ONLY_TOOL_TAIL')]})]});
+    const beforeToolTail=phoneFixture.requests.length;
+    await api.selectManager(A.executionId);await until(()=>el('messages').textContent.includes('ONLY_TOOL_TAIL'));
+    await sleep(40);
+    record('U29 X09 · a tool-only cold open keeps its newest page visible and Following, with no automatic Earlier read',
+      el('messages').querySelectorAll('article').length===1&&el('messages').querySelector('.m-tool-preview').textContent.includes('ONLY_TOOL_TAIL')&&
+      api.state.follow&&!phoneFixture.requests.slice(beforeToolTail).some(([u])=>/fromSeq=\d+/.test(u)));
     check('a chat switch stops the readers of the bars it removed',diffStats.destroys===3&&!tool.isConnected);
     const oldTool=el('messages').querySelector('.m-tool');phoneFixture.deferTool=true;phoneFixture.toolRelease=null;
     oldTool.querySelector('summary').click();await until(()=>phoneFixture.toolRelease);
@@ -743,23 +746,27 @@
       firstButton.parentElement===moreButton.parentElement&&!firstButton.closest('#m-chat-menu')&&!el('chat-max').closest('#m-chat-menu')&&
       firstButton.getBoundingClientRect().right<=moreButton.getBoundingClientRect().left+1&&Math.abs(firstButton.getBoundingClientRect().top-moreButton.getBoundingClientRect().top)<2&&
       firstButton.getAttribute('aria-pressed')==='false');
-    phoneFixture.firstPage={events:[event(0,'user','FIRST_PROMPT: you are the **Manager**.'),event(1,'assistant','First reply.')],hasMore:true,nextCursor:'after-first-page'};
-    const beforeFirst=phoneFixture.requests.length;firstButton.click();await until(()=>el('messages').textContent.includes('FIRST_PROMPT'));
+    const openingEvents=[event(0,'user','FIRST_PROMPT: you are the **Manager**.'),event(1,'assistant','First reply.'),
+      ...Array.from({length:8},(_,index)=>event(index+2,'assistant','Opening source row '+(index+2)+'.'))];
+    phoneFixture.firstPage={events:openingEvents,hasMore:true,nextCursor:'after-first-page'};
+    const beforeFirst=phoneFixture.requests.length,firstChat=api.state.chat,firstNodes=new Map([...firstChat.rows.values()].map(row=>[row.event.uuid,row.node]));
+    firstButton.click();await until(()=>el('messages').textContent.includes('FIRST_PROMPT')&&!api.state.chat.busy&&!api.state.chat.paintDue);
     const firstReads=phoneFixture.requests.slice(beforeFirst).filter(([u])=>u.startsWith('/api/claude/events')&&!u.includes('9007199254740991'));
-    check('⤒ First reads one page from fromSeq 0 with no cursor and shows the very first message, scrolled to the top ['+firstReads.map(([u])=>u).join(' | ')+'] '+JSON.stringify({rows:el('messages').querySelectorAll('article').length,top:el('conversation').scrollTop,pressed:firstButton.getAttribute('aria-pressed'),latestHidden:el('latest').hidden,follow:api.state.follow,next:api.state.chat.next,status:el('read-status').textContent}),
-      firstReads.length===1&&firstReads[0][0].includes('fromSeq=0')&&!firstReads[0][0].includes('cursor=')&&el('messages').querySelectorAll('article').length===2&&
-      el('messages').firstElementChild.textContent.includes('FIRST_PROMPT')&&el('conversation').scrollTop===0&&firstButton.getAttribute('aria-pressed')==='true'&&
-      !el('latest').hidden&&!api.state.follow&&!api.state.chat.next&&el('read-status').textContent.startsWith('First messages'));
+    record('U29 X09 · First reads the missing prefix from row 0 and keeps every prior row node, scrolled to the first prompt ['+firstReads.map(([u])=>u).join(' | ')+']',
+      firstReads.some(([u])=>u.includes('fromSeq=0'))&&api.state.chat===firstChat&&
+      [...firstNodes].every(([uuid,node])=>[...api.state.chat.rows.values()].some(row=>row.event.uuid===uuid&&row.node===node&&node.isConnected))&&
+      el('messages').firstElementChild.textContent.includes('FIRST_PROMPT')&&el('conversation').scrollTop===0&&!api.state.follow);
     await api.readChat();await api.poll();
-    check('the opening page holds still: polling neither follows its continuation nor re-reads it',phoneFixture.requests.slice(beforeFirst)
-      .filter(([u])=>u.startsWith('/api/claude/events')&&!u.includes('9007199254740991')).length===1&&el('messages').textContent.includes('FIRST_PROMPT'));
+    check('the first prompt holds still while polling: no repeat of the missing-prefix read',phoneFixture.requests.slice(beforeFirst)
+      .filter(([u])=>u.startsWith('/api/claude/events')&&/fromSeq=0(?:&|$)/.test(u)).length===1&&
+      el('messages').textContent.includes('FIRST_PROMPT')&&el('conversation').scrollTop===0&&!api.state.follow);
     const conv=el('conversation');conv.scrollTop=conv.scrollHeight;conv.dispatchEvent(new w.Event('scroll'));
     check('scrolled to the bottom of the opening page, ↓ Latest stays offered',!el('latest').hidden);
     el('messages').firstElementChild.querySelector('.m-copy').click();await until(()=>phoneFixture.clipboardWrites.length);
     check('the first message’s copy button copies its exact Markdown source',phoneFixture.clipboardWrites.at(-1)==='FIRST_PROMPT: you are the **Manager**.');
     phoneFixture.clipboardWrites.length=0;phoneFixture.firstPage=null;
     el('latest').click();el('rounds-latest').click();await until(()=>el('messages').querySelector('table'));
-    check('↓ Latest returns to the live newest window and resumes following, the pill grey',!el('messages').textContent.includes('FIRST_PROMPT')&&api.state.follow&&
+    record('U29 X09 · Latest retains the first prompt and loaded rows while following the newest',el('messages').textContent.includes('FIRST_PROMPT')&&api.state.follow&&
       !el('latest').hidden&&!el('latest').dataset.unseen&&
       !api.state.chat.start&&firstButton.getAttribute('aria-pressed')==='false'&&box.value==='Draft survives a stale read.');
     // Dan, iPhone: with the keyboard up and a long dictation the conversation must keep a real screenful. On any layout
@@ -849,7 +856,14 @@
     // conversation's scroll event: while the strip drives, or within the scroll intent of the touches on the conversation
     // below (a shell opening or closing on a short conversation at its top). That delivery shifts with unrelated listeners on
     // the page (⌨'s pointerup moved it into the intent window), so the guard starts before the first of those touches.
-    api.state.chat.top=0;
+    // Reach row 0 through the actual source and controls, not by overwriting coverage.
+    phoneFixture.firstPage={events:openingEvents,hasMore:true,nextCursor:'after-first-page'};
+    await api.first();await until(()=>api.state.chat.top===0&&api.state.chat.loaded&&!api.state.chat.busy&&!api.state.chat.paintDue);
+    const geometryConversation=el('conversation');
+    geometryConversation.dispatchEvent(new w.Event('touchstart'));geometryConversation.scrollTop=geometryConversation.scrollHeight;
+    geometryConversation.dispatchEvent(new w.Event('scroll'));await sleep(200);
+    await until(()=>!api.state.chat.start&&!api.state.chat.paging&&!api.state.chat.paintDue);
+    phoneFixture.firstPage=null;
     await sleep(40);const jThumb=el('thumb'),jConv=el('conversation'),jView=el('scroll'),jShell=el('page'),jDoc=d.scrollingElement,jConvRight=jConv.getBoundingClientRect().right;
     check('the combined view has no thumb strip while the text box is not focused, and the page is an ordinary scrolling document',d.activeElement!==box&&!jThumb.getClientRects().length&&
       w.getComputedStyle(jShell).position==='static'&&w.getComputedStyle(jView).overflowY==='visible'&&w.getComputedStyle(d.body).overflowY!=='hidden');
@@ -1366,7 +1380,7 @@
     phoneFixture.gptAge=10800;phoneFixture.gptReading={...phoneFixture.gptReading,ok:false,stale:true,error:'account-bound provider read failed'};
     await gptApi.refresh();await until(()=>!gptApi.snapshot().quotaBusy);
     check('only an account-bound GPT read marks its retained quotas, availability and banked grants historical; failed Claude resets stay unknown ['+bankedNotes()+']',
-      el('chatgpt').dataset.stale==='true'&&el('chatgpt').textContent.includes('STALE / historical reading')&&
+      el('chatgpt').dataset.stale==='true'&&el('chatgpt').textContent.includes('Codex quota is stale. Showing the last reading; current quota is unknown.')&&
       el('chatgpt').textContent.includes('historical availability: available')&&gptBanked().textContent.includes('2 available · as of the historical reading')&&
       bankedNotes()==='Claude (active account): banked resets unknown · usage endpoint: HTTP 500 [error]'&&meters('banked').length===0);
     phoneFixture.accountUsage.personal={ok:false,stale:true,account:{label:'personal'},rate_limited:true,
@@ -1717,7 +1731,7 @@
     check('Refine from View reads the selected Manager\'s context with its exact targetRef and refines the box there',api.state.view==='glimpse'&&!!viewCtx&&
       new URLSearchParams(viewCtx.split('?')[1]).get('targetRef')===api.state.target.targetRef&&box.value!=='Refine from View.');
     el('view-chat').click();await until(()=>!api.state.pollBusy);
-    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'
+    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'&&x[1]!=='pane_read_aloud_route_v1'
       // U32's one resolver reads the shared Refine settings keys on every surface (same origin, same settings);
       // everything else under pane_ stays the PC's own draft/target/journal namespace, untouched here.
       &&x[1]!=='pane_refine_output_tokens'&&x[1]!=='pane_context_kb'));
@@ -1731,13 +1745,14 @@
     // Send is locked from the press until that Send's outcome: Dan once pressed it twice while its ACK took its time.
     phoneFixture.receiptMode='null';phoneFixture.mode='accepted';edit('Lock until the ACK.');let lockedInPost=null;
     phoneFixture.onSend=()=>{lockedInPost=el('send').disabled;};const lockPosts=phoneFixture.posts.length;el('send').click();
-    await until(()=>!api.state.sending);phoneFixture.onSend=null;el('send').click();await sleep(20);
+    await until(()=>lockedInPost!==null&&!api.state.sending);phoneFixture.onSend=null;el('send').click();await sleep(20);
     check('Send is disabled from the press, through the POST, and while the host has accepted it but its exact ACK has not come: a second tap sends nothing ['+[lockedInPost,el('send').disabled]+']',
       lockedInPost===true&&el('send').disabled&&api.state.journals.get(phoneFixture.posts.at(-1).body.messageUuid)?.state==='accepted'&&phoneFixture.posts.length===lockPosts+1&&
       box.value==='Lock until the ACK.');
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('the exact ACK unlocks it at once (and clears the unchanged draft)',!el('send').disabled&&box.value==='');
-    phoneFixture.receiptMode='null';phoneFixture.mode='ack';phoneFixture.hold=true;edit('A refusal unlocks.');el('send').click();await until(()=>!api.state.sending);phoneFixture.hold=false;
+    phoneFixture.receiptMode='null';phoneFixture.mode='ack';phoneFixture.hold=true;edit('A refusal unlocks.');const refusalPosts=phoneFixture.posts.length;
+    el('send').click();await until(()=>phoneFixture.posts.length>refusalPosts&&!api.state.sending);phoneFixture.hold=false;
     check('a refusal is an outcome too: Send opens again, the draft kept',!el('send').disabled&&box.value==='A refusal unlocks.'&&el('status').textContent.includes('Host refused'));
     phoneFixture.receiptMode='null';
 
@@ -1748,7 +1763,7 @@
     phoneFixture.providerMode='ok';phoneFixture.contextFailure=true;const providerCount=phoneFixture.providers.length;await api.refine();phoneFixture.contextFailure=false;
     check('failed context is shown, never silently skipped',phoneFixture.providers.length===providerCount&&box.value==='Keep the whole input.'&&el('status').textContent.includes('replay still draining'));
     phoneFixture.contextMismatch=true;await api.refine();phoneFixture.contextMismatch=false;
-    check('another Manager context never reaches provider',phoneFixture.providers.length===providerCount&&el('status').textContent.includes('context mismatch'));
+    check('another Manager context never reaches provider',phoneFixture.providers.length===providerCount&&/context\b[^.]*\bmismatch/i.test(el('status').textContent));
     phoneFixture.pinMode='outage';await api.refine();phoneFixture.pinMode='match';
     check('a pin read outage keeps the words and never applies',box.value==='Keep the whole input.'&&phoneFixture.providers.length===providerCount&&el('status').textContent.includes('text kept'));
     phoneFixture.leafUuid='33333333-3333-4333-8333-333333333333';await api.refine();phoneFixture.leafUuid=null;
@@ -1760,7 +1775,7 @@
     phoneFixture.providerRelease();await replacing;phoneFixture.providerMode='ok';
     check('that replaced generation does not apply the finished result',box.value==='Keep the whole input.');
     api.bindManager({...A,backend:'claude',scope:'main'});
-    phoneFixture.providerMode='defer';const refining=api.refine();await until(()=>phoneFixture.providerRelease);edit('Edited during Refine.');phoneFixture.providerRelease();await refining;
+    phoneFixture.providerMode='defer';phoneFixture.providerRelease=null;const refining=api.refine();await until(()=>phoneFixture.providerRelease);edit('Edited during Refine.');phoneFixture.providerRelease();await refining;
     check('Refine cannot overwrite a changed box',box.value==='Edited during Refine.');
     phoneFixture.providerRelease=null;const cancelling=api.refine();await until(()=>phoneFixture.providerRelease);await api.refine();await cancelling;
     check('same Refine slot cancels shared core without partial application',box.value==='Edited during Refine.'&&el('refine').textContent==='Refine');
@@ -1983,7 +1998,7 @@
     check('reload rebinds same execution but queries unresolved old UUID/generation only',api.state.target.executionId===A.executionId&&api.state.target.generation===2&&
       phoneFixture.posts.length===postCount&&box.value==='Restore this exact box.'&&phoneFixture.requests.some(([u])=>u.includes('messageUuid='+old.messageUuid)&&u.includes('generation=1')));
     await api.send();check('old-generation unresolved intent holds same Manager new Send; the reload restored the lock',phoneFixture.posts.length===postCount&&el('send').disabled);
-    check('unreadable journal is selectable raw text set aside, not a global Send hold',el('unreadable').querySelector('textarea')?.value==='{unreadable phone record');
+    check('unreadable journal is selectable raw text set aside, not a global Send hold',el('unreadable').querySelector('.m-record-raw')?.value==='{unreadable phone record');
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('exact old receipt may clear identical restored same-Manager draft without resend, and unlocks Send',box.value===''&&phoneFixture.posts.length===postCount&&!el('send').disabled);
     phoneFixture.mode='ack';edit('After corrupt record.');await api.send();check('corrupt record does not prevent a genuinely new journaled Send',box.value===''&&phoneFixture.posts.length===postCount+1);

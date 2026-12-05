@@ -100,7 +100,7 @@
         window.opcReply=parent.opcReply;`;
       const shared=['../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
         'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','edit-records.js','note-editor.js','marks.js','item-stars.js','seen-latest.js'];
-      const script=device==='phone'?files['conversation-reader.js']+'\n'+files['conversation-selection.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['conversation-selection.js']+'\n'+files['sessions.js'].replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;');
+      const script=device==='phone'?files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['conversation-selection.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['conversation-selection.js']+'\n'+files['sessions.js'].replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;');
       const markup=files[device==='phone'?'m.html':'sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+files[device==='phone'?'m.css':'sessions.css']+files['note-editor.css']+'</style></head>')
         .replace('</body>',()=>[mock,...shared.map(n=>files[n]),script].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');

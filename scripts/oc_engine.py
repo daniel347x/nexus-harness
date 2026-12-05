@@ -297,6 +297,8 @@ JOBS = (
     Job("wsl-backup-weekly", "the backup read-back test, weekly", 7 * DAY),
     Job("oc-archive-daily", "the Workflowy archive, daily", DAY),
     Job(DAILY, "the engine's daily pass, a frontier model's look at the background jobs, daily", DAY),
+    Job("oc-optimizer", "the wall-clock optimizer's doorbell and once-over across programs, every 30 minutes",
+        30 * MINUTE),   # installed by oc.sh optimizer install; absent until then: off, never told
     Job("oc-tripwire", "the WSL sentinel watcher, continuous"),
     Job("oc-memory-cap-watch", "the agent command memory cap and OOM watcher, continuous"),
     Job("cloudflared", "the Cloudflare phone door, continuous"),

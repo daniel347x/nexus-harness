@@ -247,52 +247,42 @@ const openCodePage=over=>({schemaVersion:1,backend:'opencode',source:'opencode',
   events:[],hasMore:false,nextCursor:null,deltaCursor:'od1',status:'complete',busy:false,runningCalls:[],...over});
 const failure=()=>new Response(JSON.stringify(env({status:'read-failure',error:'pane host read deadline; native execution untouched'})),{status:502});
 
-function phoneFixture() {
-  const elements=new Map(),timers=new Map(),requests=[];let timerId=0;
-  const el=id=>{if(!elements.has(id))elements.set(id,phoneNode('div',id));return elements.get(id);};
-  const lines=phoneNode('div','m-lines');lines.append(el('m-read-status'));
-  const doc={hidden:false,body:phoneNode('body','body'),documentElement:phoneNode('html','documentElement'),
-    getElementById:id=>elements.get(id) || el(id),createElement:tag=>phoneNode(tag),createTextNode:text=>({textContent:text,children:[]}),addEventListener(){}};
+async function phoneFixture() {
+  const {createNodePhone}=require('./u29-phone-fixture.js');
+  const requests=[];
   const answers={manager:()=>managerPage(),openCode:()=>openCodePage()};
-  const storage={map:new Map(),get length(){return this.map.size;},key(i){return [...this.map.keys()][i] ?? null;},
-    getItem(k){return this.map.get(k) ?? null;},setItem(k,v){this.map.set(k,String(v));},removeItem(k){this.map.delete(k);}};
-  const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,crypto:webcrypto,localStorage:storage,
-    document:doc,innerHeight:800,scrollY:0,scrollTo(){},requestAnimationFrame:()=>0,visualViewport:null,
-    matchMedia:()=>({matches:false,addEventListener(){},addListener(){}}),
-    performance:{now:()=>Date.now()},navigator:{clipboard:{writeText:async()=>{}}},
-    location:{protocol:'http:',href:'http://pane.test/m',search:'',origin:'http://pane.test'},
-    setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>timers.delete(id),setInterval:()=>0,clearInterval(){},
-    fetch:async url=>{requests.push(url);
+  const server={handle:async url=>{requests.push(url);
       if(url.startsWith('/api/claude/events'))return answers.manager();
       if(url.startsWith('/api/opencode/events'))return answers.openCode();
       if(url.startsWith('/api/claude/sessions'))return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'complete',hasMore:false,sessions:[]}));
+      if(url.startsWith('/api/opencode/programs'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'complete',sessions:[]}));
+      if(url.startsWith('/api/opencode/manager'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'view-only',error:'A fixture worker is not a Send target'}),{status:403});
       return new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline fixture: '+url}),{status:503});}};
-  vm.createContext(ctx);
-  vm.runInContext('globalThis.window=globalThis;',ctx);
-  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
-  const phone=ctx.__phone;
-  const settle=async(n=4)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
+  // Exact m.js bytes, with conversation.js and the C13 dependencies supplied by the shared U29 host.
+  const host=await createNodePhone({server}),phone=host.api,el=id=>host.document.getElementById(id);
+  const lines=el('m-lines');lines.append(el('m-read-status'));
+  const settle=host.settle,timers=host.timers;
   const bindManagerChat=()=>{
     phone.state.viewing=null;phone.state.target={...ROW};phone.state.selected=ROW.executionId;phone.state.managers=[];
-    phone.state.chat={revision:1,rows:new Map(),reader:phone.rules.READERS.manager,sessionRef:'sess1',scopeRef:'scope1',
-      executionId:ROW.executionId,generation:1,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,
-      top:null,hi:null,keep:null,paging:false};
+    phone.bindManager({...ROW},true);
     return phone.state.chat;
   };
-  // One resident row, as applyEvents leaves it: it must survive every read of this conversation.
-  const seedRow=()=>{
-    const node=phoneNode('article'), chat=phone.state.chat;
-    const row={key:'keep',node,head:phoneNode('div'),role:phoneNode('span'),time:phoneNode('span'),body:phoneNode('div'),speak:phoneNode('button'),
-      calls:new Map(),thinking:new Map(),event:{kind:'user',uuid:'keep-uuid',text:'kept',seq:0,recordRef:'keep',calls:[]},kind:'m-user'};
-    chat.rows.set('keep',row);el('m-messages').replaceChildren(node);
-    return row;
+  // One genuinely read resident row, with the same exact own key in both engines.
+  const seedRow=async()=>{
+    const previous=answers.manager;
+    answers.manager=()=>new Response(JSON.stringify(managerPage({events:[{
+      kind:'user',uuid:null,rowId:'keep',recordRef:'keep',text:'kept',seq:0,scope:'main',calls:[],thinking:[],partial:false,
+    }]})));
+    await phone.readChat();
+    answers.manager=previous;
+    return phone.state.chat.rows.get('keep');
   };
   const damagedCount=()=>{let n=0;const walk=list=>{for(const node of list){if(node.textContent===DAMAGED)n++;walk(node.children || []);}};walk(lines.children);return n;};
   return {phone,el,lines,answers,requests,settle,bindManagerChat,seedRow,damagedCount,timers};
 }
 
 test('U4.4 phone · a damaged page keeps the messages and shows exactly one quiet line beside the read status',async()=>{
-  const f=phoneFixture(),chat=f.bindManagerChat(),row=f.seedRow();
+  const f=await phoneFixture(),chat=f.bindManagerChat(),row=await f.seedRow();
   f.answers.manager=()=>new Response(JSON.stringify(managerPage({rowsUnreadable:true})));
   await f.phone.readChat();
   assert.equal(chat.damaged,true);
@@ -316,7 +306,7 @@ test('U4.4 phone · a damaged page keeps the messages and shows exactly one quie
 
 test('U4.4 phone · an ordinary page or an old host without the field shows no damaged line',async()=>{
   for(const [label,page] of [['an old host (the field absent)',()=>managerPage()],['an ordinary readable page',()=>managerPage({rowsUnreadable:false})]]) {
-    const f=phoneFixture();f.bindManagerChat();
+    const f=await phoneFixture();f.bindManagerChat();
     f.answers.manager=()=>new Response(JSON.stringify(page()));
     await f.phone.readChat();
     assert.notEqual(f.phone.state.chat.damaged,true,label);
@@ -326,7 +316,7 @@ test('U4.4 phone · an ordinary page or an old host without the field shows no d
 });
 
 test('U4.4 phone · the note coexists with "Catching up" once it has lasted 30 s, survives a slow read and clears on the repaired page',async()=>{
-  const f=phoneFixture(),chat=f.bindManagerChat(),row=f.seedRow();
+  const f=await phoneFixture(),chat=f.bindManagerChat(),row=await f.seedRow();
   f.answers.manager=()=>new Response(JSON.stringify(managerPage({rowsUnreadable:true})));
   await f.phone.readChat();
   assert.equal(f.damagedCount(),1);
@@ -349,7 +339,7 @@ test('U4.4 phone · the note coexists with "Catching up" once it has lasted 30 s
 });
 
 test('U4.4 phone · a viewed read-only conversation carries the same note, and its ordinary page clears it',async()=>{
-  const f=phoneFixture();f.bindManagerChat();
+  const f=await phoneFixture();f.bindManagerChat();
   f.answers.openCode=()=>new Response(JSON.stringify(openCodePage({rowsUnreadable:true})));
   f.phone.openSession({type:'open-session',schemaVersion:1,session:{backend:'opencode',id:'ses_abcdefgh1234',sessionRef:'ses_abcdefgh1234',
     scopeRef:'main',title:'a worker',label:'Worker'}});
@@ -364,7 +354,7 @@ test('U4.4 phone · a viewed read-only conversation carries the same note, and i
 });
 
 test('U4.4 phone · switching conversation clears the note at once; a damaged reopened conversation brings its own back',async()=>{
-  const f=phoneFixture(),chat=f.bindManagerChat();
+  const f=await phoneFixture(),chat=f.bindManagerChat();
   f.answers.manager=()=>new Response(JSON.stringify(managerPage({rowsUnreadable:true})));
   await f.phone.readChat();
   assert.equal(f.damagedCount(),1);

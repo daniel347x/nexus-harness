@@ -59,8 +59,8 @@ def test_native_dialog_fixtures_use_real_frames(tmp_path, suite, real_time_markd
     assert command[0] == '/mnt/c/Program Files/nodejs/node.exe'
     assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
     assert command[2] == f'http://127.0.0.1:12345/transcription-pane/tests/{suite}.html'
-    assert command[-2:] == [suite, '30000']
-    assert call.kwargs['timeout'] == 45
+    assert command[-2:] == [suite, '90000' if suite == 'phone-manager' else '30000']
+    assert call.kwargs['timeout'] == (105 if suite == 'phone-manager' else 45)
     assert not any('--virtual-time-budget' in arg for arg in command)
     assert outcome == 0
     assert results[0]['suite'] == suite

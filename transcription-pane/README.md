@@ -253,12 +253,11 @@ stay; newer messages follow by themselves.* (plus *Feel free to send messages me
 Manager), which clears itself with the next good read; the detail status line
 keeps its T5.6 wording. A failed or stalled navigation keeps the last visible rows and reports that it did not reach the destination.
 If the newest turn is already loaded, an unrelated Earlier failure does not stop Latest from following it. The phone's `/m` chat keeps the same rule (silent for 30 s, then *Catching up … the messages on screen
-stay; newer ones follow by themselves.*), and its resync (void handles, `stale-epoch`; also the same Manager
-rebound at a new generation, as after a Send reconnects a sleeping one) keeps the messages on screen until the same
-conversation's fresh first page arrives, instead of clearing them first. Read above the newest, the swap then keeps the
-reading place: the row being read (by its uuid; read in above the fresh page by position first when that page stops short
-of it) goes back where it was on screen once the scroll is still, not Following, and the Rounds pill offers what is new; while
-Following it stays at the end. A conversation chosen anew (a chip, ⤒ First, ↓ Latest) still opens at its newest. Otherwise it reads
+stay; newer ones follow by themselves.*), and its renewal (void handles, `stale-epoch`; also the same Manager
+rebound at a new generation, as after a Send reconnects a sleeping one) renews the same chat in place: the messages on
+screen and the reading place stay, every loaded row kept, the rows going back where they were on screen once the scroll is still,
+not Following, and the Rounds pill offers what is new; while
+Following it stays at the end. A conversation chosen anew (a chip) opens at its newest; ⤒ First and ↓ Latest keep every loaded row. Otherwise it reads
 *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
@@ -4655,8 +4654,10 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 
 **⋯ → ⚖️ Desk decisions** (right after Boom) opens a sheet over the whole View frame, on the phone and the desktop
 alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
-Read-only: nothing in it changes a ruling.
-- **From the conversation:** a Desk message is a compact sender line and one line per ruling, with its title, program
+Reading the history writes nothing. Its one action, **Generate report**, starts a report and records only the card's
+`report` link field; it never changes the ruling's decision, outcome or state.
+- **From the conversation:** a Desk message is a compact sender line and a title of up to three whole-word lines per ruling
+  (ellipsis when needed, the full title in its tooltip), with its program
   and **View ↗**. Its cobalt-blue to burnt-orange background and orange edge distinguish it from an ordinary green user
   message; Starred uses the same palette. **ℹ️** means information; **✋** appears only on an active card for Dan to decide. One tap opens that
   exact ruling alone in this sheet, highlighted, on the desktop and in `/m`. A `DR-YYYYMMDD-NNN` id
@@ -4671,6 +4672,9 @@ Read-only: nothing in it changes a ruling.
   same blue-orange palette, with sibling **View ↗** links that open one ruling without jumping. Notes, replies and holds
   keep their existing actions. Starred's **⚖️ Desk** choice narrows its existing starred or noted pool; it never adds an
   unstarred, unnoted item. The star/notes split uses the same presentation predicate seam, with no store change.
+- **Routing, not delivery:** **✋** waits on Dan, **ℹ️** reached the Manager with no decision needed, and **☑️** was decided
+  without being sent there. **Sent to you** filters by that routing, not delivery; the card's sent line is the delivery
+  record. An orange ring around **ℹ️** in View or the conversation means worth your attention, still no decision needed.
 - **Filters:** the window (**Hour · 6 h · Day · Week · All · One**, by when the Desk ruled; six hours on every normal opening). **One** has a
   `DR-YYYYMMDD-NNN` field and **Open** for reading an individual ruling by hand. Then the outcome chips with
   their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is
@@ -4693,6 +4697,13 @@ Read-only: nothing in it changes a ruling.
   **Evidence and gate** holds what was waiting, the gate's three answers, and every grill note with its basis, its own
   level badge (*L3 → L1* when a source's words were found at L1), *load-bearing*, **✓ verified**, when the words were
   said, and *not current* for stale ones. A ruling whose record carries no such data shows nothing level-related.
+- **Reports:** under the question, **💡 What is being asked** opens the report's plain-words lead from `lead.json`,
+  closed by default; a report without a usable lead has no fold. The top right offers **Report ↗** in a new tab
+  (**Report ready** without an address), a quiet **⏳** while writing, or **Generate report** for any card without one.
+  Generate report starts it without confirmation, then refreshes the card as **↻** does; a refusal stays in the quiet
+  line under the question. That line also says when writing started or why it did not start.
+- **Reading a report's finish:** there is no completion poller. Use **↻** for the next reading; a report that has landed
+  then shows its link and lead. The command equivalent is `oc.sh desk history --id DR-… --json`.
 - **Links:** 📄 or a handle in a ruling's text closes the sheet and opens it in View as a fresh root (*tapped in Desk
   decisions*); drafts, the Send target and the conversation are never touched. Escape or Close closes the sheet; it
   keeps its filters, readings and open folds.
@@ -4705,11 +4716,14 @@ Read-only: nothing in it changes a ruling.
   `nexus-data/memory/rulings/YYYY/MM/DD/DR-*.md` at HEAD (a file that does not read is listed as unreadable, never fatal).
   An id lists only its dated folder and parses only its matching file. The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A selection's
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
-  unusable. Nothing is written or stored.
-- **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart the
-  sheet says it needs the pane server restarted once. `oc.sh desk history` itself works as soon as it is on `main`.
-  Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `tests/test_desk_history.py` (the pane runner),
-  `--suite desk-history` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
+  unusable. History reads write nothing. The one action is `POST /api/desk/explain`, running the fixed
+  `oc.sh desk explain DR-… --json` through the same `DeskHistory` owner and changing only the `report` field.
+- **Activation:** loading the **Generate report** route needs one guarded pane-server restart; until it is loaded, the
+  card says “Generate report needs the pane server restarted once”. Reload the desktop page and `/m` for the icons,
+  filter, fold and report slot. Report configuration and automatic coverage: [Manager memory](../docs/memory.md#grill-me-and-explanation-reports).
+  Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `desk-explain.test.cjs`, `desk-attention.test.cjs`,
+  `tests/test_desk_history.py` and `tests/test_desk_explain_route.py` (the pane runner),
+  `--suite desk-history` and `--suite desk-explain` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
   `scripts/test_mem_desk.py` for the CLI. Compact-message checks: `desk-message.test.cjs`, `handle-links.test.cjs` and
   `--suite desk-conversation` (actual desktop conversation, phone Chat and cold View links, with named screenshots).
 
@@ -5171,7 +5185,7 @@ secondary lines keep the description then source):
   session, the row's position (`seq`) and UUID, the kind and, in a tool, input or output (the phone) or the call (a
   desktop tool bar). Its pop-up's **Show in conversation** (`opcShowTurn`) brings the conversation back on that session:
   - **phone** (`phoneShowTurn`): Chat on its Manager chip, or the viewed session reopened; a tool turn opens at the input
-    or output it came from. When its turn is not loaded, the phone reads from 20 rows before its position;
+    or output it came from. When its turn is not loaded, the phone extends the loaded run to its exact row;
   - **desktop** (`showTurn`): 💬 comes forward, on that session (found in the list by its identity, a subagent under its
     parent, an OpenCode conversation by its `ses_` id); a thinking turn opens its thinking, a tool turn flashes its bar
     (never an Inspect). If the turn is not loaded, the missing pages extend the current run. A missing row or item is
@@ -5757,7 +5771,7 @@ the sheet and jumps straight to it
 (`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
 under way: its first reply row) in the middle of what is on screen of the conversation, a reply taller than
 that from its top, and flashes it, no read state changed; a maximized text box gives
-the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
+the conversation back first, and a round no longer loaded extends the run to it, as
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
 **Mark all read** (a Manager conversation, once its outline is in) captures the currently known unread round keys and
 marks them read in the existing chunks of at most 2,000 keys. Switching conversations does not cancel those writes or
@@ -5774,16 +5788,16 @@ buttons do. With the text box maximized, where the conversation is not on screen
 as a small pill over the editor's top right corner beside the thumb margin, counted without layout:
 **2 unread** (red) for unread finished rounds, **⋯** while one is under way (amber while its rows are
 new), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
-window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
-its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: with the
-conversation's first row already loaded it scrolls to the top in place, nothing read and nothing dropped; otherwise it reads the
-conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
-still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
-newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as
+window that reaches the conversation's end has a round under way (a ⤒ First or Show bridge keeps a run that reaches the end,
+so the last rows' receipt stays in view). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: with the
+conversation's first row already loaded it scrolls to the top in place, nothing read and nothing dropped; otherwise it extends the same
+run back to the conversation's opening page and holds it
+still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** keeps every loaded row and
+follows the newest. **Scrolling past either end of what is loaded reads the next batch that way**, as
 on the desktop, so no stretch of a long conversation is out of reach (`phonePage` in `m.js`; the
-readers already page by position, so the server is unchanged). Near the top: the 100 rows just
-above the oldest one on screen, by position (`fromSeq`, stepping on when a byte-bounded page stops
-short), read at once and placed above without moving what you are reading, on back to the very first
+readers already page by position, so the server is unchanged). Near the top: the page just
+above the oldest one on screen, joined to the run by that page's own continuation, read at once and
+placed above without moving what you are reading, on back to the very first
 message. They are placed the moment your own scroll is still (`scrollStill`: nothing moved it for
 150 ms, a resting finger included): while a finger drags or a fling glides on, iOS owns the scroll
 position and the page sees it late, so the anchoring write made then was lost and threw the view up
@@ -5791,10 +5805,10 @@ the conversation, batch after batch. Near
 the bottom of ⤒ First's window (or of a turn opened from View): the rows after the newest loaded;
 at the conversation's last row the view becomes the live tail again (⤒ First released, new rows
 arriving below). Only your own scrolling pages (a touch, the wheel, keys, the thumb strip), never
-the page's own scroll writes. The live tail keeps its newest 80 prose turns while it follows, as long as you have
-never read above the newest; once you do, or page earlier rows in, nothing is trimmed: what you loaded stays while the
-conversation is open, back at the newest and Following included, so a round tapped in the sheet or ⤒ First scrolls to it in
-place (another conversation, the same one chosen again or a reload starts afresh). Rows loaded this
+the page's own scroll writes. The live tail keeps everything it read, up to the shared 16 MiB window's bound (no row
+cap): what you loaded stays while the
+conversation is open, back at the newest and Following included, and only the window's own byte bound ever evicts a row, so a round tapped in the sheet or ⤒ First scrolls to it in
+place (another conversation, a chip choice of the same one or a reload starts afresh). Rows loaded this
 way count as seen. Opened views keep their state while polling. Neither tool bodies nor
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
@@ -6989,10 +7003,10 @@ the cold tail; a scroll the page made itself reading nothing; a touch near the t
 read kept in place; pushing on to the very first message with every row on screen and nothing read past it; a live row
 arriving meanwhile (earlier pages kept, the badge new); ↓ Latest keeping them (every row still there two polls later);
 ⤒ First with the first row loaded scrolling to the top in place, nothing read; the conversation chosen again starting at its
-newest page, scrolling up reading the rows above again; a byte-bounded page stepping on without a gap; ⤒ First with its
+newest page, scrolling up reading the rows above again; a byte-bounded page joining the window by its continuation; ⤒ First with its
 first row not loaded reading it, paging down through the middle to the end and joining the live tail (its delta read next);
 a turn opened from View scrolled to in place when its row is loaded, else its window paging both ways; and a fresh tail
-never scrolled away from keeping its newest 80 prose messages as rows arrive. `phone-paging-fling` (a device suite) loads the actual
+never scrolled away from keeping every loaded row as rows arrive. `phone-paging-fling` (a device suite) loads the actual
 `/m` page at 428×751 with scroll anchoring off against a 1,500-row positional reader whose earlier page lands mid-fling, and
 checks at every frame that the row being read moves only by the fling itself, that the batch then appears above, and that one
 fling reads one batch, never cascading toward the start: under a momentum that carries on from the page's writes (Chrome's
@@ -7083,7 +7097,7 @@ OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordi
 nothing unread and no dot in a copy that is not a Manager's, a Manager's own copy showing the same read state as live by
 the same keys, none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
 and unrelated/concurrent marks retained. Dan's rounds jump on both devices: a 660-row conversation (120 prose messages, past
-the phone tail's 80 and the old 200-row window) read from ⤒ First down to its newest keeps every row; a round tapped in the
+the old 200-row window) read from ⤒ First down to its newest keeps every row; a round tapped in the
 list (a reply, then, back at the newest, one of Dan's messages) scrolls there in place with no position read, every row still
 loaded, centred and flashed; ⤒ First then scrolls to the top in place. On the desktop the 16 MiB byte cap still stops a
 runaway (30 rows of about 340 KB: 24 kept, one run up to the newest).
@@ -7322,8 +7336,8 @@ viewport and 844×390; an iPad Mini (744×1133) keeps the family in full with no
 `phone-send-reading` runs the same way at 428×751 with scroll anchoring off (the actual `/m` page with `drafts.js`, a
 positional Claude reader whose epoch and generation can change, the Refine provider held): Dan reads four or five turns
 up while a yellow draft's RA&S refines and he dictates into a second draft; the Send lands (his message below, the
-receipt clearing the yellow draft, its ✓ chip going) and his row stays where it was; then a `stale-epoch` resync whose
-fresh page stops short of that row (the rows between read by position before the swap), a Manager reply after it, and the
+receipt clearing the yellow draft, its ✓ chip going) and his row stays where it was; then a `stale-epoch` renewal that keeps
+his row in place (the same chat and rows, placed once the scroll is still), a Manager reply after it, and the
 same Manager rebound at generation 2 each leave it there, not Following; Following, a Send and a resync stay at the end;
 another Manager chosen opens at its newest. Then one turn above the newest (a conversation shaped like his, each step's
 thinking its own open row in the current round): reading the start of the second-to-last reply with the thinking box

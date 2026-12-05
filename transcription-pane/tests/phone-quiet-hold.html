@@ -29,7 +29,7 @@
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','tool-reading.js','vendor/highlight.min.js','diff-view.js','refine-defaults.js','refine-core.js','refine-settings.js',
       'context-service.js',
       'read-aloud-doc.js','read-aloud.js','refine-view.js','edit-records.js','note-editor.js','reply.js','marks.js','item-stars.js','seen-latest.js','quota-halt.js','manager-order.js',
-      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js','conversation-reader.js','conversation-selection.js'];
+      'older-manager.js','status-toast.js','opencode-manager.js','drafts.js','conversation.js','conversation-reader.js','conversation-selection.js'];
     const [html,app,...rest]=await Promise.all(['m.html',Q.get('app')||'m.js',...styles,...libs].map(read));
     const css=rest.slice(0,styles.length),scripts=rest.slice(styles.length);
     record('the fixture loaded the actual m.html, its styles and '+(Q.get('app')||'m.js')+' with marks.js, item-stars.js, reply.js and read-aloud.js at '+innerWidth+'×'+innerHeight,
@@ -76,12 +76,12 @@
         if(u.pathname==='/api/claude/sessions')return json(env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'}));
         if(u.pathname==='/api/claude/events'){
           // No position: the newest page. fromSeq: on from that row. A cursor: on from it; the live tail's delta is empty.
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):${TOTAL-PAGE};
-          if(q.cursor&&q.cursor.startsWith('delta:'))fixture.polls.push(performance.now());
+          const at=q.cursor?Number(q.cursor.split('_')[1]):q.fromSeq!==undefined?Number(q.fromSeq):${TOTAL-PAGE};
+          if(q.cursor&&q.cursor.startsWith('delta_'))fixture.polls.push(performance.now());
           const end=Math.min(${TOTAL},at+${PAGE}),more=end<${TOTAL};
           const events=Array.from({length:Math.max(0,end-at)},(_,i)=>fixture.event(at+i)).map(e=>q.lean?fixture.lean(e):e);
           return json(env({...identity(),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',
-            hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+${TOTAL},...(q.lean?{lean:true}:{})}));
+            hasMore:more,rowsAhead:more,nextCursor:more?'forward_'+end:null,deltaCursor:'delta_'+${TOTAL},...(q.lean?{lean:true}:{})}));
         }
         if(u.pathname==='/api/claude/state')return json(env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
           liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,

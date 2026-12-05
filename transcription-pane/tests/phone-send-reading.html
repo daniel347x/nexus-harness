@@ -24,7 +24,7 @@
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     if (contextService) scripts[5] += '\n' + contextService;
-    const reader=await read('conversation-reader.js'),selection=await read('conversation-selection.js'),app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const reader=await read('conversation-reader.js'),model=await read('conversation.js'),selection=await read('conversation-selection.js'),app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const uuid='55555555-5555-4555-8555-555555555555',other='66666666-6666-4666-8666-666666666666';
     const fx=window.sendFixture={errors:[],requests:[],unknown:[],calls:[],posts:[],receipts:new Map(),total:300,tail:100,epoch:'epoch-1',gen:1,extra:new Map(),
       pin:{leafRef:'leaf-ref-frozen',fileEpoch:'file-epoch-frozen',contextIdentity:'context-identity-frozen'}};
@@ -92,12 +92,12 @@
         }
         if(u.pathname==='/api/claude/events'&&q.sessionRef===C.sessionRef){
           if(q.fileEpoch&&q.fileEpoch!==fx.cEpoch)return json(env({status:'stale-epoch',error:'host epoch changed; reselect'}),409);
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):0,end=fx.cRows.length;
+          const at=q.cursor?Number(q.cursor.split('_')[1]):q.fromSeq!==undefined?Number(q.fromSeq):0,end=fx.cRows.length;
           return json(env({...who(C),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:fx.cEpoch,events:fx.cRows.slice(at,end),eventUpdates:[],
-            status:'complete',hasMore:false,rowsAhead:false,nextCursor:null,deltaCursor:'delta:'+end}));
+            status:'complete',hasMore:false,rowsAhead:false,nextCursor:null,deltaCursor:'delta_'+end}));
         }
         if(u.pathname==='/api/claude/events'&&q.sessionRef===fx.B.sessionRef)
-          return json(env({...who(fx.B),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch-b',status:'complete',hasMore:false,eventUpdates:[],deltaCursor:'delta:20',
+          return json(env({...who(fx.B),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch-b',status:'complete',hasMore:false,eventUpdates:[],deltaCursor:'delta_20',
             events:q.cursor?[]:range(0,20).map(n=>({seq:n,uuid:'b-'+n,recordRef:'b-record-'+n,scope:'main',calls:[],thinking:[],partial:false,time:1793400000+n,
               kind:n%2?'assistant':'user',text:'B ROW '+n+' '+'Another conversation. '.repeat(4)}))}));
         if(u.pathname==='/api/claude/events'){
@@ -105,10 +105,10 @@
           if(q.sessionRef!==A.sessionRef)return json(env({status:'stale-generation',error:'host generation changed; reselect'}),409);
           if(q.fileEpoch&&q.fileEpoch!==fx.epoch)return json(env({status:'stale-epoch',error:'host epoch changed; reselect'}),409);
           // No position: the newest page. fromSeq: from that row. A cursor (forward or delta): on from its position.
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fx.total-fx.tail);
+          const at=q.cursor?Number(q.cursor.split('_')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fx.total-fx.tail);
           const end=q.cursor||q.fromSeq!==undefined?Math.min(fx.total,at+100):fx.total,more=end<fx.total;
           return json(env({...who(A),sessionRef:A.sessionRef,scopeRef:q.scopeRef,fileEpoch:fx.epoch,events:range(at,end).map(fx.event),eventUpdates:[],
-            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward_'+end:null,deltaCursor:'delta_'+end}));
         }
         if(u.pathname==='/api/claude/context'){const text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
           return json(env({status:'stored',source:'host',...id(A),sessionRef:A.sessionRef,targetRevision:Number(q.targetRevision),
@@ -138,11 +138,11 @@
     }`;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+draftsCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5),reader,selection,app+'\nparent.sendFixture.api=phoneManager;']
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5),reader,model,selection,app+'\nparent.sendFixture.api=phoneManager;']
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),conv=el('conversation');
-    const chat=()=>api.state.chat,settled=()=>!!chat()?.loaded&&!chat().busy&&!chat().paging&&!chat().swap;
+    const chat=()=>api.state.chat,settled=()=>!!chat()?.loaded&&!chat().busy&&!chat().paging&&!chat().swap&&!chat().paintDue;
     const chip=key=>el('managers').querySelector('[data-execution-id="'+key+'"]');
     const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
     const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
@@ -158,7 +158,9 @@
     // Reading 30 px into row `seq`, four or five turns above the newest.
     const readAt=async seq=>{const row=[...chat().rows.values()].find(r=>r.event.seq===seq);
       await scrollTo(Math.round(conv.scrollTop+row.node.getBoundingClientRect().top-conv.getBoundingClientRect().top+30));return topRow();};
-    const resynced=async(was,what)=>{await until(()=>chat()&&chat()!==was&&settled()&&chat().fileEpoch===fx.epoch,what);await sleep(400);};
+    const resynced=async(was,what)=>{await until(()=>chat()&&settled()&&chat().fileEpoch===fx.epoch,what);await sleep(400);};
+    const survivorNodes=was=>new Map([...was.rows.values()].map(row=>[row.event.uuid,row.node]));
+    const keepsNodes=nodes=>[...nodes].every(([uuid,node])=>[...chat().rows.values()].some(row=>row.event.uuid===uuid&&row.node===node&&node.isConnected));
     record('the actual /m markup, m.js and drafts.js at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!api.drafts?.());
 
     await until(()=>el('managers').children.length===3,'three Manager chips');
@@ -187,12 +189,17 @@
     await section('a resync after the Send',async()=>{
       // The host's epoch changes (its row store rebuilt, a fallback index): the next read is refused stale-epoch, and the
       // fresh newest page (40 rows) stops short of the row Dan reads.
-      const mark=topRow(),was=chat(),before=fx.requests.length;fx.tail=40;fx.epoch='epoch-2';
+      const mark=topRow(),was=chat(),nodes=survivorNodes(was),low=was.top,before=fx.requests.length;fx.tail=40;fx.epoch='epoch-2';
       await resynced(was,'the resync');
       const h=at(mark),reads=fx.requests.slice(before).filter(u=>u.startsWith('/api/claude/events'));
       record('stale-epoch → resync → the fresh newest page: his place holds, not Following ['+JSON.stringify(h)+']',h.ok&&!api.state.follow&&!bottom());
-      record('…the rows between the fresh page and his row were read by position before the swap, so it is the same row (by its uuid), not a stand-in ['+
-        reads.map(u=>new URL(u,location.href).searchParams.get('fromSeq')||'tail').join(',')+']',reads.some(u=>/fromSeq=\d+/.test(u))&&has(251)&&chat().top<=251&&chat().keep===chat().top);
+      const renewed=reads.map(u=>new URL(u,location.href).searchParams).filter(q=>!q.has('fileEpoch')||q.get('fileEpoch')===fx.epoch);
+      const startsAtLow=renewed.length>0&&renewed[0].has('fromSeq')&&Number(renewed[0].get('fromSeq'))<=low;
+      let last=startsAtLow?Number(renewed[0].get('fromSeq')):null,upward=startsAtLow;
+      for(const q of renewed.slice(1)){if(q.has('fromSeq')){const at=Number(q.get('fromSeq'));if(at<last)upward=false;last=at;}else if(!q.has('cursor'))upward=false;}
+      record('U29 X07 · renewal rereads the held run from its low edge upward, never a newest page followed by the phone’s downward search ['+
+        reads.join(' | ')+']',upward&&has(251)&&chat().top<=low);
+      record('U29 X07 · the same chat and every survivor node remain after the epoch repair',chat()===was&&keepsNodes(nodes));
       record('…↓ Latest still offers the newest; nothing above his row trimmed',!el('latest').hidden&&has(chat().top)&&has(fx.total-1));
       const rows=fx.total;fx.extra.set(rows,{kind:'assistant',text:'NEW Manager reply after the resync. '.repeat(3)});fx.total++;
       await until(()=>settled()&&has(rows),'a Manager reply after the resync');await sleep(300);
@@ -201,10 +208,11 @@
 
     await section('the same Manager’s new generation',async()=>{
       // A sleeping Manager reconnected by a Send comes back with a new generation and new handles: the list rebinds it.
-      const mark=topRow(),was=chat();fx.gen=2;await api.loadManagers();await api.readChat();
+      const mark=topRow(),was=chat(),nodes=survivorNodes(was);fx.gen=2;await api.loadManagers();await api.readChat();
       await resynced(was,'the new generation');
       const h=at(mark);
       record('the same Manager rebound at generation 2: his place holds, not Following ['+JSON.stringify(h)+']',chat().generation===2&&h.ok&&!api.state.follow);
+      record('U29 X07 · generation renewal keeps the same chat and every loaded survivor node',chat()===was&&keepsNodes(nodes));
     });
 
     await section('Following',async()=>{
@@ -212,8 +220,9 @@
       await edit('Sent while Following');const posts=fx.posts.length,rows=fx.total;el('send').click();
       await until(()=>fx.posts.length===posts+1&&settled()&&has(rows),'the Send while Following');await sleep(300);
       record('Following at the end, a Send keeps following: his message in view at the end',api.state.follow&&bottom());
-      const was=chat();fx.epoch='epoch-3';await resynced(was,'a resync while Following');
+      const was=chat(),nodes=survivorNodes(was);fx.epoch='epoch-3';await resynced(was,'a resync while Following');
       record('…and a resync then stays at the end, Following',api.state.follow&&bottom()&&has(fx.total-1));
+      record('U29 X07 · a Following renewal also keeps the same chat and survivor nodes',chat()===was&&keepsNodes(nodes));
     });
 
     await section('another conversation',async()=>{
@@ -253,11 +262,11 @@
       // Once more, his message arriving through a resync (the host's epoch changed at that Send): the swap's place, past the fold.
       fx.cRows.push(...fx.cRound(fx.cRows.length));const t=fx.cRows.length-10;
       await until(()=>settled()&&has(t+9),'a third round');await sleep(300);
-      before=await place(t+4,40);const was=chat();fx.cEpoch='epoch-c2';
+      before=await place(t+4,40);const was=chat(),replyNode=rowOf(t+4).node;fx.cEpoch='epoch-c2';
       const third=await send('C three: dictated with the keyboard up, then a resync');
-      record('keyboard up, his message arriving through a stale-epoch resync: the swap keeps the reply where it was, past the fold ['+
-        JSON.stringify({before,after:yOf(t+4),swapped:chat()!==was,folded:!open(t+3),follow:api.state.follow})+']',
-        chat()!==was&&chat().fileEpoch==='epoch-c2'&&has(third)&&!open(t+3)&&Math.abs(yOf(t+4)-before)<=2&&!api.state.follow);
+      record('keyboard up, his message arriving through a stale-epoch resync: renewal keeps the same reply node where it was, past the fold ['+
+        JSON.stringify({before,after:yOf(t+4),sameChat:chat()===was,sameNode:rowOf(t+4).node===replyNode,folded:!open(t+3),follow:api.state.follow})+']',
+        chat()===was&&rowOf(t+4).node===replyNode&&chat().fileEpoch==='epoch-c2'&&has(third)&&!open(t+3)&&Math.abs(yOf(t+4)-before)<=2&&!api.state.follow);
       // A short thinking block over the reply: above the frame (the conversation's box begins above it, keyboard up) its
       // tool row, which the box's own top would anchor, and the fold under that row.
       fx.cRows.push(...fx.cRound(fx.cRows.length,4));const v=fx.cRows.length-10;

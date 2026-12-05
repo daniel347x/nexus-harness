@@ -1616,3 +1616,14 @@ def test_a_retelling_in_the_brief_form_still_names_the_rise():
         "processes": 68, "baseline": {"count": 48, "at": T + 10 * M, "told": True}}}}
     brief = oc_engine._within_cap("x" * 5000, [("claude-host", due)], T + 20 * M)
     assert f"- claude-host: DOWN since {hhmm(T)}, risen again to 68 Claude processes (20 above 48)" in brief
+
+
+def test_the_wall_clock_optimizers_timer_is_watched_and_quiet_until_it_is_installed(world):
+    """Agreed by the engine's Conductor (Q&A [ap:6O2682]): one row after the daily pass. Its timer is absent until
+    `oc.sh optimizer install` (the Manager's or the Desk's word), and an absent timer reads off, never told."""
+    units = [job.unit for job in oc_engine.JOBS]
+    assert units.index("oc-optimizer") == units.index(oc_engine.DAILY) + 1
+    job = watchdog("oc-optimizer")
+    assert job.every == 30 * M and not job.user and not job.answers and not job.bookmark
+    world.jobs = {"oc-optimizer": {"service": {"installed": False}, "timer": {"installed": False}}}
+    assert watch(world, T)["jobs"]["oc-optimizer"] == "off" and world.sent == []

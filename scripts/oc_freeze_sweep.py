@@ -10,8 +10,8 @@
 The rules are a closed list; each freeze carries its rule as basis, so a rule that misfires shows as contested freezes.
 S1 an accepted FINAL's scope (its gate_record, `consolidation:` or bare layout; a payload still saying DRAFT only with
 its matching explicit acceptance at the same revision). S2 records in the prog-steer and prog-closed families, finished
-Navigator accounts and Conductor Reports, one work day old. S3 a page ending in a real Result, read outside fenced
-examples, not titled as continuing, DISPATCHED, RUNNING, PARTIAL or HELD, untouched for W work days. S4 a completed
+Navigator accounts and Conductor Reports, one work day old. S3 a page whose newest real Result, PARTIAL or Continuation
+heading is a Result, read outside fenced examples, untouched for W work days, whatever its title. S4 a completed
 decision, settled verdict or completed handoff anywhere beneath the root (typed, a bare verdict, a `decision:` block,
 a `⚖️ DECISION · …` title; never a typed Result or Consolidation, which S3 and S1 decide, nor a record whose own
 status says DRAFT or PARTIAL or whose own verdict is unsettled), untouched for W work days.
@@ -19,6 +19,7 @@ S5 a page directly inside a Working-notes placement, untouched for five complete
 control record, a pinned page, anything at, above or beneath a live or unclear session's socket, or anything in a
 program with no work day since the page's last write. It is the one place that reads headings and gate records, and
 it can only freeze (A-5). It never moves, exports or deletes anything.
+Read a record's own typed block or facts first, a title only when it has none; that legacy fallback never grows.
 """
 from __future__ import annotations
 
@@ -33,11 +34,6 @@ import sys
 import oc_freeze
 from oc_archive_inventory import HandleIndex, decode_record, handle_tokens, title
 
-CONTINUING = re.compile(r"\bcontinu(?:es|ing)\b", re.I)
-# CF-22 (rev 5): the status words a title uses for work that goes on, read as the status words they are: uppercase
-# anywhere in the title, or in any case as a whole ` · ` segment of it, never as an ordinary word inside a phrase.
-STATUS_RE = re.compile(r"\b(?:DISPATCHED|RUNNING|PARTIAL|HELD)\b")
-STATUS_WORDS = ("dispatched", "running", "partial", "held")
 STEER_KINDS = ("exchange_record", "declared_closed", "navigator_account", "conductor_report")
 # S4's records, anywhere beneath the root (rev 5, CF-13 and CF-19), and the settled root audit Dock.
 RECORD_KINDS = ("typed_gate_record", "settled_verdict", "decision_block", "decision_title")
@@ -57,7 +53,7 @@ FENCE_LINE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
 # The legacy inline language-fence compatibility: prose, then a run with nothing but a language word right after it
 # (`inline ```markdown`). A run with words after it, or one inside a code span, opens nothing.
 INLINE_FENCE = re.compile(r"[ \t]*\S.*?[ \t](`{3,}|~{3,})([A-Za-z][\w.+#-]*)[ \t]*")
-HEADING_RE = re.compile(r"##[ \t]+(Result|PARTIAL)\b", re.I)
+HEADING_RE = re.compile(r"##[ \t]+(Result|PARTIAL|Continuation)\b", re.I)
 LABEL_RE = re.compile(r"(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b", re.I)
 DECISION_TITLE = re.compile(r"\W*DECISION\s*·")  # CF-19's structured title: `⚖️ DECISION · …`
 ACCEPT_RE = re.compile(r"\s*ACCEPT(?:ED|S)?\b", re.I)
@@ -112,7 +108,7 @@ def strip_fences(note):
 
 
 def final_heading(note):
-    """'result' or 'partial': the last real `## Result` or `## PARTIAL` heading outside fenced examples, else None."""
+    """The last real Result, PARTIAL or Continuation marker heading outside fenced examples, lowercased, else None."""
     last = None
     for line in strip_fences(note).split("\n"):
         heading = HEADING_RE.match(line)
@@ -122,17 +118,10 @@ def final_heading(note):
 
 
 def completed_result(note):
-    """S3's ending (CF-12): the page's last real Result-or-PARTIAL heading, read outside fenced and inline-labelled
+    """S3's ending (CF-12): the page's last real Result, PARTIAL or Continuation heading, outside fenced and inline-labelled
     examples, is a Result. A prose mention of backticks or tildes opens no fence, so it never hides the real report;
-    a template's heading inside a fence, a blockquote or a code span is never one; a genuine later PARTIAL wins."""
+    a template's heading inside a fence, a blockquote or a code span is never one; a later PARTIAL or Continuation wins."""
     return final_heading(note) == "result"
-
-
-def unfinished_title(text):
-    """CF-22 (rev 5): a title that says its work goes on: continues or continuing, or a DISPATCHED, RUNNING, PARTIAL
-    or HELD status (uppercase anywhere, or any case as a whole ` · ` segment). S3 and S4 both read it."""
-    return bool(CONTINUING.search(text) or STATUS_RE.search(text)
-                or any(part.strip().lower() in STATUS_WORDS for part in text.split("·")))
 
 
 def record_time(row):
@@ -275,7 +264,7 @@ def final_record(note, gate):
 
 def matching_acceptance(row, record, index, gates):
     """CF-16: the explicit acceptance of a FINAL whose payload still says DRAFT → the DECISION's row, else None. The
-    payload's `accepted.decision` must link a typed Decision, not titled as unfinished, whose decision opens with
+    payload's `accepted.decision` must link a typed Decision whose own record is not unfinished, whose decision opens with
     ACCEPT and which names this FINAL and the payload's own revision. A title, a dispatch's plan, a quoted record, an
     older revision or a REVISE is no acceptance."""
     accepted, revision = record.get("accepted"), record.get("rev")
@@ -287,7 +276,7 @@ def matching_acceptance(row, record, index, gates):
     for token in handles(accepted.get("decision")):
         decision = index.resolve(token)
         gate = gates.get(decision["id"]) if decision else None
-        if not gate or gate.get("artifact") != "Decision" or unfinished_title(title(decision)):
+        if not gate or gate.get("artifact") != "Decision" or unfinished_record(gate):
             continue
         said = " ".join(str(gate.get(field) or "") for field in ("decision", "target"))
         if (ACCEPT_RE.match(str(gate.get("decision") or "")) and any(name in said.lower() for name in names)
@@ -299,11 +288,11 @@ def matching_acceptance(row, record, index, gates):
 def s4_record(row, gate):
     """S4's shapes (CF-13, CF-19; DECISION [ap:TZBKKU]) → kind, or None: a typed Decision, Verdict or Handoff, a
     settled bare verdict, a `decision:` block, or a structured `⚖️ DECISION · …` title over prose. A typed Result or
-    Consolidation is never S4 (S3 and S1 decide them); neither is a page titled as unfinished, one whose last real
-    heading is a PARTIAL, a quoted, fenced or labelled template, or a record whose own status says DRAFT or PARTIAL
+    Consolidation is never S4 (S3 and S1 decide them); neither is a page whose last real heading is a PARTIAL or
+    Continuation, a quoted, fenced or labelled template, or a record whose own status says DRAFT or PARTIAL
     or whose own verdict is unsettled (unfinished_record): no title or prose fallback makes that record complete."""
     note = row.get("note")
-    if unfinished_title(title(row)) or final_heading(note) == "partial" or unfinished_record(gate):
+    if final_heading(note) in ("partial", "continuation") or unfinished_record(gate):
         return None
     artifact = (gate or {}).get("artifact")
     if artifact in RECORD_ARTIFACTS:
@@ -323,7 +312,7 @@ def s4_record(row, gate):
 #   id=oc-freeze-sweep@close_evidence,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The sweep's reader of finished records (one definition site; the cut reads none of it, A-2): accepted FINALs in the gate_record, consolidation and bare layouts (a DRAFT payload only with its matching explicit acceptance at the same revision) close their scope; real Results read outside fenced examples; root audit Docks with one settled verdict child; completed decisions, settled verdicts and handoffs anywhere (never a typed Result or Consolidation, never a record whose own status says DRAFT or PARTIAL or whose own verdict is unsettled, never inside a closure that already covers them); root report and seal blocks; then write-once records at any depth (prog-steer/prog-closed, finished Navigator sockets). Rules S1-S5 (matches) read it.,
+#   comment=The sweep's reader of finished records (the cut reads none of it, A-2): accepted FINALs in the gate_record, consolidation and bare layouts (a DRAFT payload only with its matching explicit acceptance at the same revision) close their scope; newest real Result/PARTIAL/Continuation headings decide S3, never title status words; root audit Docks with one settled verdict child; completed decisions, settled verdicts and handoffs anywhere (never a typed Result or Consolidation, an unfinished own record or a newest PARTIAL/Continuation, never inside a closure that already covers them); root report and seal blocks; then write-once records at any depth (prog-steer/prog-closed, finished Navigator sockets). Rules S1-S5 (matches) read it.,
 # ]
 def close_evidence(rows, index, members, root_id=None, warnings=None):
     """Record-role evidence, never node-title or written-date proof (the one title shape is CF-19's DECISION).
@@ -476,7 +465,7 @@ def handle_of(row):
 #   id=oc-freeze-sweep@matches,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Rules S1-S5 over the program's inventory (§7.3 rev 5), each match with its rule, the record it rests on, its last write (the newest record time in its subtree) and the work days the rule needs: S1 an accepted FINAL's scope (1); S2 prog-steer/prog-closed records, finished Navigator accounts and Conductor Reports (1); S3 a page ending in a real Result not titled continuing, DISPATCHED, RUNNING, PARTIAL or HELD (W); S4 a completed decision, settled verdict or handoff anywhere, or a settled root audit Dock (W); S5 any other page directly inside a Working-notes placement, title-independent (5).,
+#   comment=Rules S1-S5 over the program's inventory, each match with its rule, the record it rests on, its last write (the newest record time in its subtree) and the work days the rule needs: S1 an accepted FINAL's scope (1); S2 prog-steer/prog-closed records, finished Navigator accounts and Conductor Reports (1); S3 a page whose newest real Result/PARTIAL/Continuation heading is a Result, whatever its title (W); S4 a completed decision, settled verdict or handoff anywhere, or a settled root audit Dock (W); S5 any other page directly inside a Working-notes placement (5).,
 # ]
 def matches(rows, root_id, *, window):
     """[{'row', 'rule', 'ref', 'last', 'needs', 'kind'}] for every node a rule S1–S5 matches. S5 takes a page
@@ -496,8 +485,6 @@ def matches(rows, root_id, *, window):
         elif kind in STEER_KINDS:
             rule, needs = "S2", 1
         elif kind == "completed_result":
-            if unfinished_title(title(row)):
-                continue  # a result titled as continuing (or dispatched, running, partial, held) is never S3
             rule, needs = "S3", window
         elif kind in S4_KINDS:
             rule, needs = "S4", window

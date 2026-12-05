@@ -6,12 +6,16 @@
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
     bash …/oc.sh optimizer status ["[ap:ROOT]"] [--json]
     bash …/oc.sh optimizer digest "[ap:ROOT]" [--since 2026-12-03T16:45Z] [--until 2026-12-04T13:40Z] [--json] [--out DIR]
+    bash …/oc.sh optimizer sweep [--dry-run] · fleet [--dry-run] · install [--dry-run]
 
 The wall-clock optimizer (design [ap:G6ZET3]; manual [ap:3XGMY1]) is a frontier seat the Conductor starts every few
 hours to find any way the program could finish sooner. `start` is the one command: it refuses while a pass runs (exit
 2), builds the digest, picks the seat from the `wallclock_optimizers` ladder (exit 3 when no rung is open), writes the
 socket and its prompt, starts the seat --no-wait and prints the background wait. The pass ends with `done`, which says
-when the next is due; `skip` is the Conductor's recorded exception; `status` says what is due where.
+when the next is due; `skip` is the Conductor's recorded exception; `status` says what is due where. `sweep` is the
+oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the Manager's or the Desk's word): it
+reminds an overdue program's Conductor, tells the inbox after two unanswered reminders, and starts `fleet`, the
+once-over across programs, every six hours while two or more programs run. It starts nothing inside a program.
 
 The digest (§3) is where a program's hours went, in one file, built by script so the frontier pass reads instead of
 gathers: the critical path (when no primary worker was working, and what else ran then), per-session time with the
@@ -402,24 +406,81 @@ def _bounded(fn, seconds: float):
         pool.shutdown(wait=False)
 
 
-def program_facts(program: str, *, fresh: bool = True) -> dict:
-    """What Program Core's index holds about a program and its passes → {handle, kind, name, status, activity,
-    conductor, first_started, passes: [{sid, started, state, at}] newest first}, or {error, passes: []}. The passes
-    are its members stamped ANALYST.wallclock; with `fresh`, each pass's state is read from its backend now."""
+FINISHED = ("done", "halted", "sealed")   # a program's own record says it has stopped: never rung, never counted
+
+
+# @beacon[
+#   id=oc-optimizer@declared_status,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A program's own record's status, its sessions' liveness aside: Program Core's one status rule (engine.meta.rules.program_status) over the view's lifecycle (seal records, program_interface.seal), its 📇 card's current Result and its root's quick_state with no open work, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread.,
+# ]
+def declared_status(view) -> str | None:
+    """The program's own record's status, its sessions' liveness aside: Program Core's one status rule
+    (engine.meta.rules.program_status) over the view's lifecycle (the seal records, program_interface.seal), its 📇
+    card's current Result and its root's quick_state, with no open work, as oc_seal_status.record_finished reads "the
+    record says finished" → sealed · done · halted · running · UNKNOWN; None when the step has not read the root yet."""
+    from engine.meta import rules
+    records, lifecycle = getattr(view, "records", None), getattr(view, "lifecycle", None)
+    if not isinstance(records, dict) and not (lifecycle or {}).get("sealed"):
+        return None
+    records = records if isinstance(records, dict) else {}
+    quick = records.get("quick") if isinstance(records.get("quick"), dict) else {}
+    return rules.program_status(lifecycle, open_work=False, card=records.get("card"), quick_state=quick.get("state"))
+
+
+def finished_reason(facts: dict) -> str | None:
+    """Why the program is finished by its own record (done, halted or sealed), even while Program Core reads it running
+    from leftover sessions; None when it is not, or its record is unread or says nothing (today's reading stands)."""
+    status, declared = facts.get("status"), facts.get("declared")
+    if status in FINISHED:
+        return f"finished: status {status}"
+    if declared in FINISHED:
+        return (f"finished: its own record says {declared} (the seal, its card's current Result or quick_state), "
+                f"though Program Core reads it {status or 'unknown'} from its sessions")
+    return None
+
+
+def pass_sessions(st: dict) -> list[str]:
+    """The pass sessions this program's state file recorded (its last start, then its start history), newest first:
+    start's own record of what it started, whatever role Program Core gives those sessions."""
+    starts = [st.get("last_start") or {}, *(st.get("history") or [])]
+    return list(dict.fromkeys(s.get("session") for s in starts if isinstance(s, dict) and s.get("session")))
+
+
+def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
+    """What Program Core's index holds about a program and its passes → {handle, kind, name, status, declared (its own
+    record's status: declared_status), activity, conductor, first_started, last_active (a member busy now, else its
+    newest reading), passes: [{sid, started, state, at}] newest first}, or {error, passes: []}. The passes are its
+    members stamped ANALYST.wallclock plus `known` (pass_sessions: the starts its state file recorded, because Program
+    Core may carry no stamp row for a pass, as for OpenCode seats); with `fresh`, each pass's state is read from its
+    backend now, so a pass still busy reads running (start refuses, sweep and status say so)."""
     def ask() -> dict:
         import oc_meta
         meta = oc_meta.open_meta()
         view = meta.program(program)
         members = list(view.members or ())
         sessions = meta.sessions(members) if members else {}
-        passes = [s for s in sessions.values() if (s.role or "") == ROW]
-        if fresh and passes:
-            now = meta.sessions([s.id for s in passes], fresh=True)
-            passes = [now.get(s.id) or s for s in passes]
+        ids = list(dict.fromkeys([*(s.id for s in sessions.values() if (s.role or "") == ROW),
+                                  *(k for k in known or () if k)]))
+        read = {}
+        if ids:
+            try:
+                read = meta.sessions(ids, fresh=fresh)
+            except Exception:  # noqa: BLE001 — a fresh read refused: the index's readings stand
+                read = meta.sessions(ids)
+        passes = [read.get(i) or sessions.get(i) for i in ids if read.get(i) or sessions.get(i)]
         started = [s.started for s in sessions.values() if s.started]
+        clock = time.time()
+        active = [clock if s.state.value == "busy" else (s.state.at or s.started) for s in sessions.values()]
+        try:
+            declared = declared_status(view)
+        except Exception:  # noqa: BLE001 — an unreadable record leaves today's reading in force
+            declared = None
         return {"handle": view.handle, "kind": view.kind, "name": view.name, "status": view.status,
-                "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
+                "declared": declared, "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
                 "first_started": min(started) if started else None,
+                "last_active": max((a for a in active if a), default=None),
                 "passes": sorted(({"sid": s.id, "started": s.started, "state": s.state.value, "at": s.state.at}
                                   for s in passes), key=lambda p: -(p["started"] or 0))}
     try:
@@ -432,11 +493,12 @@ def program_facts(program: str, *, fresh: bool = True) -> dict:
 #   id=oc-optimizer@pass_timing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=When a program's next wall-clock optimizer pass is due, the one reading status and the doorbell share: running (a pass session Program Core reads busy or waiting); skipped (the Conductor's skip, until a time or until done); none (the last pass's done --next none); due/later at the last done's --next; a pass that ended without done is due 2 h after its end (Program Core's newest ANALYST.wallclock session stands in for a lost state file); no pass yet: due once the program has run 2 h.,
+#   comment=When a program's next wall-clock optimizer pass is due, the one reading status and the doorbell share: running (a pass session, stamped ANALYST.wallclock or recorded by start in the state file (program_facts' known), read busy or waiting now: start refuses, the sweep rings nothing); finished (done, halted or sealed by its own record, finished_reason(): never due, whatever its leftover sessions read); skipped (the Conductor's skip, until a time or until done); none (the last pass's done --next none); due/later at the last done's --next; a pass that ended without done is due 2 h after its end (Program Core's newest ANALYST.wallclock session stands in for a lost state file); no pass yet: due once the program has run 2 h.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
-    """→ {state, due_at, last, why, running}: state is running · skipped · none · due · later · unknown. `last` is the
-    newest pass on record ({session, started, ended, hot_list, source}), the state file's, else Program Core's."""
+    """→ {state, due_at, last, why, running}: state is running · finished · skipped · none · due · later · unknown.
+    `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state file's, else
+    Program Core's."""
     passes = facts.get("passes") or []
     running = next((p for p in passes if p.get("state") in RUNNING_STATES), None)
     start, done = st.get("last_start") or {}, st.get("last_done") or {}
@@ -456,8 +518,10 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
     out = {"last": last, "running": running and running["sid"]}
     if running:
         return {**out, "state": "running", "due_at": None, "why": f"pass {running['sid']} is {running['state']}"}
+    if stopped := finished_reason(facts):
+        return {**out, "state": "finished", "due_at": None, "why": stopped}
     skip = st.get("skip") or {}
-    if skip and ((skip.get("until_done") and facts.get("status") not in ("done", "sealed"))
+    if skip and ((skip.get("until_done") and facts.get("status") not in FINISHED)
                  or (skip.get("until") or 0) > now):
         until = "the program is done" if skip.get("until_done") else _iso(skip.get("until"))
         return {**out, "state": "skipped", "due_at": skip.get("until"), "why": f"skipped until {until}: {skip.get('why')}"}
@@ -657,11 +721,11 @@ def compose_prompt(*, program: str, records: dict, since: float | None, until: f
     ]) + "\n"
 
 
-async def _capture(parent: str, name: str, content: str) -> str:
+async def _capture(parent: str, name: str, content: str, tags=("prog-recon",)) -> str:
     from oc_common import WorkflowyHTTP, note_json
     async with WorkflowyHTTP() as wf:
         reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name, "content": content,
-                                                          "ap_id": "auto", "tags": ["prog-recon"]})
+                                                          "ap_id": "auto", "tags": list(tags)})
     j = note_json(reply) or {}
     ap = (j.get("detail") or {}).get("ap_id") or j.get("ap_id")
     if j.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):
@@ -669,17 +733,19 @@ async def _capture(parent: str, name: str, content: str) -> str:
     return ap
 
 
-def write_socket(parent: str, name: str, content: str) -> str:
+def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> str:
     from oc_common import run_bounded
-    return run_bounded(lambda: _capture(parent, name, content), WORKFLOWY_READ_S)
+    return run_bounded(lambda: _capture(parent, name, content, tags), WORKFLOWY_READ_S)
 
 
-def seat_command(agent: str, socket: str, program: str) -> list[str]:
-    return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket, "--program", program,
-            "--row", ROW, "--no-wait"]
+def seat_command(agent: str, socket: str, program: str | None) -> list[str]:
+    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait, with --program for a
+    program's pass and without it for the once-over, which belongs to no program."""
+    return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
+            *(["--program", program] if program else []), "--row", ROW, "--no-wait"]
 
 
-def start_seat(agent: str, socket: str, program: str) -> tuple[str | None, str, int]:
+def start_seat(agent: str, socket: str, program: str | None) -> tuple[str | None, str, int]:
     """oc_seat.sh quick … --row ANALYST.wallclock --no-wait → (its session id, its output, its exit code)."""
     done = subprocess.run(seat_command(agent, socket, program), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=SEAT_START_S)
@@ -708,7 +774,7 @@ def _read_text(path: str | None) -> str | None:
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False) -> int:
     now = _now()
     st = load_state(program)
-    facts = program_facts(program)
+    facts = program_facts(program, known=pass_sessions(st))
     timing = pass_timing(st, facts, now)
     if timing["state"] == "running":
         print(f"⛔ a wall-clock optimizer pass already runs in {program}: {timing['running']} "
@@ -859,7 +925,9 @@ def cmd_skip(program: str, until: str | None, why: str | None, clear: bool) -> i
 
 
 def running_programs() -> tuple[list[str], str | None]:
-    """The programs Program Core's index reads as running (overview(): no fresh read), or ([], why)."""
+    """The programs Program Core's index reads as running (overview(): no fresh read), or ([], why). Leftover sessions
+    can make a finished program read running here, so every consumer (sweep's doorbell and its active count, status,
+    fleet's brief) judges each one again by its own record: program_facts' declared status, read by finished_reason."""
     def ask():
         import oc_meta
         return [c.handle for c in oc_meta.open_meta().overview().programs if c.status == "running"]
@@ -869,20 +937,12 @@ def running_programs() -> tuple[list[str], str | None]:
         return [], " ".join(str(e).split())[:160] or type(e).__name__
 
 
-def fleet_newest() -> dict | None:
-    """The newest once-over run folder: {run, report, at}, or None."""
-    runs = sorted((p for p in FLEET_DIR.glob("FO-*") if p.is_dir()), reverse=True) if FLEET_DIR.is_dir() else []
-    if not runs:
-        return None
-    report = runs[0] / "report.md"
-    return {"run": runs[0].name, "folder": str(runs[0]), "report": str(report) if report.exists() else None}
-
-
 def program_status(program: str, now: float) -> dict:
     st = load_state(program)
-    facts = program_facts(program)
+    facts = program_facts(program, known=pass_sessions(st))
     timing = pass_timing(st, facts, now)
     return {"program": program, "name": facts.get("name"), "status": facts.get("status"), "kind": facts.get("kind"),
+            "declared": facts.get("declared"), "finished": finished_reason(facts),
             "timing": timing, "skip": st.get("skip"), "reminders": st.get("reminders"),
             "last_done": st.get("last_done"), "error": facts.get("error")}
 
@@ -892,9 +952,13 @@ def render_status(row: dict, now: float) -> list[str]:
     when = {"due": lambda: f"DUE since {_iso(t['due_at'])} ({_span(now - t['due_at'])} ago)",
             "later": lambda: f"next due {_iso(t['due_at'])} (in {_span(t['due_at'] - now)})",
             "running": lambda: f"RUNNING · {t['running']}", "skipped": lambda: "skipped",
-            "none": lambda: "no further pass", "unknown": lambda: "unknown"}[t["state"]]()
+            "finished": lambda: "finished: no pass due", "none": lambda: "no further pass",
+            "unknown": lambda: "unknown"}[t["state"]]()
+    status = row.get("status") or "?"
+    if row.get("declared") in FINISHED and row.get("declared") != status:
+        status = f"{row['declared']} by its record (Program Core reads {status})"
     out = [f"{row['program']} · {(_title(row.get('name') or '') or '—')[:70]} · {row.get('kind') or '?'} · "
-           f"{row.get('status') or '?'} · {when}",
+           f"{status} · {when}",
            f"   why: {t['why']}",
            "   last pass: " + (f"{last.get('session') or '—'} started {_iso(last.get('started')) or '—'}"
                                f" · ended {_iso(last.get('ended')) or '—'}" + (f" · hot list {last['hot_list']}"
@@ -914,7 +978,7 @@ def render_status(row: dict, now: float) -> list[str]:
 #   id=oc-optimizer@cmd_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session), when the next is due (pass_timing), any skip, reminders sent and a running pass; then the fleet once-over's newest run and report. Writes nothing.,
+#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session), when the next is due (pass_timing; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent and a running pass; then the fleet once-over's newest run and report. Writes nothing.,
 # ]
 def cmd_status(program: str | None, as_json: bool = False) -> int:
     now = _now()
@@ -937,6 +1001,500 @@ def cmd_status(program: str | None, as_json: bool = False) -> int:
         print("   no running program and no state file")
     print("Fleet once-over: " + (f"newest {fleet['run']} · report {fleet['report'] or 'not written'}" if fleet
                                  else "none yet"))
+    return 0
+
+
+# ------------------------------------------------------------------------------------- the doorbell: sweep
+
+GRACE_S = 30 * 60                     # a due pass is rung 30 minutes after it fell due
+REMIND_EVERY_S = 2 * 3600             # a due period: one reminder in each; the third period tells the inbox instead
+ACTIVE_WITHIN_S = 30 * 60             # a program rung must have run work this recently
+REMINDERS_BEFORE_INBOX = 2
+DOORBELL = "Wall-clock doorbell"      # the sender label of the sweep's steers: a script's, never Dan's or a Manager's
+AUTHORITY = "[ap:P7G3HA]"             # ⚖️ Authority, §🏎️ The wall-clock optimizer
+LINE_VERB = re.compile(r"🎛️?\s*ALLOCATOR\s*·\s*(run|pause|halt|stop)\b", re.I)
+LINES_ZERO = re.compile(r"·\s*lines\s+0\b", re.I)
+
+
+def paused_by_line(blocks: list) -> str | None:
+    """Why the program's recorded allocator line keeps it from starting anything (a pause, halt or stop, its state
+    paused or stopped, or lines 0, Dan's hold included), else None. The newest block decides."""
+    newest = next((b for _where, b in reversed(blocks or []) if isinstance(b, dict)), None)
+    if not newest:
+        return None
+    state = str(newest.get("state") or "").lower()
+    line = str(newest.get("last_line") or "")
+    verb = LINE_VERB.search(line)
+    if state in ("paused", "stopped", "halted"):
+        return f"its allocator line's state is {state}"
+    if verb and verb[1].lower() != "run":
+        return f"its allocator line says {verb[1].lower()}"
+    if LINES_ZERO.search(line) or str(newest.get("lines")) == "0":
+        return "its allocator line allows 0 lines"
+    return None
+
+
+# @beacon[
+#   id=oc-optimizer@doorbell,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The doorbell's decision for one program (design §5), pure: ring its Conductor, tell the inbox, or nothing and why. Nothing for a program done, halted or sealed by its own record (finished_reason(): the seal, its card's current Result or quick_state, whatever its leftover sessions read); otherwise nothing unless Program Core reads it running with a live Conductor and work in the last 30 minutes, no pass runs, it is not skipped or set to none, and its pass is due and 30 minutes past due. One reminder per 2-hour due period; after two reminders with no pass and no skip, one notice to the inbox, then silence until a pass, a skip or a new due. The allocator-line pause is checked by the sweep after this (a Workflowy read, only for programs this would ring).,
+# ]
+def doorbell(st: dict, facts: dict, now: float) -> tuple[str, str, dict]:
+    """→ (action: ring · inbox · none, why, the reminders record this period would carry)."""
+    rem = st.get("reminders") or {}
+    if facts.get("error"):
+        return "none", f"Program Core unreadable ({facts['error']})", rem
+    if stopped := finished_reason(facts):
+        return "none", stopped, rem
+    if facts.get("status") != "running":
+        return "none", f"status {facts.get('status') or 'unknown'}", rem
+    conductor = facts.get("conductor") or {}
+    if not conductor or conductor.get("state") in (None, "ended", "UNKNOWN") \
+            or facts.get("activity") in ("no live Conductor", "UNKNOWN"):
+        return "none", "no live Conductor", rem
+    if (facts.get("last_active") or 0) < now - ACTIVE_WITHIN_S:
+        return "none", "no work in the last 30 minutes", rem
+    timing = pass_timing(st, facts, now)
+    if timing["state"] != "due":
+        return "none", f"{timing['state']}: {timing['why']}", rem
+    due = timing["due_at"]
+    if now < due + GRACE_S:
+        return "none", f"due {_iso(due)}, inside the 30-minute grace", rem
+    if rem.get("due") != due:
+        rem = {"due": due, "sent": [], "inbox": None}
+    sent = list(rem.get("sent") or [])
+    if rem.get("inbox"):
+        return "none", f"the inbox was told {_iso(rem['inbox'])}; quiet until a pass, a skip or a new due", rem
+    if sent and now < sent[-1] + REMIND_EVERY_S:
+        return "none", f"reminded {_iso(sent[-1])}; once per due period", rem
+    if len(sent) >= REMINDERS_BEFORE_INBOX:
+        return "inbox", f"{len(sent)} reminders since {_iso(due)} brought no pass and no skip", rem
+    return "ring", f"due since {_iso(due)} ({_span(now - due)}), reminder {len(sent) + 1}", rem
+
+
+def ring_text(program: str, name: str | None, timing: dict) -> str:
+    last = timing.get("last") or {}
+    when = _iso(last.get("ended") or last.get("started")) or "never"
+    oc = HERE / "oc.sh"
+    return (f"🏎️ Wall-clock optimizer due · {program} · last pass {when} (a script's reminder, not Dan's or the "
+            f"Manager's). Run it now, beside your wait: `bash {oc} optimizer start \"{program}\"` (it picks the seat and "
+            f"prints the background wait). Not needed now: `bash {oc} optimizer skip \"{program}\" --until ‹when› "
+            f"--why-file F`. Dan: \"a near requirement … in general, always do it.\" The rule: ⚖️ Authority "
+            f"{AUTHORITY} §🏎️.")
+
+
+def inbox_text(program: str, name: str | None, rem: dict) -> str:
+    sent = ", ".join(_iso(t) for t in rem.get("sent") or [])
+    return (f"🏎️ Wall-clock optimizer overdue · {program} · {_title(name or '')[:90]}: its pass has been due since "
+            f"{_iso(rem.get('due'))}, and two doorbells to its Conductor ({sent}) brought no pass and no skip. The rule "
+            f"is ⚖️ Authority {AUTHORITY} §🏎️; the Conductor may run `oc.sh optimizer start \"{program}\"` or record a "
+            "skip. (A script's notice from `oc.sh optimizer sweep`: one per due period, nothing else follows.)")
+
+
+def _who() -> dict:
+    return {"kind": "session", "label": DOORBELL, "reply": None, "fork": False, "manager": False, "stamp": None,
+            "program": None, "socket": None}
+
+
+def _quiet_async(work) -> tuple[int, str]:
+    """asyncio.run(work()) with its printing kept → (exit code, the last line it printed)."""
+    import asyncio
+    import contextlib
+    import io
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            code = asyncio.run(work())
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — a send path's SystemExit too
+        return 1, f"{type(e).__name__}: {' '.join(str(e).split())[:200]}"
+    lines = [line for line in buffer.getvalue().splitlines() if line.strip()]
+    return (code if isinstance(code, int) else 1), (lines[-1][:200] if lines else "")
+
+
+def ring_conductor(program: str, text: str) -> tuple[int, str]:
+    """One steer to the program's live Conductor, labelled `Wall-clock doorbell writes: … (from Wall-clock doorbell,
+    not Dan)`: oc_steer's own resolve and send, with this script's sender (as the engine's check sends with its own)."""
+    async def work() -> int:
+        import oc_steer
+        from oc_common import oc_sessions
+        args = oc_steer.build_parser().parse_args([program, "--asks", "--file", "-"])
+        try:
+            sessions, error = oc_sessions(), None
+        except Exception as e:  # noqa: BLE001 — a Claude Conductor is still steered
+            sessions, error = None, str(e)
+        session, _root, short, row = await oc_steer.resolve_conductor(program, None, sessions, error)
+        if session.get("backend") == "claude":
+            return await oc_steer.run_claude(args, session, short, row, text, None, who=_who())
+        return await oc_steer.run_opencode(args, session, short, row, text, None, who=_who())
+    return _quiet_async(work)
+
+
+def tell_inbox(text: str) -> tuple[int, str]:
+    """One notice to the Manager on duty or the inbox (it rides the batch as every other script's notice), through
+    oc_steer.run_manager with this script's sender, as the engine's check and the daily archive send theirs."""
+    async def work() -> int:
+        import oc_managers
+        import oc_steer
+        from oc_archive_schedule import local_duty
+        who = _who()
+        state = local_duty(await oc_managers.manager_state(who=who, env={}))
+        args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
+        return await oc_steer.run_manager(args, text, args.manager, who=who, state=state)
+    return _quiet_async(work)
+
+
+def halted() -> str | None:
+    """The tripwire's one halt check (oc_tripwire.halt_in_force): a line while its halt stands, else None."""
+    try:
+        import oc_tripwire
+        return oc_tripwire.halt_in_force()
+    except Exception:  # noqa: BLE001 — no tripwire, no halt
+        return None
+
+
+class _Lock:
+    """One holder at a time (fcntl.flock, non-blocking): `held` is False when another process has it."""
+
+    def __init__(self, path: Path):
+        self.path, self.handle, self.held = path, None, False
+
+    def __enter__(self):
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = open(self.path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.held = True
+        except OSError:
+            self.held = False
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()
+
+
+# @beacon[
+#   id=oc-optimizer@sweep,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Program Core reads as running, the doorbell's decision (doorbell: a program done, halted or sealed by its own record is never rung and never counted active), then for one it would ring a check of its recorded allocator line (a pause, halt, stop or lines 0 rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send in the program's state file; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old, unless --no-fleet (the installed unit passes it until the once-over can start on the ladder's room check). Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
+# ]
+def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=None, start_fleet=None,
+          lines=None, no_fleet: bool = False) -> dict:
+    """→ {state: swept · halted · busy, programs: [{program, action, why, sent}], fleet: {...} | None}. `ring`,
+    `inbox`, `start_fleet` and `lines` (tests) stand in for ring_conductor, tell_inbox, fleet and allocator_line.
+    `no_fleet`: the doorbell only; the once-over is never started (its row says so)."""
+    now = _now() if now is None else now
+    if halt := halted():
+        return {"state": "halted", "why": f"{halt}: the doorbell rings nothing while it stands", "programs": []}
+    ring, inbox, lines = ring or ring_conductor, inbox or tell_inbox, lines or allocator_line
+    with _Lock(STATE / "sweep.lock") as lock:
+        if not lock.held:
+            return {"state": "busy", "why": "another sweep is running", "programs": []}
+        programs, unread = running_programs()
+        rows, active = [], []
+        for program in programs:
+            st = load_state(program)
+            facts = program_facts(program, known=pass_sessions(st))
+            if facts.get("status") == "running" and (facts.get("last_active") or 0) >= now - ACTIVE_WITHIN_S \
+                    and facts.get("conductor") and not finished_reason(facts):
+                active.append(program)
+            action, why, rem = doorbell(st, facts, now)
+            row = {"program": program, "name": facts.get("name"), "action": action, "why": why, "sent": None}
+            if action != "none" and (pause := paused_by_line(lines(program)[0])):
+                row.update(action="none", why=f"{pause}: no reminder while it holds")
+            elif action != "none" and not dry_run:
+                timing = pass_timing(st, facts, now)
+                code, said = (ring(program, ring_text(program, facts.get("name"), timing)) if action == "ring"
+                              else inbox(inbox_text(program, facts.get("name"), rem)))
+                row["sent"] = {"code": code, "said": said}
+                if code == 0:
+                    if action == "ring":
+                        rem = {**rem, "sent": [*(rem.get("sent") or []), now]}
+                    else:
+                        rem = {**rem, "inbox": now}
+                    st["reminders"] = rem
+                    save_state(program, st)
+            rows.append(row)
+        fleet_row = None
+        last = fleet_newest()
+        last_at = (last or {}).get("started_at") or 0
+        if no_fleet:
+            fleet_row = {"action": "none", "why": "switched off (--no-fleet)", "active": active}
+        elif len(active) >= 2 and now - last_at >= FLEET_EVERY_S:
+            fleet_row = {"action": "would start" if dry_run else "start", "active": active}
+            if not dry_run:
+                fleet_row["result"] = (start_fleet or fleet)(now)
+        elif len(active) >= 2:
+            fleet_row = {"action": "none", "why": f"the last once-over {last.get('run')} is under six hours old",
+                         "active": active}
+        else:
+            fleet_row = {"action": "none", "why": f"{len(active)} active program(s): the once-over runs at two or more",
+                         "active": active}
+    return {"state": "swept", "programs": rows, "fleet": fleet_row, "unread": unread}
+
+
+# ------------------------------------------------------------------------------- the once-over across programs
+
+FLEET_KIND = "fleet-optimizer"       # its doctrine, agents/memory/fleet-optimizer.md, opens the socket's prompt
+FLEET_DOCTRINE = HERE.parent / "agents" / "memory" / f"{FLEET_KIND}.md"
+FLEET_EVERY_S = 6 * 3600
+
+
+def fleet_runs() -> list[dict]:
+    """Every once-over on record, newest first: its run.json with its folder and report (report.md, once written)."""
+    out = []
+    for path in sorted(FLEET_DIR.glob("FO-*/run.json"), reverse=True) if FLEET_DIR.is_dir() else []:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        report = path.parent / "report.md"
+        out.append({**record, "folder": str(path.parent), "report": str(report) if report.exists() else None})
+    return out
+
+
+def fleet_newest() -> dict | None:
+    """The newest once-over: {run, folder, report, state, session, started_at}, or None."""
+    runs = fleet_runs()
+    return runs[0] if runs else None
+
+
+def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: dict | None) -> str:
+    """The once-over's brief: its run, the running programs (each one's last pass, hot list and next due, from status),
+    where to look, and what the previous once-over reported. fleet_prompt puts its doctrine above it in the socket."""
+    oc = f"bash {HERE / 'oc.sh'}"
+    before = ("This is the first once-over." if not previous else
+              f"The previous once-over: {previous.get('run')}, started {_iso(previous.get('started_at'))}; "
+              + (f"its report: {previous['report']}." if previous.get("report")
+                 else f"it wrote no report (it was {previous.get('state')})."))
+    lines = [f"Once-over {run} · run folder {folder}", f"Now {_iso(now)}. {before}",
+             f"Run every oc_* command as {oc} ‹name›; never python on a script.", "",
+             "## The running programs (oc.sh optimizer status)"]
+    for row in rows:
+        t, last = row["timing"], row["timing"].get("last") or {}
+        lines.append(f"- {row['program']} · {(_title(row.get('name') or '') or '—')[:100]} · {row.get('kind') or '?'} · "
+                     f"pass {t['state']}" + (f" (due {_iso(t['due_at'])})" if t.get("due_at") else "")
+                     + f" · last pass {last.get('session') or 'none'}"
+                     + (f" · hot list {last['hot_list']}" if last.get("hot_list") else " · no hot list on record"))
+    lines += ["", "## Where to look",
+              f"1. Each program's 🏎️ Wall-clock hot list: its YAML header (schema wallclock-hotlist/1: lines, minutes, "
+              "next_check) and its top items.",
+              f"2. What runs where: {oc} view --running --records; {oc} meta program \"[ap:ROOT]\" --now; the git "
+              "worktrees of the repositories they change (git worktree list, git diff --stat main...HEAD).",
+              f"3. What they said to each other: {oc} search, {oc} peek, and their 💬 Q&A and 📨 Steer records.",
+              f"4. The passes themselves: {oc} optimizer status (doorbells sent, passes skipped, items unanswered).",
+              f"5. Stalled decisions and owed acts are the Docket's: if `{oc} docket list --stalled` exists, read it and "
+              "never repeat what it owns.", "",
+              f"Write {folder / 'report.md'}; then a short `## Result` in this socket naming it, and end your turn. "
+              "Your doctrine, above, says when to tell the inbox."]
+    return "\n".join(lines)
+
+
+def _fleet_busy(session: str) -> bool:
+    """Whether the previous once-over's seat still runs: Program Core's reading of it now, either backend."""
+    def ask() -> bool:
+        import oc_meta
+        view = oc_meta.open_meta().sessions([session], fresh=True).get(session)
+        return bool(view and view.state.value in RUNNING_STATES)
+    return _bounded(ask, META_READ_S)
+
+
+def fleet_home() -> str | None:
+    """Where the once-over's socket goes: the current primary Manager Session Dock, the home of every Manager-direct
+    quick job (oc_seat.receipt_dock: certain only when the config's primary stamp is the newest session Dock), so no
+    standing container is created and the socket is archived with its session. None when it is not certain."""
+    import oc_seat
+    from oc_common import WorkflowyHTTP, run_bounded
+
+    async def find() -> str | None:
+        async with WorkflowyHTTP() as wf:
+            return await oc_seat.receipt_dock(wf, oc_seat.manager_session(), deliberate=False)
+    try:
+        return run_bounded(find, WORKFLOWY_READ_S)
+    except Exception:  # noqa: BLE001 — not certain: the once-over waits for the next sweep
+        return None
+
+
+def fleet_prompt(brief: str) -> str:
+    """The once-over seat's socket note: its doctrine (agents/memory/fleet-optimizer.md), then its brief."""
+    return ("session_role: WALLCLOCK_OPTIMIZER\n\n" + FLEET_DOCTRINE.read_text(encoding="utf-8").rstrip()
+            + "\n\n---\n\n" + brief.rstrip() + "\n")
+
+
+def fleet_seat(ladders=None, bands=None) -> tuple[dict | None, list[str], str]:
+    """The once-over's seat, chosen as a program's pass chooses its own (choose_seat over the wallclock_optimizers
+    ladder by the posture's room; no program, so no allocator line closes a family) → (seat or None, passed, posture)."""
+    from oc_seat_posture import call_families, read_bands, read_ladders
+    if ladders is None:
+        ladders = read_ladders()[0]
+    at = None
+    if bands is None:
+        bands, at, _error = read_bands()
+    seat, passed = choose_seat(ladders, bands, set(), call_families())
+    return seat, passed, at or "now"
+
+
+# @beacon[
+#   id=oc-optimizer@fleet,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=oc.sh optimizer fleet [--dry-run], also started by the sweep every six hours while two or more programs are active (unless sweep --no-fleet): the once-over across programs (design §7). Picks its seat as a program's pass does (fleet_seat → choose_seat over the wallclock_optimizers ladder by room: Sol on a tie, a family at its wall skipped, nothing below frontier: it waits), writes a run folder FO-‹UTC stamp› (run.json, brief.md listing the running programs, never one done, halted or sealed by its own record; the seat writes report.md) under the optimizer's state folder, writes its socket (its doctrine agents/memory/fleet-optimizer.md, then fleet_brief) in the current primary Manager Session Dock (fleet_home; not certain: it waits), and starts the seat through oc_seat.sh quick --row ANALYST.wallclock --no-wait with no program (seat_command / start_seat). Starts nothing while the tripwire's halt stands, another start holds the lock or the previous once-over still runs; a seat that cannot start is its record's failure. --dry-run prints the seat it would choose and the brief.,
+# ]
+def fleet(now: float | None = None, *, dry_run: bool = False, busy=None, rows=None, ladders=None, bands=None,
+          home=None, write=None, start=None) -> dict:
+    """One once-over → {state (started · dry run · halted · busy · skipped · waiting · failed), code, reason, run,
+    folder, session, seat, brief (a dry run's)}. `busy`, `rows`, `ladders`, `bands`, `home`, `write` and `start`
+    (tests) stand in for the previous seat's reading, the programs' status rows, the ladder, the posture, fleet_home,
+    write_socket and start_seat."""
+    from datetime import datetime, timezone
+    now = _now() if now is None else now
+    previous = fleet_newest()
+    if rows is None:
+        running, _why = running_programs()
+        rows = [row for row in (program_status(p, now) for p in running) if not row.get("finished")]
+
+    def stamp(at: float) -> str:
+        return datetime.fromtimestamp(at, timezone.utc).strftime("FO-%Y%m%d-%H%M%S")
+    seat, passed, posture = fleet_seat(ladders, bands)
+    chosen = (f"{seat['agent']} ({seat['tier']}, {seat['family']} {seat['band']}; posture {posture})" if seat else None)
+    if dry_run:
+        folder = FLEET_DIR / stamp(now)
+        halt = halted()
+        return {"state": "dry run", "code": 0, "run": None, "folder": str(folder), "session": None, "seat": chosen,
+                "brief": fleet_brief("FO-… (dry run)", folder, now, rows, previous),
+                "reason": (f"would start {chosen}" if seat else f"no rung open ({'; '.join(passed)}): it would wait")
+                + (f" · passed over: {'; '.join(passed)}" if seat and passed else "")
+                + "; nothing started, nothing written" + (f"; a real run starts nothing now: {halt}" if halt else "")}
+    if halt := halted():
+        return {"state": "halted", "code": 0, "reason": f"{halt}: no once-over while it stands"}
+    if not seat:
+        return {"state": "waiting", "code": 0, "reason": f"no rung of {LADDER} is open ({'; '.join(passed)}): the "
+                                                         "once-over waits (nothing below frontier)"}
+    with _Lock(FLEET_DIR / ".lock") as lock:
+        if not lock.held:
+            return {"state": "busy", "code": 0, "reason": "another once-over is being started now: nothing started"}
+        if previous and previous.get("state") == "running" and previous.get("session"):
+            try:
+                working = (busy or _fleet_busy)(previous["session"])
+            except Exception:  # noqa: BLE001 — unreadable (the host down, the seat gone): the start below says which
+                working = False
+            if working:
+                return {"state": "skipped", "code": 0, "run": previous["run"], "session": previous["session"],
+                        "reason": f"the previous once-over {previous['run']} ({previous['session']}) is still "
+                                  "working: nothing started"}
+        parent = (home or fleet_home)()
+        if not parent:
+            return {"state": "waiting", "code": 0, "reason": "no certain Manager-Session Dock for its socket (the "
+                                                             "config's primary stamp is not the newest session Dock): "
+                                                             "the once-over waits for the next sweep"}
+        at = now
+        while (FLEET_DIR / stamp(at)).exists():
+            at += 1
+        run = stamp(at)
+        folder = FLEET_DIR / run
+        folder.mkdir(parents=True, mode=0o700)
+        record = {"format": "fleet-optimizer/2", "run": run, "state": "starting", "session": None, "socket": None,
+                  "started_at": now, "agent": seat["agent"], "family": seat["family"], "band": seat["band"]}
+
+        def remember() -> None:
+            (folder / "run.json").write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        remember()
+        brief = fleet_brief(run, folder, now, rows, previous)
+        (folder / "brief.md").write_text(brief + "\n", encoding="utf-8")
+        try:
+            record["socket"] = (write or write_socket)(
+                parent, f"🌐 WALL-CLOCK ONCE-OVER · {run} · {seat['agent']}", fleet_prompt(brief), ())
+            remember()
+            sid, out, code = (start or start_seat)(seat["agent"], record["socket"], None)
+        except Exception as error:  # noqa: BLE001 — said in its record and its exit code, never retried
+            sid, out, code = None, f"{type(error).__name__}: {' '.join(str(error).split())[:300]}", 1
+        if not sid:
+            tail = " ".join(" ".join(out.strip().splitlines()[-3:]).split())[:300]
+            record.update(state="failed", why=f"the seat did not start (exit {code}): {tail}")
+            remember()
+            return {"state": "failed", "code": code or 1, "run": run, "folder": str(folder), "session": None,
+                    "seat": chosen, "reason": record["why"]}
+        record.update(state="running", session=sid)
+        remember()
+    return {"state": "started", "code": 0, "run": run, "folder": str(folder), "session": sid, "seat": chosen,
+            "reason": f"a fresh {seat['agent']} seat, socket {record['socket']}"}
+
+
+# ------------------------------------------------------------------------------------------------ install
+
+UNITS = ("oc-optimizer.service", "oc-optimizer.timer")   # what install writes, in this order
+UNIT_DIR = Path("/etc/systemd/system")
+
+
+def unit_text(name: str, *, user: str | None = None, home: str | None = None) -> str:
+    """One of the optimizer's units as it is installed: the repository's file (scripts/systemd/‹name›) with this user,
+    home and launcher filled in, as oc_engine.unit_text fills the engine's."""
+    import pwd
+    entry = pwd.getpwuid(os.getuid())
+    user, home = user or entry.pw_name, home or entry.pw_dir
+    return ((HERE / "systemd" / name).read_text(encoding="utf-8").replace("@OC_SH@", str(HERE / "oc.sh"))
+            .replace("@USER@", user).replace("@HOME@", home).replace("@REPO@", str(HERE.parent)))
+
+
+def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
+    """What `install` runs, in order, each through sudo -n: write each unit (tee, chmod 0644), reload, then enable and
+    start the timer."""
+    commands = []
+    for name in UNITS:
+        target = unit_dir / name
+        commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
+    return commands + [["sudo", "-n", "systemctl", "daemon-reload"],
+                       ["sudo", "-n", "systemctl", "enable", "--now", "oc-optimizer.timer"]]
+
+
+# @beacon[
+#   id=oc-optimizer@install,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=oc.sh optimizer install [--dry-run]: writes oc-optimizer.service and .timer (the repository's templates in scripts/systemd/, filled with this user, home and launcher) into /etc/systemd/system through sudo -n, reloads, and enables --now the timer (every 30 minutes: oc.sh optimizer sweep), as oc.sh engine install does for the engine's units. A new standing job on Dan's machine: run only on the Manager's or the Desk's word. --dry-run prints the commands and the unit text.,
+# ]
+def install(*, dry_run: bool = False, run=None) -> int:
+    texts = {name: unit_text(name) for name in UNITS}
+    commands = install_commands()
+    if dry_run:
+        for name, text in texts.items():
+            print(f"# {UNIT_DIR / name}\n{text}")
+        print("would run:\n" + "\n".join("  " + " ".join(c) for c in commands))
+        return 0
+    run = run or subprocess.run
+    for command in commands:
+        name = Path(command[-1]).name if command[2] == "tee" else None
+        done = run(command, input=texts[name] if name else None, capture_output=True, text=True, timeout=120)
+        if done.returncode != 0:
+            print(f"❌ {' '.join(command)} failed (exit {done.returncode}): "
+                  f"{' '.join((done.stderr or done.stdout or '').split())[:300]}")
+            return 1
+    print("✅ oc-optimizer.timer installed and started: oc.sh optimizer sweep every 30 minutes "
+          "(systemctl list-timers oc-optimizer.timer)")
+    return 0
+
+
+def cmd_sweep(*, dry_run: bool = False, as_json: bool = False, no_fleet: bool = False) -> int:
+    result = sweep(dry_run=dry_run, no_fleet=no_fleet)
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, default=str))
+        return 0
+    print(f"🏎️ Wall-clock doorbell · {_iso(_now())} · {result['state']}" + (" · dry run: nothing sent" if dry_run else "")
+          + (f" · {result['why']}" if result.get("why") else "")
+          + (f" · ⚠️ running programs unread: {result['unread']}" if result.get("unread") else ""))
+    for row in result["programs"]:
+        mark = {"ring": "🔔", "inbox": "📥", "none": "·"}[row["action"]]
+        sent = row.get("sent")
+        print(f" {mark} {row['program']} · {(_title(row.get('name') or '') or '—')[:60]} · {row['action']} · {row['why']}"
+              + (f" · sent: exit {sent['code']} {sent['said']}" if sent else ""))
+    fl = result.get("fleet")
+    if fl:
+        res = fl.get("result") or {}
+        print(f" 🌐 once-over: {fl['action']}" + (f" · {fl['why']}" if fl.get("why") else "")
+              + (f" · {res.get('state')} {res.get('run') or ''} {res.get('reason') or ''}" if res else "")
+              + f" · active: {', '.join(fl.get('active') or []) or 'none'}")
     return 0
 
 
@@ -970,6 +1528,17 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("status", help="each program's last pass, next due, skip and reminders; the fleet's newest run")
     st.add_argument("program", nargs="?")
     st.add_argument("--json", action="store_true")
+    sw = sub.add_parser("sweep", help="the timer's job: ring an overdue pass's Conductor (two unanswered: the inbox), "
+                                      "start the once-over every six hours while two or more programs run")
+    sw.add_argument("--dry-run", action="store_true", help="decide and print; send and start nothing")
+    sw.add_argument("--json", action="store_true")
+    sw.add_argument("--no-fleet", action="store_true", help="the doorbell only: never start the once-over (the "
+                                                             "installed unit passes it while the once-over is off)")
+    fl = sub.add_parser("fleet", help="start the once-over across programs now (one fresh frontier seat)")
+    fl.add_argument("--dry-run", action="store_true", help="print its brief; start and write nothing")
+    ins = sub.add_parser("install", help="write and enable oc-optimizer.service and .timer (sudo -n): only on the "
+                                         "Manager's or the Desk's word")
+    ins.add_argument("--dry-run", action="store_true", help="print the units and the commands; run nothing")
     d = sub.add_parser("digest", help="build the one-file digest a wall-clock optimizer pass reads first")
     d.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
     d.add_argument("--since", help="ISO timestamp: steps whose request started at or after it (default: the last "
@@ -989,6 +1558,17 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_skip(_handle(args.program), args.until, _read_text(args.why_file), args.clear)
     if args.verb == "status":
         return cmd_status(_handle(args.program) if args.program else None, args.json)
+    if args.verb == "sweep":
+        return cmd_sweep(dry_run=args.dry_run, as_json=args.json, no_fleet=args.no_fleet)
+    if args.verb == "fleet":
+        result = fleet(dry_run=args.dry_run)
+        if result.get("brief"):
+            print(result["brief"] + "\n")
+        print(f"🏎️ once-over: {result['state']} · {result.get('run') or '—'} · {result.get('session') or '—'} · "
+              f"{result.get('reason')}")
+        return int(result.get("code") or 0)
+    if args.verb == "install":
+        return install(dry_run=args.dry_run)
     import oc_telemetry as T
     try:
         since = T.iso_to_ms(args.since) if args.since else _since_default(_handle(args.program))

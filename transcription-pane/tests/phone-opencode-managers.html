@@ -17,7 +17,7 @@
       read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
-    const reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const model=await read('conversation.js'),reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
     // U23: a query flag runs one piece's checks over this fixture's real phone page instead of the whole suite.
     const piece=new URLSearchParams(location.search).get('u23');
     // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
@@ -268,7 +268,7 @@
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+pickerCSS+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),...(selectionJs?[selectionJs]:[]),reader,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),...(selectionJs?[selectionJs]:[]),model,reader,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');

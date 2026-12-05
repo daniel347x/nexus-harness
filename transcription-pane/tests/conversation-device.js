@@ -28,7 +28,7 @@ async function startConversationDeviceFixture(){
       rows:[...(chat?.rows.values() || [])].map(row=>({rowId:row.event.uuid,seq:row.event.seq,itemKey:row.event.star?.key || null,
         sourceText:row.event.text,head:row.head?.getBoundingClientRect().toJSON(),connected:row.node.isConnected,
         controls:[...row.head.querySelectorAll('button')].map(b=>({text:b.textContent,title:b.title,disabled:b.disabled,box:b.getBoundingClientRect().toJSON()}))})),
-      boundaryRows:marks,coverage:chat?{lo:chat.top,hi:chat.hi,keep:chat.keep,start:chat.start}:null,following:api?.state.follow,
+      boundaryRows:marks,coverage:chat?.model?{...chat.model.snapshot().coverage}:chat?{lo:chat.top,hi:chat.hi,keep:chat.keep,start:chat.start}:null,following:api?.state.follow,
       accounting:{fixtureSourceBytes:fixture?.accountedBytes ?? null,sourceArraysResidentInHarness:true,
         residentRowJsonBytes:chat?[...chat.rows.values()].reduce((sum,row)=>sum+2*H.bytes(row.event),0):null,productionAccountingAvailable:false},
       scroll:{top:document.getElementById('m-conversation')?.scrollTop},focus:{tag:document.activeElement?.tagName,id:document.activeElement?.id},

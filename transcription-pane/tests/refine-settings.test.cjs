@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8');
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 
 const staticDir = path.join(__dirname, '..', 'static');
@@ -232,7 +233,7 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
       throw new Error('unexpected phone fetch ' + url);
     } };
   vm.createContext(phoneCtx);
-  vm.runInContext(__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE
+  vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE
     + '\n' + __u23Selection + '\n' + readSource('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', phoneCtx);
   const phoneSettings = vm.runInContext('opcRefineResolver.resolveRefineSettings(resolverStorageLike(), "m")', Object.assign(phoneCtx, {
     resolverStorageLike: () => ({ getItem: (k) => phoneCtx.localStorage.getItem(k) }) }));

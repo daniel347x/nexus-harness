@@ -11,9 +11,29 @@
     frame.width=width; frame.height=height;
     await new Promise(resolve=>{
       frame.onload=resolve;
-      // Use the shipped layout. For the phone's click handler, boot the actual app with inert reads and no poll interval.
-      const boot=scripts.length ? '<script>window.fetch=()=>new Promise(()=>{}); window.setInterval=()=>0;<\/script>'+
-        scripts.map(file=>'<script src="../static/'+file+'"><\/script>').join('') : '';
+      // Use the shipped layout and real resident phone rows, with inert reads and no poll interval.
+      const boot=scripts.length ? `<script>
+        const uuid='11111111-1111-4111-8111-111111111111';
+        const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
+          targetRef:'status-target',sessionRef:'status-session',scopes:[{label:'main',scopeRef:'status-main'}],
+          title:'Status line Manager',createdAt:'2026-10-18T10:00:00Z',lifecycle:'live',
+          capabilities:{nativeInput:true,controls:true,reconnect:true}};
+        const events=Array.from({length:16},(_,seq)=>({seq,uuid:'status-row-'+seq,recordRef:'status-record-'+seq,
+          scope:'main',kind:seq%2?'assistant':'user',text:'Reading this turn '+seq+'. '+'A line of the conversation. '.repeat(12),calls:[],partial:false}));
+        window.fetch=async url=>{
+          const u=new URL(url,parent.location.href),q=u.searchParams;
+          let data;
+          if(u.pathname==='/api/claude/sessions')data={sessions:[manager],hasMore:false,status:'complete'};
+          else if(u.pathname==='/api/claude/events')data={...manager,sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef'),
+            fileEpoch:'status-epoch',events:q.has('cursor')?[]:events.filter(e=>e.seq>=Number(q.get('fromSeq')||0)),
+            eventUpdates:[],hasMore:false,rowsAhead:false,deltaCursor:'status_delta',status:'complete'};
+          else if(u.pathname==='/api/claude/state')data={...manager,liveState:{native_session_state:'idle',primary_turn_open:false}};
+          else return new Promise(()=>{});
+          return new Response(JSON.stringify({schemaVersion:1,backend:'claude',...data}),{headers:{'Content-Type':'application/json'}});
+        };
+        window.setInterval=()=>0;
+      <\/script>`+scripts.map(file=>'<script src="../static/'+file+'"><\/script>').join('')+
+        '<script>window.statusLineApi=phoneManager;<\/script>' : '';
       frame.srcdoc=html.replace(/<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
         .replace('</head>','<style>'+css.join('\n')+'</style></head>').replace('</body>',()=>boot+'</body>');
       document.body.append(frame);
@@ -48,16 +68,22 @@
   };
   try {
     const frame=await load('m',['m.css','glare.css'],390,844,
-      ['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','conversation-reader.js','conversation-selection.js','m.js']);
+      ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','conversation-reader.js','conversation.js','conversation-selection.js','m.js']);
     const phone=frame.contentDocument, p=id=>phone.getElementById('m-'+id);
     const row=phone.querySelector('.m-lines'), line=p('lines-text'), toggle=p('lines-toggle');
     const state=p('state'), notice=p('read-status'), chat=p('conversation');
+    const api=frame.contentWindow.statusLineApi;
+    await until(()=>p('managers').children.length===1,'the phone Manager');
+    p('managers').firstElementChild.click();
+    await until(()=>api.state.chat?.loaded&&!api.state.chat.busy&&api.state.chat.model.snapshot().order.length===16,'the resident phone rows');
     p('list-status').textContent=''; state.textContent='Live · idle';
-    const marker=markerIn(phone,'m-messages',chat);
+    const marker=[...api.state.chat.rows.values()][0].node;
+    const frames=()=>new Promise(resolve=>phone.defaultView.requestAnimationFrame(()=>phone.defaultView.requestAnimationFrame(resolve)));
     const style=(el,pseudo)=>phone.defaultView.getComputedStyle(el,pseudo);
     for (const [mode,glare] of [['ordinary','off'],['ordinary','on'],['maximized','off'],['maximized','on']]) {
       if (mode==='maximized' && phone.body.dataset.maximized!=='chat') p('chat-max').click();
-      phone.documentElement.dataset.glare=glare; chat.scrollTop=120;
+      phone.documentElement.dataset.glare=glare; await frames(); chat.scrollTop=120;
+      await until(()=>!api.state.follow,'the resident phone reading place'); await frames();
       const label='Phone '+mode+', glare '+glare;
       const oneLine=parseFloat(style(row).lineHeight), idle=measure(row,chat,marker);
       notice.textContent='Loading earlier messages…';

@@ -207,7 +207,7 @@
     const phone=document.getElementById('phone');
     phone.srcdoc=mhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+mcss+noteCSS+glareCSS+'</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[witnessScript('phone'),phoneMock,marked,purify,markdown,shared,preview,toolReading,highlighter,diffView,defaults,refineCore,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marksJs,itemStars,conversationReader,
+      .replace('</body>',()=>[witnessScript('phone'),phoneMock,marked,purify,markdown,shared,preview,toolReading,highlighter,diffView,defaults,refineCore,refineSettings + '\n' + contextService,refineView,seenLatest,editRecords,noteEditor,marksJs,itemStars,conversationReader,model,
         mapp+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>phone.onload=r);await sleep(120);
     const pw=phone.contentWindow,pd=pw.document;

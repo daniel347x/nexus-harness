@@ -135,6 +135,7 @@
     // ---------------------------------------------------------------- the phone (/m)
     const contextService = await read('context-service.js');
     const [html, css, glare, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks]=await Promise.all(['m.html', 'm.css', 'glare.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js'].map(read));
+    const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
     const uuid='55555555-5555-4555-8555-555555555555',P=conversation();
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
       scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Rounds map Manager',createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
@@ -209,7 +210,7 @@
         if(url.startsWith('/api/claude/events')){
           if(q.lean!==undefined&&fixture.oldServer.has(A.sessionRef))return reply(env('claude',{status:'schema',error:'invalid Claude query schema'}),400);
           if(q.lean!==undefined&&fixture.hold&&A.sessionRef===fixture.holdRef)await fixture.hold;
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const at=q.cursor?Number(q.cursor.split('_')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
           const end=Math.min(E.length,at+100),more=end<E.length,rows=E.slice(at,end).map(e=>({...e}));
           // lean=1: the server's outline projection (lean_rows.py): text cut (its last 600 characters as textEnd), calls by name, no bodies.
           const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
@@ -217,7 +218,7 @@
             calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),
             ...(e.receipt?{receipt:e.receipt}:{}),...(e.runId?{runId:e.runId}:{}),...(e.star?{star:e.star}:{})});
           return reply(env('claude',{...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events:q.lean?rows.map(lean):rows,
-            ...(q.lean?{lean:true}:{eventUpdates:[],deltaCursor:'delta:'+end}),status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null}));
+            ...(q.lean?{lean:true}:{eventUpdates:[],deltaCursor:'delta_'+end}),status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward_'+end:null}));
         }
         if(url.startsWith('/api/history/events')){
           if(q.lean!==undefined)return reply(env('history',{status:'bad-request',error:'unknown History parameter lean'}),400);
@@ -230,10 +231,12 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+glare+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,marks,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,marks,seenLatest,conversationReader,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
-    const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging;
+    const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging&&!chat().paintDue;
+    const loadedNodes=()=>new Map([...chat().rows.values()].map(row=>[row.event.uuid,row.node]));
+    const keptNodes=before=>[...before].every(([uuid,node])=>[...chat().rows.values()].some(row=>row.event.uuid===uuid&&row.node===node&&node.isConnected));
     const rounds=()=>api.state.rounds||{};
     const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.startsWith(text));
     const has=text=>!!rowOf(text);
@@ -285,7 +288,7 @@
     // A · each of Dan's messages is its own row, in his green, right above the reply row of the round it opened.
     const you=yours().map(n=>n.querySelector('.round-line').textContent.split('\n')[0]).join();
     const own=mine('Second'),ownWake=own.querySelector('.round-wake'),reply2=li('Second'),plainWake=li('Bellone').querySelector('.round-wake');
-    check('phone A: each message of Dan\'s is its own row, in his green, right above its round\'s reply row ['+you+'] '+rgb(w,own.querySelector('.round-jump'),'backgroundColor')+' / '+reply2.querySelector('.round-wake').textContent,
+    record('phone A: each message of Dan\'s is its own row, in his green, right above its round\'s reply row ['+you+'] '+rgb(w,own.querySelector('.round-jump'),'backgroundColor')+' / '+reply2.querySelector('.round-wake').textContent,
       you==='Opening,Second,Third,Fourth'&&yours().every(n=>n.nextElementSibling===replies().find(r=>r.dataset.round===n.dataset.round))&&own.nextElementSibling===reply2&&
       ownWake.textContent==='💬 You'&&rgb(w,own.querySelector('.round-jump'),'backgroundColor')==='rgba(63, 207, 122, 0.11)'&&rgb(w,ownWake,'color')==='rgb(126, 226, 166)'&&
       reply2.querySelector('.round-wake').textContent==='↳ Reply'&&!reply2.dataset.wake&&plainWake.textContent==='⚙ Background task'&&!li('Bellone').dataset.wake&&
@@ -319,7 +322,7 @@
       pill.dataset.pulse==='on'&&rgb(w,pill,'backgroundColor')==='rgb(154, 42, 34)');
     pill.click();await sleep(60);
     const bg=word=>rgb(w,li(word).querySelector('.round-jump'),'backgroundColor');
-    check('phone: every round listed, the two unread on a deep red ground apart from the read (first unread deeper) ['+items()+'] '+[bg('Fourth'),bg('Fifth'),bg('Bellthree')].join(' | '),
+    record('phone: every round listed, the two unread on a deep red ground apart from the read (first unread deeper) ['+items()+'] '+[bg('Fourth'),bg('Fifth'),bg('Bellthree')].join(' | '),
       items()==='read:Opening,read:Bellone,read:Second,read:Third,read:Belltwo,read:Fourth,first:Fifth,unread:Bellthree'&&
       bg('Fourth')==='rgb(21, 26, 36)'&&bg('Bellthree')==='rgba(255, 107, 97, 0.24)'&&bg('Fifth')==='rgba(255, 107, 97, 0.3)');
     // An unread round is unmistakable and reads as one unit, never as an answer's faint red: its reply row a red ● in the
@@ -398,8 +401,10 @@
     check('phone 📦 previews: full History outline text keeps its true end, even at exactly 2000 characters',
       clipOf(li('H01'))==='split'&&endText(li('H01')).endsWith('H01 closing words.')&&clipOf(mine('H02'))==='split'&&endText(mine('H02')).endsWith('H02 closing words.'));
     const h01=H.E.find(e=>e.kind==='assistant'&&e.text.startsWith('H01 answer'));
+    const hJumpChat=chat(),hJumpNodes=loadedNodes(),hJumpMarks=RR.posts.length;
     li('H01').querySelector('.round-jump').click();await until(()=>has('H01 answer')&&settled(),'phone History round jump');await sleep(60);
-    check('phone 📦 jump: an outline round uses its own History position and uuid, read around it and flashed',sheet.hidden&&chat().start&&chat().from===Math.max(0,h01.seq-20)&&rowOf('H01 answer').classList.contains('m-flash'));
+    record('U29 X08 · phone History jump keeps the loaded run and nodes, lands on its exact row and changes no marks',
+      sheet.hidden&&chat()===hJumpChat&&keptNodes(hJumpNodes)&&RR.posts.length===hJumpMarks&&rowOf('H01 answer').classList.contains('m-flash')&&!api.state.follow);
     pill.click();await until(()=>replies().length===75,'phone History map retained');await sleep(30);el('rounds-close').click();await sleep(30);
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:ockey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived OpenCode'}});
     await until(()=>chat()?.key===ockey&&chat().loaded&&settled()&&has('OClast answer'),'phone OpenCode History');await sleep(40);
@@ -455,10 +460,11 @@
       after===before&&rounds().total===1&&unseenLi().dataset.state==='first'&&leanReads().length===Math.ceil(top/100));
     // A round older than the window: listed from the outline, and a tap reads the window around it and shows it.
     const r03=LB.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('R03 answer'));
+    const r03Chat=chat(),r03Nodes=loadedNodes(),r03Marks=RR.posts.length;
     li('R03').querySelector('.round-jump').click();
     await until(()=>has('R03 answer')&&settled(),'jump to an outline round');await sleep(60);
-    check('phone ⤓: tapping a round older than the window reads the window from 20 rows before it and shows it flashed, paused '+JSON.stringify({from:chat().from,seq:r03.seq}),
-      sheet.hidden&&chat().start&&chat().from===Math.max(0,r03.seq-20)&&rowOf('R03 answer').classList.contains('m-flash')&&!api.state.follow&&rounds().total===1);
+    record('U29 X08 · tapping an unloaded round bridges and keeps its loaded run and nodes, flashed and paused '+JSON.stringify({lo:chat().top,hi:chat().hi,seq:r03.seq}),
+      sheet.hidden&&chat()===r03Chat&&keptNodes(r03Nodes)&&RR.posts.length===r03Marks&&rowOf('R03 answer').classList.contains('m-flash')&&!api.state.follow&&rounds().total===1);
     pill.click();await sleep(60);
     check('phone ⤓: read around its position, the list still holds every round, the unread one still unread ['+items().split(',').slice(-2).join()+']',
       replies().length===31&&li('R31').dataset.state==='first');
@@ -466,10 +472,11 @@
     // A · one of Dan's message rows older than the window: a tap reads the window around that message and shows it.
     pill.click();await until(()=>replies().length===31&&mine('R02'),'every round again');await sleep(40);
     const ask02=LB.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# R02\n'));
+    const ask02Chat=chat(),ask02Nodes=loadedNodes(),ask02Marks=RR.posts.length;
     mine('R02').querySelector('.round-jump').click();
-    await until(()=>chat().start&&settled()&&youRow('R02'),'jump to a message row');await sleep(60);
-    check('phone A ⤓: tapping Dan\'s message row older than the window reads from 20 rows before it and shows that message flashed '+JSON.stringify({from:chat().from,seq:ask02.seq}),
-      sheet.hidden&&chat().from===Math.max(0,ask02.seq-20)&&youRow('R02').classList.contains('m-flash')&&!api.state.follow);
+    await until(()=>settled()&&youRow('R02'),'jump to a message row');await sleep(60);
+    record('U29 X08 · tapping an unloaded message keeps the loaded run and nodes and shows that exact message flashed '+JSON.stringify({lo:chat().top,hi:chat().hi,seq:ask02.seq}),
+      sheet.hidden&&chat()===ask02Chat&&keptNodes(ask02Nodes)&&RR.posts.length===ask02Marks&&youRow('R02').classList.contains('m-flash')&&!api.state.follow);
     pill.click();await sleep(40);el('rounds-latest').click();await until(()=>!chat().start&&chat().loaded&&settled(),'back to the newest again');await sleep(40);
 
     // An old pane server (no lean pages): its 400 is quiet; the loaded rounds stay, exactly as before this feature.
@@ -654,7 +661,7 @@
       row().querySelector('.round-jump').click();await sleep(40);await until(()=>settled()&&lit(),'the jump');await sleep(60);
       return {same:chat()===jWas,reads:jReads().slice(jBefore).filter(u=>u.includes('fromSeq')).length,rows:jRows().length,first:jRows()[0],
         centredBy:jCentred(lit()),flashed:lit().classList.contains('m-flash'),closed:sheet.hidden,follow:api.state.follow};};
-    el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&jRows()[0]===0,'⤒ First');
+    el('first').click();await until(()=>chat().loaded&&settled()&&jRows()[0]===0&&conv.scrollTop===0&&!api.state.follow,'⤒ First landing');
     for(let i=0;i<20&&chat().start;i++)await touchTo(conv.scrollHeight);
     await touchTo(conv.scrollHeight);await jPolls(2);
     check('phone ⤒: ⤒ First, then read down to the newest: two polls later every row of the conversation is still loaded '+

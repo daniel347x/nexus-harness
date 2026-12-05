@@ -971,7 +971,7 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 ## HTML reports: `oc.sh html`
 
 ```bash
-bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request
+bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
                              [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
@@ -983,11 +983,16 @@ program X sits in (a sealed, archived or missing one needs `--under`), mints the
 folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
 (`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
+and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
 report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
+For card-linked reports, use `oc.sh desk explain`: [Manager memory](memory.md#grill-me-and-explanation-reports).
+
+On every landing, `land` copies a usable `<section id="lead">` to `lead.json` beside the page
+(keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;
+other reports without one land with a warning and no lead.
 
 `land` checks `index.html` (there, not empty, nothing over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid
 without `deterministicIds` warns) and publishes nothing when a check fails. Then it commits the folder to nexus-data,
@@ -1497,20 +1502,21 @@ MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole
 - `oc.sh release "[ap:PROG]" --by Dan --reason-file F [--revoke] [--via app:desktop|app:phone] [--json]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. It records the word and moves nothing: roots frozen before it become ripe once the grace has passed, each only if still frozen, uncontested, verified equal, unpinned and clear of every live or unclear session's socket (none at, inside or above it), and only when a cut runs. A work write in the program ends it. A seal is a different act: it archives the whole program at the next archive run, and discharges nothing its card still owes. The App offers Release beside Seal in Programs and Running ⋯ menus and selection Actions; it uses the same seal queue, records `Dan via app:desktop|app:phone` with reason `pressed Release in the Manager App`, and uses its retained successful queue receipt for Revoke release (Undo, not a fresh release-status check). `--json` uses the seal script's final `{ok, message, refusal:{class}}` contract, including a refusal when the daemon lacks the verbs; the transcript goes to stderr. Releases made elsewhere, or whose queue receipts have aged out, can still be revoked through the CLI.
 - `oc.sh card "[ap:PROG]" --result-file F --halted --pin "[ap:HALT]" --pin "[ap:…]"` is the one act at a halt (§8.2): it pins the halt record, its page for the human and every page the program writes when it resumes.
 - `oc.sh registry state "[ap:PROG]" [--target "[ap:S]"] [--apply]` writes the root's `program_interface.state` pointer to its one ConductorState (§9.2; dry run by default). It refuses unless the target is the direct root child titled `⚙️ ConductorState ·`, and when two children carry that title; it changes nothing else in the root note. `oc.sh launch` writes it too. Every ConductorState reader takes the pointer, else the one root child titled `⚙️ ConductorState ·`; a pointer that does not resolve, two titled children or a state that does not parse is an error, never a read of another page. `oc.sh records_check` prints the pointer and whether it resolves.
-- `oc.sh freeze_sweep "[ap:PROG]" [--apply] [--json]` (§7.3) freezes what the program's own records already show as finished, by five rules: S1 an accepted FINAL's scope; S2 `prog-steer`/`prog-closed` records, finished Navigator accounts and Conductor Reports, one work day old; S3 a page ending in a real Result, not titled as unfinished, and S4 a completed decision, settled verdict or handoff anywhere beneath the root, each untouched for W work days; S5 any other page directly inside a Working-notes placement, untouched for five complete work days. *What the sweep reads*, below, has each rule's shapes and limits. Dry run by default: every match with the gate that holds it (already frozen, control record, pin, live socket, no work day, the rule's window) and the live-session list (each session of the program, its recorded socket and why it is live: turn running, input unanswered, background work pending, or unclear). `--apply` freezes only ungated matches, the outermost one where matches nest, basis `sweep_S1` … `sweep_S5`.
+- `oc.sh freeze_sweep "[ap:PROG]" [--apply] [--json]` (§7.3) freezes what the program's own records already show as finished, by five rules: S1 an accepted FINAL's scope; S2 `prog-steer`/`prog-closed` records, finished Navigator accounts and Conductor Reports, one work day old; S3 a page whose newest real marker heading is a Result, whatever its title, and S4 a completed decision, settled verdict or handoff anywhere beneath the root, each untouched for W work days; S5 any other page directly inside a Working-notes placement, untouched for five complete work days. *What the sweep reads*, below, has each rule's shapes and limits. Dry run by default: every match with the gate that holds it (already frozen, control record, pin, live socket, no work day, the rule's window) and the live-session list (each session of the program, its recorded socket and why it is live: turn running, input unanswered, background work pending, or unclear). `--apply` freezes only ungated matches, the outermost one where matches nest, basis `sweep_S1` … `sweep_S5`.
 - Records the scripts write are frozen once complete (basis `write_once`): a steer `oc.sh steer --record` writes, and a 💬 Q&A once its answer is in (never while it waits).
 
 **Work days and the window.** A work day is a calendar day (`day_zone`, default America/New_York) with at least one accepted work write in the program's tree. Writes at or beneath its control records (ConductorState and history, Ledger, card, sessions registry, StageConfiguration, Development artifacts, SkyView, standing Briefs, Conductor Reports), `prog-steer` records (Q&As, steers), the program root node itself, freeze-family calls, allowed writes to frozen pages and the archive machinery's own moves and deletes never count, so a Conductor keeping only its own records, or an agent woken only to answer, adds none. A frozen root has waited out the window after W complete work days after its freeze day (`window_work_days`, default 2); today never counts. The settings live in `config/session-history.json`: `window_work_days`, `day_zone`, `release_grace_days` (2), `idle_release_after_days` (0, off).
 
 **What the sweep reads.** The sweep is the one place that reads headings and gate records, and it can only freeze. Its matching is best effort and errs toward not freezing: a page it misses simply stays in Workflowy.
+Read a record's own typed block or facts first, a title only when it has none; that legacy fallback never grows.
 
-- **S1** · an accepted FINAL freezes the scope it covers, one work day after that scope's last write. The FINAL is read from the node's own `gate_record` (artifact Consolidation, kind FINAL), from a `consolidation:` record, or from the bare fields of a YAML fence (kind FINAL with its `covers`). A record whose status is not `accepted` (an older DRAFT payload under an accepted title) counts only with its explicit acceptance: its `accepted.decision` links a typed Decision, not titled as unfinished, whose `decision` opens with ACCEPT and which names this FINAL and the payload's own revision as `rev N`. A title, a dispatch's `consolidation_assignment`, a quoted or labelled record, an older revision or a REVISE is no acceptance.
+- **S1** · an accepted FINAL freezes the scope it covers, one work day after that scope's last write. The FINAL is read from the node's own `gate_record` (artifact Consolidation, kind FINAL), from a `consolidation:` record, or from the bare fields of a YAML fence (kind FINAL with its `covers`). A record whose status is not `accepted` (an older DRAFT payload under an accepted title) counts only with its explicit acceptance: its `accepted.decision` links a typed Decision whose own record is not unfinished, whose `decision` opens with ACCEPT and which names this FINAL and the payload's own revision as `rev N`. A title, a dispatch's `consolidation_assignment`, a quoted or labelled record, an older revision or a REVISE is no acceptance.
 - **S2** · records in the `prog-steer` and `prog-closed` families, finished Navigator accounts and Conductor Reports, one work day old.
-- **S3** · a page whose last real `## Result` or `## PARTIAL` heading is a Result, untouched for W work days. Headings are read outside fenced examples. A fence opens at a line start (any indentation) with three or more backticks or tildes, and closes only at a line holding a run of the same character, at least as long, and nothing else; an unclosed fence runs to the end of the note; CRLF reads as LF. Backticks or tildes inside a sentence, and a code span, open nothing. One legacy shape is kept for compatibility: prose, then a run with a language word right after it and nothing else on the line (``inline ```markdown``) opens an example, which closes at a line ending in its closing run. A heading in a blockquote or a code span is not a heading. A title that says continues or continuing, or DISPATCHED, RUNNING, PARTIAL or HELD (in capitals anywhere, or in any case as a whole ` · ` segment), keeps the page out of S3.
-- **S4** · a completed decision, a settled verdict or a completed handoff anywhere beneath the root, untouched for W work days: a `gate_record` typed Decision, Verdict or Handoff; a bare `verdict:` in a YAML fence that is GO, AMEND, NO-GO, REVISE or UPHOLD; a `decision:` block; or a `⚖️ DECISION · …` title over prose. Never S4: a typed Result or Consolidation (S3 and S1 decide those, at the root and below it); a page titled as unfinished, or whose last real heading is a PARTIAL; a record whose own `status:` says DRAFT or PARTIAL; a typed Verdict whose own `verdict:` is present and not settled; a quoted, Markdown-fenced or labelled template. A record that omits `status:` and `verdict:` reads as a completed legacy record; no other status word and no other field is interpreted.
+- **S3** · a page whose newest real marker heading (`## Result`, `## PARTIAL` or `## Continuation`) is a Result, untouched for W work days. Headings are read outside fenced examples. A fence opens at a line start (any indentation) with three or more backticks or tildes, and closes only at a line holding a run of the same character, at least as long, and nothing else; an unclosed fence runs to the end of the note; CRLF reads as LF. Backticks or tildes inside a sentence, and a code span, open nothing. One legacy shape is kept for compatibility: prose, then a run with a language word right after it and nothing else on the line (``inline ```markdown``) opens an example, which closes at a line ending in its closing run. A heading in a blockquote or a code span is not a heading. The title is never read for state.
+- **S4** · a completed decision, a settled verdict or a completed handoff anywhere beneath the root, untouched for W work days: a `gate_record` typed Decision, Verdict or Handoff; a bare `verdict:` in a YAML fence that is GO, AMEND, NO-GO, REVISE or UPHOLD; a `decision:` block; or a `⚖️ DECISION · …` title over prose. Never S4: a typed Result or Consolidation (S3 and S1 decide those, at the root and below it); a page whose newest real marker heading is a PARTIAL or Continuation; a record whose own `status:` says DRAFT or PARTIAL; a typed Verdict whose own `verdict:` is present and not settled; a quoted, Markdown-fenced or labelled template. A record that omits `status:` and `verdict:` reads as a completed legacy record; no other status word and no other field is interpreted.
 - **S5** · any other page directly inside a Working-notes placement (a root child titled `📁 Working notes`, or that plus ` · ‹scope›`), whatever its title, once five complete work days of its program lie after the newest write anywhere in its subtree. The five is a constant of the rule, not a setting. It never takes the placement itself, a deeper page, or a page another rule already takes.
 
-What a listing leaves out, as built. A record inside an accepted FINAL's scope, or inside a closed audit Dock directly beneath the root, is not listed on its own: it freezes with that scope or Dock, and waits with it when a gate holds it. A Dock directly beneath the root closes whole (as S4) when exactly one page directly inside it records a settled verdict; with none or two it stays open, and a verdict directly inside such a Dock is decided by that rule alone. Deeper down, each settled verdict is S4 on its own and an audit Dock never closes whole. A completed decision whose title carries one of S3's status words is missed, and so is an acceptance worded without ACCEPT and `rev N`.
+What a listing leaves out, as built. A record inside an accepted FINAL's scope, or inside a closed audit Dock directly beneath the root, is not listed on its own: it freezes with that scope or Dock, and waits with it when a gate holds it. A Dock directly beneath the root closes whole (as S4) when exactly one page directly inside it records a settled verdict; with none or two it stays open, and a verdict directly inside such a Dock is decided by that rule alone. Deeper down, each settled verdict is S4 on its own and an audit Dock never closes whole. An acceptance worded without ACCEPT and `rev N` is missed.
 
 Every match passes the same gates, and the first that holds is printed: already frozen (itself, or inside a frozen page); a control record; a pinned page inside it (a pin holds what contains it, never what lies beneath the pinned page); a live or unclear session's socket at or inside it (`live socket`) or above it (`live socket (above it: …)`), so a socket protects its whole subtree and everything that encloses it, while an unrelated sibling is not held; sessions that cannot be read, or a socket that resolves to no node or to several (`live socket (unclear: …)`, holding every match); freeze facts that cannot be read; no work day of the program since the match's last write; and the rule's own wait (`window k/n work days`).
 
@@ -1604,9 +1610,10 @@ Selection, live admission and the daily seal use `oc_seal_status.parse_root`'s o
 its specific missing or malformed block before any seal is attempted. A later seal refusal retains its class and
 exact message in the batch receipt, rather than an empty `seal_reply.message`.
 
-For each full program it runs the freeze sweep first (§7.3; `oc.sh freeze_sweep`), a dry run unless `--sweep-apply` —
+For each full program it plans and cuts first, then runs the freeze sweep (§7.3; `oc.sh freeze_sweep`), even after a held
+or failed plan. Nothing frozen today can ripen today. The sweep is a dry run unless `--sweep-apply` —
 `--apply` alone never applies it, and the scheduled run passes both — whose per-program summary says what it froze or would
-freeze, by rule, and what its gates held. Then the cut's plan. Each
+freeze, by rule, and what its gates held. Each
 line names what moved or would move, the frozen roots still waiting and why, and the sweep's summary. A plan with nothing
 ripe leaves no cut or pending export.
 
@@ -1950,6 +1957,40 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 - `proxy_watchdog.sh`: every 10 minutes, restarts the proxy only if its stall observer has failed or it passes 3 GB;
   `--check` reports without restarting. Probably unnecessary once the stall program's Unit 2 (an observer that
   survives proxy restarts) is installed.
+
+## The wall-clock optimizer: `oc.sh optimizer`
+
+A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh, by room) that a
+program's Conductor starts every two to six hours to find any way the program could finish sooner; it rewrites the
+program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority
+[ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
+
+- `start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]`: refuses while a pass runs (exit 2); builds the digest;
+  picks the first open rung (not closed by the program's allocator line, not at its wall; exit 3 when none); writes the
+  socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `📁 Working notes` or the
+  root) with its prompt; starts `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait.
+- `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
+  (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
+  `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
+  session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by `start` in that file,
+  reads busy or waiting now. A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
+  or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
+- `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
+  test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
+- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
+  work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
+  doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
+  notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
+  nothing while the tripwire's halt stands.
+- `fleet [--dry-run]`: the once-over across programs, started by the sweep every six hours while two or more programs are
+  active: one fresh frontier seat chosen by room on the `wallclock_optimizers` ladder (as a program's pass is; it
+  waits when no rung is open), started through `oc_seat.sh quick --row ANALYST.wallclock` with no program. Its socket
+  (its doctrine `agents/memory/fleet-optimizer.md`, then its brief) goes in the current primary Manager Session Dock;
+  its run folder is `…/optimizer/fleet/FO-‹stamp›/` (`run.json`, `brief.md`, its `report.md`). It tells the inbox only
+  when something is worth acting on.
+- `install [--dry-run]`: writes `scripts/systemd/oc-optimizer.{service,timer}` into `/etc/systemd/system` (sudo -n) and
+  enables the timer, as `oc.sh engine install` does. A new standing job: only on the Manager's or the Desk's word. The
+  engine's minute check watches it (`oc_engine.JOBS`), quiet while it is not installed.
 
 ## The allocator overlay
 

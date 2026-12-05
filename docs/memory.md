@@ -127,6 +127,36 @@ and a Claude Manager's live transcript when that is newer. Its budgets default
 to 60,000 characters over two conversations, and 12,000 per program (48,000 for
 all programs); set `desk_feed` in the settings overlay to change them.
 
+## Reports that explain a Desk card's question
+
+Reports start automatically only for cards that ask Dan to decide (`to-dan`),
+at a qualifying Desk run's finish. Any other card can have one on demand:
+**Generate report** in the App, or `oc.sh desk explain DR-…`. They live in
+the Desk decision reports Dock [ap:S1GYXQ]; the writer follows HTML REPORT
+[ap:JMH50D] §11: background, user story and question first, the answer last.
+
+The ruling's `report` field links the page and its writer. History adds
+`writing`, `landed` or `not started`; it reads the lead from `lead.json`
+beside `index.html`, not from the HTML. There is no completion poller:
+the card changes on the next reading, with **↻** in the sheet or
+`oc.sh desk history --id DR-… --json`.
+
+Three separate activation facts:
+- Automatic enrollment starts at the next qualifying Desk finish after
+  `desk_reports.dock` in `config/memory.json` reaches `main`; it waits for
+  no restart or reload. The user settings overlay can override that value.
+- Loading the App's **Generate report** route needs one guarded pane-server
+  restart. Until the route is loaded, the card says “Generate report needs
+  the pane server restarted once”.
+- The App's icons, filter, explanation fold and report slot appear after
+  a page reload on the desktop and `/m`.
+
+Automatic enrollment happens only at a qualifying finish, not retroactively
+for older cards. Older reports without a lead show no explanation fold.
+If a start is killed and retried before its external effect is visible,
+recovery can leave a stray never-landed page or duplicate writer work;
+it is not an exactly-once transaction across the services.
+
 ## Where things live
 
 - Index and derived cache: `~/.cache/opencode-companion/memory/` (the index is `index.sqlite3`). Backup group M copies
