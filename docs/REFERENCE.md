@@ -1152,7 +1152,7 @@ they retain the old id, Result and evidence, with no replacement, replay or fall
 qualification remain the integration owner's, not a side effect of a seat command.
 Use a fresh socket each time and keep one large Workflowy read pending at a time. Its private bound context tool
 reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
-concern at 95% (473,387), separately from the reported 1,048,576 native window. These are advice, not refusals.
+concern at 95% (about 473,388), separately from the reported 1,048,576 native window. These are advice, not refusals.
 The native runtime can compact to a summary; the 100% compaction override has no verified effective readback.
 `oc.sh quick --route fresh --worker quick-neon-xhigh` also admits the alias; its Conductor still uses an existing
 Claude or OpenCode route. Native callers retain their own worker/helper identity in outgoing asks and steers,

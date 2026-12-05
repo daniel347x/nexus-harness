@@ -210,7 +210,15 @@ def test_standing_skips_unlaunchable_rungs_and_uses_the_quick_wrappers_provider(
     pick = sp.pick_standing("inbox_agent", ladders, {"chatgpt": "cold"}, FAMILIES, agents=standing_agents)
     assert pick.agent == "quick-sol62-high"
     assert pick.detail == ("chatgpt cold · skipped: missing (no readable quick agent file), "
-                           "cast-only (no readable quick agent file), unmetered (family unknown)")
+                            "cast-only (no readable quick agent file), unmetered (family unknown)")
+
+
+def test_standing_skips_native_fresh_only_alias_even_if_a_page_lists_it(standing_agents):
+    ladders = {"allocator_agent": {"preferred": ["neon-xhigh", "sol62-high"]}}
+    pick = sp.pick_standing("allocator_agent", ladders, {"chatgpt": "cold"}, sp.call_families(),
+                             agents=standing_agents)
+    assert pick.agent == "quick-sol62-high"
+    assert "neon-xhigh (native quick alias has no standing adoption)" in pick.detail
 
 
 @pytest.mark.parametrize("reading,ladder_read,warning", [
