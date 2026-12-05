@@ -13,6 +13,15 @@
       {"kind":"program","handle":"[ap:DONE01]","title":"Finished thing","group":"finished","reason":"done","updatedAt":1799900000000,"sealed":"completed","owed":[],"markers":[],"busyCount":0,"lead":{"sid":"ses_done000000001","number":4,"status":"idle","updatedAt":1799900000000},"card":null,"detail":null},
       {"kind":"session","handle":"ses_stray00000001","title":"Session · a stray look","group":"finished","reason":"","updatedAt":1799800000000,"sealed":null,"owed":[],"markers":[],"busyCount":0,"lead":{"sid":"ses_stray00000001","number":null,"status":"idle","updatedAt":1799800000000},"card":null,"detail":null}
     ],"error":null},
+  "listPaused": {"schemaVersion":1,"mode":"list","asOf":1800000000000,"since":"48h","all":false,"status":"ok","sourceStatus":{"opencode":"ok","claude":"ok"},"notes":[],
+    "counts":{"running":1,"needs_you":1,"paused":1,"finished":1,"jobs":1,"runningJobs":0},
+    "omitted":{"finishedPrograms":0,"idleJobs":0,"otherSessions":0},"starredBeyond":[],
+    "entries":[
+      {"kind":"program","handle":"[ap:RUN001]","title":"Running thing","group":"running","reason":"busy","updatedAt":1799999880000,"sealed":null,"owed":[],"markers":[],"busyCount":1,"lead":{"sid":"ses_run0000000001","number":12,"status":"busy","updatedAt":1799999880000},"card":null,"detail":null},
+      {"kind":"program","handle":"[ap:ABC123]","title":"Example","group":"needs_you","reason":"halted · since 09:12","updatedAt":1799999940000,"sealed":null,"owed":["Dan: choose A or B"],"markers":[],"busyCount":0,"lead":{"sid":"cc-0000aaaa-1111-2222-3333-444455556666","number":2,"status":"idle","updatedAt":1799999940000},"card":null,"detail":null},
+      {"kind":"program","handle":"[ap:PAUS01]","title":"Paused thing","group":"paused","reason":"paused since Dec 5 · halted · a question waits","updatedAt":1799990000000,"sealed":null,"owed":["Dan: choose A or B"],"markers":[],"busyCount":0,"lead":{"sid":"cc-0000dddd-1111-2222-3333-444455556666","number":3,"status":"idle","updatedAt":1799990000000},"card":null,"detail":null},
+      {"kind":"program","handle":"[ap:DONE01]","title":"Finished thing","group":"finished","reason":"done","updatedAt":1799900000000,"sealed":"completed","owed":[],"markers":[],"busyCount":0,"lead":{"sid":"ses_done000000001","number":4,"status":"idle","updatedAt":1799900000000},"card":null,"detail":null}
+    ],"error":null},
   "listPartial": {"schemaVersion":1,"mode":"list","asOf":1800000060000,"since":"48h","all":false,"status":"partial","sourceStatus":{"opencode":"ok","claude":"unavailable"},
     "notes":["Claude host unavailable: connection refused"],
     "counts":{"running":0,"needs_you":1,"finished":0,"jobs":0,"runningJobs":0},

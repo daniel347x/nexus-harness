@@ -372,21 +372,25 @@
     check('inbox: the delivery table read now has the 15-minute window and exactly the at-once rows the Help names (a program waited on or critical: its finish, HALT, question, death or error stop, and a message the inbox holds from it; a message for Dan or an RTM halt; the allocator\'s money and runaway notices; the tripwire; the engine check; hold --urgent) ('+ibAtOnce+')',
       /^window = "15m"/m.test(ibTable)&&
       ibAtOnce==='socket.landed+seat.halted+seat.gone+seat.failed//waited on+critical | for-dan+rtm-halt// | money+runaway/Seat allocator/ | notice/Sentinel tripwire/ | notice/Engine check/ | hold//waited on+critical | urgent//');
-    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, question, death or error stop; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check), each by its route, nothing else; unsure means hold; what it never does',
+    check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, death or error stop, and its question to the Desk first, the primary at once if the Desk does not take it; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check), each by its route, nothing else; unsure means hold; what it never does',
       has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/decides only what its \[\[halt bar\]\] clearly answers/,/holds everything in doubt for the primary/,/Holding is the default/)&&
       entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-halt ib-s-hold ib-s-urgent'&&
       icmd('ib-s-done')==='oc.sh inbox_agent done N --note-file F'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
       icmd('ib-s-halt')==='oc.sh inbox_agent rule N --file F'&&
       icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text-file F --recommends-file R'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text-file F'&&
-      has(ient('ib-s-urgent'),/A finish, HALT, question, death or error stop \(a turn that ended on an error\) of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
+      has(ient('ib-s-urgent'),/A finish, HALT, death or error stop \(a turn that ended on an error\) of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
+        /and that program's question, which goes to the \[\[Desk\]\] first/,
         /addressed to you \(it opens `MESSAGE FOR DAN` or `For Dan`\)/,/`RTM question · halt`/,/money warnings \(paid overage possible, a banked click needed, spend near a limit you set\)/,
-        /runaway spike/,/the tripwire; the engine check\./,/straight to the primary from their sender, whoever is on duty/,/goes at once by `hold` itself, `--urgent` or not/,
+        /runaway spike/,/the tripwire; the engine check\./,/straight to the primary from their sender, whoever is on duty/,
+        /A program's finish, HALT, PARTIAL, death or error stop goes at once from the engine's \[\[keeper\]\], a copy to the primary first/,
+        /A program's question goes at once to the \[\[Desk\]\] first: a watch's question ring, and a message the inbox holds from a program you are waiting on, or a critical one, sent at once by `hold` itself/,
+        /a HALT it states only in words counts as its question/,/Whatever the Desk does not take reaches the primary at once/,/`hold --urgent` keeps the copy first/,
         /The engine check/,/`oc-engine-check\.timer`/,
-        /Those and nothing else/,/a message no row names goes in the batch/,/`oc\.sh standing delivery`/)&&!/wall|Those three/.test(ient('ib-s-urgent'))&&
-      has(inbox.glance.why[2],/Urgent things skip the wait/,/a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one/,/a message for you or an RTM halt/,
-        /the allocator's money warnings and runaway spike/,/the tripwire; the engine check\./,/Nothing else/)&&
-      has(terms.get('urgent').text,/a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one/,/`RTM question · halt`/,/money warnings and runaway spike/,
-        /the tripwire; the engine check\./,/`config\/delivery\.toml`/,/No other exceptions/)&&
+        /Those and nothing else/,/a message no row names goes in the batch/,/`oc\.sh standing delivery`/)&&!/wall|Those three|HALT, question, death|`--urgent` or not/.test(ient('ib-s-urgent'))&&
+      has(inbox.glance.why[2],/Urgent things skip the wait/,/a finish, HALT, death or error stop of a program you are waiting on or of a critical one, and its question, which goes to the \[\[Desk\]\] first and reaches the primary at once if the Desk does not take it/,/a message for you or an RTM halt/,
+        /the allocator's money warnings and runaway spike/,/the tripwire; the engine check\./,/Nothing else/)&&!/HALT, question, death/.test(inbox.glance.why[2])&&
+      has(terms.get('urgent').text,/a finish, HALT, death or error stop of a program you are waiting on or of a critical one, and its question, which goes to the Desk first and reaches the primary at once if the Desk does not take it/,/`RTM question · halt`/,/money warnings and runaway spike/,
+        /the tripwire; the engine check\./,/`config\/delivery\.toml`/,/No other exceptions/)&&!/HALT, question, death/.test(terms.get('urgent').text)&&
       /Its money warnings and its runaway spike go straight to the primary/.test(ient('ib-r-allocator'))&&
       has(itable('ib-how').rows.map(r=>r.join(' ')).join('\n'),/Whether a message goes at once \*\*Code\*\*: the delivery table `config\/delivery\.toml`/,/goes straight to the primary\./)&&
       /a wrong hold costs one line in a batch; a wrong settle loses a question/.test(ient('ib-s-done'))&&
@@ -439,6 +443,7 @@
       has(itable('ib-how').rows.map(r=>r.join(' ')).join('\n'),/Starting, replacing and stopping the inbox \*\*The Manager\*\*, with you `oc\.sh standing hand-over inbox` and `oc\.sh standing stop inbox`/)&&
       (()=>{const c=itable('ib-commands').rows.map(x=>x[0]).join('|'),all=JSON.stringify(isec('ib-commands'));return has(c,/`oc\.sh standing hand-over inbox`/,/`oc\.sh standing stop inbox`/,
         /`oc\.sh standing health` · `holder inbox`/,/`oc\.sh standing delivery` · `wait-on "\[ap:PROG\]"`/)&&!/inbox_agent start --page|`beat` · `stop`/.test(c)&&
+        /its finish, HALT, death or error stop goes at once, and its question at once to the Desk first/.test(all)&&!/HALT, question, death/.test(all)&&
         has(all,/The launch template \[ap:MUYUJ9\]/,/`scripts\/oc_standing\.py`/,/engine\.sqlite3/)&&!/state\.json/.test(JSON.stringify(inbox));})());
     check('inbox: the engine\'s keeper watches every Conductor start, whether or not the inbox covers, and rings only on a change of state, waking the inbox only for a HALT; a forklift waiting at the end can deliver it instead of the batch, but only the stop text counts; every undelivered stop still goes to the batch; the halt bar, watch and launch registration are unchanged',
       has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/a stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/📥 The engine watches \[ap:PROG\] … for the Manager on duty/,/rings when the fork ends/,/\[\[keeper\]\]/,
@@ -812,6 +817,13 @@
       has(abEnt('ab-y-on'),/The daily archive runs only while its timer is on/,/While it is off/,/While it is on/,/daily timer on, the newest due slot ran`, then the next run and what is held/)&&
       /It runs only while its timer is on: `oc\.sh archive_schedule --status` says whether it is/.test(terms.get('daily archive').text)&&
       !/halted today|daily archive (is|stays) halted|Halted, as today|until it is commissioned|Dan turns it back on/i.test(abText)&&/\[ap:X6ZCP8\]/.test(JSON.stringify(abSec('ab-workflowy').items.filter(i=>i.text))));
+    check('archiving: U03 ⏸: the program ⋯ actions name Pause and Unpause in the menu\'s own words: one press, no confirmation, Unpause first; never sealed by age or offered for seal; Release still on a full program, your own Seal ends it, no Release on a paused quick program and no Seal and accept; what ends it; greyed out while working or once the record has left Workflowy; the terminal form; a pause holds a done quick program back; the glossary term',
+      has(abEnt('ab-y-release'),/\*\*⏸ Pause\*\* in its \*\*⋯\*\* menu in Programs or Running, on the desktop or the phone/,/One press, no confirmation/,/\*\*▶ Unpause\*\*, first in the same \*\*⋯\*\*/,
+        /never sealed by age, never offered for seal and never archived with an old Manager Session/,/\*\*⏸ paused · since …\*\*/,/the cards' own \*\*Paused\*\* group/,/comes back to Needs you when you unpause/,
+        /\*\*Release still works\*\* on a paused full program/,/\*\*your own 🔒 Seal\*\* still works and ends the pause/,/A paused quick program offers no Release/,/\*\*✓ Seal and accept\*\* is not offered while it is paused/,
+        /Never by age or silence/,/\*Working now: pause it once its work stops\*/,/its record has left Workflowy/,/`oc\.sh pause /,/--by Dan` · `--undo` · `--status`/)&&
+      /A pause you set \(⏸\)/.test(abEnt('ab-y-sealed'))&&
+      has((terms.get('paused')||{}).text||'',/\*\*⏸ Pause\*\* in its ⋯ menu, \*\*▶ Unpause\*\* to lift it/,/never sealed by age or offered for seal/,/Not the seal queue's \*Seals are paused\* bar, and not the allocator's pause line/));
     check('archiving: its marks say what each note is (Yours: three, one in each place where the system stops; Today, each with what ends it; Not yet); then the aside: pages, commands (each saying whether it changes anything), where each number lives (each with its owner), code; it links into the Conductors and inbox tabs; its Glossary terms; never a receipt; checked names the tab and its commit',
       (()=>{const marks=abTab.sections.flatMap(s=>s.items.filter(i=>i.mark));return marks.every(i=>['Today','Not yet','Yours'].includes(i.mark)&&i.note)&&abMarks('Yours').length===3&&
         abMarks('Today').length===3&&abMarks('Today').every(i=>/\*Ends when\*/.test(i.note))&&abMarks('Not yet').length===2;})()&&

@@ -59,7 +59,7 @@
     await answer(0,200,env('list'));
     const rows=()=>PA('.boom-list .boom-row'),rowOf=h=>rows().find(r=>r.dataset.handle===h);
     check('the list: Running, Needs you, Finished in the CLI\'s order inside each group ('+PA('.boom-group-head').map(n=>n.textContent).join(' | ')+')',
-      same(PA('.boom-group').map(g=>g.dataset.group),['running','needs_you','finished'])&&same(PA('.boom-group-head').map(n=>n.textContent),['▶ Running · 2','⏸ Needs you · 1','✓ Finished · 2'])&&
+      same(PA('.boom-group').map(g=>g.dataset.group),['running','needs_you','finished'])&&same(PA('.boom-group-head').map(n=>n.textContent),['▶ Running · 2','✋ Needs you · 1','✓ Finished · 2'])&&
       same(rows().map(r=>r.dataset.handle),['[ap:RUN001]','ses_job0000000001','[ap:ABC123]','[ap:DONE01]','ses_stray00000001']));
     check('rows are whole targets, never handle links (data-opc-no-handles, role button, focusable)',rows().every(r=>r.hasAttribute('data-opc-no-handles')&&r.getAttribute('role')==='button'&&r.tabIndex===0));
     const need=rowOf('[ap:ABC123]'),run=rowOf('[ap:RUN001]');
@@ -70,7 +70,7 @@
       run.querySelector('.boom-row-marker').textContent==='⏳ relay waiting 2 min (rate limit)'&&/sealed completed/.test(rowOf('[ap:DONE01]').textContent)&&
       rowOf('ses_job0000000001').querySelector('.boom-row-meta').textContent==='job · ses_job00000 busy · 1 busy');
     check('snapshot age, counts, the CLI\'s notes, what is not listed (All shows it) and starred programs beyond the window',/^Snapshot .+ · 1 min ago$/.test(P('.boom-list .boom-snap').textContent)&&
-      P('.boom-counts').textContent==='▶ 1 running⏸ 1 need you✓ 1 finished2 jobs (1 running)'&&P('.boom-note').textContent==='OpenCode sessions read through its API (the database was busy)'&&
+      P('.boom-counts').textContent==='▶ 1 running✋ 1 need you✓ 1 finished2 jobs (1 running)'&&P('.boom-note').textContent==='OpenCode sessions read through its API (the database was busy)'&&
       /^Not listed: 7 finished programs · 3 idle jobs · 2 other sessions/.test(P('.boom-foot').textContent)&&P('.boom-chip').textContent==='[ap:OLD001]');
     const title=run.querySelector('.boom-row-title');
     check('a long title wraps inside its row (at most three lines), nothing sideways ('+Math.round(rect(title).height)+' px)',rect(title).height>30&&rect(title).bottom<=rect(run).bottom+0.5&&
@@ -139,6 +139,15 @@
       /⚠ history unreadable: transcript moved/.test(P('.boom-detail').textContent)&&P('.boom-dname').textContent==='Example');
     P('.boom-back').click();P('.boom-all').click();await answer(10,200,{...E.minimal,asOf:1800000070000,servedAt:NOW,cacheHit:false});
     check('the contract\'s minimal fixture (its asOf after the held list\'s) renders: one needs-you row with its Owed',rows().length===1&&rows()[0].querySelector('.boom-row-owed').textContent==='Owed: Dan: choose');
+    plain.model.loadList();await sleep(10);
+    await answer(pend.length-1,200,env('listPaused',{asOf:1800000080000}));
+    const pausedRow=rowOf('[ap:PAUS01]');
+    check('the paused envelope: Running, Needs you ✋, Paused ⏸ and Finished in the CLI\'s order; the paused row\'s glyph and reason; the counts line reads ✋ and adds ⏸ paused only when the envelope has one'+
+      (pausedRow?' ('+pausedRow.querySelector('.boom-glyph').textContent+' '+pausedRow.querySelector('.boom-row-meta').textContent+')':''),
+      same(PA('.boom-group').map(g=>g.dataset.group),['running','needs_you','paused','finished'])&&
+      same(PA('.boom-group-head').map(n=>n.textContent),['▶ Running · 1','✋ Needs you · 1','⏸ Paused · 1','✓ Finished · 1'])&&
+      pausedRow?.querySelector('.boom-glyph').textContent==='⏸'&&/paused since Dec 5/.test(pausedRow.querySelector('.boom-row-meta').textContent)&&
+      P('.boom-counts').textContent==='▶ 1 running✋ 1 need you⏸ 1 paused✓ 1 finished1 jobs (0 running)');
     plainFrame.style.width='1000px';await sleep(60);
     check('wide: the list and one program side by side, no ‹, one Close',shown(P('.boom-list'))&&shown(P('.boom-detail'))&&rect(P('.boom-list')).right<=rect(P('.boom-detail')).left+1&&
       !shown(P('.boom-back'))&&PA('.boom-close').filter(shown).length===1);

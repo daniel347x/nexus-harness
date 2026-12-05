@@ -478,6 +478,111 @@ class CardsRoutes(unittest.TestCase):
             self.assertEqual(self.request(route, 'OPTIONS')[0], 403)
         self.assertEqual(self.request('/api/program-cards/clear', 'POST', {'schemaVersion': 1, 'cores': []}, {'Content-Type': 'text/plain'})[0], 403)
 
+    # ------------------------------------------------------------------ U03 P4: the pause
+
+    @staticmethod
+    def paused(**overrides):
+        """One Program Core-shaped pause, as program_cards.pauses / meta.program(p).pause gives it."""
+        pause = {'in_force': True, 'since': 1796400000.0, 'by': 'Dan', 'via': 'app:desktop', 'why': None,
+                 'ref': None, 'ended': None, 'underlying': 'done'}
+        pause.update(overrides)
+        return pause
+
+    @staticmethod
+    def card_entry(answer, core):
+        return next(p for group in answer['groups'] for p in group['programs'] if p['core'] == core)
+
+    def test_u03_cards_answer_carries_pauses_beside_seals_and_the_paused_group(self):
+        self.seed('PAUS01', 'halted')
+        self.seed('PLAI01')
+        pause = self.paused(underlying='halted', ref='[ap:PAUS01]')
+        asked = []
+
+        def read(cores):
+            asked.append(set(cores))
+            return {'PAUS01': dict(pause)} if 'PAUS01' in set(cores) else {}
+        self.httpd.program_pauses = read
+        code, data = self.request()
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data['pauses'], {'PAUS01': {'since': 1796400000.0, 'by': 'Dan', 'via': 'app:desktop',
+                                                     'why': None, 'underlying': 'halted'}})
+        self.assertIn('seals', data)             # beside the existing seal block, never instead of it
+        entry = self.card_entry(data, 'PAUS01')
+        self.assertEqual(entry['group'], 'paused')
+        self.assertTrue(entry['reason'].startswith('paused since '), entry['reason'])
+        self.assertIn(' · halted', entry['reason'])          # its question waits on its card
+        self.assertIn('PAUS01', set().union(*asked))
+        # The ?core= form carries the same block beside seals too.
+        code, single = self.request('/api/program-cards?core=PAUS01')
+        self.assertEqual(code, 200, single)
+        self.assertEqual(single['pauses'], data['pauses'])
+        self.assertEqual((single['program']['group'], single['program']['reason']), (entry['group'], entry['reason']))
+        self.assertEqual(self.calls, [])         # a pause never costs a Workflowy read
+
+    def test_u03_cards_drop_an_ended_or_unreadable_pause_and_leave_the_rest_exactly_as_before(self):
+        self.seed('DONE01')
+        self.seed('UNKN01')
+        code, before = self.request()
+        self.assertEqual(code, 200, before)
+        ended = self.paused(in_force=False, ended={'by': 'unpause', 'at': 1796500000.0})
+        unknown = {'unknown': 'its program_pause block is doubled'}
+
+        def read(cores):
+            return {'DONE01': dict(ended), 'UNKN01': dict(unknown)}
+        self.httpd.program_pauses = read
+        code, after = self.request()
+        self.assertEqual((code, after['pauses']), (200, {}))
+        self.assertEqual((self.card_entry(after, 'DONE01')['group'], self.card_entry(after, 'DONE01')['reason']),
+                         (self.card_entry(before, 'DONE01')['group'], self.card_entry(before, 'DONE01')['reason']))
+
+    def test_u03_cards_ask_the_pause_reader_for_every_program_the_answer_can_show(self):
+        self.seed('LOCA01', starred=False)
+        self.seed('STAR01')
+        self.evidence.publish('opencode', [{'program': 'UNIV01', 'live': False,
+                                            'last_at': (time.time() - 700) * 1000}])
+
+        class Scan:
+            def status(self):
+                return {'as_of': 7, 'programs': [{'core': 'SCAN01'}], 'seal_notes': [], 'notes_as_of': None,
+                        'error': None, 'running': False}
+        self.httpd.seal_scan = Scan()
+        asked = []
+
+        def read(cores):
+            asked.append(set(cores))
+            return {}
+        self.httpd.program_pauses = read
+        code, data = self.request()
+        self.assertEqual(code, 200, data)
+        self.assertTrue(asked, 'the cards answer never asked Program Core for pauses')
+        self.assertLessEqual({'LOCA01', 'STAR01', 'UNIV01', 'SCAN01'}, set().union(*asked))
+        self.assertEqual(data['pauses'], {})
+
+    def test_u03_clear_forgettable_never_clears_a_paused_program(self):
+        self.seed('PAUS01')
+        self.seed('DONE01')
+        self.httpd.program_pauses = lambda cores: {'PAUS01': self.paused()} if 'PAUS01' in set(cores) else {}
+        code, data = self.change('clear', group='forgettable')
+        self.assertEqual(code, 200, data)
+        self.assertEqual([row['core'] for row in data['cleared']], ['DONE01'])
+        self.assertEqual(set(self.pins.all()), {'program:PAUS01'})
+        self.assertEqual(self.ledger, {})
+
+    def test_u03_cards_read_as_before_without_a_pause_reader_and_never_500_on_one_that_raises(self):
+        self.seed('CARD01')
+        code, plain = self.request()
+        self.assertEqual((code, plain['pauses']), (200, {}))
+        self.assertEqual(self.request('/api/program-cards?core=CARD01')[1]['pauses'], {})
+
+        def broken(cores):
+            raise RuntimeError('Program Core is down')
+        self.httpd.program_pauses = broken
+        code, answer = self.request()
+        self.assertEqual(code, 200, answer)
+        self.assertEqual(answer['pauses'], {})
+        self.assertEqual([[p['core'] for p in g['programs']] for g in answer['groups']],
+                         [[p['core'] for p in g['programs']] for g in plain['groups']])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -502,6 +502,37 @@ def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_f
     assert not any("[ap:NEWONE] is running but not" in line for line in build(conn, queue)["drift"])
 
 
+def test_u03_a_program_dan_paused_is_never_named_as_quiet_drift_and_nothing_else_changes(tmp_path):
+    """U03 [ap:2UPBBM], [ap:4LRMMD]: paused means no nag. A listed program Program Core reads paused, or whose NOW group
+    is paused, is never 'no calls for 24 h … finished?'; every other drift line, hold and governance stays as it was."""
+    conn = f3_ledger(tmp_path / "usage.sqlite")
+    queue = QUEUE.replace('  - program: "[ap:6MU3WV]"', '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
+                                                       '  - program: "[ap:6MU3WV]"')
+    pause = {"in_force": True, "since": 1796400000.0, "by": "Dan", "via": "app:desktop", "why": None, "ref": None,
+             "ended": None, "underlying": "running"}
+    quiet = "quiet one [ap:QUIET1]: no calls for 24 h and no hold: finished?"
+
+    def drift(**kw):
+        return posture.build_posture(conn, now=M1, queue=posture.parse_queue(queue), queue_source="test",
+                                     queue_error=None, view_error=None, **{"replay": False, "view": None, **kw})
+
+    plain = drift()
+    assert any(quiet in line for line in plain["drift"])                       # unpaused: named, exactly as before
+    paused = drift(pauses={"[ap:QUIET1]": pause})                              # Program Core reads it paused
+    assert not any(quiet in line for line in paused["drift"])
+    assert [line for line in plain["drift"] if quiet not in line] == paused["drift"]
+    assert paused["holds"] == plain["holds"]
+    assert [(p["program"], p["governance"]) for p in paused["programs"]] == \
+        [(p["program"], p["governance"]) for p in plain["programs"]]
+    viewed = drift(view={"[ap:QUIET1]": {"group": "paused", "reason": "paused since Dec 5", "in_flight": 0,
+                                         "busy_sessions": [], "sealed": False, "kind": "full", "words": "quiet one"}})
+    assert not any(quiet in line for line in viewed["drift"])                  # NOW's paused group (inside its window)
+    other = drift(pauses={"[ap:OTHER1]": pause})                               # another program's pause hides nothing
+    assert any(quiet in line for line in other["drift"])
+    replayed = drift(replay=True, pauses={"[ap:QUIET1]": pause})               # a replay reads no pause of today's
+    assert any(quiet in line for line in replayed["drift"])
+
+
 # --------------------------------------------------------------------------- the command
 
 @pytest.mark.parametrize("kind", ["current", "stale", "replaced", "missing"])
