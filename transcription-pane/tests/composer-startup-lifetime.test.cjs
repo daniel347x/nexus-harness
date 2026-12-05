@@ -57,3 +57,35 @@ test('startup apps have a neutral direct parent while their session-note child s
   assert.match(source, /if \(w\.opcNoteEditor\.isOpen\(\)\) e\.lifetime\.core = e\.w\.opcComposer\.get\(\)/);
   assert.doesNotMatch(source, /e\.frame\.remove\(\)/);
 });
+
+test('CV-B6: startup disposal bounds settled() at 500 ms with console.warn, releases no held work, calls destroy() and removes frames', async () => {
+  const warnings = [];
+  const bounded = vm.createContext({
+    setTimeout, clearTimeout,
+    console: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'startup-focus-browser.js'), 'utf8'), bounded);
+  const removed = [];
+  let destroyed = false;
+  const entry = {
+    core: {
+      settled: () => new Promise(() => { /* deliberately held forever */ }),
+      destroy: async () => { destroyed = true; },
+    },
+    frame: {title: 'Actual delayed startup fixture', remove: () => removed.push('app')},
+    parent: {remove: () => removed.push('parent')},
+    disposed: false,
+  };
+  const started = Date.now();
+  await Promise.race([
+    bounded.disposeStartupFocus(entry),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('disposeStartupFocus exceeded 1200 ms bound')), 1200)),
+  ]);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 450 && elapsed < 1200, 'bounded teardown waited ~500 ms: ' + elapsed);
+  assert.equal(destroyed, true, 'destroy() ran after the 500 ms settled() bound won');
+  assert.equal(warnings.length, 1, 'one console.warn emitted when bound won');
+  assert.match(warnings[0], /settled\(\) bound reached/);
+  assert.match(warnings[0], /Actual delayed startup fixture/);
+  assert.deepEqual(removed, ['app', 'parent']);
+});

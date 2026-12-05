@@ -3,12 +3,25 @@
  * not C13's retained sessions-document snapshot. Chrome fixture input is not native Wispr or iPhone evidence. */
 // [ap:EI318B]: dispose only an instance opened by a real consumer. A held
 // provider or target response is never answered or cancelled by this helper.
+// [ap:OGM35V] CV-B6 part 1: bound settled() teardown at 500 ms with one warning
+// so a failed check cannot stall the suite; destroy() stays unbounded.
+function disposeStartupSleep(ms, value) {
+  let timer = null;
+  const promise = new Promise(resolve => {
+    if (typeof setTimeout === 'function') timer = setTimeout(() => resolve(value), ms);
+  });
+  return { promise, cancel() { if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer); } };
+}
 async function disposeStartupFocus(entry) {
   if (entry.disposed) return;
   entry.disposed = true;
   try {
     if (entry.core) {
-      await entry.core.settled();
+      const BOUND = Symbol('settled-bound'), bound = disposeStartupSleep(500, BOUND);
+      let outcome;
+      try { outcome = await Promise.race([entry.core.settled(), bound.promise]); }
+      finally { bound.cancel(); }
+      if (outcome === BOUND) typeof console !== 'undefined' && console.warn?.('U08 dispose: settled() bound reached', entry.frame?.title || 'startup frame');
       await entry.core.destroy();
     }
   } finally {
