@@ -450,6 +450,95 @@ def test_title_mentions_do_not_make_child_scopes():
     assert [i["ap"] for i in got["inputs"]] == ["[ap:UF]"]
 
 
+# --- U1-SEL1 · a SELECT absorbing a running PREFIX reads as CONSOLIDATION §2's
+# normalized leaf set: the accepted PREFIX's own leaves, then only the rows it
+# does not already cover ([ap:SNRTD6]; Desk-187 DR-20261205-070). ---
+
+def select_absorbing_final(handle, scope, rows, absorbs, leaves, go):
+    return node(handle, f"⚖️ CONSOLIDATION · accepted · FINAL · covers {scope} · rev 1 · SELECT", scope,
+                {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 1,
+                 "status": "accepted", "covers": {"scope": scope, "absorbs": list(absorbs), "rows": list(rows)},
+                 "sources": [i["ap"] for i in leaves], "reads": list(leaves),
+                 "evidence": [go], "accepted": {"by": "C", "decision": "none (SELECT)", "cites": "none"}})
+
+
+def chain3_select_tree(final):
+    """Chain 3's real shape at [ap:SNRTD6]: round 1's RESULT, its audit dock, Leg 1's
+    RESULT and the re-charter DECISION, all absorbed by the accepted running PREFIX;
+    then Leg 2's RESULT; the round 2 audit dock with its GO; the SELECT FINAL."""
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        node("[ap:CHN3]", "📁 Chain 3", "[ap:UNIT]"),
+        result("[ap:R1]", "[ap:CHN3]"),
+        node("[ap:AD1]", "📁 Audit 1 · Chain 3 r1 · focused · @eabe47f0", "[ap:CHN3]"),
+        result("[ap:RL1]", "[ap:CHN3]"),
+        node("[ap:RC]", "⚖️ DECISION · re-charter Chain 3 · on [ap:AD1] · Desk-170", "[ap:CHN3]"),
+        result("[ap:RL2]", "[ap:CHN3]", children=True),
+        node("[ap:AD2]", "📁 Audit 2 · Chain 3 r2 · focused · @8aba9a38", "[ap:CHN3]"),
+        go_node("[ap:GO2]", "[ap:AD2]", "[ap:RL2]", title="⚖️ GO · Chain 3 r2 · focused · VERIFICATION"),
+        consolidation("[ap:PF]", "[ap:CHN3]", ["[ap:R1]", "[ap:AD1]", "[ap:RL1]", "[ap:RC]"]),
+        accept("[ap:PF]", "[ap:CHN3]"),
+        final,
+    ]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]", "[ap:CHN3]"], "nodes": nodes}
+
+
+def chain3_select_final(reads, rows=("[ap:RL2]", "[ap:AD2]")):
+    return select_absorbing_final("[ap:SF]", "[ap:CHN3]", rows, ["[ap:PF]"],
+                                  [{"ap": ap, "how": "subtree"} for ap in reads], "[ap:GO2]")
+
+
+def test_chain3sel_a_select_absorbing_a_running_prefix_reads_as_the_normalized_leaf_set():
+    B = engine()
+    got = B.derive_inputs(chain3_select_tree(chain3_select_final(["[ap:PF]", "[ap:RL2]"])),
+                          assignment(scope="[ap:CHN3]"), {"standing_inputs": []})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    chain = next(f for f in got["frontier"] if f["scope"] == "[ap:CHN3]")
+    assert chain["prefix"] == "[ap:PF]"
+    assert [i["ap"] for i in chain["leaves"]] == ["[ap:PF]", "[ap:RL2]"]
+
+
+def test_chain3sel_a_unit_select_absorbing_a_running_prefix_reads_as_the_normalized_leaf_set():
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        result("[ap:R1]", "[ap:UNIT]"),
+        result("[ap:R2]", "[ap:UNIT]"),
+        consolidation("[ap:PU]", "[ap:UNIT]", ["[ap:R1]", "[ap:R2]"]),
+        accept("[ap:PU]", "[ap:UNIT]"),
+        result("[ap:R3]", "[ap:UNIT]"),
+        node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+        consolidation("[ap:UF]", "[ap:UNIT]", ["[ap:R3]", "[ap:EXIT]"], kind="FINAL", form="SELECT",
+                      absorbs=["[ap:PU]"],
+                      reads=[{"ap": "[ap:PU]", "how": "note"}, {"ap": "[ap:R3]", "how": "note"}]),
+    ]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {"standing_inputs": []})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    unit = next(f for f in got["frontier"] if f["scope"] == "[ap:UNIT]")
+    assert unit["prefix"] == "[ap:PU]"
+    assert [i["ap"] for i in unit["leaves"]] == ["[ap:PU]", "[ap:R3]"]
+
+
+@pytest.mark.parametrize("case", ["drop", "reorder", "relist_absorbed", "three_leaves"])
+def test_chain3sel_a_select_absorbing_a_prefix_still_refuses(case):
+    B = engine()
+    if case == "drop":
+        reads, message = ["[ap:PF]"], "A SELECT omits, chooses or reorders a normalized leaf."
+    elif case == "reorder":
+        reads, message = ["[ap:RL2]", "[ap:PF]"], "A SELECT omits, chooses or reorders a normalized leaf."
+    elif case == "relist_absorbed":
+        reads, message = ["[ap:PF]", "[ap:R1]"], "A SELECT omits, chooses or reorders a normalized leaf."
+    else:
+        reads, message = ["[ap:PF]", "[ap:RL2]", "[ap:R1]"], "A SELECT must transmit all of at most two leaves."
+    got = B.derive_inputs(chain3_select_tree(chain3_select_final(reads)),
+                          assignment(scope="[ap:CHN3]"), {"standing_inputs": []})
+    assert got["history_status"] == "history_invalid", got["diagnostics"]
+    assert any(d["message"] == message for d in got["diagnostics"]), got["diagnostics"]
+
+
 # --- WorkOrder WO-2: spec-lineage signposts are neither rows nor required inputs. ---
 
 def standard_unit(*, audit_dispatch=False, archived=False, real_titles=False):

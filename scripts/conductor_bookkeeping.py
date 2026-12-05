@@ -1577,9 +1577,19 @@ class _History:
         elif gate.get("form") == "SELECT":
             self.reads(node, scope)
             if not gate.get("grandfathered"):
+                # An absorbed PREFIX already stands for the rows it covers
+                # (coverage() is transitive): they are behind the leading edge, and
+                # its own leaves replace them in the normalized leaf set. Only rows
+                # the PREFIX does not already cover contribute their own leaves
+                # after it ([ap:VL689Q] §2; Desk-187 DR-20261205-070).
+                absorbed = set()
+                for prior in gate.get("covers", {}).get("absorbs", []):
+                    resolved = self.t.resolve(prior)
+                    absorbed.add(resolved["id"])
+                    absorbed |= self.coverage(resolved, scope)
                 expected = []
                 for row in activity:
-                    if row["id"] not in covered:
+                    if row["id"] not in covered or row["id"] in absorbed:
                         continue
                     if self.t.result(row):
                         expected.append(self.t.ref(row))
