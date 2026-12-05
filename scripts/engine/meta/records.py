@@ -1,0 +1,399 @@
+"""Program Core's durable record kinds, separate from its rebuildable index.
+
+``meta.records`` is additive and independent of ``meta.index``. Only Program
+Core writes these tables, through the Store's existing per-module authorizer.
+Reads never create tables or turn unavailable Overlay data into a requirement
+for a program to continue.
+"""
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from anchor_ids import canonical_ap, own_ap
+from ..store import StoreError
+from .kinds import RULE_ORDER, classify, evidence, load_kinds, tags_of, title_of
+
+
+SCHEMA_NAME = "meta.records"
+SCHEMA = ((
+    "CREATE TABLE meta_records("
+    "ap TEXT PRIMARY KEY, kind TEXT NOT NULL, list_version INTEGER NOT NULL, "
+    "program TEXT, node TEXT, carriers INTEGER, refs TEXT, source TEXT NOT NULL, rule TEXT, "
+    "typed_at REAL NOT NULL, typed_by TEXT, created_at REAL, seen_at REAL)",
+    "CREATE INDEX meta_records_program ON meta_records(program, kind)",
+    "CREATE INDEX meta_records_node ON meta_records(node)",
+    "CREATE TABLE meta_retypes(id INTEGER PRIMARY KEY AUTOINCREMENT, ap TEXT NOT NULL, at REAL NOT NULL, "
+    "by TEXT NOT NULL, old TEXT, new TEXT NOT NULL, why TEXT)",
+),)
+COLUMNS = ("ap", "kind", "list_version", "program", "node", "carriers", "refs", "source", "rule",
+           "typed_at", "typed_by", "created_at", "seen_at")
+
+
+def ensure(store) -> None:
+    """Apply the independent schema step through the Store's meta writer."""
+    store.schema(SCHEMA_NAME, SCHEMA)
+
+
+def present(store) -> bool:
+    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_records'"))
+
+
+def put(tx, rows) -> int:
+    """Insert first judgments only; a concurrently typed row is never replaced.
+
+    The caller owns ``Store.write('meta')``. ``refs`` in input rows is a mapping
+    or None, not JSON text. Piece 2 can join these inserts to its existing step
+    transaction without opening a second writer.
+    """
+    return tx.executemany(f"INSERT OR IGNORE INTO meta_records({','.join(COLUMNS)}) "
+                          f"VALUES ({','.join('?' for _ in COLUMNS)})",
+                          [tuple(json.dumps(row[c], ensure_ascii=False, sort_keys=True)
+                                 if c == "refs" and row.get(c) is not None else row.get(c)
+                                 for c in COLUMNS) for row in rows]).rowcount if rows else 0
+
+
+def _row(value) -> dict:
+    row = dict(value)
+    row["refs"] = json.loads(row["refs"]) if row["refs"] else None
+    row["family"] = load_kinds().records.get(row["kind"], {}).get("family", "unknown")
+    return row
+
+
+def _read(store, where="", args=()) -> list[dict]:
+    """Unavailable Overlay data supplies no stored answer; never a read write."""
+    try:
+        if store is None or not present(store):
+            return []
+        return [_row(row) for row in store.read("SELECT * FROM meta_records" + where + " ORDER BY ap", args)]
+    except (StoreError, sqlite3.Error, OSError, ValueError, KeyError):
+        return []
+
+
+# @beacon[
+#   id=engine-meta-records@record,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Read one stored kind by canonical AP with its family and provenance; missing or unreadable Overlay data returns no stored answer so the caller retains its own Workflowy reading.,
+# ]
+def record(store, ap) -> dict | None:
+    """The SQL row plus ``family`` and decoded ``refs``, or None; never inferred."""
+    ap = canonical_ap(ap)
+    rows = _read(store, " WHERE ap=?", (ap,)) if ap else []
+    return rows[0] if rows else None
+
+
+# @beacon[
+#   id=engine-meta-records@records,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=List a program's stored record kinds in AP order with an optional kind filter; no program lists all records and an unavailable store lists no stored answers without classifying or writing.,
+# ]
+def records(store, program=None, kind=None) -> list[dict]:
+    """Stored rows only; readers fall back to their own reading when absent."""
+    where, args = [], []
+    if program is not None:
+        program = canonical_ap(program)
+        if program is None:
+            return []
+        where.append("program=?")
+        args.append(program)
+    if kind is not None:
+        where.append("kind=?")
+        args.append(kind)
+    return _read(store, " WHERE " + " AND ".join(where) if where else "", args)
+
+
+# @beacon[
+#   id=engine-meta-records@unknown,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=List stored unknown records for one program or every program without re-judging them; an unavailable store supplies no stored answers.,
+# ]
+def unknown(store, program=None) -> list[dict]:
+    """The explicit ``unknown`` rows, not a fresh guess about untyped nodes."""
+    return records(store, program, "unknown")
+
+
+# @beacon[
+#   id=engine-meta-records@retype,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Intentionally type or retype one AP and append its actor reason and old and new kind in the same meta transaction; preserve placement references and carrier facts with no confirmation step.,
+# ]
+def retype(store, ap, kind, by, why) -> dict:
+    """Update one row and append one history row atomically; an untyped AP has old=None."""
+    ap = canonical_ap(ap)
+    if ap is None:
+        raise ValueError("not an AP handle")
+    catalog = load_kinds()
+    if kind not in catalog.records:
+        raise ValueError(f"not a record kind: {kind}")
+    ensure(store)
+    now = time.time()
+    with store.write("meta") as tx:
+        old = tx.execute("SELECT kind FROM meta_records WHERE ap=?", (ap,)).fetchone()
+        tx.execute("INSERT INTO meta_records(ap,kind,list_version,source,typed_at,typed_by) VALUES (?,?,?,?,?,?) "
+                   "ON CONFLICT(ap) DO UPDATE SET kind=excluded.kind, list_version=excluded.list_version, "
+                   "source=excluded.source, rule=NULL, typed_at=excluded.typed_at, typed_by=excluded.typed_by",
+                   (ap, kind, catalog.list_version, "retype", now, by))
+        tx.execute("INSERT INTO meta_retypes(ap,at,by,old,new,why) VALUES (?,?,?,?,?,?)",
+                   (ap, now, by, old["kind"] if old else None, kind, why))
+        answer = _row(tx.execute("SELECT * FROM meta_records WHERE ap=?", (ap,)).fetchone())
+    return answer
+
+
+def _read_export(path):
+    """Read the actual snapshot/export shapes; never call the daemon or write a source."""
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    rows = data.get("nodes")
+    if rows is None:
+        rows = (data.get("nodes_export") or {}).get("nodes")
+    if not isinstance(rows, list):
+        raise ValueError(f"{path}: no nodes list")
+    return data.get("archive") or {}, rows
+
+
+# @beacon[
+#   id=engine-meta-records@read_snapshot,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Read the explicit or daemon manifest-named nodes snapshot once without a daemon call or a source write; return its path and nodes so hourly typing and carrier reconciliation share the same observation.,
+# ]
+def read_snapshot(snapshot=None) -> tuple[Path, list]:
+    """Return ``(path, nodes)`` using the existing runtime and manifest lookup."""
+    if snapshot is None:
+        from oc_archive import runtime_path
+        from oc_backup import _nodes_snapshot
+        runtime = runtime_path()
+        snapshot, why = _nodes_snapshot(runtime) if runtime else (None, "no daemon runtime found")
+        if snapshot is None:
+            raise FileNotFoundError(str(why))
+    path = Path(snapshot)
+    _, nodes = _read_export(path)
+    return path, nodes
+
+
+def _ancestors(row, nodes):
+    """Walk real parent links nearest first, without a depth cap or a cycle loop."""
+    seen = {row["id"]}
+    parent = row.get("parent_id")
+    while parent in nodes and parent not in seen:
+        seen.add(parent)
+        row = nodes[parent]
+        yield row
+        parent = row.get("parent_id")
+
+
+def _program_hints(nodes, exports, errors):
+    """Reuse recorded cut identity, not a second placement inference or a filename guess."""
+    from oc_archive_cut import ledger_read
+    hints = defaultdict(set)
+    try:
+        for event in ledger_read():
+            program = canonical_ap(event.get("program"))
+            if not program:
+                root = nodes.get(event.get("root"), {})
+                program = own_ap(root.get("name")) if "prog-root" in tags_of(root) else None
+            if not program:
+                continue
+            keys = [event.get("dock"), *(event.get("frozen_roots") or ()),
+                    *(item.get("root") for item in event.get("placements") or () if isinstance(item, dict))]
+            for key in keys:
+                if key:
+                    hints[key].add(program)
+    except (OSError, ValueError) as error:
+        errors.append(f"cut ledger: {error}")
+    moved = re.compile(r"^Moved out of (\[ap:[a-z0-9]{3,}\])(?=\s|$)", re.I)
+    named = re.compile(r"(?:\bprogram\s*[:·]\s*|\bearlier record (?:of|for)\s+)(\[ap:[a-z0-9]{3,}\])", re.I)
+    for key, row in nodes.items():
+        # This is the existing earlier-record Dock's own provenance sentence,
+        # not an arbitrary citation in a worker's instructions.
+        if "earlier record" in title_of(row).lower():
+            match = moved.match(str(row.get("note") or ""))
+            if match:
+                hints[key].add(canonical_ap(match[1]))
+            for match in named.finditer(str(row.get("name") or "")):
+                hints[key].add(canonical_ap(match[1]))
+    for header, roots in exports:
+        values = {canonical_ap(header.get(key)) for key in ("program", "program_ap")}
+        values.discard(None)
+        for match in named.finditer(str(header.get("name") or "")):
+            values.add(canonical_ap(match[1]))
+        for root in roots:
+            hints[root].update(values)
+    return hints
+
+
+def _epoch(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+        return number / 1000 if number > 1e11 else number
+    except (ValueError, TypeError):
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
+        except ValueError:
+            return None
+
+
+# @beacon[
+#   id=engine-meta-records@backfill_kinds,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Type absent APs once from a snapshot or already-read nodes and optional archives; agreeing carriers keep their kind and program with the earliest deciding rule but no chosen UUID; source is provenance only and dry runs never write.,
+# ]
+def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False) -> dict:
+    """One corpus pass, with a complete report and no source mutations.
+
+    Repeated exports of one UUID are one carrier. Agreeing observations keep the
+    kind and program with the earliest rule in RULE_ORDER, never a chosen UUID.
+    Disagreement stays unknown. Existing APs are skipped before classification,
+    including stored unknowns.
+    """
+    started, now = time.monotonic(), time.time()
+    catalog = load_kinds()
+    report = {"dry_run": dry_run, "source": source, "list_version": catalog.list_version, "snapshot": None, "archives": {},
+              "live": {}, "counts": {}, "families": {}, "rules": {}, "planned": 0, "inserted": 0, "skipped": 0,
+              "duplicates": [], "unknowns": [], "tag_findings": [], "outside_evidence": {"total": 0, "recovered": 0,
+              "without_program": 0}, "errors": []}
+    try:
+        if isinstance(snapshot, list):
+            live = snapshot
+        else:
+            path, live = read_snapshot(snapshot)
+            report["snapshot"] = str(path)
+    except (OSError, ValueError) as error:
+        report["errors"].append(str(error))
+        return {**report, "elapsed_seconds": time.monotonic() - started}
+    if archives is True or archives is None:
+        from oc_history_settings import load
+        archives = Path(load().library_dir) / "workflowy"
+    archives = Path(archives) if archives is not False else None
+    nodes = {row["id"]: row for row in live}
+    live_ids = set(nodes)
+    observations = [(row, "live") for row in live if own_ap(row.get("name"))]
+    archive_files = archive_nodes = archive_aps = 0
+    exports = []
+    try:
+        paths = sorted(archives.glob("*.json")) if archives is not None and archives.is_dir() else []
+        if archives is not None and not archives.is_dir():
+            report["errors"].append(f"archives directory not found: {archives}")
+        for path in paths:
+            try:
+                header, rows = _read_export(path)
+            except (OSError, ValueError) as error:
+                report["errors"].append(str(error))
+                continue
+            archive_files += 1
+            archive_nodes += len(rows)
+            local_ids = {row["id"] for row in rows}
+            exports.append((header, header.get("root_ids") or
+                            [row["id"] for row in rows if row.get("parent_id") not in local_ids]))
+            for row in rows:
+                nodes.setdefault(row["id"], row)
+                if own_ap(row.get("name")):
+                    archive_aps += 1
+                    observations.append((row, "archive"))
+    except OSError as error:
+        report["errors"].append(str(error))
+    hints = _program_hints(nodes, exports, report["errors"])
+    live_ap = {own_ap(row.get("name")) for row in live}
+    live_ap.discard(None)
+    archive_ap = {own_ap(row.get("name")) for row, origin in observations if origin == "archive"}
+    archive_ids = {row["id"] for row, origin in observations if origin == "archive"}
+    report["live"] = {"nodes": len(live), "ap_bearing": sum(own_ap(row.get("name")) is not None for row in live),
+                      "distinct_aps": len(live_ap), "kinds": {}, "rules": {}, "program_kinds": {},
+                      "program_ap_bearing": 0, "program_without_ap": 0}
+    report["archives"] = {"enabled": archives is not None, "directory": str(archives) if archives else None,
+                          "files": archive_files, "nodes": archive_nodes,
+                          "ap_bearing": archive_aps, "distinct_aps": len(archive_ap),
+                          "distinct_carriers": len(archive_ids), "also_live": sorted(live_ap & archive_ap)}
+    # Read the durable key set once. No schema call on this path, including a dry run.
+    try:
+        known = {row["ap"] for row in store.read("SELECT ap FROM meta_records")} if store and present(store) else set()
+    except (StoreError, sqlite3.Error, OSError) as error:
+        report["errors"].append(f"stored record keys: {error}")
+        return {**report, "elapsed_seconds": time.monotonic() - started}
+    groups = defaultdict(list)
+    for row, origin in observations:
+        groups[own_ap(row.get("name"))].append((row, origin))
+    live_counts, live_rules, program_counts = Counter(), Counter(), Counter()
+    counts, families, rules = Counter(), Counter(), Counter()
+    pending = []
+    for ap, versions in sorted(groups.items()):
+        if ap in known:
+            report["skipped"] += 1
+            continue
+        decisions, outside, recovered = [], False, False
+        for row, origin in versions:
+            chain = list(_ancestors(row, nodes))
+            answer = classify(row, chain, catalog=catalog)
+            in_program = any("prog-root" in tags_of(item) for item in (row, *chain))
+            if not in_program and answer["rule"] in RULE_ORDER[:4]:
+                outside = True
+                for parent in (row, *chain):
+                    owners = hints.get(parent["id"], set())
+                    if owners:
+                        answer["program"] = next(iter(owners)) if len(owners) == 1 else None
+                        recovered |= answer["program"] is not None
+                        break
+            decisions.append(answer)
+            if origin == "live":
+                live_counts[answer["kind"]] += 1
+                live_rules[answer["rule"] or "none"] += 1
+                if in_program:
+                    program_counts[answer["kind"]] += 1
+            if "tag" in (votes := evidence(row, catalog)):
+                if any(value != votes["tag"] for key, value in votes.items() if key != "tag"):
+                    report["tag_findings"].append({"ap": ap, "uuid": row["id"], "name": row["name"],
+                                                   "source": origin, "votes": votes})
+        signatures = {(d["kind"], d["program"]) for d in decisions}
+        if len(signatures) == 1:
+            kind, program = signatures.pop()
+            rule = next((r for r in RULE_ORDER if any(d["rule"] == r for d in decisions)), None)
+        else:
+            kind, program, rule = "unknown", None, None
+        family = catalog.records[kind]["family"]
+        carriers = {row["id"] for row, _ in versions if row["id"] in live_ids}
+        all_ids = {row["id"] for row, _ in versions}
+        if len(all_ids) > 1:
+            report["duplicates"].append({"ap": ap, "live_carriers": len(carriers),
+                                         "carriers": sorted(all_ids), "kind": kind, "program": program})
+        if outside:
+            report["outside_evidence"]["total"] += 1
+            report["outside_evidence"]["recovered" if recovered and program else "without_program"] += 1
+        if kind == "unknown":
+            report["unknowns"].append({"ap": ap, "titles": sorted({row["name"] for row, _ in versions}),
+                                       "program": program, "carriers": sorted(all_ids)})
+        created = {_epoch(row.get("createdAt", row.get("created"))) for row, _ in versions}
+        pending.append({"ap": ap, "kind": kind, "list_version": catalog.list_version, "program": program,
+                        "node": next(iter(carriers)) if len(carriers) == 1 else None, "carriers": len(carriers),
+                        "refs": None, "source": source, "rule": rule, "typed_at": now, "typed_by": None,
+                        "created_at": created.pop() if len(created) == 1 else None, "seen_at": now})
+        counts[kind] += 1
+        families[family] += 1
+        rules[rule or "none"] += 1
+    # The AP-less nodes stay untyped, but count them for the census comparison.
+    for row in live:
+        if not own_ap(row.get("name")) and any("prog-root" in tags_of(item)
+                                              for item in (row, *_ancestors(row, nodes))):
+            report["live"]["program_without_ap"] += 1
+    report["live"].update(kinds=dict(live_counts), rules=dict(live_rules), program_kinds=dict(program_counts),
+                          program_ap_bearing=sum(program_counts.values()))
+    report.update(counts={kind: counts[kind] for kind in catalog.records}, families=dict(families), rules=dict(rules),
+                  planned=len(pending))
+    if not dry_run:
+        ensure(store)
+        with store.write("meta") as tx:
+            report["inserted"] = put(tx, pending)
+    report["elapsed_seconds"] = time.monotonic() - started
+    return report

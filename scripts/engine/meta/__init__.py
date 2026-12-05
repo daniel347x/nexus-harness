@@ -67,6 +67,7 @@ import os
 import re as _re
 import time
 
+from anchor_ids import own_ap
 from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
@@ -103,7 +104,6 @@ BATCH = 500                  # ids a batch read (sessions()) asks the index for 
 NOT_INDEXED = "not indexed: the keeper's Meta step has not seen it (a batch never reads one cold)"
 # an answer's ``legs`` coverage (W6): open legs whose status was never taken from their socket's note (``noted``)
 UNNOTED = "not yet read from the socket's note"
-_AP = _re.compile(r"\[ap:[A-Z0-9]+\]", _re.I)
 
 
 class NoSuchProgram(LookupError):
@@ -730,7 +730,8 @@ class Meta:
 
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
                        every: bool = False) -> None:
-        """A root's children by title: each ``#prog-result`` socket is a leg (its title's status, else dispatched),
+        """A root's children by title: a child with its own leading AP and ``#prog-result`` is a leg (its title's
+        status, else dispatched), never a citation of another page's AP;
         never read from its note here (``noted`` None: ``_rehydrate`` reads it); ``announce=False`` (a program first
         seen) indexes them without a ``leg.changed``. A leg already indexed is the journal's to re-read, but a row an
         earlier engine indexed without its node takes it from this listing (W6: its writes are matched again);
@@ -738,8 +739,7 @@ class Meta:
         index's."""
         for child in self.feeds["records"].children(handle):
             name = str(child.get("name") or "")
-            found = _AP.search(name)
-            socket = rules.program_handle(found.group(0)) if found else None
+            socket = own_ap(name)
             if not socket or "#prog-result" not in name:
                 continue
             title = rules.parse_title(name)

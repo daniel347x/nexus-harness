@@ -23,7 +23,8 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh bac
 The engine's store (`~/.local/state/opencode-companion/engine/engine.sqlite3`: the standing roles' tenures, queue, duties
 and the keeper's heartbeat, spec [ap:D0GOY0] §3, §22.4) is small state in **A**: copied every 15 minutes and in the
 daily base by SQLite's online backup, like every database here, with nothing added to the scripts. The engine's index
-lives inside that store, so A carries it too. The engine's Library folder (`‹library_dir›/engine/programs/‹program›/`:
+lives inside that store, alongside Program Core's durable record kinds and retype history, so A carries all of them.
+The engine's Library folder (`‹library_dir›/engine/programs/‹program›/`:
 each program's diary of the engine's journal and its shape, written by the engine's keeper) is group **L**, a tree
 copied in the daily base. Its root is the Library's one setting, `library_dir` in `config/session-history.json`,
 named by the group's `root_key`, so no path is written for it. L never enters the Library's own daily set: it comes
