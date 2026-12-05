@@ -1188,7 +1188,7 @@ async function replyManagerOrigin(row) {
 //   id=opc-pane@deliverCoreReply,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Desktop Reply's thin direct adapter into the same retained-id delivery as the phone. Reuse existing native readiness reconnect validation transport and busy-steer rules without staging a legacy draft or editing the desktop main Send owners. Only the Reply core pill and its exact acknowledgement own clearing; captured work never follows later selection.,
+//   comment=Desktop Reply's thin direct adapter into the same retained-id delivery as the phone. Reuse existing native readiness reconnect validation transport and busy-steer rules without staging a legacy draft or editing the desktop main Send owners, adopting the page's accepted reconnected identity for the same Manager when an earlier Send already reconnected it while preserving server-drift rejection. Only the Reply core pill and its exact acknowledgement own clearing; captured work never follows later selection.,
 // ]
 function deliverCoreReply(context) {
   const current = () => {
@@ -1200,6 +1200,14 @@ function deliverCoreReply(context) {
     busy: claudeBusy,
     async claudeReady(t, job) {
       current();
+      const accepted = state.claudeTarget;
+      if (accepted && accepted.executionId === t.executionId && accepted.uuid === t.uuid &&
+          Number(accepted.generation) >= Number(t.generation) &&
+          (accepted.generation !== t.generation || accepted.targetRef !== t.targetRef ||
+           accepted.lifecycle !== t.lifecycle || accepted.sessionRef !== t.sessionRef)) {
+        t = { ...t, targetRef: accepted.targetRef, generation: accepted.generation, lifecycle: accepted.lifecycle,
+          capabilities: accepted.capabilities, ...(accepted.sessionRef ? { sessionRef: accepted.sessionRef } : {}) };
+      }
       if (!isClaudeManager(t) && reconnectableManager(t)) {
         const record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), null), t);
         current();
@@ -1224,7 +1232,7 @@ let desktopSendCompletion = null, replyAdmissionWired = false;
 //   id=opc-pane@wireReplyAdmission,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track only their existing completion so the core keeps a later Reply Waiting until success or failure settles; a first message also releases it when its checked release clears state.sending, on the ordinary repaint. No main words owner transport or timer changes; no reverse-order gate is added.,
+//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track their in-flight completion and any unresolved durable main Send (pendingConversationSend or openCodeManagerApi().pending) so the core keeps a later Reply Waiting until delivery or release settles on the ordinary renderTarget repaint; a first message also releases when its checked release clears state.sending. No main words owner transport or timer changes; no reverse-order gate is added.,
 // ]
 function wireReplyAdmission() {
   if (replyAdmissionWired) return;
@@ -1247,7 +1255,17 @@ function wireReplyAdmission() {
     return result;
   };
   replyAdmissionWired = true;
-  opcComposer.get().registerAdmission(() => desktopSendCompletion);
+  opcComposer.get().registerAdmission(() => {
+    if (desktopSendCompletion) return desktopSendCompletion;
+    let prior = null;
+    try {
+      prior = state.backend === 'claude' && state.ocManagerTarget
+        ? openCodeManagerApi()?.pending?.(state.ocManagerTarget)
+        : state.backend === 'claude' && state.claudeTarget && !reconnectableManager(state.claudeTarget) && typeof pendingConversationSend === 'function'
+          ? pendingConversationSend(state.claudeTarget) : null;
+    } catch (_) { prior = null; }
+    return prior ? new Promise(wake => replySendWaiters.add(wake)) : null;
+  });
 }
 
 let lastCurrentManager = null;

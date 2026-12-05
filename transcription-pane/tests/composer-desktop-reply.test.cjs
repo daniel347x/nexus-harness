@@ -168,3 +168,82 @@ test('desktop non-Manager Reply transfers once only after accepted legacy stagin
   assert.equal(f.sent.length,1);assert.equal(f.core.state().pills[f.id],undefined);
   assert.equal(f.core.state().recent[0].sendId,id);
 });
+
+for (const backend of ['claude', 'opencode']) {
+  test('desktop Reply '+backend+' stays waiting while an unresolved durable main Send holds the slot after HTTP settles, then releases once on renderTarget', async () => {
+    const f = fixture(backend);
+    let pending = { id: 'unresolved-main' };
+    f.ctx.state.backend = 'claude';
+    if (backend === 'claude') {
+      f.ctx.state.claudeTarget = f.target;
+      f.ctx.pendingConversationSend = t => (t && t.executionId === f.target.executionId ? pending : null);
+    } else {
+      f.ctx.state.ocManagerTarget = f.target;
+      f.ctx.openCodeManagerApi = () => ({
+        validate: async () => ({ target: f.target }),
+        pending: t => (t && t.sessionId === f.target.sessionId ? pending : null),
+      });
+    }
+    f.ctx.wireReplyAdmission();
+    f.control.ack = true;
+    f.core.send(f.id);
+    assert.equal(f.core.state().pills[f.id].phase, 'waiting');
+    assert.equal(f.core.state().pills[f.id].sendId, null);
+    assert.equal(f.observations.length, 0);
+    // Intermediate repaint while still unresolved must re-arm and release nothing.
+    f.ctx.renderTarget();
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    assert.equal(f.core.state().pills[f.id].phase, 'waiting');
+    assert.equal(f.observations.length, 0);
+    assert.equal(f.accepted.length, 0);
+    // Settling the unresolved Send and repainting admits the waiting Reply exactly once.
+    pending = null;
+    f.ctx.renderTarget();
+    await f.core.settled();
+    assert.equal(f.accepted.length, 1);
+    assert.equal(f.core.state().pills[f.id], undefined);
+    f.ctx.renderTarget();
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    assert.equal(f.accepted.length, 1);
+  });
+}
+
+test('desktop Reply adopts an accepted reconnected state.claudeTarget for the same Manager without a second reconnect, while still rejecting unaccepted server drift', async () => {
+  const f = fixture('claude');
+  const sleeping = { ...f.target, lifecycle: 'sleeping', capabilities: { nativeInput: false, controls: false, reconnect: true } };
+  const reconnected = { ...f.target, generation: 2, targetRef: 'reconnected-target', lifecycle: 'live', capabilities: { nativeInput: true, controls: true, reconnect: true } };
+  let reconnectCalls = 0;
+  f.ctx.isClaudeManager = t => t?.lifecycle === 'live';
+  f.ctx.reconnectableManager = t => t?.lifecycle === 'sleeping';
+  f.ctx.claudeRequest = async (url, body) => {
+    if (url === '/api/claude/reconnect') { reconnectCalls++; throw new Error('unexpected second reconnect'); }
+    f.observations.push({ url, body });
+    f.accepted.push(body);
+    return { schemaVersion: 1, backend: 'claude', executionId: reconnected.executionId, generation: reconnected.generation,
+      receipt: { execution_id: reconnected.executionId, generation: reconnected.generation, message_uuid: body.messageUuid,
+        original: body.original, submitted: body.submitted, durable: true, acknowledged: true, uncertain: false } };
+  };
+  f.core.register('reply:desktop', { capture: () => sleeping, send: context => f.ctx.deliverCoreReply(context) });
+  // Simulate earlier main Send having reconnected the same Manager before Reply runs.
+  f.ctx.state.claudeTarget = reconnected;
+  f.core.send(f.id);
+  await f.core.settled();
+  assert.equal(reconnectCalls, 0);
+  assert.equal(f.accepted.length, 1);
+  assert.equal(f.accepted[0].generation, 2);
+  assert.equal(f.accepted[0].targetRef, 'reconnected-target');
+  assert.equal(f.core.state().pills[f.id], undefined);
+
+  // Unaccepted server-only generation drift (state.claudeTarget stays gen 1) must still fail loudly.
+  const drift = fixture('claude');
+  drift.ctx.state.claudeTarget = { ...drift.target };
+  drift.ctx.claudeRequest = async (url, body) => ({
+    schemaVersion: 1, backend: 'claude', executionId: drift.target.executionId, generation: 2,
+    receipt: { execution_id: drift.target.executionId, generation: 2, message_uuid: body.messageUuid,
+      original: body.original, submitted: body.submitted, durable: true, acknowledged: true, uncertain: false },
+  });
+  drift.core.send(drift.id);
+  await drift.core.settled();
+  assert.equal(drift.core.state().pills[drift.id].phase, 'failed');
+  assert.match(drift.core.state().pills[drift.id].note, /desktop envelope mismatch/);
+});
