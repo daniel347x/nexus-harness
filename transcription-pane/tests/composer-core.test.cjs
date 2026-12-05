@@ -405,6 +405,32 @@ test('Refine Cancel aborts its exact slot, keeps words and removes the queued Se
   assert.equal(r.s.pills.p1.text, 'rough words');
 });
 
+test('Refine Cancel on a multi-pill Reply RA&S releases joined parts and aborts their continuation Refines', () => {
+  const r = rig();
+  r.act({ type: 'openBox', box: 'reply:turn1', kind: 'reply', title: 'Reply', to: 'mgr' });
+  const instr = r.s.shown['reply:turn1'];
+  r.act({ type: 'write', pill: instr, mode: 'short' });
+  r.done(instr, [{ text: '', meta: { summary: '### One', ticked: true, chosen: true } }, { text: '', meta: { summary: '### Two', ticked: true, chosen: true } }]);
+  const blocks = r.s.order['reply:turn1'].filter(id => r.s.pills[id].role === 'block');
+  r.type(blocks[0], 'first rough');
+  r.type(blocks[1], 'second rough');
+  r.act({ type: 'refine', pill: blocks[0], continuation: true });
+  r.act({ type: 'refine', pill: blocks[1], continuation: true });
+  r.act({ type: 'send', pill: blocks[0], to: 'mgr' });
+  assert.equal(r.s.pills[blocks[0]].phase, 'waiting');
+  assert.equal(r.s.pills[blocks[1]].phase, 'waiting');
+  const job0 = r.s.pills[blocks[0]].work[0].id;
+  const job1 = r.s.pills[blocks[1]].work[0].id;
+  r.act({ type: 'cancelRefine', pill: blocks[0] });
+  const aborted = r.effects.filter(e => e.do === 'abort').map(e => e.jobId);
+  assert.ok(aborted.includes(job0), 'primary pill Refine aborted');
+  assert.ok(aborted.includes(job1), 'joined sibling continuation Refine aborted');
+  assert.equal(r.s.pills[blocks[0]].phase, 'writing');
+  assert.equal(r.s.pills[blocks[1]].phase, 'writing');
+  assert.deepEqual(r.s.pills[blocks[0]].work, []);
+  assert.deepEqual(r.s.pills[blocks[1]].work, []);
+});
+
 test('a failed manual Refine stops RA&S without sending or losing its words', () => {
   const r = rig(); r.type('p1', 'rough words');
   r.act({ type: 'send', pill: 'p1', refineFirst: true });

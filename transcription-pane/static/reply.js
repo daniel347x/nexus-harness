@@ -383,7 +383,7 @@
     }
     for (const p of list) {
       if (!p.meta?.submitted) c.annotate(p.id, { prefix: p.meta?.kind === 'words' || !p.meta?.summary ? '' : section(r, { summary: p.meta.summary, text: '' }, choice.target) });
-      if (refineFirst && p.meta?.cleanedVersion !== (p.version || 0)) c.refine(p.id, p.id === state().shown[r.box] ? scope(mode) : { afterBreak: mode === 'break' });
+      if (refineFirst && p.meta?.cleanedVersion !== (p.version || 0)) c.refine(p.id, { ...(p.id === state().shown[r.box] ? scope(mode) : { afterBreak: mode === 'break' }), continuation: true });
     }
     const out = c.send(list[0].id, { to: choice });
     if (out.refused) said(r, out.refused, true);
@@ -605,7 +605,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons. Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
+  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons, viewport-clamped RA&B/RA&S popup menus, and phone strip .opc-reply-tick-words hiding. Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -631,19 +631,29 @@
     const boxElement = el('textarea', 'opc-note-text'); boxElement.spellcheck = true; boxElement.setAttribute('autocapitalize', 'sentences'); boxElement.setAttribute('aria-label', 'Your words');
     const message = engine().messageView({ key, ref: r.ref, text: texts.get(key), excerpt: r.turn.excerpt, box: boxElement, sheet: config.sheet, onText: text => texts.set(key, text) });
     const strip = el('div', 'dr-row opc-reply-pills'), card = el('div', 'opc-reply-card'), cardHead = el('div','opc-reply-card-head'), summary = el('div', 'opc-reply-summary opc-note-md');
-    const tickRow = el('label', 'opc-reply-tick'), tick = el('input'); tick.type = 'checkbox'; tickRow.append(tick, el('span', '', ' goes with Send')); cardHead.append(tickRow);card.append(cardHead);
+    const tickRow = el('label', 'opc-reply-tick'), tick = el('input'); tick.type = 'checkbox'; tickRow.append(tick, el('span', 'opc-reply-tick-words', ' goes with Send')); cardHead.append(tickRow);card.append(cardHead);
     (config.sheet ? message.lead : card).append(summary);
     const entry = engine().textEntry(boxElement, config.sheet), actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const controls = opcComposerView.controls(document, { finishSend: true, finishLabel: 'Continue Reply' });
     const refine = button('Refine', 'opc-note-refine'), after = button('After ---', 'opc-note-after'), undo = button('Undo', 'opc-note-undo');
     const chain = button('RA&B', 'opc-note-ras'), full = button('✍️ Full', 'opc-note-write-full opc-reply-full'), go = button('✍️ Short', 'opc-note-save');
     const menu = el('span', 'opc-note-ras-menu'), slot = el('span','opc-note-ras-slot'), rabRows = []; menu.hidden = true;
+    const setMenu = show => {
+      menu.hidden = !show; chain.setAttribute('aria-expanded', String(!!show)); menu.style.transform = '';
+      menu.style.maxHeight = show && shown(box)?.role === 'instruction'
+        ? Math.max(0, chain.getBoundingClientRect().top - panel.getBoundingClientRect().top - 14) + 'px' : '';
+      if (show) {
+        const rect = menu.getBoundingClientRect(), left = globalThis.visualViewport?.offsetLeft || 0, width = globalThis.visualViewport?.width || globalThis.innerWidth;
+        const shift = Math.max(left + 8 - rect.left, Math.min(0, left + width - 8 - rect.right));
+        if (shift) menu.style.transform = 'translateX(' + shift + 'px)';
+      }
+    };
     const rasRefine = button('Refine, then Send', 'opc-note-ras-refine'), rasBreak = button('After ---, then Send', 'opc-note-ras-break');
     for (const [passage, label] of [['whole', 'Refine'], ['break', 'After ---']]) for (const mode of ['short', 'full']) {
       const row = el('div','opc-reply-rab-row');
       for (const through of [false, true]) {
         const item = button(through ? '→ Send' : label + ' → ' + (mode === 'short' ? 'Short' : 'Full') + ' blocks', (through ? 'opc-reply-rab-send' : 'opc-note-ras-choice') + ' opc-reply-rab-' + passage + '-' + mode + (through ? '-send' : ''));
-        item.addEventListener('click', () => { menu.hidden = true; void refineAndBlocks(r, passage, mode, through, preparedInstruction(r)); });
+        item.addEventListener('click', () => { setMenu(false); void refineAndBlocks(r, passage, mode, through, preparedInstruction(r)); });
         row.append(item);
       }
       menu.append(row);rabRows.push(row);
@@ -681,16 +691,16 @@
       const p = shown(box), source = instruction(box);
       if (p?.work[0]?.kind === 'refine') c.cancelRefine(p.id);
       else if (source?.phase === 'waiting') c.cancelSend(source.id);
-      else { menu.hidden = !menu.hidden; paint(); }
+      else { setMenu(menu.hidden); paint(); }
     });
-    rasRefine.addEventListener('click', () => { menu.hidden = true; send(r, true); }); rasBreak.addEventListener('click', () => { menu.hidden = true; send(r, true, 'break'); });
+    rasRefine.addEventListener('click', () => { setMenu(false); send(r, true); }); rasBreak.addEventListener('click', () => { setMenu(false); send(r, true, 'break'); });
     view.onKey = event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (view.help) closeHelp(); else if (!menu.hidden) {menu.hidden = true; paint();} else if (view.picker) view.picker.querySelector('.opc-note-picker-cancel').click(); else close(); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (view.help) closeHelp(); else if (!menu.hidden) { setMenu(false); paint(); } else if (view.picker) view.picker.querySelector('.opc-note-picker-cancel').click(); else close(); }
       else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
       else if (engine().refineKey(event)) { event.preventDefault(); event.stopPropagation(); refine.click(); }
     };
     window.addEventListener('keydown', view.onKey, true);
-    view.onPress = event => { if (!menu.hidden && !slot.contains(event.target)) {menu.hidden = true; paint();} };
+    view.onPress = event => { if (!menu.hidden && !slot.contains(event.target)) { setMenu(false); paint(); } };
     layer.addEventListener('pointerdown', view.onPress);
     boxElement.addEventListener('pointerdown', view.onPress);
     boxElement.addEventListener('input', closeHelp);

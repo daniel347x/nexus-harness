@@ -71,7 +71,7 @@
         check(name+' at '+height+': text arriving meanwhile lands in the box',box().value==='what I am saying and more');
         await tap($('.opc-msg-grow'));
         check(name+' at '+height+': a real tap brings it back, one toggle again',!large()&&document.activeElement===box()&&box().value==='what I am saying and more');
-        R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);clearNoteDrafts(NOTE);await sleep(30);
+        {const c=globalThis.opcComposer?.get();for(const k of R.keys())for(const id of [...(c?.state().order['reply:'+k]||[])])c.type(id,'');}R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);clearNoteDrafts(NOTE);await sleep(30);
       }
     }
     // (Run before the RA&B sections below, so a failure there cannot keep these ⌨ checks from running.)
@@ -106,8 +106,9 @@
     // The phase 1 tap now starts the holding box, so the probe's 80 lines wait there; finish the two blocks with them still in the box.
     finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'blocks');
     for(const n of document.querySelectorAll('.opc-note-block input'))n.click();$('.opc-note-picker-ok').click();
-    // Several blocks now wait with his words in the holding box: tap the first pill explicitly to put them there.
-    document.querySelector('.opc-reply-pill').click();await sleep(20);await probeKeyboard('reply phase 3');
+    // Untick the phase-2 meanwhile pill (no holding-box pour under [ap:TPY8UI]) and tap the first ticked block pill for the single-pill phase-3 RA&S probe.
+    const kbox='reply:item:opencode:ses_touch@keyboard',kc=globalThis.opcComposer?.get();for(const id of kc?.state().order[kbox]||[]){const p=kc.state().pills[id];if(p&&!p.role)kc.annotate(id,{ticked:false});}
+    const firstTicked=R.reply('item:opencode:ses_touch@keyboard')?.pills.find(p=>p.ticked);(firstTicked?document.querySelector('.opc-reply-pills [data-id="'+firstTicked.id+'"]'):document.querySelector('.opc-reply-pill')).click();await sleep(20);await probeKeyboard('reply phase 3');
     keyboard(430);check('phase 3 with the keyboard up: Refine and After --- remain visible',!$('.opc-note-refine').hidden&&!$('.opc-note-after').hidden&&getComputedStyle($('.opc-note-refine')).display!=='none'&&getComputedStyle($('.opc-note-after')).display!=='none');
     const realCore=opcRefineCore,calls=[];globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push(options);options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};
     for(const mode of ['refine','break']){

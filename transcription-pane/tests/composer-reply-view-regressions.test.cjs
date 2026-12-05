@@ -227,3 +227,23 @@ test('RA&B -> Send stopped by a block without a draft reopens directly on that e
   assert.equal(f.state.sends.length, 1, 'typing into the reopened empty block and clicking Send sends without triggering a second writer');
   assert.ok(f.state.sends[0].includes('Leave pricing as is.'));
 });
+
+test('Reply RA&B menu clamps horizontally and vertically on narrow viewports, keeps opc-reply-tick-words, and enforces 44px phone sheet RA&B buttons', () => {
+  const f = page();
+  f.ctx.innerWidth = 390;
+  f.ctx.visualViewport = { offsetLeft: 0, width: 390, height: 360, addEventListener() {}, removeEventListener() {} };
+  f.ctx.opcReply.configure({ sheet: true });
+  f.ctx.opcReply.open({ star: { key }, text: 'Narrow phone reply.' });
+  const panel = f.q('.opc-note-panel'), chain = f.q('.opc-note-ras'), menu = f.q('.opc-note-ras-menu');
+  panel.getBoundingClientRect = () => ({ top: 0, left: 0, right: 390, bottom: 360, width: 390, height: 360 });
+  chain.getBoundingClientRect = () => ({ top: 314, left: 167, right: 222, bottom: 354, width: 55, height: 40 });
+  menu.getBoundingClientRect = () => ({ top: 100, left: -58, right: 222, bottom: 308, width: 280, height: 208 });
+  chain.click();
+  assert.equal(menu.hidden, false);
+  assert.equal(menu.style.maxHeight, '300px', 'RA&B menu caps maxHeight inside the panel above the button');
+  assert.equal(menu.style.transform, 'translateX(66px)', 'RA&B menu shifts right to stay >= 8px from viewport left edge');
+  assert.ok(f.q('.opc-reply-tick-words'), 'goes-with-Send label keeps .opc-reply-tick-words for phone strip hiding');
+  const css = read('reply.css');
+  assert.match(css, /\.opc-note-editor\[data-layout="sheet"\]\s+\.opc-reply-rab-row\s*>\s*\.opc-note-button\s*\{[^}]*min-height:\s*44px[^}]*min-width:\s*44px/);
+  f.ctx.opcReply.close();
+});

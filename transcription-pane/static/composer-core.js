@@ -282,7 +282,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words, and a stopped RA&B -> Send gap focuses the first empty block pill with stopped/did-not-send wording. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. No automatic reload work or alternate words store.,
+  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words, and a stopped RA&B -> Send gap focuses the first empty block pill with stopped/did-not-send wording. Cancelling a joined Reply Refine releases sibling parts and aborts their continuation Refines. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. No automatic reload work or alternate words store.,
   // ]
   function reduce(state, e, { sendId, sendBlocked = false } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;
@@ -319,7 +319,7 @@
         if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '.');
         if (!p.text.trim()) return no('Nothing to refine.');
         p.note = '';
-        enqueue(ctx, p, { kind: 'refine', stage: 'queued', selectionStart: e.selectionStart, selectionEnd: e.selectionEnd, afterBreak: !!e.afterBreak });
+        enqueue(ctx, p, { kind: 'refine', stage: 'queued', selectionStart: e.selectionStart, selectionEnd: e.selectionEnd, afterBreak: !!e.afterBreak, ...(e.continuation ? { continuation: true } : {}) });
         pump(ctx, p.id); break;
       }
       case 'cancelRefine': {
@@ -328,8 +328,20 @@
         ctx.effects.push({ do: 'abort', jobId: job.id });
         p.work.shift();
         if (job.kind === 'chunk') delete s.chunks[job.n];
-        p.work = p.work.filter(j => !['send', 'write'].includes(j.kind) && !j.continuation);
-        p.phase = 'writing'; if (!p.sendId) p.to = null;
+        for (const owner of Object.values(s.pills)) {
+          if (owner.id !== p.id && !owner.work.some(j => j.kind === 'send' && j.parts?.includes(p.id))) continue;
+          const parts = owner.work.filter(j => j.kind === 'send').flatMap(j => j.parts || []);
+          owner.work = owner.work.filter(j => !['send', 'write'].includes(j.kind) && !j.continuation);
+          owner.phase = 'writing'; if (!owner.sendId) owner.to = null;
+          for (const id of parts) {
+            const q = s.pills[id]; if (!q) continue;
+            if (q.work[0]?.continuation && q.work[0].kind === 'refine' && q.work[0].stage === 'running') {
+              ctx.effects.push({ do: 'abort', jobId: q.work[0].id }); q.work.shift();
+            }
+            q.work = q.work.filter(j => !j.continuation);
+            if (q.phase === 'waiting') q.phase = 'writing';
+          }
+        }
         p.note = 'Refine cancelled; words kept. Nothing sent.';
         ctx.notes.push(p.note); pump(ctx, p.id); startNextSend(ctx); break;
       }
