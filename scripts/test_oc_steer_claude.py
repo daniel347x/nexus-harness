@@ -24,7 +24,7 @@ import oc_preflight
 import oc_seal
 import oc_steer
 from test_oc_claude import FakeHost, eid_of, live
-from test_oc_launch_claude import PROG, env, env_meta, launch, rows_of  # noqa: F401  (env: the shared fixture, with the real Meta)
+from test_oc_launch_claude import PROG, env, env_meta, launch, rows_of, u04_card  # noqa: F401  (env: the shared fixture, with the real Meta)
 
 STEER_TEXT = "Hold the second wave until the audit lands."
 UNKNOWN = {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"}
@@ -290,6 +290,77 @@ def test_u03_a_paused_claude_conductors_ended_process_is_not_resumed_by_a_questi
     assert code == 0, out
     assert "resume" in steer_env.host.methods() and steer_env.host.sent[-1].startswith("Dan writes: ")
     assert not steer_env.resumed and "⏸ [ap:PROG01] is paused (Program Core)" in out
+
+
+# ------------------------------------------------------------------------------------ U04: how a steer's stamp came
+
+def u04_real_stamps(monkeypatch, *, held_at):
+    """After the Conductor's launch (whose own queue event is not the steer's): the real resume_card, into this env's
+    own Library (never the env's capturing double), and the real allocator queue lifecycle on a scratch queue page whose
+    PROG01 entry is held at `held_at` for release on resume; returns the page."""
+    import oc_allocator_queue
+    import oc_card
+    import oc_posture as posture
+    from test_oc_allocator_queue import Page
+    page = Page('```yaml\nallocator_queue:\n  - program: "[ap:PROG01]"\n    words: Scratch program\n'
+                '    hold: Scratch hold\n    release: resume\n'
+                f'    held_at: "{posture.iso(held_at)}"\n```\n')
+    async def event(program, args=None, **kw):
+        await oc_allocator_queue.lifecycle(page, program, args, page="[ap:SCRTCH]", **kw)
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    monkeypatch.setattr(oc_steer, "resume_card", oc_card.resume_card)
+    return page
+
+
+@pytest.mark.parametrize("keep_hold", [False, True])
+@pytest.mark.parametrize("state", ["halted", "running"])
+@pytest.mark.parametrize("sender", ["asks", "allocator"])
+def test_u04_a_question_or_allocator_line_after_a_host_restart_stamps_delivery_never_accepted(steer_env, monkeypatch,
+                                                                                            sender, state, keep_hold):
+    """[ap:U0JGAN] as narrowed by [ap:6PGUZF], on the Claude path: the host's restart of an ended Conductor process (gate
+    verdict resume) is a transport fact, never an accepted resume. A delivered question (--asks) or allocator line to an
+    unpaused program stamps a halted card as a delivery (resumed_how delivery: it ends no wait) and leaves a card that
+    is not halted unstamped, exactly as the same steer to a live process does. Both outcomes on that one path: the
+    allocator still sees the process resume, so its `release: resume` hold is released exactly as before, lifted, or
+    kept and re-dated under --keep-hold (docs/REFERENCE.md)."""
+    import time
+    import oc_posture as posture
+    _, rec = conductor(steer_env)
+    before = time.time()
+    page = u04_real_stamps(monkeypatch, held_at=before - 3600)
+    cards = u04_card(state)
+    rec.update(owner="gone", state="exited")
+    kw = dict(rules=False, asks=True) if sender == "asks" else dict(allocator=True, rules=False, asks=True, session=None)
+    code, out = steer(steer_env, keep_hold=keep_hold, **kw)
+    assert code == 0, out
+    assert "resume" in steer_env.host.methods() and "resumes the same conversation" in out
+    card = cards.load(PROG, strict=True)
+    if state == "halted":
+        assert card["resumed_how"] == "delivery" and card["resumed_at"] > card["result"]["at"]
+    else:
+        assert card["resumed_at"] is None and "resumed_how" not in card
+    entry = posture.parse_queue(page.note)["entries"][0]
+    if keep_hold:
+        assert entry["held"] and posture.parse_moment(entry["held_at"]) >= before   # kept, re-dated after the stamp
+    else:
+        assert not entry["held"]                                                    # lifted on the process resume
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_u04_a_follow_up_line_stamps_accepted_with_or_without_a_host_restart(steer_env, monkeypatch, restarted):
+    """[ap:U0JGAN]: Dan's relayed `follow-up [ap:F]: …` line is the explicit resume on the Claude path, an accepted stamp
+    (resumed_how accepted) whatever the card's Result, whether the Conductor's process was live or ended."""
+    import time
+    _, rec = conductor(steer_env)
+    u04_real_stamps(monkeypatch, held_at=time.time() - 3600)
+    cards = u04_card("running")
+    if restarted:
+        rec.update(owner="gone", state="exited")
+    steer_env.steer_file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    code, out = steer(steer_env)
+    assert code == 0, out
+    card = cards.load(PROG, strict=True)
+    assert card["resumed_how"] == "accepted" and card["resumed_at"] > card["result"]["at"]
 
 
 def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer_env):

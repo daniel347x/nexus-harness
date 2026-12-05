@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 import program_cards as pc
+from engine.meta import rules as meta_rules   # U04 P2: Program Core's key grammar builds every legacy key below
 from oc_history_settings import load
 
 
@@ -1469,3 +1470,503 @@ def test_u03_pauses_asks_program_cores_index_once_and_only_the_paused_programs_v
                                                                                                'running')
     assert pc.pauses([], meta=meta) == {} and asked == [one]
     assert pc.pauses(['PROG01']) == {}                          # the live opener refused: no pause shown, never a guess
+
+
+# ----------------------------------------------------------------------------- U04 P2: the card Stop writer
+# Locked UnitSpec [ap:06TT8A] rev 3 §6.5 (§9's P2 tests, §7 F1 and F12): ProgramCards.stop, typed_wait and milestone
+# write the card record's local-only typed sections under the program's flock; resume says how its stamp came
+# (resumed_how); write, sync and resume carry all four unchanged, and the note grammar never sees them. Every legacy key
+# is built by Program Core's key grammar (rules.wait_key, rules.reanchor), never spelled here.
+
+T1, T2 = AT + 600.5, AT + 1800.25    # two turn ends, sub-second as a turn end's time is
+TYPED_KEYS = ('stop', 'waits', 'milestones', 'resumed_how')
+SHA = '02c6c021bde2d26c424ad090e4d8487dd7afef6c'
+
+
+def card_key(anchor):
+    return meta_rules.wait_key(CORE, 'card', anchor, None)
+
+
+def halted_card(tmp_path, *, clock=None):
+    """A full program's card, born through the real door and halted on its card: no typed section yet."""
+    wf, cards = Workflowy(quick=False), store(tmp_path, clock=clock)
+    run(cards.write(wf, ROOT, by='forklift', purpose='Why this program exists.'))
+    run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted', owed='Dan: choose'))
+    return wf, cards
+
+
+def sections(card):
+    return {key: deepcopy(card.get(key)) for key in TYPED_KEYS}
+
+
+def stored(cards):
+    return cards._path(CORE).read_bytes()
+
+
+def test_stop_opens_an_episode_with_since_stops_last_at_identity(tmp_path):
+    wf, cards = halted_card(tmp_path)
+    calls, before = len(wf.calls), cards.load(ROOT, strict=True)
+    key = card_key(int(T1))
+    card = cards.stop(ROOT, at=T1, identity=[key, 'D-0413'], since=T1, by='engine watch')
+    episode = {'since': T1, 'stops': 1, 'last_at': T1, 'anchor': int(T1), 'identity': ['D-0413', key], 'ended': None}
+    assert card['stop'] == episode and type(card['stop']['anchor']) is int
+    after = cards.load(ROOT, strict=True)
+    assert after['stop'] == episode                                      # persisted: sorted, one anchor, still open
+    assert 'waits' not in after                                          # a decision with no typed item: nothing written
+    assert len(wf.calls) == calls                                        # local only: no Workflowy call
+    assert ({k: v for k, v in after.items() if k not in ('stop', 'written_at')}
+            == {k: v for k, v in before.items() if k != 'written_at'})
+    # a halt that began before Program Core recorded stops opens its episode with since unknown, never invented
+    _, other = halted_card(tmp_path / 'other')
+    assert other.stop(ROOT, at=T2, identity=[card_key(int(T2))], since=None, by='engine watch')['stop'] == {
+        'since': None, 'stops': 1, 'last_at': T2, 'anchor': int(T2), 'identity': [card_key(int(T2))], 'ended': None}
+
+
+def test_stop_on_an_open_episode_counts_and_keeps_since(tmp_path):
+    _, cards = halted_card(tmp_path)
+    key = card_key(int(T1))
+    cards.stop(ROOT, at=T1, identity=[key], since=None, by='engine watch')
+    card = cards.stop(ROOT, at=T1 + 60, identity=[key], since=T1 + 60, by='engine watch')
+    assert card['stop'] == {'since': None, 'stops': 2, 'last_at': T1 + 60, 'anchor': int(T1), 'identity': [key],
+                            'ended': None}
+    card = cards.stop(ROOT, at=T2, identity=['D-0413', key], since=T2, by='engine watch')   # the turn end's own set
+    assert card['stop'] == {'since': None, 'stops': 3, 'last_at': T2, 'anchor': int(T1), 'identity': ['D-0413', key],
+                            'ended': None}
+
+
+def test_stop_at_or_before_last_at_changes_nothing(tmp_path):
+    _, cards = halted_card(tmp_path)
+    key = card_key(int(T2))
+    first = cards.stop(ROOT, at=T2, identity=[key], since=None, by='engine watch')
+    before = stored(cards)
+    for at in (T2, T2 - 0.25, T1):                                       # the same turn end decided again, or an older one
+        again = cards.stop(ROOT, at=at, identity=[key, 'D-0413'], since=at, by='engine watch')
+        assert again['stop'] == first['stop'] == {'since': None, 'stops': 1, 'last_at': T2, 'anchor': int(T2),
+                                                  'identity': [key], 'ended': None}
+    assert stored(cards) == before                                       # counted once: nothing written
+
+
+def test_stop_with_close_ends_the_old_episode_and_opens_a_new_one(tmp_path):
+    _, cards = halted_card(tmp_path)
+    old = card_key(int(T1))
+    cards.stop(ROOT, at=T1, identity=[old], since=T1, by='engine watch')
+    cards.stop(ROOT, at=T1 + 60, identity=[old], since=None, by='engine watch')
+    close = {'at': T1 + 300, 'why': 'resumed', 'ref': ROOT}
+    before = stored(cards)
+    with pytest.raises(ValueError, match='anchor'):   # closed first, the new episode's anchor is int(T2): a key not re-keyed
+        cards.stop(ROOT, at=T2, identity=[old], since=None, by='engine watch', close=close)
+    assert stored(cards) == before                                       # refused: nothing written, the close included
+    new = meta_rules.reanchor(old, int(T2))
+    card = cards.stop(ROOT, at=T2, identity=[new], since=T2, by='engine watch', close=close)
+    assert card['stop'] == {'since': T2, 'stops': 1, 'last_at': T2, 'anchor': int(T2), 'identity': [new], 'ended': None}
+    # without a close, an open episode counts instead, keeping its since and anchor
+    assert cards.stop(ROOT, at=T2 + 60, identity=[new], since=T2 + 60, by='engine watch')['stop'] == {
+        'since': T2, 'stops': 2, 'last_at': T2 + 60, 'anchor': int(T2), 'identity': [new], 'ended': None}
+    # an episode the record already holds as ended (a fixture: no writer leaves one) is followed by a new episode
+    path = cards._path(CORE)
+    record = json.loads(path.read_text())
+    record['stop']['ended'] = close
+    path.write_text(json.dumps(record))
+    later = int(T2) + 600
+    assert cards.stop(ROOT, at=later, identity=[card_key(later)], since=None, by='engine watch')['stop'] == {
+        'since': None, 'stops': 1, 'last_at': later, 'anchor': later, 'identity': [card_key(later)], 'ended': None}
+    # a close that is not a positive ending record is refused before anything is written
+    before = stored(cards)
+    for bad in ({'at': T2, 'why': 'delivered', 'ref': None}, {'at': 'soon', 'why': 'resumed', 'ref': None},
+                {'at': T2, 'why': 'resumed', 'ref': 7}, 'resumed'):
+        with pytest.raises(ValueError):
+            cards.stop(ROOT, at=later + 300, identity=[card_key(later + 300)], since=None, by='engine watch',
+                       close=bad)
+    assert stored(cards) == before
+
+
+def test_stop_without_a_card_record_is_a_no_op(tmp_path):
+    cards = store(tmp_path)
+    assert cards.stop(ROOT, at=T1, identity=[card_key(int(T1))], since=None, by='engine watch') is None
+    assert cards.stop(ROOT, at=T1, identity=['D-0413'], since=T1, by='engine watch') is None
+    assert not cards._path(CORE).exists() and not cards.folder.exists()   # writes nothing
+
+
+def test_stop_refuses_an_empty_identity_or_mixed_anchors(tmp_path):
+    _, cards = halted_card(tmp_path)
+    before = stored(cards)
+    for identity, word in (([], 'identity'),
+                           ([card_key('next')], 'anchor'),                              # a key no episode has taken
+                           ([card_key(int(T1) - 60)], 'anchor'),                        # a key at another episode's anchor
+                           ([card_key(int(T1)), meta_rules.wait_key(CORE, 'quick_state', int(T1) + 1, 'Q?')], 'anchor')):
+        with pytest.raises(ValueError, match=word):
+            cards.stop(ROOT, at=T1, identity=identity, since=None, by='engine watch')
+    for identity in (['w:ABC123:card:12:abc123'], [''], [None], [7], 'D-0413'):        # malformed key, not ids, a string
+        with pytest.raises(ValueError):
+            cards.stop(ROOT, at=T1, identity=identity, since=None, by='engine watch')
+    for at, since in (('soon', None), (None, None), (float('nan'), None), (-1.0, None), (True, None), (T1, 'then')):
+        with pytest.raises(ValueError):
+            cards.stop(ROOT, at=at, identity=['D-0413'], since=since, by='engine watch')
+    assert stored(cards) == before                                       # every refusal wrote nothing
+    # on an open episode, a later stop's legacy keys carry the episode's anchor, never the turn end's own second
+    key = card_key(int(T1))
+    cards.stop(ROOT, at=T1, identity=[key], since=None, by='engine watch')
+    before = stored(cards)
+    with pytest.raises(ValueError, match='anchor'):
+        cards.stop(ROOT, at=T2, identity=[card_key(int(T2))], since=None, by='engine watch')
+    assert stored(cards) == before
+
+
+def test_write_sync_and_resume_carry_the_typed_sections_and_resumed_how(tmp_path):
+    wf, cards = halted_card(tmp_path)
+    assert not set(cards.load(ROOT, strict=True)) & set(TYPED_KEYS)      # an old record has none of the four
+    run(cards.write(wf, ROOT, by='Conductor -001', progress='~40% · Leg 3 of 5'))
+    run(cards.sync(wf, ROOT))
+    assert not set(cards.load(ROOT, strict=True)) & set(TYPED_KEYS)      # and no door adds one
+    cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH6]', since=T1 - 100, by='Docket')
+    cards.stop(ROOT, at=T1, identity=['D-0413', card_key(int(T1))], since=T1, by='engine watch')
+    cards.milestone(ROOT, name='production-pass', on=SHA, at=T1 + 30, record='[ap:4NWM0T]', by='Conductor -003',
+                    revision=1)
+    cards.resume(ROOT, at=T1 + 40, halted_only=True)
+    kept = sections(cards.load(ROOT, strict=True))
+    assert kept['resumed_how'] == 'delivery' and all(kept.values())
+    # every door keeps all four exactly: a Result, a Progress line (twice: the unchanged-text path), Owed alone, Purpose
+    for change in (dict(result='Waiting on Dan, again.', state='halted'), dict(progress='~60% · Leg 4 of 5'),
+                   dict(progress='~60% · Leg 4 of 5'), dict(owed='Dan: choose between A and B'),
+                   dict(purpose='A new direction.', why='discovery')):
+        written = run(cards.write(wf, ROOT, by='Conductor -001', **change))
+        assert sections(written) == kept == sections(cards.load(ROOT, strict=True)), change
+    # sync heals the projection from a hand edit and keeps them
+    wf.children[0].update(note=wf.children[0]['note'].replace('A new direction.', 'A hand edit.'), modifiedAt=AT + 2000)
+    synced = run(cards.sync(wf, ROOT, source='fresh'))
+    assert synced['purpose']['text'] == 'A hand edit.' and sections(synced) == kept
+    # resume restamps only its own two fields
+    resumed = cards.resume(ROOT, at=T2)
+    assert (resumed['resumed_at'], resumed['resumed_how']) == (T2, 'accepted')
+    assert {k: v for k, v in sections(resumed).items() if k != 'resumed_how'} == {
+        k: v for k, v in kept.items() if k != 'resumed_how'}
+
+
+U04_TYPED = {   # the four local sections as P2 writes them (a fixture: no new method is called, so this passes at the base)
+    'stop': {'since': None, 'stops': 2, 'last_at': AT + 900.5, 'anchor': int(AT + 600),
+             'identity': ['D-0413', card_key(int(AT + 600))], 'ended': None},
+    'waits': [{'id': 'D-0413', 'decision': 'D-0413', 'source': 'typed', 'ref': '[ap:FDRTH6]', 'words': None,
+               'since': AT + 500.0, 'anchor': int(AT + 600), 'ended': None, 'from': None}],
+    'milestones': [{'name': 'production-pass', 'on': SHA, 'at': AT + 700.0, 'record': '[ap:4NWM0T]',
+                    'by': 'Conductor -003', 'source': 'typed', 'revision': 1}],
+    'resumed_how': 'accepted'}
+
+
+def test_render_note_is_byte_identical_with_typed_sections_present(tmp_path):
+    """*Preserved* (§10.3): the note grammar renders only PARTS, so the typed sections never reach the card's note."""
+    fixtures = [parts(), parts(result='Landed', owed='Dan: inspect'), parts(result='Choose?', state='halted',
+                                                                            owed=['Dan: choose A or B']),
+                pc.replace_parts(parts(result='Going on.', state='running'), by='C', at=AT + 120,
+                                 progress='~40% · Leg 3 of 5'),
+                pc.replace_parts(parts(result='Done', owed='none'), by='C', at=AT + 180,
+                                 seal_request='done and nothing owed: please seal'),
+                with_reports(parts(result='What landed.', owed='Dan: try it.'),
+                             {'id': 'RPT001', 'name': 'Being written', 'since': '18:02'}, landed('RPT002'))]
+    for card in fixtures:
+        typed = {**card, **deepcopy(U04_TYPED)}
+        assert pc.render_note(typed) == pc.render_note(card)
+        assert pc.parse_note(pc.render_note(typed)) == pc.parse_note(pc.render_note(card))
+    # through the door: the same write on a record carrying the four sections publishes the same note, byte for byte
+    notes = []
+    for n, typed in enumerate(({}, U04_TYPED)):
+        wf, cards = Workflowy(quick=False), store(tmp_path / str(n))
+        run(cards.write(wf, ROOT, by='forklift', purpose='Why this program exists.'))
+        path = cards._path(CORE)
+        path.write_text(json.dumps({**json.loads(path.read_text()), **deepcopy(typed)}))
+        run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted', owed='Dan: choose'))
+        notes.append(wf.children[0]['note'])
+    assert notes[0] == notes[1]
+
+
+def test_delivery_resume_stamps_delivery_and_leaves_stop_alone(tmp_path):
+    wf, cards = halted_card(tmp_path)
+    calls = len(wf.calls)
+    cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH6]', since=T1 - 100, by='Docket')
+    cards.stop(ROOT, at=T1, identity=['D-0413', card_key(int(T1))], since=T1, by='engine watch')
+    before = cards.load(ROOT, strict=True)
+    card = cards.resume(ROOT, at=T1 + 60, halted_only=True)          # a steer delivered to the halted Conductor
+    assert (card['resumed_at'], card['resumed_how']) == (T1 + 60, 'delivery')
+    assert (card['stop'], card['waits']) == (before['stop'], before['waits'])   # it ends nothing: the episode stays open
+    assert card['stop']['ended'] is None and card['waits'][0]['ended'] is None
+    assert len(wf.calls) == calls                                         # local only
+    assert cards.resume(ROOT, at=T1 + 90, halted_only=True) is None       # unchanged occasions: no current halt, no stamp
+
+
+def test_accepted_resume_stamps_accepted(tmp_path):
+    clock = [AT + 120]
+    wf, cards = halted_card(tmp_path, clock=lambda: clock[0])
+    assert store(tmp_path / 'none').resume(ROOT) is None                  # unchanged occasions: no card, no stamp
+    card = cards.resume(ROOT, at=T1)                                      # oc_launch --resume, or a follow-up line
+    assert (card['resumed_at'], card['resumed_how']) == (T1, 'accepted')
+    assert cards.resume(ROOT, at=T1 + 60)['resumed_how'] == 'accepted'    # it needs no current halt, as before
+    # the kind always describes the stamp resumed_at holds
+    clock[0] = wf.now = AT + 5000                                         # a newer halted Result
+    run(cards.write(wf, ROOT, by='Conductor -001', result='Halted again.', state='halted'))
+    stamped = lambda card: (card['resumed_at'], card['resumed_how'])      # noqa: E731
+    assert stamped(cards.resume(ROOT, at=AT + 3000, halted_only=True)) == (AT + 3000, 'delivery')   # a newer stamp
+    assert stamped(cards.resume(ROOT, at=AT + 3000)) == (AT + 3000, 'accepted')     # the same instant: accepted holds
+    assert stamped(cards.resume(ROOT, at=AT + 3000, halted_only=True)) == (AT + 3000, 'accepted')
+    assert stamped(cards.resume(ROOT, at=AT + 1000)) == (AT + 3000, 'accepted')     # an older stamp relabels nothing
+    assert stamped(cards.resume(ROOT, at=AT + 4000, halted_only=True)) == (AT + 4000, 'delivery')
+    assert stamped(cards.resume(ROOT, at=AT + 3500)) == (AT + 4000, 'delivery')
+
+
+def test_typed_wait_upserts_by_decision_and_never_reopens(tmp_path):
+    wf, cards = halted_card(tmp_path)
+    calls = len(wf.calls)
+    card = cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
+    item = {'id': 'D-0412', 'decision': 'D-0412', 'source': 'typed', 'ref': '[ap:FDRTH6]', 'words': None, 'since': T1,
+            'anchor': 'next', 'ended': None, 'from': None}
+    assert card['waits'] == [item] and cards.load(ROOT, strict=True)['waits'] == [item]
+    before = stored(cards)
+    cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
+    assert stored(cards) == before                                        # an exact restatement writes nothing
+    card = cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH7]', since=T1 + 5, by='Docket')
+    assert card['waits'] == [{**item, 'ref': '[ap:FDRTH7]', 'since': T1 + 5}]   # upserted in place: one item per decision
+    card = cards.typed_wait(ROOT, decision='D-0414', ref='[ap:FDRTH8]', since=T1 + 9, by='Docket')
+    assert [w['id'] for w in card['waits']] == ['D-0412', 'D-0414']
+    ended = {'at': T2, 'why': 'applied', 'ref': '[ap:FDRTH7]'}
+    card = cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH7]', since=T1 + 5, by='Docket', ended=ended)
+    assert card['waits'][0] == {**item, 'ref': '[ap:FDRTH7]', 'since': T1 + 5, 'ended': ended}
+    before = stored(cards)
+    with pytest.raises(ValueError, match='reopen'):
+        cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH7]', since=T1 + 5, by='Docket')
+    assert stored(cards) == before                                        # never reopened
+    assert len(wf.calls) == calls                                         # local only
+    with pytest.raises(ValueError, match='card'):
+        store(tmp_path / 'none').typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
+
+
+def test_typed_wait_refuses_a_legacy_key_or_an_unknown_reason(tmp_path):
+    _, cards = halted_card(tmp_path)
+    key = meta_rules.wait_key(CORE, 'quick_state', 'next', 'Choose?')
+    cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket', from_key=key)
+    before = stored(cards)
+    for decision in ('', '   ', key, card_key(int(T1)), 'w:anything', None):          # a legacy key is never a decision
+        with pytest.raises(ValueError):
+            cards.typed_wait(ROOT, decision=decision, ref='[ap:FDRTH6]', since=T1, by='Docket')
+    for why in ('answered', 'delivered', 'woke', None):                                # the five positive endings only
+        with pytest.raises(ValueError):
+            cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH6]', since=T1, by='Docket',
+                             ended={'at': T2, 'why': why, 'ref': None})
+    for from_key in ('D-0001', 'w:ABC123:card:next:abc', 'w:nonsense', 7):              # not a legacy key
+        with pytest.raises(ValueError):
+            cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH6]', since=T1, by='Docket', from_key=from_key)
+    with pytest.raises(ValueError, match='from'):                                        # from never changes once set
+        cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket',
+                         from_key=meta_rules.wait_key(CORE, 'quick_state', 'next', 'Another?'))
+    assert stored(cards) == before                                                      # every refusal wrote nothing
+
+
+def test_milestone_requires_name_record_at_and_by_and_is_idempotent(tmp_path):
+    wf, cards = halted_card(tmp_path)
+    calls = len(wf.calls)
+    good = dict(name='production-pass', on=SHA, at=T1, record='[ap:4NWM0T]', by='Conductor -003', revision=1)
+    with pytest.raises(ValueError, match='card'):
+        store(tmp_path / 'none').milestone(ROOT, **good)
+    before = stored(cards)
+    for bad in (dict(name=''), dict(name='   '), dict(by=''), dict(by=None), dict(record='4NWM0T'),
+                dict(record='[ap:4nwm0t]'), dict(record='https://example.test/r/1'), dict(record=None),
+                dict(at='soon'), dict(at=None), dict(at=True), dict(at=float('nan'))):
+        with pytest.raises(ValueError):
+            cards.milestone(ROOT, **{**good, **bad})
+    assert stored(cards) == before                                        # every refusal wrote nothing
+    card = cards.milestone(ROOT, **good)
+    item = {'name': 'production-pass', 'on': SHA, 'at': T1, 'record': '[ap:4NWM0T]', 'by': 'Conductor -003',
+            'source': 'typed', 'revision': 1}
+    assert card['milestones'] == [item] and cards.load(ROOT, strict=True)['milestones'] == [item]
+    before = stored(cards)
+    assert cards.milestone(ROOT, **good)['milestones'] == [item]          # the same evidence again changes nothing
+    assert stored(cards) == before
+    assert cards.milestone(ROOT, name='seal-ready', on=None, at=T1, record='[ap:4NWM0T]', by='C')['milestones'] == [
+        item, {'name': 'seal-ready', 'on': None, 'at': T1, 'record': '[ap:4NWM0T]', 'by': 'C', 'source': 'typed',
+               'revision': None}]
+    assert len(wf.calls) == calls                                         # local only
+
+
+F1_CHILD = r'''
+import fcntl, json, os, sys
+sys.path.insert(0, sys.argv[1])
+import program_cards as pc
+cards = pc.ProgramCards(sys.argv[2], sys.argv[3])
+mode, at, identity = sys.argv[4], float(sys.argv[5]), json.loads(sys.argv[6])
+if mode == 'hold':                  # inside stop's flock, just before its save: wait for the parent's go
+    save = cards._save
+    def gated(card):
+        print('locked', flush=True)
+        sys.stdin.readline()
+        return save(card)
+    cards._save = gated
+else:                               # the parent's card write holds the flock: show it, then stop (which waits for it)
+    fd = cards._lock_fd('ABC123')
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('blocked', flush=True)
+    else:
+        print('not blocked', flush=True)
+    finally:
+        os.close(fd)
+card = cards.stop('ABC123', at=at, identity=identity, since=None, by='engine watch')
+print(json.dumps(card['stop']), flush=True)
+'''
+
+
+def test_concurrent_stop_and_card_write_lose_nothing(tmp_path):
+    """F1: the engine watch's stop and a Conductor's `oc.sh card --halted` in two processes under the real WSL flock,
+    both orders: the flock serializes them, the write carries the stop from its strict previous read, and neither loses
+    the other."""
+    import time
+    wf, cards = halted_card(tmp_path)
+    key = card_key(int(T1))
+
+    def child(mode, at):
+        return subprocess.Popen([sys.executable, '-c', F1_CHILD, str(Path(pc.__file__).parent), str(cards.folder),
+                                 str(cards.lock_dir), mode, repr(at), json.dumps([key])],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def finish(proc):
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+        return json.loads(out.strip().splitlines()[-1])
+
+    # 1 · the stop holds the flock; the card write waits, then carries the stop
+    proc = child('hold', T1)
+    try:
+        assert proc.stdout.readline().strip() == 'locked'
+
+        async def race():
+            write = asyncio.create_task(cards.write(wf, ROOT, by='Conductor -001', result='Still waiting on Dan.',
+                                                    state='halted'))
+            await asyncio.sleep(0.3)
+            assert not write.done()                                       # the write waits for the stop's flock
+            proc.stdin.write('go\n')
+            proc.stdin.flush()
+            return await write
+        written = run(race())
+        first = finish(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert first == {'since': None, 'stops': 1, 'last_at': T1, 'anchor': int(T1), 'identity': [key], 'ended': None}
+    assert written['stop'] == first and written['result']['text'] == 'Still waiting on Dan.'
+    # 2 · the card write holds the flock; the stop waits, then reads the write's record and keeps its text
+    procs = []
+
+    def inside_the_write(wf):
+        procs.append(child('plain', T2))
+        assert procs[0].stdout.readline().strip() == 'blocked'           # the write holds the program's flock
+        time.sleep(0.3)                                                    # the child's stop now waits for it
+    wf.before_read = inside_the_write
+    try:
+        rewritten = run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan, again.', state='halted'))
+        second = finish(procs[0])
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+    assert rewritten['stop'] == first                                     # the write landed first, carrying the stop
+    assert second == {**first, 'stops': 2, 'last_at': T2}
+    final = cards.load(ROOT, strict=True)
+    assert final['stop'] == second and final['result']['text'] == 'Waiting on Dan, again.'
+
+
+def test_stop_on_a_typed_only_identity_anchors_its_items_as_metadata(tmp_path):
+    _, cards = halted_card(tmp_path)
+    converted = meta_rules.wait_key(CORE, 'card', 'next', None)
+    cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1 - 200, by='Docket', from_key=converted)
+    cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH7]', since=T1 - 100, by='Docket')
+    cards.typed_wait(ROOT, decision='D-0499', ref='[ap:FDRTH9]', since=T1 - 50, by='Docket')   # not in this stop
+    before = cards.load(ROOT, strict=True)['waits']
+    assert [w['anchor'] for w in before] == ['next', 'next', 'next']
+    card = cards.stop(ROOT, at=T1, identity=['D-0413', 'D-0412'], since=None, by='engine watch')   # nothing refused
+    assert card['stop'] == {'since': None, 'stops': 1, 'last_at': T1, 'anchor': int(T1),
+                            'identity': ['D-0412', 'D-0413'], 'ended': None}
+    after = {w['id']: w for w in card['waits']}
+    assert after['D-0412'] == {**before[0], 'anchor': int(T1)} and after['D-0412']['from'] == converted
+    assert after['D-0413'] == {**before[1], 'anchor': int(T1)}            # id, decision, from and the rest unchanged
+    assert after['D-0499'] == before[2]                                   # outside the identity: untouched
+
+
+def test_stop_on_a_mixed_identity_shares_one_anchor_and_keeps_decision_ids(tmp_path):
+    _, cards = halted_card(tmp_path)
+    cards.typed_wait(ROOT, decision='D-0413', ref='[ap:FDRTH6]', since=T1 - 900, by='Docket')   # asked at the door: next
+    at_next = card_key('next')
+    before = stored(cards)
+    for legacy in (at_next, card_key(int(T1) + 1)):                       # at next, or at another anchor: mixed
+        with pytest.raises(ValueError, match='anchor'):
+            cards.stop(ROOT, at=T1, identity=['D-0413', legacy], since=T1, by='engine watch')
+    assert stored(cards) == before                                        # refused: nothing written
+    first = meta_rules.reanchor(at_next, int(T1))
+    card = cards.stop(ROOT, at=T1, identity=[first, 'D-0413'], since=T1, by='engine watch')
+    assert card['stop'] == {'since': T1, 'stops': 1, 'last_at': T1, 'anchor': int(T1), 'identity': ['D-0413', first],
+                            'ended': None}
+    assert [(w['id'], w['decision'], w['anchor']) for w in card['waits']] == [('D-0413', 'D-0413', int(T1))]
+    # a later episode: the legacy key arrives re-keyed, the decision id exactly as issued, re-anchored as metadata
+    later = meta_rules.reanchor(first, int(T2))
+    card = cards.stop(ROOT, at=T2, identity=['D-0413', later], since=T2, by='engine watch',
+                      close={'at': T1 + 300, 'why': 'resumed', 'ref': ROOT})
+    assert card['stop']['anchor'] == int(T2) and card['stop']['identity'] == ['D-0413', later]
+    assert [(w['id'], w['decision'], w['from'], w['anchor']) for w in card['waits']] == [
+        ('D-0413', 'D-0413', None, int(T2))]
+
+
+def test_a_decision_written_beside_a_stop_joins_the_episode_at_its_next_stop(tmp_path):
+    """F12: the Docket's typed_wait lands (no episode open: anchor next) just before the watch's stop opens an episode
+    whose identity does not hold it yet; the flock serializes the two. The next stop whose identity holds the decision
+    anchors it to that episode as metadata and refuses nothing; a decision kept at an earlier episode's anchor alike."""
+    _, cards = halted_card(tmp_path)
+    cards.typed_wait(ROOT, decision='D-0500', ref='[ap:FDRTH6]', since=T1 - 1, by='Docket')
+    k1 = card_key(int(T1))
+    card = cards.stop(ROOT, at=T1, identity=[k1], since=T1, by='engine watch')
+    assert card['waits'][0]['anchor'] == 'next' and card['waits'][0]['id'] == 'D-0500'   # kept as recorded
+    card = cards.stop(ROOT, at=T1 + 60, identity=[k1, 'D-0500'], since=None, by='engine watch')
+    assert card['stop']['stops'] == 2 and card['stop']['identity'] == ['D-0500', k1]
+    assert card['waits'][0] == {'id': 'D-0500', 'decision': 'D-0500', 'source': 'typed', 'ref': '[ap:FDRTH6]',
+                                'words': None, 'since': T1 - 1, 'anchor': int(T1), 'ended': None, 'from': None}
+    # a decision written during that episode keeps its anchor when the next episode opens without it
+    cards.typed_wait(ROOT, decision='D-0501', ref='[ap:FDRTH7]', since=T1 + 90, by='Docket')
+    k2 = card_key(int(T2))
+    cards.stop(ROOT, at=T2, identity=[k2], since=T2, by='engine watch', close={'at': T1 + 120, 'why': 'resumed',
+                                                                              'ref': ROOT})
+    assert {w['id']: w['anchor'] for w in cards.load(ROOT, strict=True)['waits']}['D-0501'] == int(T1)
+    card = cards.stop(ROOT, at=T2 + 60, identity=['D-0501', k2], since=None, by='engine watch')   # nothing refused
+    assert {w['id']: (w['decision'], w['anchor']) for w in card['waits']}['D-0501'] == ('D-0501', int(T2))
+
+
+def test_typed_wait_records_its_anchor_from_from_key_else_the_open_episode_else_next(tmp_path):
+    _, cards = halted_card(tmp_path)
+    quick_at = meta_rules.wait_key(CORE, 'quick_state', 1796310000, 'Choose?')
+    anchors = lambda card: {w['id']: w['anchor'] for w in card['waits']}   # noqa: E731
+    card = cards.typed_wait(ROOT, decision='D-1', ref='[ap:FDRTH1]', since=T1, by='Docket')
+    assert anchors(card)['D-1'] == 'next'                                 # no from_key, no episode: next
+    card = cards.typed_wait(ROOT, decision='D-2', ref='[ap:FDRTH2]', since=T1, by='Docket', from_key=quick_at)
+    assert anchors(card)['D-2'] == 1796310000 and card['waits'][1]['from'] == quick_at   # the key's, with no stop at all
+    card = cards.typed_wait(ROOT, decision='D-3', ref='[ap:FDRTH3]', since=T1, by='Docket', from_key=card_key('next'))
+    assert anchors(card)['D-3'] == 'next'
+    cards.stop(ROOT, at=T1, identity=[card_key(int(T1))], since=T1, by='engine watch')
+    card = cards.typed_wait(ROOT, decision='D-4', ref='[ap:FDRTH4]', since=T1 + 1, by='Docket')
+    assert anchors(card)['D-4'] == int(T1)                                # the open episode's
+    card = cards.typed_wait(ROOT, decision='D-5', ref='[ap:FDRTH5]', since=T1 + 2, by='Docket',
+                            from_key=card_key('next'))
+    assert anchors(card)['D-5'] == 'next'                                 # from_key first, even with an open episode
+    card = cards.typed_wait(ROOT, decision='D-1', ref='[ap:FDRTH1]', since=T1, by='Docket', from_key=card_key(9))
+    assert anchors(card)['D-1'] == 'next' and card['waits'][0]['from'] == card_key(9)   # an upsert never moves it
+    before = stored(cards)
+    for from_key in ('D-9', 'w:ABC123:quick_state:next:zz'):              # not a legacy key: refused
+        with pytest.raises(ValueError):
+            cards.typed_wait(ROOT, decision='D-6', ref='[ap:FDRTH6]', since=T1, by='Docket', from_key=from_key)
+    assert stored(cards) == before
+
+
+def test_milestone_keeps_a_new_at_or_revision_at_the_same_record(tmp_path):
+    _, cards = halted_card(tmp_path)
+    one = dict(name='production-pass', on=SHA, record='[ap:4NWM0T]')
+    cards.milestone(ROOT, **one, at=T1, by='Conductor -003', revision=1)
+    cards.milestone(ROOT, **one, at=T2, by='Conductor -003', revision=1)      # a later verification: new evidence
+    card = cards.milestone(ROOT, **one, at=T2, by='Conductor -003', revision=2)   # against a newer revision: new evidence
+    assert [(m['at'], m['revision']) for m in card['milestones']] == [(T1, 1), (T2, 1), (T2, 2)]
+    before = stored(cards)
+    for by in ('Conductor -003', 'Conductor -004'):                          # the same five again, from anyone
+        assert cards.milestone(ROOT, **one, at=T2, by=by, revision=2)['milestones'] == card['milestones']
+    assert stored(cards) == before                                         # an exact restatement changes nothing

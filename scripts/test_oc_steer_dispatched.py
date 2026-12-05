@@ -454,6 +454,29 @@ def test_u03_program_core_unreadable_holds_an_asks_steer_back_but_never_a_ruling
     assert env.resumed == [(PROG, {"halted_only": True})] and steer_events[-1] == (PROG, True)
 
 
+@pytest.mark.parametrize("text, how", [("follow-up [ap:FOLLOW]: Resume it now.", "accepted"), (TEXT, "delivery")])
+def test_u04_an_opencode_follow_up_line_stamps_accepted_and_any_other_ruling_a_delivery(env, monkeypatch, steer_events,
+                                                                                       tmp_path, text, how):
+    """[ap:U0JGAN] on the OpenCode path (its code unchanged: it has no transport verdict): a delivered ruling carrying the
+    explicit `follow-up [ap:F]: …` line stamps the card through the real resume_card as an accepted resume; any other
+    delivered ruling stamps the halted card as a delivery, which ends no wait."""
+    import json
+    import oc_card
+    from test_oc_launch_claude import u04_card
+    config = tmp_path / "history-settings.json"
+    config.write_text(json.dumps({"library_dir": str(tmp_path / "library"), "lock_dir": str(tmp_path / "locks")}))
+    monkeypatch.setenv("OC_SESSION_HISTORY_CONFIG", str(config))     # this test's own Library, never the live one
+    monkeypatch.setattr(oc_steer, "resume_card", oc_card.resume_card)
+    cards = u04_card("halted")
+    env.file.write_text(text, encoding="utf-8")
+    c = conductor_session(env)
+    code, out = steer(env, sid=c["id"])
+    assert code == 0, out
+    card = cards.load(PROG, strict=True)
+    assert card["resumed_how"] == how and card["resumed_at"] > card["result"]["at"]
+    assert steer_events == [(PROG, True)]
+
+
 def test_a_conductor_steers_its_worker_as_itself_and_its_session_flag_is_ignored(env, monkeypatch):
     as_sender(monkeypatch, CONDUCTOR)
     s = dispatched()

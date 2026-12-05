@@ -12,17 +12,19 @@ one look reads): the watches see only Meta's journal and views, as in production
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 import weakref
 
 import pytest
 
-from engine.meta import Meta
+from engine.meta import Meta, rules
 from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.store import Store
 from engine.switchboard import cause
 from engine.switchboard import watches as W
+from program_cards import ProgramCards
 
 T0 = 1_000_000.0
 COND = "cc-c01ac000-0000-4000-8000-000000000001"
@@ -124,6 +126,7 @@ def fleet(store) -> tuple[dict, bool]:
     _FLEETS[id(store)] = (weakref.ref(store), feeds)
     return feeds, True
 QUICK = "```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: {state}\n{more}```\n"
+TYPED_SECTIONS = ("stop", "waits", "milestones", "resumed_how")   # the card record's local sections (U04 §6.5)
 
 
 class World:
@@ -151,12 +154,12 @@ class World:
             self.facts = facts(**{**self.facts_args, **fact_changes})
         return self
 
-    def card(self, state, written, text="", *, late=False):
+    def card(self, state, written, text="", *, late=False, owed=()):
         """``oc.sh card`` writes the 📇 card's Result (program_cards.ProgramCards.write): an edit of the card node, which
         the write journal records as production does (no parent; the root above it in its ancestors), then the Library
         file, published after that edit (``late``: only after the look that read the line). A later fact change
         rewrites the card from the facts."""
-        self.queue.append(("card", state, written, text, late))
+        self.queue.append(("card", state, written, text, late, owed))
         return self
 
     @property
@@ -176,6 +179,7 @@ class World:
         """One keeper pass: Meta's look at ``at``, then the watches on the journal's new events."""
         self._bind(sb, at)
         self.clock = at
+        self._typed()
         for item in self.queue:
             getattr(self, "_" + item[0])(at, *item[1:])
         self.queue = []
@@ -185,7 +189,7 @@ class World:
             self._seat(at)
         self.meta.step(at)
         for written in self.unpublished:              # oc.sh card's file, published after the look that read its edit
-            self.feeds["records"].cards[self.program] = written
+            self.feeds["records"].cards[self.program] = self._publish(written)
         self.unpublished = []
         events = [e for e in sb.store.events() if e["id"] > self.cursor]
         self.cursor = max([self.cursor] + [e["id"] for e in events])
@@ -247,7 +251,7 @@ class World:
         records.roots[self.program]["note"] = "" if self.full else QUICK.format(state=f["state"], more=more)
         card_ = {"result": {"state": f["card"]["state"], "at": f["card"]["at"], "text": ""},
                  "owed": {"items": list(f["card"]["owed"])}}
-        records.cards[self.program] = OSError(f["why"][0]) if f["why"] else card_
+        records.cards[self.program] = OSError(f["why"][0]) if f["why"] else self._publish(card_)
         if f["result"]:
             line, _, text = (f["heading"] or (f"0:## {f['landed']}" if f["landed"] in ("Result", "PARTIAL") else
                                               "")).partition(":")
@@ -256,15 +260,35 @@ class World:
         self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": self.root, "parent": None})
         self.applied = dict(f)
 
-    def _card(self, at, state, written, text, late):
+    def _card(self, at, state, written, text, late, owed=()):
         node = f"card-{self.program}"
-        record = {"result": {"state": state, "at": written, "text": text}, "owed": {"items": []}}
+        record = {"result": {"state": state, "at": written, "text": text}, "owed": {"items": list(owed)}}
         self.feeds["journal"].append({"kind": "edit", "outcome": "accepted", "target": node, "parent": None,
                                       "ancestors": ["dock", self.root, node], "tags": ["prog-card"]})
         if late:
             self.unpublished.append(record)
         else:
-            self.feeds["records"].cards[self.program] = record
+            self.feeds["records"].cards[self.program] = self._publish(record)
+
+    def _publish(self, record):
+        """The card record as ``oc.sh card`` writes it: ``ProgramCards.write`` carries the typed sections the record
+        holds (U04 §6.5: stop, waits, milestones, resumed_how), and the record is the Library's local file, kept here in
+        this test's scratch Library, where the watch's ``ProgramCards.stop`` finds it (U04 G3.1). The feed reads it."""
+        core = W._core(self.program)
+        cards = ProgramCards()
+        held = cards.load(core, strict=True) or {}
+        whole = {**record, **{k: held[k] for k in TYPED_SECTIONS if k in held}, "core": core, "root": f"[ap:{core}]"}
+        cards.folder.mkdir(parents=True, exist_ok=True)
+        cards._path(core).write_text(json.dumps(whole), encoding="utf-8")
+        return whole
+
+    def _typed(self):
+        """Before Meta's look: the feed's card holds what ProgramCards wrote since (a stop, a decision), as the file
+        does; Meta reads it at the program's next turn end, as in production."""
+        found = self.feeds["records"].cards.get(self.program)
+        held = ProgramCards().load(W._core(self.program), strict=True) or {}
+        if isinstance(found, dict):
+            self.feeds["records"].cards[self.program] = {**found, **{k: held[k] for k in TYPED_SECTIONS if k in held}}
 
     def _seat(self, at):
         """A successor Conductor bound in the registry (a self-resume): Meta reads the root and journals it."""
@@ -701,7 +725,8 @@ def test_halted_again_on_the_same_question_after_dans_or_a_managers_word_rests_a
     assert [r["kind"] for r in world.rings] == ["halt"]
     rested = [e for e in store.events() if e["kind"] == "seat.rested"][-1]
     assert kinds(store)[-1] == ("seat.rested", word) and rested["delivery"] == "log only"
-    assert rested["said"] == f"rested after {W.SAID[word]}, halted on the same open question"
+    assert rested["said"] == ("its open wait(s) were already told" if shape == "back from running" else
+                              f"rested after {W.SAID[word]}, still waiting on the same open wait(s)")   # U04 §6.7
 
 
 @pytest.mark.parametrize("phase, changes, rings", [
@@ -852,12 +877,12 @@ def test_the_docket_day_rings_its_first_halt_and_its_changed_question_and_rests_
     assert rings == [("halt", "ask", ["halt", "owed"], "at once"), ("halt", "ask", ["halt", "owed"], "at once")], \
         " · ".join(map(str, rings))
     rests = [(e["cause"], e["said"]) for e in store.events() if e["kind"] == "seat.rested"]
-    again = "halted on the same open question"
+    again, same = "halted on the same open question", "still waiting on the same open wait(s)"   # U04 §6.7's words
     assert rests == [("relay", "rested after the inbox's relay of the primary's answer"),
                      ("manager", f"rested after a Manager's steer, {again}"),
-                     ("dan", f"rested after Dan's ruling, {again}"),
+                     ("dan", f"rested after Dan's ruling, {same}"),
                      ("notice", "rested after a notice"), ("peer", "rested after a message from its program"),
-                     ("dan", f"rested after Dan's ruling, {again}"), ("dan", f"rested after Dan's ruling, {again}")]
+                     ("dan", f"rested after Dan's ruling, {again}"), ("dan", f"rested after Dan's ruling, {same}")]
 
 
 # ------------------------------------------------------------------ the boom's three lost inputs ([ap:0F7Z97] §3)
@@ -971,3 +996,402 @@ def test_every_batch_the_keeper_sent_prints_whole_from_the_store_and_the_log(tmp
     shown = ia.render_log(ia.read_log(since=T0 - 1))
     assert "📦 B0141 → Manager-Session-343 · items 397, 398" in shown and "💬 B0141 answered by the primary" in shown
     assert f"{PROG} seat.rested: logged, not rung" in shown
+
+
+# ------------------------------------------------------------------ U04 G3.1 ([ap:06TT8A] §6.7): identity, one telling, the stop
+
+Q2 = "May I widen the build to the shape repair?"
+
+
+def stopped(program=PROG):
+    """The program's Stop as ProgramCards keeps it in this test's scratch Library (the watch's one write)."""
+    return (ProgramCards().load(W._core(program), strict=True) or {}).get("stop")
+
+
+def key(question, anchor, program=PROG, source="quick_state"):
+    return rules.wait_key(W._core(program), source, anchor, question)
+
+
+def told(store, wid, program=PROG):
+    """The told once key's outcome for one wait (None: the watch never told it)."""
+    with store.once(f"told:{wid}:halt:{program}") as act:
+        return act.outcome
+
+
+def held(store, program=PROG):
+    return W.find(store, program, live_only=False)["facts"]
+
+
+def decide(program=PROG, decision="D-0412", **kw):
+    """The Docket's typed wait, written through its one writer (ProgramCards.typed_wait, §6.5)."""
+    return ProgramCards().typed_wait(program, decision=decision, ref="[ap:ROW412]", since=T0 + 5, by="Docket", **kw)
+
+
+def rested_said(store):
+    return [e for e in store.events() if e["kind"] == "seat.rested"][-1]["said"]
+
+
+@pytest.mark.parametrize("word, after", [("dan", "stalled"), ("manager", "stalled"), ("relay", None)])
+def test_full_program_restop_with_only_a_card_wait_keeps_todays_classification(word, after):
+    """Preserved (R1 of [ap:Z0UC6S]): a full program's card wait has no typed identity, so its re-stop is classified as
+    today: stalled after Dan's or a Manager's word, rested after a relay."""
+    store, world = Store.memory(), World(full=True)
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", card_state="halted", card_at=T0 + 1), T0)
+    run(sb, world.turn("running", "2:word", STAMP[word]), T0 + 600)
+    run(sb, world.turn("done"), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt"] + ([after] if after else [])
+
+
+def test_full_program_new_matter_on_its_card_is_never_suppressed():
+    """R1: a rewritten halted Result (new text, a new time, the same Owed) is never rested by identity nor filtered by
+    the one-telling rule (the held facts carry no typed identity: waits None, its card key open), so after Dan's word
+    it stalls as today; a net-new Owed row rings owed."""
+    store, world = Store.memory(), World(full=True)
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", card_state="halted", card_at=T0 + 1, owed=["Dan: choose"]), T0)
+    facts = held(store)
+    assert facts["waits"] is None and facts["open"] == [key(None, stopped()["anchor"], source="card")]
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.card("halted", T0 + 701, "A new matter: may I widen the build?", owed=["Dan: choose"])
+        .turn("done"), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt", "stalled"]
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.card("halted", T0 + 901, "Still that matter.", owed=["Dan: choose", NEW_ROW]).turn("done"), T0 + 900)
+    assert [r["kind"] for r in world.rings] == ["halt", "stalled", "owed"]
+
+
+def test_full_program_stop_is_recorded_without_typed_identity():
+    """§6.7: the stop transition counts a full program's card wait (open, coverage ok) though it has no typed
+    identity: a first stop opens the episode, a re-stop counts it, the anchor kept."""
+    store, world = Store.memory(), World(full=True)
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", card_state="halted", card_at=T0 + 1), T0)
+    first = stopped()
+    assert first["stops"] == 1 and first["identity"] == [key(None, first["anchor"], source="card")]
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done"), T0 + 700)
+    again = stopped()
+    assert (again["stops"], again["anchor"], again["identity"]) == (2, first["anchor"], first["identity"])
+
+
+def test_an_unreadable_turn_end_counts_no_stop_and_rings_in_doubt():
+    """[ap:2VHB9B]: an unreadable turn end decides nothing: it rings in doubt and counts no stop."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    assert stopped()["stops"] == 1
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", why=["its root could not be read (timeout)"]), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt", "unreadable"] and stopped()["stops"] == 1
+
+
+def test_an_error_stop_with_open_waits_still_rings():
+    """[ap:Q6S2S2]: a turn that ended on an error rings at once whatever the open waits say, and is no stop."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("failed"), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt", "failed"] and stopped()["stops"] == 1
+
+
+@pytest.mark.parametrize("word", ["dan", "manager"])
+def test_quick_program_restop_on_the_same_open_waits_rests(word):
+    """Preserved behaviour, now through identity: halted again on the same open wait after the word rests."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:word", WORD[word]), T0 + 600)
+    run(sb, world.turn("done", card_at=T0 + 701), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt"] and kinds(store)[-1] == ("seat.rested", word)
+
+
+def test_a_new_wait_joining_rings_once():
+    """A decision the Docket opened is no news to the watch; the program's own question joining it rings once,
+    told under the question's once key at its episode's anchor, and its re-stop rests."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("waiting"), T0)
+    decide()
+    run(sb, world.turn("done", card_state="running", card_at=T0 + 601), T0 + 600)
+    assert world.rings == [] and held(store)["waits"] == ["D-0412"]
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 700)
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 801), T0 + 800)
+    anchor = stopped()["anchor"]
+    assert [r["kind"] for r in world.rings] == ["halt"] and told(store, key(QUESTION, anchor)) == "told"
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 900)
+    run(sb, world.turn("done", card_at=T0 + 1001), T0 + 1000)
+    assert [r["kind"] for r in world.rings] == ["halt"]
+
+
+def test_a_changed_question_rings_once():
+    """Preserved: a changed question is a new halt and rings once; halted again on it rests."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", question=Q2, card_at=T0 + 701), T0 + 700)
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.turn("done", card_at=T0 + 901), T0 + 900)
+    assert [r["kind"] for r in world.rings] == ["halt", "halt"]
+
+
+def test_a_removed_or_reordered_wait_never_rings():
+    """§6.7: only a new id joining the open waits rings; one leaving (the Docket's decision applied) or a reordered
+    list never does."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    world.step(sb, T0 - 100)                                            # its card record exists
+    decide()
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 1), T0)
+    anchor = stopped()["anchor"]
+    assert held(store)["waits"] == ["D-0412", key(QUESTION, anchor)] and len(world.rings) == 1
+    decide(ended={"at": T0 + 650, "why": "applied", "ref": "[ap:ROW412]"})
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", card_at=T0 + 701), T0 + 700)
+    assert len(world.rings) == 1 and held(store)["waits"] == [key(QUESTION, anchor)]
+    assert W.facts_changed({**HALTED, "waits": ["b", "a"]}, {**HALTED, "waits": ["a", "b"]}) == []
+    assert W.facts_changed({**HALTED, "waits": ["a", "b"]}, {**HALTED, "waits": ["a"]}) == []
+
+
+def test_net_new_owed_rings_on_the_same_open_waits():
+    """Preserved ([ap:SXD4S0]): on the same open waits a net-new Owed row still rings."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb, owed=OWED)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", owed=OWED + [NEW_ROW], card_at=T0 + 701), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt", "owed"]
+
+
+@pytest.mark.parametrize("owed, back", [(REWORDED, False), ([f"Dan: answer — {QUESTION}"], False), (REWORDED, True)],
+                         ids=["reworded", "shrunk", "reworded after a stretch at work"])
+def test_owed_reworded_or_shrunk_rests_on_the_same_open_waits(owed, back):
+    """Preserved ([ap:SXD4S0]): Owed rows reworded or removed on the same open waits rest, also when the program
+    went back to work in between (its told halt is in the stop's identity)."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb, owed=OWED)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    if back:
+        run(sb, world.turn("waiting", state="running", card_state="running", card_at=T0 + 650), T0 + 650)
+    run(sb, world.turn("done", state="halted", card_state="halted", owed=owed, card_at=T0 + 701), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt"]
+
+
+@pytest.mark.parametrize("phase, changes, rings", [
+    ("done", {"state": "done", "result": "[ap:RESLT1]", "landed": "Result", "heading": "9:## Result",
+              "card_state": "done", "card_at": T0 + 701}, "result"),
+    ("gone", {}, "gone"), ("failed", {}, "failed")], ids=["finish", "death", "error"])
+def test_finish_death_and_error_still_ring_with_open_waits(phase, changes, rings):
+    """Preserved: with the open waits unchanged, a finish, a death and an error stop each ring as themselves."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn(phase, **changes), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt", rings]
+
+
+def test_unknown_stale_or_conflict_falls_back_to_todays_classification():
+    """§6.7 and D8: with the waits' coverage not ok (quick_state and the card disagree: conflict) the identity rest and
+    the told filter do not run: today's rule decides, with today's words; an unreadable card rings in doubt."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", state="running"), T0 + 700)            # its card still halted: conflict
+    facts = held(store)
+    assert "waits" in facts and facts["waits"] is None and facts["open"] is None
+    assert [r["kind"] for r in world.rings] == ["halt"]
+    assert rested_said(store) == "rested after Dan's ruling, halted on the same open question"
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.turn("done", state="halted", why=["its card could not be read (OSError)"]), T0 + 900)
+    assert [r["kind"] for r in world.rings] == ["halt", "unreadable"]
+
+
+def test_a_wait_carrying_a_decision_is_never_told_by_the_watch():
+    """Invariant 8: the watch never tells a wait that carries a decision id (the Docket tells its own decisions)."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("waiting"), T0)
+    decide()
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", card_state="running", card_at=T0 + 701), T0 + 700)
+    assert world.rings == [] and told(store, "D-0412") is None
+    assert rested_said(store) == "the Docket tells decisions"
+
+
+def test_store_restore_does_not_retell_a_halt_in_the_stop_identity():
+    """F4: the engine store restored to before a telling (its once keys and watch rows gone): the halt's id in the card
+    record's stop identity keeps it told."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    restored, again = Store.memory(), World()
+    sb2 = W.Watches(restored)
+    watched(restored)
+    run(sb2, again.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 1), T0 + 600)
+    assert again.rings == [] and rested_said(restored) == "its open wait(s) were already told"
+
+
+def test_card_record_restore_does_not_retell_a_halt_with_a_told_key():
+    """F5: the card record restored to before the stop that took the question into its episode: the told once key
+    (at that episode's anchor) keeps the halt told when the program halts on it again after a stretch at work."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("waiting"), T0)
+    decide()
+    run(sb, world.turn("done", card_state="running", card_at=T0 + 1), T0 + 100)
+    path = ProgramCards()._path(W._core(PROG))
+    before = path.read_bytes()                                          # the record after its first stop
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 601), T0 + 600)
+    anchor = stopped()["anchor"]
+    assert [r["kind"] for r in world.rings] == ["halt"] and key(QUESTION, anchor) in stopped()["identity"]
+    path.write_bytes(before)                                            # restored: the question not in its identity
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 700)
+    run(sb, world.turn("waiting", state="running", card_state="running", card_at=T0 + 701), T0 + 700)
+    run(sb, world.turn("done", state="halted", card_state="halted", card_at=T0 + 801), T0 + 800)
+    assert key(QUESTION, anchor) not in stopped()["identity"] or stopped()["stops"] > 1
+    assert [r["kind"] for r in world.rings] == ["halt"] and told(store, key(QUESTION, anchor)) == "told"
+
+
+def test_a_successor_conductors_first_decision_on_a_told_halt_rests():
+    """F9: a Conductor handover whose successor's watch decides first with no facts held, on a halt already told:
+    it rests (the ids are in the stop identity)."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    W.close(store, PROG)
+    W.register(store, key="C0LKAC", target=COND, program=PROG, conductor=True, by="oc.sh launch", now=T0 + 500)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", card_at=T0 + 701), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt"] and rested_said(store) == "its open wait(s) were already told"
+
+
+@pytest.mark.parametrize("first", ["at work", "an error end"])
+def test_the_stop_transition_records_through_programcards_with_since(first):
+    """§6.7: since = the turn end's time for a halt begun in that turn (the held facts' open waits, re-keyed alike,
+    hold none of its ids), else None (a halt first seen under its next key at an error end is not begun later, M28);
+    a re-stop keeps it; close is passed when the episode derived ended, so a changed question opens a new episode."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    if first == "at work":
+        run(sb, world.turn("waiting"), T0)
+        run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 601), T0 + 600)
+        assert stopped()["since"] == stopped()["last_at"] and stopped()["stops"] == 1
+    else:
+        run(sb, world.turn("failed", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 1), T0)
+        assert stopped() is None and held(store)["open"]
+        run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 300)
+        run(sb, world.turn("done", card_at=T0 + 601), T0 + 600)
+        assert stopped()["since"] is None and stopped()["stops"] == 1
+    since, anchor = stopped()["since"], stopped()["anchor"]
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 700)
+    run(sb, world.turn("done", card_at=T0 + 801), T0 + 800)
+    assert (stopped()["stops"], stopped()["since"], stopped()["anchor"]) == (2, since, anchor)
+    run(sb, world.turn("running", "4:dan", WORD["dan"]), T0 + 900)
+    run(sb, world.turn("done", question=Q2, card_at=T0 + 1001), T0 + 1000)
+    new = stopped()
+    assert new["anchor"] != anchor and new["stops"] == 1 and new["since"] == new["last_at"]
+    assert new["identity"] == [key(Q2, new["anchor"])]
+
+
+def test_the_stop_transition_keeps_decision_ids_and_rekeys_legacy_keys():
+    """B31ZYM 1: with a typed wait and the program's question open, the first stop passes the decision id as issued
+    and the question's key re-keyed at int(at); the told key uses that re-keyed id; at a later episode the decision id
+    is still as issued, anchored to the new episode as metadata."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    world.step(sb, T0 - 100)                                            # its card record exists
+    decide()
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 1), T0)
+    first = stopped()
+    a = first["anchor"]
+    assert first["identity"] == ["D-0412", key(QUESTION, a)] and told(store, key(QUESTION, a)) == "told"
+    assert told(store, key(QUESTION, "next")) is None and told(store, "D-0412") is None
+    item = ProgramCards().load(W._core(PROG), strict=True)["waits"][0]
+    assert (item["id"], item["decision"], item["anchor"]) == ("D-0412", "D-0412", a)
+    decide(ended={"at": T0 + 650, "why": "applied", "ref": "[ap:ROW412]"})   # the episode ends: D applied, the
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)            # question superseded by a new one
+    run(sb, world.turn("done", question=Q2, card_at=T0 + 701), T0 + 700)
+    second = stopped()
+    assert second["anchor"] != a and second["identity"] == [key(Q2, second["anchor"])]
+    item = ProgramCards().load(W._core(PROG), strict=True)["waits"][0]
+    assert (item["id"], item["decision"], item["anchor"]) == ("D-0412", "D-0412", a)   # as issued, never re-keyed
+
+
+def test_a_new_halt_after_a_positive_ending_is_told_again():
+    """§6.3: every key is scoped to one halt episode. The question told in one episode, superseded, then asked again
+    in a later episode (after its episode ended positively) is a new halt and is told again, under its new key."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    a1 = stopped()["anchor"]
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", question=Q2, card_at=T0 + 701), T0 + 700)
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.turn("done", question=QUESTION, card_at=T0 + 901), T0 + 900)
+    a3 = stopped()["anchor"]
+    assert [r["kind"] for r in world.rings] == ["halt", "halt", "halt"] and a3 != a1
+    assert told(store, key(QUESTION, a1)) == told(store, key(QUESTION, a3)) == "told"
+
+
+def test_the_live_seven_ring_day_rings_once_per_halt():
+    """D5 ([ap:V6J5NV] l.75): the Docket's 12-04 day through the watch, now with its stops recorded: the 06:22 first
+    halt and the 11:34 changed question ring, every other re-stop rests. The first halt is told under its once key; the
+    changed question follows a conflicted reading (quick_state running, its card halted), so today's rule rings it and
+    its key is held in the stop's identity."""
+    store, rings = docket_day()
+    assert [(r[0], r[1]) for r in rings] == [("halt", "ask"), ("halt", "ask")]
+    episode = stopped(DOCKET)
+    assert episode["identity"] == [key(QUESTION, episode["anchor"], DOCKET)] and episode["stops"] >= 5
+    told_keys = [r["key"] for r in store.read("SELECT key FROM engine_once WHERE key LIKE 'told:%'")]
+    assert len(told_keys) == 1 and told_keys[0].endswith(f":halt:{DOCKET}")
+
+
+def test_a_converted_decision_ending_while_its_question_stays_halted_never_retells_it():
+    """[ap:U0JGAN]'s carried regression: the watch tells the program's question; the Docket converts it to a decision
+    (typed_wait from its key); the decision ends while quick_state stays halted on that same question, so its legacy
+    key reappears, in a new episode. That logical halt was told: the told key at the episode the decision belonged to
+    keeps it told, and it never rings again."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    a1 = stopped()["anchor"]
+    decide(from_key=key(QUESTION, a1))
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", card_at=T0 + 701), T0 + 700)
+    assert stopped()["identity"] == ["D-0412"] and len(world.rings) == 1
+    decide(from_key=key(QUESTION, a1), ended={"at": T0 + 750, "why": "applied", "ref": "[ap:ROW412]"})
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.turn("done", card_at=T0 + 901), T0 + 900)
+    episode = stopped()
+    assert episode["anchor"] != a1 and episode["identity"] == [key(QUESTION, episode["anchor"])]
+    assert [r["kind"] for r in world.rings] == ["halt"] and rested_said(store) == "its open wait(s) were already told"
+    run(sb, world.turn("running", "4:dan", WORD["dan"]), T0 + 1000)
+    run(sb, world.turn("done", card_at=T0 + 1101), T0 + 1100)
+    assert [r["kind"] for r in world.rings] == ["halt"]
+
+
+def test_a_quick_halt_naming_no_question_carries_no_typed_identity():
+    """The Conductor's ruling on G3.1: a quick halt that names no question has no typed identity
+    (rules.open_waits(..., typed_identity=True) answers None), so its stops take today's rule (the existing silent-halt
+    test stays as it is), while its wait is still open for the stop record."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", state="halted", card_state="halted", card_at=T0 + 1), T0)
+    facts = held(store)
+    assert facts["waits"] is None and facts["open"] == [key(None, stopped()["anchor"])]

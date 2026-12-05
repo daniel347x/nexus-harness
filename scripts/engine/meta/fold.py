@@ -12,6 +12,10 @@ socket's title), else a support session; ``seat.ended`` (gone or done) into a su
 ``conductor.seated`` as it is. Every other kind shapes nothing: ``pause.changed`` (U03, [ap:2UPBBM] §5.2) is named in
 ``UNSHAPED``, a kind the shape does not draw yet (MA's shape view takes paused intervals up later), so ``facts_of``
 gives it no fact and ``step`` handed one leaves the shape as it was.
+
+``shape_of`` (U04, [ap:06TT8A] §6.11) folds a program's journal for its times, then takes each leg's status from the
+same leg rows the program view reads, so the shape never shows a leg open that the view knows landed; a row the
+journal lacks is listed in ``unplaced``, never drawn, and ``journal`` names how far back the store's journal reaches.
 """
 from __future__ import annotations
 
@@ -168,12 +172,23 @@ def public(shape: dict) -> dict:
     return {k: v for k, v in shape.items() if not k.startswith("_")}
 
 
-def shape_of(meta, handle: str, *, row: dict | None = None) -> dict:
+# @beacon[
+#   id=engine-meta@shape_of,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=program(p, shape=True).shape and the Library's shape.json (U04 06TT8A §6.11): the program's journal events folded for their times, then every leg's status taken from the same leg rows the program view reads (legs, default the index's rows; Meta._program_view passes its own), so a landing the journal never announced (a first sight, a rehydrated socket) reads landed; its landed time stays the journal's, else the row's landed_at, else null, and an open row leaves it null. A row with no leg in the journal is listed in unplaced (why not in the journal), never drawn, no time invented; journal names the program's first event and the store's oldest (since, store_since, legs_from rows, unplaced); coverage stays a sentence saying the same; shape_version stays 1.,
+# ]
+def shape_of(meta, handle: str, *, row: dict | None = None, legs: list | None = None) -> dict:
     """``program(p, shape=True).shape``: the program's journal events folded, opened by what the index holds of its
-    root (its name, kind and promotion). Programs before unit 2 have no journal of their own: their shape is coarse,
-    and its ``coverage`` says so."""
+    root (its name, kind and promotion), each leg's status then taken from the leg rows (U04 [ap:06TT8A] §6.11):
+    ``legs`` the rows the program view read (None: the index's, as ``export.py`` reads them; an empty list: none).
+    The journal gives the times; a row the journal lacks is listed in ``unplaced``, never drawn; ``journal`` names the
+    program's first event and the store's oldest, and ``coverage`` says so in words. Programs before unit 2 have no
+    journal of their own: their shape is coarse, and ``coverage`` says that too."""
+    from . import OPEN_LEGS, index, rules
     events = meta.store.events(program=handle)
     row = row or {}
+    rows = index.legs(meta.store, handle) if legs is None else list(legs)
     first = min((e["at"] for e in events), default=None)
     opened = [{"t": first or meta.clock(), "k": "program.opened", "program": handle, "name": row.get("name"),
                "kind": "quick" if row.get("promoted") or row.get("kind") == "quick" else row.get("kind")}]
@@ -182,8 +197,34 @@ def shape_of(meta, handle: str, *, row: dict | None = None) -> dict:
         opened.append({"t": promoted["at"], "k": "program.promoted", "by": promoted.get("by"),
                        "ref": promoted.get("decision") or promoted.get("ref"), "title": "promote to the full procedure"})
     shape = fold(opened + events, as_of=meta.clock())
-    shape["coverage"] = ("the store's journal (30 days)" if events else
-                         "no journal events for this program (before unit 2, or nothing seen since): its root only")
+    # a leg's status from the rows the program view reads; its times stay the journal's (a landing it never announced
+    # takes the row's landed_at), and a row still open has not landed
+    by_core = {core: r for r in rows if isinstance(r, dict) and (core := _short(r.get("socket")))}
+    drawn = set()
+    for lane in shape["lanes"]:
+        for leg in lane["legs"]:
+            found = by_core.get(leg.get("socket"))
+            if found is None:
+                continue
+            drawn.add(leg["socket"])
+            if found.get("status") is not None:
+                leg["status"] = found["status"]
+            if leg["status"] in OPEN_LEGS:
+                leg["landed"] = None
+            elif leg.get("landed") is None:
+                leg["landed"] = found.get("landed_at")
+    only = [{"socket": core, "line": r.get("line"), "leg": r.get("leg"), "status": r.get("status"),
+             "dispatched": r.get("dispatched_at"), "why": "not in the journal"}
+            for core, r in by_core.items() if core not in drawn]
+    shape["unplaced"] = list(shape.get("unplaced") or []) + only
+    oldest = meta.store.read("SELECT MIN(at) AS at FROM engine_events")
+    shape["journal"] = {"since": first, "store_since": oldest[0]["at"] if oldest else None, "legs_from": "rows",
+                        "unplaced": len(only)}
+    rows_said = (f"leg statuses from Program Core's leg rows; {len(only)} leg(s) known only from the rows are listed, "
+                 "not drawn")
+    shape["coverage"] = (f"the store's journal since {rules._utc_text(first)} (it keeps 30 days); {rows_said}" if events
+                         else "no journal events for this program (before unit 2, or nothing seen since): its root "
+                              f"only; {rows_said}")
     return shape
 
 

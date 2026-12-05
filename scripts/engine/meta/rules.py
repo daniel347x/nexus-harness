@@ -23,6 +23,7 @@ The authority table (§4), and the function that decides each row:
 | a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
 | a socket's landing marks | its newest marker line and its landed section's ``For the human →`` pointer | ``socket_marks`` |
 | a root's records a ring reads | the root note's ``quick_state``; the 📇 card's Result part | ``quick_records``, ``card_records`` |
+| what a program waits on, its milestones, its stop | typed records first (the card record's typed waits, milestones and stop, written only by ``ProgramCards``; the keeper's hand-in at view time), then ``quick_state``, then the card's Result, each source with its coverage (unknown is never empty); a wait without a decision id keyed by the one legacy key grammar; ended only by a positive record (U04, [ap:06TT8A] §6) | ``program_records``, ``finish_records``, ``open_waits``, ``wait_key``, ``wait_anchor``, ``reanchor`` |
 | a usage-ledger row's program | the stamp first, then a real root | ``program_of_row`` |
 
 Moved in (M0, the deletion test's first half): the ownership ladder (``RunningOwners`` with its helpers, from
@@ -35,13 +36,16 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 
 Imports: the standard library and ``oc_binding`` (stdlib only, import-free) at the top; ``oc_common`` and
 ``oc_running`` only inside the two functions that read through them, so the old modules can re-export from here
-without an import cycle; PyYAML only inside ``pause_record``. Nothing here writes, sends, starts or stops anything
-(spec §9).
+without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
+``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here writes,
+sends, starts or stops anything (spec §9).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import html
+import json
 import math
 import re
 
@@ -1011,14 +1015,32 @@ def _section_human(lines: list[str], at: int) -> str | None:
 
 
 def quick_records(root_note: str | None) -> dict | None:
-    """A quick program's ``quick_state`` as a ring reads it: ``{state, result, question}`` (``result`` the Result
-    socket's handle); None for a full program (``oc_common.quick_policy``, the one test)."""
+    """A quick program's ``quick_state`` as a ring reads it: ``{state, result, question, updated}`` (``result`` the
+    Result socket's handle; ``updated`` its time in epoch seconds, U04 [ap:06TT8A] §6.3: null when absent or
+    unparseable); None for a full program (``oc_common.quick_policy``, the one test)."""
     from oc_common import quick_policy
     found = quick_policy(root_note or "")
     if not found:
         return None
     st = found[1] or {}
-    return {"state": st.get("state"), "result": _ap_in(st.get("result")), "question": st.get("question")}
+    return {"state": st.get("state"), "result": _ap_in(st.get("result")), "question": st.get("question"),
+            "updated": _quick_updated(st.get("updated"))}
+
+
+def _quick_updated(value) -> float | None:
+    """quick_state's ``updated`` in epoch seconds, parsed as the card writer parses it (``program_cards._state``: ISO
+    text through its ``_at``, ``Z`` as UTC and no zone as Eastern; a YAML timestamp, no zone as Eastern; a number as
+    written); None when absent or unparseable."""
+    from datetime import datetime
+    from program_cards import EASTERN, _at
+    if isinstance(value, str):
+        try:
+            return _at(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=EASTERN)).timestamp()
+    return float(value) if type(value) in (int, float) else None
 
 
 def card_records(card: dict | None) -> dict | None:
@@ -1388,6 +1410,485 @@ def program_activity(status: str, conductor: dict | None, why: str, *, busy: boo
     if conductor is None:
         return "UNKNOWN" if why.startswith("UNKNOWN") else "no live Conductor"
     return {"waiting": "waiting", "idle": "resting"}.get(conductor.get("state"), "UNKNOWN")
+
+
+# ------------------------------------------------------------------------------ a program's waits (U04, [ap:06TT8A] §6.3)
+
+# The legacy key grammar (§6.3, B31ZYM 1): w:‹CORE›:‹source›:‹anchor›:‹h›, a Program Core key for a wait no decision id
+# names yet (decision null), scoped to one halt episode: ‹anchor› the episode's own anchor (the card record's
+# stop.anchor, the epoch second of the stop that opened it) or next while no episode is open; ‹h› the first eight hex
+# digits of the hash of a quick_state question, whitespace-collapsed (- with none), and always - for a card wait (no
+# identity is decided from a Result's prose, R8 (f)). Built only by wait_key, read only by wait_anchor, moved only by
+# reanchor: nothing else splits or composes one (ProgramCards and the watch included). A decision id is never a key.
+_WAIT_KEY = re.compile(r"w:([A-Z0-9]{4,}):(quick_state|card):(next|0|[1-9][0-9]*):(-|[0-9a-f]{8})")
+_KEY_CORE = re.compile(r"\[ap:([A-Za-z0-9]{4,})\]|([A-Za-z0-9]{4,})")
+
+
+def _key_anchor(anchor) -> str:
+    """An episode anchor as a key writes it: a non-negative integer epoch second, or next; ValueError otherwise."""
+    if anchor == "next":
+        return "next"
+    if isinstance(anchor, int) and not isinstance(anchor, bool) and anchor >= 0:
+        return str(anchor)
+    raise ValueError(f"an episode anchor is an integer epoch second or 'next', not {anchor!r}")
+
+
+def _key_parts(key: str) -> tuple[str, str, int | str, str]:
+    """(core, source, anchor, h) of a legacy key, its anchor an int or next; ValueError for an id with the key's prefix
+    that wait_key could not have built. The grammar's one parser (wait_anchor and reanchor read through it, and
+    program_records reads an episode's legacy keys' sources through it)."""
+    m = _WAIT_KEY.fullmatch(key)
+    if not m or (m.group(2) == "card" and m.group(4) != "-"):
+        raise ValueError(f"{key!r} is shaped like a legacy wait key, but wait_key builds no such key")
+    core, source, anchor, h = m.groups()
+    return core, source, (anchor if anchor == "next" else int(anchor)), h
+
+
+# @beacon[
+#   id=engine-meta@wait_key,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3): the one builder of a legacy wait key, w:‹CORE›:‹source›:‹anchor›:‹h› (source quick_state or card; anchor the open episode's stop.anchor or next; h the first eight hex digits of the hash of the whitespace-collapsed quick_state question, - with none, always - for a card wait, so no key is decided from a Result's prose or the card's time). A Program Core key with decision null, never a decision id.,
+# ]
+def wait_key(core: str, source: str, anchor: int | str, words: str | None) -> str:
+    """The legacy key of a wait no decision names (§6.3): ``core`` the program's CORE (``[ap:CORE]`` accepted),
+    ``source`` quick_state or card, ``anchor`` the open episode's anchor (an integer epoch second) or ``"next"``,
+    ``words`` the quick_state question (ignored for a card wait). ValueError for any other source, anchor or core."""
+    m = _KEY_CORE.fullmatch(str(core or "").strip())
+    if not m:
+        raise ValueError(f"a legacy wait key needs a program CORE, not {core!r}")
+    if source not in ("quick_state", "card"):
+        raise ValueError(f"a legacy wait comes from quick_state or the card, not {source!r}")
+    at = _key_anchor(anchor)
+    text = " ".join(str(words).split()) if source == "quick_state" and words is not None else ""
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8] if text else "-"
+    return f"w:{(m.group(1) or m.group(2)).upper()}:{source}:{at}:{h}"
+
+
+# @beacon[
+#   id=engine-meta@wait_anchor,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3, B31ZYM 1): the one reader of a legacy key's episode anchor: its integer epoch second or next; None for any id that is not a legacy key (a decision id, whose anchor is metadata beside it and never part of it); ValueError for an id shaped like a legacy key (w:…) that wait_key could not have built. ProgramCards.stop and typed_wait read anchors through it, never through a copy of the grammar.,
+# ]
+def wait_anchor(id: str) -> int | str | None:   # noqa: A002 — the binding name (§5)
+    """A legacy key's anchor: the integer, or ``"next"``; None for an id that is not a legacy key (a decision id);
+    ValueError for an id shaped like one (``w:…``) that ``wait_key`` could not have built."""
+    if not isinstance(id, str) or not id.startswith("w:"):
+        return None
+    return _key_parts(id)[2]
+
+
+# @beacon[
+#   id=engine-meta@reanchor,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3, §6.7, B31ZYM 1): the one way to move an id to another halt episode: a legacy key re-keyed at the new anchor through wait_key's grammar (its source and question hash kept); any other id (a decision id) returned exactly as issued, so no code ever writes an anchor into a decision id.,
+# ]
+def reanchor(id: str, anchor: int | str) -> str:   # noqa: A002 — the binding name (§5)
+    """The same legacy key moved to ``anchor`` (its source and question hash kept); any other id exactly as issued.
+    ValueError for a malformed legacy key or an anchor that is neither an integer epoch second nor ``"next"``."""
+    if wait_anchor(id) is None:
+        return id
+    core, source, _, h = _key_parts(id)
+    return f"w:{core}:{source}:{_key_anchor(anchor)}:{h}"
+
+
+# ------------------------------------------------------------------------------ waits, milestones, stop (U04 §6.1–§6.5)
+
+# The [binding] outcome categories (§5) and shapes (§6.1). A program's records gain three readings: waits and milestones
+# (each an envelope {items, coverage, revision, read_at}) and stop (the card record's Stop section), computed in two
+# steps with no I/O: program_records at index time, from the records Meta already reads (quick_state, the one card
+# read, the row's earlier records), and finish_records at view time (the keeper's hand-in, the seal and done endings,
+# the stop's derived ending, coverage and revision). Unknown is never empty: a list whose coverage is not ok is never
+# read as no waits, met, unmet, ended or the same set (open_waits answers None).
+COVERAGE_STATES = ("ok", "stale", "unknown", "conflict", "not_read")
+ENDINGS = ("applied", "withdrawn", "resumed", "superseded", "finished")
+WAIT_SOURCES = ("typed", "keeper", "quick_state", "card")
+WAIT_FIELDS = ("id", "decision", "source", "ref", "words", "since", "anchor", "ended", "from")
+MILESTONE_FIELDS = ("name", "on", "at", "record", "by", "source", "revision")
+STOP_FIELDS = ("since", "stops", "last_at", "anchor", "identity", "ended")
+WORDS_CHARS = 240        # a legacy wait's words (evidence only): whitespace-collapsed, at most this long
+PRE_U04_RESUME = "a resume stamped before U04 does not say whether it was a delivery"
+NOT_YET_READ = "not read since U04: this row predates it (its next root or card read fills it)"
+
+
+def _num(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _words(text) -> str | None:
+    return " ".join(str(text).split())[:WORDS_CHARS] or None if text is not None else None
+
+
+def _ended(at, why: str, ref) -> dict:
+    return {"at": at, "why": why, "ref": ref}
+
+
+def _legacy(key: str, source: str, ref: str, words, since, ended) -> dict:
+    return {"id": key, "decision": None, "source": source, "ref": ref, "words": words, "since": since,
+            "anchor": wait_anchor(key), "ended": ended, "from": None}
+
+
+def _typed_sections(card: dict | None) -> tuple[list, list, dict | None, str | None]:
+    """The card record's typed waits, milestones and stop as ``ProgramCards`` writes them (§6.5), in the §6.1 shapes;
+    the last value names a section not in that format (the typed source then reads as unread, never as empty). No card
+    record, or absent sections: an empty typed record (only that writer can create one)."""
+    card = card if isinstance(card, dict) else {}
+    waits, milestones, stop = card.get("waits") or [], card.get("milestones") or [], card.get("stop")
+    if not isinstance(waits, list) or not isinstance(milestones, list):
+        return [], [], None, "its card record's typed waits or milestones are not lists"
+    out_waits = []
+    for item in waits:
+        wid = item.get("id") if isinstance(item, dict) else None
+        try:
+            legacy = isinstance(wid, str) and wait_anchor(wid) is not None
+        except ValueError:
+            legacy = True
+        if not isinstance(wid, str) or not wid or legacy:
+            return [], [], None, "its card record holds a typed wait without a decision id"
+        out_waits.append({**{k: item.get(k) for k in WAIT_FIELDS}, "decision": item.get("decision") or wid,
+                          "source": "typed", "words": None})
+    if any(not isinstance(m, dict) for m in milestones):
+        return [], [], None, "its card record holds a milestone that is not a record"
+    out_milestones = [{**{k: m.get(k) for k in MILESTONE_FIELDS}, "source": "typed"} for m in milestones]
+    if stop is not None:
+        if (not isinstance(stop, dict) or _num(stop.get("anchor")) is None or isinstance(stop.get("anchor"), float)
+                or not isinstance(stop.get("identity"), list) or not all(isinstance(i, str) for i in stop["identity"])):
+            return [], [], None, "its card record's stop is not a Stop"
+        stop = {k: stop.get(k) for k in STOP_FIELDS}
+    return out_waits, out_milestones, stop, None
+
+
+def _kept_since(envelope: dict | None) -> float | None:
+    """The time of the last good reading an earlier envelope's items come from: its read time while it read ok, its
+    kept time while stale; None when it had none (never read, or unknown)."""
+    coverage = (envelope or {}).get("coverage") or {}
+    return coverage.get("since") if coverage.get("state") in ("ok", "stale") else None
+
+
+def _coverage(sources: dict, reasons: list, *, read_at, kept) -> dict:
+    """§6.4: the overall state (conflict, else unknown, else stale, else ok) over each source's; since the reading's
+    time, or for stale the last good reading's (``kept``); why the non-ok sources' reasons (``[(sources, text)]``),
+    each text once."""
+    states = set(sources.values())
+    state = next((s for s in ("conflict", "unknown", "stale") if s in states), "ok")
+    texts: dict[str, list] = {}
+    for names, text in reasons:
+        for name in names:
+            if sources.get(name) not in (None, "ok"):
+                texts.setdefault(text, [])
+                if name not in texts[text]:
+                    texts[text].append(name)
+    why = "; ".join(f"{', '.join(names)}: {text}" for text, names in texts.items() if names) or None
+    return {"state": state, "since": kept if state == "stale" else read_at, "why": why, "sources": dict(sources)}
+
+
+def _revision(items: list, state: str) -> int:
+    """§6.4's equality token over [items, coverage state]: equal content, equal revision on every reader."""
+    token = json.dumps([items, state], sort_keys=True, separators=(",", ":"))
+    return int.from_bytes(hashlib.sha256(token.encode()).digest()[:6], "big")
+
+
+def _envelope(items: list, coverage: dict, read_at) -> dict:
+    return {"items": items, "coverage": coverage, "revision": _revision(items, coverage["state"]), "read_at": read_at}
+
+
+# @beacon[
+#   id=engine-meta@program_records,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3, §6.4): at index time, the typed and legacy part of a program's waits, milestones and stop, pure over what Meta already read: quick_state, the one card read (its typed waits, milestones and stop and its resumed_how) and the row's earlier records (previous). Legacy waits from quick_state (a quick program halted on its question) or the card (a full program's halted Result not ended by an accepted resume), keyed by wait_key at the open episode's stop.anchor (else next), each identity key ended only by a positive record (superseded, resumed, finished); a converted legacy source is not listed. Coverage per source: an unreadable card keeps its last good reading stale (unknown with none); a resume stamped before U04 makes the card source unknown; a quick_state the card contradicts reads conflict. It owns only these three readings: U03's resume and pause keeping stays Meta's.,
+# ]
+def program_records(quick: dict | None, card: dict | None, card_why: list, previous: dict | None, *, core: str,
+                    read_at: float) -> dict:
+    """``{waits, milestones, stop}`` at index time (§6.3, §6.4): ``quick`` the root's ``quick_records`` (None: a full
+    program), ``card`` the raw card record from the read that fills ``records.card`` (None when there is none, or it
+    could not be read), ``card_why`` why it could not be read (empty: read), ``previous`` the row's earlier records
+    (stale-keeping), ``core`` the program's CORE, ``read_at`` this reading's time. The waits envelope holds every typed
+    item and carries the program's ``[ap:CORE]`` for ``finish_records`` (which drops it); no other reader sees this
+    index-time form."""
+    ref = f"[ap:{core}]"
+    previous = previous if isinstance(previous, dict) else {}
+    before = previous.get("waits") if isinstance(previous.get("waits"), dict) else {}
+    before_items = [w for w in before.get("items") or () if isinstance(w, dict)]
+    kept = _kept_since(previous.get("milestones"))      # the card record's last good reading (milestones: typed only)
+    unread = card_why[0] if card_why else None
+    waits, milestones, stop, bad = _typed_sections(card) if unread is None else ([], [], None, None)
+    sources, reasons = {}, []
+    typed_why = unread or bad
+    if typed_why is None:
+        sources["typed"] = "ok"
+    elif kept is not None:
+        sources["typed"] = "stale"
+        reasons.append((("typed",), f"{typed_why} (its reading of {_utc_text(kept)} kept)"))
+        waits = [dict(w) for w in before_items if w.get("source") == "typed"]
+        milestones = [dict(m) for m in (previous.get("milestones") or {}).get("items") or () if isinstance(m, dict)]
+        stop = previous.get("stop") if isinstance(previous.get("stop"), dict) else None
+    else:
+        sources["typed"] = "unknown"
+        reasons.append((("typed",), typed_why))
+    episode = stop if stop is not None and stop.get("ended") is None else None
+    anchor = int(episode["anchor"]) if episode else "next"
+    identity = list(episode["identity"]) if episode else []
+    words_before = {w["id"]: w.get("words") for w in before_items}
+    legacy = []
+
+    def since_of(key):
+        return episode.get("since") if episode and key in identity else None
+
+    # quick_state: a quick program's halt authority (its card gives no separate legacy wait)
+    if quick is not None:
+        sources["quick_state"] = "ok"
+        state, question, updated = quick.get("state"), quick.get("question"), _num(quick.get("updated"))
+        current = wait_key(core, "quick_state", anchor, question) if state == "halted" else None
+        ends = {"running": "resumed", "seeded": "resumed", "done": "finished"}
+        for key in identity:
+            if key == current or _source_of(key) != "quick_state":
+                continue
+            why = "superseded" if current else ends.get(state)
+            ended = _ended(updated, why, current if current else ref) if why else None
+            legacy.append(_legacy(key, "quick_state", ref, words_before.get(key), since_of(key), ended))
+        if current:
+            legacy.append(_legacy(current, "quick_state", ref, _words(question), since_of(current), None))
+        now = result_now(card_records(card)) if unread is None else None
+        if (now == "halted" and state != "halted") or (now == "done" and state == "halted"):
+            sources["quick_state"] = "conflict"
+            reasons.append((("quick_state",), f"quick_state reads {state} while its card's current Result reads {now}"))
+    # the card: a full program's halted Result, ended only by a later Result or an accepted resume
+    if quick is None:
+        if unread is None:
+            sources["card"] = "ok"
+            result = card.get("result") if isinstance(card, dict) and isinstance(card.get("result"), dict) else {}
+            state, at = result.get("state"), _num(result.get("at")) or 0
+            resumed, how = _num((card or {}).get("resumed_at")), (card or {}).get("resumed_how")
+            ending = None
+            if state == "halted" and resumed is not None and resumed >= at:
+                if how == "accepted":
+                    ending = _ended(resumed, "resumed", ref)
+                elif how != "delivery":
+                    sources["card"] = "unknown"
+                    reasons.append((("card",), PRE_U04_RESUME if how is None else
+                                    f"its resumed_how {how!r} is not one ProgramCards writes"))
+            elif state in ("running", "done"):
+                ending = _ended(at, "resumed" if state == "running" else "finished", ref)
+            current = wait_key(core, "card", anchor, None) if state == "halted" else None
+            text = _words(result.get("text"))
+            for key in identity:
+                if _source_of(key) == "card":
+                    legacy.append(_legacy(key, "card", ref, text if key == current else words_before.get(key),
+                                          since_of(key), ending))
+            if current and ending is None and current not in identity:
+                legacy.append(_legacy(current, "card", ref, text, None, None))
+        else:
+            had = ((before.get("coverage") or {}).get("sources") or {}).get("card") if kept is not None else None
+            sources["card"] = "stale" if had in ("ok", "stale") else "unknown"
+            reasons.append((("card",), f"{unread} (its reading of {_utc_text(kept)} kept)" if had in ("ok", "stale")
+                            else unread))
+            legacy += [dict(w) for w in before_items if w.get("source") == "card"] if had is not None else []
+    # a legacy source an open typed wait converted (its from names a key of that source): the decision represents it
+    converted = {_source_of(w["from"]) for w in waits if w.get("ended") is None and isinstance(w.get("from"), str)
+                 and _source_of(w["from"], core) is not None}
+    items = sorted(waits + [w for w in legacy if w["source"] not in converted], key=lambda w: w["id"])
+    wait_coverage = _coverage(sources, reasons, read_at=read_at, kept=kept)
+    return {"waits": {**_envelope(items, wait_coverage, read_at), "program": ref},
+            "milestones": _envelope(milestones, _coverage({"typed": sources["typed"]}, reasons, read_at=read_at,
+                                                          kept=kept), read_at),
+            "stop": stop}
+
+
+def _source_of(key, core: str | None = None) -> str | None:
+    """The source a legacy key names (quick_state or card), through the grammar's parser; None for a decision id, a
+    malformed key, or (``core`` given) another program's key."""
+    try:
+        if wait_anchor(key) is None:
+            return None
+        found, source, _, _ = _key_parts(key)
+    except (TypeError, ValueError):
+        return None
+    return source if core is None or found == str(core).upper() else None
+
+
+# @beacon[
+#   id=engine-meta@finish_records,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.4, §6.5): at view time, a program's records with the keeper's hand-in merged (a typed item wins its id; one ended and the other open is conflict on both, a problem in the view), Dan's own Seal ending every open wait finished whatever its coverage, a done status ending only the waits whose source reads ok (a paused view passes paused, so a pause ends no wait), the stop's ending derived only when every id of its identity ended by a positive record from an ok source, ended waits listed only while their episode lives, and each envelope's coverage and revision final. Pure; Meta._program_view is its one caller.,
+# ]
+def finish_records(records: dict, *, keeper, lifecycle: dict | None, status: str, read_at: float) -> dict:
+    """``records`` with its three readings final (§6.4, §6.5). ``keeper``: None (no hand-in, or no Docket), the
+    hand-in's list of waits, or the exception it raised; ``lifecycle`` and ``status`` the view's (the actual status:
+    paused while a pause is in force); ``read_at`` the answer's (``records.read_at``, or a fresh read's). A row read
+    before U04 (no readings yet) answers unknown, never an empty list one may trust."""
+    if not isinstance(records, dict):
+        return records
+    unread = {"items": [], "coverage": {"state": "unknown", "since": read_at, "why": f"typed: {NOT_YET_READ}",
+                                        "sources": {"typed": "unknown"}}}
+    env = records["waits"] if isinstance(records.get("waits"), dict) else unread
+    found = records["milestones"] if isinstance(records.get("milestones"), dict) else unread
+    stop = records["stop"] if isinstance(records.get("stop"), dict) else None
+    ref = env.get("program")
+    items = [dict(w) for w in env.get("items") or () if isinstance(w, dict)]
+    coverage = env.get("coverage") or unread["coverage"]
+    sources, reasons = dict(coverage.get("sources") or {}), []
+    if keeper is not None:
+        handed = keeper if isinstance(keeper, list) else None
+        if isinstance(keeper, BaseException) or handed is None or any(
+                not isinstance(k, dict) or not isinstance(k.get("id") or k.get("decision"), str) for k in handed):
+            sources["keeper"] = "unknown"
+            reasons.append((("keeper",), f"its keeper hand-in failed ({type(keeper).__name__}: "
+                                         f"{' '.join(str(keeper).split())[:100]})" if isinstance(keeper, BaseException)
+                            else "its keeper hand-in did not answer a list of waits"))
+        else:
+            sources["keeper"] = "ok"
+            typed = {w["id"]: w for w in items if w.get("source") == "typed"}
+            clashes = []
+            for k in handed:
+                wid = k.get("id") or k.get("decision")
+                item = {**{f: k.get(f) for f in WAIT_FIELDS}, "id": wid, "decision": k.get("decision") or wid,
+                        "source": "keeper", "words": None}
+                mine = typed.get(wid)
+                if mine is None:
+                    items.append(item)
+                elif (mine.get("ended") is None) != (item.get("ended") is None):
+                    said = [("open" if w.get("ended") is None else f"ended ({w['ended'].get('why')})") for w in (mine, item)]
+                    clashes.append(f"{wid} is {said[0]} in the card record and {said[1]} in the keeper's hand-in")
+            if clashes:
+                sources["typed"] = sources["keeper"] = "conflict"
+                reasons.append((("typed", "keeper"), "; ".join(clashes)))
+
+    def ok(wait):
+        return sources.get(wait.get("source")) == "ok"
+    sealed = bool((lifecycle or {}).get("sealed"))
+    if sealed:
+        for wait in items:
+            if wait.get("ended") is None:
+                wait["ended"] = _ended(_num(lifecycle.get("sealed_at")), "finished", lifecycle.get("seal"))
+    elif status == "done":
+        card = records.get("card")
+        at = _num((card or {}).get("at")) if card_verdict(card) == "done" else None
+        at = at if at is not None else _num((records.get("quick") or {}).get("updated"))
+        for wait in items:
+            if wait.get("ended") is None and ok(wait):
+                wait["ended"] = _ended(at, "finished", ref)
+    living = stop is not None and stop.get("ended") is None
+    identity = [i for i in (stop or {}).get("identity") or () if isinstance(i, str)] if living else []
+    if living and identity:
+        by_id = {w["id"]: w for w in items}
+        by_from = {w["from"]: w for w in items if w.get("source") == "typed" and isinstance(w.get("from"), str)}
+        endings = []
+        for wid in identity:
+            wait = by_id.get(wid) or by_from.get(wid)
+            if wait is None or wait.get("ended") is None or not (sealed or ok(wait)):
+                endings = None
+                break
+            endings.append(wait["ended"])
+        if endings:
+            latest = max(reversed(endings), key=lambda e: (_num(e.get("at")) is not None, _num(e.get("at")) or 0))
+            why = "finished" if any(e.get("why") == "finished" for e in endings) else latest.get("why")
+            stop = {**stop, "ended": _ended(latest.get("at"), why, latest.get("ref"))}
+    listed = sorted((w for w in items if w.get("ended") is None or w["id"] in identity), key=lambda w: w["id"])
+    kept = coverage.get("since") if coverage.get("state") == "stale" else None
+    final = _coverage(sources, reasons, read_at=read_at, kept=kept)
+    final["why"] = "; ".join(t for t in (coverage.get("why"), final["why"]) if t) or None
+    found_coverage = found.get("coverage") or unread["coverage"]
+    found_kept = found_coverage.get("since") if found_coverage.get("state") == "stale" else None
+    found_final = {**found_coverage, "since": found_kept if found_coverage.get("state") == "stale" else read_at}
+    return {**records, "waits": _envelope(listed, final, read_at),
+            "milestones": _envelope([dict(m) for m in found.get("items") or () if isinstance(m, dict)], found_final,
+                                    read_at),
+            "stop": stop}
+
+
+# @beacon[
+#   id=engine-meta@open_waits,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §5, §6.7): THE rule every consumer uses for what a program waits on: the sorted ids of its open waits when records.waits' coverage reads ok, else None (unknown is never an empty set); typed_identity=True also answers None while a full program's card wait is open, or a quick program's halt that names no question (its key's hash -), neither of which has a typed identity (R1 of Z0UC6S; the Conductor's G3.1 ruling S7R6PC).,
+# ]
+def open_waits(records: dict | None, *, typed_identity: bool = False) -> tuple[str, ...] | None:
+    """The sorted ids of the open waits when ``records["waits"]["coverage"]["state"] == "ok"``, else None; with
+    ``typed_identity=True``, also None while any open wait is a full program's ``card`` wait (§6.3), or a quick program's
+    halt that names no question (its key's hash ``-``: no question, no identity; ruling [ap:S7R6PC])."""
+    envelope = records.get("waits") if isinstance(records, dict) else None
+    if not isinstance(envelope, dict) or (envelope.get("coverage") or {}).get("state") != "ok":
+        return None
+    waiting = [w for w in envelope.get("items") or () if isinstance(w, dict) and w.get("ended") is None]
+    if typed_identity and any(w.get("source") == "card" or (w.get("source") == "quick_state" and _source_of(w["id"])
+                                                              and _key_parts(w["id"])[3] == "-") for w in waiting):
+        return None
+    return tuple(sorted({w["id"] for w in waiting}))
+
+
+# @beacon[
+#   id=engine-meta@milestone_verdict,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.8): THE milestone probe the Docket calls, never reimplements; pure over one ProgramView: unknown unless its milestones read ok (a milestone that cannot be read is never satisfied); candidates only typed items of that name (and on, when given; keeper items and prose never count); met by a complete, fresh match (at, record and source present, a revision when asked; at strictly after after, the same revision), the latest by at, the last appended among equals; else unknown while a candidate is incomplete; else unmet, or unmeetable once sealed or done.,
+# ]
+def milestone_verdict(view, *, name: str, on: str | None = None, after: float | None = None,
+                      revision: int | None = None) -> dict:
+    """``{"verdict": met | unmet | unmeetable | unknown, "item": the met item or None, "why": str}`` (§6.8). ``after``
+    is the condition's newest revision or ruling time (the caller's): evidence must be strictly later. Never reads a
+    clock, never writes, and never reads stale, unknown or conflict as satisfied or unmet."""
+    records = getattr(view, "records", None)
+    env = records.get("milestones") if isinstance(records, dict) else None
+    state = (env.get("coverage") or {}).get("state") if isinstance(env, dict) else None
+    if state != "ok":
+        return {"verdict": "unknown", "item": None,
+                "why": f"its milestones read {state or 'not_read'}: a milestone that cannot be read is never satisfied"}
+    found = [m for m in env.get("items") or () if isinstance(m, dict) and m.get("source") == "typed"
+             and m.get("name") == name and (on is None or m.get("on") == on)]
+
+    def complete(m):
+        return (_num(m.get("at")) is not None and bool(m.get("record")) and bool(m.get("source"))
+                and (revision is None or m.get("revision") is not None))
+
+    def fresh(m):
+        return (after is None or m["at"] > after) and (revision is None or m.get("revision") == revision)
+    met = [(n, m) for n, m in enumerate(found) if complete(m) and fresh(m)]
+    if met:
+        item = max(met, key=lambda pair: (pair[1]["at"], pair[0]))[1]
+        return {"verdict": "met", "item": dict(item),
+                "why": f"{name} recorded at {_utc_text(item['at'])} in {item['record']}"}
+    if any(not complete(m) for m in found):
+        return {"verdict": "unknown", "item": None,
+                "why": f"a {name} item lacks its time, record or revision: incomplete evidence is never met"}
+    over = bool((getattr(view, "lifecycle", None) or {}).get("sealed")) or getattr(view, "status", None) == "done"
+    return {"verdict": "unmeetable" if over else "unmet", "item": None,
+            "why": (f"no complete {name} evidence later than the condition" if found else f"no {name} evidence")
+            + ("; the program is over, so none can arrive" if over else "")}
+
+
+# @beacon[
+#   id=engine-meta@rebuild_reading,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.9): the Docket rebuild's whole input from one ProgramView, pure: the program, its status, lifecycle and acting Conductor (acting_conductor), its stop, its waits as typed items only (never keeper items: the Docket never reads back its own store) beside the open legacy waits as unresolved evidence (never an empty set), its milestones' typed items, each with the envelope's coverage, revision and read_at, and the view's coverage and version. It reads; it never sends, starts, tells or replays.,
+# ]
+def rebuild_reading(view) -> dict:
+    """The rebuild consumption contract (§6.9). Called on ``meta.program(p, fresh=True)``: a typed write made after
+    that read's card read is seen on the next read (one pass of lag)."""
+    records = getattr(view, "records", None)
+    records = records if isinstance(records, dict) else None
+    conductor, why = acting_conductor(view)
+
+    def typed(env):
+        return [dict(i) for i in env.get("items") or () if isinstance(i, dict) and i.get("source") == "typed"]
+
+    def envelope(env, **more):
+        if not isinstance(env, dict):
+            return None
+        return {"items": typed(env), **more, "coverage": env.get("coverage"), "revision": env.get("revision"),
+                "read_at": env.get("read_at")}
+    waits = (records or {}).get("waits")
+    legacy = [dict(i) for i in (waits or {}).get("items") or () if isinstance(i, dict) and i.get("decision") is None
+              and i.get("ended") is None] if isinstance(waits, dict) else []
+    return {"program": view.handle, "status": view.status, "lifecycle": view.lifecycle, "conductor": conductor,
+            "conductor_why": why, "stop": records.get("stop") if records else None,
+            "waits": envelope(waits, legacy=legacy) if records else None,
+            "milestones": envelope(records.get("milestones")) if records else None,
+            "coverage": view.coverage, "version": view.version}
 
 
 def is_manager(session: dict) -> bool:

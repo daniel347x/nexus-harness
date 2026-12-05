@@ -1040,7 +1040,7 @@ async def may_resume(args: argparse.Namespace) -> bool:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only a ruling or its resume line does: may_resume, U03 A2); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only a ruling or its resume line does: may_resume, U03 A2); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1261,11 +1261,14 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if (role == 'conductor' and not is_worker
             and any(receipt.get(k) for k in ('delivered', 'acknowledged', 'completed'))):
         stamp = await may_resume(args)        # a paused program: only a ruling (or its resume line) resumes it (A2)
-        resume_line = stamp and (verdict == "resume" or
-                                 bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I)))
+        # Only the explicit follow-up line is an accepted resume (U04 [ap:U0JGAN]): the host's restart of an ended
+        # process (verdict resume) is transport, so its card stamp is a delivery (halted cards only), never accepted;
+        # the allocator still sees that process resume, so a resume hold is released exactly as before.
+        resume_line = stamp and bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I))
         resumed = resume_card(args.program, halted_only=not bool(resume_line)) if stamp else None
         from oc_allocator_queue import steer_event
-        await steer_event(args.program, args, text, resumed=bool(resumed) or resume_line, fact=f"steer to {eid}")
+        await steer_event(args.program, args, text, fact=f"steer to {eid}",
+                          resumed=bool(resumed) or resume_line or (stamp and verdict == "resume"))
 
     if args.record:
         return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
