@@ -1188,7 +1188,7 @@ async function replyManagerOrigin(row) {
 //   id=opc-pane@deliverCoreReply,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Desktop Reply's thin direct adapter into the same retained-id delivery as the phone. Reuse existing native readiness reconnect validation transport and busy-steer rules without staging a legacy draft or editing the desktop main Send owners, adopting the page's accepted reconnected identity for a reconnectable captured target of the same Manager when an earlier Send already reconnected it while preserving live captured generations and server-drift rejection. Only the Reply core pill and its exact acknowledgement own clearing; captured work never follows later selection.,
+//   comment=Desktop Reply's thin direct adapter into the same retained-id delivery as the phone. Reuse existing native readiness reconnect validation transport and busy-steer rules without staging a legacy draft or editing the desktop main Send owners, adopting the page's accepted reconnected/reissued identity for the same Manager when targetRef lifecycle or sessionRef transitioned while preserving same-targetRef live captured generations and server-drift rejection. Only the Reply core pill and its exact acknowledgement own clearing; captured work never follows later selection.,
 // ]
 function deliverCoreReply(context) {
   const current = () => {
@@ -1201,9 +1201,9 @@ function deliverCoreReply(context) {
     async claudeReady(t, job) {
       current();
       const accepted = state.claudeTarget;
-      if (reconnectableManager(t) && accepted && !reconnectableManager(accepted) && accepted.executionId === t.executionId && accepted.uuid === t.uuid &&
+      if (accepted && accepted.executionId === t.executionId && accepted.uuid === t.uuid &&
           Number(accepted.generation) >= Number(t.generation) &&
-          (accepted.generation !== t.generation || accepted.targetRef !== t.targetRef ||
+          (accepted.targetRef !== t.targetRef ||
            accepted.lifecycle !== t.lifecycle || accepted.sessionRef !== t.sessionRef)) {
         t = { ...t, targetRef: accepted.targetRef, generation: accepted.generation, lifecycle: accepted.lifecycle,
           capabilities: accepted.capabilities, ...(accepted.sessionRef ? { sessionRef: accepted.sessionRef } : {}) };
