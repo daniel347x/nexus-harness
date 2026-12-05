@@ -368,7 +368,7 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Reply Send flushes recording and stamps section prefixes from the destination captured at this tap. Core work joins chosen read pills after their jobs settle and uses one retained-id Send slot. Failed submissions retry the same words id and destination. The existing reasoning refusal names the visible Delete pill control. No main-draft staging; the explicit deferred non-Manager desktop handoff is the only transfer exception.,
+   //   comment=Reply Send flushes recording and stamps section prefixes from the destination captured at this tap. Core work joins chosen read pills after their jobs settle and uses one retained-id Send slot. Failed submissions retry the same words id and destination. The existing reasoning refusal names the visible Delete pill control. The primary go action still waits for the open block picker. No main-draft staging; the explicit deferred non-Manager desktop handoff is the only transfer exception.,
   // ]
   function send(r, refineFirst = false, mode = 'whole') {
     const c = composer(), choice = choiceOf(r);
@@ -389,7 +389,10 @@
     if (out.refused) said(r, out.refused, true);
     return out;
   }
-  function goReply(r) { return shown(r.box)?.role === 'instruction' ? writeBlocks(r) : send(r); }
+  function goReply(r) {
+    if (view?.key === r.key && view.picker) return;
+    return shown(r.box)?.role === 'instruction' ? writeBlocks(r) : send(r);
+  }
   function keep(event) { if (!config.sheet || engine().keyboardUp(view?.box)) event.preventDefault(); }
   function wireLift() {
     engine().liftTaps(event => {

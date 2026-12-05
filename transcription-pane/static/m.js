@@ -3120,8 +3120,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const settings=phoneResolved(),out=composer.refine(id,{
       selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
     if (out.refused) { notice(out.refused,true);return out; }
+    observePhoneRefine(id,settings);
+    return out;
+  }
+  // @beacon[
+  //   id=opc-pane@observePhoneRefine,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Project applied-only completion from the captured core Refine job into the existing phone notice and Status history for manual Refine and RA&S. Keep passage cues on the same shown pill and the max reminder; dropped cancelled or refused work never claims success and snapshot failure stays visible. No text work or delivery owner.,
+  // ]
+  function observePhoneRefine(id,settings) {
     let job=composer.state().pills[id]?.work.findLast(j=>j.kind==='refine');
-    if (!job) return out;
+    if (!job) return;
+    const box=$('draft');
     {
       let stop=null,done=false;
       const observe=s=>{
@@ -3146,7 +3157,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       };
       stop=composer.subscribe(observe);if(done)stop();
     }
-    return out;
   }
   // While R&S runs the screen stays awake, where the browser offers a Screen Wake Lock (iOS 18.4+ in a browser tab), so the
   // phone's own auto-lock cannot pause the page's provider call before the Send. The chain's outcome releases it, never a
@@ -3168,15 +3178,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The phone RA&S tap applies the existing empty-passage rule before capturing the Manager and queueing Refine then Send on the same pill. The core owns the wait and retained id. User Cancel stays neutral; provider failure stays red. A stopped Refine with no Send id keeps Nothing sent feedback; uncertain delivery never claims that. No extra persistence gate or Send owner.,
+   //   comment=The phone RA&S tap applies the existing empty-passage rule before capturing the Manager and queueing Refine then Send on the same pill. Applied-only completion reaches the same notice history and max reminder as manual Refine before Sending. The core owns the wait and retained id. User Cancel stays neutral; provider failure stays red. A stopped Refine with no Send id keeps Nothing sent feedback; uncertain delivery never claims that. No extra persistence gate or Send owner.,
   // ]
   async function phoneRefineAndSend(mode='break') {
     const passage=opcRefineCore.passage(draftText(mainPill()),$('draft').selectionStart,$('draft').selectionEnd,mode==='break');
     if (!passage.transcription.trim()) return phoneRefine(mode);
-    const box=$('draft'),pill=mainPill(),release=holdScreenAwake();
+    const box=$('draft'),pill=mainPill(),settings=phoneResolved(),release=holdScreenAwake();
     try {
       const out=composer.send(pill,{refineFirst:true,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
       if (out.refused) {notice(out.refused,true);return {reason:out.refused};}
+      observePhoneRefine(pill,settings);
       const outcome=await waitCorePill(pill);
       if (composer.state().owner && outcome.reason && !outcome.retainedId) {
         const cancelled=outcome.reason==='Refine cancelled; words kept. Nothing sent.';
