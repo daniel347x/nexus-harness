@@ -2545,12 +2545,16 @@ class Handler(BaseHTTPRequestHandler):
             result["summaryUpdates"] = updates
 
     def _history_connected(self):
-        """Nonblocking viewer-only EOF check; never consumes bytes or cancels native work."""
+        """Nonblocking viewer-only poll/peek at any descriptor; never consumes bytes or cancels native work."""
         try:
-            readable, _, failed = select.select([self.connection], [], [self.connection], 0)
-            if failed:
+            readable = select.POLLIN | select.POLLRDNORM | select.POLLRDBAND | select.POLLHUP | select.POLLERR
+            poller = select.poll()
+            poller.register(self.connection, readable | select.POLLPRI)
+            events = poller.poll(0)
+            ready = events[0][1] if events else 0
+            if ready & (select.POLLNVAL | select.POLLPRI):
                 return False
-            return not readable or self.connection.recv(1, socket.MSG_PEEK) != b''
+            return not (ready & readable) or self.connection.recv(1, socket.MSG_PEEK) != b''
         except (OSError, ValueError):
             return False
 
@@ -3587,10 +3591,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {"schemaVersion": 1, "status": "error", "error": str(error)})
 
     def _client_gone(self):
-        """True once the page has gone away (its Cancel, a closed window): the request's connection reads as closed."""
+        """Nonblocking poll/peek at any descriptor: True if the page's connection has EOF or the check fails."""
         try:
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b''
+            readable = select.POLLIN | select.POLLRDNORM | select.POLLRDBAND | select.POLLHUP | select.POLLERR
+            poller = select.poll()
+            poller.register(self.connection, readable)
+            events = poller.poll(0)
+            ready = events[0][1] if events else 0
+            if ready & select.POLLNVAL:
+                return True
+            return bool(ready & readable) and self.connection.recv(1, socket.MSG_PEEK) == b''
         except (OSError, ValueError):
             return True
 
