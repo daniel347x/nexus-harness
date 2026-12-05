@@ -76,9 +76,19 @@ KIND_AUTHORS = {"note": "dan", "assistant-turn": "manager",
 AGENT_CONTEXT_KINDS = frozenset(("note-summary", "reply-context"))
 
 STREAM_KINDS = frozenset(("residue", "field-notes", "board", "sub-session-page"))
+# Program Core kinds projected onto the Desk's existing level-3 vocabulary.
+# Unknown records and pages outside programs keep the title/tag/path fallback.
+RECORD_KINDS = {
+    "program": "root", "skyview": "skyview", "spec": "spec", "brief": "spec",
+    "card": "card", "conductor_state": "state", "ledger": "state", "scope": "other",
+    "socket": "result", "decision": "decision", "consolidation": "result",
+    "audit": "other", "verdict": "result", "report": "result", "human": "for-human",
+    "steer": "steer", "qa": "boom-answer", "log": "other", "note": "detail",
+    "page": None, "unknown": None,
+}
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
 _AP_CORE = re.compile(r"[A-Za-z0-9]{4,8}")
-_AP_PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]{4,8}\]\s*", re.I)
+_AP_PREFIX = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]\s*", re.I)
 _HTML_REPORT = re.compile(
     r"(?:^|/)(?:artifacts/[^/]+/index\.html|reports/\d{4}/\d{2}/[^/]+/index\.html)$",
     re.I)
@@ -116,14 +126,30 @@ def _prefix(title: str, *patterns: str) -> bool:
     return any(re.match(pattern, title, re.I) for pattern in patterns)
 
 
+def _stored_kind(ap: str) -> str | None:
+    """Optional Program Core read; a missing API, store or row never stops memory."""
+    try:
+        from engine.meta.records import record
+        row = record(ap)
+        kind = row["kind"] if row is not None else None
+        return kind if isinstance(kind, str) else None
+    except Exception:  # noqa: BLE001 — the Workflowy-only fallback must always remain available
+        return None
+
+
 # @beacon[
 #   id=opc-memory@kind_of_title,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Turns a level-3 record's title mark, tags or path into the §2.1 kind table's first match, else other.,
+#   comment=Reads the own AP-ID's stored Program Core kind first and maps it to the Desk vocabulary; unavailable or unknown kinds and outside pages fall back to titles tags and paths with Results verdicts and FINALs ahead of the scales mark.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
-    """The level-3 kind: the title mark first, then its tags, then its path."""
+    """The stored kind first; otherwise title/tag/path rules, never scales before Results."""
+    own = _AP_PREFIX.match(str(title or "").strip())
+    if own:
+        kind = RECORD_KINDS.get(_stored_kind(f"[ap:{own.group(1).upper()}]"))
+        if kind is not None:
+            return kind
     text = _title_core(title)
     found = _tag_set(tags)
     path = str(path or "").replace("\\", "/")
@@ -135,12 +161,13 @@ def kind_of_title(title, tags=(), path=None) -> str:
         return "for-human"
     if _prefix(text, r"🔭\s*SkyView\b"):
         return "skyview"
+    if (_has_tag(found, "prog-result") or _has_tag(found, "prog-verdict")
+            or _prefix(text, rf"{LEAD}(?:RESULT|CONSOLIDATION|FINAL|PREFIX|GO|NO[- ]GO|AMEND)\b")):
+        return "result"
     if _prefix(text, r"⚖", rf"{LEAD}DECISION\b", rf"{LEAD}Ruling\b"):
         return "decision"
     if _has_tag(found, "prog-steer") or _prefix(text, r"📨\s*Steer\b"):
         return "steer"
-    if _has_tag(found, "prog-result"):
-        return "result"
     if _prefix(text, r"📐"):
         return "spec"
     if _prefix(text, r"📎"):

@@ -134,7 +134,7 @@ def test_show_and_walk(db, capsys):
 
 
 def test_kind_table_and_chunking():
-    assert labels.kind_of_title("⚖️ RESULT", tags=["prog-result"]) == "decision"
+    assert labels.kind_of_title("⚖️ RESULT", tags=["prog-result"]) == "result"
     assert labels.kind_of_title("A result", tags=["prog-result"]) == "result"
     assert labels.kind_of_title("Anything", path="CARD.md") == "card"
     chunks = chunking.paragraphs("# A heading\nShort words.\n\n" + "Long words. " * 130 +
