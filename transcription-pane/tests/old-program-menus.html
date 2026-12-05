@@ -40,8 +40,8 @@
       window.rows=rows;window.cards=cards;
       window.fetch=async(url,opts={})=>{const method=opts.method||'GET';fx.calls.push([String(url),method]);
         if(method!=='GET')throw Error('NO fixture mutation allowed');const u=new URL(url,'http://fixture');let data;
-        if(u.pathname==='/api/program-cards')data={schemaVersion:1,as_of:now,card_cores:programs.map(p=>p.core),seals,
-          groups:['needs_you','running','forgettable','unjudged'].map(key=>({key,programs:cards.filter(p=>p.group===key)}))};
+        if(u.pathname==='/api/program-cards')data={schemaVersion:1,as_of:now,card_cores:programs.map(p=>p.core),seals,pauses:{},
+          groups:['needs_you','running','paused','forgettable','unjudged'].map(key=>({key,programs:cards.filter(p=>p.group===key)}))};
         else if(u.pathname==='/api/pins')data={schemaVersion:1,pins};
         else if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{}};
         else if(u.pathname==='/api/bookmarks')data={schemaVersion:1,bookmarks:{}};
@@ -78,7 +78,7 @@
         const begin=fx.events.length;
         await mouse('move',pt);await mouse('press',pt);api.inventory();await mouse('release',pt);await sleep(90);
         const menu=api.state.actionMenu,panel=menu?.panel,rect=panel?.getBoundingClientRect();
-        const items=panel?[...panel.children].filter(n=>!n.hidden).map(n=>({cls:n.className,label:n.dataset.menuLabel,disabled:!!n.disabled})):[];
+        const items=panel?[...panel.children].filter(n=>!n.hidden).map(n=>({cls:n.className,label:n.dataset.menuLabel,disabled:!!n.disabled,title:n.title})):[];
         const label=prefix+' '+data.core+' '+data.position;
         traces.push({device:prefix,core:data.core,position:data.position,buttonRect:r.toJSON(),hit:hit?.className,opened:!!menu,panelRect:rect?.toJSON(),items,
           events:fx.events.slice(begin),errors:fx.errors.slice(beforeErrors)});
@@ -88,6 +88,13 @@
           record(label+': ordinary enabled actions, card and unchanged seal eligibility',
             ['program-collapse','program-expand','program-auto','program-heading-toggle','session-star','session-showcase','program-bookmark','program-card-open','program-seal'].every(cls=>items.some(n=>n.cls.split(' ').includes(cls)&&!n.disabled))&&
             items.some(n=>n.cls==='program-seal-accept')===(data.owed===0));
+          // U03 (2UPBBM §6.9): an unsealed program's actions keep their order and end with its Pause, never offered by age.
+          const pauseItem=items.find(n=>n.cls.split(' ').includes('program-pause')),
+            sealActionCls=['program-keep','program-seal','program-release','program-release-revoke','program-seal-accept','program-pause','program-unpause'],
+            sealItems=items.filter(n=>n.cls.split(' ').some(c=>sealActionCls.includes(c)));
+          record(label+': the program menu ends with an enabled Pause and its own words',
+            !!pauseItem&&!pauseItem.disabled&&sealItems.at(-1)===pauseItem&&pauseItem.label==='Pause'&&
+            pauseItem.title==='Set this program aside: it is never sealed by age or offered for seal, and nothing it waits on you for is closed. Release still works on a full program; your own Seal ends the pause.');
           // Move onto the body portal and request another background repaint. No action is chosen; availability and
           // lifecycle are the regression, not a second seal/mark test. All program/store actions remain unpressed.
           const item=panel.children[0],ir=item.getBoundingClientRect(),ip={x:Math.round(fr.left+ir.left+ir.width/2),y:Math.round(fr.top+ir.top+ir.height/2)};

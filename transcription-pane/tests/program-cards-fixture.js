@@ -8,6 +8,7 @@
   try {
     const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
     const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,holdList:false,releaseList:null,holdRestore:false,releaseRestore:null,failWrite:false,store:new Map(),
+      pauses:{},confirms:0,
       seals:{sealed:{},reopened:[],queue:{paused:null,entries:[]}},sealSeq:0,allRows:[]}; // allRows: live only under Everything live
     // The seals block the ten-second cards answer and every seal POST carry (server _seal_block).
     fx.sealBlock=()=>({sealed:fx.seals.sealed,reopened:fx.seals.reopened,queue:fx.seals.queue&&{...fx.seals.queue,as_of:Date.now()/1000},scan_as_of:fx.scan?.as_of ?? null});
@@ -28,8 +29,9 @@
         capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:i===4,background_tasks:{}},
         lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'232',title:'[ap:'+core+']-001 · ⚡ '+fx.programs.at(-1).title}});
     }
-    const names=['needs_you','running','forgettable','unjudged'];
+    const names=['needs_you','running','paused','forgettable','unjudged'];
     fx.snapshot=core=>({schemaVersion:1,as_of:Date.now()/1000,card_cores:fx.programs.filter(p=>p.card).map(p=>p.core),seals:fx.sealBlock(),
+      pauses:{...fx.pauses},
       ...(core?{program:{...fx.programs.find(p=>p.core===core),starred:!!fx.pins['program:'+core]}}:{groups:names.map(key=>({key,programs:fx.programs.filter(p=>p.group===key&&fx.pins['program:'+p.core]).map(p=>({...p,starred:true}))}))})});
     const base=new URL('../static/',location.href),read=async p=>(p==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(p,base))).text()+
       (p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
@@ -40,6 +42,7 @@
     const mock=`
       const fixture=parent.cardsFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+      window.confirm=()=>{fixture.confirms++;return true;};
       Object.defineProperty(window,'localStorage',{value:{getItem:k=>fixture.store.get(k)||null,setItem:(k,v)=>fixture.store.set(k,v),removeItem:k=>fixture.store.delete(k)}});
       window.fetch=async(url,options={})=>{
         const u=new URL(url,'http://fixture'),method=options.method||'GET',args=options.body?JSON.parse(options.body):null;fixture.calls.push([String(url),method,args]);
@@ -66,7 +69,7 @@
           let result;
           if(args.action==='seal'){const batch=args.batch?'batch'+(++fixture.sealSeq):null;
             result={queued:args.items.map(item=>entry(item.core,'seal',{outcome:item.outcome,clear_star:!!item.clear_star,batch}))};q.entries.push(...result.queued);}
-          else if(args.action==='release'||args.action==='release_revoke'){
+          else if(args.action==='release'||args.action==='release_revoke'||args.action==='pause'||args.action==='unpause'){
             result={queued:args.items.map(item=>entry(item.core,args.action))};q.entries.push(...result.queued);}
           else if(args.action==='unseal'){result={unseal:args.cores.map(core=>entry(core,'reopen'))};q.entries.push(...result.unseal);}
           else if(args.action==='cancel'){result={cancelled:q.entries.filter(e=>e.state==='queued'&&((args.ids||[]).includes(e.id)||args.batch&&e.batch===args.batch)).map(e=>{e.state='cancelled';return e.id;})};}
@@ -474,6 +477,144 @@
     check('🗄️ also shows on the card, and a sealed ★ card has the marker without a trim date and no seal buttons',cardLine('CARD12')?.textContent.includes('🗄️ record archived')&&
       cardLine('CARD20')?.querySelector('.program-seal-marker')?.textContent===MARKER+'stopped'&&!action('CARD20','seal')&&!action('CARD20','accept'));
     api.closeProgramCards();
+    // ---- U03 P4 · paused programs: the row marker, ⋯ Pause / Unpause, the Paused card group and the two filters.
+    const PAUSE_SINCE=Date.UTC(2026,11,5,18)/1000,PAUSE_DAY=new Date(PAUSE_SINCE*1000).toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    const pauseRefresh=async()=>{await api.loadProgramCards(true);api.inventory(true);await sleep(20);};
+    const pauseProgram=(core,title,kind,group,extra={})=>({core,title,kind,group,originalGroup:group,
+      reason:group==='paused'?'paused since '+PAUSE_DAY:group==='forgettable'?'done; nothing owed':'no result yet',
+      live:false,sealed:false,mark:null,starred:true,root:'[ap:'+core+']',card:U(180+extra.n),from_workflowy_at:now-300,
+      purpose:{text:'Purpose of '+title,at:now-900,by:'Manager',rev:1},progress:null,
+      result:{text:'Result of '+title,at:now-500,by:'Conductor -001',state:'done'},
+      owed:{items:[],at:now-500,by:'Conductor -001'},...extra});
+    fx.programs.push(
+      pauseProgram('PAUSQ1','Paused quick program','quick','paused',{n:1,reason:'paused since '+PAUSE_DAY+' · halted · Which rollout first?',
+        result:{text:'Halted: which rollout first?',at:now-500,by:'Conductor -001',state:'halted'},
+        owed:{items:['Dan: answer — which rollout first?'],at:now-500,by:'Conductor -001'}}),
+      pauseProgram('PAUSF1','Paused full program','full','paused',{n:2}),
+      pauseProgram('IDLE01','Idle quick program','quick','forgettable',{n:3}),
+      pauseProgram('BUSY01','Busy quick program','quick','running',{n:4,live:true,result:null,owed:null}));
+    for(const program of fx.programs.slice(-4))fx.pins['program:'+program.core]={pinned_at:now-400};
+    const pauseRow=(n,core,title,quick,busy)=>({uuid:U(300+n),executionId:'cc-'+U(300+n),sessionRef:'paused'+n,generation:1,source:'host',role:'conductor',
+      displayRole:'conductor',roleSource:'host',title:'[ap:'+core+']-001 · ⚡ '+title,cwd:'/fixture',createdAt:now-800+n,
+      lifecycle:busy?'live':'ended',state:busy?'ready':'exited',capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],
+      liveState:{primary_turn_open:busy,background_tasks:{},last_activity_at:busy?now:now-600},
+      turnFacts:{status:'complete',firstAt:now-800+n,lastAt:busy?now:now-600},
+      lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:quick,managerSession:'232',title:'[ap:'+core+']-001 · ⚡ '+title}});
+    fx.rows.push(pauseRow(1,'PAUSQ1','Paused quick program',true,false),pauseRow(2,'PAUSF1','Paused full program',false,false),
+      pauseRow(3,'IDLE01','Idle quick program',true,false),pauseRow(4,'BUSY01','Busy quick program',true,true));
+    Object.assign(fx.pauses,{PAUSQ1:{since:PAUSE_SINCE,by:'Dan',via:VIA,why:null,underlying:'halted'},
+      PAUSF1:{since:PAUSE_SINCE,by:'Dan',via:VIA,why:null,underlying:'done'}});
+    fx.seals.queue.entries.push({id:'sealrelease1',core:'PAUSF1',action:'release',via:VIA,outcome:null,clear_star:false,batch:null,
+      state:'done',queued_at:now-300,started_at:now-290,ended_at:now-280,message:'Release recorded.',reply:{ok:true,result:'released'}});
+    await api.loadStars();await api.list();await api.loadProgramCards();
+    for(const key of [...api.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
+    api.inventory(true);await sleep(20);
+    // The status scan's word still says Finished for the paused programs: the JS must never believe it.
+    fx.scan.programs.push(scanRow('PAUSQ1','Finished',{status:'Paused',finished:false,kind:'quick'}),
+      scanRow('PAUSF1','Finished',{status:'Paused',finished:false,kind:'full'}));
+    fx.scan.as_of=T+120;await rescan();
+    check('a paused program draws its row marker from the cards answer, and its parked question shows',
+      rowLine('PAUSQ1')?.querySelector('.program-pause-marker')?.textContent==='⏸ paused · since '+PAUSE_DAY+' · its question waits');
+    check('the pause marker sits below the program head, outside its tap target',
+      !!rowLine('PAUSQ1')&&!head('PAUSQ1').contains(rowLine('PAUSQ1'))&&
+      !!(head('PAUSQ1').compareDocumentPosition(rowLine('PAUSQ1'))&4));
+    check('a paused full program shows the plain pause marker',
+      rowLine('PAUSF1')?.querySelector('.program-pause-marker')?.textContent==='⏸ paused · since '+PAUSE_DAY);
+    check('the cards answer keeps every pause in state.cards.pauses (core → since, by, via, why, underlying)',
+      Object.prototype.toString.call(api.state.cards.pauses)==='[object Map]'&&api.state.cards.pauses.get('PAUSQ1')?.underlying==='halted'&&
+      api.state.cards.pauses.get('PAUSQ1')?.by==='Dan'&&api.state.cards.pauses.get('PAUSQ1')?.via===VIA&&
+      typeof api.state.cards.pauses.get('PAUSQ1')?.since==='number'&&api.state.cards.pauses.get('PAUSF1')?.underlying==='done'&&
+      !api.state.cards.pauses.has('IDLE01'));
+    check('an unpaused program carries no pause marker',!rowLine('IDLE01')?.querySelector('.program-pause-marker'));
+    const pauseSealOrder=core=>[...(head(core)?.querySelectorAll('.sidebar-menu-panel [data-seal-action]')||[])].map(n=>n.dataset.sealAction);
+    check('a paused program’s ⋯ leads with Unpause, then Keep and Seal, never Pause or Seal and accept',
+      JSON.stringify(pauseSealOrder('PAUSQ1'))===JSON.stringify(['program-unpause','program-keep','program-seal'])&&
+      seen(menuItem('PAUSQ1','program-unpause'))==='▶ Unpause'&&
+      menuItem('PAUSQ1','program-unpause').title==='Lift the pause: it starts nothing; the program reads as it did before.'&&
+      !menuItem('PAUSQ1','program-seal-accept')&&!menuItem('PAUSQ1','program-pause')&&!!menuItem('PAUSQ1','program-seal'));
+    check('a paused quick program offers no Release while paused',
+      !menuItem('PAUSQ1','program-release')&&!menuItem('PAUSQ1','program-release-revoke'));
+    check('a paused full program keeps Release and its receipt’s Revoke release in ⋯',
+      JSON.stringify(pauseSealOrder('PAUSF1'))===JSON.stringify(['program-unpause','program-keep','program-seal','program-release','program-release-revoke'])&&
+      seen(menuItem('PAUSF1','program-release'))==='📤 Release'&&seen(menuItem('PAUSF1','program-release-revoke'))==='↩ Revoke release'&&
+      !menuItem('PAUSF1','program-seal-accept')&&!menuItem('PAUSF1','program-pause'));
+    check('an unsealed program’s ⋯ keeps today’s items and ends with an enabled Pause',
+      JSON.stringify(pauseSealOrder('IDLE01'))===JSON.stringify(['program-keep','program-seal','program-release','program-seal-accept','program-pause'])&&
+      seen(menuItem('IDLE01','program-pause'))==='⏸ Pause'&&!menuItem('IDLE01','program-pause').disabled&&
+      menuItem('IDLE01','program-pause').title==='Set this program aside: it is never sealed by age or offered for seal, and nothing it waits on you for is closed. Release still works on a full program; your own Seal ends the pause.');
+    check('Pause is disabled while a member of the program is working, and says why',
+      !!menuItem('BUSY01','program-pause')&&menuItem('BUSY01','program-pause').disabled&&
+      menuItem('BUSY01','program-pause').title==='Working now: pause it once its work stops');
+    check('Pause is disabled when the status scan says the program’s record has left Workflowy',
+      !!menuItem('CARD12','program-pause')&&menuItem('CARD12','program-pause').disabled&&
+      menuItem('CARD12','program-pause').title==='Its record has left Workflowy: new work is a new program');
+    press(d.querySelector('.program-cards-open'));await until(()=>card('PAUSQ1')&&card('PAUSF1'),'Cards with paused programs');
+    check('a paused card says Paused · since … · by Dan, and its parked question waits',
+      card('PAUSQ1').querySelector('.program-card-status').textContent==='Paused · since '+PAUSE_DAY+' · by Dan · its question waits'&&
+      card('PAUSF1').querySelector('.program-card-status').textContent==='Paused · since '+PAUSE_DAY+' · by Dan');
+    check('the paused cards sit in the Paused group, after Running, collapsed by default like forgettable',
+      card('PAUSQ1').dataset.group==='paused'&&card('PAUSF1').dataset.group==='paused'&&
+      [...d.querySelectorAll('.program-cards-group')].map(n=>n.dataset.group).join(',')==='needs_you,running,paused,forgettable,unjudged'&&
+      d.querySelector('.program-cards-group[data-group="paused"] h2')?.textContent==='Paused · 2'&&
+      card('PAUSQ1').classList.contains('collapsed')&&card('PAUSF1').classList.contains('collapsed'));
+    check('the counts line includes Paused 2',d.querySelector('.program-cards-counts')?.textContent.includes('Paused 2'));
+    check('a paused card has no seal buttons; Keep and Clear stay',
+      !action('PAUSQ1','seal')&&!action('PAUSQ1','accept')&&!action('PAUSQ1','stop')&&!!action('PAUSQ1','keep')&&!!action('PAUSQ1','clear'));
+    check('Seal & clear all never counts a paused card',
+      (()=>{const cores=[...d.querySelectorAll('.program-cards-group[data-group="forgettable"] .program-card')].map(n=>n.dataset.core);
+        const sealAll=d.querySelector('.program-cards-seal-all'),count=Number((sealAll?.textContent||'').match(/(\d+)\s*$/u)?.[1]);
+        return !!sealAll&&!cores.includes('PAUSQ1')&&!cores.includes('PAUSF1')&&count>0&&count<=cores.length;})());
+    api.closeProgramCards();
+    press(menuItem('IDLE01','program-pause'));await settled('⋯ Pause');api.inventory(true);
+    check('⋯ Pause posts one pause for that core from this device, with no dialog',
+      JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'pause',via:VIA,items:[{core:'IDLE01'}]})&&!fx.confirms);
+    check('a queued pause says Pause queued with Cancel on its row',
+      rowLine('IDLE01')?.textContent.includes('Pause queued')&&!!rowLine('IDLE01').querySelector('.program-seal-cancel'));
+    Object.assign(entryOf('IDLE01','pause'),{state:'running',started_at:Date.now()/1000});await pauseRefresh();
+    check('a running pause says Pausing… with no Cancel',
+      rowLine('IDLE01')?.querySelector('.program-seal-state')?.textContent==='Pausing…'&&!rowLine('IDLE01').querySelector('.program-seal-cancel'));
+    const pauseRefusal='Working now: pause it once its work stops';
+    Object.assign(entryOf('IDLE01','pause'),{state:'refused',ended_at:Date.now()/1000,message:pauseRefusal,
+      reply:{ok:false,result:'refused',refusal:{class:'working',message:pauseRefusal}}});
+    await pauseRefresh();
+    check('a refused pause says its message with ✕ on the row, as Release does',
+      rowLine('IDLE01')?.querySelector('.program-seal-refusal .program-seal-message')?.textContent===pauseRefusal&&
+      !!rowLine('IDLE01').querySelector('.program-seal-dismiss'));
+    Object.assign(entryOf('IDLE01','pause'),{state:'uncertain',message:'Couldn’t confirm the pause.'});await pauseRefresh();
+    check('an uncertain pause shows its message with ✕ too',
+      rowLine('IDLE01')?.textContent.includes('Couldn’t confirm the pause.')&&!!rowLine('IDLE01').querySelector('.program-seal-dismiss'));
+    press(rowLine('IDLE01').querySelector('.program-seal-dismiss'));await settled('dismiss pause refusal');
+    check('✕ dismisses that pause row',!rowLine('IDLE01')?.querySelector('.program-seal-refusal'));
+    await choose('seal:unfinished');
+    check('⏳ Not finished lists a paused program with its pause marker, even when its scan word still says Finished',
+      members().includes('PAUSQ1')&&members().includes('PAUSF1')&&
+      lineOf('PAUSQ1')?.querySelector('.program-pause-marker')?.textContent==='⏸ paused · since '+PAUSE_DAY+' · its question waits');
+    await choose('seal:finished');
+    check('🔓 Finished, not sealed never lists a paused program, even when its scan word still says Finished',
+      !members().includes('PAUSQ1')&&!members().includes('PAUSF1'));
+    role.value='all';role.dispatchEvent(new w.Event('change'));await scanned();
+    press(menuItem('PAUSQ1','program-unpause'));await settled('⋯ Unpause');api.inventory(true);
+    check('⋯ Unpause posts one unpause for that core from this device',
+      JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'unpause',via:VIA,items:[{core:'PAUSQ1'}]}));
+    check('a queued unpause says Unpause queued with Cancel, beside the pause marker it lifts',
+      rowLine('PAUSQ1')?.textContent.includes('Unpause queued')&&!!rowLine('PAUSQ1').querySelector('.program-seal-cancel')&&
+      rowLine('PAUSQ1')?.querySelector('.program-pause-marker')?.textContent==='⏸ paused · since '+PAUSE_DAY+' · its question waits');
+    const pauseUnpauseId=entryOf('PAUSQ1','unpause').id;
+    press(rowLine('PAUSQ1').querySelector('.program-seal-cancel'));await settled('cancel Unpause');
+    check('Cancel takes the queued unpause back through the same route',
+      JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'cancel',ids:[pauseUnpauseId]}));
+    press(menuItem('PAUSQ1','program-unpause'));await settled('Unpause again');
+    Object.assign(entryOf('PAUSQ1','unpause'),{state:'running',started_at:Date.now()/1000});await pauseRefresh();
+    check('a running unpause says Unpausing… with no Cancel',
+      rowLine('PAUSQ1')?.querySelector('.program-seal-state')?.textContent==='Unpausing…'&&!rowLine('PAUSQ1').querySelector('.program-seal-cancel'));
+    Object.assign(entryOf('PAUSQ1','unpause'),{state:'done',ended_at:Date.now()/1000,message:'Unpaused.',
+      reply:{ok:true,result:'unpaused',outcome:null,refusal:null,star:null}});
+    delete fx.pauses.PAUSQ1;
+    Object.assign(fx.programs.find(p=>p.core==='PAUSQ1'),{group:'forgettable',reason:'done; nothing owed'});
+    await pauseRefresh();
+    check('once the ten-second answer no longer carries the pause, the marker clears and ⋯ offers Pause again',
+      !rowLine('PAUSQ1')?.querySelector('.program-pause-marker')&&!api.state.cards.pauses.has('PAUSQ1')&&
+      !!menuItem('PAUSQ1','program-pause')&&!menuItem('PAUSQ1','program-unpause'));
     check('no page errors',fx.errors.length===0);
     // Exactly GET and POST /api/program-seal are allowed besides the star writes; every other seal, launch or View call stays forbidden.
     const allowed=(u,m)=>u==='/api/program-seal'&&m==='GET' || m==='POST'&&['/api/pins','/api/program-cards/clear','/api/program-cards/restore','/api/program-seal'].includes(u);
