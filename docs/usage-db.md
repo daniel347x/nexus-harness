@@ -133,8 +133,10 @@ Account identity is unknown: outside-host use can make the estimate read low;
 manual switches pool both accounts and can make it read high. Native compaction
 records are not counted as planner calls; their debit is not calibrated. Missing
 history, unreadable files, malformed complete records or conflicting counts yield
-unknown, never cold or an old number relabelled fresh. An unfinished trailing line
-is still pending. The native transcript format is undocumented, so format changes
+unknown, never cold or an old number relabelled fresh. An unfinished trailing line,
+or a call stamped within 300 seconds after the reading's clock (such as one
+completing during a live posture run), is pending and excluded until the next read;
+timestamps further in the future still yield unknown. The native transcript format is undocumented, so format changes
 must fail visibly. A sanctioned account quota fraction, reset and matching token
 interval would replace these provisional allowances and anchors. Details and the
 later audit handoff: [ap:NVRZK6].
