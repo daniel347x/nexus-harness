@@ -31,13 +31,26 @@ def operation(tmp_path, request):
 
 def test_completed_receipt_freezes_after_the_last_publication_and_card_or_wait(operation, monkeypatch):
     command, runtime, invoke = operation
-    publish, call = B.publish_receipt, runtime.call
+    publish, exact_edit, call = B.publish_receipt, B.exact_edit, runtime.call
     trace, current = [], {}
 
     async def publication(journal, **kwargs):
         current["journal"] = journal
         trace.append(("publication", kwargs.get("final", False)))
         return await publish(journal, **kwargs)
+
+    async def publication_edit(journal, name, **kwargs):
+        before = None
+        if name.startswith("receipt publication"):
+            block = B._record(kwargs["replacement"], "conductor_run")
+            before = next(row for row in block["steps"] if row["name"] == "receipt")
+            current["serialized receipt row"] = copy.deepcopy(before)
+        result = await exact_edit(journal, name, **kwargs)
+        if before is not None:
+            _name, live = await runtime.wf.read_note(kwargs["target"])
+            after = B._record(live, "conductor_run")
+            assert next(row for row in after["steps"] if row["name"] == "receipt") == before
+        return result
 
     async def boundary(family, verb, params, **kwargs):
         if verb == "freeze" and "Conductor run ·" in runtime.notes[params["handles"][0]][0]:
@@ -48,6 +61,7 @@ def test_completed_receipt_freezes_after_the_last_publication_and_card_or_wait(o
             published = B._record(runtime.notes[receipt][1], "conductor_run")
             assert published == journal.summary()
             current["receipt row"] = next(row for row in published["steps"] if row["name"] == "receipt")
+            assert current["receipt row"] == current["serialized receipt row"]
             if command == "handoff":
                 assert runtime.cards and any(event[0] == "card" for event in runtime.events)
             else:
@@ -56,6 +70,7 @@ def test_completed_receipt_freezes_after_the_last_publication_and_card_or_wait(o
         return await call(family, verb, params, **kwargs)
 
     monkeypatch.setattr(B, "publish_receipt", publication)
+    monkeypatch.setattr(B, "exact_edit", publication_edit)
     runtime.call = boundary
     result = invoke()
     receipt = result["produce"]["receipt"]
