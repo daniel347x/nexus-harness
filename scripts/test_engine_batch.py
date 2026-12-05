@@ -699,6 +699,14 @@ def test_an_item_another_sender_addresses_to_a_standing_role_stays_with_the_prim
 
 FINISH = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "state": "urgent",
           "text": "Finished: the release is out.", "summary": "Finished (Dan waits on it)"}
+QUESTION = {"sender": "Conductor -004 of [ap:PROG01]", "sender_kind": "conductor", "program": PROGRAM,
+            "reply": f'oc.sh steer "{PROGRAM}"', "verb": "writes", "state": "urgent", "delivery_kind": "hold",
+            "text": "May we own a bounded design at the MCI boundary? Recommendation: yes.",
+            "summary": "Own a bounded design at the MCI boundary? (Dan waits on it)"}   # B0390.1: the `hold` row
+HALT = {"sender": "doorbell", "sender_kind": "doorbell", "program": "[ap:PROG04]", "reply": 'oc.sh steer "[ap:PROG04]"',
+        "verb": "rings", "state": "urgent", "kinds": ["seat.halted"], "delivery_kind": "seat.halted",
+        "ring_kind": "halt", "text": "[ap:PROG04] halted: which schema?",
+        "summary": "[ap:PROG04] halted: which schema?"}                             # a recorded HALT, rung at once
 
 
 def no_read(conversation, message_id):
@@ -898,7 +906,8 @@ def test_when_the_desk_takes_every_item_nothing_goes_to_the_primary(tmp_path):
     assert advance(s, T0 + 5_000, desk=runner) is None                 # nothing waits, nothing is out
 
 
-@pytest.mark.parametrize("body", [ASK, URGENT_ALLOCATOR], ids=["a program's ask", "an urgent allocator notice"])
+@pytest.mark.parametrize("body", [ASK, URGENT_ALLOCATOR, QUESTION],
+                         ids=["a program's ask", "an urgent allocator notice", "a waited-on program's question"])
 def test_an_offer_whose_process_died_waits_then_sends_the_whole_batch_to_the_primary(body):
     s, backend = seated()
     allocator_held(s)
@@ -918,6 +927,8 @@ def test_an_offer_whose_process_died_waits_then_sends_the_whole_batch_to_the_pri
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert row["desk"]["state"] == "unknown" and never.calls == []      # never offered a second time
     assert row["text"] == composed and composed in to_primary(backend)[0]["message"]
+    sent, = to_primary(backend)                                          # one message: no copy went before the offer
+    assert sent["when"] == ("now" if body.get("state") == "urgent" else "idle")
 
 
 def test_the_default_offer_never_starts_a_real_desk_under_the_test_suite():
@@ -1107,6 +1118,186 @@ def test_when_the_allocators_notices_are_its_only_urgent_items_there_is_no_copy_
     assert "B0001.2 · Standing seats" in row["text"] and "Seat allocator" not in row["text"]
     items = queue.read(s.store, "inbox")["items"]
     assert (items[str(notice)]["state"], items[str(loose)]["state"]) == ("desk", "held")
+
+
+# ------------------------------------------------------------------ a program's question goes to the Desk first ([ap:FY3KD0])
+# B0390.1 ([ap:C7XHYT]): a question from a program Dan waits on, held by the inbox's `hold` row, reached Dan in the
+# at-once copy before the Desk was offered it. Dan's rule: a question reaches the Desk before him. A message held by
+# that row (`delivery_kind: hold`, written by the inbox's hold) and a watch's question ring (`ring_kind: question`) are
+# left to the Desk as the allocator's own notices are: no copy, offered first, and what the Desk does not take reaches
+# the primary at once. A finish, HALT, PARTIAL, death or error stop keeps its copy first, and so does an item held
+# before the kinds were recorded.
+
+ACTIVATION = {"sender": "Conductor -006 of [ap:F5V4YD]", "sender_kind": "conductor", "program": "[ap:F5V4YD]",
+              "reply": 'oc.sh steer "[ap:F5V4YD]"', "verb": "writes", "delivery_kind": "hold",
+              "text": "B4 setup is delivered on its branch: may it activate?", "summary": "Activation asked"}
+STALL = {"sender": "doorbell", "sender_kind": "doorbell", "program": "[ap:4WO61Y]", "reply": 'oc.sh steer "[ap:4WO61Y]"',
+         "verb": "rings", "kinds": ["seat.stalled"], "delivery_kind": "seat.stalled", "ring_kind": "stalled",
+         "text": "[ap:4WO61Y]'s Conductor stopped without a next step",
+         "summary": "[ap:4WO61Y]'s Conductor stopped without a next step"}
+WORKER_GO = {"sender": "worker on [ap:M1QOGB]", "sender_kind": "worker", "program": "[ap:BJZ5G4]",
+             "reply": 'oc.sh steer "[ap:BJZ5G4]" --sid ses_dbc92d2a0ffeMDbY4GSjkbJPOK', "verb": "writes",
+             "state": "urgent", "delivery_kind": "hold", "text": "Behavioral acceptance, not deleted-owner parity: go?",
+             "summary": "A go asked by the worker on [ap:M1QOGB] (Dan waits on [ap:BJZ5G4])"}   # B0398.3, 📥1156
+
+
+@pytest.mark.parametrize("item, first", [
+    ({"delivery_kind": "hold"}, True),                                   # a message the inbox held: a question
+    ({"delivery_kind": "seat.halted", "ring_kind": "question"}, True),   # a watch's question ring
+    ({"sender_kind": "allocator", "delivery_kind": "money"}, True),      # the allocator's own notice ([ap:F8AWGW])
+    ({"delivery_kind": "seat.halted", "ring_kind": "halt"}, False),
+    ({"delivery_kind": "seat.halted", "ring_kind": "partial"}, False),
+    ({"delivery_kind": "socket.landed", "ring_kind": "finished"}, False),
+    ({"delivery_kind": "seat.gone", "ring_kind": "gone"}, False),
+    ({"delivery_kind": "seat.failed", "ring_kind": "failed"}, False),
+    ({"delivery_kind": "seat.gone", "sender_kind": "engine"}, False),   # the engine's own alert
+    ({"delivery_kind": "urgent"}, False),                                # hold --urgent: an at-once row in words
+    ({"delivery_kind": "for-dan"}, False), ({"delivery_kind": "rtm-halt"}, False),
+    ({"delivery_kind": "finding"}, False),
+    ({"sender_kind": "conductor", "state": "urgent"}, False),            # held before the kinds were recorded
+], ids=["hold", "rung question", "allocator", "halt", "partial", "landed", "gone", "failed", "engine alert", "urgent",
+        "for-dan", "rtm-halt", "finding", "no field"])
+def test_only_a_held_message_a_rung_question_and_the_allocators_notice_are_desk_first(item, first):
+    assert batch._desk_first(item) is first
+
+
+def test_b0390_a_waited_on_programs_question_is_offered_first_with_no_copy_and_one_the_desk_takes_never_reaches_dan():
+    s, backend = seated()
+    n = hold(s, QUESTION, at=T0)[0]
+    assert advance(s, T0) == "B0001 composed (1 item)"                  # at once: it never waits for the window
+    desk, seen = Desk(accept=["B0001.1"]), []
+
+    def runner(path):
+        seen.append(len(to_primary(backend)))
+        return desk(path)
+    assert advance(s, T0 + 1, desk=runner) == f"B0001 with the Desk: all 1 item ({RUN}), none for the primary"
+    assert seen == [0] and to_primary(backend) == []                  # no copy at all: the primary is never woken
+    offered, = desk.calls[0]["items"]
+    assert (offered["ref"], offered["inbox_n"], offered["urgent"], offered["primary_copy"]) == (
+        "B0001.1", n, True, False)
+    doc = queue.read(s.store, "inbox")
+    assert (doc["batches"]["B0001"]["state"], doc["items"][str(n)]["state"]) == ("desk", "desk")
+    assert advance(s, T0 + 2, desk=runner) is None and len(desk.calls) == 1   # nothing waits, nothing offered again
+
+
+@pytest.mark.parametrize("answer, state", [
+    ("declines", "none accepted"), ((3, "", "No quota right now."), "not started"),
+    ((2, "", "BAD INPUT: missing required fields"), "failed"),
+    ((None, "", "`oc.sh desk run` gave no answer in 120 s and was stopped"), "failed"),
+    ((0, "not a desk-run/1 at all", ""), "failed"), ("raises", "failed")],
+    ids=["declined", "exit 3", "exit 2", "no answer", "exit 0 unreadable", "runner raises"])
+def test_a_question_the_desk_does_not_take_reaches_the_primary_at_once_as_composed(answer, state):
+    s, backend = seated()
+    n = hold(s, QUESTION, at=T0)[0]
+    assert advance(s, T0) == "B0001 composed (1 item)"
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    seen = []
+
+    def desk(path):
+        seen.append(len(to_primary(backend)))           # offered before anything reaches the primary
+        if answer == "raises":
+            raise OSError("bash: not found")
+        return Desk(accept=[])(path) if answer == "declines" else answer
+    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (delivered)"
+    sent, = to_primary(backend)                          # one message: the batch as composed, now
+    assert seen == [0] and composed in sent["message"] and sent["when"] == "now"
+    assert composed.startswith("⚡ Urgent B0001 · 1 item · Inbox-001 · ") and "with the Desk" not in composed
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert (row["state"], row["text"], row["desk"]["state"], row["desk"]["items"]) == ("sent", composed, state, [])
+    assert "note" not in row["desk"] and "reply_to" not in row          # its reply is read from that one message
+    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "urgent"
+
+
+def test_a_mixed_urgent_batch_sends_the_halts_copy_first_and_leaves_the_question_to_the_desk():
+    s, backend = seated()
+    halt, question, other = hold(s, HALT, QUESTION, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (3 items)"
+    desk, seen = Desk(accept=["B0001.1", "B0001.2", "B0001.3"]), []
+
+    def runner(path):   # when the Desk runs, the primary already has the HALT's copy
+        seen.append([m["message"] for m in to_primary(backend)])
+        return desk(path)
+    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
+                                               f"at-once copy: 3 with the Desk ({RUN})")
+    copy, = to_primary(backend)                        # the copy, and nothing after it
+    assert seen == [[copy["message"]]] and copy["when"] == "now"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    head = row["text"].splitlines()[0]
+    assert head.startswith("⚡ Urgent B0001 · 1 item · Inbox-001 · ")
+    assert head.endswith("· 2 more with the Desk; B0001.1 is with the Desk too: it answers the program, and this copy "
+                         "is for Dan's eyes: answer it `(noted)`, or your own line overrules the Desk")
+    assert "B0001.1 · doorbell → [ap:PROG04]" in copy["message"]
+    assert "B0001.2 ·" not in copy["message"] and "B0001.3 ·" not in copy["message"]   # never the question
+    offered = desk.calls[0]["items"]
+    assert [(i["ref"], i["inbox_n"], i["urgent"], i["primary_copy"]) for i in offered] == [
+        ("B0001.1", halt, True, True), ("B0001.2", question, True, False), ("B0001.3", other, False, False)]
+    assert (row["desk"]["items"], "note" in row["desk"]) == ([halt, question, other], False)
+    items = queue.read(s.store, "inbox")["items"]
+    assert [items[str(n)]["state"] for n in (halt, question, other)] == ["desk", "desk", "desk"]
+
+
+@pytest.mark.parametrize("taken", [None, ["B0001.1", "B0001.3"]], ids=["exit 3", "all but the question"])
+def test_after_a_mixed_copy_a_question_the_desk_does_not_take_reaches_the_primary_at_once_in_its_note(taken):
+    s, backend = seated()
+    halt, question, other = hold(s, HALT, QUESTION, OTHER, at=T0)
+    assert advance(s, T0) == "B0001 composed (3 items)"
+    composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
+    runner = Desk(accept=taken) if taken else (lambda path: (3, "", "No quota right now."))
+    assert advance(s, T0 + 1, desk=runner).endswith(
+        "; B0001: what the Desk did not take went to the primary (delivered); its reply is read from that")
+    copy, note = to_primary(backend)
+    assert "B0001.2 ·" not in copy["message"] and note["when"] == "now"
+    text = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["note"]["text"]
+    assert text in note["message"] and "B0001.2 · Conductor -004 of [ap:PROG01] → [ap:PROG01]" in text
+    items = queue.read(s.store, "inbox")["items"]
+    if taken:   # it took the HALT and the other item: the note is the question alone, under its own number
+        assert text.splitlines()[0].endswith(f"· 2 with the Desk ({RUN}); it did not take B0001.2: it is yours; only "
+                                             "your reply to this message is read")
+        assert "B0001.1 ·" not in text and "B0001.3 ·" not in text
+        assert [items[str(n)]["state"] for n in (halt, question, other)] == ["desk", "urgent", "desk"]
+    else:       # it took nothing: every item, as composed
+        assert text.split("\n", 1)[1] == composed.split("\n", 1)[1]
+        assert [items[str(n)]["state"] for n in (halt, question, other)] == ["urgent", "urgent", "held"]
+
+
+def test_a_question_held_before_its_kind_was_recorded_keeps_todays_copy_first():
+    s, backend = seated()
+    old = {k: v for k, v in QUESTION.items() if k != "delivery_kind"}   # B0390.1 as the inbox held it on 12-04
+    n = hold(s, old, at=T0)[0]
+    assert advance(s, T0) == "B0001 composed (1 item)"
+    desk = Desk(accept=["B0001.1"])
+    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
+                                             f"at-once copy: 1 with the Desk ({RUN})")
+    copy, = to_primary(backend)
+    assert copy["when"] == "now" and ("B0001.1 is with the Desk: it answers the program, and this copy is for Dan's "
+                                      "eyes") in copy["message"]
+    offered, = desk.calls[0]["items"]
+    assert (offered["urgent"], offered["primary_copy"]) == (True, True)
+    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
+
+
+def test_b0398_a_workers_go_for_a_waited_on_program_beside_two_batch_items_goes_to_the_desk_with_no_copy():
+    s, backend = seated()
+    activation, stall, go = hold(s, ACTIVATION, STALL, WORKER_GO, at=T0)   # B0398: 📥1154, 1155 held; 1156 urgent
+    assert advance(s, T0) == "B0001 composed (3 items)"
+    desk, seen = Desk(accept=["B0001.1", "B0001.2", "B0001.3"]), []
+
+    def runner(path):
+        seen.append(len(to_primary(backend)))
+        return desk(path)
+    assert advance(s, T0 + 1, desk=runner) == f"B0001 with the Desk: all 3 items ({RUN}), none for the primary"
+    assert seen == [0] and to_primary(backend) == []        # B0398 put the go before Dan first; now nothing does
+    offered = desk.calls[0]["items"]
+    assert [(i["ref"], i["inbox_n"], i["urgent"], i["primary_copy"]) for i in offered] == [
+        ("B0001.1", activation, False, False), ("B0001.2", stall, False, False), ("B0001.3", go, True, False)]
+    assert offered[2]["reply"] == WORKER_GO["reply"]         # its worker's own route, --sid and all
+
+
+def test_the_desks_instruction_says_primary_copy_is_a_delivery_fact():
+    from pathlib import Path
+    text = (Path(batch.__file__).resolve().parents[3] / "agents" / "memory" / "desk.md").read_text(encoding="utf-8")
+    assert "`primary_copy: true`" in text and "`primary_copy: false`" in text
+    assert "never a sign that Dan has read it" in text and "a critical halt" not in text
 
 
 # ------------------------------------------------------------------ a reply window that closes with no answer
