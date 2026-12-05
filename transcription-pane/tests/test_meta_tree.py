@@ -140,7 +140,7 @@ class BatchAsk(unittest.TestCase):
         self.assertEqual({r['id']: r['conductorN'] for r in down.programs()['sessions']},
                          {'ses_seat0000001': 1, 'ses_newcond0001': 1})  # Meta unreadable: still served, stamps
 
-    def test_the_claude_inventory_asks_meta_once_for_every_record(self):
+    def test_the_claude_follower_batches_meta_for_manager_and_week_builds(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         seat = host_record('bbbbbbbb-2222-4222-8222-222222222222', role='worker', cwd='/fixture/quick-worker')
@@ -153,10 +153,14 @@ class BatchAsk(unittest.TestCase):
             return {seat['execution_id']: {'program': f'[ap:{CORE}]', 'conductor_n': 1, 'parent': COND}}
         facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': temp.name}]), FleetHost([manager, seat]),
                               places=places)
+        self.addCleanup(facade.claude_list.close)
         rows = {r['uuid'][:8]: r for r in facade.sessions()['sessions']}
-        self.assertEqual(asked, [sorted([manager['execution_id'], seat['execution_id']])])
+        self.assertEqual(asked, [[manager['execution_id']], [seat['execution_id']]])
         self.assertEqual(rows['bbbbbbbb']['lineage'], {'program': CORE, 'kind': 'seat', 'conductorN': 1, 'parent': COND,
-                                                       'quick': True, 'managerSession': '184'})
+                                                        'quick': True, 'managerSession': '184'})
+        asked.clear()
+        facade.sessions(storeRef=facade.store_ref)
+        self.assertEqual(asked, [], 'a full request does not ask Meta')
 
 
 class RealMeta(unittest.TestCase):

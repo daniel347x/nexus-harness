@@ -198,13 +198,16 @@ class ClaudeList:
         self.dirty, self.one_rows, self.lookups = set(), {}, {}
         self.members, self.signatures, self.successors = {}, {}, {}
         self.names, self.places = {}, {}
+        self._places_complete = False
         self.inputs, self.minute, self.activity_at = None, None, -math.inf
+        self.other_input, self.other_signature = None, ()
         self.log, self.floor, self.encoded = (), 0, {}
         self.cursors, self.orders = {}, {}
         self.pinned_refs = set()
         self.host = {'state': 'filling', 'since': self.clock(), 'answeredAt': None,
                      'tookMs': None, 'rowsAsOf': None}
         self.last_error = None
+        self._host_error = None
 
     def request_view(self, view):
         with self.condition:
@@ -235,12 +238,14 @@ class ClaudeList:
         refs = set()
         for _, row in self.snapshot.rows.items():
             refs.update(self._refs(row))
-        now, versions = self.clock(), set()
+        now, orders_seen = self.clock(), set()
         with self.condition:
+            self.cursors = {k: v for k, v in self.cursors.items() if now - v[0] <= LIST_CURSOR_SECONDS}
+            self.orders = {k: v for k, v in self.orders.items() if k[0] == self.snapshot.version}
             cursors = tuple(self.cursors.values())
         for used, snapshot, ordered, _, _ in cursors:
-            if now - used <= LIST_CURSOR_SECONDS and snapshot.version not in versions:
-                versions.add(snapshot.version)
+            if now - used <= LIST_CURSOR_SECONDS and id(ordered) not in orders_seen:
+                orders_seen.add(id(ordered))
                 for row in ordered:
                     refs.update(self._refs(row))
         with self.facade.maps_lock:
@@ -248,6 +253,7 @@ class ClaudeList:
                 if ref in self.facade.handles:
                     self.facade.evictable_handles[ref] = None
             self.pinned_refs = refs
+            self.facade._trim_handles()
 
     def close(self):
         with self.condition:
@@ -298,7 +304,11 @@ class ClaudeList:
 
     def _read(self, method, **params):
         started = time.monotonic()
-        result = self.facade._inventory_read(self.facade._source_client(), method, params, names=False)
+        try:
+            result = self.facade._inventory_read(self.facade._source_client(), method, params, names=False)
+        except Exception as error:
+            self._host_error = error
+            raise
         self.host = {**self.host, 'answeredAt': self.clock(), 'tookMs': (time.monotonic() - started) * 1000}
         return result
 
@@ -315,14 +325,17 @@ class ClaudeList:
             execution = value.get('execution_id') if isinstance(value, dict) else None
             if not isinstance(execution, str):
                 continue
+            old = self.rows.get(execution)
+            changed = old is None or (old != value and self._bytes(old) != self._bytes(value))
             self.rows[execution] = dict(value)
             if value.get('role') == 'Manager':
                 self.manager_ids.add(execution)
             else:
                 self.manager_ids.discard(execution)
             self.observed[execution] = self.clock()
-            self.evidence[execution] = self.facade._universe_rows([value])[0]
-            touched.add(execution)
+            if changed:
+                self.evidence[execution] = self.facade._universe_rows([value])[0]
+                touched.add(execution)
 
     def _state(self, state, **fields):
         now = self.clock()
@@ -347,8 +360,10 @@ class ClaudeList:
             self.host_store, self.host_version = store, version
         if reset:
             self.instance, self.seq, self.log, self.floor = secrets.token_hex(12), 0, (), 0
+            self.encoded = {}
         previous = set(self.rows)
         self.rows, self.observed, self.evidence = {}, {}, {}
+        self.signatures = {}
         self.manager_ids = set()
         self.loaded, self.programs, self.ids = set(), set(), set()
         manager_rows = self._read('list', summary=True, role='Manager')
@@ -360,11 +375,26 @@ class ClaudeList:
         partial_members = {**(self.snapshot.members if self.snapshot is not None else {}), 'Manager': managers}
         if not reset or self.snapshot is None:
             self._build(touched, partial_members, complete=False)
-        for view in views - {'Manager'}:
+            touched.difference_update(managers)
+        for view in sorted(views - {'Manager'}, key=lambda v: ('all', 'month', 'week', 'live').index(v)):
             self._load_view(view, touched)
+        if self.one_rows:
+            wanted = set(self.one_rows)
+            exact = self._read('list', summary=True, execution_ids=sorted(wanted))
+            found = {r.get('execution_id') for r in exact}
+            for missing in wanted - found:
+                self.one_rows.pop(missing, None)
+            self._hold(exact, touched)
+            touched.update(wanted)
         touched.update(previous)
 
     def _load_view(self, view, touched):
+        covered = ((view == 'week' and self.loaded & {'month', 'all'}) or
+                   (view == 'month' and 'all' in self.loaded) or
+                   (view == 'live' and self.loaded & {'week', 'month', 'all'}))
+        if covered:
+            self.loaded.add(view)
+            return
         if view == 'Manager':
             params = {'role': 'Manager'}
         elif view == 'live':
@@ -383,10 +413,20 @@ class ClaudeList:
         with f.universe.lock:
             other = f.universe._rows['opencode']
             idle_cc, idle_oc = f.universe._idle['claude'], f.universe._idle['opencode']
-        inputs = (frozenset(pins), frozenset(ledger), id(other), id(idle_cc), id(idle_oc),
+        settings = f.universe.settings
+        other_input = (id(other), int(now // 60))
+        if self.other_input != other_input:
+            # Activity timestamps moving inside the same window do not change
+            # membership. An OpenCode publication must not make us walk the week
+            # merely because a running session emitted another event.
+            by_key = {r['key']: (r.get('program'), r.get('parent_key'), bool(r.get('manager')), bool(r.get('live')),
+                      r.get('last_at', 0) >= (now - settings.view_window_days * 86400) * 1000,
+                      r.get('last_at', 0) >= (now - settings.view_wide_window_days * 86400) * 1000) for r in other}
+            self.other_signature = tuple(sorted(by_key.items()))
+            self.other_input = other_input
+        inputs = (frozenset(pins), frozenset(ledger), self.other_signature, id(idle_cc), id(idle_oc),
                   frozenset(views), int(now // 60), self.health.get('list_window_days'))
         changed = force or inputs != self.inputs
-        settings = f.universe.settings
         for execution in touched:
             r = self.evidence.get(execution)
             if r is None:
@@ -516,8 +556,11 @@ class ClaudeList:
         if learned:
             todo.update(k for k in admitted if k in self.rows and
                         (self.rows[k].get('last_completed_model_call') or {}).get('model') in learned)
-        placed = f._placed([self.rows[k] for k in todo if k in self.rows])
-        self.places.update(placed)
+        if not self._places_complete and todo:
+            placed = f._placed([self.rows[k] for k in todo if k in self.rows])
+            for execution in todo:
+                self.places.pop(execution, None)
+            self.places.update(placed)
         built = []
         for execution in todo:
             record = self.rows.get(execution)
@@ -578,6 +621,9 @@ class ClaudeList:
                          'rowsAsOf': now}
         self.snapshot = _ListSnapshot(self.instance, self.seq, root, records, dict(members), self.log,
                                       self.floor, dict(self.host), dict(self.health))
+        if old is None or old.version != self.snapshot.version:
+            with self.condition:
+                self.orders = {k: v for k, v in self.orders.items() if k[0] == self.snapshot.version}
         self.admitted = admitted
         self.published_one_rows = frozenset(self.one_rows)
         for row in built:
@@ -594,6 +640,8 @@ class ClaudeList:
     def follow(self):
         with self.follow_lock:
             started, now = time.monotonic(), self.clock()
+            self._host_error = None
+            self._places_complete = False
             with self.condition:
                 views = {v for v, at in self.asked.items() if now - at <= HELD_IDLE_SECONDS}
                 views.add('Manager')
@@ -621,6 +669,7 @@ class ClaudeList:
                     self.names = dict(names)
                 refill = (self.snapshot is None or self.process != old_process or
                           self.health.get('questions') == 1 and self.host_version is None)
+                reset_store = False
                 force = refill
                 if not refill and self.health.get('questions') == 1:
                     since = self.host_version
@@ -628,6 +677,8 @@ class ClaudeList:
                         answer = self._read('changes', since=since, fields='summary', limit=100)
                         version = answer.get('version')
                         if answer.get('store') != self.host_store or type(version) is not int or version < since:
+                            reset_store = answer.get('store') != self.host_store or (
+                                type(version) is int and version < since)
                             refill = True
                             break
                         self._hold(answer.get('rows') or (), touched)
@@ -637,10 +688,11 @@ class ClaudeList:
                 elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
                     refill = True
                 if refill:
-                    self._fill(touched, views)
+                    self._fill(touched, views, reset=reset_store)
                     force = True
                 else:
-                    for view in views - self.loaded:
+                    for view in sorted(views - self.loaded,
+                                       key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
                         self._load_view(view, touched)
                         force = True
                 for execution in lookups:
@@ -661,10 +713,12 @@ class ClaudeList:
                 minute = int(now // 60)
                 periodic = self.minute != minute
                 if periodic:
-                    current = self.facade._placed(list(self.rows.values()))
-                    touched.update(k for k in set(current) | set(self.places)
-                                   if current.get(k) != self.places.get(k))
-                    self.places = current
+                    if not refill:
+                        current = self.facade._placed(list(self.rows.values()))
+                        touched.update(k for k in set(current) | set(self.places)
+                                       if current.get(k) != self.places.get(k))
+                        self.places = current
+                        self._places_complete = True
                     if self.facade.list_launch_rows is not None:
                         missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
                                    'launchRow' not in self.snapshot.rows.get(k)]
@@ -682,9 +736,11 @@ class ClaudeList:
                     lookup.error = error
                 with self.condition:
                     self.dirty.update(touched)
-                if isinstance(error, (ReaderError, OSError)):
+                if error is self._host_error:
                     self.last_error = error
                     self._state('not-answering')
+                else:
+                    self.last_error = ReaderError(502, 'read-failure', 'the App could not finish its Claude list follow')
                 print(f'Claude list follow failed: {error}', file=sys.stderr, flush=True)
             finally:
                 with self.condition:
@@ -696,7 +752,9 @@ class ClaudeList:
     def host_status(self, snapshot):
         host = dict(snapshot.host)
         as_of, now = host.get('rowsAsOf'), self.clock()
-        if (host['state'] == 'ok' and as_of is not None and now - self.last_asked <= 60 and now - as_of > 10):
+        reader_behind = host['state'] == 'ok' or (host['state'] == 'filling' and
+                                                self.last_error is not None and self.last_error is not self._host_error)
+        if (reader_behind and as_of is not None and now - self.last_asked <= 60 and now - as_of > 10):
             host.update(state='stalled', since=as_of + 10)
         return host
 
@@ -711,6 +769,7 @@ class ClaudeList:
                         host=self.host_status(snapshot), **fields)
 
     def _full(self, snapshot, view, workspace, cursor=None):
+        observation = snapshot  # current host facts remain independent of a pinned row version
         now = self.clock()
         with self.condition:
             self.cursors = {k: v for k, v in self.cursors.items() if now - v[0] <= LIST_CURSOR_SECONDS}
@@ -750,10 +809,11 @@ class ClaudeList:
                     raise
             else:
                 ordered = order.result()
-        page, size = [], 0
+        page, size = [], 2  # the encoded row array's brackets
         while position < len(ordered) and len(page) < HOST_INVENTORY_PAGE:
             row = ordered[position]
             length = len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode())
+            length += bool(page)  # the separator between encoded rows
             if page and size + length > LIST_PAGE_BYTES:
                 break
             page.append(row)
@@ -765,7 +825,7 @@ class ClaudeList:
             with self.condition:
                 self.cursors[next_cursor] = (now, snapshot, ordered, position, (view, workspace))
         self.facade._operation.list_snapshot = snapshot
-        return self._envelope(snapshot, view, sessions=deepcopy(page), delta=False,
+        return self._envelope(observation, view, sessions=deepcopy(page), delta=False,
                               hasMore=more, nextCursor=next_cursor,
                               status='discovering' if more else 'complete',
                               **({} if more else {'version': snapshot.version}))
@@ -861,8 +921,8 @@ def canonical_uuid(value):
 def host_row_fields(record, placed=None) -> dict:
     """Project record-derived sidebar fields and the generation's actual public login from a host summary.
 
-    Live augmentation belongs to ClaudeFacade. sessionLabel is retained where the
-    inventory summary already sets it; sessions does not add it to its public rows.
+    Live augmentation belongs to ClaudeFacade. The follower's display-head and
+    name attachments supply sessionLabel; this pure projection never reads files.
     ``placed``: Meta's answer for the lineage's program, Conductor number and parent (``ClaudeFacade._lineage``).
     """
     execution = record.get('execution_id')
@@ -1326,11 +1386,16 @@ class ClaudeFacade:
             if ref not in self.claude_list.pinned_refs:
                 self.evictable_handles[ref] = None
                 self.evictable_handles.move_to_end(ref)
-            while len(self.evictable_handles) > HANDLE_LIMIT:
-                old, _ = self.evictable_handles.popitem(last=False)
-                key = self.handles.pop(old)
-                self.reverse.pop(key, None)
+            self._trim_handles()
             return ref
+
+    def _trim_handles(self):
+        """Trim only unpinned handles, under maps_lock; list-owned refs stay live."""
+        while len(self.evictable_handles) > HANDLE_LIMIT:
+            old, _ = self.evictable_handles.popitem(last=False)
+            key = self.handles.pop(old, None)
+            if key is not None and self.reverse.get(key) == old:
+                self.reverse.pop(key)
 
     def _has_live(self, ref):
         with self.maps_lock:
@@ -1901,6 +1966,8 @@ class ClaudeFacade:
             raise ReaderError(400, 'schema', 'unsupported inventory role')
         if not live and role is None and view not in ('week', 'month', 'all'):
             raise ReaderError(400, 'schema', 'view must be week, month or all')
+        if since is not None and cursor is not None:
+            raise ReaderError(400, 'schema', 'since is not a full-list cursor parameter')
         if executionId is not None and uuid is not None:
             raise ReaderError(400, 'schema', 'one row needs executionId or uuid, not both')
         execution = executionId if executionId is not None else 'cc-' + uuid if uuid is not None else None
@@ -1909,20 +1976,45 @@ class ClaudeFacade:
             raise ReaderError(400, 'schema', 'one row needs an exact Claude execution or UUID')
         if cursor and self._has_live(cursor):
             return self._native_sessions(cursor, storeRef, workspace, view)
-        if storeRef not in (None, self.store_ref):
-            return self.history.sessions(cursor=cursor, storeRef=storeRef, workspace=workspace)
+        if storeRef not in (None, self.store_ref) and execution is None:
+            if role == 'Manager':
+                reply = self.claude_list.answer('Manager', since=since)
+                return {**reply, 'sessions': [], 'hasMore': False, 'nextCursor': None,
+                        'version': self.claude_list.snapshot.version}
+            self.claude_list._wake(view)
+            snapshot = self.claude_list.snapshot
+            records = self._native_owners(snapshot, view) if snapshot is not None else []
+            native_cursor = self._native_inventory_cursor(('native', cursor, 0), secrets.token_urlsafe(12),
+                                                          records, (storeRef, workspace, 'view', view))
+            return self._native_sessions(native_cursor, storeRef, workspace, view)
         selected = 'Manager' if role == 'Manager' else 'live' if live else view
         reply = self.claude_list.answer(selected, since=since, cursor=cursor, workspace=workspace, execution=execution)
         if (not reply['hasMore'] and not reply['delta'] and since is None and execution is None and
                 role is None and not live and storeRef is None):
             snapshot = self._operation.list_snapshot
-            records = [{**r, **{key: snapshot.rows.get(k)[key] for key in ('title', 'displayRole', 'roleSource')
-                               if key in snapshot.rows.get(k)}} for k, r in snapshot.records.items()]
+            records = self._native_owners(snapshot, selected)
             reply.update(hasMore=True, status='discovering',
                          nextCursor=self._native_inventory_cursor(('native', None, 0), secrets.token_urlsafe(12),
                                                                   records, (storeRef, workspace, 'view', view)))
         return reply
 
+    @staticmethod
+    def _native_owners(snapshot, view):
+        """Only this view's host owners participate in the unchanged native seam."""
+        owners = []
+        for execution in snapshot.members.get(view, ()):
+            record, row = snapshot.records.get(execution), snapshot.rows.get(execution)
+            if record is not None and row is not None:
+                owners.append({**record, **{key: row[key] for key in ('title', 'displayRole', 'roleSource')
+                                            if key in row}})
+        return owners
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._list_row,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Build one host display row for the follower from the existing projection and App memory: stable session target and scope refs, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build.,
+    # ]
     def _list_row(self, record, successor, placed):
         """Build today's host row once, on the follower, including its stable observation refs."""
         record = dict(record)
@@ -2468,28 +2560,19 @@ class ClaudeFacade:
         return found
 
     def _successor_for(self, state):
-        """(successor, known): this Manager's newest ready same-cwd Manager (_successors) from one bounded Manager-list
-        read, and whether that read could say. Successor metadata never breaks a live page.
+        """(successor, known) from the filled Manager snapshot, never another host list.
 
-        known is False only when the host is up (its ``health`` answers) but the list ran past its deadline or the
-        Reader could not take it, as during a store's first card build or on a slow host ([ap:BQKQDF] 116(a)): that
-        is "cannot say", never "no live Manager". A host that is not running, any other failed read, and a list that
-        names none keep today's reading, (None, True); a healthy host's answer and calls are unchanged."""
+        The last good snapshot remains known through a host gap. Only a Manager view
+        that has never filled cannot say yet (Conductor ruling [ap:XQDG8S]).
+        Conversation authority and the caller's generation checks are unchanged."""
         if state.get('role') != 'Manager':
             return None, True
-        try:
-            records = self._host_list(role='Manager')
-        except ReaderError as error:
-            # A deadline (_inventory_read chains the TimeoutError) or the transport's HostGap for ReaderUnavailable
-            # reached a host; only its health answering tells a slow list from a host that is gone or frozen.
-            slow = isinstance(error, HostGap) or isinstance(error.__cause__, TimeoutError)
-            if slow:
-                try:
-                    slow = isinstance(self._inventory_call('health'), dict)
-                except ReaderError:
-                    slow = False
-            return None, not slow
-        return self._successors(records).get(state.get('execution_id')), True
+        snapshot = self.claude_list.snapshot
+        if snapshot is None or 'Manager' not in snapshot.members:
+            return None, False
+        execution = state.get('execution_id')
+        row = snapshot.rows.get(execution) if execution in snapshot.members['Manager'] else None
+        return deepcopy(row.get('successor')) if row is not None else None, True
 
     def _ended_message(self, state):
         if self._lifecycle(state) not in ('ended', 'sleeping') or state.get('role') != 'Manager':
@@ -2497,8 +2580,8 @@ class ClaudeFacade:
         successor, known = self._successor_for(state)
         replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
                        'No live Manager in this workspace is ready yet; the list refreshes automatically.' if known else
-                       'The Claude host did not answer its Manager list in time (the list may still be building, or '
-                       'the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.')
+                        'The App is still reading its Manager list, so the live Manager cannot be named yet; '
+                        'the list refreshes automatically.')
         if state.get('archived'):
             return 'This Manager was trimmed into 📦 History; Send cannot reconnect it. ' + replacement
         if self._sleeping(state):
@@ -2515,6 +2598,8 @@ class ClaudeFacade:
             if value[0] not in ('target', 'archive'):
                 raise ReaderError(400, 'schema', 'wrong host handle kind')
             self.handles.move_to_end(ref)
+            if ref in self.evictable_handles:
+                self.evictable_handles.move_to_end(ref)
             return value[0], value[1]
 
     @staticmethod

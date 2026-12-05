@@ -1,4 +1,4 @@
-"""Bounded source reads, independent evidence, old services and uncapped catch-up."""
+"""Follower-owned source reads, independent evidence and unchanged whole-unit membership."""
 import scratch_settings
 import copy
 from dataclasses import replace
@@ -95,10 +95,16 @@ class Inventory(unittest.TestCase):
         self.evidence = UniverseEvidence(settings=settings, ledger=lambda: self.seals)
 
     def facade(self, host, *, spawn=lambda work: work()):
-        return ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.scratch.name}]), host,
-                            universe_state=self.evidence, clock=lambda: self.now[0], spawn=spawn)
+        facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.scratch.name}]), host,
+                              universe_state=self.evidence, clock=lambda: self.now[0], spawn=spawn)
+        facade.claude_list.autostart = False
+        self.addCleanup(facade.claude_list.close)
+        return facade
 
     def all_rows(self, facade, view='week', **args):
+        selected = 'Manager' if args.get('role') == 'Manager' else 'live' if args.get('live') else view
+        facade.claude_list.request_view(selected)
+        facade.claude_list.follow()
         rows, cursor = [], None
         while True:
             page = facade.sessions(cursor=cursor, storeRef=facade.store_ref, view=view, **args)
@@ -116,7 +122,8 @@ class Inventory(unittest.TestCase):
         self.assertEqual({r['executionId'] for r in self.all_rows(facade)},
                          {old['execution_id'], host.records[1]['execution_id']})
         lists = [p for m, p in host.calls if m == 'list']
-        self.assertEqual(lists[0], {'summary': True, 'window_days': 7, 'paged': True, 'cursor': None})
+        self.assertEqual(lists[0], {'summary': True, 'role': 'Manager', 'paged': True, 'cursor': None})
+        self.assertTrue(any(p.get('window_days') == 7 for p in lists))
         self.assertTrue(any('ABC123' in p.get('programs', []) for p in lists))
         self.assertTrue(all(not p.get('all') and not ('window_days' in p and ('programs' in p or 'execution_ids' in p)) for p in lists))
 
@@ -171,6 +178,7 @@ class Inventory(unittest.TestCase):
         facade = self.facade(host)
         self.assertEqual({r['executionId'] for r in self.all_rows(facade)}, {host.records[2]['execution_id']})
         host.records[0].update(state='ready', owner='host')
+        self.now[0] += 11  # a host without questions refills on its ten-second cadence
         live = self.all_rows(facade, live=True)
         self.assertIn(host.records[0]['execution_id'], {r['executionId'] for r in live})
         self.assertEqual(len(self.all_rows(facade)), 3)
@@ -195,15 +203,18 @@ class Inventory(unittest.TestCase):
             return real_call(method, **params)
         host.call = paged
         facade = self.facade(host)
-        named = []
-        facade.names = object()
-        facade._attach_names = lambda records: named.append(len(records))
+        class Names:
+            def all(self):
+                return {host.records[0]['native_uuid']: 'Fixture chosen row'}
+        facade.names = Names()
+        facade._attach_names = lambda records: self.fail('raw host pages must not get per-request names')
         rows = self.all_rows(facade, view='all')
         self.assertEqual({r['executionId'] for r in rows}, {r['execution_id'] for r in host.records})
-        self.assertEqual(named, [7], 'list-shaped validation/names happen once, after all host pages')
-        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 4)
+        chosen = next(r for r in rows if r['executionId'] == host.records[0]['execution_id'])
+        self.assertEqual(chosen['title'], 'Fixture chosen row')
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 5)  # Managers, then four all-view pages
 
-    def test_everything_live_old_host_uses_one_original_array_without_cached_detection(self):
+    def test_old_array_and_paged_hosts_are_accepted_on_follower_refills(self):
         host = FakeHost([record(n) for n in range(1, 5)])
         real_call, old = host.call, [True]
         def compatible(method, **params):
@@ -215,10 +226,13 @@ class Inventory(unittest.TestCase):
         host.call = compatible
         facade = self.facade(host)
         self.assertEqual(len(self.all_rows(facade, view='all')), 4)
-        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 1)
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 2)  # Manager and all selections
         old[0] = False
         self.assertEqual(len(self.all_rows(facade, view='all')), 4)
-        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 5)
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 2)
+        self.now[0] += 11
+        self.assertEqual(len(self.all_rows(facade, view='all')), 4)
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 7)
 
     def test_every_host_page_owns_a_fresh_existing_reader_budget(self):
         host = FakeHost([record(n) for n in range(1, 6)])
@@ -228,7 +242,7 @@ class Inventory(unittest.TestCase):
             deadlines.append(deadline)
             return client.call(method, **{**params, 'limit': 2})
         facade._client_call = call
-        with patch('claude_live.time.monotonic', side_effect=[100, 115, 130]):
+        with patch('claude_live.time.monotonic', side_effect=[100, 100.1, 115, 115.1, 130, 130.1]):
             self.assertEqual(len(facade._inventory_call('list', all_records=True, summary=True)), 5)
         self.assertEqual(deadlines, [112, 127, 142])
 
@@ -249,7 +263,7 @@ class Inventory(unittest.TestCase):
                             return {'records': [{'execution_id': 'cc-late'}], 'cursor': None, 'has_more': False}
                         return {'records': [{'execution_id': 'cc-first'}], 'cursor': 'next', 'has_more': True}
                     facade._client_call = call
-                    with patch('claude_live.time.monotonic', side_effect=[100, 115]):
+                    with patch('claude_live.time.monotonic', side_effect=[100, 100.1, 115, 115.1]):
                         rows = facade._inventory_call('list', summary=True, **selection)
                     self.assertEqual(rows[-1]['execution_id'], 'cc-late')
                     self.assertEqual(len(calls), 1 if old else 2)
@@ -273,10 +287,15 @@ class Inventory(unittest.TestCase):
                                  {r['execution_id'] for r in records if r['role'] == 'Manager'})
                 lists = [params for method, params in host.calls if method == 'list']
                 if not ignores_role:
-                    self.assertTrue(lists and all(params.get('role') == 'Manager' for params in lists))
+                    self.assertTrue(lists and lists[0].get('role') == 'Manager')
+                facade = self.facade(host)
+                self.all_rows(facade, role='Manager')
+                filled = len(host.calls)
+                facade.sessions(role='Manager')
+                self.assertEqual(len(host.calls), filled, 'the Manager request reads only its snapshot')
 
-    def test_identical_broad_walks_each_read_the_host_and_each_caller_owns_its_rows(self):
-        # The shared walk is retired ([ap:BQKQDF] 28): four identical requests at once are four host reads.
+    def test_exact_consumers_own_unshared_transport_rows(self):
+        # Exact binding consumers retain their own reads. The public list route never calls this helper.
         host = FakeHost([record(n, days=1, role='Manager') for n in range(1, 4)])
         facade = self.facade(host)
         entered, release, calls = threading.Event(), threading.Event(), []
@@ -288,7 +307,8 @@ class Inventory(unittest.TestCase):
         facade._client_call = call
         answers = []
         def read():
-            answers.append(facade._inventory_call('list', summary=True, role='Manager'))
+            answers.append(facade._inventory_call('list', summary=True,
+                execution_ids=[r['execution_id'] for r in host.records]))
         threads = [threading.Thread(target=read) for _ in range(4)]
         for thread in threads:
             thread.start()
@@ -302,20 +322,20 @@ class Inventory(unittest.TestCase):
         self.assertTrue(all(answer == answers[0] for answer in answers))
         self.assertEqual(len({id(row) for answer in answers for row in answer}), 4 * len(answers[0]))
 
-    def test_every_walk_reads_the_host_and_a_callers_rows_stay_its_own(self):
+    def test_exact_selector_rows_stay_owned_by_their_caller(self):
         host = FakeHost([record(n, days=1) for n in range(1, 4)])
         facade = self.facade(host)
         lists = lambda: sum(method == 'list' for method, _ in host.calls)
-        first = facade._inventory_call('list', summary=True, window_days=14)
+        first = facade._inventory_call('list', summary=True, execution_ids=[r['execution_id'] for r in host.records])
         first[0]['createdAt'] = 'mutated by its caller'
-        again = facade._inventory_call('list', summary=True, window_days=14)
+        again = facade._inventory_call('list', summary=True, execution_ids=[r['execution_id'] for r in host.records])
         self.assertEqual(lists(), 2)
         self.assertNotIn('createdAt', again[0])
         for _ in range(2):
             facade._inventory_call('list', summary=True, execution_ids=[record(1)['execution_id']])
         self.assertEqual(lists(), 4)
 
-    def test_concurrent_failed_walks_each_get_a_reader_error_and_nothing_is_reused(self):
+    def test_failed_exact_reads_propagate_errors_without_a_remembered_failure(self):
         host = FakeHost([record(1, days=1, role='Manager')])
         facade = self.facade(host)
         entered, release, outcomes, failing = threading.Event(), threading.Event(), [], [True]
@@ -328,7 +348,7 @@ class Inventory(unittest.TestCase):
         facade._client_call = call
         def read():
             try:
-                facade._inventory_call('list', summary=True, role='Manager')
+                facade._inventory_call('list', summary=True, execution_ids=[record(1)['execution_id']])
             except ReaderError as error:
                 outcomes.append((error.code, error.status))
         threads = [threading.Thread(target=read) for _ in range(2)]
@@ -341,52 +361,47 @@ class Inventory(unittest.TestCase):
             thread.join(5)
         self.assertEqual(outcomes, [(502, 'read-failure')] * 2)
         failing[0] = False  # the host is back: the next read is its own, never a remembered failure
-        self.assertEqual(len(facade._inventory_call('list', summary=True, role='Manager')), 1)
+        self.assertEqual(len(facade._inventory_call('list', summary=True, execution_ids=[record(1)['execution_id']])), 1)
 
-    def test_idle_fallback_exhausts_window_pages_with_fresh_deadlines(self):
-        facade = self.facade(FakeHost([]))
-        calls = []
-        def call(client, method, *, deadline=None, **params):
-            calls.append((method, deadline, params))
-            return {'records': [record(2 if params.get('cursor') else 1, days=80, core='ABC123')],
-                    'cursor': None if params.get('cursor') else 'next',
-                    'has_more': not bool(params.get('cursor'))}
-        facade._client_call = call
-        with patch('claude_live.time.monotonic', side_effect=[90, 100, 115]):
-            facade._scan_idle(False)
-        self.assertEqual(len(facade.idle_records), 2)
-        self.assertEqual([deadline for _, deadline, _ in calls], [112, 127])
-        for method, _, params in calls:
-            self.assertEqual(method, 'list')
-            self.assertEqual(params['window_days'], 90)
-            self.assertNotIn('all', params)
+    def test_no_idle_fallback_or_legacy_whole_window_walk_remains(self):
+        host = FakeHost([record(1, days=80, core='ABC123')], old=True, advertised=False)
+        facade = self.facade(host)
+        self.assertEqual(self.all_rows(facade), [])
+        self.assertFalse(hasattr(facade, '_scan_idle'))
+        self.assertFalse(hasattr(facade, '_start_idle_scan'))
+        self.assertFalse(any(p.get('window_days') == 90 for m, p in host.calls if m == 'list'))
 
     def test_cursors_bind_view_but_manager_and_live_cursors_do_not(self):
         host = FakeHost([record(n, days=1) for n in range(1, HOST_INVENTORY_PAGE + 6)])  # more than a page
         facade = self.facade(host)
+        self.all_rows(facade)
         first = facade.sessions(storeRef=facade.store_ref, view='week')
         with self.assertRaises(ReaderError) as caught:
             facade.sessions(cursor=first['nextCursor'], storeRef=facade.store_ref, view='month')
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(first['listWindowDays'], 7)
+        self.all_rows(facade, view='month')
         self.assertEqual(facade.sessions(storeRef=facade.store_ref, view='month')['listWindowDays'], 30)
+        self.all_rows(facade, view='all')
         self.assertIsNone(facade.sessions(storeRef=facade.store_ref, view='all')['listWindowDays'])
 
-    def test_old_host_fallback_and_advertised_unknown_method_keep_the_slow_answer(self):
+    def test_missing_or_unknown_activity_keeps_last_good_evidence_without_a_legacy_walk(self):
         for advertised in (False, True):
             with self.subTest(advertised=advertised):
                 host = FakeHost([record(1, days=80, core='ABC123'), record(2, days=20, core='ABC123')],
                                 old=True, advertised=advertised)
                 facade = self.facade(host)
-                self.assertEqual(len(self.all_rows(facade)), 2)
-                self.assertTrue(any(p.get('window_days') == 90 for m, p in host.calls if m == 'list'))
-                self.assertFalse(any(p.get('all') or 'programs' in p for m, p in host.calls if m == 'list'))
+                self.evidence.publish_idle('claude', {'ABC123': int((NOW - 80 * DAY) * 1000)}, int(NOW * 1000))
+                self.assertEqual(self.all_rows(facade), [])  # this old selector cannot fetch the missing program rows
+                self.assertFalse(any(p.get('window_days') == 90 for m, p in host.calls if m == 'list'))
+                self.assertFalse(any(p.get('all') for m, p in host.calls if m == 'list'))
+                self.assertTrue(any('programs' in p for m, p in host.calls if m == 'list'))
 
-    def test_cold_old_host_does_not_show_an_empty_list_until_a_background_job_runs(self):
+    def test_cold_old_host_does_not_start_a_second_idle_worker(self):
         work = []
         facade = self.facade(FakeHost([record(1, days=80, core='ABC123')], old=True, advertised=False), spawn=work.append)
-        self.assertEqual(len(self.all_rows(facade)), 1)
-        self.assertEqual(work, [], 'own initial evidence is ready before the first list; later scans are background')
+        self.assertEqual(self.all_rows(facade), [])
+        self.assertEqual(work, [], 'the single follower owns idle evidence; no legacy idle worker starts')
 
     def test_cold_other_backend_never_blocks_and_inventory_source_read_does_not_hold_send_lock(self):
         host = FakeHost([record(1, days=1)])
@@ -420,6 +435,7 @@ class Inventory(unittest.TestCase):
         facade = self.facade(Client(first))
         self.assertEqual(self.all_rows(facade)[0]['executionId'], first.records[0]['execution_id'])
         facade.client = Client(second)
+        self.now[0] += 11
         self.assertEqual(self.all_rows(facade)[0]['executionId'], second.records[0]['execution_id'])
         self.assertTrue(any(m == 'list' for m, _ in first.calls))
         self.assertTrue(any(m == 'list' for m, _ in second.calls))

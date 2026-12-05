@@ -186,8 +186,10 @@ def test_cursor_pins_snapshot_without_eight_walk_eviction_and_expires_from_last_
     changed['labels']['title'] = 'New version'
     host.put(changed)
     facade.claude_list.follow()
+    facade.claude_list._state('not-answering')
     clock[0] += 119
     page = facade.sessions(storeRef=facade.store_ref, cursor=token)
+    assert page['host']['state'] == 'not-answering'
     clock[0] += 119
     assert facade.sessions(storeRef=facade.store_ref, cursor=token)['sessions'] == page['sessions']
     clock[0] += 121
@@ -389,3 +391,116 @@ def test_failed_row_build_keeps_last_good_and_does_not_block_other_rows(setup):
     facade.claude_list.follow()
     current, _ = full(facade)
     assert all(r['title'] == 'An updated row' for r in current)
+
+
+def test_an_app_membership_failure_is_not_reported_as_a_host_failure(setup):
+    facade, host, clock = setup()
+    _, first = full(facade)
+    clock[0] += 11
+    facade.claude_list.request_view('week')
+    with patch.object(facade.claude_list, '_membership', side_effect=OSError('Fixture pins file failed')):
+        facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert answer['host']['state'] == 'stalled'
+    assert answer['host']['rowsAsOf'] == NOW
+
+
+def test_all_view_sweep_releases_rows_orders_cursors_and_pinned_refs(setup):
+    hidden = row(900, age=200 * 86400)
+    facade, host, clock = setup([row(n) for n in range(250)] + [hidden])
+    store = facade.claude_list
+    store.request_view('all')
+    store.follow()
+    rows, last = full(facade, view='all')
+    outside = next(r for r in rows if r['executionId'] == hidden['execution_id'])
+    assert outside['sessionRef'] in store.pinned_refs
+    assert store.cursors and store.orders
+    clock[0] += 661
+    store.request_view('week')
+    store.follow()
+    assert hidden['execution_id'] not in store.rows
+    assert store.snapshot.rows.get(hidden['execution_id']) is None
+    assert store.snapshot.records.get(hidden['execution_id']) is None
+    assert hidden['execution_id'] not in store.encoded
+    assert not store.cursors
+    assert all(key[0] == store.snapshot.version for key in store.orders)
+    assert outside['sessionRef'] not in store.pinned_refs
+
+
+def test_manager_fill_publishes_before_the_week_and_refills_serve_the_old_snapshot(setup):
+    existing, host, clock = setup()
+    entered, release = threading.Event(), threading.Event()
+    real = host.call
+
+    def blocked(method, **params):
+        if method == 'list' and 'window_days' in params:
+            entered.set()
+            release.wait(5)
+        return real(method, **params)
+
+    host.call = blocked
+    facade = ClaudeFacade(ClaudeReader([]), host, universe_state=existing.universe, clock=lambda: clock[0])
+    try:
+        started = time.perf_counter()
+        manager = facade.sessions(role='Manager')
+        assert time.perf_counter() - started < 0.2
+        assert manager['sessions'] and manager['host']['state'] == 'filling'
+        assert entered.wait(1)
+        release.set()
+        week = facade.sessions(storeRef=facade.store_ref)
+        assert week['sessions']
+        _, first = full(facade)
+        before = full(facade)[0]
+        entered.clear()
+        release.clear()
+        host.process += 1
+        clock[0] += 11
+        thread = threading.Thread(target=facade.claude_list.follow)
+        thread.start()
+        assert entered.wait(2)
+        started = time.perf_counter()
+        answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+        assert time.perf_counter() - started < 0.1
+        assert answer['delta'] is True and answer['host']['state'] == 'filling'
+        assert full(facade)[0] == before
+        release.set()
+        thread.join(2)
+        answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+        assert answer['delta'] is True and answer['removed'] == []
+        assert answer['version'].split('.')[0] == first['version'].split('.')[0]
+    finally:
+        release.set()
+        facade.claude_list.close()
+        facade.claude_list.thread.join(2)
+
+
+def test_opencode_activity_inside_one_window_does_not_recompute_week_membership(setup):
+    facade, host, clock = setup()
+    import universe
+    facade.universe.publish('opencode', [{'key': 'opencode:ses_fixture', 'last_at': (NOW - 60) * 1000}])
+    facade.claude_list.follow()
+    with patch.object(universe, 'universe', wraps=universe.universe) as project:
+        facade.universe.publish('opencode', [{'key': 'opencode:ses_fixture', 'last_at': (NOW - 30) * 1000}])
+        facade.claude_list.follow()
+        project.assert_not_called()
+
+
+def test_cursors_of_different_views_pin_all_their_row_refs_during_lru_pressure(setup):
+    with patch('claude_live.HANDLE_LIMIT', 5):
+        facade, host, clock = setup([row(n, manager=n < 201) for n in range(402)])
+        manager = facade.sessions(storeRef=facade.store_ref, role='Manager')
+        week = facade.sessions(storeRef=facade.store_ref)
+        assert manager['nextCursor'] and week['nextCursor']
+        old_snapshot = facade.claude_list.snapshot
+        removed_refs = []
+        for record in host.rows.values():
+            if record['role'] != 'Manager':
+                removed_refs.append(old_snapshot.rows.get(record['execution_id'])['sessionRef'])
+                record.update(first_launched_at=NOW - 201 * 86400, last_activity_at=NOW - 200 * 86400)
+                host.put(record)
+        clock[0] += 61
+        facade.claude_list.request_view('week')
+        facade.claude_list.follow()
+        assert all(facade._has_live(ref) for ref in removed_refs)
+        tail = facade.sessions(storeRef=facade.store_ref, cursor=week['nextCursor'])
+        assert any(r['role'] != 'Manager' for r in tail['sessions'])

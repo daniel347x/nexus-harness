@@ -155,6 +155,8 @@ class GapCase(unittest.TestCase):
         self.path = Path(self.temp.name) / 'host.sock'
         self.reader = live.ClaudeFacade(ClaudeReader([]), live.PaneHostClient(self.path),
                                         command_client=live.PaneManagerClient(self.path))
+        self.reader.claude_list.autostart = False
+        self.addCleanup(self.reader.claude_list.close)
         self.target = self.reader._ref('target', (EX, 1))
         self.hosts = []
 
@@ -330,7 +332,7 @@ class PossibleSend(GapCase):
         with self.assertRaises(ReaderError) as caught:
             self.send()
         self.assertEqual(caught.exception.code, 502)
-        self.assertIn('native execution untouched', str(caught.exception))
+        self.assertIn('the App did not answer in 12 s', str(caught.exception))
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(host.count('send'), 1)
 
@@ -365,20 +367,37 @@ class ReaderUnavailableCases(GapCase):
 
     def test_inventory_reads_answer_unavailable_then_rows_never_an_empty_list(self):
         page = {'records': [ROW], 'cursor': None, 'has_more': False}
-        reads = {'live list (shared walk)': lambda: self.reader.sessions(live=True)['sessions'],
-                 'Manager list (shared walk)': lambda: self.reader.sessions(role='Manager')['sessions'],
-                 'one session by id': lambda: self.reader._inventory_call('list', execution_ids=[EX], summary=True)}
-        for name, read in reads.items():
-            with self.subTest(read=name):
+        for mode in ('live', 'Manager'):
+            with self.subTest(read=mode):
                 host = self.host(unavailable=['list'], answers={'list': lambda params: page})
-                with patch.object(live.PaneHostClient, 'wait_for_host', side_effect=AssertionError('observer waited')):
-                    with self.assertRaises(ReaderError) as caught:
-                        read()
-                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'read-failure'))
-                rows = read()  # the browser's own next poll
-                self.assertEqual([r.get('executionId') or r.get('execution_id') for r in rows], [EX])
-                self.assertEqual(host.count('list'), 2)
-                host.stop()
+                reader = live.ClaudeFacade(ClaudeReader([]), live.PaneHostClient(self.path))
+                reader.claude_list.autostart = False
+                try:
+                    reader.claude_list.request_view(mode)
+                    with patch.object(live.PaneHostClient, 'wait_for_host', side_effect=AssertionError('observer waited')):
+                        reader.claude_list.follow()
+                        with self.assertRaises(ReaderError) as caught:
+                            reader.sessions(**({'live': True} if mode == 'live' else {'role': 'Manager'}))
+                    self.assertEqual((caught.exception.code, caught.exception.status), (502, 'read-failure'))
+                    reader.claude_list.follow()
+                    read = lambda: reader.sessions(**({'live': True} if mode == 'live' else {'role': 'Manager'}))['sessions']
+                    self.assertEqual([r['executionId'] for r in read()], [EX])
+                    self.assertEqual(host.count('list'), 3)  # failed Manager fill, then Manager and week
+                    read()
+                    self.assertEqual(host.count('list'), 3, 'requests never start another host read')
+                finally:
+                    reader.claude_list.close()
+                    host.stop()
+
+    def test_exact_non_list_consumers_keep_their_own_bounded_reader_gap(self):
+        page = {'records': [ROW], 'cursor': None, 'has_more': False}
+        host = self.host(unavailable=['list'], answers={'list': lambda params: page})
+        with self.assertRaises(ReaderError) as caught:
+            self.reader._inventory_call('list', execution_ids=[EX], summary=True)
+        self.assertEqual((caught.exception.code, caught.exception.status), (502, 'read-failure'))
+        rows = self.reader._inventory_call('list', execution_ids=[EX], summary=True)
+        self.assertEqual([r['execution_id'] for r in rows], [EX])
+        self.assertEqual(host.count('list'), 2)
 
     def test_required_send_and_control_wait_it_out_and_act_once_with_their_ids(self):
         for refused in ('state', 'receipt'):
@@ -430,48 +449,39 @@ SUCCESSOR = {'execution_id': 'cc-' + OTHER, 'native_uuid': OTHER, 'role': 'Manag
 
 
 class SuccessorCannotSay(GapCase):
-    """[ap:BQKQDF] 116(a): an ended Manager's successor from a host that answers (its health does) but whose Manager
-    list ran past its deadline or met ReaderUnavailable reads "cannot say", in the 409 exit text and as targetInfo's
-    successorUnknown, never "No live Manager"; no host and a list that answered keep today's words, key and calls."""
+    """The Manager snapshot stays known through every host state; only its first fill cannot say [ap:XQDG8S]."""
 
-    CANNOT = ('The Claude host did not answer its Manager list in time (the list may still be building, or the host '
-              'is slow), so the live Manager cannot be named yet; the list refreshes automatically.')
+    CANNOT = ('The App is still reading its Manager list, so the live Manager cannot be named yet; '
+              'the list refreshes automatically.')
     NONE = 'No live Manager in this workspace is ready yet; the list refreshes automatically.'
 
-    def test_a_slow_manager_list_reads_cannot_say_never_no_live_manager(self):
+    def test_successor_metadata_uses_the_last_good_manager_snapshot_without_host_list_reads(self):
         def page(*rows):
             return lambda params: {'records': [dict(row) for row in rows], 'cursor': None, 'has_more': False}
-        real = live.PaneHostClient.call
-
-        def failing(list_error, health_error=None):  # what the transport raises, the host itself never asked
-            def call(client, method, **params):
-                if method == 'list':
-                    raise list_error
-                if method == 'health' and health_error is not None:
-                    raise health_error
-                return real(client, method, **params)
-            return call
-        deadline, gone = TimeoutError('host reader deadline'), HostNotSent(FileNotFoundError(2, 'No such file'))
         named = 'The live Manager is Manager-Session-9.'
-        cases = {  # name: (scratch host fields, transport, words, successor named, host's (list, health) reads)
-            'the list past its deadline': ({}, failing(deadline), self.CANNOT, False, (0, 2)),
-            'the Reader refuses the list': ({'unavailable': ['list', 'list']}, real, self.CANNOT, False, (2, 2)),
-            'no host for the list': ({}, failing(gone, gone), self.NONE, False, (0, 0)),
-            'a frozen host: its health silent too': ({}, failing(deadline, deadline), self.NONE, False, (0, 0)),
-            'healthy, a live Manager': ({}, real, named, True, (2, 0)),
-            'healthy, none ready': ({'answers': {'list': page(ENDED)}}, real, self.NONE, False, (2, 0)),
-        }
-        for name, (fields, transport, words, has_successor, reads) in cases.items():
+        cases = [('before first fill', None, False, self.CANNOT, False),
+                 ('filled with none ready', 'ok', False, self.NONE, False)]
+        cases += [(state, state, True, named, True) for state in ('ok', 'not-answering', 'filling', 'stalled')]
+        for name, state, include_successor, words, has_successor in cases:
             with self.subTest(case=name):
-                host = self.host(record=dict(ENDED), **{'answers': {'list': page(ENDED, SUCCESSOR)}, **fields})
-                archive = self.reader._ref('archive', (EX, 1))
+                host = self.host(record=dict(ENDED), answers={'list': page(
+                    ENDED, *([SUCCESSOR] if include_successor else []))})
+                reader = live.ClaudeFacade(ClaudeReader([]), live.PaneHostClient(self.path),
+                                          command_client=live.PaneManagerClient(self.path))
+                reader.claude_list.autostart = False
+                archive = reader._ref('archive', (EX, 1))
                 try:
-                    with patch.object(live.PaneHostClient, 'call', transport):
-                        info = self.reader.target_authority(targetRef=archive)['targetInfo']
-                        with self.assertRaises(ReaderError) as caught:  # Send to the ended Manager: the 409 exit text
-                            self.reader.manager_operation('send', archive, EX, 1, messageUuid=MID, original='hello',
-                                                          submitted='hello')
+                    if state is not None:
+                        reader.claude_list.follow()
+                        reader.claude_list._state(state)
+                    reads = (host.count('list'), host.count('health'))
+                    info = reader.target_authority(targetRef=archive)['targetInfo']
+                    with self.assertRaises(ReaderError) as caught:
+                        reader.manager_operation('send', archive, EX, 1, messageUuid=MID, original='hello',
+                                                 submitted='hello')
+                    self.assertEqual((host.count('list'), host.count('health')), reads)
                 finally:
+                    reader.claude_list.close()
                     host.stop()
                 self.assertEqual((caught.exception.code, caught.exception.status), (409, 'exit'))
                 message = str(caught.exception)
@@ -484,7 +494,6 @@ class SuccessorCannotSay(GapCase):
                 self.assertEqual(info['successor'] is not None, has_successor)
                 if has_successor:
                     self.assertEqual(info['successor']['executionId'], 'cc-' + OTHER)
-                self.assertEqual((host.count('list'), host.count('health')), reads)
                 self.assertEqual(host.count('send', 'steer'), 0)
 
 
