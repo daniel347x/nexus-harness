@@ -202,6 +202,36 @@ def phase(record, delivery):
     return 'unknown'
 
 
+def terminal_error(value, category='runtime'):
+    """Read new error objects and legacy strings; legacy text never proves interruption."""
+    if not value:
+        return None
+    categories = ('provider', 'protocol', 'runtime', 'delivery', 'interrupted', 'unknown')
+    if isinstance(value, dict):
+        category = value.get('category', category)
+        message = value.get('message')
+        message = message if isinstance(message, str) else canonical(value)
+    else:
+        message = value if isinstance(value, str) else canonical(value)
+    return {'category': category if category in categories else 'unknown', 'message': message}
+
+
+def work_status(record, report):
+    """Shared state/card projection; phase remains the sole lifecycle oracle."""
+    error = terminal_error(record.get('terminal_error'))
+    status = phase(record, report)
+    reasons = [reason for reason in (
+        error['message'] if error else None, record.get('protocol_unknown_reason'),
+        record.get('ownership_reason'), (record.get('native_model_mismatch') or {}).get('reason')) if reason]
+    if record.get('owner') == 'gone' and status == 'attention':
+        reasons.append(GONE_UNSETTLED_REASON)
+    reasons.extend(row['reason'] for row in report['results'] if row.get('required') and
+                   row['state'] in ('incomplete', 'unknown', 'compacted'))
+    return {'phase': status, 'terminal_error': error, 'reasons': reasons,
+            'ready': bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
+                          record.get('owner') == 'owned' and record.get('durability') == 'verified' and not error)}
+
+
 # @beacon[
 #   id=opc@agy_owner_evidence,
 #   slice_labels=opc-claude-seats,
@@ -215,7 +245,7 @@ def owner_evidence(record):
     evidence = {'process_witness': copy.deepcopy(expected), 'generation': record['generation'],
                 'run_dir': record.get('run_dir'), 'checked_at': time.time(),
                 'process_checked': False, 'process_absent': False, 'lock_held': None}
-    if expected:
+    if isinstance(expected, dict) and expected.get('pid') == record.get('pid'):
         try:
             evidence['observed_process'] = witness(record.get('pid'))
         except OSError:
@@ -306,7 +336,7 @@ def build_launch(record, binding):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one official ACP writer on channels or legacy pipes; atomically project frames and offsets, reconcile late replies without replay, and retain process and lock evidence after exit without rewriting historical own-turn facts.,
+#   comment=Own one ACP writer on channels or legacy pipes; commit frames, offsets and structured terminal errors, reconcile late replies without replay, and retain process and lock evidence after exit without rewriting historical turn facts.,
 # ]
 class Native:
     """One ACP writer and independent raw drains under the existing Host owner."""
@@ -339,6 +369,8 @@ class Native:
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
     def save(self):
+        if self.record.get('terminal_error'):
+            self.record['terminal_error'] = terminal_error(self.record['terminal_error'])
         self.store.agy_put('execution', self.sid, self.record)
         self.host.changed.set()
         self.changed.set()
@@ -435,7 +467,8 @@ class Native:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self.record.update(state='setup failed', terminal_error=type(error).__name__ + ': ' + str(error))
+            self.record.update(state='setup failed', terminal_error=terminal_error(
+                type(error).__name__ + ': ' + str(error)))
             self.save()
         finally:
             self.ready.set()
@@ -844,7 +877,9 @@ class Native:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self.record.update(active_response=None, terminal_error=type(error).__name__ + ': ' + str(error))
+            self.record['active_response'] = None
+            if not self.record.get('terminal_error'):
+                self.record['terminal_error'] = terminal_error(type(error).__name__ + ': ' + str(error))
         self.save()
 
     def prompt_response(self, identity, frame, cursor):
@@ -863,7 +898,14 @@ class Native:
         positive = isinstance(result, dict) and result.get('stopReason') == 'end_turn'
         self.record.update(active_response=None, final_response=result if positive else None)
         if not positive:
-            self.record['terminal_error'] = 'native prompt ended without a positive final response: ' + canonical(frame)
+            category = 'runtime'
+            if 'error' in frame:
+                error = frame['error']
+                category = error.get('category', 'protocol') if isinstance(error, dict) else 'protocol'
+            if isinstance(result, dict) and result.get('stopReason') == 'cancelled':
+                category = 'interrupted'
+            self.record['terminal_error'] = terminal_error(
+                'native prompt ended without a positive final response: ' + canonical(frame), category)
         if self.last_hook_reference:
             source = self.transcript.observe(self.last_hook_reference)
             self.delivery.reconcile(self.transcript.rows(), source)
@@ -896,7 +938,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same ACP owner through exact process and recorded live descriptor identities; retain checked process and lock evidence for gone records and preserve committed offsets and provenance without a new frontend or replay.,
+#   comment=Launch and reattach the same ACP owner with checked process and channel identities; serve indexed stored-only native cards and accepted inputs beside existing explicit observation paths, without feed reconciliation or another lifecycle oracle.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -940,7 +982,9 @@ class Runtime:
         continuity = {key: [*getattr(self.host, 'warm', {}).get(key, []), *ids]
                       for key, ids in self.warm.items()}
         return {'antigravity': 1, 'antigravity_interface': 1,
-                'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context'],
+                'antigravity_feed': 1,
+                'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
+                                          'changes', 'select', 'inputs'],
                 'antigravity_native_lifecycle': 'fresh only; public resume, load and fork are not implemented',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -1022,29 +1066,103 @@ class Runtime:
         answer = copy.deepcopy(record)
         answer.pop('system_prompt', None)
         answer['delivery'] = delivery.report()
-        answer['phase'] = phase(record, answer['delivery'])
-        answer['ready'] = bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
-                               record.get('owner') == 'owned' and record.get('durability') == 'verified' and
-                               not record.get('terminal_error'))
+        projected = work_status(record, answer['delivery'])
+        # terminal_error's accepted additive correction is the only new state field shape.
+        answer.update({key: value for key, value in projected.items()
+                       if key != 'terminal_error' or 'terminal_error' in record})
         answer['pending_message_uuids'] = list(record.get('pending_inputs') or [])
-        answer['reasons'] = [reason for reason in (
-            record.get('terminal_error'), record.get('protocol_unknown_reason'), record.get('ownership_reason'),
-            (record.get('native_model_mismatch') or {}).get('reason'))
-            if reason]
-        if record.get('owner') == 'gone' and answer['phase'] == 'attention':
-            answer['reasons'].append(GONE_UNSETTLED_REASON)
-        answer['reasons'].extend(r['reason'] for r in answer['delivery']['results'] if
-                                  r.get('required') and r['state'] in ('incomplete', 'unknown', 'compacted'))
         answer['context'] = context_report(self.store, record, delivery)
         answer['work'] = {key: record.get(key) for key in (
             'own_turn', 'tasks', 'wake_pending', 'fully_idle', 'active_response', 'owner', 'terminal_error')}
         answer['work']['pending_message_uuids'] = answer['pending_message_uuids']
+        answer['work']['terminal_error'] = projected['terminal_error']
         answer['usage'] = {key: answer['context'].get(key) for key in (
             'input_tokens', 'cache_read_tokens', 'output_tokens', 'invocation', 'as_of', 'age_seconds')}
         answer['usage'].update(scope='one previous completed native invocation; not a sum or bill',
                                qualified=answer['context']['ok'],
                                native_prompt_aggregate=record.get('native_prompt_usage'))
         return answer
+
+    # @beacon[
+    #   id=opc@agy_card,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Build an AgyCard from the stored execution and Delivery.report only, including native version and record last-write freshness; call the shared phase and exact socket_occupied projection without context work, transcript access or reconciliation, even for live owners.,
+    # ]
+    def card(self, record, version, updated_at):
+        """The compact stored projection, never state()'s observation or context path."""
+        from oc_agy import socket_occupied
+        report = Delivery(self.store, record).report()
+        status = work_status(record, report)
+        tasks = record.get('tasks') or {}
+        items = tasks.get('items')
+        created = record.get('first_launched_at')
+        moments = [value for value in (created, record.get('last_input_at'), updated_at)
+                   if type(value) in (int, float)]
+        keys = ('execution_id', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
+                'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
+                'state', 'own_turn', 'fully_idle', 'wake_pending')
+        return {**{key: record.get(key) for key in keys}, **status,
+                'id': record['execution_id'], 'backend': 'antigravity', 'version': version,
+                'agy_version': version, 'updated_at': updated_at, 'created': created,
+                'recency': max(moments) if moments else None,
+                'labels': copy.deepcopy(record.get('labels') or {}), 'archived': False,
+                'occupied': socket_occupied(record), 'busy': status['phase'] in ('starting', 'running'),
+                'tasks': {'coverage': tasks.get('coverage', 'unknown'),
+                          'count': len(items) if isinstance(items, list) else None},
+                'pending_inputs': list(record.get('pending_inputs') or []),
+                'delivery': {**{key: report[key] for key in (
+                    'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
+                    'incomplete_count': len(report['incomplete_result_ids'])}}
+
+    # @beacon[
+    #   id=opc@agy_changes,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Project one indexed native change page into stored AgyCards while preserving the store identity and complete-through version; no context computation, transcript access or lifecycle mutation.,
+    # ]
+    def changes(self, since=0, limit=200):
+        """One indexed changed-card page, complete through its returned version."""
+        answer = self.store.agy_changes(since, limit)
+        answer['rows'] = [self.card(**entry) for entry in answer['rows']]
+        return answer
+
+    # @beacon[
+    #   id=opc@agy_select,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Project all native executions selected by exact program parent or execution identity and Catalog-normalized socket; stored cards retain freshness and no implicit age window or row cap is added.,
+    # ]
+    def select(self, by, value):
+        """Every exact selected execution; no age window or implicit enumeration cap."""
+        return {'store': self.store.identity,
+                'rows': [self.card(**entry) for entry in self.store.agy_select(by, value)]}
+
+    # @beacon[
+    #   id=opc@agy_inputs,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read stored native input receipts in accepted time and message UUID order, strictly after seen through newest; missing or reversed boundaries return incomplete rather than fabricate a complete input interval. Never reconcile receipts or expose input text.,
+    # ]
+    def inputs(self, execution_id, seen=None, newest=None):
+        """Stored accepted order; absent interval boundaries are explicitly incomplete."""
+        sid = host_id(execution_id)
+        if self.store.agy_get('execution', sid) is None:
+            return {'complete': False, 'inputs': []}
+        receipts = sorted(self.store.agy_records('receipt', sid),
+                          key=lambda row: (row.get('accepted_at', 0), row['message_uuid']))
+        positions = {row['message_uuid']: index for index, row in enumerate(receipts)}
+        if (seen is not None and seen not in positions) or (newest is not None and newest not in positions):
+            return {'complete': False, 'inputs': []}
+        after = positions[seen] + 1 if seen is not None else 0
+        through = positions[newest] + 1 if newest is not None else len(receipts)
+        if through < after:
+            return {'complete': False, 'inputs': []}
+        return {'complete': True, 'inputs': [
+            {'id': row['message_uuid'], 'generation': row.get('generation'), 'accepted_at': row.get('accepted_at'),
+             'status': row.get('status'), 'consumed': bool(row.get('consumed')), 'completed': bool(row.get('completed')),
+             'stamp': copy.deepcopy(row.get('stamp')), 'read': bool(row.get('consumed'))}
+            for row in receipts[after:through]]}
 
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
                      program, socket, parent, labels, context_target=None):
@@ -1198,8 +1316,12 @@ class Runtime:
                         session.record.pop('protocol_unknown_reason')
                         session.record['hook_coverage'].pop('missing', None)
                         session.record['hook_coverage']['state'] = 'observed'
-                    if payload.get('terminationReason') == 'ERROR' or payload.get('error'):
-                        session.record['terminal_error'] = payload.get('error') or payload.get('terminationReason')
+                    interrupted = payload.get('terminationReason') in (
+                        'INTERRUPTED', 'CANCELLED', 'CANCELED', 'USER_CANCELLED', 'USER_CANCELED')
+                    if interrupted or payload.get('terminationReason') == 'ERROR' or payload.get('error'):
+                        session.record['terminal_error'] = terminal_error(
+                            payload.get('error') or payload.get('terminationReason'),
+                            'interrupted' if interrupted else 'runtime')
                     self.missing_hooks(session, cursor)
             except (OSError, ValueError, ImportError) as error:
                 hook.update(state='incomplete', reason=type(error).__name__ + ': ' + str(error))
@@ -1263,6 +1385,8 @@ class Runtime:
             return await self.launch(**params)
         if operation == 'state':
             return self.state(**params)
+        if operation in ('changes', 'select', 'inputs'):
+            return getattr(self, operation)(**params)
         if operation == 'list':
             selected = params.get('execution_ids')
             socket = params.get('socket')

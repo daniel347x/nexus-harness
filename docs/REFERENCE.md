@@ -1155,6 +1155,12 @@ long history. Delivery proof/residency qualifications remain visible; a pointer 
 Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
 they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
 qualification remain the integration owner's, not a side effect of a seat command.
+After `health.antigravity_feed: 1`, host consumers can read stored native `changes`, `select` and `inputs`
+through the same `antigravity` method, including while stopping. Cards expose their native version and
+stored last-write time; feed reads never observe transcripts or compute context. Gone owners report
+settled done or unsettled attention, never historical running; socket release still requires stored
+positive process absence and an unheld owner lock. Wire shapes and freshness semantics:
+`docs/claude-headless-host.md`, *Seats through the oc_* scripts*.
 Use a fresh socket each time and keep one large Workflowy read pending at a time. Its private bound context tool
 reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
 concern at 95% (about 473,388), separately from the reported 1,048,576 native window. These are advice, not refusals.
