@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage-event ownership uses the current snapshot rather than an older queued claim; explicit take-back loads current words even before a foreign event arrives. Reply metadata writer destination and desktop admission keep their existing owners. Failure presentation never gates words. The bounded trace records whitelisted destination identities including ACK. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -279,7 +279,9 @@
           catch (_) { /* Unavailable storage does not become a new ownership gate. */ }
         }
         if (state.owner) return dispatch({ type: 'takeBack' });
-        epoch++; audio.clear(); claimed = false; state = freeze({ ...load(), owner: false });
+        const open = state.stack, latest = load();
+        epoch++; audio.clear(); claimed = false;
+        state = freeze({ ...latest, owner: false, stack: open.filter(box => latest.boxes[box]) });
         return dispatch({ type: 'takeBack' });
       },
       status: pill => core.status(state, pill),

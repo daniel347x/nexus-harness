@@ -74,6 +74,13 @@
     if (list.length) { show(ctx, box, list[list.length - 1]); return s.shown[box]; }
     return showFresh(ctx, box);
   }
+  function ensureInstruction(ctx, box) {
+    const s = ctx.s;
+    if (s.boxes[box].kind !== 'reply' || s.order[box].some(id => s.pills[id].role === 'instruction')) return;
+    const current = s.pills[s.shown[box]];
+    const source = current.text || current.work.length || current.role || current.sendId || current.meta?.summary ? newPill(ctx, box) : current.id;
+    s.pills[source].role = 'instruction';
+  }
   // An ordinary note writer keeps its one shown pill. Cuts queue behind that
   // writer; a through writer closes at admission and follows the usual fresh rule.
   const noteWriting = (s, p) => s.boxes[p.box].kind === 'note' && p.work.some(j => j.kind === 'write' && !j.through);
@@ -272,7 +279,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus shows an empty instruction without overwriting older source; a running writer still advances to separate meanwhile words. Note writing queues dictated cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their existing owners. No automatic reload work or alternate words store.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. No automatic reload work or alternate words store.,
   // ]
   function reduce(state, e, { sendId, sendBlocked = false } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;
@@ -399,11 +406,7 @@
         // A background save/start or Reply writer does not stop later words on reopen.
         const replyWriter = b.kind === 'reply' && s.pills[pid].role === 'instruction' && s.pills[pid].work.some(j => j.kind === 'write');
         if ((!KINDS[b.kind].multi || replyWriter) && FROZEN.has(s.pills[pid].phase) && !noteWriting(s, s.pills[pid])) showFresh(ctx, id);
-        if (b.kind === 'reply' && !s.order[id].some(x => s.pills[x].role === 'instruction')) {
-          const current = s.pills[s.shown[id]];
-          const source = current.text || current.work.length || current.role || current.sendId || current.meta?.summary ? newPill(ctx, id) : current.id;
-          s.pills[source].role = 'instruction';
-        }
+        ensureInstruction(ctx, id);
         break;
       }
       case 'closeBox': {
@@ -616,7 +619,9 @@
         s.owner = false; r.mode = 'off'; r.heard = ''; r.audio = false; r.starting = false; break;
       case 'takeBack':
         if (s.owner) return no('This tab already owns the pills.');
-        s.owner = true; break;
+        s.owner = true;
+        for (const box of s.stack) { ensureShown(ctx, box); ensureInstruction(ctx, box); }
+        break;
       default: return no('Unknown action ' + e.type + '.');
     }
     // R11 also runs after asynchronous work: a silent cut can leave an empty pill

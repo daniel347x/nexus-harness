@@ -60,3 +60,44 @@ test('a delayed old storage event does not revoke a later explicit take-back or 
   assert.equal(a.c.state().pills[id].text, 'Still the current owner.');
   assert.equal(JSON.parse(env.data.get(KEY)).snapshot.pills.find(p => p.id === id).text, 'Still the current owner.');
 });
+
+test('the real Reply take-back control keeps its open view and shows the current owner words without another opener', () => {
+  const {page} = require('./dictation-scopes-fixture.cjs'), storage = new Map();
+  const key = 'item:claude:sess1@take-back-view', box = 'reply:' + key;
+  const a = page({storage}), ca = a.ctx.opcComposer.get();
+  a.ctx.opcReply.open({star: {key}, text: 'Earlier turn.'});
+  a.q('textarea').value = 'Old owner words.'; a.q('textarea').fire('input');
+  const id = ca.state().shown[box];
+  const b = page({storage}), cb = b.ctx.opcComposer.get();
+  b.ctx.opcReply.open({star: {key}, text: 'Earlier turn.'});
+  b.q('textarea').value = 'Current owner exact words.'; b.q('textarea').fire('input');
+  ca.type(id, 'Stale input cannot win.');
+  assert.equal(ca.state().owner, false);
+  a.q('.opc-composer-take-back').click();
+  assert.equal(a.ctx.opcReply.isOpen(), true);
+  assert.equal(ca.state().stack.at(-1), box);
+  assert.equal(a.q('textarea').value, 'Current owner exact words.');
+  assert.equal(a.q('textarea').readOnly, false);
+  assert.equal(cb.type(id, 'Former owner late write.').refused.includes('another tab'), true);
+  assert.equal(a.q('textarea').value, 'Current owner exact words.');
+});
+
+test('take-back of an open box whose last pill was deleted supplies an empty view without restoring the bin', () => {
+  const env = environment(), a = env.tab('a'), box = 'reply:deleted';
+  a.c.openBox(box, 'reply'); const id = a.c.state().shown[box];
+  a.c.type(id, 'Words deliberately deleted.');
+  const b = env.tab('b'); b.c.openBox(box, 'reply');
+  b.c.dispatch({type: 'delete', pill: id, confirmed: true}); b.c.closeBox(box);
+  env.flush(); a.c.takeBack();
+  const s = a.c.state(), shown = s.pills[s.shown[box]];
+  assert.equal(s.stack.at(-1), box);
+  assert.ok(shown);
+  assert.notEqual(shown.id, id);
+  assert.equal(shown.text, '');
+  assert.equal(shown.role, 'instruction');
+  assert.equal(s.bin, id);
+  assert.equal(s.pills[id].text, 'Words deliberately deleted.');
+  assert.equal(s.order[box].includes(id), false);
+  assert.equal(s.sendingNow, null);
+  assert.deepEqual(shown.work, []);
+});
