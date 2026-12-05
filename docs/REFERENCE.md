@@ -1142,14 +1142,21 @@ Scripts and Workflowy instructions apply immediately; edited agent prompts activ
 
 Fresh Neon workers use the same commands: `oc.sh seat quick --agent quick-neon-xhigh --socket "[ap:JOB]"
 --program "[ap:PROG]" --no-wait`, then `seat wait agy-UUID`, `seat info agy-UUID`, `seat socket "[ap:JOB]"`
-or `seat wait --socket "[ap:JOB]"`. The host-only alias is in `config/native-quick-workers.json`, not CAST or
-an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
+or `seat wait --socket "[ap:JOB]"`. CAST lists the host-only alias, whose machine registry is
+`config/native-quick-workers.json`, not an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
 conversation id is separate. Native setup, durable first-input admission and native consumption are separate facts.
 Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
 Info and wait retain delivery state, source/call identities and proof/residency qualifications; a pointer is not
 delivery. Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
 they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
 qualification remain the integration owner's, not a side effect of a seat command.
+Use a fresh socket each time and keep one large Workflowy read pending at a time. Its private bound context tool
+reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
+concern at 95% (473,387), separately from the reported 1,048,576 native window. These are advice, not refusals.
+The native runtime can compact to a summary; the 100% compaction override has no verified effective readback.
+`oc.sh quick --route fresh --worker quick-neon-xhigh` also admits the alias; its Conductor still uses an existing
+Claude or OpenCode route. Native callers retain their own worker/helper identity in outgoing asks and steers,
+including when their host record is unreadable; they never become Dan's terminal or a Manager.
 
 A top-level session (every seat, quick worker, helper, fork and Conductor) never notifies whoever started it; only
 a background wait the caller started itself wakes it. So every script that leaves a session running prints one line
@@ -2042,7 +2049,7 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 ## The wall-clock optimizer: `oc.sh optimizer`
 
-A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh, by room) that a
+A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1, Opus 5.5 or Neon at xhigh, by room) that a
 program's Conductor starts every two to six hours to find any way the program could finish sooner; it rewrites the
 program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority
 [ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
@@ -2154,6 +2161,11 @@ program closes the other DeepSeek families. A known closure still binds that mod
 creation and keep their model for forks. Non-DeepSeek requests and company-facing choices stay unchanged unless
 closed. One `🎛️` line names the choice and why; unreadable posture starts as asked with one warning while known
 closures still bind. Only a ladder with no open rung stops it. A worker's start is never retargeted.
+The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
+Compiled routes carry `launch: quick`; dispatch, manifest bases, native forks and Conductor launches cannot use it.
+Posture shows its `neon` family as unmetered: quota is unknown, not cold, free or unlimited, and Dan switches native
+accounts by hand. It remains selectable when the measured Claude and GPT families are short, subject to the
+ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias.
 Separately, Kimi Code launches and idle-seat resumes refuse at four
 open seats (exit 10, no override), naming each counted program, role and session plus the same-level Sol fallback.
 Open means active, retrying, pending input or waiting on an own background shell, or an idle Conductor on a

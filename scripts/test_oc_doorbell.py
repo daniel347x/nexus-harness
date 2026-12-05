@@ -77,6 +77,15 @@ def test_the_nearest_runtime_is_read_from_the_process_ancestry():
     assert D.nearest_runtime({"CLAUDE_PID": "1"}) in (None, "opencode")     # an unrelated pid is never matched
 
 
+def test_native_ancestry_and_wake_wording_use_the_actual_runtime(monkeypatch):
+    import oc_doorbells
+    monkeypatch.setattr(D, "_parent", lambda _pid: 42)
+    monkeypatch.setattr(D, "_comm", lambda _pid: "agy")
+    assert D.nearest_runtime({}, pid=99) == "antigravity"
+    assert oc_doorbells.calling_runtime({"AGY_CONTEXT_EXECUTION_ID": "agy-example"}) == "antigravity"
+    assert "run_command" in D.background_how("antigravity")
+
+
 # ------------------------------------------------------------------------------------ the registry
 
 def test_a_newer_manager_closes_an_earlier_managers_waiter(sleeper):

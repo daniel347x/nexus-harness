@@ -68,12 +68,11 @@ def call_families() -> dict[str, str]:
 
 
 def seat_model(seat: str, agents: Path = AGENTS) -> str | None:
-    """`provider/model#level` from a seat's agent file: the cast agent, else its quick twin (`quick-‹seat›`)."""
+    """A file-backed seat or its quick twin, including a registered host-only quick alias."""
     for name in (seat, f"quick-{seat}"):
-        f = agents / f"{name}.md"
-        if f.exists():
-            m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-            return m.group(1) if m else None
+        model = model_of_agent(name, agents)
+        if model:
+            return model
     return None
 
 
@@ -128,11 +127,15 @@ def read_ladders() -> tuple[dict | None, str]:
 def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
               short_family: str, agents: Path = AGENTS) -> tuple[str, str] | None:
     """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family and not hot or
-    wall. Quick Conductors never suggest Kimi: its four seats are kept for full programs. A seat with no agent file
-    or no known family is skipped. → (seat, its provider/model#level)."""
+    wall. Quick Conductors never suggest Kimi or a quick-only native alias: their launch needs a Conductor backend.
+    A seat without a registered model or known family is skipped. → (seat, its provider/model#level)."""
+    from oc_backend import native_quick_worker
     ladder = ladders.get(role) or {}
     for tier in TIERS:
         for seat in ladder.get(tier) or []:
+            if role == "conductor" and native_quick_worker(
+                    str(seat) if str(seat).startswith("quick-") else f"quick-{seat}"):
+                continue
             model = seat_model(str(seat), agents)
             family = family_of(model, families)
             if family is None or family == short_family or bands.get(family) in SHORT:
@@ -225,20 +228,20 @@ def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AG
         ref, _, level = model.partition("#")
         return f"--model {ref}" + (f" --variant {level}" if level else "")
     quick = seat if seat.startswith("quick-") else f"quick-{seat}"
-    return f"{flag} {quick}" if (agents / f"{quick}.md").exists() else seat
+    return f"{flag} {quick}" if model_of_agent(quick, agents) else seat
 
 
 # @beacon[
 #   id=oc-seat-posture@posture_lines,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Launch-time posture check for quick seats: one family-band stamp and a warning naming the next open ladder seat on hot or wall; quick Conductors skip Kimi and keep Opus first. Explicit selections remain unchanged; an unreadable posture warns and never refuses.,
+#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
 # ]
 def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
                   ladders=None, families=None, agents: Path = AGENTS) -> list[str]:
     """`seats` = [(role, label, provider/model[#level] or None)], role `conductor` or `implementers`. Returns the lines
     to print: one stamp line, then one ⚠️ line per seat whose family reads hot or wall; nothing when disabled().
-    Quick Conductor alternatives exclude Kimi; an explicit Kimi selection is still only warned about. Never raises."""
+    Quick Conductor alternatives exclude Kimi and quick-only native aliases. Never raises."""
     if bands is None and disabled():
         return []
     try:
@@ -275,9 +278,13 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
 
 
 def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
-    """A quick agent's own `provider/model#level` (its file), or None."""
+    """A quick agent's file or native registry model identity, never an invented installed agent."""
     if not agent:
         return None
+    from oc_backend import native_quick_worker
+    native = native_quick_worker(agent)
+    if native:
+        return f"{native['backend']}/{native['model']}#{native['effort']}"
     f = agents / f"{agent}.md"
     if not f.exists():
         return None

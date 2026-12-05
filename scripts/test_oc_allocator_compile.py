@@ -60,6 +60,29 @@ def seats(program, ladder="builders"):
     return [row["seat"] for row in program["ladders"][ladder]["seats"]]
 
 
+def test_native_quick_alias_compiles_as_a_quick_only_route(statements, agents):
+    catalog = compile.SeatCatalog(agents)
+    assert catalog.agents.model("quick-neon-xhigh", "test") == "antigravity/gemini-4-neon"
+    assert ("antigravity/gemini-4-neon", "neon") in catalog.table
+    route = {"agent": "quick-neon-xhigh", "seat": "gemini-4-neon@xhigh",
+             "model": "antigravity/gemini-4-neon", "pool": "neon", "launch": "quick"}
+    assert catalog.resolve("neon-xhigh") == [route]
+    assert catalog.resolve("quick-neon-xhigh") == [route]
+    assert catalog.resolve("gemini-4-neon@xhigh") == [route]
+    statements["ladders"]["block"]["seat_ladders"]["builders"]["acceptable"] = ["neon-xhigh", "glm"]
+    statements["programs"]["[ap:P]"]["company_facing"] = True
+    result = run(statements, agents)
+    assert not result["unresolved"]
+    neon = next(r for r in result["programs"][0]["ladders"]["builders"]["seats"]
+                if r["seat"] == "gemini-4-neon@xhigh")
+    assert neon["family"] == "gemini"
+    assert neon["routes"] == [{"agent": "quick-neon-xhigh", "pool": "neon", "launch": "quick"}]
+    statements["programs"]["[ap:P]"].update(
+        policy={"care": "strict"}, cast=[{"role": "implementer", "agent": "quick-neon-xhigh"}])
+    strict = run(statements, agents)["programs"][0]["ladders"]["builders"]["seats"][0]
+    assert strict["routes"] == neon["routes"]
+
+
 @pytest.mark.parametrize(("word", "number", "count"), [("careful", 8, 1), ("flexible", 5, 2), ("open", 2, 3)])
 def test_words_and_numbers_agree(statements, agents, word, number, count):
     policy = statements["programs"]["[ap:P]"]["policy"]

@@ -176,12 +176,16 @@ def conversations_for(convs: dict[str, dict], sid: str) -> list[dict]:
 
 
 def caller_of(convs: dict[str, dict], ok: dict[str, bool], env, runtime: str | None) -> dict:
-    """The calling conversation from its own environment: {conversation, backend, manager (None: not known), numbers}."""
+    """The calling conversation from its own runtime identity; native quick workers are never Manager terminals."""
     from oc_doorbells import calling_runtime
     rt = calling_runtime(env, runtime)
-    cid = str(env.get("CC_CONTEXT_EXECUTION_ID" if rt == "claude" else "OPENCODE_SESSION_ID") or "") if rt else ""
+    key = {"claude": "CC_CONTEXT_EXECUTION_ID", "opencode": "OPENCODE_SESSION_ID",
+           "antigravity": "AGY_CONTEXT_EXECUTION_ID"}.get(rt)
+    cid = str(env.get(key) or "") if key else ""
     if not cid:
         return {"conversation": None, "backend": rt, "manager": None, "numbers": []}
+    if rt == "antigravity":
+        return {"conversation": cid, "backend": rt, "manager": False, "numbers": []}
     if cid in convs:
         return {"conversation": cid, "backend": rt, "manager": True, "numbers": convs[cid]["numbers"]}
     return {"conversation": cid, "backend": rt, "manager": False if ok.get(rt) else None, "numbers": []}
@@ -207,7 +211,7 @@ def kind_of(who: dict | None) -> str:
 
 
 def identity_of(caller: dict, record: dict | None) -> dict:
-    """Pure. caller_of's answer plus the caller's own host record (Claude) or session (OpenCode) → the identity:
+    """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
     caller_of's fields and {kind: manager | conductor | worker | lead seat | helper | session | unknown, program,
     socket, conductor_n, lead, stamp, fork, result, label, reply}. `label` is the SENDER of the label grammar
     (oc_steer.LABEL_HEAD): `Conductor -NNN of [ap:P]`, `worker|lead seat|helper on [ap:S]`, else `session ‹id›`; a
@@ -227,11 +231,12 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     if not cid:
         return who
     rec = record if isinstance(record, dict) else {}
-    if not rec.get("role" if caller.get("backend") == "claude" else "id"):
+    host_record = caller.get("backend") in ("claude", "antigravity")
+    if not rec.get("role" if host_record else "id"):
         return {**who, "kind": "session", "manager": False, "unread": True, "label": f"session {short_id(cid)}"}
-    if caller.get("backend") == "claude":
+    if host_record:
         role, labels = rec.get("role"), rec.get("labels") or {}
-        if role == "Manager":   # not a second Manager rule: the host's role is a Claude session's authority (§5)
+        if role == "Manager" and caller.get("backend") == "claude":
             return {**who, "kind": "manager", "manager": True}
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
         if labels.get("fork_source") == "conductor":   # R10: a Conductor fork is never a Manager's fork
@@ -288,8 +293,14 @@ def identity_of(caller: dict, record: dict | None) -> dict:
 
 
 def read_own(backend: str | None, cid: str):
-    """The caller's own host record (Claude) or session (OpenCode); None when it cannot be read (never raises)."""
+    """The caller's own host record or OpenCode session; unread native identities remain sessions, never Dan."""
     try:
+        if backend == "antigravity":
+            import oc_agy
+            import oc_backend
+            host = oc_backend.connect(os.environ.get("AGY_CONTEXT_HOST_SOCKET") or None,
+                                      require_seats=False, wait=False)
+            return oc_agy.state(host, cid)
         if backend == "claude":
             import oc_backend
             host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
@@ -306,7 +317,7 @@ def read_own(backend: str | None, cid: str):
 #   id=oc-managers@caller_identity,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Who is calling, from its own environment, never a flag: caller_of (its runtime by nearest ancestor, its id) and, unless the Manager inventory already names it, ONE read of its own host record or OpenCode session → manager · conductor · worker · lead seat · helper · session (a Manager's fork, flagged `fork`: its --rules relays Dan's ruling as its Manager; anything else known not to be a Manager, or an id whose own record cannot be read: never a Manager's label or Dan's relay) · inbox (a registered inbox agent session, oc_inbox_agent.registered: label Inbox-NNN, never rules) · unknown (no session id: a terminal, today's behaviour), with its program, socket, Conductor number, lead, a fork's own result AP, its SENDER label and the reply command. The basis of every true label in oc_steer and oc_ask.,
+#   comment=Identify the actual caller from its runtime identity and one own-record read. Native quick workers use their AGY execution id and never inherit Dan or Manager authority, even when unread. Preserve existing Claude and OpenCode role labels forks and inbox identities for every steer and ask.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:

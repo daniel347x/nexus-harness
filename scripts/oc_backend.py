@@ -241,11 +241,22 @@ def model_parts(spec: str | dict) -> dict:
 _announced: set = set()
 
 
+# @beacon[
+#   id=oc-backend@native_quick_workers,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=Read the single host-only quick alias registry for launchers and ladder readers; these entries are not installed provider routes or dispatched agents.,
+# ]
+def native_quick_workers() -> dict:
+    """The shared native quick alias registry, including its unmetered family descriptions."""
+    return json.loads(NATIVE_QUICK_WORKERS.read_text(encoding="utf-8"))
+
+
 def native_quick_worker(agent: str | None) -> dict | None:
     """A host-only quick alias, not an installed agent or provider route."""
     if not agent or "/" in agent:
         return None
-    definitions = json.loads(NATIVE_QUICK_WORKERS.read_text(encoding="utf-8"))
+    definitions = native_quick_workers()
     choice = definitions.get(agent)
     return dict(choice) if choice is not None else None
 

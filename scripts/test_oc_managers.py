@@ -356,6 +356,34 @@ def test_caller_identity_reads_only_its_own_record_and_never_for_a_known_manager
     assert oc_managers.caller_identity({}, runtime=None, read=read)["kind"] == "unknown" and len(reads) == 1
 
 
+@pytest.mark.parametrize("role,expected", [("worker", "worker"), ("helper", "helper")])
+def test_native_quick_caller_is_itself_never_dan(role, expected):
+    import oc_ask
+    import oc_steer
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    seen = []
+
+    def read(backend, cid):
+        seen.append((backend, cid))
+        return {"execution_id": sid, "role": role, "program": "[ap:PROG01]", "socket": "[ap:JOB001]",
+                "parent": "ses_lead", "labels": {}}
+    who = oc_managers.caller_identity({"AGY_CONTEXT_EXECUTION_ID": sid}, runtime=None, read=read)
+    assert seen == [("antigravity", sid)]
+    assert who["kind"] == expected and who["manager"] is False
+    assert who["label"] == f"{expected} on [ap:JOB001]"
+    assert oc_ask.compose("What is next?", who).startswith(f"Question from {expected} on [ap:JOB001] (not Dan).")
+    voice = oc_steer.voice(who, rules=True, nnn="361", under=None, to_worker=False)
+    assert voice["sender"] == who["label"] and not voice["kind"].startswith("Dan")
+
+
+def test_unread_native_caller_retains_its_session_id_not_terminal_authority():
+    import oc_ask
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    who = oc_managers.caller_identity({"AGY_CONTEXT_EXECUTION_ID": sid}, runtime=None, read=lambda *_a: None)
+    assert who["kind"] == "session" and who["manager"] is False and who["unread"] is True
+    assert oc_ask.compose("What is next?", who).startswith(f"Question from session {sid} (not Dan).")
+
+
 # ------------------------------------------------------------------------------------ the rule table, non-Managers
 
 CONDUCTOR = oc_managers.identity_of(claude_caller(), {"role": "conductor", "program": "[ap:PROG01]",

@@ -126,6 +126,21 @@ def program(report, handle):
     return next(p for p in report["programs"] if p["program"] == handle)
 
 
+def test_native_family_is_visible_without_fabricated_quota(tmp_path):
+    conn = f3_ledger(tmp_path / "native.db")
+    try:
+        report = build(conn, replay=False, cards={})
+    finally:
+        conn.close()
+    neon = family(report, "neon")
+    assert neon["band"] is None and neon["windows"] == [] and neon["decided_by"] is None
+    assert neon["meter"] == "unmetered"
+    assert "unknown" in neon["note"] and "by hand" in neon["note"]
+    text = posture.render(report)
+    assert "neon unmetered" in text
+    assert "not free or unlimited" in text
+
+
 def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkeypatch):
     import subprocess
     from types import SimpleNamespace

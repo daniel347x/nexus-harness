@@ -160,7 +160,7 @@ _AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
 class Agents:
-    """Agent name → model, read once per name from ``agents/agent/‹name›.md``'s ``model:`` line."""
+    """Agent name → model from its file or the shared native quick registry, read once per name."""
 
     def __init__(self, directory: Path | str = AGENTS_DIR):
         self.directory = Path(directory)
@@ -171,6 +171,11 @@ class Agents:
             return self._models[name]
         if not isinstance(name, str) or not _AGENT_NAME.fullmatch(name):
             raise _fail(where, f"{_show(name)} is not an agent name")
+        from oc_backend import native_quick_worker
+        native = native_quick_worker(name)
+        if native:
+            self._models[name] = f"{native['backend']}/{native['model']}"
+            return self._models[name]
         path = self.directory / f"{name}.md"
         try:
             text = path.read_text(encoding="utf-8")
@@ -200,10 +205,16 @@ def model_family(model: str) -> str:
 
 
 def provider_families() -> dict[str, tuple[str, ...]]:
-    """Each fixed provider's model-id prefixes, from ``oc_subscriptions`` (the ledger provider's live in settings)."""
+    """Provider model prefixes and native quick family identities; this does not invent quota or a provider route."""
     import oc_subscriptions as subs
-    return {provider: tuple(subs._static_capabilities(provider, None)["model_families"])
-            for provider in subs.PROVIDERS if provider != "ledger"}
+    from oc_backend import native_quick_workers
+    families = {provider: tuple(subs._static_capabilities(provider, None)["model_families"])
+                for provider in subs.PROVIDERS if provider != "ledger"}
+    for native in native_quick_workers().values():
+        if native.get("family"):
+            families[native["family"]] = (*families.get(native["family"], ()),
+                                         f"{native['backend']}/{native['model']}")
+    return families
 
 
 _CLOCK = re.compile(r"(weekdays|weekends|daily)\s+(.+?)\s+UTC", re.I)

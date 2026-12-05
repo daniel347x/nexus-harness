@@ -212,10 +212,12 @@ def opencode_managers(sessions):
 
 
 def calling_runtime(env, runtime=None):
-    """Which runtime is asking: the nearest ancestor when known (oc_doorbell.nearest_runtime), else the one handle
-    present. Both environment variables can be inherited from the other runtime's shell, so the ancestor wins."""
-    if runtime in ("claude", "opencode"):
+    """Use the nearest known runtime, otherwise its execution handle. Native child environments clear inherited
+    Claude and OpenCode identities; AGY_CONTEXT_EXECUTION_ID identifies a native worker, never a terminal."""
+    if runtime in ("claude", "opencode", "antigravity"):
         return runtime
+    if env.get("AGY_CONTEXT_EXECUTION_ID"):
+        return "antigravity"
     if env.get("CC_CONTEXT_EXECUTION_ID"):
         return "claude"
     if env.get("OPENCODE_SESSION_ID"):
