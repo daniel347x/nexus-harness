@@ -211,10 +211,20 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine keeps source wording emoji feedback and the existing billed cost/cache disclosure after the core applies or drops its answer. Each request uses its captured pill and signal. writerBlocks accounts for source; writer completion never acknowledges Send. Direct delivery keeps the retained id and actual host acknowledgement. A refused submission stays on its named colour pill; no text store recorder lane or queue lives here.,
+    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine keeps source wording emoji feedback and the existing billed cost/cache disclosure. Writer progress and completion observe the actual job and never acknowledge Send. Each request uses its captured pill and signal; writerBlocks accounts for source. Direct delivery keeps the retained id and actual host acknowledgement. A refused submission stays on its named colour pill; no text store recorder lane or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine(), core = globalThis.opcRefineCore;
+    const afterJob = (context, finished) => {
+      const hasJob = s => s.pills[context.pill]?.work.some(job => job.id === context.job.id);
+      if (context.signal.aborted || !hasJob(c.state())) return;
+      let stop = () => {};
+      stop = c.subscribe(s => {
+        if (hasJob(s)) return;
+        stop();
+        if (!context.signal.aborted) finished(s.pills[context.pill]);
+      });
+    };
     const ports = {
       capture: () => choiceOf(r),
       finishAction: p => ({ write: p.role === 'instruction' }),
@@ -240,13 +250,9 @@
         const paid = E.spent(result);
         // Presentation observes the real job boundary. A dropped or cancelled
         // answer must not be called applied, and this listener owns no words.
-        let stop = () => {};
-        stop = c.subscribe(s => {
-          const p = s.pills[context.pill];
-          if (p?.work.some(job => job.id === context.job.id)) return;
-          stop();
-          if (!p || context.signal.aborted) return;
-          if (p.note) said(r, p.note, true);
+        afterJob(context, p => {
+          if (!p) return;
+          if (p.note) said(r, p.note, /failed:/i.test(p.note));
           else said(r, 'Refined ' + what + ' ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + paid + '.');
         });
         return core.unmarkDoubted(String(result.text).replace(/\s+$/, ''), doubt, region.transcription);
@@ -267,18 +273,32 @@
         return ops;
       },
       async write(context) {
-        const settings = E.writerSettings(), choice = context.to || choiceOf(r);
+        const settings = E.writerSettings(), choice = context.to || choiceOf(r), started = Date.now(), mode = context.job.mode;
+        const label = E.writerLabel(settings);
+        said(r, 'Claude is writing ' + (r.turn.who === 'call' ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ')… reading the turn’s conversation');
         const turn = await readTurn(r, E.refineSettings(), context.signal, choice.toCurrent);
         if (!turn.item.trim()) throw new Error('the turn could not be read' + (turn.why ? ': ' + turn.why : ''));
-        const request = blocksRequest(r.key, turn, context.text, context.job.mode, turn.kind, choice.toCurrent);
+        const request = blocksRequest(r.key, turn, context.text, mode, turn.kind, choice.toCurrent);
         lastWrite = request;
         const body = JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking });
-        if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation are over the 8 MiB one call can take');
+        if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation are over the 8 MiB one call can take; choose Budgeted history or reply to a smaller turn');
+        const call = turn.kind === 'call';
+        said(r, 'Claude is writing ' + (call ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ') ' +
+          (call && !choice.toCurrent ? E.callSaid(turn) : turn.said) + ', ' +
+          E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
         const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: context.signal, headers: { 'Content-Type': 'application/json' }, body });
         let reply = null; try { reply = await response.json(); } catch (_) {}
         if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || 'HTTP ' + response.status);
         const blocks = writerBlocks(reply.text, context.text, turn.kind === 'call');
         if (!blocks.length) throw new Error('Claude answered with no usable blocks; your instruction stays.');
+        afterJob(context, p => {
+          if (p?.note) return;
+          const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+          const done = blocks.length === 1 ? 'One ' + mode + ' block, in ' + seconds + ' s: open its pill, read your words, then Send.'
+            : 'Claude wrote ' + blocks.length + ' ' + mode + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.';
+          if (view?.key === r.key) said(r, done);
+          else E.notify('Reply · ' + turnName(r) + ': ' + done, { error: false });
+        });
         return blocks.map(({ summary, draft, kind }) => ({ text: draft, meta: { summary, ...(kind ? { kind } : {}), ticked: true, chosen: context.job.through || blocks.length === 1,
           ...(draft && kind !== 'words' ? { unread: true } : {}), cleanedVersion: 0,
           prefix: kind === 'words' ? '' : section(r, { summary, text: '' }, choice.target) } }));
@@ -363,6 +383,12 @@
       return control && control.tagName !== 'A' && !control.closest?.('.opc-dictation-controls') && !control.classList.contains('opc-note-kbd') ? control : null;
     });
   }
+  // @beacon[
+  //   id=opc-pane@replyPaint,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Project the current core pill into Reply's controls summary destination and pending state. Keep existing action descriptions thinking disclosures and shown-pill Delete state. Metadata-only trace events label the one Undo swap as Undo or Redo without keeping text. No words work list or Send owner lives in this painter.,
+  // ]
   function paint() {
     if (!view) return;
     const r = descriptor(view.key), p = shown(r.box), writer = instruction(r.box);
@@ -395,6 +421,35 @@
     view.after.textContent = refining && job.afterBreak ? 'Cancel' : 'After ---';
     view.refine.disabled = refining && !!job.afterBreak;
     view.after.disabled = refining && !job.afterBreak;
+    // Undo/Redo is presentation of the one swap, not another saved text. The
+    // existing metadata-only trace identifies public Undo, typing and job
+    // completion even when a touch acts on lift rather than on a later click.
+    const last = composer().diagnostics().at(-1);
+    if (last && last.n !== view.undoEvent) {
+      view.undoEvent = last.n;
+      if (last.event === 'undo') {
+        if (view.undoFaces.has(last.pill)) view.undoFaces.delete(last.pill);
+        else view.undoFaces.add(last.pill);
+      } else if (last.event === 'type' || last.event === 'jobDone') view.undoFaces.delete(last.pill);
+    }
+    view.undo.textContent = view.undoFaces.has(p?.id) ? 'Redo' : 'Undo';
+    view.undo.title = view.undoFaces.has(p?.id) ? 'Put the refined text back.' : 'Put back the whole text from before the last Refine.';
+    view.remove.disabled = !state().owner || ['waiting', 'sending'].includes(p?.phase);
+    view.remove.title = 'Delete only this pill. Its words stay in the one Restore slot; other pills are untouched.';
+    const ordinary = isInstruction ? 'the instruction you will give Claude' : 'your words about this block';
+    view.refine.title = refining && !job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
+      : 'Tidy ' + ordinary + ': the selection, else the whole text. The turn and its conversation go as context. ' +
+        (isInstruction ? 'Nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
+    view.after.title = refining && job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
+      : 'Tidy only the text after the last break line (---, ... or …) or the selection. ' +
+        (isInstruction ? 'Nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
+    view.chain.title = view.chain.textContent === 'Cancel' ? 'Stop this waiting continuation; nothing is sent and your words stay.'
+      : isInstruction ? 'Refine and Blocks in one tap: Refine → Short blocks, Refine → Full blocks, After --- → Short blocks, After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else its last passage. Full keeps the full summary. → Send continues only if every block has words and no words arrived meanwhile.'
+        : 'Choose Refine, then Send, or After ---, then Send. EVERY checked pill goes together after its own work; the passage choice applies to the pill shown here.';
+    const destination = choiceOf(r).target?.name || 'the Manager';
+    view.go.title = isInstruction ? 'Ask Claude for SHORT summary blocks on your subscription. Leave the box empty for one block per topic, or say what you want to ask. Exact source words stay for you to read; a block with no answer keeps its box empty. Nothing is sent yet.'
+      : 'Every pill with a check mark goes to ' + destination + ' as one message. Failed Send keeps its words and retained id; only acknowledgement removes them.';
+    view.full.title = 'Ask Claude for FULL summary blocks, one block per topic, on your subscription. Keep all source words; nothing is sent yet.';
     const E = engine(), core = globalThis.opcRefineCore, refineLevel = E.refineSettings().thinking;
     core.thinkingWarning(refineLevel, view.refine, view.after);
     const writerLevel = E.writerSettings().thinking;
@@ -440,7 +495,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance older/current Manager choice and pre-click thinking disclosures; a live reopen replaces only the earlier archived status. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; manual Refine keeps Cancel on its pressed control and reports actual billed work. Closing cuts and preserves work. No old Reply import or independent words owner.,
+   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance older/current Manager choice action descriptions and thinking disclosures. Delete follows only the shown pill's frozen state; Undo/Redo labels observe the one core swap without storing words. The same recorder controls run on phone and desktop. Manual Refine keeps Cancel on its pressed control and reports billed work. Closing preserves work; no old Reply import or independent words owner.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -492,7 +547,8 @@
     if (config.sheet) { const band=el('div','opc-reply-strip');band.append(strip,card);panel.append(top, destination, band, message.node, entry.node, structureBar, restore, owner, takeBack, status, actions); }
     else { work.append(top, destination, strip, card, entry.node, structureBar, restore, owner, takeBack, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { key, layer, panel, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
+    view = { key, layer, panel, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, remove,
+      undoFaces: new Set(), undoEvent: null, destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
     const binding = opcComposerView.mount({ composer: c, box, textarea: boxElement, strip, ...controls, undoButton: undo, restoreButton: restore,
       cancelSend: cancel, ownerStatus: owner, takeBack, status: workStatus, notice: (text, error) => said(r, text, error),
       statusText:(s,p,waiting)=>{

@@ -19,6 +19,7 @@ globalThis.opcContextBootstrap = (async () => {
 </script>
 <script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script>
 <script src="../static/structure-pass.js"></script><script src="../static/dictation.js"></script><script src="../static/composer-core.js"></script><script src="../static/composer.js"></script><script src="../static/composer-view.js"></script><script src="../static/composer-delivery.js"></script><script src="../static/reply.js"></script>
+<script src="composer-reply-browser.js"></script>
 <script>
 // reply.js with the real prompts, Refine core and note-editor engine. fetch is stubbed: note-context answers the turn's context, the
 // provider (OpenRouter, for its plain JSON) and /api/note-writer each wait for the check to answer them; the host stands in for the page.
@@ -1188,6 +1189,9 @@ globalThis.opcContextBootstrap = (async () => {
       R.close();wipe();
     }
   } catch(e){checks.push({name:'threw: '+e.message,passed:false});}
+  // Accepted current-owner groups run even while a legacy assertion is red.
+  // The legacy result above remains visible and no group is retired here.
+  await runComposerReplyBrowser(checks);
   const failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,ms:Math.round(performance.now()),checks,contextRequests},null,1);
   document.body.dataset.testPassed=String(!failed&&checks.length>0);

@@ -1,8 +1,10 @@
-<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reply Send while carrying on with other work — real phone and desktop hosts</title>
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reply Send while carrying on with other work — the shared composer on the real phone and desktop hosts</title>
 <style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
 <pre id="results">running…</pre>
 <script>
-// Real page startup/wire, Reply, drafts and ordinary Send; only transport is held/released. No host.send/phoneSend substitute.
+// Real page startup/wire, the shared composer core for the phone's main words and every Reply, and the desktop's
+// legacy main draft; only transport is held, refused or made uncertain. No host.send/phoneSend substitute, no
+// private composer hook, no driver edit and no composer stub.
 (async()=>{
   // A run cut off by its time budget still says how far it got (the results block is rewritten in full at the end).
   const checks=[],scenarios=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),progress=document.getElementById('results');
@@ -20,16 +22,26 @@
   const SID='ses_'+'a'.repeat(12)+'A'.repeat(14),WIT='a'.repeat(64),ocTarget={backend:'opencode',sessionId:SID,witness:WIT};
   const ocRow={id:SID,sessionId:SID,backend:'opencode',kind:'manager',role:'Manager',manager:true,title:'Manager-Session-300',agent:'manager',
     model:'openai/gpt-6.1',createdAt:'2026-11-04T04:00:00Z',busy:false,directory:'/w/manager-sessions'};
+  // One Reply box is the core's box for its turn; every observation below reads that one snapshot.
+  const replyBoxOf=key=>'reply:'+key;
+  const replyPills=(e,key)=>{const s=e.core.state();return (s.order[replyBoxOf(key)]||[]).map(id=>s.pills[id]).filter(Boolean);};
+  const replyInstruction=(e,key)=>replyPills(e,key).find(p=>p.role==='instruction');
+  const replyBlocks=(e,key)=>replyPills(e,key).filter(p=>p.role!=='instruction');
+  const replyChip=(e,id)=>e.d.querySelector('.opc-reply-pills [data-id="'+id+'"]');
+  const replyCross=(e,id)=>replyChip(e,id)?.parentElement.querySelector(':scope > .dr-delete');
+  const savedPill=(e,id)=>{try{return JSON.parse(e.fx.store.get('pane_composer_v1')||'null')?.snapshot?.pills?.find(p=>p.id===id)||null;}catch(_){return null;}};
   try{
+    const libFiles=['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js','reply.js','manager-order.js','status-toast.js'];
     const [viewerHtml, conversationReader, model, sessionSource, seen]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'seen-latest.js'].map(read));
     const viewerJs=model+'\n'+sessionSource;
-    const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
-      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','opencode-manager.js','drafts.js','edit-records.js','note-editor.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js','reply.js','manager-order.js','status-toast.js'].map(read));
-    // storage: an earlier page's storage, so the new page is that page reloaded (a new document, a new Reply owner).
-    async function page(device,backend='claude',{draftCss=false,storage=null}={}){
+    const [desktop, phone, app, m, ...libs]=await Promise.all(['index.html','m.html','app.js','m.js',...libFiles].map(read));
+    const lib=name=>libs[libFiles.indexOf(name)];
+    // storage: an earlier page's storage, so the new page is that page reloaded (a new document, a new composer owner).
+    async function page(device,backend='claude',{draftCss=false,storage=null,protocol=null}={}){
       document.getElementById('pane')?.remove();const isPhone=device==='phone';
-      const fx=window.activityFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],stages:[],store:storage||new Map(),ops:new Map(),receipts:new Map(),
-        managers:[manager('1'),manager('2')],postHold:false,ack:true,busy:false,reconnects:[],readiness:[],pendingReady:false,seq:0};
+      const fx=window.activityFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],store:storage||new Map(),ops:new Map(),receipts:protocol?.receipts||new Map(),
+        delivered:protocol?.delivered||new Set(),onceOnly:!!protocol,managers:[manager('1'),manager('2')],
+        postHold:false,ack:true,busy:false,reconnects:[],readiness:[],pendingReady:false,seq:0};
       const mock=`{
         const fx=parent.activityFixture,managers=fx.managers,by=k=>managers.find(t=>[t.targetRef,t.sessionRef,t.executionId].includes(k))||managers[0];
         addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason?.stack||e.reason)));
@@ -40,6 +52,8 @@
         Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
         const json=(v,status=200)=>new Response(JSON.stringify(v),{status}),env=(t,x={})=>({schemaVersion:1,backend:'claude',...t,...x}),oc=x=>({schemaVersion:1,backend:'opencode',...x}),
           ocTarget=${JSON.stringify(ocTarget)},ocRow=${JSON.stringify(ocRow)};
+        const admission=()=>({snapshot:JSON.parse(localStorage.getItem('pane_composer_v1')||'null')?.snapshot||null,
+          live:opcComposer?JSON.parse(JSON.stringify(opcComposer.get().state())):null});
         window.fetch=async(url,init={})=>{
           url=String(url);const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=init.body?JSON.parse(init.body):null;
           if(url.startsWith('https://openrouter.ai/'))return new Promise((resolve,reject)=>{fx.providers.push({body,resolve:text=>resolve(json({choices:[{finish_reason:'stop',message:{content:text}}]}))});init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
@@ -56,14 +70,32 @@
             const t=by(body.executionId),previousGeneration=t.generation;Object.assign(t,{generation:t.generation+1,targetRef:'R'.repeat(32),lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
             resolve(json(env(t,{previousGeneration})));}));
           if(u.pathname==='/api/claude/send'){
+            // Only the two NEW cases use this declared durable-id ledger. The
+            // original matrix's responses below remain byte-identical.
+            if(fx.onceOnly){
+              const t=by(body.executionId),prior=fx.receipts.get(body.messageUuid);
+              if(prior&&(prior.original!==body.original||prior.submitted!==body.submitted||prior.execution_id!==body.executionId))
+                throw Error('The retained id cannot name different words or a different Manager.');
+              const already=fx.delivered.has(body.messageUuid),receipt={execution_id:t.executionId,generation:body.generation,
+                message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,
+                acknowledged:!fx.uncertainSend,queued:false,status:fx.uncertainSend?'uncertain':'acknowledged',
+                ...(fx.uncertainSend?{uncertain:true}:{}),...(already?{already:true}:{})};
+              fx.receipts.set(body.messageUuid,receipt);
+              const p={body,admission:admission(),journals:[]};fx.posts.push(p);
+              const answer=()=>{fx.delivered.add(body.messageUuid);return json(env(t,{generation:body.generation,
+                targetRef:body.targetRef,...(fx.uncertainSend?{status:'uncertain'}:{}),receipt:{...receipt}}));};
+              return fx.postHold?new Promise(resolve=>p.release=()=>resolve(answer())):answer();
+            }
             const t=by(body.executionId),receipt={execution_id:t.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
               durable:true,acknowledged:fx.ack,queued:!!fx.queued,status:fx.ack?'acknowledged':fx.queued?'queued':'accepted'};
-            fx.receipts.set(body.messageUuid,receipt);const p={body,journals:[...fx.store].filter(([k])=>k.startsWith(${JSON.stringify(isPhone?'pane_m_v1:send:':'pane_claude_send_v1:')}))};fx.posts.push(p);
+            fx.receipts.set(body.messageUuid,receipt);const p={body,journals:[...fx.store].filter(([k])=>k.startsWith(${JSON.stringify(isPhone?'pane_m_v1:send:':'pane_claude_send_v1:')})),admission:admission()};fx.posts.push(p);
             const answer=()=>fx.refuseSend?json(env(t,{status:'refused',error:'Fixture refused the Send'}),403):
               json(env(t,{generation:body.generation,targetRef:body.targetRef,receipt:{...receipt}}));
             return fx.postHold?new Promise(resolve=>p.release=()=>resolve(answer())):answer();
           }
-          if(u.pathname==='/api/claude/receipt'){const r=fx.receipts.get(q.messageUuid);return json(env(by(q.executionId),{generation:Number(q.generation),targetRef:q.targetRef,receipt:r?{...r}:null}));}
+          if(u.pathname==='/api/claude/receipt'){const r=fx.receipts.get(q.messageUuid);
+            if(fx.onReceipt&&fx.ack){const done=fx.onReceipt;fx.onReceipt=null;done({...r});}
+            return json(env(by(q.executionId),{generation:Number(q.generation),targetRef:q.targetRef,receipt:r?{...r}:null}));}
           if(u.pathname==='/api/claude/control-receipt')return json(env(by(q.executionId),{controlReceipt:null}));
           if(u.pathname==='/api/opencode/programs')return json(oc({sessions:[ocRow],status:'complete',observedAt:Date.now()/1000}));
           if(u.pathname==='/api/opencode/manager')return json(oc({...ocRow,target:ocTarget,capabilities:{send:true,control:true,context:true},context:null,observedAt:Date.now()/1000}));
@@ -71,11 +103,13 @@
           if(u.pathname==='/api/opencode/activity')return json(oc({active:[],sessions:[],status:'complete',observedAt:Date.now()/1000}));
           if(u.pathname==='/api/opencode/intent'){const record={operationId:body.operationId,intent:body,kind:body.kind,state:'prepared',nativeId:'msg_'+String(++fx.seq).padStart(12,'0')+'A'.repeat(14),acknowledged:false};fx.ops.set(body.operationId,record);return json(oc(record));}
           if(u.pathname==='/api/opencode/send'){
-            const record=fx.ops.get(body.operationId),p={body:{...record.intent},journals:[...fx.store].filter(([k])=>k.includes('opencode:'))};fx.posts.push(p);
+            const record=fx.ops.get(body.operationId),p={body:{...record.intent},journals:[...fx.store].filter(([k])=>k.includes('opencode:')),admission:admission()};fx.posts.push(p);
             const answer=()=>{Object.assign(record,{state:fx.ack?'delivered':'accepted',acknowledged:fx.ack});return json(oc({...record}));};
             return fx.postHold?new Promise(resolve=>p.release=()=>resolve(answer())):answer();
           }
-          if(u.pathname==='/api/opencode/receipt')return json(oc(fx.ops.get(q.operationId)));
+          if(u.pathname==='/api/opencode/receipt'){const r=fx.ops.get(q.operationId);
+            if(fx.onOcReceipt&&fx.ack){const done=fx.onOcReceipt;fx.onOcReceipt=null;done(r);}
+            return json(oc(r));}
           if(u.pathname==='/api/usage')return json({schemaVersion:1,error:'inert quota'},403);
           fx.unknown.push(url);throw Error('No live IO: '+url);
         };
@@ -87,9 +121,8 @@
       frame.srcdoc=markup.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
         .replace('</body>',()=>[mock,...libs,conversationReader,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
-      await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
-      const store=w.page.drafts(),stage=store.stage;
-      store.stage=function(text,alt){const draft=stage.call(this,text,alt);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].some(v=>{try{const r=JSON.parse(v);return r.text===draft.text&&(r.id===draft.id||r.key===draft.id);}catch(_){return false;}})});return draft;};
+      await until(()=>w.page&&w.opcComposer&&(!isPhone||w.page.state.target)&&!!w.document.querySelector(isPhone?'#m-drafts .dr-add':'#drafts .dr-add'),'page startup');
+      const core=w.opcComposer.get(),legacyMain=isPhone?null:w.page.drafts();
       const box=d.getElementById(isPhone?'m-draft':'transcript'),$=s=>d.querySelector('.opc-reply '+s),edit=(node,text,type='insertText')=>{node.value=text;node.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:type,data:text}));};
       const select=async i=>{if(isPhone)await w.page.selectManager(fx.managers[i].executionId);else await w.page.select(fx.managers[i].targetRef);};
       const start=async(key=KEY)=>{const n=fx.providers.length;w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});edit($('textarea'),'My answer is yes.');$('.opc-note-ras').click();$('.opc-reply-rab-whole-short-send').click();await until(()=>fx.providers.length===n+1,'instruction Refine');};
@@ -101,16 +134,18 @@
         const v=d.getElementById('claude-sessions-frame');v.removeAttribute('data-src');
         const code=viewerJs.replace("if(typeof document!=='undefined' && document.getElementById('sessions-list'))",'if(false)');
         v.srcdoc=viewerHtml.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
-          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',libs[0],libs[1],libs[2],seen,libs[12],conversationReader,code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',lib('vendor/marked.umd.js'),lib('vendor/purify.min.js'),lib('message-markdown.js'),seen,lib('manager-order.js'),conversationReader,code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
         await new Promise(r=>v.onload=r);await v.contentWindow.viewer.browse(fx.managers[1],null,null,{readOnly:true});return v.contentWindow.viewer.state.session?.executionId;
       };
       const send=()=>{d.getElementById(isPhone?'m-send':'send-btn').click();};
       const status=()=>d.getElementById(isPhone?'m-status':'status')?.textContent;
-      const snapshot=()=>({sent:fx.posts.filter(p=>p.body.submitted?.includes('**User says:**')).map(p=>({target:p.body.executionId||p.body.target?.sessionId,text:p.body.submitted})),status:status(),replyStatus:$('.opc-note-status')?.textContent||'',
-        replyChip:[...d.querySelectorAll('.opc-reply-chip')].map(n=>({text:n.textContent,title:n.title,mark:n.dataset.mark})),
-        draftChips:[...d.querySelectorAll('.dr-chip')].map(n=>({text:n.textContent,mark:n.dataset.mark,id:n.dataset.id})),drafts:store.list().map(x=>({id:x.id,text:x.text,mark:x.mark,note:x.note,live:store.live(x.id)})),
-        holding:w.opcReply.reply(KEY)?.holding?.text,focus:d.activeElement?.id||d.activeElement?.className,errors:fx.errors,unknown:fx.unknown});
-      return {w,d,fx,store,box,$,edit,select,start,writer,land,send,status,snapshot,isPhone,viewOnly};
+      const snapshot=()=>{const s=core.state();return {sent:fx.posts.filter(p=>p.body.submitted?.includes('**User says:**')).map(p=>({target:p.body.executionId||p.body.target?.sessionId,text:p.body.submitted})),status:status(),replyStatus:$('.opc-note-status')?.textContent||'',
+        replyChips:[...d.querySelectorAll('.opc-reply-pills .dr-pill')].map(n=>({text:n.textContent,title:n.querySelector('.dr-chip')?.title,mark:n.querySelector('.dr-chip')?.dataset.mark})),
+        draftChips:[...d.querySelectorAll('#'+(isPhone?'m-drafts':'drafts')+' .dr-pill')].map(n=>({text:n.textContent,mark:n.querySelector('.dr-chip')?.dataset.mark,id:n.querySelector('.dr-chip')?.dataset.id})),
+        drafts:isPhone?(s.order.main||[]).map(id=>({id,text:s.pills[id]?.text,phase:s.pills[id]?.phase,note:s.pills[id]?.note})):legacyMain.list().map(x=>({id:x.id,text:x.text,mark:x.mark,note:x.note,live:legacyMain.live(x.id)})),
+        core:{shown:s.shown,main:[...(s.order.main||[])],reply:[...(s.order[replyBoxOf(KEY)]||[])],bin:s.bin,sendingNow:s.sendingNow},
+        focus:d.activeElement?.id||d.activeElement?.className,errors:fx.errors,unknown:fx.unknown};};
+      return {w,d,fx,core,legacyMain,store:legacyMain,isPhone,box,$,edit,select,start,writer,land,send,status,snapshot,viewOnly};
     }
     const draftChip=(e,id)=>e.d.querySelector(`.dr-chip:not(.opc-reply-chip)[data-id="${id}"]`);
     const draftMenuItem=(e,text)=>[...e.d.querySelectorAll('.dr-menu button')].find(b=>b.textContent.startsWith(text));
@@ -129,7 +164,7 @@
         window.deviceRequest={width:device==='phone'?390:1400,height:device==='phone'?844:900,mobile:device==='phone',token:device};
         await until(()=>window.deviceApplied===device,device+' metrics');
       }
-      const e=await page(device,'claude',{draftCss:true}),{w,d,store,box,fx}=e,name=device+' · main draft delete';
+      const e=await page(device,'claude',{draftCss:true}),{w,d,store,fx,core,box}=e,name=device+' · main draft delete';
       const row=d.getElementById(e.isPhone?'m-drafts':'drafts');
       const point=node=>{
         node.scrollIntoView({block:'nearest',inline:'nearest'});
@@ -145,19 +180,24 @@
         window.tapAt={...point(node),kind:e.isPhone?'touch':'mouse',holdMs};
         await until(()=>window.tapped,'trusted chip tap');
       };
-      const main=store.activeId();e.edit(box,'Main draft stays in the box');await sleep(450);
-      await tap(row.querySelector('.dr-add'));const fresh=store.activeId();
+      const mainNow=()=>e.isPhone?core.state().shown.main:store.activeId();
+      const mainPill=id=>e.isPhone?core.state().pills[id]:store.get(id);
+      const main=mainNow();e.edit(box,'Main draft stays in the box');await sleep(450);
+      await tap(row.querySelector('.dr-add'));const fresh=mainNow();
       check(name+' · ＋ opens a new empty chip beside the old one',fresh!==main&&box.value===''&&!!draftChip(e,fresh));
       const gesture=(chip,type,dx=0)=>chip.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,
         isPrimary:true,button:0,pointerType:'touch',clientX:40+dx,clientY:12}));
+      let restored=null;
       if(e.isPhone){
-        const chip=draftChip(e,fresh),label=chip.querySelector('.dr-label'),style=w.getComputedStyle(chip);
-        const events=[];
+        // The phone's main words are the shared core: shown pill, order, one snapshot, one bin. No label-hold
+        // menu and no parked alternate exist here (that chrome is LATER); the ✕ and the labelled Delete are live.
+        const chip=draftChip(e,fresh),label=chip.querySelector('.dr-label'),style=w.getComputedStyle(chip),events=[];
         if(trusted)for(const type of ['pointerdown','pointerup','pointercancel','contextmenu','click']){
           d.addEventListener(type,event=>events.push([type,event.target.className,event.target.textContent.slice(0,30),event.detail,Math.round(w.performance.now())]),true);
         }
         check(name+' · label disables selection and declares no iOS callout in CSS',
           style.userSelect==='none'&&(await read('drafts.css')).includes('-webkit-touch-callout: none'));
+        const orderBefore=JSON.stringify(core.state().order.main);
         if(trusted){
           let moved=false;chip.addEventListener('pointermove',event=>{moved ||= event.isTrusted;});
           chip.addEventListener('pointercancel',event=>{moved ||= event.isTrusted;});
@@ -166,152 +206,221 @@
           await sleep(500);
           check(name+' · Chrome delivered trusted pointer motion or cancellation',moved);
         }else {gesture(chip,'pointerdown');gesture(chip,'pointermove',30);await sleep(510);gesture(chip,'pointercancel');}
-        check(name+' · moving to scroll cancels the hold',!d.querySelector('.dr-menu')&&store.activeId()===fresh);
+        check(name+' · moving to scroll never deletes the pill or its words',
+          !d.querySelector('.dr-menu')&&core.state().shown.main===fresh&&JSON.stringify(core.state().order.main)===orderBefore&&
+          core.state().pills[fresh]?.text===''&&mainPill(main)?.text==='Main draft stays in the box',events.slice());
         if(trusted)await tap(label,280);
         else {gesture(chip,'pointerdown');await sleep(430);}
-        check(name+' · no menu or delete on a short press of the label',!d.querySelector('.dr-menu')&&store.activeId()===fresh,events.slice());
+        check(name+' · no menu or delete on a short press of the label',
+          !d.querySelector('.dr-menu')&&core.state().shown.main===fresh&&!!core.state().pills[fresh],events.slice());
         if(trusted){
           window.touchedDown=false;window.touchDownAt=point(label);
           await until(()=>window.touchedDown,'trusted hold down');await sleep(530);
-          check(name+' · the held menu is below the full strip, not sharing its width',
-            row.parentElement.nextElementSibling?.matches('.dr-menu')===true&&row.clientWidth>250,events.slice());
+          check(name+' · holding does not select text',w.getSelection().isCollapsed);
           window.touchedUp=false;window.touchUpAt=true;
           await until(()=>window.touchedUp,'trusted hold lift');await sleep(80);
-        }else {await sleep(80);gesture(chip,'pointerup');chip.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));}
-        check(name+' · a still hold opens the menu and its lift leaves the menu open',!!draftMenuItem(e,'Delete draft')&&store.activeId()===fresh,events.slice());
-        check(name+' · holding does not select text',w.getSelection().isCollapsed);
-        draftMenuItem(e,'Delete draft')?.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));
-        check(name+' · the opening press cannot click a menu item that moves under it',
-          store.activeId()===fresh&&!!draftMenuItem(e,'Delete draft'));
-      }else rightClick(e,fresh);
-      if(trusted)await tap(draftMenuItem(e,'Delete draft'));else deleteFromMenu(e);
-      check(name+' · the menu deletes a new chip, leaving a fresh empty box and the old words',!store.get(fresh)&&box.value===''&&store.get(main)?.text==='Main draft stays in the box');
-      // A genuine staged Reply that gets an HTTP refusal from inert transport. Its live Send owns its chip until then.
+        }else {await sleep(80);gesture(chip,'pointerup');chip.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));
+          check(name+' · holding does not select text',w.getSelection().isCollapsed);}
+        // The ✕ on a pill holding words asks once, names the pill and its words, and No keeps it.
+        e.edit(box,'Fresh words for the one bin');
+        const freshChip=draftChip(e,fresh),asks=[];w.confirm=msg=>{asks.push(String(msg));return false;};
+        freshChip.parentElement.querySelector(':scope > .dr-delete').click();
+        check(name+' · the pill ✕ asks once, naming it and its words, and No keeps it',
+          asks.length===1&&/Delete the blue pill \(6 words\)\?/.test(asks[0])&&asks[0].includes('Fresh words for the one bin')&&core.state().order.main.includes(fresh),asks);
+        w.confirm=msg=>{asks.push(String(msg));return true;};
+        freshChip.parentElement.querySelector(':scope > .dr-delete').click();
+        check(name+' · confirmed, its ✕ deletes only that pill, its exact words waiting in the one bin',
+          asks.length===2&&!core.state().order.main.includes(fresh)&&core.state().bin===fresh&&
+          core.state().pills[fresh]?.text==='Fresh words for the one bin'&&core.state().pills[main]?.text==='Main draft stays in the box',e.snapshot());
+        core.restore();restored=fresh;
+        check(name+' · the one Restore slot returns exactly that pill and its words',
+          core.state().order.main.includes(fresh)&&core.state().shown.main===fresh&&box.value==='Fresh words for the one bin'&&
+          core.state().bin===null&&savedPill(e,fresh)?.text==='Fresh words for the one bin',e.snapshot());
+        // One slot: a second delete replaces the first, and Restore returns only the last pill.
+        const first=mainNow();core.plus('main');const second=mainNow();
+        core.type(first,'The first deleted pill');core.type(second,'The second deleted pill');
+        const kill=async id=>{w.confirm=()=>true;draftChip(e,id).parentElement.querySelector(':scope > .dr-delete').click();};
+        await kill(first);await kill(second);
+        check(name+' · the bin holds only the last deleted pill',
+          core.state().bin===second&&!core.state().order.main.includes(first)&&!core.state().order.main.includes(second)&&!core.state().pills[first]);
+        core.restore();
+        check(name+' · Restore returns only that last pill; the earlier deletion stays deleted',
+          core.state().order.main.includes(second)&&!core.state().order.main.includes(first)&&box.value==='The second deleted pill',e.snapshot());
+        restored=second;
+      }else{
+        rightClick(e,fresh);
+        if(trusted)await tap(draftMenuItem(e,'Delete draft'));else deleteFromMenu(e);
+        check(name+' · the menu deletes a new chip, leaving a fresh empty box and the old words',!store.get(fresh)&&box.value===''&&store.get(main)?.text==='Main draft stays in the box');
+      }
+      // A genuine Reply that gets an HTTP refusal from inert transport. Its live Send owns its own-surface pill until then.
       await e.start();await e.writer(0);fx.postHold=true;fx.refuseSend=true;await e.land();
-      await until(()=>fx.posts.length===1,'staged Reply Send');
-      const stopped=store.get(fx.stages[0].id);
-      const del=id=>draftChip(e,id)?.parentElement.querySelector(':scope > .dr-delete');
-      rightClick(e,stopped.id);
-      check(name+' · the awaiting Send still owns its chip',store.live(stopped.id)?.mark==='sending'&&
-        draftMenuItem(e,'Delete draft')?.disabled===true&&(!del(stopped.id)||del(stopped.id).disabled));
+      await until(()=>fx.posts.length===1,'Reply Send');
+      const replyBox=replyBoxOf(KEY),sending=Object.values(core.state().pills).find(p=>p.box===replyBox&&p.phase==='sending');
+      check(name+' · the Reply Send owns its own-surface pill with the exact words and a retained id',
+        !!sending&&sending.text.includes('**User says:**\n\nMy answer is yes.')&&!!sending.sendId&&!!sending.to,e.snapshot());
+      w.opcReply.open({star:{key:KEY}});await until(()=>w.opcReply.isOpen(),'Reply view');
+      let stopButton=replyCross(e,sending.id);
+      check(name+' · the awaiting Send still owns its chip',core.state().pills[sending.id]?.phase==='sending'&&
+        stopButton?.disabled===true&&!!core.delete(sending.id).refused,e.snapshot());
       fx.posts[0].release();
-      await until(()=>store.get(stopped.id)?.mark==='failed','refused Send mark');
-      check(name+' · refusal enables Delete without reopening the menu',draftMenuItem(e,'Delete draft')?.disabled===false);
-      const parked=store.stage('Words edited during Refine',{kind:'refined',text:'A parked Refine result'});
-      rightClick(e,parked.id);
-      check(name+' · a parked Refine result has both menu actions',!!draftMenuItem(e,'✨ Use Refine result')&&!draftMenuItem(e,'Delete draft')?.disabled);
-      const oneMenuTap=deleteFromMenu(e);
-      check(name+' · the parked chip is gone, not its neighbours',!store.get(parked.id)&&store.get(stopped.id)?.mark==='failed'&&!!store.get(main)&&box.value==='');
-      check(name+' · the menu now deletes words in one tap',oneMenuTap);
-      rightClick(e,main);draftMenuItem(e,'Restore deleted draft')?.click();
-      check(name+' · Restore returns the draft and its waiting result',box.value===parked.text&&store.active()?.alt?.text===parked.alt.text,e.snapshot());
-      const restored=store.activeId();
-      rightClick(e,main);
-      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-      draftChip(e,main).click(); // keyboard activation is a click with detail 0
-      check(name+' · a context menu followed by Escape does not swallow keyboard selection',store.activeId()===main);
-      // A delete on an inactive chip must not activate it or touch the words in the box.
-      const stopButton=del(stopped.id);
-      check(name+' · stopped Send has a visible, named delete button',!!stopButton?.checkVisibility()&&/Delete .* draft/i.test(stopButton.getAttribute('aria-label')));
-      // Since 2026-12-03 a pill holding words asks before its ✕ deletes it (Dan's request); confirming deletes as before.
+      await until(()=>core.state().pills[sending.id]?.phase==='failed','refused Send mark');
+      check(name+' · refusal enables Delete without reopening the menu',
+        core.state().pills[sending.id]?.text.includes('**User says:**\n\nMy answer is yes.')&&core.state().pills[sending.id]?.sendId===sending.sendId&&
+        stopButton?.disabled===false&&!d.querySelector('.dr-menu'),e.snapshot());
+      // The Reply view closes for the main-strip work below (no whole-reply chrome owns the screen), then reopens
+      // on the same pills; the turn's own entry is the only place its words live.
+      w.opcReply.close();
+      let parked=null;
+      if(e.isPhone){
+        // R4: a Refine result whose words changed meanwhile is dropped, not parked; the changed words stay and
+        // nothing is sent. There is no alternate store and no second answer.
+          const postsBefore=fx.posts.length;
+          core.plus('main');const refineId=core.state().shown.main,baseWords='Words the result must not replace.';
+          core.type(refineId,baseWords);
+          const orderBefore=JSON.stringify(core.state().order.main);
+        const n=fx.providers.length;core.refine(refineId,{selectionStart:0,selectionEnd:baseWords.length});
+        await until(()=>fx.providers.length===n+1,'main Refine request');
+        core.type(refineId,'Changed words stay exactly as typed.');
+        fx.providers[n].resolve('A stale refined paragraph.');
+        await until(()=>!!core.state().pills[refineId]?.note,'dropped Refine result');
+        check(name+' · a result for changed words is dropped, exact words kept, with no alternate and no Send',
+          core.state().pills[refineId].text==='Changed words stay exactly as typed.'&&/did not apply/.test(core.state().pills[refineId].note)&&
+          !('alt' in core.state().pills[refineId])&&JSON.stringify(core.state().order.main)===orderBefore&&fx.posts.length===postsBefore,e.snapshot());
+      }else{
+        parked=store.stage('Words edited during Refine',{kind:'refined',text:'A parked Refine result'});
+        rightClick(e,parked.id);
+        check(name+' · a parked Refine result has both menu actions',!!draftMenuItem(e,'✨ Use Refine result')&&!draftMenuItem(e,'Delete draft')?.disabled);
+        const oneMenuTap=deleteFromMenu(e);
+        check(name+' · the parked chip is gone, not its neighbours',!store.get(parked.id)&&core.state().pills[sending.id]?.phase==='failed'&&!!store.get(main)&&box.value==='');
+        check(name+' · the menu now deletes words in one tap',oneMenuTap);
+        rightClick(e,main);draftMenuItem(e,'Restore deleted draft')?.click();
+        check(name+' · Restore returns the draft and its waiting result',box.value===parked.text&&store.active()?.alt?.text===parked.alt.text,e.snapshot());
+        restored=store.activeId();
+        rightClick(e,main);
+        d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        draftChip(e,main).click(); // keyboard activation is a click with detail 0
+        check(name+' · a context menu followed by Escape does not swallow keyboard selection',store.activeId()===main);
+      }
+      // A delete on a failed Reply pill must not touch the instruction in the same box or the main words.
+      w.opcReply.open({star:{key:KEY}});stopButton=replyCross(e,sending.id);
       let xAsks=0;w.confirm=()=>{xAsks++;return true;};
+      check(name+' · stopped Send has a visible, named delete button',!!stopButton?.checkVisibility()&&/Delete .*pill/i.test(stopButton.getAttribute('aria-label')));
+      // Since 2026-12-03 a pill holding words asks before its ✕ deletes it (Dan's request); confirming deletes as before.
       await tap(stopButton);
-      check(name+' · one click (and its confirmation) removes only the stopped chip',xAsks===1&&!store.get(stopped.id)&&store.activeId()===main&&box.value==='Main draft stays in the box'&&!!store.get(restored));
-      await tap(del(main));
-      check(name+' · deleting the active chip clears the box without selecting another draft',xAsks===2&&!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
-      rightClick(e,restored);draftMenuItem(e,'Restore deleted draft')?.click();
-      check(name+' · the visible delete uses the same restore slot',store.active()?.text==='Main draft stays in the box');
+      const neighbours=e.isPhone
+        ?core.state().pills[main]?.text==='Main draft stays in the box'&&!!core.state().pills[restored]
+        :store.activeId()===main&&box.value==='Main draft stays in the box'&&!!store.get(restored);
+      check(name+' · one click (and its confirmation) removes only the stopped chip',xAsks===1&&
+        !core.state().order[replyBox].includes(sending.id)&&core.state().bin===sending.id&&neighbours&&
+        core.state().pills[replyInstruction(e,KEY)?.id]?.text==='My answer is yes.',e.snapshot());
+      w.opcReply.close(); // the labelled main controls sit under no modal for the rest of this page
+      if(!e.isPhone){
+        await tap(draftChip(e,main).parentElement.querySelector(':scope > .dr-delete'));
+        check(name+' · deleting the active chip clears the box without selecting another draft',xAsks===2&&!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
+        rightClick(e,restored);draftMenuItem(e,'Restore deleted draft')?.click();
+        check(name+' · the visible delete uses the same restore slot',store.active()?.text==='Main draft stays in the box');
+      }
       const activeDelete=d.querySelector('.dr-active-delete'), activeRestore=d.querySelector('.dr-restore');
       if(e.isPhone){
-        const crowd=Array.from({length:8},(_,i)=>store.stage('A long draft in a crowded strip number '+(i+1)));
-        const end=crowd.at(-1), alt='Waiting Refine result on the active draft';
-        store.setAlt(end.id,alt,'refined');
-        draftChip(e,end.id).click();
+        const crowd=[];for(let i=0;i<8;i++){core.plus('main');const id=core.state().shown.main;core.type(id,'A long draft in a crowded strip number '+(i+1));crowd.push(id);}
+        const end=crowd.at(-1);
+        core.tapPill(end);
         row.scrollLeft=0; // Simulate reading the left end of the strip again, with a different draft still active.
         check(name+' · labelled Delete stays outside the scroller when the active chip is offscreen',
           activeDelete?.checkVisibility()&&!row.contains(activeDelete)&&
-          del(end.id)?.getBoundingClientRect().left>row.getBoundingClientRect().right&&activeRestore?.hidden);
-        store.mark(end.id,'sending');
-        check(name+' · the phone action follows the current draft receipt',activeDelete?.disabled===true);
-        store.mark(end.id,'failed');
+          draftChip(e,end)?.parentElement.querySelector(':scope > .dr-delete')?.getBoundingClientRect().left>row.getBoundingClientRect().right&&activeRestore?.hidden);
+        // A real held Send, then a refusal: the labelled action follows the pill the box shows.
+        fx.postHold=true;core.send(end);await until(()=>core.state().pills[end]?.phase==='sending','active pill sends');
+        core.tapPill(end);
+        check(name+' · the labelled Delete follows the current pill and is disabled while it sends',core.state().shown.main===end&&activeDelete?.disabled===true);
+        fx.refuseSend=true;fx.postHold=false;fx.posts.at(-1).release();
+        await until(()=>core.state().pills[end]?.phase==='failed','refused main Send');
+        check(name+' · the refusal keeps its exact words and enables the labelled Delete',
+          core.state().pills[end]?.text==='A long draft in a crowded strip number 8'&&
+          core.state().pills[end]?.sendId&&activeDelete?.disabled===false);
         await tap(activeDelete);
         check(name+' · the phone action deletes the active draft, not the chips in view',
-          !store.get(end.id)&&box.value===''&&crowd.slice(0,-1).every(draft=>!!store.get(draft.id)));
+          !core.state().order.main.includes(end)&&box.value===''&&crowd.slice(0,-1).every(id=>!!core.state().pills[id]),e.snapshot());
         await tap(activeRestore);
-        check(name+' · the phone action restores words and a parked result without opening a menu',
-          box.value===end.text&&store.active()?.alt?.text===alt&&activeRestore?.hidden&&!d.querySelector('.dr-menu'));
+        check(name+' · the phone action restores exactly those words and id without opening a menu',
+          box.value===core.state().pills[end]?.text&&core.state().pills[end]?.text==='A long draft in a crowded strip number 8'&&
+          activeRestore?.hidden&&!d.querySelector('.dr-menu'));
       }else check(name+' · the desktop still has only the chip controls',!activeDelete&&!activeRestore);
     }
-    // Every kind of pill in the strip can be deleted, and stays deleted (Manager-Session-319, [ap:S0238T]): a ↩ Reply chip had no ✕, no
-    // hold menu and no Delete in the Reply view its tap opens, and the labelled phone Delete only ever reached a main draft. Actual
-    // pages; a reload is the same storage under a fresh page (a new document, so a new Reply owner).
+    // Every Reply pill is a pill of the page core, and it stays deleted (Manager-Session-319, [ap:S0238T]): the turn's
+    // own pending marker replaces the removed main-strip ↩ chip, and the pill ✕, the one bin and Restore are the
+    // product's pill actions. Actual pages; a reload is the same storage under a fresh page (a new document, so a new
+    // composer owner), and it imports nothing.
     if(!trusted)for(const device of ['phone','desktop']){
-      const name=device+' · ↩ reply pill';let e;
+      const name=device+' · Reply pill';let e;
       try{
-        e=await page(device,'claude',{draftCss:true});let {w,d,store,fx}=e;
-        const chips=()=>[...e.d.querySelectorAll('.opc-reply-chip')];
-        const replyPill=()=>chips()[0]?.closest('.dr-pill')||null,replyDel=()=>replyPill()?.querySelector(':scope > .dr-delete')||null;
-        const sync=async()=>{e.w.dispatchEvent(new e.w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(20);};
-        const leave=async(key,text)=>{e.w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});e.edit(e.$('textarea'),text);e.$('.opc-reply-close').click();await sleep(20);};
-        const restoreLast=async()=>{
-          if(e.isPhone)e.d.querySelector('.dr-restore')?.click();
-          else {rightClick(e,e.store.activeId());draftMenuItem(e,'Restore deleted draft')?.click();}
-          await sleep(20);
-        };
+        e=await page(device,'claude',{draftCss:true});let {w,d,store,fx,core}=e;
+        const box=replyBoxOf(KEY),instruction=()=>replyInstruction(e,KEY),blocks=()=>replyBlocks(e,KEY);
+        const marker=()=>w.opcReply.waiting(KEY);
+        const leave=async(key,text)=>{w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});e.edit(e.$('textarea'),text);e.$('.opc-reply-close').click();await sleep(20);};
         const words='Instruction words left in Reply';
         await leave(KEY,words);
-        check(name+' · an instruction left in Reply waits on a ↩ chip in the draft strip',chips().length===1&&w.opcReply.waiting(KEY),e.snapshot());
-        check(name+' · the ↩ chip is a pill with its own visible, named ✕',!!replyDel()&&replyDel().checkVisibility()&&/Delete/.test(replyDel().getAttribute('aria-label')||''),
-          {pill:replyPill()?.outerHTML||chips()[0]?.outerHTML});
-        // Since 2026-12-03 the ✕ on a pill holding words asks first (Dan's request): No keeps it, OK deletes it.
-        const asks=[];w.confirm=msg=>{asks.push(String(msg));return asks.length>1;};
-        replyDel()?.click();await sleep(20);
-        check(name+' · its ✕ asks first, and No keeps the reply',asks.length===1&&/Delete the ↩ reply/.test(asks[0])&&chips().length===1&&w.opcReply.waiting(KEY),asks);
-        replyDel()?.click();await sleep(20);
-        check(name+' · confirmed, its ✕ deletes it without opening Reply',asks.length===2&&!chips().length&&!w.opcReply.waiting(KEY)&&!w.opcReply.isOpen(),e.snapshot());
-        await sync();
-        check(name+' · a sync does not bring the deleted reply back',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
-        await restoreLast();
-        check(name+' · Restore deleted draft brings the reply back with its words, on its ↩ chip',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words,e.snapshot());
-        // Press and hold (right-click on the desktop): the strip's one menu, with Delete.
-        chips()[0]?.dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}));
-        check(name+' · hold or right-click opens the strip menu with Open reply and Delete reply',!!draftMenuItem(e,'Open reply')&&!!draftMenuItem(e,'Delete reply'),
-          {menu:d.querySelector('.dr-menu')?.textContent||null});
-        draftMenuItem(e,'Delete reply')?.click();await sleep(20);await sync();
-        check(name+' · the menu deletes the reply for good',!chips().length&&!w.opcReply.waiting(KEY)&&!d.querySelector('.dr-menu'),e.snapshot());
-        await restoreLast();
-        // What a tap actually does: it opens the Reply view. Delete is there too, one tap, no question.
-        chips()[0]?.click();await sleep(20);
-        check(name+' · a tap still opens the Reply view on its words',w.opcReply.isOpen()&&e.$('textarea')?.value===words);
-        const inView=e.$('.opc-reply-delete');
-        check(name+' · the Reply view has a visible Delete',!!inView&&inView.checkVisibility()&&!inView.disabled,{top:e.$('.opc-note-top')?.outerHTML});
-        inView?.click();await sleep(20);await sync();
-        check(name+' · Delete in the view closes it and deletes the reply for good',!w.opcReply.isOpen()&&!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
-        await restoreLast();
-        check(name+' · and Restore brings it back again',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words);
-        // A reload: the reply's stored versions now belong to the earlier page. Deleting it here deletes them too.
-        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
-        check(name+' · after a reload the ↩ chip is still there',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words,e.snapshot());
+        const src0=instruction();
+        check(name+' · the turn has its own pending marker and no main-strip Reply chip',
+          marker()&&!d.querySelector('.opc-reply-chip')&&!d.querySelector('.opc-reply'),e.snapshot());
+        check(name+' · the closed Reply words live in their own core pill and the one snapshot',
+          src0?.text===words&&savedPill(e,src0.id)?.text===words&&e.box.value==='',e.snapshot());
+        // The turn's own entry reopens the pill; a second real block pill must not be touched by its deletion.
+        w.opcReply.open({star:{key:KEY,ref:'inert'}});await sleep(20);
+        const src=instruction();
+        check(name+' · the turn entry reopens Reply on exactly those words',
+          w.opcReply.isOpen()&&e.$('textarea')?.value===words&&replyChip(e,src.id)?.getAttribute('aria-pressed')==='true');
+        e.$('.opc-note-save').click();await until(()=>fx.writers.length===1,'Reply block writer');
+        fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\n${JSON.stringify([words])}`);
+        await until(()=>!w.opcReply.writing(KEY)&&blocks().length===1,'Reply block');
+        const block=blocks()[0];
+        core.tapPill(src.id);
+        const asks=[];w.confirm=msg=>{asks.push(String(msg));return false;};
+        replyCross(e,src.id).click();await sleep(20);
+        check(name+' · its ✕ asks once, naming it and its words, and No keeps it',
+          asks.length===1&&/Delete the Reply · .*pill \(instruction\) \(5 words\)\?/.test(asks[0])&&asks[0].includes(words)&&core.state().order[box].includes(src.id),asks);
+        w.confirm=msg=>{asks.push(String(msg));return true;};
+        replyCross(e,src.id).click();await sleep(20);
+        check(name+' · confirmed, its ✕ deletes only that pill; the other pill and its words stay',
+          asks.length===2&&!core.state().order[box].includes(src.id)&&core.state().bin===src.id&&
+          core.state().pills[src.id]?.text===words&&core.state().pills[block.id]?.text===words&&marker(),e.snapshot());
+        core.restore();await sleep(20);
+        check(name+' · Restore brings the reply instruction back with its exact words',
+          core.state().order[box].includes(src.id)&&core.state().pills[src.id].text===words&&e.$('textarea')?.value===words);
+        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx,core}=e);
+        check(name+' · a fresh-document reload reopens the same pills from the one snapshot, with no import',
+          !!core.state().pills[src.id]&&core.state().pills[src.id].text===words&&core.state().pills[block.id]?.text===words&&!w.opcReply.isOpen()&&marker(),e.snapshot());
+        w.opcReply.open({star:{key:KEY}});await sleep(20);
+        check(name+' · reopening after a reload shows the exact current-surface words',e.$('textarea')?.value===words||replyPills(e,KEY).some(p=>p.text===words));
+        core.tapPill(src.id);
         let reloadAsks=0;w.confirm=()=>{reloadAsks++;return true;};   // the reloaded page's ✕ asks first too
-        replyDel()?.click();await sleep(20);await sync();
-        check(name+' · deleted after a reload (after its confirmation), it stays deleted through a sync',reloadAsks===1&&!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
-        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
-        check(name+' · and through the next reload',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
-        // A reply with a drafted pill, made before a reload and sent in full after it: sent once, and its ↩ chip does not come back.
+        replyCross(e,src.id).click();await sleep(20);
+        check(name+' · deleted after a reload (after its confirmation), it stays deleted through the fresh document',
+          reloadAsks===1&&!core.state().order[box].includes(src.id)&&core.state().pills[block.id]?.text===words&&marker(),e.snapshot());
+        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx,core}=e);
+        check(name+' · and through the next reload, while the other pill stays',!core.state().order[replyBoxOf(KEY)].includes(src.id)&&
+          core.state().pills[block.id]?.text===words&&marker(),e.snapshot());
+        // A drafted Reply pill, made before a reload and sent in full after it: sent once, and its own pill does not
+        // come back. No journal and no hidden automatic work.
         w.opcReply.open({star:{key:KEY2,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});
-        e.edit(e.$('textarea'),'Say yes to the first topic.');e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short').click();
-        await until(()=>fx.providers.length===1,'instruction Refine');fx.providers[0].resolve('Say yes to the first topic.');
-        await until(()=>fx.writers.length===1,'block writer');fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\n["Say yes to the first topic."]`);
-        await until(()=>!w.opcReply.writing(KEY2),'writer finish');await sleep(20);
-        e.$('.opc-reply-close')?.click();await sleep(20);
-        const drafted=()=>chips().filter(c=>c.textContent.startsWith('↩ 1 · '));
-        check(name+' · a drafted pill waits on its ↩ chip',drafted().length===1&&w.opcReply.reply(KEY2)?.pills.length===1,e.snapshot());
-        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
-        drafted()[0]?.click();await sleep(20);
-        e.$('.opc-note-save')?.click();await until(()=>fx.posts.length===1,'reply Send');await sleep(150);await sync();
-        check(name+' · sent after a reload: sent once, and its ↩ chip does not come back',fx.posts.length===1&&!drafted().length&&!w.opcReply.waiting(KEY2),
-          {...e.snapshot(),waiting:w.opcReply.waiting(KEY2),pills:w.opcReply.reply(KEY2)?.pills.length??null});
-        // 📝 Add note: the Edit Note window keeps its unsaved words in its own store; nothing of it reaches the draft strip.
+        e.edit(e.$('textarea'),'Say yes to the first topic.');e.$('.opc-note-save').click();
+        await until(()=>fx.writers.length===1,'drafted Reply writer');
+        fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\n["Say yes to the first topic."]`);
+        await until(()=>!w.opcReply.writing(KEY2)&&replyBlocks(e,KEY2).length===1,'drafted Reply block');
+        e.$('.opc-reply-close').click();await sleep(20);
+        check(name+' · a drafted pill waits on its own core entry',replyBlocks(e,KEY2).length===1&&w.opcReply.waiting(KEY2)&&!w.opcReply.isOpen()&&
+          !replyBlocks(e,KEY2)[0].sendId,e.snapshot());
+        e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx,core}=e);
+        w.opcReply.open({star:{key:KEY2}});await sleep(20);
+        const drafted=replyBlocks(e,KEY2).find(p=>p.text.includes('Say yes to the first topic.')&&!p.sendId);
+        check(name+' · after a reload the drafted pill is still there and has started nothing',
+          !!drafted&&fx.posts.length===0&&fx.writers.length===0&&e.$('textarea')?.value===drafted.text);
+        e.$('.opc-note-save').click();
+        await until(()=>fx.posts.length===1&&!core.state().pills[drafted.id],'explicit Reply Send');
+        check(name+' · sent after a reload: sent once, and its own pill does not come back',
+          fx.posts.length===1&&!core.state().order[replyBoxOf(KEY2)].includes(drafted.id)&&!w.opcReply.waiting(KEY2)&&
+          !fx.posts[0].body.submitted.includes('<<<'),{...e.snapshot(),waiting:w.opcReply.waiting(KEY2)});
+        // 📝 Add note: the Edit Note window keeps its unsaved words in its own store; nothing of it reaches either strip.
         const strip=()=>d.querySelectorAll('#'+(e.isPhone?'m-drafts':'drafts')+' :is(.dr-pill, .opc-reply-chip)').length,pillsBefore=strip(),NOTE='item:opencode:ses_replyactivity@msg_9';
         w.opcNoteEditor.open({title:'📝 Note',text:'',key:NOTE,context:{item:NOTE},save:async()=>true});await sleep(20);
         const noteBox=d.querySelector('.opc-note-editor:not(.opc-reply) textarea');if(noteBox)e.edit(noteBox,'Note words never saved');
@@ -322,21 +431,49 @@
     }
     if(!trusted){
     // Each case starts from a fresh real page. The open twin has its ordinary Send already under way before opening Reply.
+    // D: the existing accepted/unacknowledged replies, their loops and release order stay byte-identical. They are
+    // pending-transport cases, never Failed: while the earlier Sending pill holds the one slot, a later Reply waits
+    // with no transport id and no POST; the earlier pill leaves only after its own acknowledgement; then the later
+    // Reply gets its own id and exactly one POST. The separate no-peer-ACK consequence has its own case below.
     for(const device of ['phone','desktop'])for(const backend of ['claude','opencode'])for(const activity of (backend==='claude'?['in-flight','unresolved','unresolved-steer']:['in-flight','unresolved']))for(const closed of [true,false]){
       const name=`${device} · ${backend} · ${activity} · ${closed?'closed':'open'}`;let e;
       try{
-        e=await page(device,backend);const {w,fx,store,box}=e;fx.ack=activity==='in-flight';fx.postHold=activity==='in-flight';fx.busy=fx.queued=activity==='unresolved-steer';
-        const ordinary=async()=>{e.edit(box,'OTHER MAIN MESSAGE');e.send();await until(()=>fx.posts.length===1,'ordinary Send');if(activity!=='in-flight')await until(()=>!w.page.state.sending,'accepted earlier Send');};
+        e=await page(device,backend);const {w,fx,core,box}=e,replyBox=replyBoxOf(KEY);
+        fx.ack=activity==='in-flight';fx.postHold=activity==='in-flight';fx.busy=fx.queued=activity==='unresolved-steer';
+        const ordinary=async()=>{e.edit(box,'OTHER MAIN MESSAGE');e.send();await until(()=>fx.posts.length===1,'ordinary Send');};
         if(!closed)await ordinary();await e.start();if(!closed)w.opcReply.open({star:{key:KEY}});if(closed){check(name+' · → Send closed the view at once',!w.opcReply.isOpen());await ordinary();}
         await e.writer(0);await e.land();const before=e.snapshot();
-        scenarios.push({name,before});check(name+' · no automatic reply before the earlier Send settles',before.sent.length===0,before);
-        if(activity==='in-flight'){fx.postHold=false;fx.posts[0].release();}else {fx.ack=true;for(const r of fx.receipts.values())Object.assign(r,{acknowledged:true,status:'acknowledged'});for(const r of fx.ops.values())Object.assign(r,{acknowledged:true,state:'delivered'});await w.page.pollReceipts();}
+        scenarios.push({name,before});check(name+' · no reply POST while an earlier Send is still unacknowledged',before.sent.length===(activity==='unresolved-steer'?1:0),before);
+        if(activity==='unresolved'){
+          const waiting=Object.values(core.state().pills).find(p=>p.box===replyBox&&p.phase==='waiting');
+          check(name+' · the later Reply waits with no transport id and no POST while the earlier Sending pill holds the slot',
+            !!waiting&&!waiting.sendId&&fx.posts.length===1&&(e.isPhone?!!core.state().pills[core.state().sendingNow]:true),before);
+        }
+        if(activity==='in-flight'){fx.postHold=false;fx.posts[0].release();}
+        else {
+          fx.ack=true;for(const r of fx.receipts.values())Object.assign(r,{acknowledged:true,status:'acknowledged'});
+          for(const r of fx.ops.values())Object.assign(r,{acknowledged:true,state:'delivered'});
+          if(activity==='unresolved'&&e.isPhone){
+            // The core's own receipt read is the existing ACK step; no poll API and no automatic retry exists.
+            const seen=new Promise(resolve=>{fx.onReceipt=resolve;fx.onOcReceipt=resolve;});
+            await seen;
+          }else if(activity==='unresolved')await w.page.pollReceipts();
+        }
         await until(()=>!w.page.state.sending,'ordinary Send completed');await sleep(150);
         const after=e.snapshot();scenarios.at(-1).after=after;
         check(name+' · sends automatically exactly once after settlement',after.sent.length===1&&fx.posts.length===2,after);
-        check(name+' · one verified stage, original is the staged reply, no post-block Refine',fx.stages.length===1&&fx.stages[0].persisted&&fx.posts[1]?.body.original===fx.stages[0].text&&fx.providers.length===1,after);
-        // Baseline diagnosis: tapping the remaining ordinary chip loads it, and manual Send works after the old Send settles.
-        if(!after.sent.length){const staged=fx.stages[0];e.d.querySelector('.dr-chip[data-id="'+staged.id+'"]')?.click();const loaded=box.value===staged.text;e.send();await until(()=>fx.posts.length===2,'manual recovery');scenarios.at(-1).manual={loaded,sent:e.snapshot().sent.length,status:e.status()};}
+        const post=fx.posts[1],sendId=post?.body.messageUuid||post?.body.operationId,admission=post?.admission,
+          admitted=admission?.snapshot?.pills?.find(p=>p.sendId===sendId),liveAdmitted=admitted&&admission.live?.pills[admitted.id];
+        check(name+' · one verified Reply instruction, its own pill carries the composed reply and the snapshot has the retained id',
+          fx.providers.length===1&&fx.writers.length===1&&!!post&&
+          post.body.original.includes('**↩ REPLY TO AN EARLIER MESSAGE.**')&&post.body.submitted.includes('**User says:**\n\nMy answer is yes.')&&
+          !post.body.original.includes('<<<')&&!!admitted&&admitted.phase==='sending'&&liveAdmitted?.phase==='sending',after);
+        // Baseline diagnosis: the remaining Reply pill can still be sent explicitly after the old Send settles.
+        if(!after.sent.length){
+          const staged=Object.values(core.state().pills).find(p=>p.box===replyBox&&p.role!=='instruction'&&p.text.trim());
+          if(staged){w.opcReply.open({star:{key:KEY}});await sleep(20);core.tapPill(staged.id);const loaded=e.$('textarea')?.value===staged.text;
+            e.$('.opc-note-save').click();await until(()=>fx.posts.length===2,'manual recovery');scenarios.at(-1).manual={loaded,sent:e.snapshot().sent.length,status:e.status()};}
+        }
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
     }
@@ -344,15 +481,9 @@
     for(const device of ['phone','desktop'])for(const activity of activities)for(const backend of (activity==='plus-new-draft'?['claude','opencode']:['claude']))for(const closed of (['other-manager-flight','reconnect','readiness','hidden','holding','missing-draft'].includes(activity)?[true,false]:[true])){
       const name=device+' · '+(activity==='plus-new-draft'?backend+' · ':'')+(closed?'closed':'open')+' · '+activity;let e;
       try{
-        e=await page(device,backend);const {w,d,fx,store,box}=e;
-        // The page's own status/toast node, watched as it is written: the staging line appears when the reply's blocks land and its
-        // automatic Send stages its own chip, before the earlier Send it waits for has settled.
+        e=await page(device,backend);const {w,d,fx,core,store,box}=e,replyBox=replyBoxOf(KEY);
+        const openReply=async key=>{if(!w.opcReply.isOpen())w.opcReply.open({star:{key}});await until(()=>w.opcReply.isOpen(),'Reply view');};
         let plusStatus=null;
-        if(activity==='plus-new-draft'){
-          const el=d.getElementById(e.isPhone?'m-status':'status'),seen=[],proto=Object.getOwnPropertyDescriptor(w.Node.prototype,'textContent');
-          Object.defineProperty(el,'textContent',{configurable:true,get(){return proto.get.call(this);},set(v){seen.push(String(v));proto.set.call(this,v);}});
-          plusStatus=seen;
-        }
         const earlier=async()=>{
           if(activity==='other-manager-flight'){await e.select(1);fx.postHold=true;e.edit(box,'OTHER MANAGER MESSAGE');e.send();await until(()=>fx.posts.length===1,'other Manager Send');await e.select(0);}
           if(activity==='reconnect'||activity==='readiness'){
@@ -376,73 +507,158 @@
         if(activity==='second-chain'){await e.writer(0);await e.start(KEY2);if(w.opcReply.isOpen())e.$('.opc-reply-close').click();await e.writer(1);fx.postHold=true;await e.land(1);await until(()=>fx.posts.length===1,'second chain Send');}
         if(activity==='hidden'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));}
         if(activity.startsWith('queued-')){fx.postHold=true;e.edit(box,'EARLIER SEND');e.send();await until(()=>fx.posts.length===1,'earlier Send');}
-        // The staged reply's chip waits above the main box for an earlier Send to A; B is selected while it waits (Manager-Session-305:
+        // The Reply's own pill waits for an earlier Send to A. B may be selected while it waits (Manager-Session-305:
         // that pill used to break with a red ! on the switch). It must still reach A, once.
         if(activity==='retarget-waiting'){fx.postHold=true;e.edit(box,'EARLIER SEND');e.send();await until(()=>fx.posts.length===1,'earlier Send');}
         if(activity==='hidden-post')fx.postHold=true;
-        await e.writer(0);await e.land(0,{gap:activity==='missing-draft',during:activity.startsWith('main-')?()=>{e.edit(box,box.value+' Still dictating as the blocks land.');fx.holdingAtLand=w.opcReply.reply(KEY)?.holding?.text;}:null});
+        await e.writer(0);await e.land(0,{gap:activity==='missing-draft',during:activity.startsWith('main-')?()=>{
+          e.edit(box,box.value+' Still dictating as the blocks land.');
+          fx.replyAtLand=Object.values(core.state().pills).filter(p=>p.box===replyBox).map(p=>({id:p.id,text:p.text}));
+          fx.instructionAtLand=replyInstruction(e,KEY)?.text;
+        }:null});
         const before=e.snapshot();scenarios.push({name,focus,before});
         const waiting=['other-manager-flight','reconnect','readiness','second-chain','plus-new-draft','retarget-waiting'].includes(activity)||activity.startsWith('queued-'),stopped=['holding','missing-draft'].includes(activity);
         check(name+' · expected immediate Send or deliberate stop',waiting?before.sent.length===(activity==='second-chain'?1:0):stopped?before.sent.length===0:before.sent.length===1,before);
         if(waiting){
           if(activity.startsWith('queued-')){
-            const id=fx.stages[0].id;d.querySelector('.dr-chip[data-id="'+id+'"]')?.click();
-            if(activity==='queued-edit')e.edit(box,'EDITED WAITING REPLY');
+            await openReply(KEY);
+            const waitingBlock=replyBlocks(e,KEY)[0],wasWaiting=waitingBlock?.phase==='waiting';
+            if(activity!=='queued-manual'){
+              e.$('.opc-structure-cancel').click();
+              await until(()=>!replyBlocks(e,KEY).some(p=>p.work.some(j=>j.kind==='send')),'the real waiting Reply Cancel');
+            }else core.tapPill(waitingBlock.id);
+            if(activity==='queued-edit')e.edit(e.$('textarea'),'EDITED WAITING REPLY');
             if(activity==='queued-delete'){
-              rightClick(e,id);
-              check(name+' · the real staged Reply has an enabled Delete draft menu item',draftMenuItem(e,'Delete draft')?.disabled===false);
-              deleteFromMenu(e);
-              check(name+' · the menu deletes the actual staged Reply, with its words recoverable',!store.get(id)&&store.deleted()?.text===fx.stages[0].text,e.snapshot());
+              check(name+' · the waiting Reply pill has its own enabled ✕ after its real Cancel',wasWaiting&&!!replyCross(e,waitingBlock.id)&&replyCross(e,waitingBlock.id).disabled===false);
+              let deleteAsks=0;w.confirm=()=>{deleteAsks++;return true;};
+              replyCross(e,waitingBlock.id).click();
+              check(name+' · its ✕ asks once and deletes only that pill; its exact words wait in the one bin',
+                deleteAsks===1&&!core.state().order[replyBox].includes(waitingBlock.id)&&core.state().bin===waitingBlock.id&&
+                core.state().pills[waitingBlock.id]?.text===waitingBlock.text,e.snapshot());
             }
-            if(activity==='queued-manual')await w.page.send(); // same waiting draft through the actual ordinary Send entry
+            if(activity==='queued-manual')e.$('.opc-note-save').click(); // that Reply's own Send entry, never main Send
+            scenarios.at(-1).cancelled={block:waitingBlock?.id,text:replyBlocks(e,KEY)[0]?.text,sendId:replyBlocks(e,KEY)[0]?.sendId};
           }
-          let plus=null;
           if(activity==='plus-new-draft'){
-            // The page's own ＋ in its draft row (switchDraft(null) → drafts.openEmpty()) while the reply's chain waits, then words in
-            // the new empty draft.
-            const beforeId=store.activeId(),beforeDraft=store.get(beforeId);
-            plus={seen:plusStatus,beforeId,beforeText:beforeDraft?.text,beforeRev:beforeDraft?.rev};
+            // The page's own ＋ in its draft row while the reply's chain waits, then words in the new empty pill.
+            const beforeId=e.isPhone?core.state().shown.main:store.activeId(),beforeDraft=e.isPhone?core.state().pills[beforeId]:store.get(beforeId);
             d.querySelector(e.isPhone?'#m-drafts .dr-add':'#drafts .dr-add').click();await sleep(5);
-            plus.id=store.activeId();plus.openedWith=store.get(plus.id)?.text;
+            plusStatus={id:e.isPhone?core.state().shown.main:store.activeId(),openedWith:e.isPhone?core.state().pills[core.state().shown.main]?.text:store.active()?.text,beforeId,
+              beforeText:beforeDraft?.text,beforeRev:e.isPhone?beforeDraft?.version:beforeDraft?.rev};
             e.edit(box,'NEW DRAFT WORDS');await sleep(5);
-            plus.typed=box.value;plus.beforeUnchanged=store.get(plus.beforeId)?.text===plus.beforeText&&store.get(plus.beforeId)?.rev===plus.beforeRev;
+            plusStatus.typed=box.value;
+            plusStatus.beforeUnchanged=e.isPhone?core.state().pills[plusStatus.beforeId]?.text===plusStatus.beforeText&&core.state().pills[plusStatus.beforeId]?.version===plusStatus.beforeRev
+              :store.get(plusStatus.beforeId)?.text===plusStatus.beforeText&&store.get(plusStatus.beforeId)?.rev===plusStatus.beforeRev;
+            plusStatus.waiting=core.status(replyBlocks(e,KEY)[0]?.id);
           }
-          if(activity==='retarget-waiting'){await e.select(1);await sleep(30);scenarios.at(-1).switched={chips:e.snapshot().draftChips,staged:store.get(fx.stages[0]?.id)};}
+          if(activity==='retarget-waiting'){await e.select(1);await sleep(30);
+            const blk=replyBlocks(e,KEY)[0];
+            scenarios.at(-1).switched={main:[...core.state().order.main],block:blk&&{id:blk.id,phase:blk.phase,sendId:blk.sendId,to:blk.to}};}
           fx.postHold=false;if(activity==='other-manager-flight'||activity==='second-chain'||activity==='plus-new-draft'||activity==='retarget-waiting')fx.posts[0].release();
           else if(activity.startsWith('queued-'))fx.posts[0].release();
           else {fx.pendingReady=false;if(activity==='reconnect')fx.reconnects[0]();else fx.readiness.splice(0).forEach(fn=>fn());}
           await until(()=>!w.page.state.sending,'earlier work settled');await sleep(150);const after=e.snapshot();scenarios.at(-1).after=after;
           check(name+' · automatic reply follows the earlier Send exactly once (edited/deleted words are not sent)',activity==='queued-edit'||activity==='queued-delete'?fx.posts.length===1:fx.posts.length===2&&after.sent.length===(activity==='second-chain'?2:1),after);
           if(activity==='retarget-waiting')check(name+' · the waiting reply survives the switch and reaches A, not B',after.sent.length===1&&after.sent[0]?.target===fx.managers[0].executionId&&
-            scenarios.at(-1).switched?.staged?.mark!=='failed',{after,switched:scenarios.at(-1).switched});
-          if(activity==='queued-edit')check(name+' · edited words kept on their own chip',box.value==='EDITED WAITING REPLY'&&store.get(fx.stages[0].id)?.text===box.value,after);
+            scenarios.at(-1).switched?.block?.phase!=='failed',{after,switched:scenarios.at(-1).switched});
+          if(activity==='queued-edit')check(name+' · edited words kept on their own Reply pill',e.$('textarea')?.value==='EDITED WAITING REPLY'&&replyBlocks(e,KEY).some(p=>p.text==='EDITED WAITING REPLY'),after);
           if(activity==='plus-new-draft'){
             const replyPost=fx.posts[1];
-            check(name+' · the reply sends once, from its own staged chip and with its whole text',after.sent.length===1&&fx.posts.length===2&&fx.stages.length===1&&
-              replyPost?.body.original===fx.stages[0].text&&replyPost.body.submitted.includes('**User says:**\n\nMy answer is yes.'),after);
-            check(name+' · the new draft keeps exactly the typed words and is not sent',store.activeId()===plus.id&&box.value==='NEW DRAFT WORDS'&&store.get(plus.id)?.text==='NEW DRAFT WORDS'&&plus.openedWith===''&&
+            check(name+' · the reply sends once, from its own Reply pill and with its whole text',after.sent.length===1&&fx.posts.length===2&&
+              replyPost?.body.original?.includes('**↩ REPLY TO AN EARLIER MESSAGE.**')&&replyPost.body.submitted.includes('**User says:**\n\nMy answer is yes.'),after);
+            check(name+' · the new draft keeps exactly the typed words and is not sent',(e.isPhone?core.state().shown.main:store.activeId())===plusStatus.id&&box.value==='NEW DRAFT WORDS'&&
+              (e.isPhone?core.state().pills[plusStatus.id]?.text:store.get(plusStatus.id)?.text)==='NEW DRAFT WORDS'&&plusStatus.openedWith===''&&
               !String(fx.posts[1]?.body.submitted||'').includes('NEW DRAFT WORDS')&&!String(fx.posts[0]?.body.submitted||'').includes('NEW DRAFT WORDS'),after);
-            check(name+' · the draft that was in the box before ＋ is untouched',plus.beforeUnchanged&&store.get(plus.beforeId)?.text===plus.beforeText,after);
-            check(name+' · staging says the reply sends by itself from its own chip',plus.seen.some(t=>t.includes('↩ Reply sending by itself from its')),{seen:plus.seen,after});
+            check(name+' · the draft that was in the box before ＋ is untouched',plusStatus.beforeUnchanged&&
+              (e.isPhone?core.state().pills[plusStatus.beforeId]?.text:store.get(plusStatus.beforeId)?.text)===plusStatus.beforeText,after);
+            check(name+' · the real core status says the Reply waits for the one Send slot',/one at a time/.test(String(plusStatus.waiting||'')),{status:plusStatus.waiting,after});
           }
           if(!activity.startsWith('queued-')&&after.sent.length===(activity==='second-chain'?1:0)){
-            const staged=fx.stages.find(s=>s.text.includes('My answer is yes.')),n=fx.posts.length;
-            d.querySelector('.dr-chip[data-id="'+staged.id+'"]')?.click();const loaded=box.value===staged.text,note=store.get(staged.id)?.note;
-            e.send();await until(()=>fx.posts.length===n+1,'manual recovery');scenarios.at(-1).manual={loaded,note,sent:e.snapshot().sent.length,status:e.status()};
+            const staged=replyBlocks(e,KEY).find(p=>p.text.includes('My answer is yes.'));const n=fx.posts.length;
+            if(staged){await openReply(KEY);core.tapPill(staged.id);const loaded=e.$('textarea')?.value===staged.text,note=staged.note;
+              e.$('.opc-note-save').click();await until(()=>fx.posts.length===n+1,'manual recovery');scenarios.at(-1).manual={loaded,note,sent:e.snapshot().sent.length,status:e.status()};}
           }
         }
         // Origin binding (Manager-Session-305, [ap:SBOX9J]): → Send was pressed with A selected, so the reply reaches A even though
         // B was selected before its blocks landed; the selection stays on B. (The code before the origin fix sent it to B.)
         if(activity==='retarget')check(name+' · bound at → Send: reply reaches starting Manager A, not B selected meanwhile',before.sent[0]?.target===fx.managers[0].executionId&&before.sent.length===1,before);
         if(activity==='view-only')check(name+' · read-only Chat changes no Send target: reply still reaches A',before.sent[0]?.target===fx.managers[0].executionId,before);
-        if(activity.startsWith('main-'))check(name+' · main input never reaches holding, changes no staged reply or witness',box.value==='Other thread: dictating while Reply runs. Still dictating as the blocks land.'&&fx.holdingAtLand===''&&fx.stages.length===1&&!fx.stages[0].text.includes('Other thread')&&before.sent.length===1,before);
-        if(stopped){const chip=d.querySelector('.opc-reply-chip');chip?.click();scenarios.at(-1).tap={reopened:w.opcReply.isOpen(),status:e.$('.opc-note-status')?.textContent,text:e.$('textarea')?.value};
-          check(name+' · deliberate stop still keeps words and the ↩ chip reopens Reply',w.opcReply.isOpen()&&fx.stages.length===0&&(activity==='missing-draft'||e.$('textarea')?.value.includes('MORE WORDS')),e.snapshot());
+        if(activity.startsWith('main-'))check(name+' · main input never reaches Reply, changes no staged reply or witness',
+          box.value==='Other thread: dictating while Reply runs. Still dictating as the blocks land.'&&
+          (fx.replyAtLand||[]).every(p=>!String(p.text).includes('Other thread'))&&fx.instructionAtLand==='My answer is yes.'&&before.sent.length===1,before);
+        if(stopped){
+          await openReply(KEY);
+          const instr=replyInstruction(e,KEY);
+          scenarios.at(-1).tap={reopened:w.opcReply.isOpen(),status:e.$('.opc-note-status')?.textContent,text:e.$('textarea')?.value,note:instr?.note};
+          check(name+' · deliberate stop still keeps words and the turn entry reopens Reply',w.opcReply.isOpen()&&!fx.posts.some(p=>p.body.submitted?.includes('**User says:**'))&&
+            (activity==='missing-draft'||e.$('textarea')?.value.includes('MORE WORDS')),e.snapshot());
           if(activity==='missing-draft')e.edit(e.$('textarea'),'Filled the missing reply.');e.$('.opc-note-save').click();await until(()=>fx.posts.length===1,'manual pill Send');
           scenarios.at(-1).manual={loaded:true,filledGap:activity==='missing-draft',sent:e.snapshot().sent.length,status:e.status()};}
         if(activity==='hidden'){Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(30);check(name+' · visible again, same single Send and no cancelled writer',fx.posts.length===1&&fx.providers.length===1&&fx.writers.length===1,e.snapshot());}
-        if(activity==='hidden-post'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));fx.posts[0].release();await until(()=>!w.page.state.sending,'Send settles while hidden');Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(25);check(name+' · hiding during the real host handoff neither cancels nor repeats it',fx.posts.length===1,e.snapshot());}
+        if(activity==='hidden-post'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));fx.posts[0].release();await until(()=>!core.state().sendingNow,'Send settles while hidden');Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(25);check(name+' · hiding during the real host handoff neither cancels nor repeats it',fx.posts.length===1,e.snapshot());}
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
+      }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
+    }
+    // The separate no-peer-ACK consequence, its own case and its own declared uncertain reply; it changes no existing
+    // response. The uncertain earlier Send ends Failed with its exact words and id, and is not auto-resent. A later
+    // Reply then goes out once. An explicit same-id retry produces no second semantic delivery: the host's once-only
+    // rule acknowledges the same native message, and transport attempts are counted separately. The earlier Send is
+    // the phone's core main pill; the desktop's main is the deferred legacy owner, whose one later-Reply boundary is
+    // the in-flight matrix above.
+    for(const device of ['phone']){
+      const name=device+' · Reply after uncertain Send';let e;
+      try{
+        e=await page(device,'claude',{protocol:{receipts:new Map(),delivered:new Set()}});const {w,fx,core,box}=e;
+        fx.uncertainSend=true;
+        e.edit(box,'AN EARLIER MESSAGE THAT MAY HAVE ARRIVED');e.send();
+        await until(()=>fx.posts.length===1&&Object.values(core.state().pills).some(p=>p.box==='main'&&p.phase==='failed'),'uncertain earlier Send');
+        const failed=Object.values(core.state().pills).find(p=>p.box==='main'&&p.phase==='failed'),earlierId=failed?.sendId;
+        check(name+' · the uncertain earlier Send ends Failed with its exact words and id, and is not auto-resent',
+          failed?.text==='AN EARLIER MESSAGE THAT MAY HAVE ARRIVED'&&!!earlierId&&fx.posts.length===1&&fx.receipts.get(earlierId)?.uncertain===true,e.snapshot());
+        fx.uncertainSend=false;fx.ack=true;
+        await e.start();await e.writer(0);await e.land();
+        await until(()=>fx.posts.length===2&&!core.state().pills[replyBlocks(e,KEY)[0]?.id],'later Reply once');
+        const replyPost=fx.posts[1],replyId=replyPost.body.messageUuid;
+        check(name+' · the later Reply delivers exactly once while the earlier words and id stay',
+          !!replyPost&&replyPost.body.submitted.includes('**User says:**\n\nMy answer is yes.')&&!!fx.delivered.has(replyId)&&
+          core.state().pills[failed.id]?.text===failed.text&&core.state().pills[failed.id]?.sendId===earlierId,e.snapshot());
+        // Explicit same-id retry through the page's own main Send after selecting the failed pill.
+        core.tapPill(failed.id);e.send();
+        await until(()=>fx.posts.length===3&&!core.state().pills[failed.id],'explicit same-id retry');
+        check(name+' · the explicit same-id retry reuses words, id and destination and adds no second semantic delivery',
+          fx.posts[2].body.messageUuid===earlierId&&fx.posts[2].body.original===failed.text&&fx.posts[2].body.executionId===failed.to.executionId&&
+          fx.delivered.size===2&&fx.receipts.get(earlierId)?.already===true,e.snapshot());
+        check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
+      }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
+    }
+    // R6: a reload with a Send in flight and no ACK keeps the exact words, id and destination and starts no second
+    // POST. The late ACK then settles only that one submission at the host; the reloaded page has started nothing.
+    {
+      const name='phone · Reply Send reload';let e;
+      try{
+        const protocol={receipts:new Map(),delivered:new Set()};
+        e=await page('phone','claude',{protocol});let {w,fx,core,box}=e;
+        fx.ack=true;fx.postHold=true;
+        await e.start();await e.writer(0);await e.land();
+        await until(()=>fx.posts.length===1&&core.state().sendingNow,'held Reply Send');
+        const held=core.state().pills[core.state().sendingNow],sendId=held.sendId,to=held.to,first=fx.posts[0],oldFx=fx,oldCore=core;
+        check(name+' · the page holds the exact words, id and captured destination while its Send is in flight',
+          held.box===replyBoxOf(KEY)&&held.text===first.body.original&&held.text.includes('**User says:**\n\nMy answer is yes.')&&
+          !!sendId&&to?.origin?.executionId===fx.managers[0].executionId);
+        e=await page('phone','claude',{storage:fx.store,protocol});({w,fx,core,box}=e);
+        check(name+' · a reload with no ACK keeps the same words, id and destination and starts no second POST',
+          fx.posts.length===0&&core.state().pills[held.id]?.text===held.text&&core.state().pills[held.id]?.sendId===sendId&&
+          JSON.stringify(core.state().pills[held.id]?.to)===JSON.stringify(to),e.snapshot());
+        // The host's late ACK settles the earlier request in the destroyed document; the reloaded page starts nothing.
+        first.release();await oldCore.settled();
+        check(name+' · the late ACK settles only that submission at the host, and the reloaded page still starts nothing',
+          oldFx.delivered.size===1&&oldFx.delivered.has(sendId)&&fx.posts.length===0&&core.state().pills[held.id]?.sendId===sendId,e.snapshot());
+        w.opcReply.open({star:{key:KEY}});core.tapPill(held.id);
+        e.$('.opc-note-save').click();
+        await until(()=>fx.posts.length===1&&!core.state().pills[held.id],'explicit retained Reply retry after reload');
+        check(name+' · explicit retry reuses the exact Reply id words and destination; ACK removes only that submission without another semantic delivery',
+          fx.posts[0].body.messageUuid===sendId&&fx.posts[0].body.original===held.text&&
+          fx.posts[0].body.executionId===first.body.executionId&&protocol.delivered.size===1&&!core.state().pills[held.id],e.snapshot());
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
     }
     }
