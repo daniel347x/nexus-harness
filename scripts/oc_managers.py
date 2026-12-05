@@ -512,7 +512,7 @@ def inbox_how(agent: dict) -> str:
     from engine.seats import policy
     return (f"the inbox agent {agent.get('title') or 'Inbox'} ({agent['status']}): it settles bookkeeping itself and "
             f"batches the rest to the primary every {policy.window() / 60:g} minutes (what the delivery table sends at "
-            "once goes straight to the primary)")
+            "once goes straight to the primary, a program's question to the Desk first)")
 
 
 def inbox_target(state: dict) -> dict:
