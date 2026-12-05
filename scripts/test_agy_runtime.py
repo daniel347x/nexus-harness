@@ -417,7 +417,8 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
     assert pending['context']['occupancy'] is None and pending['delivery']['observation_pending']
     assert delivery.prepare({'initialNumSteps': 7}, 'before completion',
                             continuity=pending['context']['source'], watermark=10) == {}
-    assert delivery.results()[-1]['state'] == 'retained'
+    later = next(result for result in delivery.results() if result['tool_call_id'] == 'neutral later call')
+    assert later['state'] == 'retained'
     assert wait() == 2
     # The original RUNNING bytes stay unchanged; native appends its task completion.
     with owner.path.open('ab') as file:
