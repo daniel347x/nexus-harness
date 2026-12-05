@@ -211,7 +211,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine keeps the narrow emoji-feedback rule and source wording. Each request uses its captured pill and signal. writerBlocks accounts for source; writer completion never acknowledges Send. Direct delivery keeps the retained id and actual host acknowledgement. A refused submission stays on its named colour pill; no text store recorder lane or queue lives here.,
+    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine keeps source wording emoji feedback and the existing billed cost/cache disclosure after the core applies or drops its answer. Each request uses its captured pill and signal. writerBlocks accounts for source; writer completion never acknowledges Send. Direct delivery keeps the retained id and actual host acknowledgement. A refused submission stays on its named colour pill; no text store recorder lane or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine(), core = globalThis.opcRefineCore;
@@ -222,7 +222,10 @@
         const settings = E.refineSettings(), region = context.job.region;
         if (!settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '.');
         if (!region.transcription.trim()) throw new Error(region.sinceBreak ? 'Nothing after the last break line; your text is unchanged.' : 'The selection is empty; your text is unchanged.');
+        const what = region.sinceBreak ? 'the part after the last break line (---, ... or …)' : region.usingSelection ? 'the selection' : 'the whole text';
+        said(r, 'Refining ' + what + '… reading its conversation');
         const turn = await readTurn(r, settings, context.signal), meta = state().pills[context.pill]?.meta || {};
+        said(r, 'Refining ' + what + '… ' + turn.said);
         const block = core.replyContext({ turn: turn.item, after: turn.after, summary: meta.kind === 'words' ? '' : meta.summary || '', call: turn.kind === 'call', message: meta.kind === 'words' });
         const doubt = context.job.kind === 'chunk' ? core.doubtedWords(region.transcription, context.doubted) : '';
         const parts = E.refineParts();
@@ -234,7 +237,18 @@
           thinking: core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium',
           ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
           system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal: context.signal });
-        E.spent(result);
+        const paid = E.spent(result);
+        // Presentation observes the real job boundary. A dropped or cancelled
+        // answer must not be called applied, and this listener owns no words.
+        let stop = () => {};
+        stop = c.subscribe(s => {
+          const p = s.pills[context.pill];
+          if (p?.work.some(job => job.id === context.job.id)) return;
+          stop();
+          if (!p || context.signal.aborted) return;
+          if (p.note) said(r, p.note, true);
+          else said(r, 'Refined ' + what + ' ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + paid + '.');
+        });
         return core.unmarkDoubted(String(result.text).replace(/\s+$/, ''), doubt, region.transcription);
       },
       async structure(context) {
@@ -381,6 +395,14 @@
     view.after.textContent = refining && job.afterBreak ? 'Cancel' : 'After ---';
     view.refine.disabled = refining && !!job.afterBreak;
     view.after.disabled = refining && !job.afterBreak;
+    const E = engine(), core = globalThis.opcRefineCore, refineLevel = E.refineSettings().thinking;
+    core.thinkingWarning(refineLevel, view.refine, view.after);
+    const writerLevel = E.writerSettings().thinking;
+    core.thinkingWarning(isInstruction ? writerLevel : '', view.go, view.full);
+    const levels = core.THINK_LEVELS;
+    const chainLevel = isInstruction && levels.indexOf(writerLevel) > levels.indexOf(refineLevel) ? writerLevel : refineLevel;
+    core.thinkingWarning(chainLevel, view.chain);
+    for (const row of view.rabRows) core.thinkingWarning(chainLevel, ...row.children);
     view.undo.hidden = p?.undo == null;
     view.box.placeholder = isInstruction ? 'What are you replying to? Leave it blank for one block per topic.' : 'Your words for this block, or another topic.';
     const choice = choiceOf(r); view.destination.hidden = !choice.verdict && !choice.toCurrent;
@@ -418,7 +440,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance and the older/current Manager warning and accessible choice; a live reopen replaces only the earlier archived status. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; manual Refine keeps Cancel on its pressed whole or After break control. Closing cuts and preserves work. No old Reply import or independent words owner.,
+   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance older/current Manager choice and pre-click thinking disclosures; a live reopen replaces only the earlier archived status. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; manual Refine keeps Cancel on its pressed control and reports actual billed work. Closing cuts and preserves work. No old Reply import or independent words owner.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -522,7 +544,10 @@
     if (!globalThis.opcComposer) return false;
     return pills(boxOf(key)).some(p => p.text.trim() || p.work.length || p.role === 'block');
   }
-  if (globalThis.addEventListener && globalThis.opcNoteEditor?.engine) wireLift();
+  if (globalThis.addEventListener && globalThis.opcNoteEditor?.engine) {
+    wireLift();
+    globalThis.opcRefineCore.watchThinkingWarning(paint);
+  }
   globalThis.opcReply = Object.freeze({
     open, close, isOpen: () => !!view, refreshDestination: paint,
     shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
