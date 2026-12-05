@@ -2980,6 +2980,15 @@ def _single_edit_ack(reply, name):
              code="invalid_acknowledgement", step=name, outcome="unknown")
 
 
+def _batch_edit_ack(reply, name, count):
+    edits = reply.get("edit_results")
+    _require(reply.get("success") is True and reply.get("edits_applied") == count and
+             isinstance(edits, list) and len(edits) == count and
+             all(edit.get("matched") is True and edit.get("replacement_count", 1) == 1 for edit in edits),
+             f"The {name} acknowledgement must report every edit matched and applied once.",
+             code="invalid_acknowledgement", step=name, outcome="unknown")
+
+
 def _after_witness(note, search, replacement):
     return bool(replacement and note.count(replacement) == 1 and
                 note.replace(replacement, "", 1).count(search) == 0)
@@ -3029,6 +3038,50 @@ async def exact_edit(journal, name, *, runtime, target, search, replacement):
 
         return await keyed_effect(journal, name, runtime=runtime, family="node", verb="edit", params=params,
                                   witness=witness, reconcile=reconcile, verify=verify)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@batch_state_edits,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Send one planned state phase as a single governed note_edits write: every edit acknowledges one matched applied result, an unknown outcome reconciles field by field from the live note and a half-proved batch stays unknown.,
+# ]
+async def batch_state_edits(journal, phase, *, runtime, target, saved):
+    """Apply one phase's planned edits as one governed note_edits write proving every field's after-state."""
+    name = phase + " field batch"
+    key = journal.plan["state"]["key"]
+    params = {"node_handle": target, "replace_all": False, "diff": "none",
+              "note_edits": [{"search": edit["search"], "replace": edit["replace"]} for edit in saved["edits"]]}
+    witness = {"edits": [{"field": edit["field"], "before": edit["search"], "after": edit["replace"]}
+                         for edit in saved["edits"]],
+               "note_before_sha256": saved["basis_sha256"], "note_after_sha256": saved["after_sha256"]}
+
+    async def reconcile(effect):
+        _, live = await runtime.wf.read_note(target)
+        value = _record(live, key)
+        if value is not None and (_digest(live) == saved["after_sha256"] or value == saved["after_value"]):
+            return {"target": target, "readback": {"note_sha256": _digest(live)},
+                    "reconciliation": "Every field's intended after-state is proved on the live note; no write was repeated."}
+        if value == saved["before_value"]:
+            return None
+        fields = {edit["field"] for edit in saved["edits"]}
+        half = sorted(field for field in fields
+                      if value is None or value.get(field) not in (saved["before_value"].get(field),
+                                                                   saved["after_value"].get(field)))
+        _require(False, f"The {name} batch outcome is half-proved on the live note "
+                        f"({', '.join(half) or 'the record'}); reconcile field by field, never certify the phase whole.",
+                 code="state_conflict", step=name, outcome="unknown")
+
+    async def verify(effect):
+        _batch_edit_ack(effect["result"], name, len(saved["edits"]))
+        _, live = await runtime.wf.read_note(target)
+        _require(_digest(live) == saved["after_sha256"] or _record(live, key, required=True) == saved["after_value"],
+                 f"The {name} readback does not prove every field's after-state.",
+                 code="state_readback", step=name, outcome="unknown")
+        return {"target": target, "readback": {"note_sha256": _digest(live)}}
+
+    return await keyed_effect(journal, name, runtime=runtime, family="node", verb="edit", params=params,
+                              witness=witness, reconcile=reconcile, verify=verify)
 
 
 async def _freeze_artifact(journal, name, *, runtime, target, source):
@@ -3530,8 +3583,14 @@ def _phase_state_edits(state, changes, removals):
     return edits, note
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_state_phase,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Plan one resumable phase of exact ConductorState field edits against the planning baseline and send them as one governed note_edits batch whose readback proves every field; the phase title stays its own keyed effect.,
+# ]
 async def _state_phase(journal, phase, desired, *, runtime, baseline=None):
-    """Persist exact phase edits before effects, preserving disjoint live fields on resume."""
+    """Persist exact phase edits before effects as one governed batch write, preserving disjoint live fields on resume."""
     key = "state phase " + phase
     if journal.data.get(key, {}).get("completed"):
         return
@@ -3556,11 +3615,12 @@ async def _state_phase(journal, phase, desired, *, runtime, baseline=None):
         changes.update(version=int(live.get("version", 0)) + 1, updated=_clock(runtime))
         state = {**plan["state"], "name": name, "note": note, "value": live}
         edits, after = _phase_state_edits(state, changes, [f for f in removals if f in live])
-        saved = journal.data[key] = {"edits": edits, "after_sha256": _digest(after), "completed": False}
+        saved = journal.data[key] = {"edits": edits, "after_sha256": _digest(after), "completed": False,
+                                     "basis_sha256": _digest(note), "before_value": copy.deepcopy(live),
+                                     "after_value": _record(after, plan["state"]["key"], required=True)}
         journal.save()
-    for edit in saved["edits"]:
-        await exact_edit(journal, f"{phase} field: {edit['field']}", runtime=runtime, target=target,
-                         search=edit["search"], replacement=edit["replace"])
+    if saved["edits"]:
+        await batch_state_edits(journal, phase, runtime=runtime, target=target, saved=saved)
     # Each phase's title is its own resumable effect, never P2's already-completed title.
     title_effect = "state title " + phase
     name, note = await runtime.wf.read_note(target)

@@ -265,7 +265,7 @@ def test_duplicate_while_waiting_joins_and_dry_run_has_no_journal(tmp_path):
 
 
 @pytest.mark.parametrize("boundary", ["after intent", "after call", "after acknowledgement"])
-@pytest.mark.parametrize("effect", ["socket main", "state before start field: in_flight", "human capture"])
+@pytest.mark.parametrize("effect", ["socket main", "state before start field batch", "human capture"])
 def test_step_resumes_workflowy_effect_boundaries(tmp_path, boundary, effect):
     runtime = StepRuntime(tmp_path)
     install(runtime, run_block(next=full_job(), start=start_for()))
