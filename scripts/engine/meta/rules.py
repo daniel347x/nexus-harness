@@ -1818,6 +1818,77 @@ def open_waits(records: dict | None, *, typed_identity: bool = False) -> tuple[s
     return tuple(sorted({w["id"] for w in waiting}))
 
 
+# @beacon[
+#   id=engine-meta@milestone_verdict,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.8): THE milestone probe the Docket calls, never reimplements; pure over one ProgramView: unknown unless its milestones read ok (a milestone that cannot be read is never satisfied); candidates only typed items of that name (and on, when given; keeper items and prose never count); met by a complete, fresh match (at, record and source present, a revision when asked; at strictly after after, the same revision), the latest by at, the last appended among equals; else unknown while a candidate is incomplete; else unmet, or unmeetable once sealed or done.,
+# ]
+def milestone_verdict(view, *, name: str, on: str | None = None, after: float | None = None,
+                      revision: int | None = None) -> dict:
+    """``{"verdict": met | unmet | unmeetable | unknown, "item": the met item or None, "why": str}`` (§6.8). ``after``
+    is the condition's newest revision or ruling time (the caller's): evidence must be strictly later. Never reads a
+    clock, never writes, and never reads stale, unknown or conflict as satisfied or unmet."""
+    records = getattr(view, "records", None)
+    env = records.get("milestones") if isinstance(records, dict) else None
+    state = (env.get("coverage") or {}).get("state") if isinstance(env, dict) else None
+    if state != "ok":
+        return {"verdict": "unknown", "item": None,
+                "why": f"its milestones read {state or 'not_read'}: a milestone that cannot be read is never satisfied"}
+    found = [m for m in env.get("items") or () if isinstance(m, dict) and m.get("source") == "typed"
+             and m.get("name") == name and (on is None or m.get("on") == on)]
+
+    def complete(m):
+        return (_num(m.get("at")) is not None and bool(m.get("record")) and bool(m.get("source"))
+                and (revision is None or m.get("revision") is not None))
+
+    def fresh(m):
+        return (after is None or m["at"] > after) and (revision is None or m.get("revision") == revision)
+    met = [(n, m) for n, m in enumerate(found) if complete(m) and fresh(m)]
+    if met:
+        item = max(met, key=lambda pair: (pair[1]["at"], pair[0]))[1]
+        return {"verdict": "met", "item": dict(item),
+                "why": f"{name} recorded at {_utc_text(item['at'])} in {item['record']}"}
+    if any(not complete(m) for m in found):
+        return {"verdict": "unknown", "item": None,
+                "why": f"a {name} item lacks its time, record or revision: incomplete evidence is never met"}
+    over = bool((getattr(view, "lifecycle", None) or {}).get("sealed")) or getattr(view, "status", None) == "done"
+    return {"verdict": "unmeetable" if over else "unmet", "item": None,
+            "why": (f"no complete {name} evidence later than the condition" if found else f"no {name} evidence")
+            + ("; the program is over, so none can arrive" if over else "")}
+
+
+# @beacon[
+#   id=engine-meta@rebuild_reading,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.9): the Docket rebuild's whole input from one ProgramView, pure: the program, its status, lifecycle and acting Conductor (acting_conductor), its stop, its waits as typed items only (never keeper items: the Docket never reads back its own store) beside the open legacy waits as unresolved evidence (never an empty set), its milestones' typed items, each with the envelope's coverage, revision and read_at, and the view's coverage and version. It reads; it never sends, starts, tells or replays.,
+# ]
+def rebuild_reading(view) -> dict:
+    """The rebuild consumption contract (§6.9). Called on ``meta.program(p, fresh=True)``: a typed write made after
+    that read's card read is seen on the next read (one pass of lag)."""
+    records = getattr(view, "records", None)
+    records = records if isinstance(records, dict) else None
+    conductor, why = acting_conductor(view)
+
+    def typed(env):
+        return [dict(i) for i in env.get("items") or () if isinstance(i, dict) and i.get("source") == "typed"]
+
+    def envelope(env, **more):
+        if not isinstance(env, dict):
+            return None
+        return {"items": typed(env), **more, "coverage": env.get("coverage"), "revision": env.get("revision"),
+                "read_at": env.get("read_at")}
+    waits = (records or {}).get("waits")
+    legacy = [dict(i) for i in (waits or {}).get("items") or () if isinstance(i, dict) and i.get("decision") is None
+              and i.get("ended") is None] if isinstance(waits, dict) else []
+    return {"program": view.handle, "status": view.status, "lifecycle": view.lifecycle, "conductor": conductor,
+            "conductor_why": why, "stop": records.get("stop") if records else None,
+            "waits": envelope(waits, legacy=legacy) if records else None,
+            "milestones": envelope(records.get("milestones")) if records else None,
+            "coverage": view.coverage, "version": view.version}
+
+
 def is_manager(session: dict) -> bool:
     """The one Manager test (``oc_running.is_manager_session``, kept as the authority behind ``place``)."""
     from oc_running import is_manager_session

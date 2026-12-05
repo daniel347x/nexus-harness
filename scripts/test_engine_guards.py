@@ -558,3 +558,56 @@ def test_u03_every_card_rule_call_outside_tests_passes_pause():
     import program_cards
     assert "pause" in inspect.signature(program_cards.group).parameters
     assert group_calls_without_pause(REPO) == []
+
+
+# ------------------------------------------------------------------ U04 ([ap:06TT8A] §6.12 item 3): the card record's one writer
+
+CARD_WRITES = ("write", "sync", "resume", "stop", "typed_wait", "milestone")   # ProgramCards' mutations (§6.5)
+FILE_WRITES = ("write_text", "write_bytes", "publish", "_save")                  # a file written (mark_files' writer too)
+
+
+def card_record_writes(engine: Path) -> list[str]:
+    """Writes to a program's card record from the engine: from ``engine/meta/`` none at all (Meta stays read-only,
+    [ap:VXED27] §9; ``ProgramCards`` is the record's one writer), and from the watch (``switchboard/watches.py``) only
+    ``ProgramCards.stop``, its stop transition's one writer call. A mutation is a call of one of ``CARD_WRITES`` on a
+    receiver that names cards (``ProgramCards()``, ``cards``, ``self._cards``); a card file written is an ``open`` for
+    writing, or a ``FILE_WRITES`` call, whose call names cards."""
+    found = []
+    watch = engine / "switchboard" / "watches.py"
+    targets = [(path, CARD_WRITES) for path in python_files(engine / "meta")]
+    targets += [(watch, tuple(m for m in CARD_WRITES if m != "stop"))] if watch.exists() else []
+    for path, banned in targets:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            func, said = node.func, ast.unparse(node).lower()
+            if isinstance(func, ast.Attribute) and func.attr in banned and "card" in ast.unparse(func.value).lower():
+                found.append(f"{path.relative_to(engine).as_posix()}:{node.lineno} calls the card writer {func.attr}")
+            mode = next((a.value for a in node.args[1:2] if isinstance(a, ast.Constant)), None) or next(
+                (k.value.value for k in node.keywords if k.arg == "mode" and isinstance(k.value, ast.Constant)), "")
+            opened = isinstance(func, ast.Name) and func.id == "open" and any(c in str(mode) for c in "wax+")
+            written = isinstance(func, ast.Attribute) and func.attr in FILE_WRITES
+            if (opened or written) and "card" in said:
+                found.append(f"{path.relative_to(engine).as_posix()}:{node.lineno} writes a card file")
+    return sorted(set(found))
+
+
+@pytest.mark.parametrize("where, code", [
+    ("meta/planted.py", "from program_cards import ProgramCards\n\n\ndef f(p):\n"
+                        "    ProgramCards().stop(p, at=1.0, identity=['D-1'], since=None, by='meta')\n"),
+    ("meta/planted.py", "def f(cards, p):\n    cards.typed_wait(p, decision='D-1', ref='[ap:ROW001]', since=1.0, by='m')\n"),
+    ("meta/planted.py", "def f(self, p):\n    self._cards.resume(p, halted_only=True)\n"),
+    ("meta/planted.py", "def f(folder):\n    open(folder / 'program-cards' / 'ABC123.json', 'w').write('{}')\n"),
+    ("switchboard/watches.py", "\n\ndef planted(p):\n    from program_cards import ProgramCards\n"
+                               "    ProgramCards().milestone(p, name='n', on=None, at=1.0, record='[ap:ABC123]', by='w')\n"),
+], ids=["meta stops", "meta writes a typed wait", "meta stamps a resume", "meta opens a card file", "the watch writes"])
+def test_meta_never_writes_the_card_record(planted, where, code):
+    """U04 §2 invariant 2, §6.12 item 3: the card record's stop, waits, milestones and resume stamp have one writer,
+    ``program_cards.ProgramCards``; Meta never calls it or writes a card file, and the watch calls only its ``stop``.
+    Shown to bite on each planted call (in a copy of the engine), then to pass on the repository as it is."""
+    engine = planted / "scripts" / "engine"
+    assert card_record_writes(engine) == []
+    path = engine / where
+    path.write_text((path.read_text(encoding="utf-8") if path.exists() else "") + code, encoding="utf-8")
+    assert sorted({v.split(":")[0] for v in card_record_writes(engine)}) == [where]
+    assert card_record_writes(ENGINE) == []   # the repository as it is
