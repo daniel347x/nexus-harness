@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import copy
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +40,7 @@ class Daemon:
     ("steer", "steer"), ("ask", "qa"), ("seal", "log"),
     ("relay evidence", "note"), ("relay report", "report"), ("relay socket", "socket"),
     ("relay dock", "note"), ("role handover", "socket"), ("switchboard", "log"),
-    ("optimizer", "socket"), ("answer socket", "socket"), ("run-on alert", "note"),
+    ("optimizer", "socket"), ("answer socket", "socket"), ("run-on alert", "note"), ("wait marker", "log"),
 ])
 def test_shared_creators_send_kind_and_auto_id(monkeypatch, creator, expected):
     import oc_common
@@ -81,6 +82,16 @@ def test_shared_creators_send_kind_and_auto_id(monkeypatch, creator, expected):
     elif creator == "answer socket":
         import oc_view_answer
         assert asyncio.run(oc_view_answer._capture_socket(daemon, parent, name, note)) == "[ap:BORN01]"
+    elif creator == "wait marker":
+        import oc_view_run
+
+        async def result_parent(*args):
+            return parent
+
+        monkeypatch.setattr(oc_view_run, "result_parent", result_parent)
+        assert asyncio.run(oc_view_run._capture(daemon, {"title": name, "target": parent,
+                                                       "runId": "test-run", "program": parent,
+                                                       "mode": "summary"})) == "[ap:BORN01]"
     else:
         import oc_runon_alert
         assert asyncio.run(oc_runon_alert.capture(parent, note, "TEST")) == "[ap:BORN01]"
@@ -88,7 +99,8 @@ def test_shared_creators_send_kind_and_auto_id(monkeypatch, creator, expected):
     family, verb, params = daemon.calls[0]
     assert family == "anchor" and verb in ("point.capture", "dock.create")
     assert params["parent_handle"] == parent
-    assert params.get("content", params.get("description")) == note
+    if creator != "wait marker":
+        assert params.get("content", params.get("description")) == note
     assert params["record_kind"] == expected
     assert params["ap_id"] == "auto"
 
@@ -248,6 +260,55 @@ def test_observer_program_pages_are_logs_but_the_master_index_stays_unchanged(ob
     assert program["record_kind"] == "log" and "record_kind" not in master
     assert program["ap_id"] == original["pages"]["[ap:PROG1]"]["ap_id"]
     assert master["ap_id"] == original["pages"]["master"]["ap_id"]
+
+
+def test_inbox_digest_creator_passes_log_and_auto_id(monkeypatch):
+    import oc_common
+    import oc_inbox_agent
+    daemon, state = Daemon(), {"findings": {}}
+    monkeypatch.setattr(oc_common, "Workflowy", lambda: daemon)
+    monkeypatch.setattr(oc_inbox_agent, "load", lambda *args: state)
+    monkeypatch.setattr(oc_inbox_agent, "transaction", lambda *args: nullcontext(state))
+    monkeypatch.setattr(oc_inbox_agent, "seats", lambda: SimpleNamespace(
+        holder=lambda role: SimpleNamespace(page="[ap:PARENT]")))
+    monkeypatch.setattr(oc_inbox_agent, "read_log", lambda *args, **kwargs: [])
+    monkeypatch.setattr(oc_inbox_agent, "open_items", lambda *args: [])
+    monkeypatch.setattr(oc_inbox_agent, "render_digest", lambda *args, **kwargs: "The original digest.")
+    assert oc_inbox_agent.publish("2026-12-05") == "born-uuid"
+    assert len(daemon.calls) == 1
+    params = daemon.calls[0][2]
+    assert params["record_kind"] == "log" and params["ap_id"] == "auto"
+    assert "The original digest." in params["content"]
+
+
+def test_find_socket_creator_passes_socket_and_auto_id(monkeypatch, tmp_path):
+    import oc_seal
+    import oc_view_find
+    import oc_view_run
+    daemon = Daemon()
+    monkeypatch.setattr(oc_seal, "SealClient", lambda: daemon)
+
+    async def build_index(*args, **kwargs):
+        return [], [], []
+
+    async def result_parent(*args):
+        return "[ap:PARENT]"
+
+    def save_run(run, **changes):
+        run.update(changes)
+        return run
+
+    monkeypatch.setattr(oc_view_find, "build_index", build_index)
+    monkeypatch.setattr(oc_view_find, "index_text", lambda *args, **kwargs: ("The index.", 0))
+    monkeypatch.setattr(oc_view_find, "save_run", save_run)
+    monkeypatch.setattr(oc_view_run, "result_parent", result_parent)
+    monkeypatch.setattr(oc_view_find, "launch_finder", lambda *args, **kwargs: ("ses_finder", {}))
+    run = {"scratch": str(tmp_path), "question": "Where is the work?", "runId": "test-run", "agent": "test-agent"}
+    result = asyncio.run(oc_view_find.start_find(run))
+    assert result["state"] == "searching", result
+    assert len(daemon.calls) == 1
+    params = daemon.calls[0][2]
+    assert params["record_kind"] == "socket" and params["ap_id"] == "auto"
 
 
 # These are concrete program-record creators, not a generic call router. The

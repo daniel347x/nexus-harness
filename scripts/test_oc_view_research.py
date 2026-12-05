@@ -45,6 +45,7 @@ class FakeWF:
         params = dict(params or {})
         self.calls.append((family, verb, params))
         if (family, verb) == ("anchor", "point.capture"):
+            assert params["record_kind"] == "socket" and params["ap_id"] == "auto"
             self.prompt = params["content"]
             return json.dumps({"success": True, "detail": {"ap_id": "[ap:GATHER]"}})
         locator = params.get("node_handle", params.get("root_handle", family + "." + verb))
