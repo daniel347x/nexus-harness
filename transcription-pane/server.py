@@ -2612,7 +2612,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes private login renewal and independent default selection beside Manager controls and viewer reads. Departed readers skip queued history starts without cancelling native work. Inventory adds launchRow and events take lean=1 for the rounds map.,
+    #   comment=Claude accounts, controls and viewer reads share their origin funnel. Departed viewers skip queued history without cancelling native work. Manager list labels use independent display-head caches and no transcript turn ledger, never the conversation lock. Inventory adds launchRow and lean events feed the rounds map.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -2750,8 +2750,10 @@ class Handler(BaseHTTPRequestHandler):
                         if hasattr(native_reader, "attach_turn_facts"):
                             # Activity/tree summaries must never scan every host transcript. The sidebar
                             # reads these cosmetic facts only for visible rows, through /claude/turns.
-                            native_reader.attach_turn_facts([r for r in result["sessions"]
-                                if details != "0" or r.get("source") != "host"])
+                            turn_rows = [r for r in result["sessions"]
+                                if (details != "0" and args.get("role") != "Manager") or r.get("source") != "host"]
+                            if turn_rows:
+                                native_reader.attach_turn_facts(turn_rows)
                     except Exception:  # noqa: BLE001
                         pass
                     if path == "/api/claude/sessions":

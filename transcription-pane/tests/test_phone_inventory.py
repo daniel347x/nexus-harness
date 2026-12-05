@@ -115,6 +115,45 @@ class PhoneInventoryTests(unittest.TestCase):
         # Unfiltered live-first ordering stays independent of phone ordering.
         self.assertEqual(self.request()[1]['sessions'][0]['executionId'], records[0]['execution_id'])
 
+    def test_manager_http_page_and_cached_labels_never_wait_on_conversation_history(self):
+        manager = record(1, started_at=200)
+        manager.update(first_launched_at=100, last_activity_at=300)
+        self.install([manager])
+        self.native_transcript(manager['native_uuid'])
+        path = Path(self.temp.name) / 'project' / (manager['native_uuid'] + '.jsonl')
+        path.write_text(path.read_text().replace('Manager-Session-999', 'Manager-Session-999-b'))
+        answers, errors, answered = [], [], threading.Event()
+
+        def read():
+            try:
+                answers.append(self.request(role='Manager'))
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                answered.set()
+
+        # The full HTTP path includes label_sessions, not just the facade's projection.
+        with self.history.lock, patch.object(self.history, 'created_for_uuid',
+                side_effect=AssertionError('host creation must not read a transcript')):
+            thread = threading.Thread(target=read)
+            thread.start()
+            overtook = answered.wait(2)
+        thread.join(5)
+        self.assertTrue(overtook, 'the Manager list queued behind the conversation history lock')
+        self.assertEqual(errors, [])
+        self.assertEqual(answers[0][0], 200)
+        row = answers[0][1]['sessions'][0]
+        self.assertEqual((row['createdAt'], row['sessionLabel']), (100, 'Manager-Session-999-b'))
+        with patch('claude_reader.open_contained', side_effect=AssertionError('a found label is cached')):
+            self.assertEqual(self.request(role='Manager')[1]['sessions'][0]['sessionLabel'], 'Manager-Session-999-b')
+
+    def test_host_creation_fallbacks_never_read_native_history(self):
+        for fields, expected in (({'first_launched_at': 100, 'context_generation_started_at': 200,
+                                   'last_activity_at': 300}, 100),
+                                 ({'context_generation_started_at': 200, 'last_activity_at': 300}, 200),
+                                 ({'last_activity_at': 300}, 300), ({}, 0)):
+            self.assertEqual(self.reader._record_created(fields), expected)
+
     def test_host_failure_is_an_error_never_empty_success_or_native_fallback(self):
         self.native_transcript(str(uuid.UUID(int=99)))
         with patch.object(self.host, 'call', side_effect=OSError('fixture host unavailable')):

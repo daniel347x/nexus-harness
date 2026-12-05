@@ -1455,7 +1455,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Page the ONE whole-unit inventory with each generation's public actual login and optional existing-read host-load facts; source/health reads stay outside control/history lanes, with unchanged cursors, universe, Manager/live rules and explicit native history.,
+    #   comment=Page the whole-unit inventory with unchanged cursors and membership; Manager summaries never take the conversation history lane and use host launch stamps, while Programs retains its existing projection lane. Public actual login and optional host-load facts ride the existing reads.,
     # ]
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week'):
         """Read inventory sources independently, then issue the existing snapshot handles."""
@@ -1489,7 +1489,8 @@ class ClaudeFacade:
         Live mode excludes terminal records before ordering/paging, not after a history walk.
         host_row_fields supplies every record-derived display field; refs and live
         augmentation stay here and in _inventory_record.
-        Inventory and mirror host reads hold neither lane; only snapshot map access is locked.
+        Manager projection holds no history lane and reads no native creation stamp.
+        Inventory and mirror host reads hold neither lane; snapshot map access is short.
         View windows come from the one settings loader; the Manager picker's cosmetic host
         window still tolerates an older host or health outage without blocking rows.
         """
@@ -1542,9 +1543,9 @@ class ClaudeFacade:
                         pass
                     records = [r for r in records if r.get('role') == role]
                 placed = self._placed(records)   # Meta's index, read once, outside the history lane
-                # These native display seams may read files, never the host. They use
-                # only the history lane, not the maps/control lock.
-                with self.history_lock:
+                # Manager display projection uses host facts only. The Programs path
+                # retains its existing history lane; conversation correctness is unchanged.
+                with self.history_lock if role is None else nullcontext():
                     self._learn_windows(records)
                     if role is None:
                         records = self._order_records(records)
@@ -2020,24 +2021,18 @@ class ClaudeFacade:
                         known[model] = window
 
     def _record_created(self, record):
-        """When the session was created (display order only): its own transcript's first record (a
-        fork's own launch message, never the base records it copied), else its generation start,
-        else its last activity; 0 when nothing is known."""
-        try:
-            stamp = self.history.created_for_uuid(record.get('native_uuid'), record.get('cwd'))
-        except Exception:  # noqa: BLE001 - an order stamp is cosmetic; never fail the list
-            stamp = None
-        if stamp is None:
-            stamp = self._host_generation_cutoff(record)
-        if stamp is None:
-            stamp = record.get('last_activity_at')
-        return float(stamp) if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 else 0.0
+        """The host's own session launch stamp, then generation start or activity; never a transcript read."""
+        for key in ('first_launched_at', 'context_generation_started_at', 'last_activity_at'):
+            stamp = record.get(key)
+            if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
+                return float(stamp)
+        return 0.0
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._order_records,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar summary order: writable Managers then busy/waiting work and its launch ancestors before historical rows; newest activity/creation first within each priority. Creation remains the session's own transcript launch stamp, never copied fork history or its name.,
+    #   comment=Sidebar summary order: writable Managers then busy/waiting work and its launch ancestors before historical rows; newest activity/creation first within each priority. Creation comes from the host's own first launch, then generation start or activity, never a transcript scan or name.,
     # ]
     def _order_records(self, records):
         """Current work and its launch ancestors before history; Managers keep their first-page place.

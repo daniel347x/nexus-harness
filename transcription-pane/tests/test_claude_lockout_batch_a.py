@@ -194,7 +194,7 @@ class InventorySurfaceTests(FacadeFixture):
                          [execution(FAR), execution(LIVE), execution(OLDER), execution(WORKER), execution(OLD)])
         self.assertEqual([r['createdAt'] for r in rows], [2100.0, 2000.0, 1500.0, 2200.0, 900.0])
 
-    def test_creation_order_comes_from_the_transcript_first_record_not_the_name(self):
+    def test_host_creation_order_uses_host_launch_not_the_transcript_or_name(self):
         import re
         from datetime import datetime, timezone
         folder = Path(self.temp.name) / re.sub(r'[^a-zA-Z0-9]', '-', CWD)
@@ -204,10 +204,9 @@ class InventorySurfaceTests(FacadeFixture):
             json.dumps({'type': 'queue-operation', 'sessionId': OLD}) + '\n' +
             json.dumps({'type': 'queue-operation', 'timestamp': stamp, 'sessionId': OLD}) + '\n')
         rows = self.facade.sessions()['sessions']
-        # The ended Manager-Session-181 was created (first transcript record) after the
-        # worker's generation start, so it now leads everything that is not open.
-        self.assertEqual([r['executionId'] for r in rows][3:], [execution(OLD), execution(WORKER)])
-        self.assertEqual(next(r for r in rows if r['executionId'] == execution(OLD))['createdAt'], 2500.0)
+        # The host already knows this session's start; copied or later native history cannot change it.
+        self.assertEqual([r['executionId'] for r in rows][3:], [execution(WORKER), execution(OLD)])
+        self.assertEqual(next(r for r in rows if r['executionId'] == execution(OLD))['createdAt'], 900.0)
         by = {r['executionId']: r for r in rows}
         self.assertEqual((by[execution(LIVE)]['lifecycle'], by[execution(LIVE)]['capabilities']['nativeInput'],
                           by[execution(LIVE)]['capabilities']['controls']), ('live', True, True))

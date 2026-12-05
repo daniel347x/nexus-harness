@@ -602,6 +602,10 @@ a guarded host restart, then the guarded pane-server restart and a desktop/phone
 Under host load the inventory stays one walk: the Manager lists (desktop and phone) and the editor's target
 recovery ask the host for `role=Manager` only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
 arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
+Manager projection and host-row labels never take the conversation's `history_lock`.
+Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
+not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
+display-head caches use only their own short map lock, never held across file IO or conversation reads.
 The Programs inventory's existing poll skips a tick while that inventory is in flight.
 A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
 there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
