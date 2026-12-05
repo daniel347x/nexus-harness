@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -67,10 +68,7 @@ QUIET_COPY_KINDS = frozenset(("api-request-blob",))
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 AGENT_FILE = re.compile(r"agent-([A-Za-z0-9_-]{1,256})\.jsonl\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
-# Display-only session names: the Manager-Session number Dan's launch prompt carries.
-MANAGER_SESSION = re.compile(r"Manager-Session-[0-9]{1,6}(?:-[a-z])?(?![A-Za-z0-9])")
-LABEL_SCAN_BYTES = 512 * 1024
-LABEL_PROSE_MESSAGES = 3
+# Display-only session label cache settings (labels come from typed metadata/names, never prompt prose).
 LABEL_CACHE_FILES = 4096
 LABEL_MISS_SECONDS = 60
 CREATED_SCAN_BYTES = 64 * 1024
@@ -99,35 +97,14 @@ def _turn_stamp(value):
     return stamp_seconds(value)
 
 
-# A native fork's own first message (oc_seat's fork_claude_prompt): 'You are a FORK (session
-# cc-…) of cc-…'. It names the fork's own session, so an ancestor fork's copied prompt never matches.
-FORK_PROMPT = re.compile(r"You are a FORK \(session cc-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\) "
-                         r"of cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
-
-
-def _fork_prompt_session(record):
-    """The session a record's own FORK prompt names ('You are a FORK (session cc-…) of cc-…'), else None.
-
-    A fork's transcript carries the text twice: as the launch's queue-operation at the head, before
-    the copied conversation, and as the input's user record at the end of that copy. Only the session
-    the text itself names can match, so a fork-of-fork's copied ancestor prompts never do.
-    """
-    kind = record.get("type")
-    if kind == "user":
-        message = record.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-    elif kind == "queue-operation":
-        content = record.get("content")
-    else:
-        return None
-    found = FORK_PROMPT.match(content) if isinstance(content, str) else None
-    return found.group(1) if found else None
-
-
 def _transcript_session(path):
     """The session a transcript file's own name carries (a main transcript), else None."""
     stem = Path(str(path)).stem
     return stem if UUID.fullmatch(stem) else None
+
+
+def _norm_fork_at(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
 class TurnLedger:
@@ -142,13 +119,12 @@ class TurnLedger:
     be read before the first (or after the last) known one makes that end unknown.
 
     A native fork's transcript carries the base's whole conversation above the fork's own
-    first message: from that message on (`fork_at`, the fixed FORK prompt naming this
-    transcript's own session; a queue-operation of it at the head fixes the same boundary
-    before the copy is read) only its own stamped records count, so copied base history never
-    becomes the fork's own facts. A transcript without that prompt keeps today's facts.
+    launch: when the caller supplies the host record's typed `fork_at` boundary (epoch
+    seconds), only stamped records at or after `fork_at` count toward the fork's own facts,
+    so copied base history never becomes the fork's own facts. Prompt text is never parsed.
     """
 
-    def __init__(self, session=None):
+    def __init__(self, session=None, fork_at=None):
         self.signature = None
         self.stat = None
         self.offset = 0
@@ -159,8 +135,7 @@ class TurnLedger:
         self.records = self.unknown_models = self.unknown_levels = self.unreadable = 0
         self.first = self.last = None
         self.session = session if isinstance(session, str) and UUID.fullmatch(session) else None
-        self.fork_at = None
-        self.fork_started = False
+        self.fork_at = _norm_fork_at(fork_at)
         self.head_unknown = self.tail_unknown = False
         self.status = "scanning"
 
@@ -175,33 +150,6 @@ class TurnLedger:
         if self.first is None:
             self.head_unknown = True
 
-    def own_fork_prompt(self, record):
-        """Latch the boundary when `record` is this session's own FORK prompt; answer its record kind.
-
-        The user record re-anchors the boundary after the copied conversation even if a queue-operation
-        already supplied a launch stamp at the head. Repeated user echoes and ancestor prompts do not reset it.
-        """
-        if self.session is None or self.fork_started:
-            return None
-        named = _fork_prompt_session(record)
-        if named is None or named != self.session:
-            return None
-        stamp = _turn_stamp(record.get("timestamp"))
-        if stamp is not None:
-            self.fork_at = stamp
-        if record.get("type") == "user":
-            self.fork_started = True
-        return record.get("type")
-
-    def copied_region(self):
-        """Start the session's own facts at the fork boundary: everything read so far is the base's copy.
-
-        `entries` keep the copied records' per-message facts: a message's own model is a label, not a count."""
-        self.records = self.unknown_models = self.unknown_levels = self.unreadable = 0
-        self.models, self.levels = {}, {}
-        self.first = self.last = None
-        self.head_unknown = self.tail_unknown = False
-
     def _stamp(self, record):
         stamp = _turn_stamp(record.get("timestamp"))
         if stamp is None:
@@ -214,8 +162,7 @@ class TurnLedger:
         self.tail_unknown = False
 
     def observe(self, line, agent):
-        if line.startswith(b'{"type":"api-request') or (b'"assistant"' not in line and b'"user"' not in line
-                                                        and b'"queue-operation"' not in line):
+        if line.startswith(b'{"type":"api-request') or (b'"assistant"' not in line and b'"user"' not in line):
             return
         try:
             record = json.loads(line)
@@ -225,8 +172,6 @@ class TurnLedger:
             return
         if not isinstance(record, dict):
             return
-        if self.own_fork_prompt(record) == "user":
-            self.copied_region()  # the copy above the fork's own first message was read as its own
         if record.get("type") not in ("assistant", "user"):
             return
         side = record.get("agentId")
@@ -1075,83 +1020,27 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.session_label,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Display-only Manager-Session-NNN including sub-session letters from a bounded contained transcript head; a found label is cached without another file read. Only short display-cache sections are locked, never the conversation lane or head IO.,
+    #   comment=Display-only session labels come from typed host metadata (labels.manager_session) or chosen Library names, never from scanning user prompt prose; returns None for raw transcripts.,
     # ]
     def session_label(self, sid, path):
-        """The `Manager-Session-NNN[-x]` token of a transcript's first human messages, or None.
-
-        Display only. One bounded head read (LABEL_SCAN_BYTES) through open_contained; a
-        found label is cached for the file, a miss is cached until the file grows.
-        """
-        with self.label_lock:
-            cached = self.label_cache.get(path)
-            if cached is not None and cached[1] is not None:
-                self.label_cache.move_to_end(path)
-                return cached[1]
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return None
-        with self.label_lock:
-            cached = self.label_cache.get(path)
-            if cached is not None and (cached[1] is not None or cached[0] == size):
-                self.label_cache.move_to_end(path)
-                return cached[1]
-        try:
-            with open_contained(self.stores[sid]["root"], path) as source:
-                head = source.read(LABEL_SCAN_BYTES)
-        except ReaderError:
-            return None
-        label, seen = None, 0
-        for line in head.split(b"\n"):
-            try:
-                record = json.loads(line)
-            except (ValueError, UnicodeError, RecursionError):
-                continue  # the bounded head may end mid-record
-            if not isinstance(record, dict) or record.get("type") != "user" or record.get("isMeta") is True:
-                continue
-            message = record.get("message")
-            content = message.get("content") if isinstance(message, dict) else None
-            if isinstance(content, str):
-                prose = content
-            elif isinstance(content, list):
-                prose = "\n".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
-                                  and isinstance(b.get("text"), str))
-            else:
-                continue
-            if not prose.strip() or prose.lstrip().startswith(("<command-", "<local-command-", "<system-reminder>")):
-                continue  # tool results and command echoes are not the launch message
-            seen += 1
-            match = MANAGER_SESSION.search(prose)
-            if match:
-                label = match.group(0)
-                break
-            if seen >= LABEL_PROSE_MESSAGES:
-                break
-        with self.label_lock:
-            cached = self.label_cache.get(path)
-            if cached is not None and cached[1] is not None:
-                return cached[1]  # a concurrent found label always wins over an older miss
-            self.label_cache[path] = (size, label)
-            self.label_cache.move_to_end(path)
-            while len(self.label_cache) > LABEL_CACHE_FILES:
-                self.label_cache.popitem(last=False)
-            return label
+        """Return None: Manager-Session labels come from typed metadata or chosen names, never user prose."""
+        return None
 
     # @beacon[
     #   id=opc-pane@ClaudeReader.transcript_created,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Native history creation comes from its own first timestamped record or native FORK launch, cached behind the short display lock with head IO outside it. Host inventory uses its own launch fields instead; never identity or authority.,
+    #   comment=Native history creation comes from a typed fork_at boundary (when supplied) or its own first timestamped record, cached behind the short display lock with head IO outside it. Never parses prompt text.,
     # ]
-    def transcript_created(self, sid, path):
-        """Epoch seconds of a transcript's own first timestamped record, or None (display order only).
+    def transcript_created(self, sid, path, fork_at=None):
+        """Epoch seconds of a transcript's own creation: typed `fork_at` when given, else its first timestamped record.
 
         The first record never changes, so a found stamp is cached for the file; a miss is
-        cached until the file grows. One bounded head read through open_contained. A native
-        fork's own launch message (its FORK prompt, naming this transcript's session) outranks
-        the copied records above it: its stamp is the creation, never the base's first record.
+        cached until the file grows. One bounded head read through open_contained; prompt prose is never parsed.
         """
+        boundary = _norm_fork_at(fork_at)
+        if boundary is not None:
+            return boundary
         try:
             size = path.stat().st_size
         except OSError:
@@ -1166,7 +1055,6 @@ class ClaudeReader:
                 head = source.read(CREATED_SCAN_BYTES)
         except ReaderError:
             return None
-        session = _transcript_session(path)
         stamp = None
         shared = _shared_context()
         for line in head.split(b"\n"):
@@ -1176,13 +1064,10 @@ class ClaudeReader:
                 continue  # the bounded head may end mid-record
             if not isinstance(record, dict) or shared is None:
                 continue
-            if session is not None and _fork_prompt_session(record) == session:
-                found = shared.timestamp_seconds(record["timestamp"]) if isinstance(record.get("timestamp"), str) else None
-                if found is not None:
-                    stamp = found
-                    break  # the fork's own launch message is its creation
-            elif stamp is None and isinstance(record.get("timestamp"), str):
+            if isinstance(record.get("timestamp"), str):
                 stamp = shared.timestamp_seconds(record["timestamp"])
+                if stamp is not None:
+                    break
         with self.label_lock:
             cached = self.created_cache.get(path)
             if cached is not None and cached[1] is not None:
@@ -1229,26 +1114,17 @@ class ClaudeReader:
             if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
                 continue  # children are named and placed by their parent
             try:
-                needs_label = not row.get("sessionLabel") and row.get("displayRole") in (None, "manager", "unknown")
+                if (not row.get("sessionLabel") and row.get("managerSession")
+                        and row.get("displayRole") in (None, "manager", "unknown")):
+                    row["sessionLabel"] = f"Manager-Session-{row['managerSession']}"
                 if row.get("source") == "host":
-                    sid, path = None, None
-                    if needs_label:
-                        sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
-                        if sid is None:
-                            continue
-                else:
-                    with self.lock:
-                        sid, path = self._get(row.get("sessionRef"), "session")
-                if row.get("source") != "host" and row.get("createdAt") is None:
+                    continue
+                with self.lock:
+                    sid, path = self._get(row.get("sessionRef"), "session")
+                if row.get("createdAt") is None:
                     created = self.transcript_created(sid, path)
                     if created is not None:
                         row["createdAt"] = created
-                # A worker's or Conductor's first message often names the Manager Session it
-                # serves: that token names Managers (and unknown-role history) only.
-                if needs_label:
-                    label = self.session_label(sid, path)  # a launch name already wins
-                    if label:
-                        row["sessionLabel"] = label
                 if row.get("displayRole") is None:
                     role = folder_role(row.get("cwd"), bool(row.get("sessionLabel")))
                     if role:
@@ -1261,16 +1137,17 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.turn_ledger,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Model/thinking labels and first/last turn times: one transcript's recorded per-call facts (message.model, effort/perTurnEffort) and its own user/assistant record timestamps, read incrementally within a byte budget; a rewrite or replaced file starts over, an incomplete tail waits for its newline; a native fork counts only its own work from its own FORK launch message (a queue-operation of it at the head fixes the boundary before the copy is read).,
+    #   comment=Model/thinking labels and first/last turn times: one transcript's recorded per-call facts (message.model, effort/perTurnEffort) and its own user/assistant record timestamps, read incrementally within a byte budget; a rewrite or replaced file starts over, an incomplete tail waits for its newline; a native fork counts only its own work from the caller's typed fork_at boundary (never prompt prose).,
     # ]
-    def turn_ledger(self, sid, path, budget=TURN_FACT_BUDGET):
+    def turn_ledger(self, sid, path, budget=TURN_FACT_BUDGET, fork_at=None):
         """Advance one transcript's TurnLedger by at most `budget` bytes; (ledger, bytes read)."""
+        boundary = _norm_fork_at(fork_at)
         with self.lock:
             key = (sid, str(path))
             session = _transcript_session(path)
             ledger = self.turn_ledgers.get(key)
-            if ledger is None:
-                ledger = self.turn_ledgers[key] = TurnLedger(session)
+            if ledger is None or ledger.fork_at != boundary:
+                ledger = self.turn_ledgers[key] = TurnLedger(session, fork_at=boundary)
             self.turn_ledgers.move_to_end(key)
             while len(self.turn_ledgers) > TURN_FACT_FILES:
                 self.turn_ledgers.popitem(last=False)
@@ -1283,13 +1160,13 @@ class ClaudeReader:
                                                 ledger.signature == (st.st_dev, st.st_ino)):
                     return ledger, 0
                 if ledger.signature != (st.st_dev, st.st_ino) or st.st_size < ledger.offset:
-                    ledger.__init__(session)
+                    ledger.__init__(session, fork_at=boundary)
                 elif ledger.offset:
                     # Growth is trusted only while the bytes already read are unchanged.
                     start = max(0, ledger.offset - TURN_FACT_WITNESS)
                     source.seek(start)
                     if hashlib.sha256(source.read(ledger.offset - start)).digest() != ledger.witness:
-                        ledger.__init__(session)
+                        ledger.__init__(session, fork_at=boundary)
                 ledger.signature = (st.st_dev, st.st_ino)
                 source.seek(ledger.offset)
                 while used < budget:
@@ -1317,11 +1194,11 @@ class ClaudeReader:
                     ledger.stat = (st.st_size, st.st_mtime_ns) if ledger.status == "complete" else None
             return ledger, used
 
-    def host_turn_ledger(self, uuid, cwd=None, budget=TURN_FACT_BUDGET):
+    def host_turn_ledger(self, uuid, cwd=None, budget=TURN_FACT_BUDGET, fork_at=None):
         """A host session's ledger, from its own native transcript; None when there is none yet."""
         with self.lock:
             sid, path = self._host_transcript(uuid, cwd)
-            return self.turn_ledger(sid, path, budget)[0] if sid is not None else None
+            return self.turn_ledger(sid, path, budget, fork_at=fork_at)[0] if sid is not None else None
 
     def attach_turn_facts(self, rows, budget=TURN_FACT_BUDGET):
         """Attach `turnFacts` (the models, thinking levels and first/last turn times a session's own turns recorded) in place.
@@ -1340,7 +1217,7 @@ class ClaudeReader:
                             continue
                     else:
                         sid, path = self._get(row.get("sessionRef"), "session")
-                    ledger, used = self.turn_ledger(sid, path, budget)
+                    ledger, used = self.turn_ledger(sid, path, budget, fork_at=row.get("forkAt"))
                     budget = max(0, budget - used)
                     row["turnFacts"] = ledger.summary()
                 except (ReaderError, OSError, KeyError, TypeError):

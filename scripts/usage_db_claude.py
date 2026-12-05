@@ -29,8 +29,9 @@ from pathlib import Path
 import re
 import time
 
+from engine.meta.rules import fork_boundary_epoch
 from oc_claude_usage import (FIELDS, auth_kind, classify, fork_base,
-                              fork_message_base, short_title, timestamp, usage_generation)
+                              short_title, timestamp, usage_generation)
 from usage_db_store import state_get, state_put, upsert_call, upsert_session
 
 # A transcript file older than the requested window by more than this margin
@@ -286,25 +287,16 @@ class _ClaudeIngest:
         file_agent = path.stem.removeprefix("agent-") if child else ""
         record = self.records.get(file_sid) or {}
         base = fork_base(record) or (old or {}).get("base")
-        launch = record.get("first_launched_at")
-        launched = (launch if base and isinstance(launch, (int, float))
-                    and not isinstance(launch, bool) else None)
-        boundary = None
-        boundary_base = (old or {}).get("boundary_base")
-        if old is not None and old["boundary_line"] is not None:
-            boundary = old["boundary_line"]
-            base = base or boundary_base
+        launched = fork_boundary_epoch(record) if base else None
         offset = old["offset"] if old else 0
         line_no = old["lines"] if old else 0
         if old is not None and stat.st_size < offset:
             self._forget_claims(key)
             offset, line_no = 0, 0
-            boundary, boundary_base = None, None
             self.diagnostics["files_reset"] += 1
 
         meta = self._meta_for(file_sid, file_agent, path, child) if child else {}
         pending = []
-        boundary_found = False
         start_offset, start_line = offset, line_no
         try:
             with path.open("rb") as stream:
@@ -317,9 +309,7 @@ class _ClaudeIngest:
                         break  # a writer's unfinished last line: leave it for next time
                     line_no += 1
                     offset += len(raw)
-                    interesting = (b'"assistant"' in raw or
-                                   b'"custom-title"' in raw or
-                                   (b'"user"' in raw and b"You are a FORK" in raw))
+                    interesting = (b'"assistant"' in raw or b'"custom-title"' in raw)
                     if not interesting:
                         continue
                     try:
@@ -335,12 +325,6 @@ class _ClaudeIngest:
                     if kind == "custom-title":
                         title = short_title(row.get("customTitle"))
                         self._remember_session_text(f"cc-{sid}", sid, "", title)
-                        continue
-                    if kind == "user" and boundary is None and not child:
-                        own = fork_message_base(row, file_sid)
-                        if own:
-                            boundary, boundary_found = line_no, True
-                            base = base or own
                         continue
                     if kind != "assistant":
                         continue
@@ -395,29 +379,19 @@ class _ClaudeIngest:
             self.diagnostics["unreadable_transcript_files"] += 1
             return
 
-        if boundary_found and old is not None and old["offset"] > 0 \
-                and old["boundary_line"] is None and not retry:
-            # The fork message arrived after we had already consumed the copied
-            # head. Rebuild this file's claims from zero with the boundary known.
-            self._forget_claims(key)
-            self.files.pop(key, None)
-            self.diagnostics["late_fork_rescans"] += 1
-            return self.scan_file(path, retry=True)
-
         for block in pending:
             copied = None
-            if base and (block["line"] < boundary if boundary is not None else
-                         launched is not None and block["at"] < launched):
+            if base and launched is not None and block["at"] < launched:
                 copied = base
                 self.diagnostics["copied_response_blocks"] += 1
             self._merge(block, copied)
-        if base and (boundary is not None or launched is not None):
+        if base and launched is not None:
             self.diagnostics["fork_boundaries"] += 1
 
         self.files[key] = {
             "size": offset, "mtime_ns": stat.st_mtime_ns, "offset": offset,
-            "lines": line_no, "boundary_line": boundary,
-            "boundary_base": boundary_base, "base": base,
+            "lines": line_no, "boundary_line": None,
+            "boundary_base": None, "base": base,
         }
         self._save_file(key, self.files[key])
         self.diagnostics["files_scanned"] += 1

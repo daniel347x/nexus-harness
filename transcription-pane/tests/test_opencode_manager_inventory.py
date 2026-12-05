@@ -174,7 +174,9 @@ class ManagerRows(unittest.TestCase):
 
     def test_existing_program_and_quick_rows_keep_their_exact_shape(self):
         sessions = [
-            session("ses_cond0000001", title="[ap:PGBMNF]-021 · Sample Signal Lab", agent="sol"),
+            session("ses_cond0000001", title="Retitled Conductor", agent="sol",
+                    metadata={"kind": "conductor", "program": "[ap:PGBMNF]", "conductor_n": 21}),
+            session("ses_titleonly01", title="[ap:PGBMNF]-021 · Unstamped title only", agent="sol"),
             session("ses_child000003", title="Build batch (@quick subagent)", agent="quick-ds41-flash",
                     parent="ses_cond0000001"),
             session("ses_helper00001", title="[ap:PGBMNF]-001 ▸ ⚡ quick helper · [ap:WB93JF]", agent="quick-ds41-flash",
@@ -185,6 +187,9 @@ class ManagerRows(unittest.TestCase):
         rows = rows_of(sessions, busy={"ses_helper00001"})
         self.assertEqual((rows["ses_cond0000001"]["kind"], rows["ses_cond0000001"]["program"],
                           rows["ses_cond0000001"]["conductorN"]), ("conductor", "PGBMNF", 21))
+        # Unstamped title-only sessions are not attributed to a program from title syntax.
+        self.assertNotIn("program", rows["ses_titleonly01"])
+        self.assertNotIn("conductorN", rows["ses_titleonly01"])
         self.assertEqual((rows["ses_child000003"]["kind"], rows["ses_child000003"]["parentId"]),
                          ("subagent", "ses_cond0000001"))
         helper = rows["ses_helper00001"]

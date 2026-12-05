@@ -573,13 +573,13 @@ def seat_socket(session: dict) -> str | None:
 
 
 def worker_agent(session: dict) -> str | None:
-    """A worker session's agent: the session's own `agent` field, else the `@agent` in its title
-    (e.g. 'Implement U7 … (@qwen3-max subagent)' → 'qwen3-max')."""
+    """A worker session's agent from its typed `agent` field (or metadata `agent`); None when absent."""
     if session.get("agent"):
         return str(session["agent"])
-    import re
-    m = re.search(r"@([A-Za-z0-9._-]+)", session.get("title") or "")
-    return m.group(1) if m else None
+    md = session.get("metadata")
+    if isinstance(md, dict) and md.get("agent"):
+        return str(md["agent"])
+    return None
 
 
 # @beacon[

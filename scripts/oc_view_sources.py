@@ -458,7 +458,7 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
     registry; its Conductors absent from ``members`` are listed as trimmed. ``usage_db`` is the usage database's
     path, or None. ``now`` (Unix seconds) defaults to the newest member activity, so the same inputs give the same
     lines. ``program`` is the handle the count line's command names."""
-    from oc_running import CONDUCTOR_RE
+    from engine.meta.rules import is_conductor_session
     from oc_stamp import ROWS, read_launch_stamp
     numbers = {row.get("sessionId"): row.get("number") for row in registry or [] if row.get("sessionId")}
     universe, seen = [], set()
@@ -478,11 +478,8 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
     facts = []
     for session in universe:
         sid, md, known = session["id"], _metadata(session), usage.get(session["id"], {})
-        title = str(session.get("title") or "")
-        match = CONDUCTOR_RE.match(title) if not session.get("parentID") else None
-        conductor = (sid in numbers or session.get("agent") == "conductor" or md.get("kind") == "conductor"
-                     or bool(match) and md.get("kind") not in ("seat", "helper", "warm"))
-        number = numbers.get(sid) or md.get("conductor_n") or (match[2] if match else None)
+        conductor = is_conductor_session(session, numbers)
+        number = numbers.get(sid) or md.get("conductor_n") or (md.get("registry_n") if conductor else None)
         try:
             number = int(number) if conductor and number is not None else None
         except (TypeError, ValueError):
@@ -495,13 +492,13 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
             label = ROWS.get(row) or ROWS.get(str(row).split(".", 1)[0])
             role = f"{row} {label}" if label and label != row else str(row)
         else:
-            row_source = "title"
+            row_source = "metadata"
             seat_role = known.get("seat_role")
             if not seat_role and not session.get("registryOnly"):
-                from usage_db_sources import role as title_role
-                seat_role = title_role(session, conductor=conductor)[0]
+                from usage_db_sources import role as metadata_role
+                seat_role = metadata_role(session, conductor=conductor)[0]
             seat_role = "Conductor" if conductor and seat_role in (None, "unknown") else seat_role
-            role = f"{seat_role or 'role unknown'} (from title)"
+            role = seat_role or "role unknown"
         liveness = _liveness(session)
         updated = _ms((session.get("time") or {}).get("updated")) / 1000
         created = _ms((session.get("time") or {}).get("created")) / 1000

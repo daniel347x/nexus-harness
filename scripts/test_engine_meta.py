@@ -266,7 +266,8 @@ def test_the_five_questions_answer_from_one_place():
     meta.step(T0 - 5)                                               # the first look: the baseline
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
     f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True, labels={"row": "IMPL.primary",
-                                                                                   "launched_by": C1}))
+                                                                                   "line": "build", "stamp_v": 1,
+                                                                                   "leg": 1, "launched_by": C1}))
     report = meta.step(T0)
     assert report["errors"] == [] and "observed" in report["did"][0]
     program = meta.program(P)
@@ -292,10 +293,10 @@ def test_the_five_questions_answer_from_one_place():
     assert meta.changes(after).events == () and meta.changes(after).cursor == after
 
 
-def test_a_sessions_line_is_its_stamp_first_then_a_follow_ups_then_its_sockets_title():
+def test_a_sessions_line_is_its_stamp_first_then_a_follow_ups_never_its_sockets_title():
     """§4 its socket, line and leg (M2, Meta's choice 2): the line a start stamped (engine.meta.vocab: a Claude label
-    or OpenCode metadata) answers before its socket's title; a follow-up whose send stamp names another line replaces
-    it; an unstamped session still reads its socket's title (one parser)."""
+    or OpenCode metadata) answers; a follow-up whose send stamp names another line replaces it; an unstamped session
+    stays None (never guessed from its socket's title)."""
     children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
     meta, f, _ = build(children=children)
     meta.step(T0 - 5)
@@ -306,7 +307,7 @@ def test_a_sessions_line_is_its_stamp_first_then_a_follow_ups_then_its_sockets_t
     f["opencode"].write({"id": "ses_w", "title": "w", "time": {"created": T0 * 1000, "updated": T0 * 1000},
                          "metadata": {"program": P, "kind": "seat", "socket": "[ap:SOCK01]", "line": "M2 on OpenCode"}})
     assert meta.step(T0)["errors"] == []
-    assert (meta.session(W1).line, meta.session(H1).line) == ("M2 the write side", "build")
+    assert (meta.session(W1).line, meta.session(H1).line) == ("M2 the write side", None)
     assert meta.session("ses_w").line == "M2 on OpenCode"
     f["claude"].take_input(W1, "u2", {"v": 1, "kind": "follow-up", "sender": C1, "sender_kind": "conductor",
                                       "leg": 2, "socket": "[ap:SOCK02]", "line": "M3 the shape"}, busy=True)
@@ -326,7 +327,7 @@ def test_a_sessions_conductor_number_and_parent_are_metas_answers_for_the_apps_t
                                  {"number": 2, "execution": {"backend": "claude", "id": C2}}])
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", role="conductor", labels={"launched_by": LAUNCHER}))
     f["claude"].put(card(C2, title=f"{P}-002 · Demo", role="conductor", busy=True))
-    f["claude"].put(card(C3, title=f"{P}-003 · Demo", role="conductor"))          # no registry row binds it yet
+    f["claude"].put(card(C3, title=f"{P}-003 · Demo", role="conductor", labels={"registry_n": 3}))
     f["claude"].put(card(W1, socket="[ap:SOCK01]", labels={"conductor_n": 2, "conductor_id": C2}))
     f["claude"].put(card(H1, socket="[ap:SOCK01]", parent=W1, role="helper", labels={"conductor_id": C2}))
     f["claude"].put(card(W2, socket="[ap:SOCK02]"))                                  # an older start: none stamped
@@ -337,6 +338,7 @@ def test_a_sessions_conductor_number_and_parent_are_metas_answers_for_the_apps_t
     got = {sid: (v.program, v.conductor_n, v.started_by) for sid, v in views.items()}
     assert got == {C1: (P, 1, LAUNCHER), C2: (P, 2, None), C3: (P, 3, None), W1: (P, 2, C2), H1: (P, 2, W1),
                    W2: (P, None, None), "ses_seat": (P, 1, C1), "ses_never": (None, None, None)}
+    assert rules.conductor_number({"id": "cc-9", "title": f"{P}-009 · Demo", "role": "conductor"}) is None
     assert (meta.session(H1).conductor_n, meta.session(H1).started_by) == (2, W1)     # question 1 alone: the same
 
 
@@ -357,16 +359,19 @@ def test_a_legs_line_is_its_sessions_stamped_line_in_the_programs_lines_and_its_
     assert meta.step(T0 + 10)["errors"] == []
     program = meta.program(P, shape=True)
     assert {line["name"]: [leg["socket"] for leg in line["legs"]] for line in program.lines} == {
-        "MA the shape view": ["[ap:SOCK01]"], "audit": ["[ap:SOCK02]"]}
-    assert {r.socket: r.line for r in program.running} == {"[ap:SOCK01]": "MA the shape view", "[ap:SOCK02]": "audit"}
+        "MA the shape view": ["[ap:SOCK01]"], "(no line)": ["[ap:SOCK02]"]}
+    assert {r.socket: r.line for r in program.running} == {"[ap:SOCK01]": "MA the shape view", "[ap:SOCK02]": None}
     assert {lane["name"]: [leg["socket"] for leg in lane["legs"]] for lane in program.shape["lanes"]} == {
-        "MA the shape view": ["SOCK01"], "audit": ["SOCK02"]}
+        "MA the shape view": ["SOCK01"], "(no line)": ["SOCK02"]}
 
 
 def test_running_is_a_list_seven_lines_give_seven():
     children = [{"id": f"s{i}", "name": socket_name(f"SOCK0{i}", f"line {i}", 1), "created": T0 + i} for i in range(7)]
     meta, f, _ = build(children=children)
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    for i in range(7):
+        f["claude"].put(card(f"cc-1000000{i}-0000-0000-0000-00000000000{i}", socket=f"[ap:SOCK0{i}]", parent=C1,
+                             busy=True, labels={"line": f"line {i}", "stamp_v": 1, "leg": 1}))
     meta.step(T0)
     running = meta.program(P).running
     assert isinstance(running, tuple) and len(running) == 7 and {r.line for r in running} == {f"line {i}"
@@ -461,8 +466,8 @@ def test_the_authority_rows():
     assert rules.leg_status("## Result\ndone") == ("done", "## Result")
     assert rules.leg_status("## Result\n## Continuation\n")[0] == "dispatched"
     assert rules.leg_status("x\n## PARTIAL\n", started=True) == ("partial", "## PARTIAL")
-    assert rules.leg_status("## Result", socket_name("S", "l", 2, "continues"))[0] == "continues"
-    assert rules.parse_title(f"{P}-007 · Demo")["number"] == 7
+    assert rules.leg_status("## Result", socket_name("S", "l", 2, "continues"))[0] == "done"
+    assert not hasattr(rules, "parse_title")
 
 
 @pytest.mark.parametrize("row,seat_role,agent,title,expected", [
@@ -478,9 +483,9 @@ def test_the_authority_rows():
     (None, "RECON", None, None, ("RECON_FALLBACK", True)),
     # the ledger holds a word: no title or agent words are read, even where they would name a role
     (None, "not a role", "conductor", "· IMPLEMENTER ·", ("unknown", True)),
-    # the ledger holds neither (no word, or "unknown"): the agent's, then the title's words
+    # the ledger holds neither (no word, or "unknown"): the agent's typed role only; titles are never parsed
     (None, "unknown", "conductor", None, ("CONDUCTOR", True)),
-    (None, None, None, "▸ ⚡ quick worker · [ap:ABC123] · SPEC AUTHOR · U2", ("SPEC_AUTHOR.write", True)),
+    (None, None, None, "▸ ⚡ quick worker · [ap:ABC123] · SPEC AUTHOR · U2", ("unknown", True)),
     (None, None, "build", "oc_cache_check", ("unknown", True)),
 ])
 def test_a_sessions_role_is_its_row_else_one_derived_reading(row, seat_role, agent, title, expected):
@@ -488,18 +493,17 @@ def test_a_sessions_role_is_its_row_else_one_derived_reading(row, seat_role, age
     role reader's no-row path takes, marked derived; posture's groups read it through ROLE_GROUPS."""
     assert rules.role_reading(row, seat_role, agent=agent, title=title) == expected
     assert rules.role_group(rules.role_reading(None, "series author")[0]) == "authors"
-    assert rules.title_role("worker · STEP UP IMPLEMENTER · piece P1") == "STEP UP IMPLEMENTER"
+    assert not hasattr(rules, "title_role")
     assert rules.label_role("strictness pass") == "STRICTNESS PASS" and rules.label_role("whatever") is None
 
 
-def test_a_titles_role_words_have_one_home_every_reader_shares():
-    """The title's role words (rules.title_role / label_role) are one parser: Meta's derived reading, telemetry and the
-    usage ledger's own reading (usage_db_sources.role, the word the derived reading starts from) read the same one."""
+def test_label_role_has_one_home_every_reader_shares_and_title_parsing_is_gone():
+    """Structured label parsing (rules.label_role) stays shared; title-based role parsers are removed."""
     import oc_telemetry
     import usage_db_sources
-    assert oc_telemetry.role_of_title is usage_db_sources.role_of_title is rules.title_role
     assert oc_telemetry.role_of_label is usage_db_sources.role_of_label is rules.label_role
-    assert oc_telemetry.ROLE_RULES is rules.ROLE_RULES
+    assert not hasattr(oc_telemetry, "role_of_title") and not hasattr(usage_db_sources, "role_of_title")
+    assert not hasattr(rules, "ROLE_RULES") and not hasattr(oc_telemetry, "ROLE_RULES")
 
 
 def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot_read():
@@ -1227,7 +1231,7 @@ def test_u03_worked_at_counts_a_program_session_started_never_one_that_only_read
                          labels={"kind": "fork", "row": "FORKLIFT.seed_launch"}))
     assert meta.step(T0 + 300)["errors"] == []
     view = meta.program(P)
-    assert {"ses_boom", "ses_mfork", B1, F2} <= set(view.members)                    # each names the program
+    assert {"ses_boom", "ses_mfork", F2} <= set(view.members) and B1 not in view.members  # title-only is not a member
     assert view.status == "paused" and view.pause["ended"] is None
     assert rules.worked_at([], [index.session(meta.store, s) for s in ("ses_boom", "ses_mfork", B1, F2)], P) is None
     f["claude"].put(card(W1, created=PAUSED + 120, labels={"kind": "seat", "row": "IMPL.primary"}))

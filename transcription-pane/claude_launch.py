@@ -36,7 +36,6 @@ SCRIPTS = REPO / 'scripts'
 OC_CONFIG = SCRIPTS / '.oc_config.json'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
-SESSION_NUMBER = re.compile(r'Manager-Session-([0-9]{1,6})(?![0-9])')
 DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'xhigh'
 # Suggestions for the New Manager form only, never a gate: the form takes any model and the
 # host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
@@ -221,11 +220,12 @@ def apply_names(rows, names):
     return rows
 
 
-def next_session_name(names=(), labels=(), config_path=OC_CONFIG):
-    """Default name: one above the highest Manager-Session number this pane knows of.
+def next_session_name(names=(), labels=(), config_path=OC_CONFIG, *, stamped=()):
+    """Default name: one above the highest stamped Manager-Session number.
 
-    Sources: the Manager scripts' ``.oc_config.json`` stamp (the current session), names chosen
-    at earlier pane launches and any transcript labels the viewer has read. Dan can edit it.
+    Sources: the Manager scripts' ``.oc_config.json`` ``manager_session`` stamp and any typed numeric
+    ``manager_session`` launch labels supplied in ``stamped``. Free-text session names and transcript
+    labels are never regex-parsed. Dan can edit the default name.
     """
     numbers = []
     try:
@@ -234,9 +234,10 @@ def next_session_name(names=(), labels=(), config_path=OC_CONFIG):
             numbers.append(int(stamp))
     except (OSError, ValueError, AttributeError):
         pass
-    for text in [*names, *labels]:
-        for match in SESSION_NUMBER.finditer(str(text)):
-            numbers.append(int(match.group(1)))
+    for value in stamped:
+        text = str(value).strip() if value is not None else ''
+        if re.fullmatch(r'[0-9]{1,6}', text):
+            numbers.append(int(text))
     return f'Manager-Session-{max(numbers) + 1}' if numbers else 'Manager-Session-1'
 
 

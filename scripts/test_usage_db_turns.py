@@ -99,7 +99,8 @@ class Kinds(unittest.TestCase):
         self.assertEqual([(r["kind"], r["kind_source"]) for r in rows],
                          [("launch", "wording"), ("steer", "wording"), ("relay", "wording"), ("question", "wording"),
                           ("relay", "wording"), ("recovery", "wording"), ("unknown", "wording")])
-        self.assertEqual((rows[1]["sender"], rows[1]["sender_kind"]), ("Conductor -003 of [ap:ABCDEF]", "conductor"))
+        self.assertEqual((rows[1]["sender"], rows[1]["sender_kind"]), ("Conductor -003 of [ap:ABCDEF]", "unknown"))
+        self.assertEqual(self.facts(recs)["warnings"]["unknown_sender_kind"], 3)
         self.assertEqual([r["absorbed"] for r in rows[:2]], ["first", "after-turn"])
 
     def test_a_manager_conversation_s_plain_input_is_human_and_unknowns_are_counted(self):
@@ -115,9 +116,17 @@ class Kinds(unittest.TestCase):
         recs = [user(0, "hello", "a"), assistant(1, "m1", stop="end_turn"),
                 user(5, message, "b"), queued(6, message, "q", "c")]
         facts = self.facts(recs, record={"role": "Manager"})
+        # Unstamped wording leaves sender_kind unknown (and logged), never guessed from sender words.
         self.assertEqual([(r["kind"], r["sender"], r["sender_kind"]) for r in facts["turns"][1:]],
+                         [("steer", "Seat allocator", "unknown")] * 2)
+        self.assertEqual(facts["warnings"], {"unknown_sender_kind": 2})
+        # Stamped allocator steer carries typed sender_kind directly even when reworded.
+        stamped_facts = self.facts(recs, receipts={"b": stamped("steer", sender="Seat allocator", sender_kind="allocator"),
+                                                   "c": stamped("steer", sender="Seat allocator", sender_kind="allocator")},
+                                   record={"role": "Manager"})
+        self.assertEqual([(r["kind"], r["sender"], r["sender_kind"]) for r in stamped_facts["turns"][1:]],
                          [("steer", "Seat allocator", "allocator")] * 2)
-        self.assertEqual(facts["warnings"], {})
+        self.assertEqual(stamped_facts["warnings"], {})
 
     def test_stamps_win_over_wording_and_receipt_facts_over_wording(self):
         recs = [user(0, "Conductor -003 of [ap:ABCDEF] writes: go", "a"), assistant(1, "m1", stop="end_turn"),
@@ -193,9 +202,9 @@ class RealStampModule(unittest.TestCase):
 
 
 class Legs(unittest.TestCase):
-    def facts(self, records, receipts=None):
+    def facts(self, records, receipts=None, record=None):
         with mock.patch.object(T, "oc_stamp", FakeStamp):
-            return T.claude_facts(lines(*records), SID, {}, receipts)
+            return T.claude_facts(lines(*records), SID, record or {}, receipts)
 
     def test_unstamped_legs_are_segment_bounds_exactly(self):
         recs = [user(0, "You are a QUICK WORKER (session x)", "a"), assistant(1, "m1", stop="end_turn"),
@@ -224,9 +233,9 @@ class Legs(unittest.TestCase):
 
     def test_a_fork_drops_its_copied_base_history(self):
         recs = [user(0, "base prompt", "a"), assistant(1, "m0", [("t0", "Read", {"file_path": "/x"})]),
-                result(2, "t0"), user(5, f"You are a FORK (session {SID}) of cc-{NATIVE[:-1]}4. Go.", "b"),
+                result(2, "t0"), user(5, "Reworded fork prompt.", "b"),
                 assistant(6, "m1", [("t1", "Read", {"file_path": "/y"})]), result(7, "t1")]
-        facts = self.facts(recs)
+        facts = self.facts(recs, record={"forked_from": f"cc-{NATIVE[:-1]}4", "first_launched_at": S0 + 5})
         self.assertEqual([r["input_id"] for r in facts["turns"]], ["b"])
         self.assertEqual([c["call_id"] for c in facts["tool_calls"]], ["t1"])
         self.assertEqual(facts["turns"][0]["kind"], "launch")

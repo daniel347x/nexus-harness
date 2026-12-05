@@ -51,7 +51,6 @@ from oc_client import oc_get, oc_list, oc_recent_messages
 from oc_unbog import session_name
 
 REPO = Path(__file__).resolve().parent.parent
-NUMBER = re.compile(r"Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
 SESSION_ID = re.compile(r"(?:(?:cc-|ses_)[\w-]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TERMINAL = {"completed", "failed", "killed", "stopped"}
@@ -180,12 +179,9 @@ def manager_scopes(records, names, read_label=lambda path: None):
         eid = r["execution_id"]
         labels = r.get("labels") or {}
         title = names.get(r.get("native_uuid") or eid[3:]) or labels.get("title") or ""
-        nums = {number(labels.get("manager_session"))}
-        nums.update(number(m[1]) for m in NUMBER.finditer(title))
-        if not nums - {None} and r.get("native_transcript_path_expected"):
-            label = read_label(Path(r["native_transcript_path_expected"])) or ""
-            nums.update(number(m[1]) for m in NUMBER.finditer(label))
-        scopes[eid] = {"backend": "claude", "record": r, "title": title, "numbers": nums - {None}}
+        stamped = number(labels.get("manager_session")) or number(r.get("manager_session"))
+        nums = {stamped} - {None}
+        scopes[eid] = {"backend": "claude", "record": r, "title": title, "numbers": nums}
     return scopes
 
 
@@ -193,7 +189,7 @@ def manager_scopes(records, names, read_label=lambda path: None):
 #   id=oc-doorbells@opencode_managers,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=OpenCode Manager scope: only a session oc_running.is_manager_session accepts (a root actual manager/manager-gpt agent with no seat/worker/helper/fork ownership stamp); the Manager-Session number is a provenance label from the title or metadata, never authority.,
+#   comment=OpenCode Manager scope: only a session oc_running.is_manager_session accepts (a root actual manager/manager-gpt agent with no seat/worker/helper/fork ownership stamp); the Manager-Session number comes solely from metadata.manager_session, never from title text.,
 # ]
 def opencode_managers(sessions):
     """OpenCode Manager conversations → {sid: {backend, record, title, numbers}}."""
@@ -202,11 +198,9 @@ def opencode_managers(sessions):
         if not isinstance(s, dict) or not s.get("id") or not oc_running.is_manager_session(s):
             continue
         title = plain(s.get("title"))
-        numbers = {number(m[1]) for m in NUMBER.finditer(title)} - {None}
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
         stamped = number(md.get("manager_session"))
-        if stamped:
-            numbers.add(stamped)
+        numbers = {stamped} if stamped else set()
         scopes[s["id"]] = {"backend": "opencode", "record": s, "title": title, "numbers": numbers}
     return scopes
 

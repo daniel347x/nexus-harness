@@ -394,24 +394,30 @@ def audit_family(containers) -> str | None:
 #   id=oc-stamp@role_row,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The default row for a seat's declared role word: ROLE_ROWS (implementer, spec author, … SUPPORT → SURVEY.support, RECON → RECON_FALLBACK; a remediation implementer IMPL.repair_chain), and an auditor's row from its container's family (audit_family) and its role's position (AUDIT_ROLES; any other auditor .single); the family alone where the position has no code, None where the family is unknown.,
+#   comment=The default row for a seat's declared role code: a direct valid codebook row code first, then exact AUDIT_ROLES (with container family from audit_family) or ROLE_ROWS (implementer, spec author, … SUPPORT → SURVEY.support, RECON → RECON_FALLBACK; a remediation implementer IMPL.repair_chain); unknown role words return None rather than substring-guessing.,
 # ]
 def role_row(role, *, remediation: bool = False, family: str | None = None) -> str | None:
-    """The default row for a seat's role word (`IMPLEMENTER`, `spec author`, `PRE-PASS`, `FINDINGS AUDITOR` …), or
-    None. `family` is the audit family of the socket's container (audit_family), for auditors."""
+    """The default row for a seat's declared role code (`IMPLEMENTER`, `spec_author`, `PRE-PASS`, `FINDINGS_AUDITOR`,
+    or a direct codebook row code like `IMPL.primary`), or None. `family` is the audit family of the socket's
+    container (audit_family), for auditors. Unknown role words stay None (never guessed by substring)."""
     if not isinstance(role, str):
         return None
     key = re.sub(r"[\s_-]+", " ", role).strip().casefold()
-    if key in AUDIT_ROLES or "auditor" in key:
-        fixed, position = AUDIT_ROLES.get(key, (None, "single"))
+    if key in AUDIT_ROLES:
+        fixed, position = AUDIT_ROLES[key]
         family = fixed or family
         if not family:
             return None
         return f"{family}.{position}" if f"{family}.{position}" in ROWS else family
     row = ROLE_ROWS.get(key)
-    if row == "IMPL.primary" and remediation:
-        return "IMPL.repair_chain"
-    return row
+    if row is not None:
+        return "IMPL.repair_chain" if row == "IMPL.primary" and remediation else row
+    direct, why = check_row(role)
+    if direct and not why and direct not in READER_ONLY_ROWS:
+        if direct == "IMPL.primary" and remediation:
+            return "IMPL.repair_chain"
+        return direct
+    return None
 
 
 # @beacon[

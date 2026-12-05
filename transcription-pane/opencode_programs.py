@@ -46,11 +46,6 @@ SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 SHELL_ID = re.compile(r"sh_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
-# `[ap:CORE]-NNN · name` is a Conductor; `[ap:CORE](-NNN) ▸ …` a seat, helper, warm fork or Conductor fork
-# (`▸ 🍴 Conductor fork · …`), the scripts' titles. Group 3 is the ⚡ quick mark, group 4 the role words.
-CONDUCTOR_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\]-(\d{3})(?!\d)(?!\s*▸)")
-SEAT_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\](?:-(\d{3}))?\s*▸\s*(⚡\s*quick\s+)?(?:🍴\s*)?"
-                        r"(conductor fork|fork worker|seat|worker|helper|warm)\b", re.I)
 
 
 class Unavailable(Exception):
@@ -131,20 +126,6 @@ def _identity(value) -> str | None:
     return value if isinstance(value, str) and (SESSION_ID.fullmatch(value) or CLAUDE_ID.fullmatch(value)) else None
 
 
-# A fork's own launch message (oc_seat), naming the fork's own session: a seat fork opens
-# 'You are a LEAD SEAT|HELPER (session ses_…), forked from seat base …', a quick worker forked
-# off a Manager 'You are no longer the Manager. You are a QUICK WORKER (session ses_…), forked
-# from a Manager session'. An ancestor's copied launch in the conversation names another session
-# and never matches; a fresh seat's 'started fresh' and a quick prompt's 'You are a QUICK WORKER'
-# do not either.
-def _fork_launch_prompt(sid: str) -> re.Pattern:
-    """The fixed launch message that makes `sid` a fork, matched against its own first user messages."""
-    own = re.escape(sid)
-    return re.compile(rf"You are a (?:LEAD SEAT|HELPER) \(session {own}\), forked from seat base "
-                      rf"|You are no longer the Manager\. You are a QUICK WORKER \(session {own}\)"
-                      rf"(?: for program \[ap:[0-9A-Z]+\])?, forked from a Manager session\b")
-
-
 def _forked(metadata) -> bool:
     """A fork of an OpenCode base: the scripts stamp a seat fork's seat_base/warm_sid or a quick
     program's fork/forked_from at launch; a parked warm base (kind warm) is not a fork."""
@@ -165,15 +146,14 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor, else its ▸ 🍴 Conductor fork title) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
 
-    Titles keep their existing whitespace cleanup and id fallback, never a character crop.
-    Plain children inherit only their parent's program, not its other launch labels.
-    An absent/cyclic ancestor chain is unattributed. A title on a plain child never
-    makes it a parked fork: its existing parent-join attribution takes precedence.
+    Titles keep their existing whitespace cleanup and id fallback, never a character crop, and are never parsed for
+    program, kind or Conductor number. Plain children inherit only their parent's program, not its other launch labels.
+    An absent/cyclic ancestor chain is unattributed.
     ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) gives each of the tree's three facts
     where it has a well-formed value; each it leaves empty (or no answer at all) is the stamp's, ``parent`` by Meta's
     own rule (``rules.started_by``), so a session Meta indexes but cannot place keeps its stamp's place.
@@ -195,29 +175,16 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
         freestanding = _freestanding(md)
         plain_child = s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper")
                                                 and (_core(md.get("program")) or freestanding))
-        title = _text(s.get("title")) or ""
-        cond_title, seat_title = (None, None) if freestanding else (CONDUCTOR_TITLE.match(title), SEAT_TITLE.match(title))
-        title_warm = seat_title and seat_title.group(4).lower() == "warm"
-        if not plain_child and not title_warm:
+        if not plain_child:
             core = _core(md.get("program"))
             kind = md.get("kind") if md.get("kind") in ("conductor", "seat", "worker", "helper") else None
-            if not core and cond_title and not kind:
-                core, kind = cond_title.group(1), "conductor"
-            if not core and seat_title:
-                core = seat_title.group(1)
-            if not kind:
-                word = seat_title.group(4).lower() if seat_title else ""
-                kind = ("conductor" if cond_title and not seat_title else "helper" if word == "helper"
-                        else "worker" if word == "worker" and not seat_title.group(3) else "seat")
             # A Conductor's fork of itself keeps its base's conductor agent: it sits beneath its base, never in a slot.
-            fork = md.get("fork_source") == "conductor" or bool(seat_title and seat_title.group(4).lower() == "conductor fork")
+            fork = md.get("fork_source") == "conductor"
             if fork:
                 kind = "seat"
-            n, source = _number(md.get("conductor_n")), None
-            if n is None:
-                prefix = cond_title or seat_title
-                if prefix and prefix.group(1) == core and _number(prefix.group(2)):
-                    n, source = _number(prefix.group(2)), "title"
+            elif not kind:
+                kind = "conductor" if (s.get("agent") == "conductor" and not parent and md.get("kind") != "fork") else "seat"
+            n = _number(md.get("conductor_n"))
             row = {"id": sid, "kind": kind, "program": core}
             if fork:
                 row["conductorFork"] = True
@@ -227,8 +194,6 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
                 row["parentId"] = parent
             if n is not None:
                 row["conductorN"] = n
-                if source:
-                    row["numberSource"] = source
             if kind != "conductor":
                 for key, value in (("conductorId", md.get("conductor_sid")), ("parentSeat", md.get("parent_seat"))):
                     if _identity(value):
@@ -242,10 +207,6 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
                     row[key] = md[label]
             if isinstance(md.get("manager_session"), str) and re.fullmatch(r"[0-9]{1,6}", md["manager_session"]):
                 row["managerSession"] = md["manager_session"]
-            break
-        if title_warm and not plain_child and not parent:
-            if not inherited:
-                return None  # a parked title-only warm fork, not a plain subagent
             break
         inherited = True
         if not parent or parent not in by_id or parent in seen:
@@ -888,19 +849,10 @@ class OpenCodePrograms:
     def _own_first(sid: str, page: list, session):
         """The first own turn among a session's oldest messages, or None when the page records none.
 
-        A fork copies its source's conversation, whose messages keep their original stamps: its own
-        first turn is its own launch message when that is on the page, else — for a session the
-        launch labels mark as a fork — the oldest turn at or after its creation, else its creation.
-        Anything else keeps today's answer: the page's oldest stamp."""
+        A fork copies its source's conversation, whose messages keep their original stamps: for a session
+        the launch labels mark as a fork, its own first turn is the oldest turn at or after its creation
+        stamp, else its creation. Anything else keeps today's answer: the page's oldest stamp."""
         legacy = _ms(page[0]["time"].get("created")) if page else None
-        prompt = _fork_launch_prompt(sid)
-        for message in page:
-            if message.get("type") != "user":
-                continue
-            text = _message_text(message)
-            stamp = _ms(message["time"].get("created"))
-            if text and stamp is not None and prompt.search(text):
-                return stamp
         if isinstance(session, dict):
             times = session.get("time") if isinstance(session.get("time"), dict) else {}
             created = _ms(times.get("created"))
@@ -913,7 +865,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.turns,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last OWN turn times for the sidebar row's times line and hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): the first turn is a fork's own launch message, else the oldest turn at/after its creation for a labelled fork (copied base history keeps its older stamps), else today's oldest stamp; the newest message's latest stamp for the last unless the tail is still copied history. Read once when the row is first drawn, cached 8 s; unknown stays null.,
+    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last OWN turn times for the sidebar row's times line and hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): for a labelled fork, the first turn is the oldest turn at/after its creation stamp (copied base history keeps its older stamps), else today's oldest stamp; the newest message's latest stamp for the last unless the tail is still copied history. Read once when the row is first drawn, cached 8 s; unknown stays null.,
     # ]
     def turns(self, sid: str) -> dict:
         """The first and last turn times one OpenCode session's own messages recorded (epoch seconds, display only)."""

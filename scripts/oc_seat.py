@@ -733,7 +733,7 @@ def socket_title(socket: str, title: str | None, *, agent: str | None, program_w
         name, note, ancestors = read
         role = title_role(name, note)
         facts.update(role=role, remediation=bool(title_in_chain(ancestors) or role == "FOCUSED AUDITOR"),
-                     containers=ancestor_names(ancestors), line=vocab.socket_line(name))
+                     containers=ancestor_names(ancestors), line=vocab.socket_line(name, note=note))
         hint = "" if title is not None else socket_title_hint(name, agent)
         if title is None and not hint:   # today's line for an empty task phrase, unchanged
             print(f"⚠️  socket title lookup for {socket} failed (ValueError); keeping the socket-only title", flush=True)
@@ -756,12 +756,11 @@ def socket_title(socket: str, title: str | None, *, agent: str | None, program_w
 
 
 def title_role(name: str, note: str) -> str | None:
-    """Own top-level dispatch only, never a nested prompt_for's role or arbitrary prompt prose.
+    """Own top-level dispatch only, never a nested prompt_for's role, arbitrary prompt prose or title words.
 
     Quick prompts need no dispatch: their session_role line gives the title's role and, through oc_stamp.ROLE_ROWS,
-    the launch stamp's row (launch_stamp_for). Legacy socket-name
-    grammars are a fallback, not a claim that the worker's model or task words establish its role.
-    Markers are the role identifier with underscores replaced by spaces, so there is no second roster.
+    the launch stamp's row (launch_stamp_for). Markers are the role identifier with underscores replaced by spaces, so
+    there is no second roster; a socket whose note declares neither returns None.
     """
     # A guarded read may include historical tail lines. Never infer identity from those.
     head = re.split(r"\n(?:\.\.\.|…)", note, maxsplit=1)[0]
@@ -777,20 +776,6 @@ def title_role(name: str, note: str) -> str | None:
     value = role[1].upper().replace("-", "_") if role else None
     if value and len(value) > 64:
         value = None  # malformed display data must not overflow the host's immutable launch labels
-    parts = [re.sub(r"[^\w\s-]", " ", p).strip() for p in re.sub(r"\[ap:[^\]]+\]|#[^\s·]+", "", name).split("·")]
-    parts = [re.sub(r"\s+", " ", p) for p in parts if p]
-    # Prompt sockets describe the TARGET's role after 'for', not the author's own role.
-    if not value and parts and parts[0].casefold() == "prompt":
-        value = "PROMPT_AUTHOR"
-    while parts and parts[0].casefold() in {"quick", "dispatched", "result", "partial"}:
-        parts.pop(0)
-    first = parts[0] if parts else ""
-    if (not value or value == "SPEC_AUTHOR") and re.fullmatch(r"strictness[ _-]+pass", first, re.I):
-        value = "STRICTNESS"
-    if not value and re.fullmatch(r"[A-Z]+(?:_[A-Z]+)*", first):
-        value = first
-    if not value and re.fullmatch(r"stage\s+0", first, re.I):
-        value = "IMPLEMENTER"
     if value == "WHOLE_SESSION_AUDITOR":
         value = "WHOLE_UNIT_AUDITOR"  # the roster's documented legacy spelling
     return value.replace("_", " ") if value and len(value) <= 64 else None
@@ -912,7 +897,7 @@ def program_socket_title(socket: str, title: str | None, *, agent: str | None, q
         facts["role"] = role
         facts["remediation"] = bool(title_in_chain(ancestors) or role == "FOCUSED AUDITOR")
         facts["containers"] = ancestor_names(ancestors)   # the same read: an auditor's family (oc_stamp.audit_family)
-        facts["line"] = vocab.socket_line(name)            # and the line its title names: the start's default --line
+        facts["line"] = vocab.socket_line(name, note=note)            # typed dispatch.line: the start's default --line
     if not role:
         # A quick job with no declared role is simply a quick worker; a dispatched worker without one is unusual.
         role = "QUICK" if quick else "WORKER"
@@ -2943,6 +2928,10 @@ PROGRAMS_BLOCK = re.compile(r"(?m)^Programs:[ \t]*\n(?:[ \t]*\n)*- \S")
 
 RESULT_TAG = "sift-programs--expand"
 """Every fork's result page carries it, so it joins the program-sifting lens the finder digs in."""
+FORK_RESULT_TAG = "prog-fork-result"
+"""Typed kind tag on a quick fork worker's receipt page before it launches a Conductor."""
+FORKLIFT_TAG = "prog-forklift"
+"""Typed kind tag on a forklift receipt page (at launch or once retitle_launched promotes it)."""
 
 CLAIM_POLL_S = 5.0
 """How often a doorbell that claimed its program's stop from the inbox looks at the inbox's record."""
@@ -2996,20 +2985,21 @@ async def receipt_dock(wf, session: str, deliberate: bool) -> str | None:
 #   id=oc-seat@fork_receipt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pre-create a Manager fork's result AP (🍴 Result or, with the forklift hint, 🚜 Forklift · title, ap_id auto, tagged sift-programs--expand so it joins the programs lens, one stub line naming the fork) in the session Dock the cache shows for certain, through the light stdlib client under a hard FORK_RECEIPT_WAIT_S bound; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
+#   comment=Pre-create a Manager fork's result AP (🍴 Result or, with the forklift hint, 🚜 Forklift · title, ap_id auto, tagged sift-programs--expand plus the typed prog-fork-result or prog-forklift tag, one stub line naming the fork) in the session Dock the cache shows for certain, through the light stdlib client under a hard FORK_RECEIPT_WAIT_S bound; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
 # ]
 def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str | None:
     """The fork's result Anchor Point, made before its first message names it → its AP-ID, or None after one ⚠️ line
     (no certain session Dock, a Workflowy error, or FORK_RECEIPT_WAIT_S passed): the fork then creates its own.
-    Tagged RESULT_TAG, like every Manager-direct quick socket."""
+    Tagged RESULT_TAG plus FORKLIFT_TAG / FORK_RESULT_TAG."""
     async def create() -> str:
         async with WorkflowyHTTP() as wf:
             dock = await receipt_dock(wf, session, deliberate=bool(_SESSION_OVERRIDE))
             if not dock:
                 raise LookupError(f"no certain Manager-Session-{session} Dock in the cache")
+            tags = [RESULT_TAG, FORKLIFT_TAG if forklift else FORK_RESULT_TAG]
             reply = note_json(await wf.call("anchor", "point.capture", {
                 "parent_handle": dock, "name": fork_receipt_name(title, forklift),
-                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto", "tags": [RESULT_TAG]})) or {}
+                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto", "tags": tags})) or {}
             ap = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
             if reply.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):
                 raise RuntimeError(f"the capture returned no AP-ID: {json.dumps(reply)[:160]}")
@@ -3104,7 +3094,7 @@ def cmd_report(a: argparse.Namespace) -> int:
         else:
             print("Read the receipt's children before retrying an uncertain capture.", file=sys.stderr)
         return 1
-    retitle_launched(a.receipt, report)
+    retitle_launched(a.receipt, report, title=a.title)
     print(f"{a.receipt}\n{body}")
     return 0
 
@@ -3159,13 +3149,23 @@ def cmd_fork_reads(a: argparse.Namespace) -> int:
     return 2
 
 
-_RESULT_TITLE = re.compile(r"🍴 Result · (.+?)(?:\s+#[\w-]+)*\s*$")
+_NODE_TAGS = re.compile(r"(?:^|\s)#([\w-]+)")
 
 
-def retitle_launched(receipt: str, report: str) -> str | None:
-    """A fork that launched (launched_conductors names the id on its report's `Worker:` line) has its
-    `🍴 Result · T` page renamed `🚜 Forklift · T` (AP-ID and tags kept) → the new name, or None: no Worker line,
-    nothing launched, already 🚜, or a failure, which prints one ⚠️ line on stderr and never fails the report."""
+def _display_body(name: str) -> str:
+    """Display-only subject extracted from a receipt heading (AP-ID, trailing tags and leading prefix stripped)."""
+    text = re.sub(r"^\s*\[ap:[A-Za-z0-9]+\]\s*", "", name or "")
+    text = re.sub(r"(?:\s+#[\w-]+)+\s*$", "", text).strip()
+    if "·" in text:
+        text = text.split("·", 1)[1].strip()
+    return text
+
+
+def retitle_launched(receipt: str, report: str, *, title: str | None = None) -> str | None:
+    """A fork that launched (launched_conductors names the id on its report's `Worker:` line) whose receipt page
+    carries the typed `#prog-fork-result` tag (and not `#prog-forklift`) is renamed `🚜 Forklift · T` and re-tagged
+    `#prog-forklift` (AP-ID and other tags kept) → the new name, or None: no Worker line, nothing launched, already
+    `#prog-forklift`, untagged, or a failure, which prints one ⚠️ line on stderr and never fails the report."""
     found = re.search(r"(?m)^Worker:\s*((?:cc-|ses_)\S+)", report or "")
     if not found:
         return None
@@ -3177,14 +3177,23 @@ def retitle_launched(receipt: str, report: str) -> str | None:
         async def rename() -> str | None:
             async with WorkflowyHTTP() as wf:
                 name, _ = await wf.read_note(receipt)
-                title = _RESULT_TITLE.search(name or "")
-                if not title:
+                tags = set(_NODE_TAGS.findall(name or ""))
+                if FORKLIFT_TAG in tags or FORK_RESULT_TAG not in tags:
                     return None
-                new = f"🚜 Forklift · {title.group(1).strip()}"
+                subject = (title or "").strip() or _display_body(name or "")
+                if not subject:
+                    return None
+                new = f"🚜 Forklift · {subject}"
                 reply = note_json(await wf.call("node", "edit", {"node_handle": receipt, "name": new,
                                                                  "replace_emoji": True})) or {}
                 if reply.get("success") is False:
                     raise RuntimeError(json.dumps(reply.get("error"))[:160])
+                tag_reply = note_json(await wf.call("tag", "batch", {"operations": [
+                    {"handle": receipt, "operation": "remove", "tags": [FORK_RESULT_TAG]},
+                    {"handle": receipt, "operation": "add", "tags": [FORKLIFT_TAG]},
+                ]})) or {}
+                if tag_reply.get("success") is False:
+                    raise RuntimeError(json.dumps(tag_reply.get("error"))[:160])
                 return new
         return run_bounded(rename, FORK_RECEIPT_WAIT_S)
     except Exception as e:  # noqa: BLE001 — the report has landed; the title is a courtesy for findability

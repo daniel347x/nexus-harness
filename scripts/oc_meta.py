@@ -435,25 +435,15 @@ def _workers_read():
 
 
 def _old_socket(session, prompt):
-    """``oc_view_reports.socket_of_worker`` before Leg 6, over the first prompt it read: the stamp's socket, else the
-    worker clause's successor ("then read"), else "socket … [ap:…]", else the first "read [ap:…]"."""
-    import re
-    from engine.meta.rules import metadata, program_handle
-    socket = program_handle(metadata(session).get("socket"))
-    if socket or prompt is None:
-        return socket
-    match = re.search(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", prompt, re.I)
-    if not match:
-        match = re.search(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", prompt, re.I)
-    if not match:
-        match = re.search(r"\bread\s+(\[ap:[A-Z0-9]+\])", prompt, re.I)
-    return program_handle(match[1]) if match else None
+    """Typed session socket reader (shares ``rules.session_socket``; never parses prompt prose)."""
+    from engine.meta.rules import session_socket
+    return session_socket(session)[0]
 
 
 def _old_kind(card, root, entry):
-    """``oc_view_now.program_kind`` before Leg 6: the card's kind, a cached root heading's (its title words), then the
-    sessions' evidence (a Conductor's ``quick_program`` stamp, its title's ⚡, a member's ``quick`` flag)."""
-    from oc_running import CONDUCTOR_RE, metadata
+    """Program kind from typed sources only: card kind, root kind, Conductor ``quick_program`` stamp, or member
+    ``quick`` stamp (never title emoji)."""
+    from engine.meta.rules import metadata
     for source in (card, root):
         if source and source.get("kind") in ("full", "quick"):
             return source["kind"]
@@ -463,11 +453,6 @@ def _old_kind(card, root, entry):
         stamp = metadata(conductor).get("quick_program")
         if isinstance(stamp, bool):
             return "quick" if stamp else "full"
-    if entry.conductors:
-        title = entry.conductors[-1].get("title") or ""
-        prefix = CONDUCTOR_RE.match(title)
-        name = title[prefix.end():].lstrip(" ·:-–—") if prefix else title.strip()
-        return "quick" if name.startswith("⚡") else "full"
     return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
 
 

@@ -14,9 +14,9 @@ import time
 from oc_claude_usage import read_host
 from engine.meta.rules import session_of
 from oc_running import program_handle
-# The title's role words are Meta's one parser (rules.title_role / label_role); the ledger's reading this file writes
+# Canonical declared role-label lookup (rules.label_role, no title parsing); the ledger's reading this file writes
 # (role) is the word Meta's derived role reading starts from (rules.role_reading, ruling [ap:72T3YU] item 3).
-from engine.meta.rules import label_role as role_of_label, title_role as role_of_title
+from engine.meta.rules import label_role as role_of_label
 from engine.meta.rules import ViewEntries
 from opencode_parts import has_parts
 from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
@@ -69,20 +69,73 @@ def model_parts(model):
     return provider or None, name or None, level or None
 
 
-NO_ROLE_SLOTS = {"QUICK", "WORKER"}  # oc_seat's own words when a socket declares no role
-# The standing agents run as quick workers; their launch row, else their own name, gives each a seat of its own.
+# The standing agents run as quick workers; their launch row gives each a seat of its own.
 STANDING_ROWS = {"MGR_TOOL.allocator": "allocator", "MGR_TOOL.inbox": "inbox agent"}
-STANDING_TITLE = re.compile(r"^\s*(?:▸\s*⚡?\s*quick worker\s*·\s*)?(Allocator|Inbox)-\d+\b")
-
-
-def own_role_slot(title):
-    """The launcher's role slot: the segment right after the socket in ``… ▸ kind · [ap:S] · ROLE · detail``."""
-    m = re.search(r"▸[^·]*·\s*(?:\[ap:[A-Za-z0-9]{6}\]|\b[0-9a-f]{8}\b)\s*·\s*([^·]+?)\s*(?:·|$)", title or "")
-    return m[1] if m else None
+# Typed launch-stamp row codes → ledger seat role, when no explicit seat_role metadata is carried.
+ROW_SEAT_ROLES = {
+    "ANALYST.wallclock": "wall-clock optimizer",
+    "ANALYST.test_analyst": "test analyst",
+    "READER.navigator": "Navigator",
+    "READER.planner": "planner",
+    "PROSE.prose": "prose worker",
+    "PROSE.docs": "documentation maintainer",
+    "PREPASS.base": "pre-pass / base",
+    "PREPASS": "pre-pass / base",
+    "FORKLIFT": "fork / forklift",
+    "FORKLIFT.seed_launch": "fork / forklift",
+    "IMPL.primary": "implementer",
+    "IMPL.repair": "implementer",
+    "IMPL.repair_chain": "implementer",
+    "IMPL.step_up": "step up implementer",
+    "IMPL.acceptance_tests": "test author",
+    "SPEC_AUTHOR.write": "spec author",
+    "SPEC_AUTHOR.revise": "spec author",
+    "SPEC_AUTHOR": "spec author",
+    "PROMPT_AUTHOR": "prompt author",
+    "CONSOLIDATOR.report": "consolidator",
+    "CONSOLIDATOR": "consolidator",
+    "AUDIT_CONSOL.single": "consolidation auditor",
+    "AUDIT_CONSOL": "consolidation auditor",
+    "AUDIT_SPEC.strictness": "strictness pass",
+    "AUDIT_SPEC.readiness": "readiness reader",
+    "AUDIT_SPEC.single": "spec auditor",
+    "AUDIT_SPEC": "auditor",
+    "AUDIT_IMPL.piece_check": "piece checker",
+    "AUDIT_IMPL.closure": "closure auditor",
+    "AUDIT_IMPL.single": "whole unit auditor",
+    "AUDIT_IMPL": "auditor",
+    "AUDIT_REMED.focused": "focused auditor",
+    "AUDIT_REMED": "auditor",
+    "AUDIT_WAVE": "auditor",
+    "AUDIT_SPEC.findings": "findings auditor",
+    "AUDIT_IMPL.findings": "findings auditor",
+    "AUDIT_REMED.findings": "findings auditor",
+    "AUDIT_SPEC.adjudicator": "adjudicator",
+    "AUDIT_IMPL.adjudicator": "adjudicator",
+    "AUDIT_REMED.adjudicator": "adjudicator",
+    "RECON_FALLBACK": "RECON",
+}
+# Additional exact declared metadata.seat_role tokens beyond rules.ROLE_NAMES (never matched on titles).
+EXTRA_SEAT_ROLES = {
+    "pre pass": "pre-pass / base",
+    "pre-pass": "pre-pass / base",
+    "base": "pre-pass / base",
+    "adjudicator": "adjudicator / verdict",
+    "verdict": "adjudicator / verdict",
+    "verdict writer": "adjudicator / verdict",
+    "navigator": "Navigator",
+    "wall clock optimizer": "wall-clock optimizer",
+    "wallclock optimizer": "wall-clock optimizer",
+    "test analyst": "test analyst",
+    "planner": "planner",
+    "findings auditor": "findings auditor",
+    "prose worker": "prose worker",
+}
 
 
 def role(session, conductor=False, forked=False, forked_by=0, row=None):
-    """One session's ledger role and the evidence for it, first match wins.
+    """One session's ledger role and the evidence for it, from typed metadata, launch stamp row and agent alone
+    (never title words), first match wins.
 
     ``forked`` says the session is itself a fork (it has a fork parent);
     ``forked_by`` counts the non-quick sessions forked from it. A pre-pass is
@@ -94,58 +147,37 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
     ``inbox agent``, not ``quick worker``.
     """
     md = session.get("metadata") or {}
-    title = session.get("title") or ""
+    if row is None and md.get("stamp_v") and isinstance(md.get("row"), str):
+        row = md["row"]
     # A Conductor's fork of itself (oc_seat.sh fork --self) is the Conductor at work for one return: a slice of its
     # own beside "Conductor", ahead of the rules that would take it for a Conductor (an OpenCode fork keeps the
     # conductor agent) or a pre-pass fork (a Claude fork is kind fork).
     if md.get("fork_source") == "conductor":
         return "Conductor fork", "Stored Conductor fork metadata"
-    if conductor or session.get("agent") == "conductor":
+    if conductor or md.get("kind") == "conductor" or (
+            session.get("agent") == "conductor" and md.get("kind") not in ("seat", "helper", "warm", "fork")):
         return "Conductor", "Shared view classification"
     if md.get("kind") == "helper":
         return "helper", "Stored helper metadata"
     if md.get("pre_pass") or md.get("kind") in ("base", "warm"):
         return "pre-pass / base", "Stored base metadata"
-    # A Manager's fork or forklift has no seat role; its title is free task
-    # text ("… recon of beacon errors"), never a role word.
+    # A Manager's fork or forklift has no seat role.
     if md.get("forked_from") and md.get("quick"):
         return "fork / forklift", "Stored quick fork metadata"
     if row in STANDING_ROWS:
         return STANDING_ROWS[row], "Launch row"
-    if (standing := STANDING_TITLE.match(title)):
-        return {"Allocator": "allocator", "Inbox": "inbox agent"}[standing[1]], "Standing agent's name"
     raw = str(md.get("seat_role") or "")
-    # A worker's task can mention a Conductor without becoming a Conductor.
-    # Prefer its explicit role, then the launcher's own role slot (the segment
-    # after the socket); the shared title parser remains the fallback, except
-    # when that slot says the launcher found no role (QUICK, WORKER) or a quick
-    # job's title has no slot: task words such as "recon" are not a role.
-    slot = own_role_slot(title)
-    existing = role_of_label(raw) or (role_of_label(slot) if slot else None)
-    if not existing and not (slot and slot.upper() in NO_ROLE_SLOTS) \
-            and not (slot is None and (md.get("quick") or "quick worker" in title.lower())):
-        existing = role_of_title(title)
+    existing = role_of_label(raw)
     if existing:
-        return {"CONDUCTOR": "Conductor", "RECON": "RECON"}.get(existing, existing.lower()), "Shared telemetry role parser"
-    # These roles are not yet in telemetry's vocabulary. Inspect only the own
-    # role slot after the socket, not task words such as an implementer's audit.
-    own = raw.replace("_", " ").lower()
-    tail = re.split(r"\[ap:[A-Z0-9]+\]", title)[-1].lower()
-    for label, pattern in (
-        ("pre-pass / base", r"pre[ -]pass|\bbase\b"),
-        ("adjudicator / verdict", r"adjudicat|\bverdict\b"),
-        ("Navigator", r"\bnavigator\b"),
-        ("wall-clock optimizer", r"\bwall-?clock optimizer\b"),
-        ("test analyst", r"\btest analyst\b"),
-        ("planner", r"\bplanner\b"),
-        ("findings auditor", r"\bauditor\b|\bfindings\b"),
-        ("prose worker", r"\bprose worker\b"),
-    ):
-        if re.search(pattern, own) or re.match(r"\s*[· ▸⚡]*(?:" + pattern + ")", tail):
-            return label, "Stored role or leading title role"
+        return {"CONDUCTOR": "Conductor", "RECON": "RECON"}.get(existing, existing.lower()), "Stored seat role metadata"
+    own = re.sub(r"[\s_-]+", " ", raw).strip().casefold()
+    if own in EXTRA_SEAT_ROLES:
+        return EXTRA_SEAT_ROLES[own], "Stored seat role metadata"
+    if row in ROW_SEAT_ROLES:
+        return ROW_SEAT_ROLES[row], "Launch row"
     if session.get("agent") in ("manager", "manager-gpt") and not md.get("quick"):
         return "Manager", "Stored Manager agent"
-    if md.get("quick") or "quick worker" in title.lower():
+    if md.get("quick"):
         return "quick worker", "Stored quick metadata"
     if forked_by:
         return "pre-pass / base", f"Forked by {forked_by} seat(s); no own role"

@@ -19,7 +19,8 @@ def session(sid, title="task", updated=0, parent=None, md=None, agent="sol", cre
 
 
 def conductor(n, program="PROG01", updated=0):
-    return session(f"c{program}{n}", f"[ap:{program}]-{n:03d} · Real name", updated, agent="conductor")
+    return session(f"c{program}{n}", f"[ap:{program}]-{n:03d} · Real name", updated, agent="conductor",
+                   md={"kind": "conductor", "program": f"[ap:{program}]", "conductor_n": n})
 
 
 def facts(*rows, name="Verified human name"):
@@ -39,8 +40,11 @@ class Grouping(unittest.TestCase):
         self.assertEqual([first.numbers[s["id"]] for s in first.conductors], [1, 2, 3, 4])
         self.assertEqual(first.updated, 90)
         self.assertEqual(len(first.members), 5)
-        self.assertTrue(first.label.startswith("Group "))
-        self.assertIn("unverified", first.label)
+        self.assertTrue(first.label.startswith("Program "))
+        self.assertIn("metadata ownership", first.label)
+        # Title-only conductor without metadata stays unclassified (never grouped by title prefix).
+        title_only = session("ctitle", "[ap:TITLE9]-001 · Unstamped", updated=10, agent="conductor")
+        self.assertEqual(ViewEntries([title_only]).owners.owner("ctitle").kind, "unknown")
 
     def test_quick_workers_not_second_entry_and_renamed_linked_conductor(self):
         sessions = [session("c", "renamed", updated=1, agent="conductor"),
@@ -211,14 +215,14 @@ class Rendering(unittest.TestCase):
         self.assertIn("2 of 2 logical entries", out)
         self.assertIn("not creation", out)
         self.assertEqual([c.args[0] for c in histories.call_args_list], [s["id"] for s in cs] + ["other"])
-        self.assertEqual(out.count("Group [ap:PROG01]"), 1)
+        self.assertEqual(out.count("Program [ap:PROG01]"), 1)
         self.assertIn("worker", out)
         self.assertIn("Purpose cPROG011", out)
         modal.assert_not_called()
         roots.assert_not_called()
 
     def test_job_uses_lead_not_manager_or_helper_and_no_double_rows(self):
-        sessions = [session("m", "Manager-Session-169", updated=1, agent="manager"),
+        sessions = [session("m", "Manager-Session-169", updated=1, agent="manager", md={"manager_session": "169"}),
                     session("lead", "Independent task", updated=2, parent="m", agent="manager-quick"),
                     session("helper", updated=99, md={"kind": "helper", "parent_seat": "lead"})]
         _, out, h, _, _ = self.render(sessions, recent=1)
@@ -268,7 +272,7 @@ class Rendering(unittest.TestCase):
             self.assertIn("      [", body)
         self.assertIn("    workers/helpers: 1", out)
         self.assertIn("      · worker", out)
-        self.assertIn(V.RULE + "\nGroup [ap:OTHER1]", out)
+        self.assertIn(V.RULE + "\nProgram [ap:OTHER1]", out)
         self.assertFalse(any(line.startswith("  " + V.RULE) for line in out.splitlines()))
 
     def test_remaining_workers_and_job_lead_nested_full_multiline_tail_also_nested(self):

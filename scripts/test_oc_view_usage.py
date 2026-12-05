@@ -72,10 +72,10 @@ def ledger(tmp_path):
         seat(db, "alloc-now", "job:manager-label:319:[ap:DMSHD5]")
         seat(db, "inbox", "job:manager-label:319:[ap:HL3H4P]")
         seat(db, "boom", "job:manager-label:319:[ap:BBBBBB]", stamp_launcher="oc_view.answer")
-        seat(db, "boom-old", "job:manager-label:319:[ap:CCCCCC]", title="▸ ⚡ quick worker · Boom answer · Old")
+        seat(db, "boom-stamped", "job:manager-label:319:[ap:CCCCCC]", stamp_row="MGR_TOOL.boom", title="Retitled boom")
         for sid, usd in {"cc-cond": 10, "worker": 2, "author": 3, "audit": 1, "cc-fork": 1, "fork-helper": 0.5,
                          "ses-fork": 4, "plain-fork": 3, "manager": 2, "alloc-old": 0.5, "alloc-now": 0.5,
-                         "boom": 1, "boom-old": 1}.items():
+                         "boom": 1, "boom-stamped": 1}.items():
             call(db, sid, "inside", usd=usd)
         call(db, "cc-cond", "calibration-only", usd=5, at=START - 1)
         call(db, "cc-cond", "outside", usd=500, at=END)

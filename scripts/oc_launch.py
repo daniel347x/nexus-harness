@@ -353,6 +353,23 @@ def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) 
     return busy, unknown
 
 
+def conductor_matches_row(session: dict, *, program: str, n: int, claude: bool = False) -> bool:
+    """Typed check: whether an OpenCode session or Claude host record is labelled as Conductor row `n` of `program`."""
+    core = (ap_core(program) or "").upper()
+    if not core:
+        return False
+    if claude:
+        labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+        prog_core = str(labels.get("program_core") or "").upper() or (ap_core(str(session.get("program") or "")) or "").upper()
+        return (prog_core == core and labels.get("registry_n") == int(n)
+                and conductor_like(labels.get("kind"), session.get("role")))
+    if session.get("parentID"):
+        return False
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    prog_core = (ap_core(str(md.get("program") or "")) or "").upper()
+    return prog_core == core and md.get("conductor_n") == int(n) and conductor_like(md.get("kind"))
+
+
 # @beacon[
 #   id=oc-launch@earlier_conductor,
 #   slice_labels=opc-claude-seats,
@@ -363,12 +380,9 @@ def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: s
                       variant: str) -> tuple[dict | None, list[str]]:
     """(record, problems): the one host session labelled as this program's Conductor for row n, and why a re-run may not
     bind it (none = it may). An attempt that created and ignited it but could not write the binding left exactly this.
-    Matched by label, case-insensitively, so a lowercase handle cannot miss it as the title glance would."""
+    Matched by typed launch labels, case-insensitively on the program core."""
     core = (ap_core(program) or "").upper()
-    mine = [r for r in (records or {}).values()
-            if str((r.get("labels") or {}).get("program_core") or "").upper() == core
-            and (r.get("labels") or {}).get("registry_n") == int(n)
-            and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+    mine = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, claude=True)]
     if len(mine) != 1:
         return None, ([f"{len(mine)} Claude sessions are labelled as row -{int(n):03d}'s Conductor"] if mine else [])
     rec = mine[0]
@@ -877,18 +891,15 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         short = args.name or program_short_name(root_name, program)
         title = f"{title_prefix} · {short}"
 
-        clash = [s for s in sessions if not s.get("parentID") and (s.get("title") or "").startswith(title_prefix)
-                 and conductor_like((s.get("metadata") or {}).get("kind"))]
+        clash = [s for s in sessions if conductor_matches_row(s, program=program, n=n, claude=False)]
         if clash:
             for s in clash:
                 print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
             raise SystemExit("registry and server are OUT OF SYNC — settle it with Dan before launching; nothing written")
         if records is None and backend != "claude" and host_problem is None:
-            host, records, host_problem = claude_records(host, required=False,   # the title glance covers the host too
+            host, records, host_problem = claude_records(host, required=False,   # the label check covers the host too
                                                              ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
-        cc_clash = [r for r in (records or {}).values()
-                    if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)
-                    and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+        cc_clash = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, claude=True)]
         # An earlier attempt created and ignited this reservation's Conductor but never bound it: bind it (ADOPT),
         # never a second one. One the re-run cannot bind (another model or level, never ignited …) is OUT OF SYNC.
         adopting: dict | None = None
@@ -906,7 +917,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                       f"'{(r.get('labels') or {}).get('title')}' (role {r.get('role')})")
             raise SystemExit("registry and the Claude host are OUT OF SYNC — settle it with Dan before launching; nothing written")
         if records is None and host_problem and not any(row_backend(r) == "claude" for r in rows):
-            print(f"(note: the Claude host did not answer, so its titles were not glanced at: {host_problem})")
+            print(f"(note: the Claude host did not answer, so its Conductor labels were not checked: {host_problem})")
         me_id = row_session_id(me) if me is not None else None
         busy_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id
                      and status_ok and status.get(row_session_id(r), "idle") != "idle"
