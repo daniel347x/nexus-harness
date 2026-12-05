@@ -1710,11 +1710,15 @@ The CLI records its first message and UUID before launch, reconciles that exact 
 never repeats a possible Send. Before first input, the host checks the fresh native owner's private
 `--log-file` and its `.PID` worker log, bound by the front PID and native session id. A native
 `Failed to preload the session's MCP servers: context deadline exceeded` warning is written before
-`session/new` replies. That exact failure closes through `Native.close` and reports
-`start_failure.code: mcp_preload_failed` with a never-written first input. The quick starter retains
-that failed input record and retries once with a fresh execution and message UUID; a second failure
-surfaces the same typed reason. A lost reply, possible input write or unverified close never takes
-this retry. There is no added sleep or turn deadline.
+`session/new` replies. That exact failure closes through `Native.close` (sending `session/close`,
+closing stdin, and on `channels` terminating the witnessed `O_RDWR` FIFO frontend so exit drains
+commit `owner='gone'` and `owner_evidence`) and reports `start_failure.code: mcp_preload_failed`
+with a never-written first input, setting `closed: true` only when process absence and an unheld
+`owner.lock` are checked. The quick starter polls `closing failed start` only while owned with no
+`protocol_unknown_reason`, retains that failed input record and retries once with a fresh
+execution and message UUID; an interrupted close surfaces a non-retried `SeatError` and a second
+failure surfaces the same typed reason. A lost reply, possible input write or unverified close never
+takes this retry. There is no added sleep or turn deadline.
 
 This is a negative failure check, **not positive tool-catalog certification**: the native build
 exposes no catalog receipt over ACP. Missing or changed diagnostic formats remain visibly

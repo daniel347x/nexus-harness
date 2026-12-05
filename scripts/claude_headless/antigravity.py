@@ -396,7 +396,7 @@ def mcp_preload_outcome(record):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer and exact receipts on channels or legacy pipes; bind session/new identity in frame order; close a positively logged failed MCP preload before first input with typed never-written facts; commit frames and offsets, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
+#   comment=Own one ACP writer and exact receipts on channels or legacy pipes; bind session/new identity in frame order; close a positively logged failed MCP preload before first input (terminating a channels O_RDWR frontend after session/close) with typed never-written facts; commit frames and offsets, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
 # ]
 class Native:
     """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
@@ -874,7 +874,12 @@ class Native:
         if self.lock_fd is not None:
             os.close(self.lock_fd)
             self.lock_fd = None
-        self.record['owner_evidence'] = owner_evidence(self.record)
+        evidence = self.record['owner_evidence'] = owner_evidence(self.record)
+        failure = self.record.get('start_failure')
+        if not self.adopted and isinstance(failure, dict):
+            failure['closed'] = (
+                self.record.get('owner') == 'gone' and evidence.get('process_absent') is True
+                and evidence.get('lock_held') is False)
         self.save()
         for future in list(self.pending.values()):
             if not future.done():
@@ -1014,14 +1019,32 @@ class Native:
         self.reconcile_receipts()
 
     async def close(self):
-        """Explicit internal lifecycle close for the owned frontend, never a semantic retry."""
-        if self.process is None or self.process.returncode is not None:
+        """Explicit internal lifecycle close for the owned frontend, never a semantic retry.
+
+        On channels, stdin.fifo is opened O_RDWR in the child so local writer closure
+        does not send EOF and session/close retires only the conversation worker;
+        terminate the witnessed frontend so process exit and drains commit owner gone.
+        """
+        if self.process is None:
             return
-        if self.record.get('native_session_id'):
-            await self.rpc('session/close', {'sessionId': self.record['native_session_id']})
-        self.process.stdin.close()
-        await self.process.wait()
-        await asyncio.gather(*(task for task in self.tasks[1:]), return_exceptions=True)
+        if self.process.returncode is None:
+            if self.record.get('native_session_id'):
+                await self.rpc('session/close', {'sessionId': self.record['native_session_id']})
+            if self.process.stdin is not None:
+                self.process.stdin.close()
+            if self.on_channels and self.process.returncode is None:
+                try:
+                    self.process.terminate()
+                except ProcessLookupError:
+                    pass
+            await self.process.wait()
+        elif self.process.stdin is not None:
+            self.process.stdin.close()
+        if self.tasks:
+            self.tasks[0].cancel()
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+        if self.on_channels:
+            self.process.close_readers()
 
 
 # @beacon[

@@ -134,7 +134,7 @@ def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp
 
 
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
-    """Observe the same launch; a closed, never-written MCP preload failure has its own typed outcome."""
+    """Observe the same launch; poll an owned closing failed start until closed, never spinning on an interrupted close."""
     while True:
         record = state(host, eid)
         if record is None:
@@ -146,7 +146,9 @@ def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.
         if failure and not failure.get("closed") and not record.get("ready"):
             # Native.close is still the sole owner. Do not replace an owner
             # until its own close and process-absence witnesses are committed.
-            if record.get("state") == "closing failed start":
+            if (record.get("state") == "closing failed start"
+                    and record.get("owner") == "owned"
+                    and not record.get("protocol_unknown_reason")):
                 sleep(poll)
                 continue
         if record.get("ready") is True:
