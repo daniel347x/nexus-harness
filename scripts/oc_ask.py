@@ -79,9 +79,11 @@ import re
 import shlex
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_agy  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_claude  # noqa: E402
 import oc_claude_view  # noqa: E402
@@ -183,7 +185,7 @@ def resolve(handle: str) -> tuple[str, str, str | None, str | None]:
     """→ (session id, how it was found, the socket named, the program root named). An id as given; a socket → its
     newest session; a program root → its current Conductor (the newest live registry row)."""
     h = (handle or "").strip().strip("`'\"")
-    if h.startswith(("cc-", "ses_")):
+    if h.startswith(("cc-", "ses_", "agy-")):
         return h, "", None, None
     import oc_seat   # the socket lookup, by import only (oc_seat.py belongs to the daemon-fixes program)
     try:
@@ -466,16 +468,50 @@ def checked_answer(check: dict | None, read_window, opened_turn: bool | None, *,
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds the existing question guard reading from measured usage and session identity; a Conductor uses its own target rather than a worker cutoff and launch overrides remain authoritative.,
+#   comment=Builds the existing question guard reading from measured usage and session identity across OpenCode, Claude and Antigravity (Neon 498,303-token planning reference, preparing at context_target/90%, strong landing at 95%, no 65% cutoff); Conductors use their own target and launch overrides remain authoritative.,
 # ]
 def context_reading(*, report: dict | None = None, messages: list[dict] | None = None,
                     model: dict | None = None, session: dict | None = None) -> dict | None:
     """The target's measured context, the measure context_status uses → {"used", "window", "handoff", "land_by"}, or
-    None when unknown. Claude: the host's context report (oc_claude.context_report). OpenCode: its last completed
-    assistant message's tokens (oc_seat.seat_context) against oc_common.context_profile, the window from the catalog.
+    None when unknown. Claude: the host's context report (oc_claude.context_report). Antigravity: the host's context
+    report (occupancy against Neon's 498,303-token planning_reference, preparing at context_target/90%, strong
+    landing at 95% — no 65% cutoff). OpenCode: its last completed assistant message's tokens (oc_seat.seat_context)
+    against oc_common.context_profile, the window from the catalog.
     Conductors use their effective role target for both existing guard lines, never a lower worker land-by.
     Primary and worker defaults retain the handoff/land-by pair; a launch target takes precedence."""
     from oc_common import context_role
+    is_agy = (report is not None and (
+        report.get("backend") == "antigravity"
+        or "planning_reference" in report
+        or oc_backend.is_agy_handle((session or {}).get("execution_id"))
+    ))
+    if is_agy:
+        if not report.get("ok"):
+            return None
+        used = report.get("occupancy")
+        if type(used) is not int or used < 0:
+            return None
+        ref = report.get("planning_reference")
+        window = ref.get("tokens") if isinstance(ref, dict) else (ref if type(ref) is int else None)
+        if type(window) is not int or window <= 0:
+            window = 498303
+        advisory = report.get("advisory") if isinstance(report.get("advisory"), dict) else {}
+        prep = advisory.get("preparation_fraction")
+        if type(prep) not in (int, float) or not 0 < float(prep) <= 1:
+            prep = 0.90
+        strong = advisory.get("strong_landing_fraction")
+        if type(strong) not in (int, float) or not 0 < float(strong) <= 1:
+            strong = 0.95
+        raw_target = advisory.get("target_fraction")
+        if raw_target is None:
+            raw_target = (session or {}).get("context_target")
+        try:
+            target = float(raw_target) if raw_target is not None else float(prep)
+            if not 0 < target <= 1:
+                target = float(prep)
+        except (TypeError, ValueError):
+            target = float(prep)
+        return {"used": used, "window": window, "handoff": target, "land_by": max(target, float(strong))}
     role = (report or {}).get("profile_role") or context_role(session or report or {})
     if report is not None:
         window, used = report.get("window_tokens"), report.get("occupancy_tokens")
@@ -593,6 +629,175 @@ def wait_claude(host, eid: str, mid: str, *, deadline: float, clock=time.monoton
         sleep(POLL)
 
 
+# ----------------------------------------------------------------------------- Antigravity (Neon)
+
+AGY_ENDED = ("consumption_unknown", "not admitted", "never written", "uncertain", "cancelled", "stale", "withheld")
+
+
+def _agy_call(host, operation: str, *, wait: bool | None = None, **params):
+    """Call an Antigravity host operation, applying wait=False fast-observer policy on real HostConnections
+    without breaking strict-param mock hosts."""
+    if wait is not None and isinstance(host, oc_backend.HostConnection):
+        return host.call("antigravity", operation=operation, wait=wait, **params)
+    return oc_agy.call(host, operation, **params)
+
+
+def agy_describe(record: dict) -> str:
+    return oc_steer._agy_describe(record)
+
+
+def agy_context_report(host, eid: str, record: dict) -> dict | None:
+    """Read the host's Antigravity context report; fall back to record['context'] when already embedded."""
+    try:
+        report = _agy_call(host, "context", execution_id=eid, generation=record.get("generation"))
+        if isinstance(report, dict):
+            return report
+    except SeatError:
+        pass
+    embedded = record.get("context")
+    return embedded if isinstance(embedded, dict) else None
+
+
+def agy_context_line(host, eid: str, record: dict) -> str:
+    report = agy_context_report(host, eid, record)
+    reading = context_reading(report=report, session=record) if report else None
+    if not reading:
+        return ""
+    used, window = reading["used"], reading["window"]
+    return f"context: {used:,} / {window:,} ({used / window:.0%})"
+
+
+# @beacon[
+#   id=oc_ask@send_agy,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Send one question to a live Antigravity (Neon) session with only_if_idle=True, --when-idle polling, Neon context guard, and typed SendBusy -> BusyRefused; never resends on a lost reply.,
+# ]
+def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float = 0.0, clock=time.monotonic,
+             sleep=time.sleep, stamp: dict | None = None, check_context=None):
+    """Send the question ONCE to a live Antigravity session with only_if_idle=True, never into a turn in progress ->
+    (message_uuid, state at send, record, notes). Uses oc_steer.agy_gate and oc_agy.deliver(..., only_if_idle=True);
+    a typed SendBusy refusal becomes Busy (turn=True -> BusyRefused) when --when-idle expires or is 0.
+    Raises Refused, Busy or SeatError; a delivered message is never sent twice."""
+    notes: list[str] = []
+    if not oc_agy.supports_only_if_idle(host):
+        raise Refused(f"{eid}: the running Antigravity host does not yet advertise only_if_idle send "
+                      "(Piece C host activation pending)")
+    t0 = clock()
+    until = min(deadline, t0 + max(0.0, when_idle))
+    record = oc_agy.state(host, eid)
+    if record is None:
+        raise Refused(f"no Antigravity host session {eid}")
+    first, reason, turn, checked, laps = record, "", True, False, 0
+    while True:
+        if record is not None:
+            verdict, reason = oc_steer.agy_gate(record)
+            if verdict == "refuse" and record.get("role") == "Manager":
+                raise Refused(f"{eid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
+            if verdict == "refuse":
+                raise Refused(f"{eid}: {reason}")
+            turn = verdict == "wait" and reason.startswith(("own_turn", "pending_input", "wake_due", "retry"))
+            if verdict == "open":
+                if check_context and not checked:
+                    check_context(record)
+                    checked = True
+                mid = str(uuid.uuid4())
+                try:
+                    receipt = oc_agy.deliver(host, eid, record["generation"], message, mid, stamp=stamp,
+                                             only_if_idle=True)
+                    base = "waiting in background" if oc_steer._agy_waiting_in_background(record) else "idle"
+                    return receipt["message_uuid"], waited(base, clock() - t0, laps), record, notes
+                except SeatError as e:
+                    from claude_headless.errors import BUSY_CODES
+                    if e.lost or not (isinstance(e, SeatBusy) or e.code in BUSY_CODES or e.exit_code == EXIT_RUNNING):
+                        raise
+                    # Nothing was delivered: atomic SendBusy refusal -> BusyRefused once --when-idle expires.
+                    reason = oc_steer._agy_busy_detail(e)
+                    turn = True
+        if clock() >= until:
+            info = record or first or {}
+            raise Busy(eid, reason, turn, program=info.get("program"),
+                       conductor=oc_steer._is_agy_conductor(info))
+        sleep(POLL)
+        laps += 1
+        try:
+            raw = _agy_call(host, "state", wait=False, execution_id=eid)
+            if raw is not None and (not isinstance(raw, dict) or raw.get("execution_id") != eid):
+                raise SeatError(f"❓ {eid}: host state has an unmatched identity", EXIT_UNKNOWN)
+            record = raw or first
+        except SeatError as e:
+            record, reason, turn = None, f"the Antigravity host does not answer ({str(e).splitlines()[0][:160]})", False
+
+
+# @beacon[
+#   id=oc_ask@agy_answer,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Evaluate one Antigravity question receipt and read its completed turn reply exclusively through oc_agy.turn_reply (committed host Store PLANNER_RESPONSE rows; never reads ~/.gemini directly).,
+# ]
+def agy_answer(host, eid: str, receipt: dict, mid: str, *, record: dict | None = None) -> tuple[str, str] | None:
+    """One look at an Antigravity question receipt -> ("answered", text) | ("attention", why) | None (still open).
+    Reads completed assistant text exclusively through oc_agy.turn_reply (never ~/.gemini)."""
+    rstate = oc_agy.receipt_state(receipt)
+    if rstate in AGY_ENDED or receipt.get("status") in AGY_ENDED:
+        extra = receipt.get("consumption_unknown") or receipt.get("reason")
+        why = f"{rstate}: {extra}" if extra else rstate
+        return "attention", f"the question's receipt is {why} before any reply (it was not resent)"
+    if rstate == "completed":
+        reply = oc_agy.turn_reply(host, eid, mid)
+        if not isinstance(reply, dict):
+            return "attention", f"no committed turn reply found for {mid}"
+        if not reply.get("completed"):
+            return None
+        steps = reply.get("steps")
+        if isinstance(steps, list) and steps:
+            per_step = ["\n".join(t for t in (s.get("texts") or []) if isinstance(t, str) and t).strip()
+                        for s in steps if isinstance(s, dict)]
+            answer = combined(per_step)
+        else:
+            texts = reply.get("texts")
+            if isinstance(texts, list) and texts:
+                answer = combined([t for t in texts if isinstance(t, str)])
+            else:
+                answer = str(reply.get("text") or "").strip()
+        return ("answered", answer) if answer else ("attention", "its turn ended with no assistant text in committed host rows")
+    if isinstance(record, dict) and record.get("owner") == "gone":
+        return "attention", (f"the Antigravity process ended ({record.get('state') or 'gone'}) before completing the "
+                             "question (it was not resent)")
+    return None
+
+
+# @beacon[
+#   id=oc_ask@wait_agy,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Poll an Antigravity question receipt until completed and read the answer via oc_agy.turn_reply (never ~/.gemini), returning answered, attention, not yet, or unknown.,
+# ]
+def wait_agy(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic,
+             sleep=time.sleep) -> tuple[str, str]:
+    """Poll the Antigravity question receipt until agy_answer decides (reading committed rows via oc_agy.turn_reply)
+    or the deadline expires -> ("answered", text) | ("attention" | "not yet" | "unknown", why)."""
+    receipt: dict = {}
+    while True:
+        gap, got = None, None
+        try:
+            receipt = _agy_call(host, "receipt", wait=False, execution_id=eid, message_uuid=mid) or {}
+            record = None
+            if oc_agy.receipt_state(receipt) != "completed":
+                record = _agy_call(host, "state", wait=False, execution_id=eid)
+            got = agy_answer(host, eid, receipt, mid, record=record)
+        except (SeatError, RuntimeError, OSError) as e:
+            gap = str(e).splitlines()[0][:200]
+        if got:
+            return got
+        if clock() >= deadline:
+            if gap:
+                return "unknown", f"the question was sent, but its receipt cannot be read now ({gap})"
+            rstate = oc_agy.receipt_state(receipt) if receipt else "unknown"
+            return "not yet", f"its turn on the question is still running (receipt state: {rstate})"
+        sleep(POLL)
+
+
 # ----------------------------------------------------------------------------- OpenCode
 
 def send_opencode(sid: str, message: str, *, deadline: float = float("inf"), when_idle: float = 0.0,
@@ -659,7 +864,7 @@ def gone_refusal(sid, record=None):
     try:
         con = history.open_archive(settings.archive_path, readonly=True)
         if con is not None:
-            key = ('claude:' if sid.startswith('cc-') else 'opencode:') + sid
+            key = ('claude:' if sid.startswith('cc-') else 'antigravity:' if sid.startswith('agy-') else 'opencode:') + sid
             row = next((r for r in history.conversation_rows(con) if r['key'] == key), None)
     except Exception:
         pass  # Preserve today's error for OpenCode when History cannot establish this key.
@@ -776,7 +981,7 @@ def print_answer(text: str, sid: str, out=print) -> str | None:
         out(text)
         return None
     SPILL_DIR.mkdir(parents=True, exist_ok=True)
-    short = sid[3:11] if sid.startswith("cc-") else sid[:12]
+    short = sid[3:11] if sid.startswith("cc-") else sid[4:12] if sid.startswith("agy-") else sid[:12]
     path = SPILL_DIR / f"answer-{short}-{time.strftime('%Y%m%d-%H%M%S')}.md"
     path.write_text(text + "\n", encoding="utf-8")
     out(text[:SPILL_HEAD])
@@ -1153,7 +1358,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Send one question once with existing busy context queue answer-window checker Q&A and History rules; an asker outside the program it asks gets its Q&A in that program and one pointer line in its own socket or fork Result. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
+#   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode with existing busy context queue answer-window checker Q&A and History rules; an asker outside the program it asks gets its Q&A in that program and one pointer line in its own socket or fork Result. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
 # ]
 def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -1202,7 +1407,8 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         """The question is out: say so at once (a waiter stopped later can be picked up again), then its ledger entry
         and its Q&A."""
         nonlocal entry, known
-        print(f"📨 sent to {sid} · was {state} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · "
+        id_kind = "receipt" if sid.startswith(("cc-", "agy-")) else "message"
+        print(f"📨 sent to {sid} · was {state} · {id_kind} {mid} · "
               f"re-attach: {rewait_of(mid)}", flush=True)
         extra = {"opened_turn": opened, "whenIdle": when_idle,
                  "check": {"model": model, "effort": effort} if a.check_answer else None}
@@ -1218,7 +1424,43 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         return busy_refusal(a, busy, question, program=program or busy.program,
                             conductor=bool(program) or busy.conductor)
 
-    if sid.startswith("cc-"):
+    if sid.startswith("agy-"):
+        host = oc_agy.connect(wait=True)
+        sid = oc_agy.resolve_id(sid, host)
+        if not oc_agy.supports_operation(host, "turn_reply"):
+            raise Refused(f"{sid}: the running Antigravity host does not yet expose turn_reply "
+                          "(Piece C host activation pending)")
+        if a.wait_on:
+            receipt = _agy_call(host, "receipt", wait=True, execution_id=sid, message_uuid=a.wait_on)
+            record = oc_agy.state(host, sid) or {}
+            if not receipt:
+                raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
+            mid, question = a.wait_on, question_of(receipt.get("original") or "")
+            known = ledger_entry(sid, mid) or {}
+            state = known.get("state") or "asked in its own turn"
+            verdict, text = wait_agy(host, sid, mid, deadline=deadline)
+        else:
+            def guard(record: dict) -> None:
+                try:
+                    reading = context_reading(report=agy_context_report(host, sid, record), session=record)
+                except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
+                    reading = None
+                context_guard(sid, reading, force=a.force_context)
+            try:
+                mid, state, record, notes = send_agy(host, sid, compose(question, asking), deadline=deadline,
+                                                     when_idle=when_idle, check_context=guard,
+                                                     stamp=question_stamp(asking))
+            except Busy as busy:
+                raise refused_busy(busy) from None
+            sent(mid, state, named_socket or record.get("socket"), record.get("program"), opened=True)
+            verdict, text = wait_agy(host, sid, mid, deadline=deadline)
+        title = str((record.get("labels") or {}).get("title") or "")
+        who = f"{sid} · {agy_describe(record)}" + (f" · {title[:60]}" if title else "")
+        socket = named_socket or record.get("socket")
+        target_program = record.get("program")
+        context = (lambda: agy_context_line(host, sid, record)) if copy == 'live' else lambda: ''
+        answer_msg = None
+    elif sid.startswith("cc-"):
         host = oc_claude.connect(require_seats=False, wait=True)
         sid = oc_backend.resolve_claude_id(sid, host)
         if a.wait_on:
@@ -1337,7 +1579,8 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                               copy=copy))
             if parent and asked_from_outside(asking, target, sid):   # no Q&A at send, so no pointer yet: one now
                 kept += write_pointer(asking, target, recorded_handle(kept), question)
-        print(f"── asked {asked} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · {kept}")
+        id_kind = "receipt" if sid.startswith(("cc-", "agy-")) else "message"
+        print(f"── asked {asked} · {id_kind} {mid} · {kept}")
         return 0
     wake = oc_doorbell.wake_line(f"{sid} answers", oc_doorbell.WAIT_ENDED, f"`{rewait}`",
                                  codes=(oc_doorbell.MANAGER_CODES if manager else
@@ -1367,7 +1610,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Put one question to any agent and print its answer (oc.sh ask).")
-    ap.add_argument("target", help="cc-… or ses_… (used as given), a socket \"[ap:S]\" (its newest session) or a "
+    ap.add_argument("target", help="cc-…, agy-… or ses_… (used as given), a socket \"[ap:S]\" (its newest session) or a "
                                    "program root \"[ap:P]\" (its current Conductor)")
     ap.add_argument("--file", default="-", help="the question in a UTF-8 file (default: stdin, e.g. a heredoc)")
     ap.add_argument("--max", type=float, default=540.0,

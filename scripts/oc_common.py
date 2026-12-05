@@ -423,8 +423,51 @@ def policy_maps(policy: dict) -> list[str]:
 
 
 # The current-Conductor rule lives in Meta's rules (spec [ap:VXED27] §5 C1, R9: engine.meta.rules.conductor_now):
-# current_conductor stays re-exported here, because the Claude host (observer_recovery) imports the name.
-from engine.meta.rules import current_conductor  # noqa: E402,F401
+# current_conductor stays exported here, because oc_ask, oc_seat and the Claude host (observer_recovery) import it.
+from engine.meta.rules import current_conductor as _meta_current_conductor  # noqa: E402
+
+
+# @beacon[
+#   id=oc-common@current_conductor,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Resolve a program's current Conductor across OpenCode, Claude and Antigravity rows (R9): handles an agy- newest bound row read-only via oc_agy.state until engine.meta.rules.current_conductor learns Antigravity liveness, and delegates every other row to engine.meta.rules.current_conductor without reading Workflowy twice.,
+# ]
+async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
+    """Resolve the program's current Conductor across OpenCode, Claude and Antigravity (R9)."""
+    from engine.meta.rules import ConductorUnknown, lifecycle, program_handle, seal_pointer, tenures
+    import oc_backend
+    import oc_seal_ledger
+    async with (workflowy or Workflowy)() as wf:
+        name, note = await wf.read_note(program)
+    rows = tenures(registry_rows(note))
+    bound = sorted((t for t in rows if t.get("session")), key=lambda t: int(t.get("number") or 0), reverse=True)
+    if bound and oc_backend.is_agy_handle(bound[0]["session"]):
+        sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]),
+                           seal_pointer(note))["sealed"]
+        if sealed:
+            return None
+        sid, number = str(bound[0]["session"]), int(bound[0].get("number") or 0)
+        import oc_agy
+        try:
+            host = oc_agy.connect(wait=False)
+            live = oc_agy.state(host, sid) is not None
+        except oc_backend.SeatError:
+            raise ConductorUnknown(f"{program}: UNKNOWN: row -{number:03d} ({sid}), the newest bound, is on the "
+                                   "antigravity backend, which cannot be read now") from None
+        return (sid, number) if live else None
+
+    class _CachedWF:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def read_note(self, _handle):
+            return name, note
+
+    return await _meta_current_conductor(program, workflowy=_CachedWF)
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:
