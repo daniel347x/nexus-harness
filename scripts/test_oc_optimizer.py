@@ -127,6 +127,59 @@ def test_seat_by_room_sol_on_a_tie(agents):
     assert pick["agent"] == "quick-opus55-xhigh"
 
 
+def test_neon_native_quick_alias_takes_over_short_frontier_families(agents):
+    from oc_seat_posture import call_families
+    ladders = {"wallclock_optimizers": {"preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh"]}}
+    families = call_families()
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
+                            families, agents=agents)
+    assert pick == {"agent": "quick-neon-xhigh", "seat": "neon-xhigh", "family": "neon",
+                    "band": "unknown", "tier": "preferred"}
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "cold", "claude": "hot"}, set(), families, agents=agents)
+    assert pick["agent"] == "quick-sol61-xhigh"
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall"}, {"neon"}, families, agents=agents)
+    assert pick is None
+
+
+def test_native_launch_id_is_retained_for_the_optimizer_wait(monkeypatch):
+    from types import SimpleNamespace
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
+        returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n", stderr=""))
+    got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
+    assert got == sid and code == 0
+    assert f"wait {sid}" in O.wait_line(got)
+
+
+def test_native_pass_liveness_reuses_the_host_occupancy_owner(meta, state, monkeypatch):
+    import oc_agy
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    record = {"created_at": NOW - 600, "updated_at": NOW, "phase": "attention",
+              "owner": "owned", "durability": "verified", "own_turn": "running",
+              "pending_inputs": [], "tasks": {"coverage": "complete", "items": []},
+              "wake_pending": False, "fully_idle": False}
+    monkeypatch.setattr(oc_agy, "connect", lambda **_kw: object())
+    monkeypatch.setattr(oc_agy, "state", lambda *_a: record)
+    meta["meta"] = FakeMeta(view(records={"quick": {"state": "running"}, "card": None}), {})
+    st = {"last_start": {"at": NOW - 600, "session": sid}}
+    facts_ = O.program_facts("[ap:ROOTAA]", known=[sid])
+    assert O.pass_timing(st, facts_, NOW)["running"] == sid
+    assert facts_["passes"][0]["state"] == "attention"
+    assert O._fleet_busy(sid) is True
+    record.update(phase="done", own_turn="idle", fully_idle=True)
+    assert O._fleet_busy(sid) is False
+    assert O.pass_timing(st, O.program_facts("[ap:ROOTAA]", known=[sid]), NOW)["state"] == "later"
+
+
+def test_missing_native_pass_is_unknown_release_not_a_free_slot(monkeypatch):
+    import oc_agy
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    monkeypatch.setattr(oc_agy, "connect", lambda **_kw: object())
+    monkeypatch.setattr(oc_agy, "state", lambda *_a: None)
+    assert O.native_pass(sid)["state"] == "unknown"
+    assert O._fleet_busy(sid) is True
+
+
 def test_seat_skips_closed_and_wall_and_refuses_below_frontier(agents):
     pick, passed = O.choose_seat(LADDERS, {"chatgpt": "cold", "claude": "cold"}, {"chatgpt"}, FAMILIES, agents=agents)
     assert pick["agent"] == "quick-opus55-xhigh"

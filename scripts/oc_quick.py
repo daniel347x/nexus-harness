@@ -330,30 +330,35 @@ def skyview_declarations(job_text: str) -> list[dict]:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write apply Dan's GPT-6.2 ruling and runtime admission to the Conductor and, for a quick program only, its worker: OpenCode's catalog and installed agent or the Claude host's composed prompt quota and seat admission.,
+#   comment=Before any write admit the Conductor on its existing backend and its quick worker through the native alias registry or existing agent admission. Native workers need the running host capability, never an invented installed OpenCode agent; Dan's GPT ruling stays on ordinary model routes.,
 # ]
 def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: bool = False,
                    allow_gpt62: bool = False) -> str | None:
-    """Admission of the worker and the Conductor before anything is written → the worker's backend. A Claude worker
+    """Admission of the worker and the Conductor before anything is written → the worker's backend. A native alias
+    uses the existing host capability; it is not an installed OpenCode agent. A Claude worker
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
     OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
     (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
     validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
     SystemExit, with the Claude exit code on that side. Dan's model ruling precedes catalog or host admission.
     No worker (a full program): check only the Conductor and return None."""
-    if worker:
+    native = oc_backend.native_quick_worker(worker)
+    if worker and not native:
         gpt62_launch_guard.check_launch(oc_seat.agent_model(worker), agent=worker, allow_gpt62=allow_gpt62)
     gpt62_launch_guard.check_launch(f"{model}#{variant}", allow_gpt62=allow_gpt62)
     try:
         backend = oc_seat.seat_backend(worker, None) if worker else None
         if backend == "claude":
             oc_seat.validate_claude_quick(worker, dry_run=dry_run)
+        elif backend == "antigravity":
+            import oc_agy
+            oc_agy.connect(wait=False)
         conductor_backend = oc_backend.backend_for(model)
         if conductor_backend == "claude":
             validate_claude_conductor(model, variant, dry_run=dry_run)
     except oc_backend.SeatError as e:
         raise SystemExit(oc_backend.report(e)) from None
-    if worker and backend != "claude":
+    if worker and backend not in ("claude", "antigravity"):
         worker_ref = parse_model_ref(oc_seat.agent_model(worker))
         if worker_level := oc_seat.agent_variant(worker):
             worker_ref["variant"] = worker_level
@@ -546,10 +551,11 @@ async def write_root(root: str, note: str, *, full: bool = False):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch the unchanged quick routes or a job-seeded full program with no worker, an optional verbatim shape Brief and the caller recorded once before writes. Reuse row Purpose runtime model Kimi queue and SkyView checks, root/card/job order and the final wake line; full dry runs show the policy stub, Brief and existing INIT ignition.,
+#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, and preserve root/card/job order and the final wake line.,
 # ]
 def main() -> int:
-    """Launch one quick or job-seeded full program with a Purpose card and birth star, never a Board row.
+    """Launch one quick or job-seeded full program, including a registered native quick worker.
+    Keep its Purpose card and birth star, never a Board row.
 
     Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
     Explicit Kimi choices remain allowed when their shared open-seat admission has room.
@@ -694,7 +700,9 @@ def main() -> int:
     # shared count/create/send lock, so another launch cannot race this preview.
     choices = [(a.model, None, a.variant)]
     if a.route == "fresh":
-        choices.append((oc_seat.agent_model(a.worker), a.worker, oc_seat.agent_variant(a.worker)))
+        native = oc_backend.native_quick_worker(a.worker)
+        if not native:
+            choices.append((oc_seat.agent_model(a.worker), a.worker, oc_seat.agent_variant(a.worker)))
     # A fork uses its native source model, not a.worker (only a later fresh
     # fallback). start_quick_fork gates that exact inherited model itself.
     # Scouted workers do not start here; their eventual start has its own gate.

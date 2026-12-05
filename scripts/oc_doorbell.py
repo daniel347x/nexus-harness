@@ -111,7 +111,7 @@ def alive(entry: dict) -> bool:
 
 
 def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
-    """'claude' or 'opencode': the runtime whose process is this waiter's nearest ancestor. Environment variables alone
+    """The Claude, OpenCode or Antigravity runtime nearest this waiter. Environment variables alone
     cannot say it (an OpenCode server started from a Claude Code shell, or the reverse, inherits the other's)."""
     claude_pid = str(env.get("CLAUDE_PID") or "")
     pid = os.getpid() if pid is None else pid
@@ -121,6 +121,8 @@ def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
             return None
         if str(pid) == claude_pid:
             return "claude"
+        if _comm(pid) == "agy":
+            return "antigravity"
         if _comm(pid).startswith("opencode"):
             return "opencode"
     return None
@@ -142,7 +144,9 @@ ONLY_LOOKS = "this call only looks"
 
 
 def background_how(runtime: str | None) -> str:
-    """How the caller's own runtime runs a command so that its end wakes the caller; both forms when unknown."""
+    """How the caller's own runtime runs a command whose completion wakes it."""
+    if runtime == "antigravity":
+        return "using run_command's native non-daemon background task behavior"
     if runtime == "claude":
         return "with Bash run_in_background: true and timeout: 3600000"
     if runtime == "opencode":
