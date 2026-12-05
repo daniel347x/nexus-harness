@@ -606,6 +606,7 @@ Manager projection and host-row labels never take the conversation's `history_lo
 Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
 not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
 display-head caches use only their own short map lock, never held across file IO or conversation reads.
+An already labelled or non-Manager host row never locates a native transcript for cosmetic metadata.
 The Programs inventory's existing poll skips a tick while that inventory is in flight.
 A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
 there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
