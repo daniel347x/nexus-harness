@@ -4564,3 +4564,141 @@ def test_the_consolidation_kind_title_route_reads_real_socket_titles():
                                              node("[ap:S]", "⚖️ CONSOLIDATION · DRAFT · covers Chain 1 · rev 1",
                                                   "[ap:P]")]})
     assert not t.consolidation(t.resolve("[ap:S]"))  # no kind anywhere: not a consolidation record
+
+
+def prefix_after_exit_rows(tail=(), acceptance_before_exit=False):
+    # The probe's chain (prefix_lineage_after_exit_probe.py): a chain under
+    # running_prefix: on whose last leg's running PREFIX was commissioned
+    # before the focused audit (CONSOLIDATION §3a), closed by an exit DECISION
+    # (`bound reached`, the DECISION block's canonical example) while that
+    # PREFIX was still in flight, so the PREFIX's acceptance DECISION
+    # (FEJ9TL's real form) lands after the exit DECISION.
+    head = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:P1]", "⚖️ CONSOLIDATION · accepted · PREFIX through r6 · covers Chain 1 · rev 1 · SYNTHESIZE",
+                 "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX",
+                  "covers": {"scope": "[ap:CH1]", "absorbs": [], "rows": ["[ap:R1]"]},
+                  "rev": 1, "status": "accepted",
+                  "accepted": {"by": "C", "decision": "[ap:ACCP1]", "cites": "none"}}),
+            node("[ap:AUD6]", "📁 Audit 6 · Chain 1 r6 · focused", "[ap:CH1]"),
+            node("[ap:AMEND6]", "⚖️ AMEND · Chain 1 r6 @25c090b2 · focused · VERIFICATION · ↑3 ↓0 · conf: high",
+                 "[ap:AUD6]", {"artifact": "Verdict", "verdict": "AMEND", "target": "[ap:R1]"})]
+    exit_row = node("[ap:EXIT1]", "⚖️ DECISION · bound reached · non-monotonic, read as a red flag → HALT · the human adjudicated",
+                    "[ap:CH1]", {"artifact": "Decision", "on": "[ap:AMEND6]"})
+    acceptance = node("[ap:ACCP1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:P1] · running_prefix: on",
+                      "[ap:CH1]", {"artifact": "Decision", "target": "[ap:P1]", "on": "[ap:P1]",
+                                   "decision": "ACCEPT the running PREFIX [ap:P1] at rev 1"})
+    middle = [acceptance, exit_row] if acceptance_before_exit else [exit_row, acceptance]
+    return head + middle + list(tail)
+
+
+def synthesize_final_tail():
+    return [node("[ap:FIN1]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 1 · SYNTHESIZE", "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1, "status": "accepted",
+                  "covers": {"scope": "[ap:CH1]", "absorbs": ["[ap:P1]"], "rows": ["[ap:AUD6]", "[ap:EXIT1]"]},
+                  "evidence": ["[ap:EXIT1]"], "accepted": {"by": "C/H", "decision": "[ap:ACCF1]", "cites": "none"}}),
+            node("[ap:ACCF1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:FIN1] · the human ruled", "[ap:CH1]",
+                 {"artifact": "Decision", "target": "[ap:FIN1]", "on": "[ap:FIN1]",
+                  "decision": "ACCEPT the chain's FINAL at rev 1"})]
+
+
+def test_the_running_prefix_accepted_after_an_exit_keeps_the_exit_witnessing():
+    # WO-r3-1 acceptance 1, V1 (prefix_lineage_after_exit_probe.py): the
+    # review lineage of a consolidation placed before the exit DECISION — in
+    # practice a running PREFIX commissioned before the exit and accepted
+    # after it ([ap:IABDLR] §5, CONSOLIDATION §3a: a pending running PREFIX
+    # holds back its scope's FINAL, so its acceptance lands after the exit
+    # ruling) — does not un-place the exit: the chain still owes its FINAL
+    # (c9476bc5 read the chain valid, the F4 regression; 803b1c40 read owed).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows()},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+
+
+def test_the_final_socket_after_the_later_prefix_acceptance_keeps_the_owed_barrier():
+    # WO-r3-1 acceptance 1, V2: V1 plus the typed FINAL socket — the owed
+    # barrier holds from the socket's creation beside the later acceptance
+    # DECISION (c9476bc5 read the chain valid).
+    B = engine()
+    socket = node("[ap:FSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model", "[ap:CH1]",
+                  note=block({"dispatch": {"role": "CONSOLIDATOR", "kind": "FINAL",
+                                           "covers": {"scope": "[ap:CH1]", "absorbs": ["[ap:P1]"],
+                                                      "rows": ["[ap:AUD6]", "[ap:EXIT1]"]}}}))
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows([socket])},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+
+
+def test_a_chain_dispatched_past_the_exit_closed_chain_is_refused_as_advanced_past():
+    # WO-r3-1 acceptance 1, V4: V1 plus Chain 2 holding a RESULT at the unit's
+    # Implementation — the owed FINAL barrier refuses the later chain
+    # (c9476bc5 admitted it, never flagging the advance).
+    B = engine()
+    nodes = prefix_after_exit_rows() + [node("[ap:CH2]", "📁 Chain 2", "[ap:IMPL]"),
+                                        result("[ap:RES21]", "[ap:CH2]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "history_invalid", got["diagnostics"]
+    assert any("advanced past the owed handoff of [ap:CH1]" in d["message"] for d in got["diagnostics"]), \
+        got["diagnostics"]
+
+
+def test_the_exit_closed_chain_accepts_its_synthesize_final_with_the_exit_as_evidence():
+    # WO-r3-1 acceptance 1, V5: V1 plus the accepted SYNTHESIZE FINAL whose
+    # evidence is the exit DECISION and its acceptance DECISION — the chain
+    # closes valid (c9476bc5 refused this FINAL, "A FINAL has no exit witness
+    # for its scope."; 803b1c40 accepted it).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows(synthesize_final_tail())},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_the_prefix_accepted_before_the_exit_control_reads_owed():
+    # WO-r3-1 acceptance 1, control V3: the PREFIX accepted before the exit
+    # DECISION, nothing after it — the chain reads owed (green at both pins).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows(acceptance_before_exit=True)},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+
+
+def test_the_prefix_accepted_before_the_exit_with_final_control_reads_valid():
+    # WO-r3-1 acceptance 1, control V6: V5 ordered as V3 — the chain closes
+    # valid (green at both pins).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]",
+                           "nodes": prefix_after_exit_rows(synthesize_final_tail(), acceptance_before_exit=True)},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_a_select_on_the_exit_closed_chain_with_the_later_acceptance_refuses_as_select():
+    # WO-r3-1 acceptance 2, V8b (select_and_fidelity_go_probe.py): the same
+    # chain closed by a SELECT FINAL, the PREFIX accepted after the exit —
+    # refused as "A scope closed by an exit DECISION cannot use SELECT.",
+    # never as "A FINAL has no exit witness for its scope." (the SELECT
+    # restriction reads the same placement the owed barrier reads; at
+    # c9476bc5 the refusal named the wrong reason).
+    B = engine()
+    select_final = node("[ap:SEL]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 1 · SELECT [ap:P1]",
+                        "[ap:CH1]",
+                        {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 1,
+                         "status": "accepted",
+                         "covers": {"scope": "[ap:CH1]", "absorbs": ["[ap:P1]"], "rows": ["[ap:AUD6]", "[ap:EXIT1]"]},
+                         "reads": [{"ap": "[ap:P1]", "how": "note"}], "evidence": ["[ap:EXIT1]"],
+                         "accepted": {"by": "C", "decision": "none (SELECT)", "cites": "none"}})
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows([select_final])},
+                          assignment(scope="[ap:CH1]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert any("cannot use SELECT" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+    assert not any("no exit witness" in d["message"] for d in got["diagnostics"]), got["diagnostics"]

@@ -1838,23 +1838,34 @@ class _History:
                 "Wave": "wave", "Waypoint": "wave"}[match.group(1)]
 
     def _placed_as_exit(self, node, scope, rows):
-        """R6 placement ([ap:6CKACG]; the handoff's reach refined by WO-r2-3 of
-        [ap:DR2ULZ]): the exit DECISION is the scope's last execution row
-        before its handoff — after it may follow only its scope's FINAL in any
-        status (the dispatched socket, the DRAFT, a PARTIAL or the accepted
-        account, identified by consolidation()'s kinds, so a light socket
-        counts exactly as the typed form) and that FINAL's own review
-        lineage. A PREFIX after the exit never closes a scope ([ap:IABDLR]
-        §1): the scope continues; nor does any execution row — an in-place
-        re-charter followed by more work is not an exit (probe v3 of
-        [ap:5NEYEF])."""
+        """R6 placement ([ap:6CKACG]; refined by WO-r2-3 of [ap:DR2ULZ], its
+        reach corrected by WO-r3-1 of [ap:OX46TF]): the exit DECISION is the
+        scope's last execution row before its handoff — after it may follow
+        only its scope's FINAL in any status (the dispatched socket, the
+        DRAFT, a PARTIAL or the accepted account, identified by
+        consolidation()'s kinds, so a light socket counts exactly as the
+        typed form), that FINAL's own review lineage, or the review lineage
+        (as lineage() reads it: an acceptance, adjudication, tail-cut or
+        reopen DECISION, a fidelity audit dock) of a consolidation placed
+        before the exit — in practice a running PREFIX commissioned before
+        the exit and accepted after it (CONSOLIDATION [ap:VL689Q] §3a: a
+        pending running PREFIX holds back its scope's FINAL, so its
+        acceptance DECISION lands after the exit ruling). A PREFIX placed
+        after the exit never closes a scope ([ap:IABDLR] §1): the scope
+        continues; nor does any execution row — an in-place re-charter
+        followed by more work is not an exit (probe v3 of [ap:5NEYEF])."""
         if rows is None:
             rows = self.t.rows(scope)
         if node not in rows:
             return False  # not a row of this scope: never its last execution row
-        after = rows[rows.index(node) + 1:]
+        index = rows.index(node)
+        after = rows[index + 1:]
         finals = [n for n in after if (self.t.consolidation(n) or {}).get("kind") == "FINAL"]
-        return all(n in finals or any(self.t.lineage(n, f) for f in finals) for n in after)
+        earlier = [c for c in rows[:index] if self.t.consolidation(c)]
+        return all(n in finals
+                   or any(self.t.lineage(n, f) for f in finals)
+                   or any(self.t.lineage(n, c) for c in earlier)
+                   for n in after)
 
     def _root_final_witness(self, node, scope, rows):
         """The program root's FINAL-evidence acceptance, kept from before the
@@ -1863,8 +1874,9 @@ class _History:
         maintained root-FINAL fixtures cite a unit CERTIFIED DECISION): a
         certification anywhere below the root, or an exit DECISION at the
         root's end — placed as 803b1c40 placed it, only consolidations and
-        their lineage after it (the FINAL-only reach of _placed_as_exit is an
-        open scope's reading, never the root's evidence) — or an audit dock
+        their lineage after it (the open scope's stricter FINAL-centred reach
+        of _placed_as_exit is a chain's reading, never the root's evidence)
+        — or an audit dock
         whose child witnesses so. Never a GO (a GO witnesses chains only),
         and never a barrier: no row makes the root owed (exit_witness answers
         False for every root row)."""
@@ -2221,7 +2233,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket pending of its kind — named by its typed record, else its dispatch block, else its canonical socket title, never by where the kind sits (a light PREFIX socket is pending, a light FINAL socket keeps its chain's owed barrier); preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its frozen SELECT FINAL read again from an open parent frame (scope()'s child loop, validate_consolidation's SELECT branch) keeps the note label there too, reads() labelling by the account's own scope's frozen state, so finished history is never judged twice, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; exits are the shared predicate — an exit DECISION's own act (a typed ruling stating the act first, then the anchored DECISION head's exit form), exits by scope kind (a chain's focused GO or R6-placed exit DECISION, a unit only a certification act, a wave only its certification, the program root never — no title, act, ruling or GO makes it owed, while its accepted FINAL's evidence keeps the root's explicit-act acceptance) and R6 placement (after the exit only its scope's FINAL in any status and that FINAL's review lineage, so an in-place re-charter followed by work is not an exit and a PREFIX after an exit means the scope continues); a unit's authoring phase is spec lineage — a ruling placed at unit level before the Implementation dock is never a row an account's span must cover, whatever its typed on or target names, and an account that names one is not refused for naming it, while inside the dock a typed on naming a spec-class artifact anywhere in its value is authoring and a target contract citation stays activity; an accepted account is judged by the activity rows that existed when it was accepted — a landed row whose clock postdates the account's acceptance clock is a later-filled socket, neither a skipped row nor a span fault, until a later account covers it; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket pending of its kind — named by its typed record, else its dispatch block, else its canonical socket title, never by where the kind sits (a light PREFIX socket is pending, a light FINAL socket keeps its chain's owed barrier); preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its frozen SELECT FINAL read again from an open parent frame (scope()'s child loop, validate_consolidation's SELECT branch) keeps the note label there too, reads() labelling by the account's own scope's frozen state, so finished history is never judged twice, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; exits are the shared predicate — an exit DECISION's own act (a typed ruling stating the act first, then the anchored DECISION head's exit form), exits by scope kind (a chain's focused GO or R6-placed exit DECISION, a unit only a certification act, a wave only its certification, the program root never — no title, act, ruling or GO makes it owed, while its accepted FINAL's evidence keeps the root's explicit-act acceptance) and R6 placement (after the exit its scope's FINAL in any status, that FINAL's review lineage, or the review lineage of a consolidation placed before the exit — a running PREFIX commissioned before the exit and accepted after the ruling keeps the exit, its acceptance DECISION landing there because a pending running PREFIX holds back the scope's FINAL, while a PREFIX or other consolidation account placed after the exit other than the FINAL still means the scope continues — so an in-place re-charter followed by work is not an exit); a unit's authoring phase is spec lineage — a ruling placed at unit level before the Implementation dock is never a row an account's span must cover, whatever its typed on or target names, and an account that names one is not refused for naming it, while inside the dock a typed on naming a spec-class artifact anywhere in its value is authoring and a target contract citation stays activity; an accepted account is judged by the activity rows that existed when it was accepted — a landed row whose clock postdates the account's acceptance clock is a later-filled socket, neither a skipped row nor a span fault, until a later account covers it; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
