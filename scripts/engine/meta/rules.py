@@ -41,6 +41,7 @@ without an import cycle; PyYAML only inside ``pause_record``. Nothing here write
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import html
 import math
 import re
@@ -1388,6 +1389,87 @@ def program_activity(status: str, conductor: dict | None, why: str, *, busy: boo
     if conductor is None:
         return "UNKNOWN" if why.startswith("UNKNOWN") else "no live Conductor"
     return {"waiting": "waiting", "idle": "resting"}.get(conductor.get("state"), "UNKNOWN")
+
+
+# ------------------------------------------------------------------------------ a program's waits (U04, [ap:06TT8A] §6.3)
+
+# The legacy key grammar (§6.3, B31ZYM 1): w:‹CORE›:‹source›:‹anchor›:‹h›, a Program Core key for a wait no decision id
+# names yet (decision null), scoped to one halt episode: ‹anchor› the episode's own anchor (the card record's
+# stop.anchor, the epoch second of the stop that opened it) or next while no episode is open; ‹h› the first eight hex
+# digits of the hash of a quick_state question, whitespace-collapsed (- with none), and always - for a card wait (no
+# identity is decided from a Result's prose, R8 (f)). Built only by wait_key, read only by wait_anchor, moved only by
+# reanchor: nothing else splits or composes one (ProgramCards and the watch included). A decision id is never a key.
+_WAIT_KEY = re.compile(r"w:([A-Z0-9]{4,}):(quick_state|card):(next|0|[1-9][0-9]*):(-|[0-9a-f]{8})")
+_KEY_CORE = re.compile(r"\[ap:([A-Za-z0-9]{4,})\]|([A-Za-z0-9]{4,})")
+
+
+def _key_anchor(anchor) -> str:
+    """An episode anchor as a key writes it: a non-negative integer epoch second, or next; ValueError otherwise."""
+    if anchor == "next":
+        return "next"
+    if isinstance(anchor, int) and not isinstance(anchor, bool) and anchor >= 0:
+        return str(anchor)
+    raise ValueError(f"an episode anchor is an integer epoch second or 'next', not {anchor!r}")
+
+
+def _key_parts(key: str) -> tuple[str, str, int | str, str]:
+    """(core, source, anchor, h) of a legacy key, its anchor an int or next; ValueError for an id with the key's prefix
+    that wait_key could not have built. The grammar's one parser (wait_anchor and reanchor read through it)."""
+    m = _WAIT_KEY.fullmatch(key)
+    if not m or (m.group(2) == "card" and m.group(4) != "-"):
+        raise ValueError(f"{key!r} is shaped like a legacy wait key, but wait_key builds no such key")
+    core, source, anchor, h = m.groups()
+    return core, source, (anchor if anchor == "next" else int(anchor)), h
+
+
+# @beacon[
+#   id=engine-meta@wait_key,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3): the one builder of a legacy wait key, w:‹CORE›:‹source›:‹anchor›:‹h› (source quick_state or card; anchor the open episode's stop.anchor or next; h the first eight hex digits of the hash of the whitespace-collapsed quick_state question, - with none, always - for a card wait, so no key is decided from a Result's prose or the card's time). A Program Core key with decision null, never a decision id.,
+# ]
+def wait_key(core: str, source: str, anchor: int | str, words: str | None) -> str:
+    """The legacy key of a wait no decision names (§6.3): ``core`` the program's CORE (``[ap:CORE]`` accepted),
+    ``source`` quick_state or card, ``anchor`` the open episode's anchor (an integer epoch second) or ``"next"``,
+    ``words`` the quick_state question (ignored for a card wait). ValueError for any other source, anchor or core."""
+    m = _KEY_CORE.fullmatch(str(core or "").strip())
+    if not m:
+        raise ValueError(f"a legacy wait key needs a program CORE, not {core!r}")
+    if source not in ("quick_state", "card"):
+        raise ValueError(f"a legacy wait comes from quick_state or the card, not {source!r}")
+    at = _key_anchor(anchor)
+    text = " ".join(str(words).split()) if source == "quick_state" and words is not None else ""
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8] if text else "-"
+    return f"w:{(m.group(1) or m.group(2)).upper()}:{source}:{at}:{h}"
+
+
+# @beacon[
+#   id=engine-meta@wait_anchor,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3, B31ZYM 1): the one reader of a legacy key's episode anchor: its integer epoch second or next; None for any id that is not a legacy key (a decision id, whose anchor is metadata beside it and never part of it); ValueError for an id shaped like a legacy key (w:…) that wait_key could not have built. ProgramCards.stop and typed_wait read anchors through it, never through a copy of the grammar.,
+# ]
+def wait_anchor(id: str) -> int | str | None:   # noqa: A002 — the binding name (§5)
+    """A legacy key's anchor: the integer, or ``"next"``; None for an id that is not a legacy key (a decision id);
+    ValueError for an id shaped like one (``w:…``) that ``wait_key`` could not have built."""
+    if not isinstance(id, str) or not id.startswith("w:"):
+        return None
+    return _key_parts(id)[2]
+
+
+# @beacon[
+#   id=engine-meta@reanchor,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U04 (06TT8A §6.3, §6.7, B31ZYM 1): the one way to move an id to another halt episode: a legacy key re-keyed at the new anchor through wait_key's grammar (its source and question hash kept); any other id (a decision id) returned exactly as issued, so no code ever writes an anchor into a decision id.,
+# ]
+def reanchor(id: str, anchor: int | str) -> str:   # noqa: A002 — the binding name (§5)
+    """The same legacy key moved to ``anchor`` (its source and question hash kept); any other id exactly as issued.
+    ValueError for a malformed legacy key or an anchor that is neither an integer epoch second nor ``"next"``."""
+    if wait_anchor(id) is None:
+        return id
+    core, source, _, h = _key_parts(id)
+    return f"w:{core}:{source}:{_key_anchor(anchor)}:{h}"
 
 
 def is_manager(session: dict) -> bool:
