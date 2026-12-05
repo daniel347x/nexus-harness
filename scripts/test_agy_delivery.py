@@ -430,3 +430,56 @@ def test_pending_native_frontier_keeps_queue_and_historical_proofs_separate(tmp_
             assert owner.report()['required_incomplete']
     finally:
         store.db.close()
+
+
+@pytest.mark.parametrize('frontier', ['after invocation', 'between ranges'])
+def test_complete_prefix_proves_new_delivery_before_a_later_mutable_gap(tmp_path, frontier):
+    """A completed native consuming call remains proof even with later work pending."""
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        payload = post(tmp_path, record, b'a' * 14000, step=2)
+        source_at(tmp_path, record, [
+            {'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'content': 'synthetic assignment'}, model_row(1),
+            {'step_index': 2, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
+             'content': 'synthetic pointer'}])
+        observer = Transcript(store, record)
+        source = observer.observe(payload)
+        owner.retain(payload, 1)
+        response = owner.prepare({'initialNumSteps': 3, 'invocationNum': 1}, 'prefix batch',
+                                 continuity=source, watermark=1)
+        path = Path(payload['transcriptPath'])
+        inputs = [{'step_index': i, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
+                   'content': step['userMessage']} for i, step in enumerate(response['injectSteps'], 3)]
+        invocation = 3 + len(inputs)
+        running = {'step_index': invocation + 1, 'status': 'RUNNING', 'type': 'GENERIC',
+                   'source': 'MODEL', 'content': 'synthetic mutable background work'}
+        suffix = inputs + [model_row(invocation), running, model_row(invocation + 2)]
+        if frontier == 'between ranges':
+            with path.open('ab') as file:
+                file.write((json.dumps(inputs[0]) + '\n' +
+                            json.dumps({**running, 'step_index': 4}) + '\n').encode())
+            pending = observer.observe(payload)
+            owner.reconcile(observer.rows(), pending)
+            assert pending['pending'] and pending['last_step'] == 3
+            assert owner.results()[0]['state'] == 'prepared'
+            assert not owner.results()[0].get('delivered_at_invocation')
+            # The remaining ranges are not missing merely because the frontier
+            # has not reached them. Completion replaces only the mutable suffix.
+            path.write_bytes(path.read_bytes()[:pending['offset']])
+            suffix = suffix[1:]
+        with path.open('ab') as file:
+            file.write(b''.join((json.dumps(row) + '\n').encode() for row in suffix))
+        pending = observer.observe(payload)
+        assert pending['pending'] and pending['last_step'] == invocation
+        owner.reconcile(observer.rows(), pending)
+        result = owner.results()[0]
+        assert result['state'] == 'delivered' and result['proof']['delivered']
+        assert result['delivered_at_invocation']['step_index'] == invocation
+        assert all(entry['count'] == 1 for entry in result['proof']['range_occurrences'])
+        assert result['observation_pending'] and result['residency'] != 'full original observed'
+        assert owner.report()['required_incomplete'] and not owner.report()['complete']
+    finally:
+        store.db.close()

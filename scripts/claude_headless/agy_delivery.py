@@ -121,7 +121,7 @@ def retained_reference(payload):
 #   id=opc@AgyDelivery,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own per-call originals plans and native proofs, qualify pending observation separately from failed delivery and current residency, and never replay source effects or semantic input.,
+#   comment=Own per-call originals plans and proofs from the completed native prefix, qualify a pending suffix separately from failed delivery and current residency, and never replay source effects or semantic input.,
 # ]
 class Delivery:
     """The insertion part of one existing host-owned Antigravity execution."""
@@ -320,27 +320,27 @@ class Delivery:
                     self.put(result)
 
     def reconcile(self, rows, continuity):
-        """Preserve proof at a pending frontier; failed continuity is a different fact.
+        """Use the stable prefix while qualifying a pending or failed observation.
 
         No mutable suffix can prove current residency, acceptance or a new
-        consuming invocation. Existing failures are not cleared by pending work.
+        consuming invocation. Completed prefix rows can still prove historical
+        delivery. Existing failures are not cleared by pending work.
         """
         pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
                        not continuity.get('continuity_lost'))
         for result in self.results():
             result['observation_pending'] = pending
             if pending:
-                result.update(observation_reason=continuity['reason'],
-                              residency='unverified beyond the completed native prefix')
+                result.update(observation_reason=continuity['reason'])
             else:
                 result.pop('observation_reason', None)
             self.put(result)
-        if pending:
-            return  # Keep historical proofs and genuine failure states unchanged.
         for batch in self.store.agy_records('batch', self.sid):
             for rid in batch['result_ids']:
                 result = self.store.agy_get('result', self.sid, rid)
-                if not continuity.get('ok'):
+                if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
+                    continue  # Pending work is not a disposition of a known failure.
+                if not continuity.get('ok') and not pending:
                     result.update(state='unknown', residency='unknown',
                                   reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
                     self.put(result)
@@ -371,9 +371,12 @@ class Delivery:
                                    row['step_index'] > batch['after_step'] for row in rows)
                 later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
                                       row['step_index'] > batch['after_step'] for row in rows)
+                observed = proof.get('native_order') or []
+                pending_ranges = (pending and observed == list(range(len(observed))) and
+                                  all(entry['count'] <= 1 for entry in proof['range_occurrences']))
                 if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
-                        not later_sdk_input and
-                        result['state'] in ('prepared', 'emitted')):
+                        (not later_sdk_input or pending_ranges) and
+                        result['state'] in ('prepared', 'emitted', 'accepted')):
                     state, reason = result['state'], result['reason']
                 result.update(state=state, reason=reason, proof=proof,
                               residency='full original observed' if state == 'delivered' else
@@ -427,12 +430,20 @@ class Delivery:
                 batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
             self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
         self.reconcile_inline(rows, continuity)
+        if pending:
+            for result in self.results():
+                result['residency'] = 'unverified beyond the completed native prefix'
+                self.put(result)
 
     def reconcile_inline(self, rows, continuity):
+        pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
+                       not continuity.get('continuity_lost'))
         for result in self.results():
             if result.get('route') != 'inline':
                 continue
-            if not continuity.get('ok'):
+            if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
+                continue
+            if not continuity.get('ok') and not pending:
                 result.update(state='unknown', residency='unknown',
                               reason='inline native source continuity is unavailable: ' +
                               continuity.get('reason', 'unknown'))
