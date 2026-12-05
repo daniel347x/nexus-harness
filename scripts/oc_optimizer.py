@@ -768,7 +768,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None, until: f
     title = _title(records.get("name") or "")
     return "\n".join([
         "session_role: WALLCLOCK_OPTIMIZER",
-        f"You are this program's wall-clock optimizer. Read your manual first: {MANUAL}. It is your whole job.",
+        f"You are this program's wall-clock optimizer. Read your manual first: {MANUAL}. It is your whole job: accept no rule as fixed, and your Act-now items are rulings.",
         "",
         f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
         f"Window: since {_iso(since) or 'the first worker'} (the last pass, or the first worker's start) until {_iso(until)}",
@@ -776,7 +776,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None, until: f
         f"Hot list: {hot_line}",
         f"Previous pass: {prev}",
         f"Plan: {plan_line}",
-        f"Project Maps (standing rules bind your recommendations; the test must-read is there): {maps}",
+        f"Project Maps (the test must-read is there; their standing rules, like every rule an agent set, are yours to question: manual §0): {maps}",
         f"Tests: {tests_line}",
         f"Allocator line: {alloc}",
         f"From the Conductor: {note.strip() if note and note.strip() else 'nothing'}",
