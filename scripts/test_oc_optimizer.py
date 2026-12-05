@@ -723,3 +723,170 @@ def test_no_fleet_rings_but_never_starts_the_once_over(sweep_env, state):
     assert [r["action"] for r in result["programs"]] == ["ring", "ring"] and len(sweep_env["ring"]) == 2
     assert result["fleet"] == {"action": "none", "why": "switched off (--no-fleet)",
                                "active": ["[ap:ROOTAA]", "[ap:ROOTBB]"]} and sweep_env["fleet"] == []
+
+
+# ------------------------- the wedge ([ap:W3QN0S]): a pass that never ran, the operator's release, the last hot list
+
+NEVER_RAN = "agy-b8f1fea8-eec9-42a3-b07e-3785763d0e42"
+REAL_PROGRAM_FACTS = O.program_facts
+RELEASED_WHY = "owner gone, never reached SessionStart"
+
+
+def host_record(**over):
+    """A native pass as oc_agy.state returns it; by default pass 5 of [ap:KAGHVA] as the host read it on 2026-12-05:
+    owner gone, durability verified, SessionStart 0, and none of the positive idle facts the adapter needs."""
+    base = {"execution_id": NEVER_RAN, "phase": "unknown", "owner": "gone", "durability": "verified",
+            "own_turn": "idle", "active_response": None, "pending_inputs": [], "pending_message_uuids": [],
+            "tasks": {"coverage": "unknown", "items": []}, "wake_pending": None, "fully_idle": None,
+            "created_at": None, "updated_at": None,
+            "hook_coverage": {"state": "unknown", "counts": {"SessionStart": 0, "PreToolUse": 0, "PostToolUse": 0,
+                                                             "PreInvocation": 0, "PostInvocation": 0, "Stop": 0}}}
+    return {**base, **over}
+
+
+@pytest.fixture
+def host(monkeypatch):
+    """The native host, answering oc_agy.state from holder["record"]: a record, None (no record) or an error raised."""
+    import oc_agy
+    holder = {"record": host_record()}
+
+    def state(_host, _eid):
+        if isinstance(holder["record"], Exception):
+            raise holder["record"]
+        return holder["record"]
+    monkeypatch.setattr(oc_agy, "connect", lambda **_kw: object())
+    monkeypatch.setattr(oc_agy, "state", state)
+    return holder
+
+
+def wedged(meta) -> dict:
+    """[ap:KAGHVA]'s state file on 2026-12-05: pass 5 (native) started after pass 4's done, which recorded the hot
+    list, and never finished."""
+    meta["meta"] = FakeMeta(view(records={"quick": {"state": "running"}, "card": None}), {})
+    st = {"last_start": {"at": NOW - 4 * HOUR, "session": NEVER_RAN, "socket": "[ap:W3KW1F]"},
+          "history": [{"at": NOW - 4 * HOUR, "session": NEVER_RAN}, {"at": NOW - 7 * HOUR, "session": "ses_pass4"}],
+          "last_done": {"at": NOW - 6 * HOUR, "hot_list": "[ap:I9MNXC]", "next": NOW - 5 * HOUR, "none": False,
+                        "session": "ses_pass4"}}
+    O.save_state("[ap:ROOTAA]", st)
+    return O.load_state("[ap:ROOTAA]")
+
+
+def timing_now(st: dict) -> dict:
+    return O.pass_timing(st, O.program_facts("[ap:ROOTAA]", known=O.pass_sessions(st)), NOW)
+
+
+def test_a_native_pass_that_never_reached_session_start_is_released(meta, host, state, capsys):
+    """Rule 1: the host reads the owner gone on a verified record and SessionStart 0, so the pass never reached its
+    first turn. It no longer holds the slot, in pass_timing and in _fleet_busy alike; the cadence computes its due time
+    and status says why. Before the fix its socket stayed occupied: running forever, and start refused (exit 2)."""
+    st = wedged(meta)
+    row = O.native_pass(NEVER_RAN)
+    assert row["occupied"] is False, row
+    assert (row.get("released"), row.get("owner")) == (RELEASED_WHY, "gone")
+    timing = timing_now(st)
+    assert timing["state"] == "due" and timing["running"] is None and timing["due_at"] == NOW - 2 * HOUR
+    assert timing["why"] == "the last pass ended without done: 2 h after it"
+    assert timing["last"]["session"] == NEVER_RAN and "hot_list" not in timing["last"]
+    assert timing["released"] == [{"session": NEVER_RAN, "by": "host", "why": RELEASED_WHY}]
+    assert O._fleet_busy(NEVER_RAN) is False
+    assert O.main(["status", "ROOTAA"]) == 0
+    out = capsys.readouterr().out
+    assert "RUNNING" not in out and "DUE since 2027-01-15T06:00Z" in out
+    assert f"   released: {NEVER_RAN} · {RELEASED_WHY}" in out
+
+
+def test_start_no_longer_refuses_beside_a_pass_that_never_ran(start_env, meta, host, state, monkeypatch, capsys):
+    wedged(meta)
+    monkeypatch.setattr(O, "program_facts", REAL_PROGRAM_FACTS)
+    assert O.main(["start", "ROOTAA"]) == 0
+    assert "already runs" not in capsys.readouterr().out and start_env["socket"] == "[ap:SOCKET]"
+
+
+@pytest.mark.parametrize("answer", [
+    host_record(owner="owned"),
+    host_record(owner="unknown"),
+    "host error",
+    None,
+    host_record(own_turn="running", hook_coverage={"state": "observed", "counts": {"SessionStart": 1, "Stop": 0}}),
+    host_record(hook_coverage={"state": "unknown", "counts": {"Stop": 0}}),
+    host_record(hook_coverage={"state": "unknown", "counts": {"SessionStart": "0"}}),
+    host_record(hook_coverage={"state": "unknown", "counts": {"SessionStart": False}}),
+    host_record(hook_coverage=None),
+    host_record(durability="unknown"),
+], ids=["owned", "owner unknown", "host error", "no record", "gone after SessionStart, not idle",
+        "no SessionStart count", "a string count", "a bool count", "no hook coverage", "unverified record"])
+def test_a_pass_that_is_live_or_might_be_still_holds_the_slot(answer, meta, host, state):
+    """What must never happen: an owner owned or unknown, a host that cannot be read, no record, a gone pass that did
+    reach SessionStart, or a count that is not a plain integer is never released automatically. Green before the fix
+    and after: today's occupancy stands."""
+    import oc_backend
+    host["record"] = oc_backend.SeatError("❌ the host is down") if answer == "host error" else answer
+    timing = timing_now(wedged(meta))
+    assert timing["state"] == "running" and timing["running"] == NEVER_RAN and not timing.get("released")
+    assert O._fleet_busy(NEVER_RAN) is True
+
+
+def test_an_operator_release_frees_a_named_pass_and_status_names_it(meta, host, state, capsys):
+    """Rule 2: the operator's recorded word releases a named pass, even one the host reads owned, which it says
+    plainly. It is written into the program's state file as skip and done are, and status names it with its time
+    and reason. Before the fix there was no release verb."""
+    host["record"] = host_record(owner="owned", own_turn="running")
+    wedged(meta)
+    why = state / "why.txt"
+    why.write_text("pass 5 died in the guarded host restart; its owner released it at [ap:0817AC]\n")
+    assert O.main(["release", "ROOTAA", "--session", NEVER_RAN, "--why-file", str(why)]) == 0
+    out = capsys.readouterr().out
+    assert f"⚠️ the host reads {NEVER_RAN} owned now" in out and f"pass {NEVER_RAN} released" in out
+    st = O.load_state("[ap:ROOTAA]")
+    saved = st["releases"][NEVER_RAN]
+    assert saved["at"] == NOW and saved["why"].startswith("pass 5 died") and "owner owned" in saved["read"]
+    assert st["last_done"]["hot_list"] == "[ap:I9MNXC]" and st["last_start"]["session"] == NEVER_RAN   # untouched
+    timing = timing_now(st)
+    assert timing["state"] == "due" and timing["running"] is None
+    assert [(r["session"], r["by"], r["at"]) for r in timing["released"]] == [(NEVER_RAN, "operator", NOW)]
+    assert O._fleet_busy(NEVER_RAN) is True          # the host's own reading is unchanged: only this program's slot
+    assert O.main(["status", "ROOTAA"]) == 0
+    out = capsys.readouterr().out
+    assert "RUNNING" not in out
+    assert (f"   released: {NEVER_RAN} · by the operator at 2027-01-15T08:00Z: pass 5 died in the guarded host "
+            "restart") in out and "the host read owner owned" in out
+
+
+def test_release_refuses_without_a_reason_or_for_a_pass_this_program_never_started(meta, host, state, capsys):
+    wedged(meta)
+    before = (state / "programs" / "ROOTAA.json").read_text()
+    why = state / "why.txt"
+    why.write_text("because\n")
+    assert O.main(["release", "ROOTAA", "--session", NEVER_RAN]) == 2
+    assert O.main(["release", "ROOTAA", "--session", "ses_notapassofthisone", "--why-file", str(why)]) == 2
+    assert (state / "programs" / "ROOTAA.json").read_text() == before
+
+
+def test_a_newer_unfinished_start_keeps_the_last_finished_hot_list_visible(state, monkeypatch, capsys):
+    """(b): pass 4's done recorded [ap:I9MNXC]; pass 5 started after it and ended without done. Status, its JSON and
+    the once-over's brief still show that hot list, labelled as the finished pass's, while `last` keeps pass 5's
+    session fields and the due time its cadence. Before the fix: "no hot list on record"."""
+    st = {"last_start": {"at": NOW - 4 * HOUR, "session": "ses_pass5"},
+          "last_done": {"at": NOW - 6 * HOUR, "hot_list": "[ap:I9MNXC]", "next": NOW - 5 * HOUR, "none": False,
+                        "session": "ses_pass4"}}
+    O.save_state("[ap:ROOTAA]", st)
+    ended = {"sid": "ses_pass5", "started": NOW - 4 * HOUR, "state": "idle", "at": NOW - 3 * HOUR}
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts([ended]))
+    labelled = "hot list [ap:I9MNXC] from the pass done at 2027-01-15T02:00Z"
+    assert O.main(["status", "ROOTAA"]) == 0
+    assert labelled in capsys.readouterr().out
+    timing = O.pass_timing(st, facts([ended]), NOW)
+    assert timing.get("hot_list") == {"handle": "[ap:I9MNXC]", "done_at": NOW - 6 * HOUR, "session": "ses_pass4"}
+    assert timing["last"] == {"session": "ses_pass5", "started": NOW - 4 * HOUR, "socket": None, "agent": None,
+                              "source": "state", "ended": NOW - 3 * HOUR}
+    assert (timing["state"], timing["due_at"]) == ("due", NOW - HOUR)
+    assert O.main(["status", "ROOTAA", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["programs"][0]["timing"]["hot_list"]["handle"] == "[ap:I9MNXC]"
+    brief = O.fleet_brief("FO-x", state / "fleet" / "FO-x", NOW, [O.program_status("[ap:ROOTAA]", NOW)], None)
+    assert labelled in brief and "no hot list on record" not in brief
+    # once the newer pass records its own done, its hot list is the last pass's, shown plainly as before
+    assert O.main(["done", "ROOTAA", "--hot-list", "HOTNEW", "--next", "3h"]) == 0
+    capsys.readouterr()
+    assert O.main(["status", "ROOTAA"]) == 0
+    out = capsys.readouterr().out
+    assert "hot list [ap:HOTNEW]" in out and "from the pass done at" not in out
