@@ -17,10 +17,11 @@ What a caller learns:
 - ``facts_changed(base, now)``: what changed between two facts snapshots (the ring table's diff); a finish is compared
   as ``finish`` names it, against the one the watch holds (``held``, kept with its facts), so it rings once; a halt by
   its open waits when each carries a typed identity (U04 [ap:06TT8A] §6.7: Program Core's ``rules.open_waits``; a
-  quick program's question, a Docket decision), else by its question as before, never by the card's time.
+  quick program's question, a Docket decision), its question's raw text then never ringing on its own, else by its
+  question as before, never by the card's time.
 - One telling per logical halt (U04 §6.7): a new open wait is told once, under ``told:<id>:halt:<program>``, never when
-  it carries a decision (the Docket's) or the card record's stop already holds it; each Conductor stop is recorded
-  through ``ProgramCards.stop`` (the card record's one writer), the watch's only write outside ``sb_*``.
+  it carries a decision (the Docket's) or the card record's open stop episode already holds it; each Conductor stop is
+  recorded through ``ProgramCards.stop`` (the card record's one writer), the watch's only write outside ``sb_*``.
 - ``migrate_plan`` / ``migrate_apply``: the inbox's state-file watches into ``sb_watches`` (§19.1).
 
 What it hides: the turn's cause (the most-ringing of the inputs since its last turn end), the handover grace (a
@@ -353,7 +354,7 @@ def held(base: dict | None, now: dict) -> dict | None:
 #   id=engine-sb@facts_changed,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (U04 06TT8A §6.7: in identity mode, both readings carrying typed open waits, a new open wait joining, never a removal or a reorder; else today's rule: a first HALT, a changed question, or a HALT naming no question after a stop that was not one; never the card's time), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news; on a stop on the same open waits or question, _same_stop, rows only reworded or removed restate it and are no news, while a net-new row, more rows than before, still rings, [ap:SXD4S0]), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
+#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (U04 06TT8A §6.7: in identity mode, both readings carrying typed open waits, a new open wait joining, never a removal or a reorder; else today's rule: a first HALT, a changed question, or a HALT naming no question after a stop that was not one; never the card's time), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question (a question not held before; in identity mode a halted reading's question is its open wait, Program Core's canonical key, so it is told only as a halt and its raw text, a whitespace rewrite included, never rings: S3ICPQ A2), owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news; on a stop on the same open waits or question, _same_stop, rows only reworded or removed restate it and are no news, while a net-new row, more rows than before, still rings, [ap:SXD4S0]), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
 # ]
 def facts_changed(base: dict | None, now: dict) -> list[str]:
     """→ the changes that ring, in order (empty: nothing the facts hold changed)."""
@@ -379,8 +380,9 @@ def facts_changed(base: dict | None, now: dict) -> list[str]:
     seen, said = finish(now), _said(base)
     if seen is not None and (said is None or not _same(said, seen)):
         found.append("result")
-    if now.get("question") and "halt" not in found and (base is None or now["question"] != base.get("question")):
-        found.append("question")
+    if now.get("question") and "halt" not in found and not (_by_waits(base, now) and _halted(now)) and (
+            base is None or now["question"] != base.get("question")):
+        found.append("question")   # in identity mode a halted reading's question is its open wait: told as a halt (A2)
     owed, before = now.get("owed") or [], (base or {}).get("owed") or []
     if set(owed) - set(before) and (not _same_stop(base, now) or len(owed) > len(before)):
         found.append("owed")   # on a stop on the same open waits (or question), only a net-new row ([ap:SXD4S0])
@@ -400,7 +402,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its card's stop identity, its told once key, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its told once key, the open episode's stop identity, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; an episode Program Core reads ended (a positive ending it kept, S3ICPQ A1) tells nothing for its own keys, so the same question asked after it is a new halt; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -724,23 +726,23 @@ class Watches:
 
     def _untold(self, i: str, w: dict, facts: dict, anchor: int) -> bool:
         """Whether the watch may tell the new open wait ``i`` (at this decision's ``anchor``): never one carrying a
-        decision; never one the record already told, at this anchor or at the episode the card record holds (its stop
-        identity, its told once key, or the decision there that converted it: [ap:U0JGAN]'s converted halt)."""
+        decision; never one the record already told: its told once key at this anchor, the open episode the card record
+        holds (its stop identity), or the decision there that converted it ([ap:U0JGAN]'s converted halt). Once Program
+        Core reads that episode ended, its own legacy keys ended with it, so the same question asked again is a new
+        wait (U04 §6.3; [ap:S3ICPQ] A1): only the converting decision still keeps it told."""
         decided = facts.get("decided") or {}
         if i in decided:
             return False
         episode = facts.get("stop") or {}
         kept = episode.get("anchor") if isinstance(episode.get("anchor"), int) else None
-        names = {i} | ({reanchor(i, kept)} if kept is not None else set())
         identity = set(episode.get("identity") or ())
-        if names & identity or any(d in identity and isinstance(f, str) and kept is not None
-                                   and reanchor(f, kept) in names for d, f in decided.items()):
+        if kept is not None and any(d in identity and isinstance(f, str) and reanchor(f, kept) == reanchor(i, kept)
+                                    for d, f in decided.items()):
             return False
-        for name in names:
-            with self.store.once(f"told:{name}:halt:{w['program']}") as act:
-                if act.intent is not None:
-                    return False
-        return True
+        if episode.get("ended") is None and i in identity:
+            return False
+        with self.store.once(f"told:{i}:halt:{w['program']}") as act:
+            return act.intent is None
 
     def _stop(self, w: dict, facts: dict, snap: dict, base: dict | None, pending: dict, turn: str, phase, world: dict):
         """The stop transition (U04 §6.7): a Conductor's readable turn end that is no death, background wait, error

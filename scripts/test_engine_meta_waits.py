@@ -743,6 +743,53 @@ def test_legacy_key_takes_the_anchor_from_the_stop_record_not_an_id():
     assert rules.wait_key(CORE, "quick_state", A, ASK) in items(view)
 
 
+def test_a_positive_ending_read_once_survives_the_next_halted_reading():
+    """A1 ([ap:S3ICPQ], [ap:QR6JQE] F1), pure: an ending Program Core read for a legacy wait of the open episode is kept
+    through later readings until the next stop closes that episode, so a newer halted record never reopens it: a full
+    program's running Result (resumed) or done Result (finished); quick_state done or running once it no longer names
+    the wait's question (a Conductor clears its question when it is answered). The kept ending stays on the episode's
+    key and derives the stop's ending; the new halt is keyed at next, a new wait. quick_state still naming the same
+    question is the same halt (the halt-rest rule), and a superseded key is read from the live question: neither is
+    kept. The kept ending lapses once the card record's stop moves to a new episode, and never reaches the view."""
+    ckey = rules.wait_key(CORE, "card", A, None)
+    episode = stop(identity=[ckey])
+    halted, _ = reading(None, card("halted", at=T0, stop=episode))
+    for state, why, status in (("running", "resumed", "running"), ("done", "finished", "done")):
+        moved, view = reading(None, card(state, at=T0 + 60, stop=episode), previous=halted, status=status)
+        ended = {"at": T0 + 60, "why": why, "ref": P}
+        assert view["stop"]["ended"] == ended
+        _, again = reading(None, card("halted", at=T0 + 120, stop=episode), previous=moved, at=T0 + 200)
+        assert items(again)[ckey]["ended"] == ended and again["stop"]["ended"] == ended
+        assert rules.open_waits(again) == (rules.wait_key(CORE, "card", "next", None),)
+        assert set(again["waits"]) == {"items", "coverage", "revision", "read_at"}
+    qkey = rules.wait_key(CORE, "quick_state", A, ASK)
+    episode = card(stop=stop(identity=[qkey]))
+    asked, _ = reading(quick("halted", ASK), episode)
+    for state, question, why, kept in (("done", None, "finished", True), ("running", None, "resumed", True),
+                                       ("running", ASK, "resumed", False),
+                                       ("running", "  May I  deploy\tthe build? ", "resumed", False)):
+        moved, view = reading(quick(state, question, updated=T0 + 80), episode, previous=asked,
+                              status="done" if state == "done" else "running")
+        assert view["stop"]["ended"] == {"at": T0 + 80, "why": why, "ref": P}       # read as ended at once, either way
+        _, again = reading(quick("halted", ASK, updated=T0 + 150), episode, previous=moved, at=T0 + 200)
+        if kept:
+            assert items(again)[qkey]["ended"] == {"at": T0 + 80, "why": why, "ref": P}
+            assert again["stop"]["ended"]["why"] == why
+            assert rules.open_waits(again) == (rules.wait_key(CORE, "quick_state", "next", ASK),)
+        else:
+            assert items(again)[qkey]["ended"] is None and again["stop"]["ended"] is None
+            assert rules.open_waits(again) == (qkey,)
+    moved, view = reading(quick("halted", "Which branch?", updated=T0 + 80), episode, previous=asked)
+    assert view["stop"]["ended"]["why"] == "superseded"
+    _, back = reading(quick("halted", ASK, updated=T0 + 150), episode, previous=moved, at=T0 + 200)
+    assert items(back)[qkey]["ended"] is None and rules.open_waits(back) == (qkey,)
+    finished, _ = reading(quick("done", None, updated=T0 + 80), episode, previous=asked, status="done")
+    later = rules.wait_key(CORE, "quick_state", int(T0 + 300), ASK)
+    _, after = reading(quick("halted", ASK, updated=T0 + 350), card(stop=stop(at=T0 + 300, identity=[later])),
+                       previous=finished, at=T0 + 400)
+    assert rules.open_waits(after) == (later,) and after["stop"]["ended"] is None
+
+
 # ------------------------------------------------------------------ U03 composition and the read paths (beyond §9's names)
 
 def test_a_pause_over_an_underlying_done_ends_no_wait_by_status():
