@@ -46,7 +46,8 @@ in the batch or only in the log is one table, config/delivery.toml (engine.seats
 [ap:5SZ1TM]; `oc.sh standing delivery` prints it): a notice it sends at once (the tripwire, the allocator's money and
 runaway kinds) and a message opening MESSAGE FOR DAN or `RTM question · halt` go straight to the primary from the
 sender; `hold` applies the table to every item (a held message of a program Dan waits on, or a critical one, goes at
-once); the batch window is the table's, 15 minutes, always. Every item needs a disposition
+once, to the Desk first: its question reaches the Desk before Dan) and records the deciding kind on it; the batch window
+is the table's, 15 minutes, always. Every item needs a disposition
 (hold, done, reply) within 20 minutes, and a due batch must go out within 10 minutes of its time, or the inbox reads
 overdue and messages fall back to the primary as before. The primary answers a batch in its own chat, one line per
 item (`B0007.2 → [ap:PROG]: …`, `B0007.3 → allocator: …`, `B0007.4 (noted)`, `B0007 (hold)`); the batch duty
@@ -57,7 +58,8 @@ engine's keeper for the Manager on duty (engine.switchboard.watches, spec §15):
 program's facts changed (a new Result, heading or Owed entry, a HALT, a PARTIAL, a question, a death), after Dan's or a
 Manager's word with nothing changed and no background wait (once), or in doubt; a relay, an `oc.sh ask` or a resume
 that changed nothing is journalled, never rung. A ring is this module's `ring`, its class the delivery table's for its
-event and program: at once, an urgent item the keeper sends to the primary on its next pass; batch, held for the batch
+event and program, its own kind recorded beside it: at once, an urgent item the keeper sends to the primary on its
+next pass (a question ring is offered to the Desk first); batch, held for the batch
 (a HALT also nudges the inbox while it covers); log only, journalled. A fork's doorbell waiting for its quick program's
 end claims that stop (claim): ring writes it `claimed` (never batched), the doorbell takes it (`delivering`) and
 prints it with the fork's report, and the stop is settled done only on a Manager-side receipt, that call's own notice
@@ -111,6 +113,7 @@ FAILED_EVENTS = ("unanswered", "unsent", "asked-again", "primary-unread", "condu
 DIGEST_FAILURES = 30               # failure lines the day's digest page carries; the rest stay in log.jsonl
 
 from engine.seats.batch import ARROW, REPLY_LINE, ap_core, compose_batch, parse_reply  # noqa: E402 — the batch's formats
+from engine.seats.batch import _desk_first  # noqa: E402 — the batch's one rule for what the Desk is offered first
 from engine.meta.rules import HUMAN_POINTER as _HUMAN_POINTER  # noqa: E402 — Meta's one pointer rule (R7)
 from engine.seats.batch import reply_target as route_of  # noqa: E402,F401 — the item's reply address
 
@@ -537,12 +540,13 @@ def delivery_of(item: dict, *, urgent: bool = False):
 #   id=oc-inbox-agent@hold,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation, its class the delivery table's (delivery_of, engine.seats.policy): at once (urgent: the keeper sends it now) for what the table sends at once (a held message of a program Dan waits on or a critical one, the model's --urgent on free text, a class recorded where it entered), else batch; the first item into an empty window opens it at the table's window (15 minutes, always: no posture read). A class recorded where the item entered (a ring, a notice) outranks the model's --urgent. A retired holder is refused. A ring the keeper decided is held by oc_inbox_agent.ring (wake=False): a script's disposition, not a wake of the inbox.,
+#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation, its class the delivery table's (delivery_of, engine.seats.policy) and the deciding kind recorded on the item (delivery_kind: hold, urgent or finding for free text, else the event or notice kind recorded where it entered): at once (urgent: the keeper sends it now) for what the table sends at once (a held message of a program Dan waits on or a critical one, the model's --urgent on free text, a class recorded where it entered), else batch; an urgent item the batch's one rule leaves to the Desk first (engine.seats.batch._desk_first: a message held by the hold row, a program's question or a HALT stated only in its words; a question ring) is offered to the Desk before the primary, which gets at once what the Desk does not take, and the result and the log say so (desk_first); the first item into an empty window opens it at the table's window (15 minutes, always: no posture read). A class recorded where the item entered (a ring, a notice) outranks the model's --urgent. A retired holder is refused. A ring the keeper decided is held by oc_inbox_agent.ring (wake=False): a script's disposition, not a wake of the inbox.,
 # ]
 def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = False, session: str | None = None,
          now: float | None = None, state_dir=None, wake: bool = True) -> dict:
     """`wake` False: a ring is held by `ring` (a script, not a wake of the inbox model). → {n, due, urgent, window,
-    delivery (the class), why (the table's words), logged (log only: settled, never sent)}."""
+    delivery (the class), why (the table's words), logged (log only: settled, never sent), desk_first (at once, but
+    offered to the Desk before the primary)}."""
     from engine.seats import policy
     now = time.time() if now is None else now
     summary = " ".join(str(summary or "").split())
@@ -555,6 +559,7 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
     # Classed outside the queue's transaction (a program's class may read the status page); what it reads of the item
     # (its sender, text, program, kinds, recorded class) never changes after admission.
     verdict = delivery_of(_item(load(state_dir), n), urgent=urgent)
+    first = False
     with transaction(state_dir) as state:
         item = _item(state, n)
         if item["state"] not in ("new", "held", "urgent"):
@@ -565,7 +570,11 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
             at_once = verdict.cls == policy.AT_ONCE
             if not waiting(state) and not at_once:
                 state["window"] = {"opened_at": now, "every": every, "due_at": now + every, "why": f"{TOKEN}{n} held"}
-            item.update(state="urgent" if at_once else "held", summary=summary, recommends=recommends, held_at=now)
+            # delivery_kind: the kind that decided its class, which the batch reads to offer a question to the Desk
+            # before the primary (engine.seats.batch._desk_first); an item held before it was recorded keeps the copy
+            item.update(state="urgent" if at_once else "held", summary=summary, recommends=recommends, held_at=now,
+                        delivery_kind=verdict.kind)
+            first = at_once and _desk_first(item)
         due = due_at(state)
         window = state.get("window")
     if verdict.cls == policy.LOG_ONLY:
@@ -574,9 +583,10 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
                 "logged": True}
     at_once = verdict.cls == policy.AT_ONCE
     log_event("urgent" if at_once else "held", state_dir=state_dir, now=now, n=n, summary=summary,
-              recommends=recommends, due=due, delivery=verdict.cls, why=verdict.why)
+              recommends=recommends, due=due, delivery=verdict.cls, why=verdict.why,
+              **({"desk_first": True} if first else {}))
     return {"n": n, "due": due, "urgent": at_once, "window": window, "delivery": verdict.cls, "why": verdict.why,
-            "asked": urgent}
+            "asked": urgent, "desk_first": first}
 
 
 # @beacon[
@@ -1154,7 +1164,7 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_re
 #   id=oc-inbox-agent@ring,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), its class the delivery table's for the ring's event and program (the Switchboard's verdict, else engine.seats.policy): at once, an urgent item the keeper sends to the primary on its next pass, whoever is on duty; batch, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder, resolved at the ring's own clock, to apply its halt bar); log only, journalled and never sent. A stop a live fork doorbell claims is written claimed (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. A rest or a wait the table sends anyway (NORMAL: an unreadable table sends everything) is said as itself and is no stop: never claimed, it supersedes nothing. A program's finish sent at once clears the Manager's waited-on mark. → {n, to, summary, delivery}.,
+#   comment=The delivery of one ring the keeper decided (engine.switchboard.watches), its class the delivery table's for the ring's event and program (the Switchboard's verdict, else engine.seats.policy), the ring's own kind recorded beside its event (ring_kind: halt, partial, question, finished, gone …): at once, an urgent item the keeper sends to the primary on its next pass, whoever is on duty (a question ring is offered to the Desk first, engine.seats.batch._desk_first; a HALT, PARTIAL, finish, death or error stop keeps the primary's copy first); batch, the role's queue (folded into a check-in item for the same program, or held for the batch; a HALT also nudges the inbox's holder, resolved at the ring's own clock, to apply its halt bar); log only, journalled and never sent. A stop a live fork doorbell claims is written claimed (a HALT never is). A newer ring supersedes the watch's earlier stop still only held. A rest or a wait the table sends anyway (NORMAL: an unreadable table sends everything) is said as itself and is no stop: never claimed, it supersedes nothing. A program's finish sent at once clears the Manager's waited-on mark. → {n, to, summary, delivery}.,
 # ]
 def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=None, words=None) -> dict:
     """Deliver one ring: its notice built from the keeper's facts, its class the delivery table's (§17)."""
@@ -1208,7 +1218,8 @@ def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=
     previous = watch_entry.get("last_item")
     with transaction(state_dir) as state:
         item = _item(state, n)
-        item.update(clean_finish=facts["clean_finish"], watch=key, kinds=[event], delivery_class=cls, delivery_why=why)
+        item.update(clean_finish=facts["clean_finish"], watch=key, kinds=[event], ring_kind=facts["kind"],
+                    delivery_class=cls, delivery_why=why)   # ring_kind: a question ring is the Desk's first
         old = (state.get("items") or {}).get(str(previous)) if previous and stop else None
         if (old and old.get("sender_kind") == "doorbell" and old.get("state") in ("held", CLAIMED)
                 and not _ever_out(state, int(previous))):
@@ -1457,7 +1468,8 @@ def render_event(e: dict) -> str:
     if ev == "held":
         return f"{t} ⏸ {e.get('n')} held for the next batch · {clip(e.get('summary'))}"
     if ev == "urgent":
-        return f"{t} ⚡ {e.get('n')} straight to the primary · {clip(e.get('summary'))}"
+        where = "at once, to the Desk first" if e.get("desk_first") else "straight to the primary"
+        return f"{t} ⚡ {e.get('n')} {where} · {clip(e.get('summary'))}"
     if ev == "logged":
         what = e.get("event_kind") or "/".join(e.get("kinds") or []) or "a message"
         return (f"{t} · {e.get('program') or e.get('target') or e.get('sender')} {what}: logged only, never sent (the "
@@ -1465,8 +1477,9 @@ def render_event(e: dict) -> str:
     if ev == "unwaited":
         return f"{t} ⏳ {e.get('program')}: Dan's wait on it ends: its finish went at once ({TOKEN}{e.get('n')})"
     if ev in ("wait-on", "wait-off"):
-        return (f"{t} ⏳ {e.get('program')}: " + ("Dan is waiting on it: its finish, HALT, question, death or error "
-                                                 "stop goes at once" if ev == "wait-on" else "no longer waited on")
+        return (f"{t} ⏳ {e.get('program')}: " + ("Dan is waiting on it: its finish, HALT, death or error stop goes at "
+                                                 "once, its question to the Desk first" if ev == "wait-on" else
+                                                 "no longer waited on")
                 + (f" · by {e['by']}" if e.get("by") else ""))
     if ev == "done":
         return f"{t} ✓ {e.get('n')} settled, no reply · {clip(e.get('note'))}"
@@ -1732,12 +1745,14 @@ def _print_hold(result: dict) -> None:
         return
     due = result["due"]
     when = "now" if result["urgent"] else f"{hhmm(due)} UTC" if due else "?"
-    print(f"{TOKEN}{result['n']} {'straight to the primary' if result['urgent'] else 'held'}: the batch goes out {when}"
-          " (the engine's keeper sends it; nothing to arm).")
+    where = ("at once, to the Desk first" if result.get("desk_first") else "straight to the primary") \
+        if result["urgent"] else "held"
+    print(f"{TOKEN}{result['n']} {where}: the batch goes out {when} (the engine's keeper sends it; nothing to arm).")
     if result.get("asked") and not result["urgent"]:
         print(f"   Not at once: the delivery table sends it in the batch ({result.get('why')}).")
     elif result["urgent"] and not result.get("asked"):
-        print(f"   At once: the delivery table sends it straight through ({result.get('why')}).")
+        how = "to the Desk first" if result.get("desk_first") else "straight through"
+        print(f"   At once: the delivery table sends it {how} ({result.get('why')}).")
 
 
 def watch_line(result: dict) -> str:

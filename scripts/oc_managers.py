@@ -33,7 +33,8 @@ The watch (current_watch): the most recent open sub-session whose page carries #
 (the others stand down); a page carrying both tags is both, with a note. With no such page open, the inbox agent runs it
 (its hourly check-in, which the engine's keeper wakes as the watch role's duty); a page always wins. Election is never
 coverage (`Coverage:`). `Dan waits on:` lists the programs the Manager marked waited on (oc.sh standing wait-on): the
-delivery table sends their finish, HALT, question, death or error stop to the primary at once.
+delivery table sends their finish, HALT, death or error stop to the primary at once, and their question to the Desk
+first (what the Desk does not take reaches the primary at once).
 """
 from __future__ import annotations
 
@@ -511,7 +512,7 @@ def inbox_how(agent: dict) -> str:
     from engine.seats import policy
     return (f"the inbox agent {agent.get('title') or 'Inbox'} ({agent['status']}): it settles bookkeeping itself and "
             f"batches the rest to the primary every {policy.window() / 60:g} minutes (what the delivery table sends at "
-            "once goes straight to the primary)")
+            "once goes straight to the primary, a program's question to the Desk first)")
 
 
 def inbox_target(state: dict) -> dict:
