@@ -686,7 +686,7 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     f["claude"].put(card(W1, socket="[ap:SOCK01]", parent=C1, busy=True))
     meta.step(T0)                                                   # the program first seen: its root read once
     records = meta.program(P).records
-    assert records["quick"] == {"state": "running", "result": "[ap:SOCK01]", "question": None}
+    assert records["quick"] == {"state": "running", "result": "[ap:SOCK01]", "question": None, "updated": None}
     assert records["card"] == {"state": "running", "at": T0 - 60, "text": "Leg 1 is building.",
                                "owed": ["the Manager's call on the backup"], "resumed_at": None, "seal_request": None}
     assert records["why"] == [] and meta.socket("[ap:SOCK01]").marker is None
@@ -719,7 +719,7 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None})
     meta.step(T0 + 20)
     records = meta.program(P).records
-    assert records["quick"] == {"state": "halted", "result": "[ap:SOCK01]", "question": "May I deploy?"}
+    assert records["quick"] == {"state": "halted", "result": "[ap:SOCK01]", "question": "May I deploy?", "updated": None}
     assert records["card"] is None and "its card could not be read (OSError" in records["why"][0]   # named, never a pick
 
 

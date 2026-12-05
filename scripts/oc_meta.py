@@ -240,6 +240,35 @@ def show_session(v) -> str:
                      + [f"  ! {p}" for p in v.problems] + [f"  coverage: {_cov(v.coverage)}"])
 
 
+def _stop_waits_milestones(v) -> list[str]:
+    """U04 ([ap:06TT8A] §6.6): the program's stop, its open waits and its milestones, from Program Core's readings
+    (``rules.open_waits``, the one rule for what it waits on); a list whose coverage is not ok prints unknown, never 0."""
+    from engine.meta.rules import open_waits
+    records = v.records if isinstance(v.records, dict) else {}
+    waits, marks = records.get("waits") or {}, records.get("milestones") or {}
+    said = {k: (env.get("coverage") or {}) for k, env in (("waits", waits), ("milestones", marks))}
+    state = {k: c.get("state") or "not_read" for k, c in said.items()}
+    typed = (said["waits"].get("sources") or {}).get("typed")
+    n = open_waits(records)
+    stop = records.get("stop")
+    if stop:
+        line = (f"  Stop: since {_at(stop['since']) if stop.get('since') else 'unknown'} · {stop.get('stops')} stop(s) "
+                f"· last {_at(stop.get('last_at'))} · waiting on {len(n) if n is not None else 'unknown'} open wait(s)")
+    else:
+        line = "  Stop: none recorded" if typed == "ok" else f"  Stop: unknown · coverage {typed or state['waits']}"
+    why = said["waits"].get("why")
+    return [line, f"  Waits: {len(n) if n is not None else 'unknown'} open · coverage {state['waits']}"
+                  + (f": {why}" if why else ""),
+            f"  Milestones: {len(marks.get('items') or ()) if state['milestones'] in ('ok', 'stale') else 'unknown'}"
+            f" · coverage {state['milestones']}"]
+
+
+# @beacon[
+#   id=oc-meta@show_program,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=oc.sh meta program's text: the program's status line, then (U04 06TT8A §6.6) its Stop (since, stops, last, how many open waits), its Waits (open count and coverage) and its Milestones (count and coverage), a list whose coverage is not ok printed unknown, never 0; then its Conductor, lifecycle, pause, running legs, tenures, members, problems and coverage. --json carries the same view through as_json.,
+# ]
 def show_program(v, *, now: bool = False) -> str:
     from engine.meta.rules import acting_conductor
     c, why = acting_conductor(v)
@@ -247,6 +276,7 @@ def show_program(v, *, now: bool = False) -> str:
     asked = life.get("seal_requested")
     out = [f"Program {v.handle} · {v.name or 'name unavailable'} · {v.kind} · {v.status}"
            + (f" · {v.activity}" if v.activity and v.activity != v.status else ""),
+           *_stop_waits_milestones(v),
            f"  Conductor: " + (f"-{int(c.get('number') or 0):03d} {c.get('session')} ({c.get('state')})" if c
                                else f"none · {why}")]
     if life.get("sealed") or asked:
