@@ -22,11 +22,12 @@
   //   id=opc-pane@mountComposerBox,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One textarea strip recorder controls and derived status view for any composer box. Core words and passage edits keep the caret without another store. A closed acknowledged view clears only its old words. Cancel reads this box's waiting Send or block writer after the box advances, so the same control stops the actual core continuation. Hardware opening shows starting and controls use the shared tap owner. No queue or second recorder.,
+  //   comment=One textarea strip recorder controls and derived status view for any composer box. Per-pill selection positions contain numbers only; a background Refine selects its actual applied passage on return without copying words. A closed acknowledged view clears only its old words. Cancel reads this box's waiting Send or writer after it advances. Hardware opening and the shared tap owner stay. No text store queue or second recorder.,
   // ]
   function mount(options) {
     const c = options.composer, box = options.box, textarea = options.textarea;
     const doc = options.document || textarea.ownerDocument, chips = new Map(), disposers = [];
+    const positions = new Map(), workSeen = new Map();
     const wire = (el, action, extra = {}) => {
       if (el) disposers.push(root.opcDictation.wireButton(el, action, { document: doc, ...options.input, ...extra }));
     };
@@ -87,10 +88,30 @@
     }
     function paint(s) {
       const p = s.pills[s.shown[box]], frozen = p && ['waiting', 'sending'].includes(p.phase);
+      if (visible && visible !== p?.id && doc.activeElement === textarea) {
+        positions.set(visible, { from: textarea.selectionStart, to: textarea.selectionEnd, top: textarea.scrollTop });
+      }
+      // Observe every pill's numeric job geometry, including a hidden pill whose
+      // result lands while this textarea shows another one. No text is retained.
+      for (const id of [...(s.order[box] || []), ...(s.bin && s.pills[s.bin]?.box === box ? [s.bin] : [])]) {
+        const item = s.pills[id], head = item.work[0], prior = workSeen.get(id), position = positions.get(id);
+        if (id !== p?.id && position && prior?.job && head?.id !== prior.job &&
+            prior.version !== item.version && !item.note && prior.start != null) {
+          const end = Math.max(prior.start, prior.end + item.text.length - prior.length);
+          positions.set(id, { ...position, from: Math.min(item.text.length, prior.start), to: Math.min(item.text.length, end) });
+        }
+        const region = ['refine', 'chunk'].includes(head?.kind) ? head.region : null;
+        workSeen.set(id, { job: head?.id, start: region?.start, end: region?.end,
+          length: item.text.length, version: item.version });
+      }
+      for (const id of positions.keys()) if (!s.pills[id]) positions.delete(id);
+      for (const id of workSeen.keys()) if (!s.pills[id]) workSeen.delete(id);
       let resized = false;
       if (p && (visible !== p.id || textarea.value !== p.text)) {
         const moved = visible !== p.id, before = textarea.value, a = textarea.selectionStart, b = textarea.selectionEnd, top = textarea.scrollTop;
-        let from = moved ? p.text.length : Math.min(a, p.text.length), to = moved ? p.text.length : Math.min(b, p.text.length);
+        const position = moved ? positions.get(p.id) : null;
+        let from = moved ? Math.min(p.text.length, position?.from ?? p.text.length) : Math.min(a, p.text.length),
+          to = moved ? Math.min(p.text.length, position?.to ?? p.text.length) : Math.min(b, p.text.length);
         if (!moved) {
           const head = p.work[0], chunk = head?.kind === 'chunk' && head.stage === 'cleaning' && head.region;
           if (doc.activeElement === textarea && a === b && b === before.length) from = to = p.text.length;
@@ -103,7 +124,7 @@
         }
         textarea.value = p.text;
         textarea.setSelectionRange(from, to);
-        textarea.scrollTop = moved ? textarea.scrollHeight : top;
+        textarea.scrollTop = moved ? position?.top ?? textarea.scrollHeight : top;
         resized = true;
       } else if (!p && textarea.value) {
         textarea.value = '';
@@ -182,7 +203,7 @@
     return { paint: () => paint(c.state()), destroy() {
       unsubscribe(); for (const stop of disposers) stop();
       for (const chip of chips.values()) { chip.stop(); chip.pill.remove(); }
-      chips.clear(); plus?.remove();
+      chips.clear(); positions.clear(); workSeen.clear(); plus?.remove();
     } };
   }
   root.opcComposerView = Object.freeze({ mount, controls, COLOR });

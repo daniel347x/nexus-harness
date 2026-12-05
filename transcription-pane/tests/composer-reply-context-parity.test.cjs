@@ -138,3 +138,35 @@ test('Reply direct Delete follows only its shown pill and stays disabled while t
   assert.equal(f.q('.opc-reply-delete').disabled, false);
   assert.equal(f.core.state().pills[sent.id].text, sent.text);
 });
+
+test('Reply keeps each current pill selection when ordinary pill taps move the one textarea', () => {
+  const f = open(), box = input(f, 'First current pill words.'), first = f.core.state().shown['reply:' + key];
+  box.focus(); box.setSelectionRange(2, 7);
+  f.core.plus('reply:' + key);
+  const second = f.core.state().shown['reply:' + key];
+  input(f, 'Second current pill words.'); box.setSelectionRange(1, 5);
+  f.core.tapPill(first);
+  assert.equal(box.value, 'First current pill words.');
+  assert.equal(box.selectionStart, 2);
+  assert.equal(box.selectionEnd, 7);
+  f.core.tapPill(second);
+  assert.equal(box.value, 'Second current pill words.');
+  assert.equal(box.selectionStart, 1);
+  assert.equal(box.selectionEnd, 5);
+});
+
+test('Reply a selected Refine completed on a background pill is selected when that pill is shown again', async () => {
+  let release;
+  const f = open({refineText: 'CHOSEN', beforeRefine: () => new Promise(resolve => {release = resolve;})});
+  const box = input(f, 'Before SELECTED after.'), first = f.core.state().shown['reply:' + key], start = 7;
+  box.focus(); box.setSelectionRange(start, start + 8);
+  f.q('.opc-note-refine').click(); await settle();
+  f.core.plus('reply:' + key); input(f, 'Later pill words stay in front.');
+  release(); await f.core.settled();
+  assert.equal(box.value, 'Later pill words stay in front.');
+  f.core.tapPill(first);
+  assert.equal(box.value, 'Before CHOSEN after.');
+  assert.equal(box.selectionStart, start);
+  assert.equal(box.selectionEnd, start + 6);
+  assert.equal(f.state.sends.length, 0);
+});

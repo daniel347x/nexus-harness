@@ -256,6 +256,7 @@
       await e.start();await e.writer(0);fx.postHold=true;fx.refuseSend=true;await e.land();
       await until(()=>fx.posts.length===1,'Reply Send');
       const replyBox=replyBoxOf(KEY),sending=Object.values(core.state().pills).find(p=>p.box===replyBox&&p.phase==='sending');
+      const del=id=>draftChip(e,id)?.parentElement.querySelector(':scope > .dr-delete');
       check(name+' · the Reply Send owns its own-surface pill with the exact words and a retained id',
         !!sending&&sending.text.includes('**User says:**\n\nMy answer is yes.')&&!!sending.sendId&&!!sending.to,e.snapshot());
       w.opcReply.open({star:{key:KEY}});await until(()=>w.opcReply.isOpen(),'Reply view');
@@ -315,7 +316,7 @@
         core.state().pills[replyInstruction(e,KEY)?.id]?.text==='My answer is yes.',e.snapshot());
       w.opcReply.close(); // the labelled main controls sit under no modal for the rest of this page
       if(!e.isPhone){
-        await tap(draftChip(e,main).parentElement.querySelector(':scope > .dr-delete'));
+        await tap(del(main));
         check(name+' · deleting the active chip clears the box without selecting another draft',xAsks===2&&!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
         rightClick(e,restored);draftMenuItem(e,'Restore deleted draft')?.click();
         check(name+' · the visible delete uses the same restore slot',store.active()?.text==='Main draft stays in the box');
