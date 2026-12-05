@@ -24,7 +24,7 @@ import oc_preflight
 import oc_seal
 import oc_steer
 from test_oc_claude import FakeHost, eid_of, live
-from test_oc_launch_claude import PROG, env, env_meta, launch, rows_of  # noqa: F401  (env: the shared fixture, with the real Meta)
+from test_oc_launch_claude import PROG, env, env_meta, launch, rows_of, u04_card  # noqa: F401  (env: the shared fixture, with the real Meta)
 
 STEER_TEXT = "Hold the second wave until the audit lands."
 UNKNOWN = {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"}
@@ -290,6 +290,63 @@ def test_u03_a_paused_claude_conductors_ended_process_is_not_resumed_by_a_questi
     assert code == 0, out
     assert "resume" in steer_env.host.methods() and steer_env.host.sent[-1].startswith("Dan writes: ")
     assert not steer_env.resumed and "⏸ [ap:PROG01] is paused (Program Core)" in out
+
+
+# ------------------------------------------------------------------------------------ U04: how a steer's stamp came
+
+def u04_real_stamps(monkeypatch):
+    """The real resume_card (into this env's own Library, never the env's capturing double) and a recorder in place
+    of the allocator queue's event; returns the events' keyword arguments."""
+    import oc_allocator_queue
+    import oc_card
+    events = []
+    async def event(program, args=None, **kw):
+        events.append(kw)
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    monkeypatch.setattr(oc_steer, "resume_card", oc_card.resume_card)
+    return events
+
+
+@pytest.mark.parametrize("state", ["halted", "running"])
+@pytest.mark.parametrize("sender", ["asks", "allocator"])
+def test_u04_a_question_or_allocator_line_after_a_host_restart_stamps_delivery_never_accepted(steer_env, monkeypatch,
+                                                                                            sender, state):
+    """[ap:U0JGAN] on the Claude path: the host's restart of an ended Conductor process (gate verdict resume) is a
+    transport fact, never a resume. A delivered question (--asks) or allocator line to an unpaused program stamps a
+    halted card as a delivery (resumed_how delivery: it ends no wait) and leaves a card that is not halted unstamped,
+    exactly as the same steer to a live process does; the allocator still sees the process resume, so a resume hold is
+    released as before (docs/REFERENCE.md)."""
+    events = u04_real_stamps(monkeypatch)
+    _, rec = conductor(steer_env)
+    events.clear()                                                # the launch's own entry is not this steer's
+    cards = u04_card(state)
+    rec.update(owner="gone", state="exited")
+    kw = dict(rules=False, asks=True) if sender == "asks" else dict(allocator=True, rules=False, asks=True, session=None)
+    code, out = steer(steer_env, **kw)
+    assert code == 0, out
+    assert "resume" in steer_env.host.methods() and "resumes the same conversation" in out
+    card = cards.load(PROG, strict=True)
+    if state == "halted":
+        assert card["resumed_how"] == "delivery" and card["resumed_at"] > card["result"]["at"]
+    else:
+        assert card["resumed_at"] is None and "resumed_how" not in card
+    assert [e["resume"] for e in events] == [True]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_u04_a_follow_up_line_stamps_accepted_with_or_without_a_host_restart(steer_env, monkeypatch, restarted):
+    """[ap:U0JGAN]: Dan's relayed `follow-up [ap:F]: …` line is the explicit resume on the Claude path, an accepted stamp
+    (resumed_how accepted) whatever the card's Result, whether the Conductor's process was live or ended."""
+    u04_real_stamps(monkeypatch)
+    _, rec = conductor(steer_env)
+    cards = u04_card("running")
+    if restarted:
+        rec.update(owner="gone", state="exited")
+    steer_env.steer_file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    code, out = steer(steer_env)
+    assert code == 0, out
+    card = cards.load(PROG, strict=True)
+    assert card["resumed_how"] == "accepted" and card["resumed_at"] > card["result"]["at"]
 
 
 def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer_env):

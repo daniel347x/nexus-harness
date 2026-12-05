@@ -968,6 +968,40 @@ def test_failed_bind_does_not_stamp_resume(env, monkeypatch):
     assert launch()[0] == 1 and not stamps
 
 
+def u04_card(state="halted"):
+    """A full program's card record for PROG in the Library the history settings name (this env's own temporary one),
+    its Result in `state` written ten minutes ago, so a stamp now supersedes it. Callers stamp it through the real
+    resume_card (U04 [ap:U0JGAN]: how a stamp came, resumed_how); returns the store to read it back."""
+    import time
+    from program_cards import ProgramCards
+    at = time.time() - 600
+    cards = ProgramCards()
+    cards._save({"schemaVersion": 1, "core": PROG[4:-1], "root": PROG, "card": "11111111-89ab-cdef-0123-456789abcdef",
+                 "title": "Claude program", "kind": "full", "purpose": {"text": "Why.", "at": at - 60, "by": "M", "rev": 1},
+                 "progress": None, "result": {"text": "Waiting on Dan.", "at": at, "by": "Conductor -001", "state": state},
+                 "seal_request": None, "reports": None, "owed": None, "state_seen": None, "resumed_at": None,
+                 "workflowy_modified": at, "written_at": at, "source": "write"})
+    return cards
+
+
+def test_u04_a_launch_resume_stamps_the_card_accepted_and_a_self_resume_never_stamps(env, monkeypatch):
+    """[ap:U0JGAN]'s accepted path: `oc.sh launch --resume` stamps the program's card through the real resume_card as an
+    accepted resume (resumed_how accepted: it ends a card wait), whatever its Result; a --self-resume handoff stamps
+    nothing. oc_launch itself is unchanged by U04."""
+    import oc_allocator_queue
+    async def event(program, args=None, **kw):
+        pass
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    cards = u04_card("halted")
+    assert launch()[0] == 0
+    card = cards.load(PROG, strict=True)
+    assert card["resumed_how"] == "accepted" and card["resumed_at"] > card["result"]["at"]
+    stamped = (card["resumed_at"], card["resumed_how"])
+    assert launch(self_resume=True, model=None, variant=None, authority=None)[0] == 0
+    card = cards.load(PROG, strict=True)
+    assert (card["resumed_at"], card["resumed_how"]) == stamped
+
+
 # ------------------------------------------------------------------------------------ the seal state on resume
 
 SEAL = "[ap:SEAL01]"
