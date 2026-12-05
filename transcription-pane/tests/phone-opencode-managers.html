@@ -361,6 +361,16 @@
       op.delivery==='steer'&&op.target.sessionId===SID_A&&op.target.witness===WIT_A&&fx.sendPosts.length===1&&
       fx.requests.filter(([u])=>u.startsWith('/api/opencode/events')).length===eventsBefore&&
       admittedPills.length===1&&admittedPills[0].phase==='sending'&&admittedPills[0].text===original&&admittedPills[0].sendId===op.operationId);
+    window.phoneOcPendingSteerObservation={
+      booleans:{boxCleared:box.value==='',oneAdmission:admittedPills.length===1,admittedOriginal:admittedPills[0]?.text===original,
+        sameOperation:fx.sendPosts.at(-1).operationId===op.operationId,sameOriginal:lastSendIntent()?.original===original,
+        exactPillRemoved:!Object.values(coreState().pills).some(pill=>pill.sendId===op.operationId),
+        deliveredStatus:el('status').textContent==='Delivered.'},
+      status:el('status').textContent,operationId:op.operationId,shown:shownId(),
+      pills:JSON.parse(JSON.stringify(coreState().pills)),admission
+    };
+    const pendingSteerRecord=document.createElement('pre');pendingSteerRecord.id='pending-steer-observation';
+    pendingSteerRecord.textContent=JSON.stringify(window.phoneOcPendingSteerObservation,null,2);document.body.append(pendingSteerRecord);
     check('the exact pending steer clears the unchanged draft and keeps the exact body and operation',box.value===''&&
       admittedPills.length===1&&admittedPills[0].text===original&&fx.sendPosts.at(-1).operationId===op.operationId&&
       lastSendIntent()?.original===original&&!Object.values(coreState().pills).some(pill=>pill.sendId===op.operationId)&&
@@ -756,6 +766,10 @@
     document.body.dataset.testPassed='false';
     document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.length-checks.filter(c=>c.passed).length,total:checks.length,error:String(e&&e.stack||e),checks},null,1);
     window.__checks=checks;window.__error=String(e&&e.stack||e);
+  }
+  if(window.phoneOcPendingSteerObservation){
+    const result=document.getElementById('results'),record=JSON.parse(result.textContent);
+    record.observations={pendingSteer:window.phoneOcPendingSteerObservation};result.textContent=JSON.stringify(record,null,1);
   }
 })();
 </script>

@@ -18,7 +18,7 @@ function recoveryPage() {
         if (neutralChildren) {
           frame.contentDocument = documentFor(null);
           frame.contentWindow = frame.contentDocument.defaultView;
-          frame.ready = () => frame.fire('load');
+          frame.ready = () => { frame.contentDocument.body.dataset.composerNoteFrame = 'ready'; frame.fire('load'); };
           return frame;
         }
         const child = page();
@@ -35,7 +35,7 @@ function recoveryPage() {
         child.ctx.dispatchEvent = event => { for (const fn of listeners.get(event.type) || []) fn(event); };
         frame.contentWindow = child.ctx;
         frame.contentDocument = documentFor(child);
-        frame.ready = () => frame.fire('load');
+        frame.ready = () => { frame.contentDocument.body.dataset.composerNoteFrame = 'ready'; frame.fire('load'); };
         return frame;
       }
       const n = element(tag, d);
@@ -65,6 +65,31 @@ function recoveryPage() {
     'globalThis.noteActorForTest = actor; globalThis.runComposerNoteRecovery = runComposerNoteRecovery;'), ctx);
   return {ctx, made};
 }
+
+test('the note actor frame ignores its initial blank load and resolves only for the intended marked srcdoc', async () => {
+  let frame, load;
+  const ctx = {};
+  vm.createContext(ctx);
+  const source = fs.readFileSync(path.join(__dirname, 'composer-note-browser.js'), 'utf8');
+  vm.runInContext(source.replace('globalThis.runComposerNoteRecovery = runComposerNoteRecovery;',
+    'globalThis.noteFrameForTest = loadedFrame; globalThis.runComposerNoteRecovery = runComposerNoteRecovery;'), ctx);
+  const doc = {createElement() {
+    frame = {contentDocument: {body: {dataset: {}}},
+      addEventListener(name, fn) { assert.equal(name, 'load'); load = fn; },
+      removeEventListener(name, fn) { assert.equal(name, 'load'); assert.equal(fn, load); load = null; }};
+    return frame;
+  }};
+  const parent = {ownerDocument: doc, append() {}};
+  let settled = false;
+  const waiting = ctx.noteFrameForTest(parent).then(value => { settled = true; return value; });
+  load(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(settled, false, 'The initial about:blank document is not the intended actor document');
+  assert.ok(load, 'The existing load listener remains until srcdoc arrives');
+  frame.contentDocument = {body: {dataset: {composerNoteFrame: 'ready'}}};
+  load();
+  assert.equal(await waiting, frame);
+  assert.equal(load, null);
+});
 
 test('the real browser recovery actor reaches held Save admission, reload and exact retained-id retry', async () => {
   const {ctx} = recoveryPage(), storage = H.makeStorage(), a = await ctx.noteActorForTest(storage, false);
