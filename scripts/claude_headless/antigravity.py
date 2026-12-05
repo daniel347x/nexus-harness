@@ -166,14 +166,14 @@ def phase(record, delivery):
            r['state'] in ('incomplete', 'unknown', 'compacted')]
     if bad:
         return 'attention'
-    tasks = record.get('tasks') or {}
-    settled = bool(record.get('final_response') and record.get('own_turn') == 'idle' and
-                   tasks.get('coverage') == 'complete' and not tasks.get('items') and
-                   record.get('wake_pending') is False and record.get('fully_idle') is True and
-                   not record.get('pending_inputs') and not record.get('active_response') and
-                   not delivery.get('observation_pending') and not delivery['required_incomplete'] and
-                   delivery['complete'])
     if record.get('owner') == 'gone':
+        tasks = record.get('tasks') or {}
+        settled = bool(record.get('final_response') and record.get('own_turn') == 'idle' and
+                       tasks.get('coverage') == 'complete' and not tasks.get('items') and
+                       record.get('wake_pending') is False and record.get('fully_idle') is True and
+                       not record.get('pending_inputs') and not record.get('active_response') and
+                       not delivery.get('observation_pending') and not delivery['required_incomplete'] and
+                       delivery['complete'])
         return 'done' if settled and not record.get('protocol_unknown_reason') and (
             not record.get('setup_complete') or record.get('choices', {}).get('verified')) else 'attention'
     if record.get('protocol_unknown_reason'):
@@ -184,6 +184,7 @@ def phase(record, delivery):
         return 'starting'
     if record.get('own_turn') == 'running':
         return 'running'
+    tasks = record.get('tasks') or {}
     if tasks.get('items') or record.get('wake_pending') is True or record.get('fully_idle') is False:
         return 'waiting'
     pending = record.get('pending_inputs') or []
@@ -1092,7 +1093,7 @@ class Runtime:
     def card(self, record, version, updated_at):
         """The compact stored projection, never state()'s observation or context path."""
         from oc_agy import socket_occupied
-        report = Delivery(self.store, record).report()
+        report = Delivery(self.store, record, create=False).report()
         status = work_status(record, report)
         tasks = record.get('tasks') or {}
         items = tasks.get('items')
@@ -1113,7 +1114,8 @@ class Runtime:
                 'pending_inputs': list(record.get('pending_inputs') or []),
                 'delivery': {**{key: report[key] for key in (
                     'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
-                    'incomplete_count': len(report['incomplete_result_ids'])}}
+                    'incomplete_count': len(report['incomplete_result_ids']),
+                    'source': 'stored host delivery report'}}
 
     # @beacon[
     #   id=opc@agy_changes,

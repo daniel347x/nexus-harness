@@ -1730,7 +1730,7 @@ An AgyCard carries `id`, `execution_id`, `backend`, `native_session_id`, `genera
 `model`, `effort`, `program`, `socket`, `parent`, `labels`, `created`, `recency`, `last_input_uuid`,
 `last_input_at`, `owner`, `durability`, `state`, `phase`, `occupied`, `busy`, `ready`, `archived`,
 `own_turn`, `fully_idle`, `wake_pending`, `tasks: {coverage, count}`, `pending_inputs`,
-`delivery: {complete, required_incomplete, observation_pending, incomplete_count, hook_coverage_known}`,
+`delivery: {complete, required_incomplete, observation_pending, incomplete_count, hook_coverage_known, source}`,
 `terminal_error` and `reasons`. Freshness is explicit: `version` and `agy_version` are the row's native
 change version; `updated_at` is the stored execution's last-write time in epoch seconds, null for
 pre-feed history until its next write. `created` and `recency` also use epoch seconds.
@@ -1740,7 +1740,10 @@ Phase keeps its six native values; a missing id is an empty selection, never a n
 Cards project stored host facts and `Delivery.report` only, even for live rows: no transcript stat/read,
 context report, observation, reconciliation, receipt mutation or delivery refresh. Hooks, ACP and the
 existing explicit state/context operations retain observation ownership; file progress alone does not
-advance a feed card until an owner stores it. Input rows are ordered by `(accepted_at, message_uuid)`,
+advance a feed card until an owner stores it. Delivery `source` is `stored host delivery report`, read
+with the card's version and last-write time. `Delivery(create=False)` makes no filesystem calls and leaves
+the report unchanged: unknown stored coverage is incomplete, while positive stored receipts retain their
+qualification even if an artifact directory is now absent. Input rows are ordered by `(accepted_at, message_uuid)`,
 strictly after `seen` through `newest` inclusive (omitted boundaries mean the beginning/end).
 Each row is `{id, generation, accepted_at, status, consumed, completed, stamp, read}`, with `read`
 projecting native consumption. Missing or reversed boundaries, or an absent execution, return

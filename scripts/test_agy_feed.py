@@ -142,6 +142,7 @@ def feed(tmp_path):
 
 
 def put(feed, record):
+    record.setdefault('run_dir', str(feed.store.root / 'native' / record['host_uuid']))
     feed.store.agy_put('execution', record['host_uuid'], record)
     return record['execution_id']
 
@@ -155,6 +156,8 @@ def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
     store, before = feed.store, feed.changes()
     version = before['version']
     body = record if kind == 'execution' else {'stored': 'Native fixture record.'}
+    if kind == 'result':
+        body.update(result_id='fixture result', state='delivered', required=False)
     key = '' if kind == 'execution' else 'fixture key'
     with sqlite3.connect(store.root / 'host.sqlite3') as other:
         with store.batch():
@@ -275,9 +278,11 @@ def test_inputs_order_and_exact_seen_through_newest_interval(feed):
 
 
 @pytest.mark.parametrize('live', [False, True])
-def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, monkeypatch, live):
-    from claude_headless import antigravity
-    record = execution(labels={'title': 'Stored native worker.'}, run_dir='/not a real native directory')
+@pytest.mark.parametrize('coverage', ['observed', 'unknown'])
+def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, monkeypatch, live, coverage):
+    from claude_headless import antigravity, agy_delivery
+    record = execution(labels={'title': 'Stored native worker.'}, run_dir='/not a real native directory',
+                       hook_coverage={'state': coverage, 'counts': {}})
     eid = put(feed, record)
     if live:
         # Deliberately disagree with memory: only committed host facts belong in this feed.
@@ -286,24 +291,30 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
     before = list(feed.store.db.iterdump())
     def forbidden(*args, **kwargs):
         raise AssertionError('A feed must not observe, reconcile, compute context or touch native files.')
-    monkeypatch.setattr(antigravity, 'context_report', forbidden)
-    monkeypatch.setattr(Transcript, 'observe', forbidden)
-    monkeypatch.setattr(Transcript, 'rows', forbidden)
-    monkeypatch.setattr(Delivery, 'reconcile', forbidden)
-    monkeypatch.setattr(Native, 'reconcile_receipts', forbidden)
-    monkeypatch.setattr(Path, 'stat', forbidden)
-    monkeypatch.setattr(Path, 'open', forbidden)
     feed.store.db.execute('PRAGMA query_only=ON')
     try:
-        card, = feed.changes()['rows']
-        assert feed.select('execution_id', eid)['rows'] == [card]
-        assert feed.inputs(eid) == {'complete': True, 'inputs': []}
-        assert card['phase'] == 'done' and not card['busy']
+        # Restore these before pytest formats a failure, not only at fixture teardown.
+        with monkeypatch.context() as blocked:
+            blocked.setattr(antigravity, 'context_report', forbidden)
+            blocked.setattr(Transcript, 'observe', forbidden)
+            blocked.setattr(Transcript, 'rows', forbidden)
+            blocked.setattr(Delivery, 'reconcile', forbidden)
+            blocked.setattr(Native, 'reconcile_receipts', forbidden)
+            blocked.setattr(agy_delivery, 'private_dir', forbidden)
+            blocked.setattr(Path, 'stat', forbidden)
+            blocked.setattr(Path, 'open', forbidden)
+            blocked.setattr(os, 'fsync', forbidden)
+            blocked.setattr(os, 'mkdir', forbidden)
+            card, = feed.changes()['rows']
+            assert feed.select('execution_id', eid)['rows'] == [card]
+            assert feed.inputs(eid) == {'complete': True, 'inputs': []}
+        assert card['phase'] == ('done' if coverage == 'observed' else 'unknown') and not card['busy']
         assert card['occupied'] == oc_agy.socket_occupied(record)
         assert card['version'] == card['agy_version'] > 0 and card['updated_at'] is not None
-        assert card['delivery'] == {'complete': True, 'required_incomplete': False,
+        assert card['delivery'] == {'complete': coverage == 'observed', 'required_incomplete': False,
                                    'observation_pending': False, 'incomplete_count': 0,
-                                   'hook_coverage_known': True}
+                                   'hook_coverage_known': coverage == 'observed',
+                                   'source': 'stored host delivery report'}
         assert set(card) == {
             'id', 'execution_id', 'backend', 'native_session_id', 'generation', 'version', 'agy_version', 'updated_at',
             'role', 'agent', 'model', 'effort', 'program', 'socket', 'parent', 'labels', 'created', 'recency',
@@ -356,7 +367,8 @@ def test_health_and_stopping_route_allow_the_three_reads(feed):
 def test_pre_feed_records_seed_once_and_keep_unknown_historical_write_time(tmp_path):
     root = tmp_path / 'old store'
     store = Store(root)
-    record = execution(program='[ap:PROG]', socket='[ap:SOCK]', parent='ses_Parent')
+    record = execution(program='[ap:PROG]', socket='[ap:SOCK]', parent='ses_Parent',
+                       run_dir=str(tmp_path / 'native history'))
     # Reproduce the old writer's exact table without any feed metadata.
     store.db.execute('INSERT INTO agy_records VALUES (?,?,?,?)',
                      ('execution', record['host_uuid'], '', json.dumps(record)))
@@ -454,7 +466,7 @@ def test_card_phase_and_busy_use_the_one_native_oracle(feed, change, expected):
     (None, {'code': -1, 'message': 'Native protocol error.'}, 'protocol'),
 ])
 def test_native_prompt_response_writes_structured_terminal_error(feed, result, error, expected):
-    record = execution()
+    record = execution(run_dir=str(feed.store.root / 'native response'))
     mid, rpc = str(uuid.uuid4()), str(uuid.uuid4())
     feed.host.changed = asyncio.Event()
     native = Native(feed, record, None, None)
