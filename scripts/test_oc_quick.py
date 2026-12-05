@@ -174,6 +174,21 @@ class Ignition(unittest.TestCase):
             self.assertNotIn(oc_common.IGNITION_ROOT, s)
             self.assertNotIn("INIT", s)
 
+    def test_a_deepseek_conductor_carries_its_model_stamp(self):
+        # QUICK PROGRAM's *Your model* section routes from this trailing sentence (Conductor -001's extension,
+        # [desk:DR-20261205-184]): without it a quick DeepSeek Conductor never reaches its block.
+        s = oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", False, 1, False,
+                                             "opendesign/deepseek-v4.1-flash", "max")
+        self.assertTrue(s.endswith(" Your model: DeepSeek (opendesign/deepseek-v4.1-flash, max); harness: OpenCode."))
+
+    def test_no_model_stamps_nothing_and_keeps_todays_bytes(self):
+        bare = ("You are the CONDUCTOR. Read " + oc_common.QUICK_PAGE + " and follow it. Quick program at "
+                "[ap:ROOT01]; its job is [ap:JOB001]. Read all three in full, in one parallel batch. "
+                "Registry session number 001. human_present: false.")
+        self.assertEqual(oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", False, 1, False), bare)
+        self.assertEqual(oc_launch.compose_quick_ignition("[ap:ROOT01]", "[ap:JOB001]", False, 1, False, None, None),
+                         bare)
+
 
 @pytest.mark.parametrize("brief", [None, "[ap:BRIEF1]"])
 @pytest.mark.parametrize("maps", [[], ["[ap:K8FSEV]", "[ap:MAP002]"]])

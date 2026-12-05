@@ -215,15 +215,19 @@ def compose_ignition(program: str, resume: bool, n: int, human_present: bool, br
 #   role=compose_quick_ignition,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The ignition for a QUICK PROGRAM root (policy.profile quick): names QUICK PROGRAM [ap:XUWU84] instead of INIT, the root AND the job, so the Conductor reads all three in one parallel batch.,
+#   comment=The ignition for a QUICK PROGRAM root (policy.profile quick): names QUICK PROGRAM [ap:XUWU84] instead of INIT, the root AND the job, so the Conductor reads all three in one parallel batch; ends with the model family/harness stamp when the model and level are known, as the INIT ignition does, so a quick DeepSeek or Grok Conductor reaches its block.,
 # ]
-def compose_quick_ignition(program: str, job: str | None, resume: bool, n: int, human_present: bool) -> str:
+def compose_quick_ignition(program: str, job: str | None, resume: bool, n: int, human_present: bool,
+                           model: str | None = None, variant: str | None = None) -> str:
     """A quick program's Conductor follows QUICK PROGRAM, not INIT. The ignition names the page, the root and the job,
-    so the Conductor's whole load is one parallel batch of three reads."""
+    so the Conductor's whole load is one parallel batch of three reads. The model stamp is the same sentence the INIT
+    ignition ends with (`_ignition_stamp`): QUICK PROGRAM's *Your model* section routes a DeepSeek or Grok Conductor
+    to its block from it, and a launch without a model keeps today's exact bytes."""
     verb = "Resuming quick program at" if resume else "Quick program at"
     job_part = (f"; its job is {job}. Read all three in full, in one parallel batch" if job else "")
     return (f"You are the CONDUCTOR. Read {QUICK_PAGE} and follow it. {verb} {program}{job_part}. "
-            f"Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
+            f"Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}."
+            + _ignition_stamp(model, variant))
 
 
 # ----------------------------------------------------------------------------- the Claude Conductor (U2a)
@@ -905,7 +909,8 @@ async def run(args: argparse.Namespace) -> int:
         if qp:
             if briefs:
                 print(f"⚠️  a quick program's Conductor follows {QUICK_PAGE} and reads no brief: --brief {briefs} is not sent")
-            ignition = compose_quick_ignition(program, quick_job, args.resume, n, args.human_present)
+            ignition = compose_quick_ignition(program, quick_job, args.resume, n, args.human_present,
+                                              args.model, args.variant)
         else:
             # Self-resume has already filled args.model / args.variant from the predecessor row
             # (model_from_binding) or the Claude host record; a normal launch already has --model / --variant.
