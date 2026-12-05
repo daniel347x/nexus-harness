@@ -19,22 +19,22 @@ TIME_LIMIT = ('Failed to authenticate: this login reached its time limit and can
 
 @pytest.mark.parametrize('event,category,handler', [
     ({'subtype':'success','is_error':False,'permission_denials':[{'tool':'Write'}]}, 'turn_receipt','retain'),
-    ({'subtype':'success','is_error':True,'result':'Not logged in · Please run /login'}, 'auth','alert_no_retry'),
+    ({'subtype':'success','is_error':True,'api_error_status':401,'result':'Not logged in · Please run /login'}, 'auth','alert_no_retry'),
     ({'subtype':'success','is_error':True,'result':TIME_LIMIT}, 'login_expiry','alert_no_retry'),
     ({'subtype':'error_during_execution','errors':[TIME_LIMIT]}, 'login_expiry','alert_no_retry'),
-    ({'subtype':'error_during_execution','errors':['OAuth access token expired']}, 'auth','alert_no_retry'),
+    ({'subtype':'success','is_error':True,'api_error_type':'authentication_error','result':'OAuth access token expired'}, 'auth','alert_no_retry'),
     ({'subtype':'success','is_error':False,'result':TIME_LIMIT}, 'turn_receipt','retain'),
-    ({'is_error':True,'result':'API Error: Request rejected (429) · INERT MOCK 429'}, 'capacity_quota','wait_continue_once'),
-    ({'is_error':True,'result':'API Error: 529 INERT MOCK 529'}, 'capacity_quota','wait_continue_once'),
-    ({'is_error':True,'result':"You've hit your session limit · resets 8am"}, 'capacity_quota','wait_continue_once'),
-    ({'is_error':True,'result':'Usage credits required for 1M context'}, 'financial_entitlement','alert_no_retry'),
-    ({'is_error':True,'result':'Credit balance too low'}, 'financial_entitlement','alert_no_retry'),
-    ({'is_error':True,'result':'API Error: 500 INERT MOCK 500'}, 'native_api','escalate'),
-    ({'is_error':True,'result':'Request timed out'}, 'native_api','escalate'),
-    ({'is_error':True,'result':'API Error: The response stream was malformed. The response above may be incomplete.'}, 'native_api','escalate'),
+    ({'is_error':True,'api_error_status':429,'result':'API Error: Request rejected (429) · INERT MOCK 429'}, 'capacity_quota','wait_continue_once'),
+    ({'is_error':True,'api_error_status':529,'result':'API Error: 529 INERT MOCK 529'}, 'capacity_quota','wait_continue_once'),
+    ({'is_error':True,'api_error':'usage_limit_reached','result':"You've hit your session limit · resets 8am"}, 'capacity_quota','wait_continue_once'),
+    ({'is_error':True,'api_error':'long_context_credits_required','result':'Usage credits required for 1M context'}, 'financial_entitlement','alert_no_retry'),
+    ({'is_error':True,'api_error_status':402,'result':'Credit balance too low'}, 'financial_entitlement','alert_no_retry'),
+    ({'is_error':True,'api_error_status':500,'result':'API Error: 500 INERT MOCK 500'}, 'native_api','escalate'),
+    ({'is_error':True,'api_error':'no_response','result':'Request timed out'}, 'native_api','escalate'),
+    ({'is_error':True,'result':'API Error: The response stream was malformed. The response above may be incomplete.'}, 'unknown','escalate'),
     ({'subtype':'error_max_turns','errors':['Reached maximum number of turns (1)']}, 'turn_limit','continuation_needed'),
     ({'subtype':'error_max_budget_usd','errors':['budget exceeded']}, 'budget','configuration_needed'),
-    ({'is_error':True,'result':'Prompt is too long'}, 'context','continuation_needed'),
+    ({'is_error':True,'terminal_reason':'prompt_too_long','result':'Prompt is too long'}, 'context','continuation_needed'),
     ({'is_error':True,'result':"error: unknown option '--not-a-valid-headless-flag'"}, 'invalid_config','configuration_needed'),
     ({'is_error':True,'result':'fixture unknown failure'}, 'unknown','escalate'),
 ])
@@ -96,7 +96,7 @@ def test_capacity_only_after_terminal_and_one_journaled_continue(tmp_path):
             assert session.store.path(session.sid,1,'stdin').read_bytes() == before
             assert not host.store.records('recoveries')
             event = {'type':'result','uuid':'capacity-result','subtype':'success','is_error':True,
-                'result':'API Error: 529 INERT MOCK','user_message_uuid':mid,'retry_after_seconds':2,'result_index':0}
+                'api_error_status':529,'result':'API Error: 529 INERT MOCK','user_message_uuid':mid,'retry_after_seconds':2,'result_index':0}
             frame(session,event)
             action = host.store.records('recoveries')[0]
             assert action['status']=='scheduled' and action['due_at']==clock[0]+2
@@ -136,7 +136,7 @@ def test_a_manager_is_never_continued_automatically(tmp_path):
             mid = await held(session)
             before = session.store.path(session.sid,1,'stdin').read_bytes()
             frame(session, {'type':'result','uuid':'capacity-result','subtype':'success','is_error':True,
-                'result':'API Error: 529 INERT MOCK','user_message_uuid':mid,'retry_after_seconds':2,'result_index':0})
+                'api_error_status':529,'result':'API Error: 529 INERT MOCK','user_message_uuid':mid,'retry_after_seconds':2,'result_index':0})
             assert not host.store.records('recoveries')
             withheld = [i for i in host.store.records('incidents', session.sid)
                         if i.get('category') == 'recovery_withheld']
@@ -294,7 +294,7 @@ def test_auth_error_never_respawns_or_automatically_continues(tmp_path):
         try:
             mid=await held(session)
             frame(session,{'type':'result','uuid':'auth','subtype':'success','is_error':True,
-                'result':'Not logged in · Please run /login','user_message_uuid':mid})
+                'api_error_status':401,'result':'Not logged in · Please run /login','user_message_uuid':mid})
             before=host.store.path(session.sid,1,'stdin').read_bytes()
             clock[0]+=30*86400
             for _ in range(4): await host.supervisor.tick()
@@ -352,7 +352,7 @@ def test_failed_recovery_blocks_not_another_retry_or_respawn(tmp_path):
         host,session,clock=await setup(tmp_path,launch_builder=failed_builder)
         try:
             mid=await held(session)
-            frame(session,{'type':'result','uuid':'capacity','is_error':True,'result':'API Error: 429 fixture',
+            frame(session,{'type':'result','uuid':'capacity','is_error':True,'api_error_status':429,'result':'API Error: 429 fixture',
                 'user_message_uuid':mid,'retry_after_seconds':0})
             await host.supervisor.tick()
             await until(lambda:host.store.records('recoveries')[0]['status']=='blocked')
@@ -378,7 +378,7 @@ def test_restart_claimed_action_never_resends(tmp_path):
         host,session,clock=await setup(tmp_path)
         sid,root=session.sid,host.root
         mid=await held(session)
-        frame(session,{'type':'result','uuid':'capacity','is_error':True,'result':'API Error: 429 fixture',
+        frame(session,{'type':'result','uuid':'capacity','is_error':True,'api_error_status':429,'result':'API Error: 429 fixture',
             'user_message_uuid':mid,'retry_after_seconds':0})
         action=host.store.records('recoveries')[0]
         action['status']='claimed'
@@ -444,7 +444,7 @@ def test_explicit_cancel_of_scheduled_recovery_has_no_input_effect(tmp_path):
         try:
             mid=await held(session)
             frame(session,{'type':'rate_limit_event','rate_limit_info':{'status':'rejected','resetsAt':clock[0]+3600}})
-            frame(session,{'type':'result','uuid':'quota','is_error':True,'result':'API Error: 429 fixture',
+            frame(session,{'type':'result','uuid':'quota','is_error':True,'api_error_status':429,'result':'API Error: 429 fixture',
                 'user_message_uuid':mid})
             action=host.store.records('recoveries')[0]
             assert action['due_at']==clock[0]+3600 and action['delay_basis']=='resetsAt'

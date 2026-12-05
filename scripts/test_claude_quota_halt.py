@@ -157,7 +157,7 @@ def test_terminal_lockout_error_halts_instead_of_scheduling_a_continue(tmp_path)
             mid = await held(session)
             frame(session, {"type": "rate_limit_event", "rate_limit_info": REAL})
             frame(session, {"type": "result", "uuid": "lockout-result", "subtype": "success", "is_error": True,
-                            "result": "You've hit your session limit · resets 2:50pm", "user_message_uuid": mid,
+                            "api_error_status": 429, "result": "You've hit your session limit · resets 2:50pm", "user_message_uuid": mid,
                             "result_index": 0})
             assert not host.store.records("recoveries")       # an ordinary capacity error would schedule one here
             assert session.record["quota_halt"]["status"] == "halted"
@@ -178,7 +178,7 @@ def test_halt_cancels_a_scheduled_recovery(tmp_path):
         try:
             mid = await held(session)
             frame(session, {"type": "result", "uuid": "capacity", "subtype": "success", "is_error": True,
-                            "result": "API Error: 529 INERT MOCK", "user_message_uuid": mid, "result_index": 0})
+                            "api_error_status": 529, "result": "API Error: 529 INERT MOCK", "user_message_uuid": mid, "result_index": 0})
             [recovery] = host.store.records("recoveries")
             assert recovery["status"] == "scheduled"
             # A wake-up turn (no Send) runs into the lockout while that continue is still scheduled.

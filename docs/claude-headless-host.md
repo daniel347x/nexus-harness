@@ -653,19 +653,34 @@ Only a failure no session explains (the recovery journal unreadable) sets health
 the guarded restart reports it, never refuses on it. A collection that fails on storage marks only its
 own session; any other collection failure is its supervision attention.
 
-Registry (`supervision.classify_result`), applied only to terminal result error envelopes:
+Registry (`supervision.classify_result`), applied only to terminal result error envelopes.
+Native result fields choose the handler. The latest primary assistant's typed error and
+parameters are used only for the same generation and turn ending with `terminal_reason:api_error`;
+child frames, earlier turns, an intervening ordinary assistant or a different explicit result
+API cause cannot supply that evidence.
+Only a rejected rate observation from this turn can supply a missing API cause, never an
+allowed/warning observation or a rejection overriding another typed failure.
 
 | Match | Handler |
 |---|---|
 | authorized interruption + interrupted/aborted/`aborted_*` native reason (2.1.300 ends an interrupted retry with `aborted_streaming`) | record; no continue |
 | native sign-in time limit, or terminal auth plus matching native grant clearance | retain typed expiry; only an exact bound failure can hand off |
-| not-logged-in/auth/401/OAuth | alert Dan; no auth changes/respawn |
-| entitlement/credits/billing/402/403/spend | alert Dan; no purchase/overage/fallback |
-| context/prompt too long; max turns; budget; invalid config/flag | continuation/configuration needed; escalate, never auto-compact |
-| exhausted 429/529/overload/quota/session limit | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
-| observed 500/timeout/malformed response, or unknown terminal error | durable escalation |
+| `api_error_status:401`, `api_error_type:authentication_error`, or primary assistant `error:authentication_failed/oauth_org_not_allowed` | alert Dan; no auth changes/respawn |
+| typed billing error, status 402/403, or `api_error:model_requires_usage_credits/long_context_credits_required` | alert Dan; no purchase/overage/fallback |
+| `terminal_reason:blocking_limit/prompt_too_long/rapid_refill_breaker`, typed context API kind or context-window stop/cut | continuation needed; escalate, never auto-compact |
+| `subtype:error_max_turns` / `terminal_reason:max_turns`; `subtype:error_max_budget_usd` / `terminal_reason:budget_exhausted` | continuation / configuration needed |
+| known configuration `startup_failure_reason`, including `config_file_invalid` | configuration needed |
+| status 429/529, typed rate-limit/overload error, `api_error:usage_limit_reached`, or this turn's rejected rate observation with no other typed API cause | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
+| typed native API/transport error, or an unrecognised terminal failure | durable escalation |
 
-Both `result` text and `errors[]` matter; `subtype:success` may have `is_error:true`. Denials/tool errors
+`subtype:success` may have `is_error:true`; a nonempty `errors[]` also denotes an error.
+General `result` / `errors[]` wording never chooses a handler. Two existing wording rows
+remain because CLI 2.1.332 has no complete stream discriminant: the exact native sign-in
+time-limit sentence (ordinary authentication failure does not distinguish expiry), and
+the legacy invalid-config/unknown-option match (unknown options can exit on stderr without
+a typed result). The configuration fallback runs only when native fields did not decide.
+These are unresolved schema gaps, not new regexes, retries or refusals.
+Denials/tool errors
 remain beside results, never algorithmic task failure (negative tests may expect them).
 `origin.kind:task-notification` synthetic results are separate; first main result is not background
 settlement. Every result has `task_acceptance:unjudged`.
