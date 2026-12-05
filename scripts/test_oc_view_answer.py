@@ -1145,3 +1145,60 @@ def test_answerer_start_opts_out_of_socket_result_instructions(tmp_path, monkeyp
     assert result["status"] == "ready" and result["text"] == "The answer.\n"
     assert boom.seat.starts[0]["socket_result"] is False
     assert "**Never** write in Workflowy (no `## Result`" in boom.seat.starts[0]["attachment"]
+
+
+def test_neon_agent_window_uses_native_planning_reference():
+    window = answering.agent_window("quick-neon-xhigh")
+    assert window == 498_303
+    assert answering.seat_target(window, tool_numbers("medium")["ceiling"]) == pytest.approx(375_000 / 498_303)
+    assert answering.seat_target(window, tool_numbers("large")["ceiling"]) == 1.0
+
+
+def test_antigravity_conversation_and_provenance_never_hit_opencode(monkeypatch):
+    monkeypatch.setattr(answering.common, "oc_messages", lambda sid: pytest.fail("agy- must not hit OpenCode messages"))
+    monkeypatch.setattr(answering.common, "oc_session", lambda sid: pytest.fail("agy- must not hit OpenCode session"))
+    with pytest.raises(answering.AnswerError, match=r"^unavailable$"):
+        answering.read_conversation("agy-11111111-1111-4111-8111-111111111111")
+    import oc_agy
+    monkeypatch.setattr(oc_agy, "connect", lambda wait=False: object())
+    monkeypatch.setattr(oc_agy, "state", lambda host, sid: {"context": {"reported_window": 1_048_576}})
+    assert answering.seat_provenance("agy-11111111-1111-4111-8111-111111111111", "antigravity/gemini-4-neon") == (
+        None, 1_048_576)
+
+
+def test_answerer_line_labels_backend_from_typed_fact_and_formats_agy_unavailable():
+    neon = {"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon", "effort": "xhigh",
+            "backend": "antigravity", "seconds": 95, "usageUnavailable": "unavailable"}
+    assert answering.answerer_line(neon) == (
+        "🧰 Answer · antigravity/gemini-4-neon:xhigh (quick-neon-xhigh) on Antigravity · 2 min · "
+        "native usage unavailable")
+    # Typed backend fact wins over model prefix.
+    typed_claude = {"agent": "custom", "model": "custom/model", "effort": "xhigh", "backend": "claude",
+                    "toolCalls": 0, "asks": 0, "seconds": 30,
+                    "usage": {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}}
+    assert " on Max · " in answering.answerer_line(typed_claude)
+    typed_oc = {**typed_claude, "model": "claude-named-on-opencode", "backend": "opencode"}
+    assert " on OpenCode · " in answering.answerer_line(typed_oc)
+
+
+def test_pre_recorded_quota_refusal_row_steps_answerer_to_neon_rung_with_provenance(tmp_path, monkeypatch):
+    real_read = answering.read_conversation
+    refused = {"rung": 0, "agent": "quick-opus55-xhigh", "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh",
+               "session": None, "socket": None, "startedAt": None,
+               "end": {"phase": "attention", "category": "quota"}, "deliverable": None, "nudged": False,
+               "failed": True, "deliverableError": "the Max quota is exhausted",
+               "reasons": ["the Max quota is exhausted"]}
+    run = run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh", "quick-neon-xhigh"]},
+                     seats={"answerer": [refused]})
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(), Plan(answer="Answered by Neon.\n", sid="agy-22222222-2222-4222-8222-222222222222")], run=run)
+    monkeypatch.setattr(answering, "read_conversation", real_read)
+    import oc_agy
+    monkeypatch.setattr(oc_agy, "connect", lambda wait=False: object())
+    monkeypatch.setattr(oc_agy, "state", lambda host, sid: {"context": {"reported_window": 1_048_576}})
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "Answered by Neon.\n"
+    assert [s["agent"] for s in boom.seat.starts] == ["quick-neon-xhigh"]
+    line = answering.answerer_line(result["answerer"])
+    assert "antigravity/gemini-4-neon:xhigh (quick-neon-xhigh) on Antigravity" in line
+    assert "native usage unavailable · after quick-opus55-xhigh ended attention (quota): the Max quota is exhausted" in line

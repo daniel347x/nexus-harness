@@ -2622,3 +2622,29 @@ def test_tool_mode_s_ceiling_never_drops_a_decision_and_the_sealed_writer_s_drop
                                                    "kind": "ap"}]}
     dropped = R._drop_oldest(rendered, 500, direct=False, tools=True, created={"u1": 1, "u2": 2}, keep={"u1"})
     assert [row["locator"] for row in dropped] == ["[ap:B]"]
+
+
+def test_claude_answerer_quota_refusal_steps_down_to_neon_backup_rung(tools_env, monkeypatch):
+    """When posture has not yet walled Claude so Opus is rung 0 and Neon is rung 1, a Max quota refusal records
+    the refused Claude rung and steps down to Neon instead of failing with quotaRefused."""
+    import oc_seat_posture as posture
+    monkeypatch.setattr(posture, "disabled", lambda: False)
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"claude": "hot", "neon": "hot", "grok": "wall"}, "now", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({
+        "boom_answerers": {"preferred": ["opus55-xhigh"], "acceptable": ["neon-xhigh"], "last_resort": ["sol61-xhigh"]},
+        "boom_gatherers": {"preferred": ["grok47sub-xhigh"], "acceptable": ["glm54sub-max"]}}, posture.LADDERS_PAGE))
+    cache = tools_env.cache
+    observed = tool_observe(cache)
+    run = cache.load_run(observed["update"]["runId"])
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run, quota=lambda: ("the Max quota is exhausted; no summary sent", "🔋 Max quota: 100%"))
+    assert result["state"] == "ready", result.get("error")
+    assert not result.get("quotaRefused")
+    assert "stepped down to quick-neon-xhigh" in (result.get("quota") or "")
+    answer_run = build.answer_runs[0]
+    assert answer_run["seatChoices"]["answerer"] == ["quick-opus55-xhigh", "quick-neon-xhigh"]
+    refused_row = answer_run["seats"]["answerer"][0]
+    assert refused_row["rung"] == 0 and refused_row["agent"] == "quick-opus55-xhigh"
+    assert refused_row["failed"] is True
+    assert refused_row["end"] == {"phase": "attention", "category": "quota"}
+    assert refused_row["reasons"] == ["the Max quota is exhausted; no summary sent"]
