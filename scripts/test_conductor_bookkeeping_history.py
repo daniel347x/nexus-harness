@@ -1112,7 +1112,13 @@ def test_mixed_implementation_dispatch_stays_activity():
     assert {"[ap:PF9S5H]", "[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]", "[ap:593XI7]",
             "[ap:49YDWV]", "[ap:9LOMET]"} <= covered
     assert not covered & {"[ap:CI97G5]", "[ap:3UWHGC]"}
-    assert [i["ap"] for i in got["frontier"][0]["leaves"]] == ["[ap:034D3A]", "[ap:HTAWA2]"]
+    # [ap:HTAWA2] is the RESULT recipe's canonical in-flight socket
+    # (`⚖️ DISPATCHED · RESULT · …`), so it is dispatched work, not a frontier
+    # leaf — an in-flight socket is neither a skipped row nor a leaf (C4-1 of
+    # [ap:4KJOJA]; WorkOrder [ap:LWFDUA] WO-2; Conductor answer of 2026-12-05,
+    # receipt d0da8a93). It still counts as dispatched work for the checks:
+    assert [i["ap"] for i in got["frontier"][0]["leaves"]] == ["[ap:034D3A]"]
+    assert t.row_in_flight(t.resolve("[ap:HTAWA2]")) and not t.result(t.resolve("[ap:HTAWA2]"))
 
     # Strict controls: the passes above cannot come from ignoring coverage or
     # acceptance errors. A span that omits a mixed row still skips activity;
@@ -3084,3 +3090,258 @@ def test_sealed_leading_edge_absorption_cycle_still_refuses():
     assert any(d["code"] == "history_invalid"
                and d["message"] == "A consolidation absorption cycle exists."
                for d in got["diagnostics"]), got["diagnostics"]
+
+
+# ---------------------------------------------------------------------------
+# Chain 4 round 1, Leg 1 · one row kind × status (C4-1 of [ap:4KJOJA]; WorkOrder
+# [ap:LWFDUA] WO-2 and WO-5, with Ledger U1-A4-F7 and U1-C3-R2-H1). Everything in
+# this block probes the shared status predicate and its consumers; the census
+# table pins every canonical title head the four real snapshots carry. The WO-2
+# and WO-5 probes were copied from general audit 4's probe files (u1-findings-4,
+# u1-adjudication-4) as maintained tests; the H1 shapes are probes_r2's Q2i/Q2j.
+# ---------------------------------------------------------------------------
+
+
+def socket_note(**dispatch):
+    """A note that is still only its dispatch — the block `oc.sh step` writes
+    into a fresh socket (kind, covers and sources inside it)."""
+    return block({"dispatch": dispatch})
+
+
+def probe_derive(nodes, scope="[ap:OWN]", **assignment):
+    B = engine()
+    return B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                           {"scope": scope, **assignment}, {})
+
+
+# Every distinct canonical ⚖️ title head (kind × status prefix) found in the four real
+# step programs' snapshots (6MU3WV, FEJ9TL, F5V4YD, KAGHVA — the reconnaissance census
+# [ap:5NEYEF] §4 and this leg's census run), plus the recipes' other canonical in-flight
+# forms, plus the corpus's non-canonical heads — every shape in the corpus classified on
+# purpose. Leg 2 extends this table for exits and authoring.
+CENSUS_STATUS_ROWS = [
+    # (title, expected kind, expected status, source)
+    ("⚖️ DECISION · whole program accepted · Desk-190 acting as the Manager · no automatic seal",
+     "DECISION", None, "F5V4YD real title"),
+    ("📦 ⚖️ DECISION · enable U18 running PREFIX cadence · three RESULT legs now need one current account",
+     "DECISION", None, "6MU3WV archived title: 📦 mark, RESULT only in the interior"),
+    ("⚖️ RESULT · Desk card explanations · B1 report leads · Leg 1 · continues · @3acd9161 (base aaa05f95) · contract [ap:IXMNL0]",
+     "RESULT", None, "F5V4YD real title"),
+    ("⚖️ CONSOLIDATION · accepted · PREFIX through B1 report leads · covers Desk card explanations (design, promotion, B1)",
+     "CONSOLIDATION", None, "F5V4YD real title"),
+    ("⚖️ GO · R1 @eabe47f0 · focused r1 · VERIFICATION",
+     "GO", None, "canonical focused-GO verdict title"),
+    ("⚖️ AMEND · fidelity · U6 FINAL @rev 1",
+     "AMEND", None, "canonical fidelity-AMEND verdict title"),
+    ("⚖️ DISPATCHED · RESULT · stage 0 · contract [ap:SPEC] · a model",
+     "RESULT", "DISPATCHED", "6MU3WV: the corpus's one in-flight socket"),
+    ("⚖️ PARTIAL · RESULT · interrupted leg",
+     "RESULT", "PARTIAL", "RESULT recipe's interrupted form"),
+    ("⚖️ DRAFT · RESULT · held leg",
+     "RESULT", "DRAFT", "the third canonical status prefix"),
+    ("⚖️ DISPATCHED · CONSOLIDATION · PREFIX · covers U1 through Leg 1 · a model",
+     "CONSOLIDATION", "DISPATCHED", "CONSOLIDATION §3 socket; audit 4 A3"),
+    ("⚖️ PARTIAL · CONSOLIDATION · FINAL · rev 2",
+     "CONSOLIDATION", "PARTIAL", "an interrupted consolidation"),
+    ("⚖️ Adjudication · U60 · S1",
+     None, None, "6MU3WV ×14: no canonical kind word — unplaced by the head"),
+    ("🗣️ For the human · ⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:LUMDJS] · conductor",
+     None, None, "human copy: letters before ⚖️ — never an anchored head"),
+]
+
+
+@pytest.mark.parametrize("title, kind, status", [(t, k, s) for t, k, s, _src in CENSUS_STATUS_ROWS],
+                         ids=[src for *_x, src in CENSUS_STATUS_ROWS])
+def test_census_table_status_axis(title, kind, status):
+    # The census guard (C4-1 acceptance): every canonical title head in the corpus,
+    # and the recipes' in-flight forms, classified on purpose by the one status
+    # predicate — a title head the predicate cannot place is named here, not matched
+    # somewhere in a title.
+    B = engine()
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": [node("[ap:PROG]", "PROGRAM"),
+                                                   node("[ap:ROW]", title, "[ap:PROG]")]})
+    row = tree.nodes[1]
+    got_kind, got_status = tree.record_row(row)
+    assert (got_kind, got_status) == (kind, status), (title, got_kind, got_status)
+    assert tree.result(row) is (got_kind == "RESULT" and got_status is None)
+    assert tree.row_in_flight(row) is (got_kind == "RESULT" and got_status is not None)
+
+
+@pytest.mark.parametrize("title", [
+    "⚖️ DECISION · accept the RESULT from the first leg",
+    "⚖️ DECISION · RESULT classification and next assignment",
+])
+def test_a_decision_that_mentions_result_is_not_a_leaf(title):
+    # WO-2 (F3): a DECISION is never a RESULT, whatever words its title carries;
+    # an uncovered DECISION at the frontier is neither a leaf nor an input.
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:D1]", title, "[ap:PROG]",
+                  {"artifact": "Decision", "decision": "Continue the existing job.",
+                   "on": "[ap:R1]"}),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:OWN]")
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"]
+
+
+def test_result_in_a_decision_gate_only_does_not_retype_the_decision():
+    # WO-2's gate-only contrast: the word RESULT in a DECISION's typed ruling
+    # never retypes the decision either.
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:D1]", "⚖️ DECISION · continue the existing job", "[ap:PROG]",
+                  {"artifact": "Decision", "decision": "The RESULT needs another leg.",
+                   "on": "[ap:R1]"}),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:OWN]")
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"]
+
+
+def test_a_partial_result_is_not_a_completed_frontier_leaf():
+    # WO-2 (F3): the RESULT recipe's interrupted form is dispatched work, not a
+    # landed row — neither a leaf nor an input.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:INTERRUPTED]", "⚖️ PARTIAL · RESULT · interrupted leg", "[ap:PROG]",
+                  {"artifact": "Result", "status": "PARTIAL"}),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:OWN]")
+    assert "[ap:INTERRUPTED]" not in [i["ap"] for i in got["inputs"]]
+
+
+def test_an_in_flight_canonical_socket_above_a_covered_leg_is_not_skipped():
+    # WO-2 (F3 (i)), the adjudicator's probe: the RESULT recipe's canonical socket
+    # `⚖️ DISPATCHED · RESULT · …` is still in flight when the second leg lands and
+    # its running PREFIX covers that completed leg — not a row the span skips.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             node("[ap:A]", "⚖️ DISPATCHED · RESULT · stage 0 · contract [ap:SPEC] · a model", "[ap:IMPL]"),
+             result("[ap:B]", "[ap:IMPL]"),
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:B]"], running=True),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    got = probe_derive(nodes, "[ap:UNIT]", role="IMPLEMENTER")
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+
+def test_an_in_flight_result_socket_after_an_owed_child_is_still_invalid():
+    # WO-2's control: an in-flight `⚖️ DISPATCHED · RESULT · …` socket after a child
+    # scope whose handoff is owed is still dispatched work — execution has advanced
+    # past the owed handoff.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:CHILD]", "📁 Chain 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:CHILD]"),
+             node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHILD]",
+                  {"artifact": "Decision", "decision": "Exit at the chain bound.",
+                   "target": "[ap:CHILD]"}),
+             node("[ap:SOCKET]", "⚖️ DISPATCHED · RESULT · stage 2 · contract [ap:SPEC] · a model",
+                  "[ap:PROG]"),
+             node("[ap:OWN]", "📁 Unit 2 · the next unit", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:PROG]", role="IMPLEMENTER")
+    assert got["history_status"] == "history_invalid", got
+    assert any("advanced past the owed handoff" in d["message"] for d in got["diagnostics"]), got
+
+
+DISPATCH_SOCKET_NOTE = {
+    "role": "CONSOLIDATOR", "kind": "PREFIX", "form": "SYNTHESIZE",
+    "covers": {"scope": "[ap:UNIT]", "absorbs": [], "rows": ["[ap:R1]"]},
+    "sources": ["[ap:R1]"]}
+
+
+@pytest.mark.parametrize("policy, expect_permitted", [({}, False), ({"running_prefix": "on"}, True)],
+                         ids=["non-running", "running"])
+def test_a_dispatched_prefix_socket_is_a_pending_prefix(policy, expect_permitted):
+    # WO-5 (A3): IABDLR §5 counts a mid-scope PREFIX as pending while it is
+    # DISPATCHED, DRAFT or PARTIAL. CONSOLIDATION §3: the socket is
+    # `⚖️ DISPATCHED · CONSOLIDATION · ‹kind› · covers …`, its note the dispatch
+    # (kind, covers and sources inside it) until the consolidator fills it — the
+    # barrier applies from the moment the socket exists, and a dispatch is never
+    # read as an accepted account.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:PSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX · covers U1 through Leg 1 · a model",
+                  "[ap:IMPL]", None, note=socket_note(**DISPATCH_SOCKET_NOTE))]
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          {"scope": "[ap:UNIT]", "role": "IMPLEMENTER"}, policy)
+    assert got["history_status"] == "pending PREFIX", got
+    assert got["permitted"] is expect_permitted
+
+
+def test_a_second_prefix_consolidator_is_refused_while_the_running_prefix_socket_is_dispatched():
+    # WO-5's control: with the running PREFIX socket still only its dispatch, a
+    # second PREFIX consolidator at that scope is refused.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:PSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX · covers U1 through Leg 1 · a model",
+                  "[ap:IMPL]", None, note=socket_note(**DISPATCH_SOCKET_NOTE))]
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          {"scope": "[ap:UNIT]", "role": "CONSOLIDATOR", "kind": "PREFIX",
+                           "target": {"ap": "[ap:PSOCK2] a new PREFIX socket"}},
+                          {"running_prefix": "on"})
+    assert got["history_status"] == "pending PREFIX", got
+    assert not got["permitted"], got
+
+
+def running_prefix_units(running=True):
+    # probes_r2 Q2d/Q2e/Q2i/Q2j's shape: U1's PREFIX is still a DRAFT checkpoint at
+    # its Implementation dock; a child chain holds its own RESULT.
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UN1]", "Unit U1 · the parser", "[ap:PROG]"),
+            node("[ap:IM1]", "📁 Implementation", "[ap:UN1]"),
+            result("[ap:LEG1]", "[ap:IM1]"),
+            node("[ap:CH3]", "📁 Chain 3", "[ap:IM1]"),
+            result("[ap:CR1]", "[ap:CH3]"),
+            consolidation("[ap:PK1]", "[ap:IM1]", ["[ap:LEG1]"], status="DRAFT", running=running)]
+
+
+def test_a_pending_running_prefix_holds_only_its_own_scopes_next_prefix_and_final():
+    # Ledger U1-C3-R2-H1 (probes_r2 Q2i/Q2j, with the Q2d/Q2e controls): a pending
+    # *running* PREFIX holds only its own scope's next PREFIX and FINAL — a child
+    # chain's own consolidations are permitted, while the checkpoint's own scope
+    # stays held for both.
+    for kind in ("PREFIX", "FINAL"):
+        child = probe_derive(running_prefix_units(), "[ap:CH3]", role="CONSOLIDATOR", kind=kind,
+                             target={"ap": f"[ap:{kind}X] a new socket"})
+        assert child["history_status"] == "pending PREFIX", (kind, child)
+        assert child["permitted"], (kind, child)
+        own = probe_derive(running_prefix_units(), "[ap:UN1]", role="CONSOLIDATOR", kind=kind,
+                           target={"ap": f"[ap:{kind}X] a new socket"})
+        assert own["history_status"] == "pending PREFIX", (kind, own)
+        assert not own["permitted"], (kind, own)
+
+
+def test_a_pending_plain_prefix_still_holds_a_child_scope():
+    # The other half of Ledger U1-C3-R2-H1's exactness: a plain pending PREFIX keeps
+    # its "scope or a child" reach — the child chain's consolidation stays held.
+    got = probe_derive(running_prefix_units(running=False), "[ap:CH3]", role="CONSOLIDATOR",
+                       kind="PREFIX", target={"ap": "[ap:PKX] a new PREFIX socket"})
+    assert got["history_status"] == "pending PREFIX", got
+    assert not got["permitted"], got
+
+
+@pytest.mark.parametrize("next_row", ["audit", "decision"])
+def test_a_dispatch_past_a_pending_nonrunning_prefix_is_invalid(next_row):
+    # Ledger U1-A4-F7: the retrospective pending-PREFIX check counts later audit
+    # docks and dispatching DECISIONs as dispatched work, not only landed RESULT
+    # rows and scopes.
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             consolidation("[ap:PENDING]", "[ap:PROG]", ["[ap:R1]"], status="DRAFT")]
+    if next_row == "audit":
+        nodes.append(node("[ap:AUDIT]", "📁 Build audit", "[ap:PROG]", None,
+                          note=block({"dispatch": {"role": "CLOSURE_AUDITOR",
+                                                   "target": {"ap": "[ap:R1]",
+                                                              "version": "29210edd"}}})))
+    else:
+        nodes.append(node("[ap:DECISION]", "⚖️ DECISION · implementation calibration",
+                          "[ap:PROG]", None, note=block({"dispatch": {
+                              "role": "IMPLEMENTER",
+                              "target": {"ap": "[ap:R1]", "version": "29210edd"}}})))
+    got = probe_derive(nodes, "[ap:PROG]", role="CONSOLIDATOR", kind="PREFIX",
+                       target={"ap": "[ap:PENDING]", "version": "rev 2"})
+    assert got["history_status"] == "history_invalid", got
+    assert not got["permitted"]

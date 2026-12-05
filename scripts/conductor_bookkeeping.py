@@ -55,6 +55,20 @@ FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
 FENCE_INFO_OK = re.compile(r"(?:yaml|yml)?[ \t]*")
 RECORD_INFOS = ("", "yaml", "yml")
 SCOPE_TITLE = re.compile(r"^[^A-Za-z]*(?:Chain|Unit|Wave|Session S\d|Waypoint)\b")
+# One record row's canonical title head, anchored at the title's start (C4-1 of
+# [ap:4KJOJA]; WorkOrder [ap:LWFDUA] WO-2 and WO-5): optional leading decoration and the
+# row's own AP-ID, then the ⚖️ mark, an optional in-flight status prefix, and one kind
+# word — `⚖️ [DISPATCHED · | PARTIAL · | DRAFT · ]KIND · …`. A kind or status word
+# anywhere later in a title is never this predicate's business: `re.search` is what made
+# a DECISION titled with "RESULT" a completed row and an incidental exit word a closure.
+ROW_TITLE_HEAD = re.compile(
+    r"^[^A-Za-z\u2696]*(?:\[ap:[A-Za-z0-9]+\]\s*)?[^A-Za-z\u2696]*"
+    r"\u2696\uFE0F?\s*(?:(DISPATCHED|PARTIAL|DRAFT)\s*·\s*)?"
+    r"(RESULT|DECISION|CONSOLIDATION|GO|AMEND|NO-GO|REVISE|UPHOLD|AGREE|DISAGREE)(?![A-Za-z-])")
+# The status prefixes a socket carries while its worker is still working; a row whose
+# status is one of these is dispatched work, never a landed record (RESULT [ap:XJNC7N];
+# CONSOLIDATION [ap:VL689Q] §3).
+ROW_OPEN_STATUSES = ("DISPATCHED", "PARTIAL", "DRAFT")
 SPEC_ARTIFACT_TITLE = re.compile(r"^[^A-Za-z]*(?:SkyView|UnitSpec|WaveSpec|Instrument|MasterSpec)\b")
 # The audit family a row can belong to: the word `audit` with any qualifier
 # before it — hyphenated (`Lump-B audit`) or several words (`Whole unit audit`)
@@ -1192,7 +1206,17 @@ class _Tree:
                     visit(node)
                 elif re.search(r"📁\s*Working notes|🧾\s*Running account", name) or self.administrative(node):
                     continue
-                elif self.is_scope(node) or audit_shape or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)", name):
+                elif self.is_scope(node) or audit_shape \
+                        or self.title_head(node)[1] in ("RESULT", "CONSOLIDATION"):
+                    # A RESULT or CONSOLIDATION row by its anchored canonical head, so
+                    # a DECISION titled with "RESULT" takes the DECISION branch below
+                    # instead (C4-1, WO-2), and an in-flight socket stays a row: it is
+                    # dispatched work its scope's checks must see. Collection stays
+                    # with the ⚖️ head family — a typed record decides a row's kind
+                    # and status, never whether a node is a record row at all (a
+                    # report dock or a quick-job socket with a stale Result record
+                    # is no ⚖️ row; the real corpus's closed programs must keep
+                    # reading exactly as their consolidators wrote them).
                     out.append(node)
                 elif "⚖️" in name and "DECISION" in name and not self.authoring(node):
                     # A decision's class is its own typed facts (authoring above),
@@ -1209,14 +1233,25 @@ class _Tree:
         Result or Verdict is never a consolidation however its title reads; a
         typed artifact of Consolidation, or a FINAL/PREFIX kind, is one in
         whatever form its writer left it (typed_record's tolerant read); the
-        CONSOLIDATION title decides only where no typed record speaks."""
+        canonical CONSOLIDATION title head — anchored, never a search anywhere
+        in the title — decides only where no typed record speaks, and a socket
+        whose note is still only its dispatch (the `dispatch:` block `oc.sh
+        step` writes, with `kind` and `covers` inside it) is a pending
+        consolidation of the kind its own dispatch names (WO-5, A3): the
+        barrier applies from the moment the socket exists, and a dispatch is
+        never read as an accepted account."""
         record = self.typed_record(node)
         artifact = str(record.get("artifact", "")).upper()
         if artifact in ("DECISION", "RESULT", "VERDICT"):
             return None  # A decision is never a consolidation by its title.
         if artifact == "CONSOLIDATION" or record.get("kind") in ("FINAL", "PREFIX"):
             return record
-        return record if "CONSOLIDATION" in node["title"] else None
+        if self.title_head(node)[1] != "CONSOLIDATION":
+            return None
+        dispatch = self.dispatch(node)
+        if dispatch.get("kind") in ("FINAL", "PREFIX"):
+            return dispatch  # The socket is only its dispatch so far; it names kind and covers.
+        return record
 
     def accepted(self, node):
         gate = self.consolidation(node)
@@ -1363,8 +1398,69 @@ class _Tree:
                 return True
         return False
 
+    # @beacon[
+    #   id=conductor-bookkeeping@record_row,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One predicate gives a row's kind and status: the typed record first (an artifact and its status), then the canonical title head anchored at the title's start — ⚖️, an optional DISPATCHED/PARTIAL/DRAFT prefix, one kind word; a kind or status word anywhere later in a title never counts, so a DECISION is never a RESULT; result, row_in_flight, consolidation, rows and the pending-PREFIX loop all read it.,
+    # ]
+    def record_row(self, node):
+        """A row's kind and status, in one read (C4-1 of [ap:4KJOJA]; WorkOrder
+        [ap:LWFDUA] WO-2 and WO-5). Returns (kind, status): kind is one of the
+        recipes' record kinds — RESULT, DECISION, CONSOLIDATION, GO, AMEND,
+        NO-GO, REVISE, UPHOLD, AGREE, DISAGREE — or None when the title is no
+        canonical record head; status is None when the record is landed, or
+        DISPATCHED, PARTIAL, DRAFT while its socket is in flight. The typed
+        record decides first: a typed Result is a RESULT whatever its title
+        carries, PARTIAL or otherwise in flight while its own status says so; a
+        typed Decision or verdict record is never a RESULT or a consolidation
+        socket by its title. Where no typed record speaks, the anchored title
+        head (ROW_TITLE_HEAD) decides. result, row_in_flight, consolidation,
+        rows and the pending-PREFIX loop all read this predicate."""
+        record = self.typed_record(node)
+        artifact = str(record.get("artifact", "")).upper()
+        status = str(record.get("status", "")).upper()
+        typed_open = status if status in ROW_OPEN_STATUSES else None
+        title_status, title_kind = self.title_head(node)
+        if artifact == "RESULT":
+            return "RESULT", typed_open
+        if artifact == "CONSOLIDATION" or record.get("kind") in ("FINAL", "PREFIX"):
+            return "CONSOLIDATION", typed_open
+        if artifact == "DECISION":
+            return "DECISION", None
+        if artifact == "VERDICT":
+            if title_kind in ("RESULT", "CONSOLIDATION"):
+                return None, None  # A verdict record is neither, whatever its title says.
+            return title_kind, None
+        return title_kind, title_status
+
+    def title_head(self, node):
+        """The canonical ⚖️ title head, anchored at the title's start: after its
+        leading decoration and its own AP-ID, the ⚖️ mark, an optional
+        DISPATCHED/PARTIAL/DRAFT prefix, and one kind word. (status, kind);
+        (None, None) when the title is no canonical record head — a kind or
+        status word anywhere later in a title is never read (C4-1)."""
+        match = ROW_TITLE_HEAD.match(node["title"])
+        return (match.group(1), match.group(2)) if match else (None, None)
+
+    def row_in_flight(self, node):
+        """A RESULT row still only dispatched or partial — a socket in flight
+        (RESULT [ap:XJNC7N] names the canonical `⚖️ DISPATCHED · RESULT · …`
+        and interrupted `⚖️ PARTIAL · RESULT · …` forms). Dispatched work:
+        never a completed RESULT row, never a leaf, and never a row a covers
+        span can skip; it still counts for the owed and advanced-past checks
+        (WO-2)."""
+        kind, status = self.record_row(node)
+        return kind == "RESULT" and status is not None
+
     def result(self, node):
-        return bool(re.search(r"⚖️.*RESULT", node["title"]))
+        """A completed RESULT: a landed Result — its typed record says Result
+        and is not PARTIAL or otherwise in flight, or, with no typed record,
+        its title is an anchored `⚖️ RESULT · …` head with no status prefix.
+        A DECISION is never a RESULT, whatever words its title carries; an
+        in-flight socket is dispatched work, not a landed row (WO-2, F3)."""
+        kind, status = self.record_row(node)
+        return kind == "RESULT" and status is None
 
     def leaf(self, node):
         details = node.get("report_details") or any(not re.search(r"PARTIAL|DISPATCHED|Working history", c["title"])
@@ -1522,6 +1618,11 @@ class _History:
         activity = [n for n in rows if not self.t.consolidation(n) and
                     not any(self.t.lineage(n, c) for c in all_consolidations)]
         activity_ids = [n["id"] for n in activity]
+        # A socket still in flight is dispatched work, not a landed row: a span can
+        # neither skip it nor be read against it (WO-2). It stays in activity for the
+        # whole-scope, chronology, closure and accepted-FINAL checks, which judge
+        # dispatched work exactly as before.
+        landed_ids = [n["id"] for n in activity if not self.t.row_in_flight(n)]
         try:
             direct = [self.t.resolve(h)["id"] for h in gate.get("covers", {}).get("rows", [])]
             positions = [activity_ids.index(identifier) for identifier in direct if identifier in activity_ids]
@@ -1529,8 +1630,8 @@ class _History:
                 self.invalid(scope, "covers.rows does not preserve activity chronology.")
         except BookkeepingError as error:
             self.invalid(scope, str(error))
-        named = [i for i, identifier in enumerate(activity_ids) if identifier in covered]
-        if named and not set(activity_ids[:max(named) + 1]).issubset(covered):
+        named = [i for i, identifier in enumerate(landed_ids) if identifier in covered]
+        if named and not set(landed_ids[:max(named) + 1]).issubset(covered):
             self.invalid(scope, "The covers span skips an activity row.")
         if covered - set(activity_ids) - {c["id"] for c in all_consolidations}:
             self.invalid(scope, "The covers span names a non-activity row or a row outside its scope.")
@@ -1660,8 +1761,20 @@ class _History:
                 running = (self.t.consolidation(c) or {}).get("running_prefix") is True or self.policy.get("running_prefix") == "on"
                 self.barriers.append(("pending PREFIX", scope, c, running))
                 later = rows[rows.index(c) + 1:]
+                # What counts as execution advanced past a pending PREFIX: a landed
+                # RESULT row or an in-flight RESULT socket (dispatched work, WO-2), or a
+                # child scope — and, for a pending NON-running PREFIX only (Ledger
+                # U1-A4-F7), an audit dock or a dispatching DECISION (a DECISION row
+                # carrying a dispatch block). A pending running PREFIX holds only its
+                # own scope's next PREFIX and FINAL, so a later landed leg under the
+                # running policy is not an advance; the checkpoint's own review lineage
+                # (its acceptance and account-revision decisions) never counts either.
                 illegal = [n for n in later if not self.t.lineage(n, c) and (
-                    (not running and (self.t.result(n) or self.t.is_scope(n))) or
+                    (not running and (self.t.result(n) or self.t.row_in_flight(n)
+                                      or self.t.is_scope(n)
+                                      or self.t.audit_row(n)
+                                      or self.t.record_row(n)[0] == "DECISION"
+                                      and self.t.dispatch(n))) or
                     (running and (self.t.consolidation(n) or {}).get("kind") in ("PREFIX", "FINAL")))]
                 if illegal:
                     self.invalid(scope, "Execution advanced past a pending PREFIX.")
@@ -1677,7 +1790,8 @@ class _History:
                     leaves += self.reads(child_final, row)
                 elif any(self.exit_witness(n, row) for n in self.t.rows(row)):
                     later = rows[rows.index(row) + 1:]
-                    if any(self.t.result(n) or self.t.is_scope(n) and self.t.rows(n) or
+                    if any(self.t.result(n) or self.t.row_in_flight(n) or
+                           self.t.is_scope(n) and self.t.rows(n) or
                            self.t.audit_row(n) for n in later):
                         self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
                 # An open active child is read by placement, never exported as an invented handoff.
@@ -1703,7 +1817,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket that is only its dispatch pending of the kind its dispatch names; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1776,7 +1890,13 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     permitted = not invalid
     role = assignment.get("role")
     for kind, scope, checkpoint, running in history.barriers:
-        in_scope = t.below(path[-1], scope)
+        # A plain pending PREFIX holds its own scope and its children ([ap:IABDLR]
+        # §5). A pending RUNNING PREFIX holds only its own scope's next PREFIX and
+        # FINAL (UnitSpec §6.5; Ledger U1-C3-R2-H1): its in_scope is the checkpoint's
+        # own scope alone, never a child scope's consolidation and never a later
+        # sibling — the child reach belongs to the plain pending PREFIX and to the
+        # owed barrier alone.
+        in_scope = (path[-1]["id"] == scope["id"]) if running else t.below(path[-1], scope)
         if kind == "owed":
             # §5's owed barrier also reaches a planned dispatch at the owed
             # scope's own unit — the unit's next whole-unit or closure audit,
