@@ -95,7 +95,11 @@ def answer_launch(agent: str) -> dict:
 
 
 def agent_window(agent: str) -> int | None:
-    """The known window from the context profile or OpenCode catalog, if either supplies it."""
+    """The known window from a native quick alias's planning reference, the context profile, or OpenCode catalog."""
+    native = oc_backend.native_quick_worker(agent)
+    if native:
+        ref = (native.get("context_reference") or {}).get("planning_reference")
+        return int(ref) if isinstance(ref, int) and ref > 0 else None
     provider, _, model_id = research.research_launch(agent)["model"].partition("#")[0].partition("/")
     profile = common.context_profile(model_id)
     if profile.get("window"):
@@ -480,7 +484,10 @@ def _seconds(messages, mid, fallback: float) -> float:
 
 def read_conversation(sid: str) -> list[dict]:
     """The seat's whole conversation, oldest first: a Claude transcript (oc_claude_view.messages: one reply per
-    provider message id, tool results inside their calls, task notifications synthetic) or an OpenCode history."""
+    provider message id, tool results inside their calls, task notifications synthetic) or an OpenCode history.
+    Antigravity executions have no OpenCode/Claude message log; raise a short typed unavailable error."""
+    if oc_backend.is_agy_handle(sid):
+        raise AnswerError("unavailable")
     if oc_backend.is_claude_handle(sid):
         import oc_claude_view
         return oc_claude_view.messages(sid)
@@ -488,8 +495,13 @@ def read_conversation(sid: str) -> list[dict]:
 
 
 def seat_provenance(sid: str, model: str) -> tuple[str | None, int | None]:
-    """Best effort: the seat's login and, for Claude, the window reported by the native host for its model."""
+    """Best effort: the seat's login and, for Claude or Antigravity, the window reported by the native host."""
     try:
+        if oc_backend.is_agy_handle(sid):
+            import oc_agy
+            record = oc_agy.state(oc_agy.connect(wait=False), sid) or {}
+            window = (record.get("context") or {}).get("reported_window") or record.get("reported_window")
+            return None, int(window) if isinstance(window, int) and window > 0 else None
         if oc_backend.is_claude_handle(sid):
             record = oc_backend.connect(require_seats=False, wait=False).call("state", execution_id=sid, wait=False) or {}
             account = oc_backend._frame_account(record) or {}
@@ -517,7 +529,8 @@ def answerer_line(answerer) -> str:
     info = answerer if isinstance(answerer, dict) else {}
     model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
     pinned = f"{model}:{effort}" if model and effort else str(model or agent or "?")
-    where = "on Max" if str(model or "").startswith("claude-") else "on OpenCode"
+    backend = info.get("backend") or (seat.seat_backend(agent, None) if agent else None)
+    where = {"claude": "on Max", "antigravity": "on Antigravity"}.get(backend, "on OpenCode")
     usage = info.get("usage") or {}
     read = sum(usage.get(key) or 0 for key in ("input", "cacheRead", "cacheWrite"))
     calls, asks = info.get("toolCalls") or 0, info.get("asks") or 0
@@ -534,8 +547,10 @@ def answerer_line(answerer) -> str:
             f"{_minutes(info.get('seconds'))} · context in use: {context} · "
              f"total input: {_count(read)} tokens summed over {span} · {_count(usage.get('output') or 0)} out")
     if info.get("usageUnavailable"):
+        reason = info["usageUnavailable"]
+        detail = "native usage unavailable" if reason == "unavailable" else f"native usage unavailable: {reason}"
         line = (f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
-                f"{_minutes(info.get('seconds'))} · native usage unavailable: {info['usageUnavailable']}")
+                f"{_minutes(info.get('seconds'))} · {detail}")
     if info.get("completionTurn"):
         line += " · written after one nudge for a missing or unusable answer file"
     if info.get("noChinese"):
@@ -577,7 +592,7 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
         if rows:
             row = rows[-1]
             updates.update(answerSessionId=row["session"], answerSocket=row["socket"],
-                           answerPath=row["deliverable"], uncheckedPath=row["unchecked"],
+                           answerPath=row["deliverable"], uncheckedPath=row.get("unchecked"),
                            answerCompletionSocket=row.get("nudgeSocket"))
             facts.update(agent=row["agent"], sessionId=row["session"], socket=row["socket"],
                          completionTurn=row["nudged"], end=row["end"], reasons=row["reasons"], seats=rows)

@@ -402,3 +402,21 @@ def test_an_unreadable_register_or_journal_is_a_named_problem():
     assert facts["problems"] == ["register unreadable: E:/r", "journal unavailable: the daemon has no archive folder",
                                  "journal truncated: the oldest 5 lines were not read",
                                  "journal: 2 malformed lines skipped"]
+
+
+def test_program_facts_reads_journal_from_earlier_of_standing_release_and_earliest_freeze():
+    status = {"success": True, "register": {"path": "E:/r", "readable": True}, "frozen_roots": [
+        {"root": "dec", "status": "frozen", "frozen_at": "2026-11-22T16:00:00.000Z"}],
+              "registered_without_mark": [], "pins": [],
+              "release": {"released": True, "at": "2026-11-18T12:00:00.000Z", "by": "Dan"}, "settings": {}}
+    daemon = Daemon({("node", "freeze.status"): status,
+                     ("node", "activity"): {"success": True, "journal": "E:/state", "lines": [], "truncated": 0,
+                                            "malformed": 0}})
+    run(F.program_facts(daemon, "[ap:PROGRM]", program_rows(), ROOT))
+    assert ("node", "activity", {"program": "[ap:PROGRM]", "since": "2026-11-17T12:00:00Z",
+                                 "limit": F.ACTIVITY_LIMIT}) in daemon.calls
+    status["release"] = {"released": False, "at": "2026-11-18T12:00:00.000Z", "by": "Dan"}
+    daemon.calls.clear()
+    run(F.program_facts(daemon, "[ap:PROGRM]", program_rows(), ROOT))
+    assert ("node", "activity", {"program": "[ap:PROGRM]", "since": "2026-11-21T16:00:00Z",
+                                 "limit": F.ACTIVITY_LIMIT}) in daemon.calls

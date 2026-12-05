@@ -364,7 +364,8 @@ def candidate_ids(root, rows, facts):
 def release_state(facts, frozen_at, now):
     """§5.5 for one root frozen at `frozen_at`: (True, why) when its program's recorded release ripens it, else
     (False, why or None). The release ends at a work write after it; a journal line after it that cannot be read may
-    be one, so it never stands past one (A-3)."""
+    be one, so it never stands past one (A-3). A root frozen while the release still stands (such as by the freeze
+    sweep on a paused program) waits out the full grace from its freeze time."""
     release = (facts or {}).get("release") or {}
     if not release.get("released"):
         return False, None
@@ -374,15 +375,16 @@ def release_state(facts, frozen_at, now):
     zone = settings["day_zone"]
     if at is None:
         return False, "a release whose time cannot be read"
-    if frozen_at is None or frozen_at >= at:
-        return False, f"frozen after the release of {_date(at, zone)}"
+    if frozen_at is None:
+        return False, "a freeze whose time cannot be read"
     work = facts.get("work") or {}
     if work.get("last") is not None and work["last"] > at:
         return False, f"the release of {_date(at, zone)} ended at a work write on {_date(work['last'], zone)}"
     if (work.get("last_unknown") or 0) > at or work.get("untimed") or facts.get("problems"):
         return False, f"the release of {_date(at, zone)} is unconfirmed: the journal after it is not read whole"
-    if now - at < grace * DAY:
-        return False, f"released {_date(at, zone)}; its grace of {grace:g} days ends {_date(at + grace * DAY, zone)}"
+    since = max(at, frozen_at)
+    if now - since < grace * DAY:
+        return False, f"released {_date(at, zone)}; its grace of {grace:g} days ends {_date(since + grace * DAY, zone)}"
     return True, f"released {_date(at, zone)} by {release.get('by')}; grace of {grace:g} days passed"
 
 
@@ -390,7 +392,7 @@ def release_state(facts, frozen_at, now):
 #   id=oc-archive-cut@ripeness,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed (§5.5); 3 freeze.verify answers equal; 4 no pin in its subtree, and no overlap with a live or unclear session's socket subtree in either direction (CF-21 rev 5, oc_freeze.socket_overlap): no socket at or inside it, none above it. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
+#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed since the later of the release and its freeze (§5.5); 3 freeze.verify answers equal; 4 no pin in its subtree, and no overlap with a live or unclear session's socket subtree in either direction (CF-21 rev 5, oc_freeze.socket_overlap): no socket at or inside it, none above it. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
 # ]
 def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now, above=()):
     """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays]). `above` is the

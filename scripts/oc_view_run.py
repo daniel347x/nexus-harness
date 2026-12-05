@@ -1775,6 +1775,32 @@ def _claude_answerer(run) -> bool:
         return True
 
 
+async def _check_answerer_quota(cache, run, quota) -> str | None:
+    """Check Max quota for a fresh Claude answering rung; on refusal, step down to the next chosen non-Claude rung
+    when one exists, recording the quota-refused Claude rung on run['seats']['answerer']."""
+    if not _claude_answerer(run):
+        _save_run(cache, run, quota=(run.get("quota") or
+                                     "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed)."))
+        return None
+    refusal, quota_line = await asyncio.to_thread(quota)
+    if not refusal:
+        _save_run(cache, run, quota=quota_line)
+        return None
+    from oc_view_answer import answer_launch
+    from oc_view_research import research_launch
+    choices = list((run.get("seatChoices") or {}).get("answerer") or [])
+    if len(choices) > 1 and answer_launch(choices[1])["backend"] != "claude":
+        row = {"rung": 0, **research_launch(choices[0]), "session": None, "socket": None,
+               "startedAt": None, "end": {"phase": "attention", "category": "quota"},
+               "deliverable": None, "unchecked": None, "nudged": False, "failed": True,
+               "deliverableError": refusal, "reasons": [refusal]}
+        seats = {**(run.get("seats") or {}), "answerer": [row]}
+        _save_run(cache, run, quota=f"{quota_line} · stepped down to {choices[1]} ({refusal})", seats=seats)
+        return None
+    _save_run(cache, run, quota=quota_line)
+    return refusal
+
+
 async def _generation_marker(cache, run, wf):
     """A text caller's optional wait marker, attached only once actual generation is selected (an ordinary or a tool
     run): a metadata-only check creates no notification garbage."""
@@ -1793,7 +1819,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@delta_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Update an earlier answer through the existing six-trigger change-finder and ceiling path, without a gatherer. Unchanged records mark the stored answer checked; otherwise prepare the delta material and its answering seat. A frozen input with a claimed answerer row is adopted even before allocation, with no new quota admission or rewritten inputs on restart.,
+#   comment=Update an earlier answer through the existing six-trigger change-finder and ceiling path, without a gatherer. Unchanged records mark the stored answer checked; otherwise prepare the delta material and its answering seat. On a Claude quota refusal with a chosen non-Claude backup rung, record the refused rung and step down cleanly. A frozen input with a claimed answerer row is adopted even before allocation, with no new quota admission or rewritten inputs on restart.,
 # ]
 async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current, clock, agent):
     """One update run's work → None (it ended here: nothing changed, or the Max quota refused), (account, bundle,
@@ -1906,12 +1932,7 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
                   promptCharacters=len(prompt), promptBytes=len(prompt.encode("utf-8")),
                   estimatedTokens=opus_tokens(prompt), handoffTokens=None)
     await _generation_marker(cache, run, wf)
-    if _claude_answerer(run):
-        refusal, quota_line = await asyncio.to_thread(quota)
-    else:
-        refusal, quota_line = None, (run.get("quota") or
-                                    "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed).")
-    _save_run(cache, run, quota=quota_line)
+    refusal = await _check_answerer_quota(cache, run, quota)
     if refusal:
         with cache.lock():
             _failed_entry(cache, run, refusal, quota=True, now=clock())
@@ -1943,7 +1964,7 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One tool generation resolves and persists both role ladders before the answering rung's quota precheck or any gatherer spend. Freeze and route the packet with earlier records references and the other sources index; collect claimed seats on restart. Preserve the delta path ceiling publication and typed incomplete provenance; invoke the answering seat not the sealed writer.,
+#   comment=One tool generation resolves and persists both role ladders before the answering rung's quota precheck or any gatherer spend; on a Claude quota refusal with a chosen non-Claude backup rung, record the refused rung and step down cleanly. Freeze and route the packet with earlier records references and the other sources index; collect claimed seats on restart. Preserve the delta path ceiling publication and typed incomplete provenance; invoke the answering seat not the sealed writer.,
 # ]
 async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
                            prompt_builder, clock, previous):
@@ -2029,12 +2050,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
                   baseKey=None)
     _save_run(cache, run, observedCut=packet.get("cut"), gatheringAction=run.get("job"))
     await _generation_marker(cache, run, wf)
-    if _claude_answerer(run):
-        refusal, quota_line = await asyncio.to_thread(quota)
-    else:
-        refusal, quota_line = None, (run.get("quota") or
-                                    "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed).")
-    _save_run(cache, run, quota=quota_line)
+    refusal = await _check_answerer_quota(cache, run, quota)
     if refusal:
         with cache.lock():
             _failed_entry(cache, run, refusal, quota=True, now=clock())

@@ -121,6 +121,48 @@ def test_a_program_with_no_work_day_lists_its_matches_with_that_gate(monkeypatch
     assert verdicts(one)["[ap:QANDA1]"] == ("S2", None)
 
 
+@pytest.mark.parametrize("days, release, work_extra, problems, unblocked", [
+    ([], {"released": True, "at": "2026-11-22T12:00:00Z"}, {}, [], True),
+    (["2026-11-24"], {"released": True, "at": "2026-11-22T12:00:00Z"}, {}, [], True),  # partial window (1/2) too
+    ([], {"released": False, "at": "2026-11-22T12:00:00Z"}, {}, [], False),           # revoked
+    ([], {"released": True, "at": "2026-11-19T12:00:00Z"}, {}, [], False),            # match written after release
+    ([], {"released": True, "at": "2026-11-22T12:00:00Z"}, {"last": F._epoch("2026-11-23T12:00:00Z")}, [], False),
+    ([], {"released": True, "at": "2026-11-22T12:00:00Z"}, {"last_unknown": F._epoch("2026-11-23T12:00:00Z")}, [], False),
+    ([], {"released": True, "at": "2026-11-22T12:00:00Z"}, {"untimed": 1}, [], False),
+    ([], {"released": True, "at": "2026-11-22T12:00:00Z"}, {}, ["journal truncated"], False),
+])
+def test_standing_release_unblocks_only_work_day_gate_for_confirmed_pre_release_matches(
+        monkeypatch, days, release, work_extra, problems, unblocked):
+    rows = program()
+
+    async def read_rows(wf, handle):
+        return rows[0], rows
+
+    async def program_facts(wf, handle, rows_, root_id, *, journal="frozen"):
+        f = facts(days)
+        f["release"] = release
+        f["problems"] = list(problems)
+        f["work"].update(work_extra)
+        return f
+
+    async def read_registry(wf, note, **kw):
+        return None, []
+    monkeypatch.setattr(F, "read_rows", read_rows)
+    monkeypatch.setattr(F, "program_facts", program_facts)
+    monkeypatch.setattr(F, "live_sessions", lambda program, registry=(): LIVE)
+    monkeypatch.setattr(oc_registry, "read_registry", read_registry)
+    data = asyncio.run(S.sweep(Daemon(), "[ap:PROGRM]", apply=False, now=NOW))
+    got = verdicts(data)
+    assert got["[ap:PINNED]"] == ("S4", "pin")
+    assert got["[ap:LEDRES]"] == ("S3", "control record")
+    assert got["[ap:LIVE01]"] == ("S3", "live socket")
+    if unblocked:
+        for h in ("[ap:UNIT01]", "[ap:SOCK01]", "[ap:CONT01]", "[ap:QANDA1]", "[ap:REPORT]", "[ap:DECIDE]"):
+            assert got[h][1] is None
+    else:
+        assert got["[ap:SOCK01]"][1] in ("no work day", "window 1/2 work days")
+
+
 def test_unclear_sessions_hold_every_match(monkeypatch):
     unclear = {"readable": False, "notes": ["the Claude host does not answer"], "sessions": []}
     data = run_sweep(monkeypatch, ["2026-11-21", "2026-11-23"], live=unclear)

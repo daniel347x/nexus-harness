@@ -493,13 +493,14 @@ def waited(since, days, *, zone, now=None):
 #   id=oc-freeze@program_facts,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The freeze facts of one program as the cut reads them (§6.1, A-2): the register's frozen roots, pins and release (freeze.status), the program's journal (activity) folded through work_days over its inventory rows. Any fact it cannot read is named in problems and readable is False (A-3: the caller holds the program); it writes nothing.,
+#   comment=The freeze facts of one program as the cut reads them (§6.1, A-2): the register's frozen roots, pins and release (freeze.status), the program's journal (activity, starting from the day before the earlier of its earliest freeze and any standing release so post-release work writes are always seen) folded through work_days over its inventory rows. Any fact it cannot read is named in problems and readable is False (A-3: the caller holds the program); it writes nothing.,
 # ]
 async def program_facts(wf, program, rows, root_id, *, journal="frozen"):
     """{'readable', 'problems', 'status', 'roots', 'pins', 'release', 'work', 'settings'} for one program.
 
-    journal='frozen' reads the program's journal from the day before its earliest freeze (nothing when nothing is
-    frozen); journal='all' reads all of it (the sweep's rules count work days since a page's last write)."""
+    journal='frozen' reads the program's journal from the day before the earlier of its earliest freeze and any
+    standing release (nothing when nothing is frozen); journal='all' reads all of it (the sweep's rules count work
+    days since a page's last write)."""
     settings, problems = window_settings(), []
     facts = {"readable": False, "problems": problems, "status": None, "roots": [], "pins": [], "release": None,
              "work": None, "settings": settings}
@@ -523,7 +524,9 @@ async def program_facts(wf, program, rows, root_id, *, journal="frozen"):
                              "last_unknown": None, "untimed": 0}
             facts["readable"] = bool(register.get("readable"))
             return facts
-        since = datetime.fromtimestamp(min(times) - 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rel = _epoch((facts["release"] or {}).get("at")) if (facts["release"] or {}).get("released") else None
+        start = min(times) if rel is None else min(min(times), rel)
+        since = datetime.fromtimestamp(start - 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     act = await activity(wf, program, since=since)
     if act.get("success") is not True:
         problems.append(f"journal: {json.dumps(act.get('error'), ensure_ascii=False)[:300]}")

@@ -527,3 +527,73 @@ def test_u03_one_program_records_dans_pause_on_a_full_program_the_notice_then_sh
     assert " ⏸ " + result["paused"]["why"] + " (Dan's: no seal is offered)" in daily.line_for(result)
     calm = {k: v for k, v in result.items() if k != "paused"}
     assert "⏸" not in daily.line_for(calm)
+
+
+HOST_UNREACHABLE = ("live sessions unclear: the Claude host does not answer (❌ no Claude host at "
+                    "/tmp/opencode/cc-1000/host.sock (ConnectionRefusedError)): its sessions are unclear; "
+                    "Claude host unavailable; Claude sessions UNKNOWN")
+
+
+def test_host_unreachable_recheck_keep_is_not_needs_a_fix_and_reads_retries_next_run(tmp_path):
+    """Regression (12-05 FEJ9TL): a partial cut whose unmoved subtrees were kept only because a session host did not
+    answer lands in Held on purpose with 'retries at the next run', never Needs a fix; mixed or unlogged keeps stay
+    Needs a fix."""
+    kept_log = "\n".join(f"KEPT NOW (program): [ap:LOG{i:03}] Conductor log · {i} — {HOST_UNREACHABLE}" for i in range(2))
+    cut_row = {"program": "[ap:FEJ9TL]", "title": "PROGRAM · Build Fable's Conductor cost plan", "outcome": "cut",
+               "dock": "[ap:TSV7HW]", "moved": 10, "planned": 12, "moved_bytes": 3 * MIB, "tree_bytes": 32 * MIB,
+               "eligible": 3 * MIB, "holds": [], "waiting": {"roots": 4, "bytes": 19 * MIB, "by": {"window": 4}},
+               "freeze_facts": {"work_days": ["2026-12-04"], "release": None, "live": []}, "log": kept_log}
+    groups = schedule.report_issues({"apply": True, "archives": [], "programs": [cut_row]}, grouped=True)
+    assert groups["needs_a_fix"] == []
+    assert any("cut 10 of 12 planned subtrees" in line and "retries at the next run" in line
+               for line in groups["held_on_purpose"])
+    assert any("frozen pages are waiting on window" in line for line in groups["held_on_purpose"])
+    text = schedule.notice_text({"day": "2026-12-05", "receipt": "fixture.json", "groups": groups, "issues": []},
+                                tmp_path / "notice.json")
+    assert text.startswith("Daily archive report") and "No faults need a repair" in text
+
+    # Mixed keep (one host hiccup, one verify changed) or missing log stays Needs a fix.
+    mixed = {**cut_row, "log": f"KEPT NOW (program): [ap:LOG001] x — {HOST_UNREACHABLE}\n"
+                               "KEPT NOW (program): [ap:LOG002] y — verify: changed"}
+    assert any("cut 10 of 12" in line for line in schedule.report_issues(
+        {"apply": True, "archives": [], "programs": [mixed]}, grouped=True)["needs_a_fix"])
+    unlogged = {**cut_row, "log": ""}
+    assert any("cut 10 of 12" in line for line in schedule.report_issues(
+        {"apply": True, "archives": [], "programs": [unlogged]}, grouped=True)["needs_a_fix"])
+
+
+@pytest.mark.parametrize("hold, is_retry", [
+    ([HOST_UNREACHABLE], True),
+    (["live sessions unclear: the Antigravity host does not answer (EOF): its sessions are unclear"], True),
+    (["live sessions unclear: OpenCode sessions unreadable (timeout): its sessions are unclear"], True),
+    (["live sessions unclear: [ap:GONE01] resolves to no node (not found)"], False),
+    ([f"{HOST_UNREACHABLE}; [ap:GONE01] resolves to no node (not found)"], False),
+    ([HOST_UNREACHABLE, "the freeze register has 1 malformed lines"], False),
+    (["live sessions unclear: not read"], False),
+])
+def test_plan_time_and_all_recheck_host_unreachable_holds_classify_without_masking_faults(hold, is_retry, tmp_path):
+    held = row("[ap:HICCUP]", holds=hold, size=10 * MIB, title="Program · Hiccup")
+    assert alerts.notice_class(held) == ("held_on_purpose" if is_retry else "needs_a_fix")
+    line = alerts.program_issue(held)
+    if is_retry:
+        assert "retries at the next run" in line and "Fix:" not in line and alerts.HINT not in line
+        assert alerts.hold_class(held) == "record"  # standing_holds still escalates if it persists past a day
+        assert alerts.standing_holds({"programs": [held]}, tmp_path, NOW - timedelta(days=1)) == []
+        assert len(alerts.standing_holds({"programs": [held]}, tmp_path, NOW)) == 1
+    else:
+        assert "Fix:" in line
+
+    if len(hold) == 1:
+        all_recheck = {**row("[ap:ALLKEP]", holds=["all planned frozen roots were kept by their recheck"], size=10 * MIB),
+                       "moved": 0, "planned": 1, "log": f"KEPT NOW (program): [ap:A] x — {hold[0]}"}
+        assert alerts.notice_class(all_recheck) == ("held_on_purpose" if is_retry else "needs_a_fix")
+
+
+def test_day_one_sweep_freeze_on_released_program_is_held_on_purpose():
+    fresh = {"program": "[ap:ZN65YR]", "title": "PROGRAM · Unified archiving", "outcome": "nothing_to_cut",
+             "tree_bytes": 7 * MIB, "holds": [], "eligible": 0, "waiting": {"roots": 0, "bytes": 0, "by": {}},
+             "freeze_facts": {"work_days": [], "release": {"released": True}, "live": []},
+             "sweep": {"apply": True, "would_freeze": 196, "frozen": 196, "problems": []}}
+    assert alerts.notice_class(fresh) == "held_on_purpose"
+    line = alerts.program_issue(fresh)
+    assert "sweep froze 196 pages this run" in line and "Fix:" not in line

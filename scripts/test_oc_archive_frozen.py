@@ -171,7 +171,7 @@ RELEASE = {"released": True, "at": "2026-11-22T12:00:00Z", "by": "Dan", "reason"
     (RELEASE, {"last_unknown": F._epoch("2026-11-23T15:00:00Z")}, False, "is unconfirmed"),
     (RELEASE, {"untimed": 1}, False, "is unconfirmed"),
     ({**RELEASE, "released": False, "event": "release_revoked"}, {}, False, None),
-    ({**RELEASE, "at": "2026-11-19T12:00:00Z"}, {}, False, "frozen after the release"),
+    ({**RELEASE, "at": "2026-11-19T12:00:00Z"}, {}, True, "released 2026-11-19 07:00 by Dan"),
 ])
 def test_condition_2_a_recorded_release_ripens_after_its_grace_and_ends_at_a_work_write(release, work, ripe, why):
     facts = ripe_facts([uid(1)], days=[], release=release)
@@ -183,6 +183,76 @@ def test_condition_2_a_recorded_release_ripens_after_its_grace_and_ends_at_a_wor
         assert moved_ids(plan) == []
         assert stays(plan)[uid(1)][0].startswith("window 0/2 work days")
         assert why is None or why in stays(plan)[uid(1)][0]
+
+
+def test_paused_released_program_with_unfrozen_matches_sweeps_waits_grace_and_archives(monkeypatch):
+    """Regression: a paused, released program whose finished pages were never frozen sweeps them under the standing
+    release, waits out the full grace from their freeze time (even if the release is older than the grace), and
+    archives them once the grace passes; a work write after the release still ends it."""
+    import oc_freeze_sweep as S
+    import oc_registry
+
+    rel_at = "2026-12-01T20:00:00Z"
+    sweep_at = "2026-12-05T19:00:00Z"  # four days after release: older than the 2-day grace
+    rel = {"released": True, "at": rel_at, "by": "Dan", "reason": "paused and released"}
+    t_before = F._epoch("2026-11-28T15:00:00Z")
+    t_after = F._epoch("2026-12-02T15:00:00Z")
+    rows = [
+        inventory_row({**ROOT, "created_at": t_before, "modified_at": t_before}),
+        inventory_row(node(1, "[ap:SOCK01] ⚡ worker · done", note="prompt\n\n## Result\ndone",
+                           created_at=t_before, modified_at=t_before)),
+        inventory_row(node(2, "[ap:DEC001] ⚖️ DECISION · done", note="```yaml\ngate_record:\n  artifact: Decision\n```",
+                           created_at=t_before, modified_at=t_before)),
+        inventory_row(node(3, "[ap:WNOTES] 📁 Working notes", created_at=t_before, modified_at=t_before)),
+        inventory_row(node(4, "[ap:NOTE01] scratch note", parent=uid(3), note="finished scratch",
+                           created_at=t_before, modified_at=t_before)),
+        inventory_row(node(5, "[ap:PIN001] ⚡ pinned · done #pinned", note="## Result\ndone",
+                           created_at=t_before, modified_at=t_before)),
+        inventory_row(node(6, "[ap:EDITED] ⚡ edited after release", note="## Result\ndone",
+                           created_at=t_before, modified_at=t_after)),
+    ]
+    sweep_facts = {
+        "readable": True, "problems": [], "roots": [], "pins": [], "release": rel,
+        "work": {"days": [], "counted": 0, "excluded": {}, "lines": 0, "last": None, "last_unknown": None, "untimed": 0},
+        "settings": dict(SETTINGS),
+    }
+
+    async def fake_program_facts(wf, program, rows_, root_id, *, journal="frozen"):
+        return sweep_facts
+
+    async def fake_registry(wf, note, **kw):
+        return None, []
+
+    monkeypatch.setattr(F, "program_facts", fake_program_facts)
+    monkeypatch.setattr(F, "live_sessions", lambda program, registry=(): {"readable": True, "notes": [], "sessions": []})
+    monkeypatch.setattr(oc_registry, "read_registry", fake_registry)
+    swept = asyncio.run(S.sweep(FreezeDaemon(), "[ap:PROGRM]", apply=False, now=F._epoch(sweep_at),
+                                inventory=(rows[0], rows)))
+    assert sorted(S.handle_of(m["row"]) for m in swept["would_freeze"]) == ["[ap:DEC001]", "[ap:NOTE01]", "[ap:SOCK01]"]
+    gates = {S.handle_of(m["row"]): m["gate"] for m in swept["matches"]}
+    assert gates["[ap:PIN001]"] == "pin" and gates["[ap:EDITED]"] == "no work day"
+
+    # Once frozen at sweep_at, the cut holds them for the full 2-day grace from sweep_at, then ripens them.
+    frozen_ids = [uid(1), uid(2), uid(4)]
+    cut_rows = [node(1, "[ap:SOCK01] ⚡ worker · done #frozen"),
+                node(2, "[ap:DEC001] ⚖️ DECISION · done #frozen"),
+                node(3, "[ap:WNOTES] 📁 Working notes"),
+                node(4, "[ap:NOTE01] scratch note #frozen", parent=uid(3))]
+    cut_facts = ripe_facts(frozen_ids, at=sweep_at, days=[], release=rel)
+    mid_grace = A.plan_cut(ROOT, cut_rows, cut_facts, now=F._epoch("2026-12-06T19:00:00Z"))
+    assert moved_ids(mid_grace) == []
+    assert all("its grace of 2 days ends 2026-12-07" in reasons[0] for reasons in stays(mid_grace).values())
+
+    after_grace = A.plan_cut(ROOT, cut_rows, cut_facts, now=F._epoch("2026-12-07T19:00:00Z"))
+    assert sorted(moved_ids(after_grace)) == sorted(frozen_ids)
+    assert all(e["ripe"] == "release" for e in after_grace["program"] + after_grace["working"])
+
+    # A work write after the release still ends it even for roots frozen after the release.
+    resumed_facts = ripe_facts(frozen_ids, at=sweep_at, days=[], release=rel)
+    resumed_facts["freeze"]["work"]["last"] = F._epoch("2026-12-03T12:00:00Z")
+    resumed = A.plan_cut(ROOT, cut_rows, resumed_facts, now=F._epoch("2026-12-07T19:00:00Z"))
+    assert moved_ids(resumed) == []
+    assert all("ended at a work write on 2026-12-03" in reasons[0] for reasons in stays(resumed).values())
 
 
 @pytest.mark.parametrize("answer", ["changed", "unknown", None])
