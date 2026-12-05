@@ -156,10 +156,12 @@ class StandingSeat:
 #   id=oc-seat-posture@pick_standing,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Picks a standing role's first launchable quick seat in tier order outside hot and wall, otherwise its first hot seat, otherwise its first wall seat. Uses the quick file's actual provider, skips missing files and unknown families, and names the band and every rung passed over. Kimi is allowed on the allocator's ladder.,
+#   comment=Pick a standing role's launchable quick file by tier and room, naming skipped rungs. Native fresh-only aliases are skipped because standing registration and wake adoption do not support them; unknown families are not guessed and Kimi remains allowed on the allocator ladder.,
 # ]
 def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], families: dict[str, str], *,
                   agents: Path = AGENTS) -> StandingSeat | None:
+    """Choose a standing holder, never a native fresh-only alias that its registrar cannot adopt."""
+    from oc_backend import native_quick_worker
     ladder = ladders.get(role)
     if not isinstance(ladder, dict):
         return None
@@ -175,6 +177,9 @@ def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], famili
             if not isinstance(seat, str):
                 raise ValueError(f"the {tier} tier has an unreadable seat name")
             agent = seat if seat.startswith("quick-") else f"quick-{seat}"
+            if native_quick_worker(agent):
+                checked.append((seat, agent, None, "unknown", "native quick alias has no standing adoption"))
+                continue
             try:
                 model = model_of_agent(agent, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", agent) else None
             except (OSError, UnicodeError):
