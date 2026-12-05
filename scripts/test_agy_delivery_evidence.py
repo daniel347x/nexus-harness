@@ -492,6 +492,18 @@ def bad_controls(case, reasons):
     placed = after(case, rows, invocation, [checkpoint(case, **usage)])
     proof = expect(verify(placed), "delivered", "delivered", True, True, reasons)
     assert proof["intervening_checkpoint"] is None and proof["next_invocation"]["step_index"] == invocation
+    # Two checkpoints in the interval: the first is named.
+    placed = after(case, rows, steps[middle], [checkpoint(case), checkpoint(case)])
+    proof = expect(verify(placed), "compacted", "compacted_by_checkpoint", True, False, reasons)
+    assert proof["intervening_checkpoint"]["step_index"] == steps[middle] + 1
+    # A later ordinary invocation does not replace the first one after the last range.
+    again = after(case, rows, invocation, [dict(rows[-1])])
+    proof = expect(verify(again), "delivered", "delivered", True, True, reasons)
+    assert proof["next_invocation"]["step_index"] == invocation
+    # An occurrence at or before the watermark step is not after it: it neither counts nor repeats.
+    early = after(case, rows, after_step - 1, [dict(sdk_row(steps[0]))])
+    proof = expect(verify(early), "delivered", "delivered", True, True, reasons)
+    assert proof["range_occurrences"][0]["count"] == 1 and proof["native_order"] == list(range(count))
 
     # A missing model on the consuming invocation is disclosed as null, never invented.
     proof = expect(verify([dict(item, model=None) if item["step_index"] == invocation else item for item in rows]),
@@ -633,7 +645,8 @@ def generated_controls(reasons):
     }
     for bad_rows in broken.values():
         refuses(lambda bad_rows=bad_rows: verify(rows=bad_rows))
-    for change in ({"origin": dict(origin, result_id="a\nb")}, {"chunks": chunks[:-1]},
+    for change in ({"origin": dict(origin, result_id="a\nb")}, {"origin": dict(origin, source_sha256="0" * 64)},
+                   {"chunks": chunks[:-1]},
                    {"chunks": [dict(chunks[0], text=chunks[0]["text"] + "!")] + chunks[1:]}):
         refuses(lambda change=change: verify(**change))
     # A step gap is not this function's check (P1 owns source continuity); order still is.

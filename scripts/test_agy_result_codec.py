@@ -1158,7 +1158,25 @@ def test_exact_utf8_result_frames():
         assert len(raw) == size and sha256(raw) == digest
         assert manifest_pin(chunks) == pin, f"{name}: the manifest differs from the retained accepted one"
         preserved(name, raw)
-        assert_exact_frames(raw, constructed_origin(raw), chunks)
+        origin = constructed_origin(raw)
+        assert_exact_frames(raw, origin, chunks)
+        # The origin's source hash is checked against the concatenated text, never trusted.
+        with pytest.raises(ValueError, match="source_sha256"):
+            render_chunks(dict(origin, source_sha256="0" * 64), chunks)
+        with pytest.raises(ValueError, match="source_sha256"):
+            render_chunks(dict(origin, source_sha256=origin["source_sha256"].upper()), chunks)
+        # A range's declared hash is checked against its own text, and a manifest with a hole in its
+        # byte coverage is refused even when the origin's length happens to equal the gapped end.
+        middle = len(chunks) // 2
+        wrong_hash = [dict(chunk) for chunk in chunks]
+        wrong_hash[middle]["sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="sha256 does not match"):
+            render_chunks(origin, wrong_hash)
+        gapped = [dict(chunk) for chunk in chunks]
+        gapped[1].update(start=gapped[1]["start"] + 3, end=gapped[1]["end"] + 3)
+        for gapped_origin in (origin, dict(origin, source_bytes=len(raw) + 3)):
+            with pytest.raises(ValueError, match="non-empty range at"):
+                render_chunks(gapped_origin, gapped)
 
     # Empty text: no range, a zero-byte origin and the hash of empty bytes; nothing to render.
     origin = constructed_origin(b"")
@@ -1308,6 +1326,11 @@ def test_render_refuses_malformed_or_unsafe_origin_fields():
             refuses(lambda key=key, value=value: render_chunks(dict(origin, **{key: value}), chunks))
     for not_a_dict in (None, [], "origin", 7):
         refuses(lambda not_a_dict=not_a_dict: render_chunks(not_a_dict, chunks))
+    # A malformed digest is named as such, before any comparison with the text.
+    with pytest.raises(ValueError, match="lowercase hex"):
+        render_chunks(dict(origin, source_sha256="g" * 64), chunks)
+    with pytest.raises(ValueError, match="does not match"):
+        render_chunks(origin, [dict(chunks[0], sha256="g" * 64)])
     # A non-ASCII tool name, a multi-line error text and extra origin keys are ordinary input.
     rich = dict(origin, tool_name="mcp_w\u00f6rkfl\u00f6wy_n\u00f6de", extra="ignored",
                 original_error={"state": "error", "native_error": "refused\n"})
