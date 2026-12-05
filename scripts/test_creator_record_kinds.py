@@ -142,6 +142,20 @@ def test_step_names_receipt_socket_log_and_human_at_the_daemon(tmp_path):
     assert all(p["ap_id"] == "auto" for p in captures)
 
 
+@pytest.mark.parametrize("kind", ["audit", "spec", "consolidation"])
+def test_next_create_forwards_the_authors_kind_without_guessing(tmp_path, kind):
+    from test_oc_step import StepRuntime, execute, full_job, install, run_block, start_for
+    runtime = StepRuntime(tmp_path)
+    job = {**full_job(), "record_kind": kind}
+    install(runtime, run_block(next=job, start=start_for()))
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
+    assigned = [p for p in captures if p["name"] == job["title"]]
+    assert len(assigned) == 1
+    assert assigned[0]["record_kind"] == kind and assigned[0]["ap_id"] == "auto"
+
+
 def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path):
     from test_oc_handoff import HandoffRuntime, execute, request_for
     runtime = HandoffRuntime(tmp_path)

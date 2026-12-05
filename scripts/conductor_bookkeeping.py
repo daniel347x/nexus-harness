@@ -318,7 +318,7 @@ def _tidy(value):
 
 def _next(value):
     _mapping(value, "next", {"key", "mode", "form", "parent", "title", "node_type", "tags", "dispatch", "carry",
-                             "handle"},
+                             "handle", "record_kind"},
              {"mode"})
     _require(value["mode"] in ("self", "create", "none", "existing"),
              "next.mode must be self, create, none or existing.")
@@ -3958,7 +3958,7 @@ async def _step_sockets(journal, *, runtime):
             socket = await capture_artifact(journal, "socket " + key, runtime=runtime, parent=job["parent"],
                                             title=job["title"],
                                             content=project_socket({"page": plan["page"], "tree": plan["context"]["tree"]}, job),
-                                            tags=job["tags"], record_kind="socket")
+                                            tags=job["tags"], record_kind=job.get("record_kind", "socket"))
             if job["node_type"] == "dock":
                 await keyed_effect(journal, "socket dock " + key, runtime=runtime, family="anchor", verb="dock.promote",
                                    params={"node_handle": socket})

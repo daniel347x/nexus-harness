@@ -460,7 +460,8 @@ def test_one_call_starts_one_programless_seat_and_returns_every_message_labelled
     assert [call[2]["node_handle"] for call in wf.calls if call[:2] == ("node", "read")] == list(answering.CLAUSES)
     assert all(call[2]["max_lines"] == 0 for call in wf.calls if call[:2] == ("node", "read"))
     assert [params for params, _ in wf.captured] == [{"parent_handle": "[ap:MGRDOCK]", "content": brief,
-                                                      "name": "🧰 Boom answer · Gapless handoff", "ap_id": "auto"}]
+                                                      "name": "🧰 Boom answer · Gapless handoff", "ap_id": "auto",
+                                                      "record_kind": "socket"}]
     # The receipt: summarizing first, the socket, then the session id before the start returned.
     assert events[0] == {"phase": "summarizing", "answerAgent": "quick-opus55-xhigh"}
     assert events[1] == {"answerSocket": "[ap:ANSWER1]"}
