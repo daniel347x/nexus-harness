@@ -31,6 +31,7 @@ import re
 import time
 from typing import Callable
 
+from oc_landing import read_landing
 from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, check_observation_budget,
                                   current_observation_budget, observer_recovery_budget)
 
@@ -42,9 +43,6 @@ TAIL = 1500
 RULE = "-" * 96
 MANAGER_AGENTS = ("manager", "manager-gpt")   # = oc_doorbell.MANAGER_AGENTS
 
-_HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t#]*$")
-_BOLD_PARTIAL = re.compile(r"^[ \t]*\*\*[ \t]*PARTIAL\b")      # a worker's `**PARTIAL**` line counts as its heading
-_FENCE = re.compile(r"^[ \t]*(```|~~~)")
 _AP = re.compile(r"\[?ap:([A-Za-z0-9]+)\]?")                   # a handle as given (fullmatch)
 _AP_IN_TEXT = re.compile(r"\[ap:([A-Za-z0-9]+)\]")             # an AP-ID cited in a prompt
 
@@ -55,35 +53,16 @@ class SocketGone(Exception):
 
 # ------------------------------------------------------------------------------------ the socket note
 
-def _marker(text: str) -> str | None:
-    """One heading's text → 'Result' · 'PARTIAL' · 'Continuation' · None (leading emoji and emphasis ignored)."""
-    words = re.sub(r"^[\W_]+", "", text)
-    if re.match(r"(?i)continuation\b", words):
-        return "Continuation"
-    if re.match(r"(?i)(result|partial)\b", words):
-        return "PARTIAL" if re.search(r"(?i)\bpartial\b", words) else "Result"
-    return None
-
-
 # @beacon[
 #   id=oc-socket-wait@landed,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The socket doorbell's done rule on one note: the newest marker heading (outside code fences) is a ## Result or a PARTIAL → (kind, its line index); none, or a later ## Continuation (work resumed) → None.,
+#   comment=Adapt the shared read_landing result to the socket doorbell's existing Result/PARTIAL and line-index API; no local heading or fence rule.,
 # ]
 def landed(note: str) -> tuple[str, int] | None:
-    """(kind, line index) of the newest marker heading when it is a Result or a PARTIAL; None when the note has none,
-    or when a later `## Continuation` (a Conductor or Manager starting the next worker) means the work resumed."""
-    newest, fenced = None, False
-    for i, line in enumerate((note or "").splitlines()):
-        if _FENCE.match(line):
-            fenced = not fenced
-            continue
-        m = None if fenced else _HEADING.match(line)
-        kind = _marker(m.group(1)) if m else ("PARTIAL" if not fenced and _BOLD_PARTIAL.match(line) else None)
-        if kind:
-            newest = (kind, i)
-    return newest if newest and newest[0] != "Continuation" else None
+    """Compatibility shape for existing waiters; oc_landing owns the note's interpretation."""
+    marker = read_landing(note)
+    return ({"result": "Result", "partial": "PARTIAL"}[marker.state], marker.line) if marker.state != "none" else None
 
 
 def result_tail(note: str, line: int, tail: int = TAIL) -> str:

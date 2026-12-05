@@ -848,7 +848,7 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 #   id=oc-html@land_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html land: checks index.html and extracts its lead before any write (no usable lead or a converter error: warn, but desk refuses); writes or removes lead.json before the existing folder commit, leaving an identical page hash and Markdown untouched. Commits under the export's lock (busy, or #git--none: a line), marks the head landed or updated and adds a missing Result (frozen or archived pages stay untouched), updates live cards and writable For-the-human pages, and checks the address. Run again, it repeats nothing already done.,
+#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); writes or removes lead.json and commits under the export lock. Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
                       lock_wait=120.0) -> list[str]:
@@ -928,7 +928,8 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
     humans = _merge(head['human'], [_ap(h) for h in human])
     alsos = _merge(head.get('also') or [], also_cores)
     _, rest = _split(note)
-    has_result = re.search(r'^## Result\b', rest, re.M) is not None
+    from oc_landing import read_landing
+    has_result = read_landing(rest).state == 'result'
     why = await writable(wf, f'[ap:{ident}]')
     if why:
         out.append(f'⚠️ page     [ap:{ident}] is {why}: left as it is')

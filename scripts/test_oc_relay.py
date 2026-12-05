@@ -263,6 +263,25 @@ def landing(value=None, *, pieces=None, **changes):
         spills={}, pending={}, legs_used=1, leg_cap=4, **changes)
 
 
+@pytest.mark.parametrize("prefix,suffix,passes", [
+    ("", "", True),
+    ("", "\n## PARTIAL\nunfinished", False),
+    ("", "\n## Continuation\nresumed", False),
+    ("## PARTIAL\nold\n", "", True),
+    ("```markdown\n## PARTIAL\n```\n", "", True),
+    ("", "\n~~~markdown\n## PARTIAL\n~~~\n", True),
+])
+def test_l1_and_addendum_share_the_current_landing(prefix, suffix, passes):
+    ctx = landing()
+    ctx.note = R.known(prefix + ctx.note.value + suffix)
+    assert (R.row_l1(ctx).status == "pass") is passes
+    if passes:
+        assert R.parse_addendum(ctx.note.value)[0] == addendum()
+    else:
+        with pytest.raises(R.FormError, match="newest marker must be ## Result"):
+            R.parse_addendum(ctx.note.value)
+
+
 @pytest.mark.parametrize("code,status,reason", [
     (0, "pass", ""), (2, "wait", ""), (4, "stop", "crashed"),
     (5, "wait", ""), (1, "stop", "crashed"),
