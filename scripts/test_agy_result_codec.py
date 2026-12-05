@@ -1158,7 +1158,13 @@ def test_exact_utf8_result_frames():
         assert len(raw) == size and sha256(raw) == digest
         assert manifest_pin(chunks) == pin, f"{name}: the manifest differs from the retained accepted one"
         preserved(name, raw)
-        assert_exact_frames(raw, constructed_origin(raw), chunks)
+        origin = constructed_origin(raw)
+        assert_exact_frames(raw, origin, chunks)
+        # The origin's source hash is checked against the concatenated text, never trusted.
+        with pytest.raises(ValueError, match="source_sha256"):
+            render_chunks(dict(origin, source_sha256="0" * 64), chunks)
+        with pytest.raises(ValueError, match="source_sha256"):
+            render_chunks(dict(origin, source_sha256=origin["source_sha256"].upper()), chunks)
 
     # Empty text: no range, a zero-byte origin and the hash of empty bytes; nothing to render.
     origin = constructed_origin(b"")

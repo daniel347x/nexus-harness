@@ -633,7 +633,8 @@ def generated_controls(reasons):
     }
     for bad_rows in broken.values():
         refuses(lambda bad_rows=bad_rows: verify(rows=bad_rows))
-    for change in ({"origin": dict(origin, result_id="a\nb")}, {"chunks": chunks[:-1]},
+    for change in ({"origin": dict(origin, result_id="a\nb")}, {"origin": dict(origin, source_sha256="0" * 64)},
+                   {"chunks": chunks[:-1]},
                    {"chunks": [dict(chunks[0], text=chunks[0]["text"] + "!")] + chunks[1:]}):
         refuses(lambda change=change: verify(**change))
     # A step gap is not this function's check (P1 owns source continuity); order still is.
