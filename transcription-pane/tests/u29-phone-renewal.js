@@ -170,24 +170,25 @@
           host.el('draft').value = text;
           host.el('draft').dispatchEvent(new host.w.InputEvent('input', {bubbles: true, inputType: 'insertText', data: text}));
         };
-        const draftA = host.api.drafts().activeId();
+        const composer = host.w.opcComposer.get();
+        const draftA = composer.state().shown.main;
         input('Draft A is intentionally refined and sent during this repair.');
         env.wire.plan({id: 'u29_refine_held', path: '/__fixture__/refine', hold: true});
         const sending = host.api.refineSend();
         Promise.resolve(sending).catch(error => host.errors.push(String(error.stack || error)));
         await host.until(() => [...env.wire.pending.values()].some(value => value.request.rule === 'u29_refine_held'), 'inert Refine is held');
-        host.api.switchDraft(null);
+        composer.plus('main');
         input('Draft B keeps these exact newly dictated words while A sends.');
         host.el('draft').setSelectionRange(8, 12);
-        const active = host.api.drafts().activeId(), target = host.api.state.target.executionId;
+        const active = composer.state().shown.main, target = host.api.state.target.executionId;
         env.wire.release('u29_refine_held');
         await host.finish(sending, 'the intended background Send');
         const committed = env.wire.mutations.filter(value => value.kind === 'inert-send');
         const after = await F.completeGap(host, gap), sends = host.writes().filter(request => request.path === '/api/claude/send');
-        await host.until(() => !host.api.drafts().get(draftA), 'the sent draft A leaving after its ✓ chip');
+        await host.until(() => !composer.state().pills[draftA], 'the sent draft A leaving after its ✓ chip');
         return {passed: sends.length === 1 && committed.length === 1 && sends[0].body.executionId === target &&
           host.el('draft').value === 'Draft B keeps these exact newly dictated words while A sends.' &&
-          host.api.drafts().activeId() === active && !host.api.drafts().get(draftA) &&
+          composer.state().shown.main === active && !composer.state().pills[draftA] &&
           host.el('draft').selectionStart === 8 && host.el('draft').selectionEnd === 12 &&
           F.sameSurvivors(before, after) && F.held(before.anchor, after.anchor) && !after.following &&
           !host.writes().some(request => request.path === '/api/marks/round-reads'),

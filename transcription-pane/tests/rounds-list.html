@@ -851,7 +851,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings + '\n' + contextService,raDoc,raJs,editRecords,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,refineSettings + '\n' + contextService,raDoc,raJs,editRecords,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,noteEditor,marksJs,itemStars,seenLatest,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),badge=de('history-latest-badge'),dpanel=de('history-rounds'),dlist=de('history-rounds-list');

@@ -30,8 +30,8 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
   const styles = ['drafts.css', 'note-editor.css', 'reply.css', 'dictation-flow.css'];
   const related = (heading, source) => MARK + '\n### ' + heading + '\n' + DRAFT + '\n' + JSON.stringify([source]);
   const direction = source => MARK + '\n' + OMIT + '\n' + JSON.stringify([source]);
-  const check = (name, truth) => {
-    checks.push({ name, passed: !!truth });
+  const check = (name, truth, details) => {
+    checks.push({ name, passed: !!truth, ...(!truth && details ? {details: details()} : {}) });
     if (!truth) throw new Error(name);
   };
   const roots = [];
@@ -646,7 +646,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
         chip(0).querySelector('.dr-label').textContent === 'First heading' &&
         chip(0).title === 'First heading' && e.q('.opc-reply-summary').firstElementChild.tagName === 'H3' &&
         !e.q('.opc-reply-summary').textContent.includes('First words.'));
-      const styled = rows[0].querySelector('.opc-note-block-text');
+      const styled = e.q('.opc-reply-summary');
       check(label + ' · Reply core controls and layout · a real heading is drawn larger than its summary body',
         parseFloat(e.w.getComputedStyle(styled.firstElementChild).fontSize) >
           parseFloat(e.w.getComputedStyle(styled).fontSize));
@@ -1091,6 +1091,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
         e.models.rows.length === 2 && e.sends.rows.length === 0 && posts.length === 0 &&
         !first.signal.aborted && !second.signal.aborted);
       first.answer(blocks[0].text + ' edited before admission.');
+      e.reopen();
       // The first list can settle independently; the other actual provider
       // request remains held, so no Send can be admitted yet.
       await new Promise(resolve => {
@@ -1140,6 +1141,14 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
       }
     });
   }
+  const ownershipDetails = (...editors) => editors.map(e => ({
+    owner: e.state().owner, shown: {...e.state().shown},
+    current: e.pills().map(p => ({id: p.id, text: p.text})),
+    saved: e.saved().pills.map(p => ({id: p.id, text: p.text})),
+    textarea: {value: e.box()?.value, readOnly: e.box()?.readOnly},
+    takeBack: !!e.q('.opc-composer-take-back'),
+    pillControls: e.pills().map(p => ({id: p.id, exists: !!e.q('[data-id="' + p.id + '"]')})),
+  }));
   await test('Reply core ownership · native documents', async () => {
     const owner = await wrapper(); resetSnapshot();
     const a = await owner.editor({ sheet: true }); a.open(); a.input('First owner words.');
@@ -1150,11 +1159,11 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
     check('Reply core ownership · the other real document owns the words and stale input cannot overwrite it',
       !a.state().owner && a.box().readOnly && !a.q('.opc-composer-take-back').hidden &&
       b.state().owner && b.pill(id).text === 'Newer owner words.' &&
-      b.saved().pills.find(p => p.id === id).text === 'Newer owner words.');
+      b.saved().pills.find(p => p.id === id).text === 'Newer owner words.', () => ownershipDetails(a, b));
     const eventsB = b.events.rows.length;
     a.click('.opc-composer-take-back'); await b.events.at(eventsB);
     check('Reply core ownership · explicit take-back reads the latest words without merging or importing',
-      a.state().owner && !b.state().owner && a.box().value === 'Newer owner words.' && a.shown().id === id);
+      a.state().owner && !b.state().owner && a.box().value === 'Newer owner words.' && a.shown().id === id, () => ownershipDetails(a, b));
     a.input('Newest words after take-back.'); b.input('Former owner late attempted write.');
     const before = localStorage.getItem(KEY);
     b.close();
@@ -1171,7 +1180,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
     b.input('Latest words in the other direction.'); a.input('Late write in the first document.');
     check('Reply core ownership · both native storage-event directions reject the former owner late write after take-back',
       !a.state().owner && b.state().owner && b.box().value === 'Latest words in the other direction.' &&
-      !b.saved().pills.some(p => p.text === 'Late write in the first document.'));
+        !b.saved().pills.some(p => p.text === 'Late write in the first document.'), () => ownershipDetails(a, b));
   });
   await test('Reply core ownership · stale Send', async () => {
     const owner = await wrapper(); resetSnapshot();
@@ -1202,7 +1211,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
       b.pill(blocks[0].id).text === 'Newest words in the first pill only.' &&
       b.pill(blocks[1].id).text === 'Second distinct words.' &&
       b.saved().pills.find(p => p.id === blocks[0].id).text === 'Newest words in the first pill only.' &&
-      b.saved().pills.find(p => p.id === blocks[1].id).text === 'Second distinct words.');
+      b.saved().pills.find(p => p.id === blocks[1].id).text === 'Second distinct words.', () => ownershipDetails(a, b));
     a.reopen(); const event = b.events.rows.length;
     a.click('.opc-composer-take-back'); await b.events.at(event);
     a.pick(blocks[1].id);
