@@ -19,6 +19,7 @@ import oc_seat
 import oc_socket_wait
 import seat_turn
 from engine.meta import vocab
+from claude_headless.antigravity import phase as native_phase
 
 ALIAS, SOCKET, PROGRAM = "quick-neon-xhigh", "[ap:JOB001]", "[ap:ROOT01]"
 
@@ -32,6 +33,7 @@ class RecordingHost:
         self.fail = {}
         self.lose_send = self.lose_launch = False
         self.setup = True
+        self.socket_note = "Task\n\n## Result\nThe fake job landed.\n"
 
     def call(self, method, **params):
         assert method == "antigravity"
@@ -48,11 +50,17 @@ class RecordingHost:
             first = json.loads(oc_seat.first_input_path(eid).read_text())
             uuid.UUID(first["message_id"])
             assert first["backend"] == "antigravity" and first["session"] == eid
+            assert first["result_boundary"] == json.loads(params["labels"]["result_boundary"])
+            assert first["result_boundary"]["message_uuid"] == first["message_id"]
+            assert first["result_boundary"]["marker"] in first["text"]
             self.rows.setdefault(eid, {
                 **params, "execution_id": eid, "host_uuid": params["host_uuid"], "generation": 1,
                 "backend": "antigravity", "role": "worker", "phase": "running" if self.setup else "starting",
                 "ready": self.setup, "native_session_id": "native-not-the-host-uuid",
                 "cwd": "/private/native/workspace", "created_at": 1800000000,
+                "owner": "owned", "durability": "verified", "own_turn": "running",
+                "tasks": {"coverage": "unknown", "items": []}, "wake_pending": None,
+                "fully_idle": None, "active_response": None, "pending_inputs": [],
                 "last_input_uuid": None, "pending_message_uuids": [], "delivery": {
                     "hook_coverage": "observed", "required_incomplete": False, "results": []}})
             if self.lose_launch:
@@ -89,6 +97,8 @@ class RecordingHost:
             self.writes.append(copy.deepcopy(params))
             self.rows[eid]["last_input_uuid"] = params["message_uuid"]
             self.rows[eid]["pending_message_uuids"] = [params["message_uuid"]]
+            self.rows[eid]["pending_inputs"] = [params["message_uuid"]]
+            self.rows[eid]["active_response"] = "A native response is active"
             if self.lose_send:
                 self.lose_send = False
                 raise oc_backend.SeatError("Send reply lost", 5, lost=True)
@@ -124,7 +134,7 @@ def host(monkeypatch):
         "send": forbidden,
     }.items():
         monkeypatch.setattr(oc_seat, name, value)
-    monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: "Task\n\n## Result\nThe fake job landed.\n")
+    monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: fake.socket_note)
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda *a, **k: (None, None))
     return fake
 
@@ -148,7 +158,8 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     first = json.loads(oc_seat.first_input_path(eid).read_text())
     assert first["text"] == oc_seat.quick_prompt(sid=eid, socket=SOCKET, program=PROGRAM, helper=False,
                                                  as_said="as your instructions say",
-                                                 map_handles=["[ap:MAP001]", "[ap:MAP002]"])
+                                                 map_handles=["[ap:MAP001]", "[ap:MAP002]"],
+                                                 attachment=oc_agy.result_instructions(first["result_boundary"]))
     assert row["agent"] == ALIAS and row["model"] == "gemini-4-neon" and row["effort"] == "xhigh"
     assert row["system_prompt"] == "Complete doctrine fixture\nNative overlay fixture\n"
     assert json.loads(row["labels"]["prompt_manifest"])["sources"][0]["sha256"] == "2" * 64
@@ -173,9 +184,11 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     monkeypatch.setattr(oc_socket_wait, "boom_wait", lambda *a, **k: None)
     assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == 2
     assert eid in capsys.readouterr().out
-    row["phase"] = "done"
+    settle(row)
+    host.socket_note += "\n## Result\n" + first["result_boundary"]["marker"] + "\nThe current fake job landed.\n"
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 0
-    assert "The fake job landed" in capsys.readouterr().out
+    final = capsys.readouterr().out
+    assert "The current fake job landed" in final and "The fake job landed" not in final
 
 
 @pytest.mark.parametrize("status", ["accepted", "uncertain", "withheld", "failed", "unknown"])
@@ -194,6 +207,7 @@ def test_first_input_reconciliation(host, monkeypatch, status):
     again = oc_seat.finish_first_input(eid, host=host)
     assert not again["sent"] and again["state"] == status
     assert len(host.writes) == 1 and [op for op, _ in host.calls].count("launch") == 1
+    assert json.loads(oc_seat.first_input_path(eid).read_text())["result_boundary"] == first["result_boundary"]
 
 
 def test_lost_send_and_registration_reply_never_relaunch_or_repeat(host):
@@ -408,3 +422,153 @@ def test_failed_first_input_record_prevents_any_native_contact(host, monkeypatch
     with pytest.raises(oc_backend.SeatError, match="could not be persisted"):
         launch()
     assert not host.calls
+
+
+def settle(record):
+    """The actual host's independent positive work settlement, not a phase-only test shortcut."""
+    record.update(owner="owned", durability="verified", state="ready", setup_complete=True,
+                  choices={"verified": True}, own_turn="idle", active_response=None,
+                  tasks={"coverage": "complete", "items": []}, wake_pending=False, fully_idle=True,
+                  pending_inputs=[], pending_message_uuids=[], final_response={"stopReason": "end_turn"})
+    record["delivery"].setdefault("complete", not record["delivery"]["required_incomplete"])
+    record["phase"] = native_phase(record, record["delivery"])
+
+
+def attention_record(**changes):
+    record = {"execution_id": "agy-11111111-1111-4111-8111-111111111111", "socket": SOCKET,
+              "first_launched_at": 2000, "labels": {"kind": "seat", "title": "An attention-state worker"},
+              "delivery": {"complete": False, "required_incomplete": True, "results": [
+                  {"result_id": "r1", "required": True, "state": "incomplete", "reason": "Required source missing"}]}}
+    settle(record)
+    record.update(changes)
+    record["phase"] = native_phase(record, record["delivery"])
+    return record
+
+
+@pytest.mark.parametrize("work", [
+    {"own_turn": "running", "active_response": "A native response is active"},
+    {"active_response": "A native response is active"},
+    {"tasks": {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}},
+    {"wake_pending": True},
+    {"fully_idle": False},
+    {"pending_inputs": ["input-1"]},
+    {"pending_message_uuids": ["input-1"]},
+    {"owner": "unknown"},
+    {"tasks": {"coverage": "unknown", "items": []}},
+], ids=["own turn", "response", "task", "wake", "not fully idle", "input", "input alias",
+        "unknown owner", "unknown task coverage"])
+def test_attention_keeps_independent_live_or_uncertain_socket_occupancy(host, monkeypatch, work):
+    record = attention_record(**work)
+    assert record["phase"] in ("attention", "unknown")
+    monkeypatch.setattr(oc_agy, "sessions_on_socket", lambda socket: [record])
+    row, = oc_seat.agy_session_rows(SOCKET)
+    assert row["busy"] and row["phase"] == record["phase"]
+    assert row["state"] in ("BUSY", "?")
+    with pytest.raises(SystemExit, match="already has a session"):
+        oc_seat.guard_socket(SOCKET, False, claude=True)
+    oc_seat.guard_socket(SOCKET, True, claude=True)  # The existing explicit override is unchanged.
+
+
+@pytest.mark.parametrize("owner", ["owned", "gone"])
+def test_positively_settled_attention_releases_its_socket(host, monkeypatch, owner):
+    record = attention_record(owner=owner)
+    assert record["phase"] == "attention"
+    monkeypatch.setattr(oc_agy, "sessions_on_socket", lambda socket: [record])
+    row, = oc_seat.agy_session_rows(SOCKET)
+    assert not row["busy"] and row["state"] == "attention"
+    oc_seat.guard_socket(SOCKET, False, claude=True)
+
+
+def test_positively_settled_done_releases_its_socket(host):
+    eid = launch()
+    settle(host.rows[eid])
+    assert host.rows[eid]["phase"] == "done"
+    assert not oc_seat.agy_session_rows(SOCKET)[0]["busy"]
+    oc_seat.guard_socket(SOCKET, False, claude=True)
+
+
+@pytest.mark.parametrize("edit", ["", "\nAn unrelated note edit.\n", "\n## Notes\nAn unrelated heading.\n"])
+def test_reused_socket_old_result_is_not_current_collection_by_id_or_socket(host, monkeypatch, capsys, edit):
+    old = "Assigned task.\n\n## Result\nThe previous worker's report must stay historical.\n"
+    host.socket_note = old
+    eid = launch()
+    settle(host.rows[eid])
+    host.socket_note += edit
+    monkeypatch.setattr(oc_socket_wait, "boom_wait", lambda *a, **k: None)
+    capsys.readouterr()
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
+    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == 4
+    output = capsys.readouterr().out
+    assert "The previous worker's report" not in output
+    assert host.socket_note == old + edit
+    assert len(host.writes) == 1
+
+
+@pytest.mark.parametrize("heading", ["## Result", "## PARTIAL", "**PARTIAL**"])
+def test_current_attributed_result_collects_by_id_and_socket_without_removing_history(
+        host, monkeypatch, capsys, heading):
+    old = "Assigned task.\n\n## Result\nPrevious report retained as history.\n"
+    host.socket_note = old
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    boundary = json.loads(record["labels"]["result_boundary"])
+    host.socket_note += f"\n{heading}\n\n{boundary['marker']}\nCurrent assignment report.\n"
+    monkeypatch.setattr(oc_socket_wait, "boom_wait", lambda *a, **k: None)
+    capsys.readouterr()
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 0
+    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == 0
+    output = capsys.readouterr().out
+    assert "Current assignment report." in output and "Previous report retained" not in output
+    assert host.socket_note.startswith(old) and len(host.writes) == 1
+
+
+@pytest.mark.parametrize("placement", ["footer", "quoted", "code"])
+def test_result_attribution_in_old_body_or_quoted_data_does_not_land_current_output(host, placement):
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    marker = json.loads(record["labels"]["result_boundary"])["marker"]
+    body = {"footer": "Old report.\n" + marker, "quoted": "> " + marker,
+            "code": "```text\n" + marker + "\n```"}[placement]
+    host.socket_note = "Task\n\n## Result\n" + body
+    assert oc_agy.collection(record)[0] == 4
+
+
+def test_foreign_execution_or_input_result_cannot_complete_current_assignment(host):
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    boundary = json.loads(record["labels"]["result_boundary"])
+    for wrong in (
+        oc_agy.result_boundary("agy-" + str(uuid.uuid4()), SOCKET, boundary["message_uuid"]),
+        oc_agy.result_boundary(eid, SOCKET, str(uuid.uuid4())),
+    ):
+        host.socket_note = "Task\n\n## Result\n" + wrong["marker"] + "\nNot this assignment.\n"
+        assert oc_agy.collection(record)[0] == 4
+    record["last_input_uuid"] = str(uuid.uuid4())
+    assert oc_agy.collection(record)[0] == 5
+    assert len(host.writes) == 1
+
+
+@pytest.mark.parametrize("raw", [None, "not JSON", "{}"])
+def test_missing_or_unmatched_result_boundary_is_unknown_not_old_success(host, raw):
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    record["labels"]["result_boundary"] = raw
+    assert oc_agy.collection(record)[0] == 5
+
+
+def test_result_transport_unknown_and_no_map_attachment_input_remain_exact(host):
+    attachment = "The supplied task attachment remains byte-exact.\n"
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, map_handles=[], attachment=attachment)
+    record = host.rows[eid]
+    settle(record)
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    assert first["text"].endswith(attachment)
+    assert first["text"] == host.writes[0]["original"] == host.writes[0]["submitted"]
+    assert "Your Project Map" not in first["text"]
+    def unavailable(_):
+        raise OSError("Socket transport unavailable")
+    assert oc_agy.collection(record, read=unavailable)[0] == 5

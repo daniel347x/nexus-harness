@@ -2294,13 +2294,13 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias through ordinary quick seats. Record the exact first input before host launch preparation; consume the single native composer and the existing title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias through ordinary quick seats. Persist the exact first input and its current Result attribution before host contact, retain that boundary in launch labels, and consume the single native composer plus existing title map stamp and parent owners.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
                     line=None, parent=None) -> str:
-    """Fresh host registration and one exact first input; no native owner or doctrine composer here."""
+    """Fresh host registration and one exact input with current Result attribution; no native owner/composer here."""
     choice = oc_backend.native_quick_worker(agent)
     if not choice or choice.get("backend") != "antigravity":
         raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
@@ -2317,11 +2317,18 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                         quick=True, facts=facts, role_read=not helper)
     line = vocab.clean_line(line) or facts.get("line")
     eid = oc_agy.new_execution_id()
+    import uuid
+    mid = str(uuid.uuid4())
+    boundary = oc_agy.result_boundary(eid, socket, mid)
+    result_attachment = oc_agy.result_instructions(boundary)
+    if attachment and not attachment.isspace():
+        result_attachment += "\n\n" + attachment
     first = record_first_input(eid, "antigravity",
                                quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                             as_said="as your instructions say", map_handles=map_handles,
-                                            attachment=attachment),
-                               send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
+                                            attachment=result_attachment),
+                               send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
+                               message_id=mid, result_boundary=boundary)
     # No child host contact before the durable first-input record, including cosmetic history.
     run_number = None if helper else SocketRunNumber(socket)
     guard_socket(socket, force, claude=True, exclude=eid)  # no dependence on OpenCode, nor on our own recovery hint
@@ -2345,6 +2352,8 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                         program=program, socket=socket, line=line, parent=parent_seat, conductor=numbered,
                         quick=True, manager_session=manager_session())
     labels, provenance = vocab.antigravity(start, title=full_title, variant=choice["effort"],
+                                           result_boundary=json.dumps(first["result_boundary"], ensure_ascii=False,
+                                                                      separators=(",", ":")),
                                            prompt_manifest=json.dumps({k: v for k, v in composed.items() if k != "text"},
                                                                       ensure_ascii=False, separators=(",", ":")),
                                            native_context_reference=json.dumps(choice["context_reference"],
@@ -2398,19 +2407,24 @@ def first_input_path(sid: str) -> Path:
 #   id=oc-seat@record_first_input,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Persist the first quick input and preallocated session/message ids before creation. Native host messages use UUIDs; Antigravity requires this durable record before host contact while existing backend failure behavior stays unchanged.,
+#   comment=Persist the exact first input and preallocated session/message ids before creation. Antigravity also retains its current Result attribution in that same record before host contact; existing backend behavior stays unchanged.,
 # ]
-def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str) -> dict:
+def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str,
+                       message_id: str | None = None, result_boundary: dict | None = None) -> dict:
     """Record one fresh start's first message before its session `sid` is created → the record, whose `message_id`
     is pinned here (new_message_id for OpenCode, a UUID for either native host backend), so the start sends exactly
     this message under exactly this id and a later finish_first_input can send the same. Written whole (a .part file,
     then a rename); records older than FIRST_INPUT_DAYS are removed on the way. A failed write prints one ⚠️ line and
     the existing backends start as before, with no later finish possible. Antigravity instead requires persistence
-    before host contact, as its exact-input contract specifies."""
+    before host contact, as its exact-input contract specifies. Its starter can preallocate the message id and
+    bind Result attribution to it in this same recovery record; finishing an input never changes that boundary."""
     import uuid
     record = {"v": 1, "backend": backend, "session": sid, "socket": socket,
-              "message_id": str(uuid.uuid4()) if backend in ("claude", "antigravity") else new_message_id(time.time() * 1000),
+              "message_id": message_id or (str(uuid.uuid4()) if backend in ("claude", "antigravity")
+                                            else new_message_id(time.time() * 1000)),
               "text": text, "stamp": stamp, "recorded_at": time.time()}
+    if result_boundary is not None:
+        record["result_boundary"] = result_boundary
     path = first_input_path(sid)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -5016,7 +5030,7 @@ def socket_rows(socket: str, sessions: list[dict], ok: bool, status: dict) -> li
 
 
 def agy_session_rows(socket: str) -> list[dict]:
-    """Ordinary socket discovery from the complete native inventory and the host's phase."""
+    """Keep the host's collection phase separate from independent socket occupancy/work facts."""
     try:
         records = oc_agy.sessions_on_socket(socket)
     except oc_backend.SeatError as error:
@@ -5043,12 +5057,12 @@ def agy_session_rows(socket: str) -> list[dict]:
     for record in records:
         phase = record.get("phase") or "unknown"
         labels = record.get("labels") or {}
+        occupied = oc_agy.socket_occupied(record)
         rows.append({"id": record["execution_id"], "socket": record.get("socket"),
                      "created": record.get("created_at") or record.get("first_launched_at") or 0,
                      "title": labels.get("title") or "", "kind": labels.get("kind") or "seat",
-                     "busy": phase not in ("done", "attention", "gone"),
-                     "state": "BUSY" if phase in ("starting", "running", "waiting") else
-                              "?" if phase == "unknown" else phase,
+                     "busy": occupied, "phase": phase,
+                     "state": "?" if phase == "unknown" else "BUSY" if occupied else phase,
                      "labels": labels})
     return rows
 

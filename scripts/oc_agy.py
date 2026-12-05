@@ -167,8 +167,55 @@ def delivery_lines(record: dict) -> list[str]:
                             if report is not None else "unknown; no host delivery report")]
 
 
+# @beacon[
+#   id=oc-agy@socket_occupied,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Project ordinary socket occupancy from the host's independent ownership turn task wake response and input facts, retaining live attention owners while releasing positively settled attention or done records.,
+# ]
+def socket_occupied(record: dict) -> bool:
+    """Project socket occupancy, not lifecycle: attention can coexist with a live writer.
+
+    Release needs the host's positive idle/empty work facts and known ownership.
+    This performs no native observation, recovery or phase transition.
+    """
+    if record.get("owner") not in ("owned", "gone") or record.get("durability") != "verified":
+        return True
+    tasks = record.get("tasks") or {}
+    if not isinstance(tasks, dict):
+        return True
+    pending = record.get("pending_inputs", record.get("pending_message_uuids"))
+    return not (
+        record.get("own_turn") == "idle" and not record.get("active_response")
+        and isinstance(pending, list) and not pending and not record.get("pending_message_uuids")
+        and tasks.get("coverage") == "complete" and tasks.get("items") == []
+        and record.get("wake_pending") is False and record.get("fully_idle") is True
+    )
+
+
+def result_boundary(eid: str, socket: str, message_uuid: str) -> dict:
+    """The fresh assignment's output identity, retained with its existing input and launch labels."""
+    return {"execution_id": eid, "socket": socket, "message_uuid": message_uuid,
+            "marker": f"Result execution: {eid} · first input {message_uuid}"}
+
+
+def result_instructions(boundary: dict) -> str:
+    """Report attribution only, not another doctrine composer or a new task grant."""
+    return ("When you land this assignment's ## Result or PARTIAL in your socket, put this exact attribution line "
+            "immediately after its heading, before any title, gate record or human link:\n"
+            + boundary["marker"] + "\n"
+            "Append a new current result section and preserve earlier reports as history. This line identifies "
+            "this execution and first input; it adds no task or write permission.")
+
+
+# @beacon[
+#   id=oc-agy@collection,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Qualify native done with required delivery and a landed socket Result attributed to the exact execution and first input stored at launch; prior reports and unrelated note edits cannot complete the current assignment.,
+# ]
 def collection(record: dict, *, read=None) -> tuple[int, str]:
-    """Job collection adds a landed socket Result to native done, never the reverse."""
+    """Native done additionally needs this assignment's attributed Result, never an older socket marker."""
     delivery = record.get("delivery")
     if delivery is None:
         return EXIT_UNKNOWN, "Required delivery coverage is unavailable."
@@ -179,6 +226,14 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
     socket = record.get("socket")
     if not socket:
         return EXIT_ATTENTION, "The quick worker has no recorded socket."
+    try:
+        raw = (record.get("labels") or {}).get("result_boundary")
+        boundary = json.loads(raw) if isinstance(raw, str) else None
+        expected = result_boundary(record["execution_id"], socket, record["last_input_uuid"])
+        if boundary != expected or not record["last_input_uuid"]:
+            raise ValueError("The launch boundary does not match this execution and input.")
+    except (KeyError, TypeError, ValueError):
+        return EXIT_UNKNOWN, "The current execution/input Result boundary is unavailable; old reports remain history."
     import oc_socket_wait
     try:
         note = (read or oc_socket_wait.read_socket)(socket)
@@ -187,6 +242,11 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
     mark = oc_socket_wait.landed(note)
     if mark is None:
         return EXIT_ATTENTION, "Native work ended without a current socket Result or PARTIAL."
+    # Attribution must be the first content after the actual landed heading, not
+    # an old Result's quoted example, a source citation or an unrelated note edit.
+    first = next((line.strip() for line in note.splitlines()[mark[1] + 1:] if line.strip()), None)
+    if first != boundary["marker"]:
+        return EXIT_ATTENTION, "Native work ended without a Result attributed to this execution and first input."
     return 0, oc_socket_wait.result_tail(note, mark[1], len(note))
 
 
@@ -194,7 +254,7 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observe the host phase through ordinary seat wait. Native done additionally needs its socket Result and complete required delivery; viewer expiry never stops native work.,
+#   comment=Observe the host phase through ordinary seat wait. Native done additionally needs the current execution/input attributed socket Result and complete required delivery; attention never certifies owner release and viewer expiry never stops native work.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None, terminal=None) -> int:
