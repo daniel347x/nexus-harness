@@ -7,9 +7,10 @@ import json
 from pathlib import Path
 import random
 
-from engine.meta import Meta, export, fold, render
+from engine.meta import Meta, export, fold, index, render, rules
 from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.store import Store
+from test_engine_meta import C1, C2, P as PROG, build, card, socket_name
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "meta"
 EVENTS = [json.loads(line) for line in (FIXTURES / "sample-shape-RT86BM.events.jsonl").read_text(encoding="utf-8")
@@ -102,3 +103,187 @@ def test_the_export_appends_each_event_once_rotates_and_rewrites_the_shape(tmp_p
     assert export.export_program(meta, "[ap:PROG01]", now=1_800_000_201.0) == 0          # the rotated file counts
     no_library = Meta(Store.memory(), None, feeds=feeds)
     assert export.library_root(no_library) is None                                       # a test store exports nowhere
+
+
+# ---------------------------------------------------------------- U04 G3.2 · the shape reads the leg rows (§6.11)
+# The fixtures are Meta's own step over the in-memory feeds the engine's tests use (test_engine_meta.build:
+# MemoryRecords roots, children and sockets over a memory store): a program first seen, its legs dispatched by the
+# listing, a landing the journal never announced. Journal events are written as the export test above writes them; a
+# leg row no journal announced is planted through Meta's own index writer (test_engine_meta_legs' way of writing the
+# earlier engine's rows), because that is the state §6.0 fact 6 describes: the row says landed, the journal is silent.
+
+T0 = 1_800_000_000.0
+
+
+def _indexed(**kw):
+    """The real Meta over test_engine_meta's program, indexed by its step: a Conductor's session names it, so the step
+    reads its root and its children once and writes the program and leg rows the five questions and the shape read."""
+    meta, feeds, clock = build(**kw)
+    feeds["claude"].put(card(C1, title=f"{PROG}-001 · Demo"))
+    assert meta.step(clock["now"])["errors"] == []
+    return meta, feeds, clock
+
+
+def _leg_event(meta, at, socket, *, status="dispatched", line="build", leg=1):
+    """One ``leg.changed`` in the store's journal, as the export test writes one: the shape's only source of a leg."""
+    return meta.store.event("meta", "leg.changed", at=at, program=PROG, subject=f"[ap:{socket}]", status=status,
+                            line=line, leg=leg)
+
+
+def _leg_row(meta, *rows):
+    """Leg rows through Meta's own index writer, as the program view reads them (``index.legs``)."""
+    with meta.store.write("meta") as tx:
+        for row in rows:
+            index.put_leg(tx, {"program": PROG, "line": "build", "leg": 1, "title": None, "status": "dispatched",
+                               "dispatched_at": None, "started_at": None, "landed_at": None, "read_at": T0, **row})
+
+
+def _drawn(shape):
+    """Every leg the shape draws, by its socket core (the lanes' legs alone: ``unplaced`` draws none)."""
+    return {leg["socket"]: leg for lane in shape["lanes"] for leg in lane["legs"]}
+
+
+def _core(socket):
+    """A socket's bare core: the shape draws ``SOCK01``, a program view names ``[ap:SOCK01]``."""
+    return str(socket or "").upper().removeprefix("[AP:").removesuffix("]")
+
+
+def test_shape_takes_leg_status_from_the_rows():
+    """§6.11 and §6.12 item 4 ([ap:GNKOZO]): after the fold every shape leg whose socket core a leg row names takes
+    the row's status — a landing the journal never announced reads landed, its time the row's ``landed_at``; a leg
+    the journal did land keeps the journal's time over the row's; a row still open leaves ``landed`` null, never the
+    time its row happens to carry. The seam: ``legs`` defaults to the index's rows, and an empty list means no rows."""
+    meta, _feeds, _clock = _indexed()
+    _leg_event(meta, T0 + 10, "SOCK01")
+    _leg_event(meta, T0 + 20, "SOCK02")
+    _leg_event(meta, T0 + 30, "SOCK03")
+    _leg_event(meta, T0 + 40, "SOCK02", status="done")                     # the journal's own landing
+    _leg_row(meta, {"socket": "[ap:SOCK01]", "status": "done", "dispatched_at": T0 + 10, "landed_at": T0 + 50},
+             {"socket": "[ap:SOCK02]", "status": "done", "dispatched_at": T0 + 20, "landed_at": T0 + 90},
+             {"socket": "[ap:SOCK03]", "status": "dispatched", "dispatched_at": T0 + 30, "landed_at": T0 + 95})
+    bare = _drawn(fold.shape_of(meta, PROG, legs=[]))                      # a passed empty list: no rows
+    assert (bare["SOCK01"]["status"], bare["SOCK01"]["landed"]) == ("dispatched", None)
+    assert (bare["SOCK02"]["status"], bare["SOCK02"]["landed"]) == ("done", T0 + 40)
+    assert (bare["SOCK03"]["status"], bare["SOCK03"]["landed"]) == ("dispatched", None)
+    shape = meta.program(PROG, shape=True).shape
+    drawn = _drawn(shape)
+    assert (drawn["SOCK01"]["status"], drawn["SOCK01"]["landed"]) == ("done", T0 + 50)      # the row's landing
+    assert (drawn["SOCK02"]["status"], drawn["SOCK02"]["landed"]) == ("done", T0 + 40)      # the journal's time
+    assert (drawn["SOCK03"]["status"], drawn["SOCK03"]["landed"]) == ("dispatched", None)   # open: no time
+    assert {s: (leg["status"], leg["landed"]) for s, leg in _drawn(fold.shape_of(meta, PROG)).items()} == \
+        {s: (leg["status"], leg["landed"]) for s, leg in drawn.items()}                    # the same rows
+
+
+def test_row_only_legs_are_unplaced_and_never_drawn():
+    """§6.11 and §6.12 item 4: a leg row with no leg in the journal is listed in ``shape["unplaced"]`` exactly as
+    §6.11 has it — its socket core, line and leg from the row, its status, its ``dispatched_at`` (null when the record
+    gave none) and ``why`` — counted in ``shape["journal"]["unplaced"]`` and in the coverage sentence, never drawn in a
+    lane, and with no time invented for it."""
+    meta, _feeds, _clock = _indexed()
+    _leg_event(meta, T0 + 10, "SOCK01")
+    _leg_row(meta, {"socket": "[ap:SOCK01]", "status": "dispatched", "dispatched_at": T0 + 10},
+             {"socket": "[ap:SOCK08]", "status": "dispatched", "dispatched_at": None, "line": "audit", "leg": 2},
+             {"socket": "[ap:SOCK09]", "status": "running", "dispatched_at": T0 + 70, "line": "test", "leg": 3})
+    shape = meta.program(PROG, shape=True).shape
+    assert sorted(shape["unplaced"], key=lambda u: u["socket"]) == [
+        {"socket": "SOCK08", "line": "audit", "leg": 2, "status": "dispatched", "dispatched": None,
+         "why": "not in the journal"},
+        {"socket": "SOCK09", "line": "test", "leg": 3, "status": "running", "dispatched": T0 + 70,
+         "why": "not in the journal"}]
+    assert set(_drawn(shape)) == {"SOCK01"}                                 # no lane bar for a row-only leg
+    assert shape["journal"]["unplaced"] == 2
+    assert "2 leg(s) known only from the rows are listed, not drawn" in shape["coverage"]
+
+
+def test_shape_names_its_journal_start_and_store_horizon():
+    """§6.11 and F11: ``shape["journal"]`` names this program's first journal event and the store's oldest event
+    across every program (an older program's event makes them differ), ``legs_from`` says the legs come from the rows;
+    a program with no journal events reads ``since`` null there, never the clock's time, and the coverage sentence
+    names the journal's start in the record's UTC form."""
+    quiet = "[ap:PROG02]"
+    meta, feeds, clock = build()
+    feeds["claude"].put(card(C1, title=f"{PROG}-001 · Demo"))
+    feeds["claude"].put(card(C2, program=quiet, title=f"{quiet}-001 · Other"))
+    feeds["records"].roots[quiet] = {"name": f"{quiet} · Another program", "note": "", "id": "root-two",
+                                     "registry": [], "children": []}
+    assert meta.step(T0)["errors"] == [] and meta.step(T0 + 1)["errors"] == []     # both first seen, one a pass
+    assert meta.changes().events == ()                                     # the steps themselves wrote no event
+    meta.store.event("meta", "leg.changed", at=T0 - 1000, program="[ap:OTHER1]", subject="[ap:SIDE01]",
+                     status="dispatched", line="side", leg=1)              # another program's earlier event
+    _leg_event(meta, T0 + 10, "SOCK01")
+    _leg_event(meta, T0 + 20, "SOCK01", status="done")
+    clock["now"] = T0 + 50_000                                             # a clock no record gave
+    seen = meta.program(PROG, shape=True).shape
+    assert seen["journal"] == {"since": T0 + 10, "store_since": T0 - 1000, "legs_from": "rows", "unplaced": 0}
+    assert f"the store's journal since {rules._utc_text(T0 + 10)}" in seen["coverage"]
+    assert "leg statuses from Program Core's leg rows" in seen["coverage"]
+    assert "0 leg(s) known only from the rows are listed, not drawn" in seen["coverage"]
+    assert rules._utc_text(clock["now"]) not in seen["coverage"]           # nothing comes from the clock
+    silent = meta.program(quiet, shape=True).shape
+    assert silent["journal"] == {"since": None, "store_since": T0 - 1000, "legs_from": "rows", "unplaced": 0}
+    assert ("no journal events for this program (before unit 2, or nothing seen since): its root only"
+            in silent["coverage"])
+    assert "leg statuses from Program Core's leg rows" in silent["coverage"]
+    assert rules._utc_text(clock["now"]) not in silent["coverage"]
+
+
+def test_shape_coverage_stays_a_string():
+    """Preserved (§6.11, §10 item 7): ``coverage`` stays a string beside the new ``journal`` — for a program with
+    journal events and for one without — and ``shape_version`` stays 1, which is all the App reads."""
+    meta, _feeds, _clock = _indexed()
+    _leg_event(meta, T0 + 10, "SOCK01")
+    quiet_meta, quiet_feeds, _ = build()
+    quiet_feeds["claude"].put(card(C1, title=f"{PROG}-001 · Demo"))
+    assert quiet_meta.step(T0)["errors"] == []
+    for shape in (meta.program(PROG, shape=True).shape, quiet_meta.program(PROG, shape=True).shape):
+        assert isinstance(shape["coverage"], str) and shape["coverage"]
+        assert shape["shape_version"] == 1
+
+
+def test_export_and_program_view_draw_the_same_shape(tmp_path):
+    """§6.11: ``export.export_program``'s shape.json and the program view's shape draw from the same leg rows — the
+    same status on every leg, the same row-only legs in ``unplaced`` and the same ``journal`` (``as_of`` is each
+    read's own time) — so a landing the journal never announced reads landed in both, at the row's time."""
+    meta, _feeds, _clock = _indexed(library=tmp_path)
+    _leg_event(meta, T0 + 10, "SOCK01")
+    _leg_event(meta, T0 + 20, "SOCK02")
+    _leg_row(meta, {"socket": "[ap:SOCK01]", "status": "done", "dispatched_at": T0 + 10, "landed_at": T0 + 60},
+             {"socket": "[ap:SOCK02]", "status": "dispatched", "dispatched_at": T0 + 20},
+             {"socket": "[ap:SOCK09]", "status": "running", "dispatched_at": T0 + 30, "line": "audit", "leg": 2})
+    view = meta.program(PROG, shape=True).shape
+    assert export.export_program(meta, PROG, now=T0 + 100, force=True) == 2
+    written = json.loads((tmp_path / "PROG01" / "shape.json").read_text(encoding="utf-8"))
+    assert {s: leg["status"] for s, leg in _drawn(written).items()} == \
+        {s: leg["status"] for s, leg in _drawn(view).items()}
+    assert written["unplaced"] == view["unplaced"] and written["journal"] == view["journal"]
+    for shape in (written, view):
+        assert (_drawn(shape)["SOCK01"]["status"], _drawn(shape)["SOCK01"]["landed"]) == ("done", T0 + 60)
+
+
+def test_the_reported_mismatch_closes():
+    """[ap:GNKOZO] in miniature (§6.0 fact 6, §6.11): legs dispatched in the journal, one landed only by rehydration
+    (``_read_socket(..., announce=False)``) and one listed landed from the program's first sight
+    (``_read_children(..., announce=False)``) — no ``leg.changed`` landing for either — and the shape's open legs now
+    equal the program view's ``running``, with the landed leg drawn landed and no time invented for it."""
+    meta, feeds, _clock = build(children=[{"id": "sock00", "name": socket_name("SOCK00", "audit", 1, "done"),
+                                           "created": T0}])
+    feeds["claude"].put(card(C1, title=f"{PROG}-001 · Demo"))
+    assert meta.step(T0)["errors"] == []                    # first seen: SOCK00 from its title, no leg.changed
+    feeds["records"].roots[PROG]["children"] = [
+        {"id": "sock00", "name": socket_name("SOCK00", "audit", 1, "done"), "created": T0},
+        {"id": "sock01", "name": socket_name("SOCK01", "build", 1), "created": T0 + 10},
+        {"id": "sock02", "name": socket_name("SOCK02", "build", 2), "created": T0 + 20}]
+    feeds["journal"].append({"kind": "create", "outcome": "accepted", "target": "sock01", "parent": "root-uuid"})
+    assert meta.step(T0 + 30)["errors"] == []               # the two new legs, announced dispatched
+    feeds["records"].sockets["[ap:SOCK01]"] = {"id": "sock01", "name": socket_name("SOCK01", "build", 1),
+                                               "note": "## Result\nDone."}
+    assert meta.step(T0 + 40)["errors"] == []               # SOCK01 rehydrated: done, no leg.changed
+    assert [e for e in meta.changes().events if e.kind == "leg.changed" and e.facts.get("status") == "done"] == []
+    view = meta.program(PROG)
+    shape = meta.program(PROG, shape=True).shape
+    drawn = _drawn(shape)
+    open_legs = {socket for socket, leg in drawn.items() if leg["status"] in ("dispatched", "running")}
+    assert open_legs == {_core(r.socket) for r in view.running}        # the gap the report names, closed
+    assert open_legs == {"SOCK02"}                                     # one leg still running
+    assert (drawn["SOCK01"]["status"], drawn["SOCK01"]["landed"]) == ("done", None)   # landed, no time invented
+    assert [u["socket"] for u in shape["unplaced"]] == ["SOCK00"] and shape["unplaced"][0]["status"] == "done"
