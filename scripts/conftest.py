@@ -3,9 +3,93 @@
 The scripts find the host at its default socket unless OC_CLAUDE_HOST_SOCKET says otherwise, and oc_seat now asks the
 Claude host about every socket it guards. Every test therefore starts with OC_CLAUDE_HOST_SOCKET pointing at a private
 path where no host listens (a test that wants a host sets its own), and with the routing switch cleared.
+
+It also holds the parallel mode's two hooks (`run_tests.sh --parallel N`): each xdist worker gets its own TMPDIR, and
+the files and tests in EXCLUSIVE carry the `exclusive` marker, so they run alone after the parallel pass.
 """
-import pytest
 import json
+import os
+from pathlib import Path
+import tempfile
+
+import pytest
+
+# The exclusive group: what `run_tests.sh --parallel N` keeps out of the parallel pass and runs alone, serially and in
+# its usual order, once that pass ends. An entry is a whole file ("test_x.py") or one test function, every one of its
+# parametrizations ("test_x.py::test_y", "test_x.py::Class::test_y"). A test belongs here when it asserts a wall-clock
+# bound of two seconds or less or a two-sided wall-clock window, measures the code's own speed or event-loop lag, or
+# runs a real-process proof; or when its ids differ from one collection to the next (xdist refuses the whole parallel
+# pass unless every worker collects the same ids in the same order). A whole file is listed when it is that proof
+# throughout. A serial run (no --parallel) ignores the marker; @pytest.mark.exclusive on a test does the same as an
+# entry. test_run_tests.py checks that every entry still names a file and a test that exist.
+EXCLUSIVE = {
+    "test_claude_frontdoor_door.py": "answers within 1 s while the core's loop is held; a 0.9-5 s restart window",
+    "test_claude_observations.py::test_current_and_legacy_full_effect_grammar":
+        "random ids: uuid.uuid4() in its parametrize",
+    "test_claude_questions_c2_views.py::test_the_tripwire_stops_asking_at_its_timeout":
+        "a 2 s window that must see 1-3 asks",
+    "test_claude_reader_catalog.py": "0.9-3 s waits and sub-second wakes",
+    "test_claude_reader_exit.py": "the END_GRACE window (1-3.5 s)",
+    "test_claude_reader_failures.py": "event-loop lag (LOOP_LAG_BLOCKED_MS) and sub-1.5 s waits",
+    "test_claude_reader_life.py": "a kill noticed within 2 s",
+    "test_claude_reader_waits.py": "0.9-3 s waits and sub-second wakes",
+    "test_claude_rows.py::test_requeue_isolates_unusable_row_sets_as_durable_unreadable":
+        "random ids: SqliteRows.empty()'s fresh epoch in its parametrize",
+    "test_claude_stdio_probe.py::test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once":
+        "a slow proof is cut within 2 s",
+    "test_claude_stdio_probe.py::test_timeout_requires_matching_replies_and_exit_kills_only_its_pid":
+        "a 0.75 s timeout",
+    "test_claude_syncer_group.py::test_an_inline_start_removes_a_left_boundary_and_its_reader_answers_at_once":
+        "an answer within 0.5 s",
+    "test_claude_syncer_group.py::test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it":
+        "control frames wake within 0.5 s",
+    "test_engine_check.py::test_accepting_connections_or_headers_is_not_a_real_answer": "a refusal within 1 s",
+    "test_engine_check.py::test_real_requests_answer_in_time_with_auth_and_record_latency": "a real request's latency",
+    "test_engine_deadline.py": "deadline windows (2-8 s) against a real daemon stand-in",
+    "test_engine_meta.py::test_budgets_a_pass_over_5000_cards_a_cold_and_an_indexed_program":
+        "performance budget: 0.05 s and 1 s passes over 5000 cards",
+    "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
+    "test_observer_budget_real.py": "real-process proofs; a 0.3-2.5 s cleanup window",
+    "test_oc_allocator_journal.py::test_many_attempts_have_a_small_indexed_read": "performance budget: 0.1 s",
+    "test_oc_allocator_price.py::test_sweep_efficiency_and_hundred_rows_within_five_seconds":
+        "performance budget: 5 s",
+    "test_oc_cached_reads.py::test_a_bounded_run_returns_raises_or_times_out_without_waiting_for_the_work":
+        "returns within 1 s",
+    "test_oc_fork_packet.py::test_begin_returns_unavailable_at_deadline_plus_two": "a 2.0-2.55 s window",
+    "test_oc_fork_packet.py::test_subprocess_at_deadline_is_killed": "a 0.33-0.9 s window",
+    "test_oc_history_concurrency.py::test_busy_publication_lock_has_a_bounded_prune_wait": "a bounded wait within 2 s",
+    "test_oc_payload_proxy.py::test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false":
+        "a relayed refusal within 2 s",
+    "test_oc_quick_reconnect_real.py": "real-process proof (a throwaway OpenCode server)",
+    "test_oc_view_run.py::test_detachment_real_pipe_draining_parent_does_not_wait_for_child": "returns within 1 s",
+    "test_root_search_guard.py::test_a_long_argument_is_judged_in_linear_time": "performance budget: 0.5 s",
+}
+
+
+def pytest_configure(config):
+    """Register the `exclusive` marker; give each xdist worker its own TMPDIR beneath the runner's private one, so a
+    fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers."""
+    config.addinivalue_line("markers", "exclusive: runs alone after the parallel pass of run_tests.sh --parallel N")
+    worker, base = os.environ.get("PYTEST_XDIST_WORKER"), os.environ.get("TMPDIR")
+    if worker and base:
+        own = Path(base) / worker
+        own.mkdir(exist_ok=True)
+        os.environ["TMPDIR"] = str(own)
+        tempfile.tempdir = None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Mark `exclusive` every test that EXCLUSIVE names by file or by function, before `-m` selects (hence tryfirst)."""
+    here = Path(__file__).parent
+    for item in items:
+        try:
+            name = Path(item.path).relative_to(here).as_posix()
+        except ValueError:
+            continue
+        function = item.nodeid.split("::", 1)[-1].split("[", 1)[0]
+        if name in EXCLUSIVE or f"{name}::{function}" in EXCLUSIVE:
+            item.add_marker(pytest.mark.exclusive)
 
 
 @pytest.fixture(autouse=True)

@@ -158,6 +158,7 @@ import oc_usage_grok  # noqa: F401
 import oc_usage_openrouter  # noqa: F401
 import oc_usage_ollama  # noqa: F401
 import oc_usage_opendesign  # noqa: F401
+import oc_usage_cmdcode  # noqa: F401
 import oc_usage_ledger  # noqa: F401  (registry-only: the estimate for plans with no usage endpoint)
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses

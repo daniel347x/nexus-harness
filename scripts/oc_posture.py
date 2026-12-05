@@ -337,12 +337,12 @@ def meter_point_scale(unit, limit_value) -> float:
 #   id=oc-posture@read_logins,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read quota windows with original source age; every stale or failed meter is unknown, never usage, room or burn. Configured real Go and Open Design readers exclude retained ledger estimates so one account never contributes two sources to the allocator band.,
+#   comment=Read quota windows with original source age; every stale or failed meter is unknown, never usage, room or burn. Configured real Go, Open Design and Command Code readers exclude retained ledger estimates so one account never contributes two sources to the allocator band.,
 # ]
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
     """Retain source age but clear stale usage, room and burn for every meter and estimate.
-    Configured Go and Open Design use their real meters, never retained or historical ledger rows.
+    Configured Go, Open Design and Command Code use their real meters, never retained or historical ledger rows.
     Read-only consumers need only the existing meter table."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
@@ -355,7 +355,7 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         # way `oc.sh usage_db pace` does, on pace_report's own connection.
         rows = quota.pace_report(str(db_path), aim=aim, now=now, until=until)
     logins, balances = [], []
-    real_readers = {provider for provider in ("opendesign", "opencode-go") if _reader_configured(provider)}
+    real_readers = {provider for provider in ("opendesign", "opencode-go", "commandcode") if _reader_configured(provider)}
     for row in rows:
         family = METER_FAMILIES.get(row["provider"])
         if row["provider"] == "ledger":
