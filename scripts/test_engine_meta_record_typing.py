@@ -83,12 +83,15 @@ def test_first_seen_program_children_are_typed_but_cold_reads_never_type():
     assert rows(meta)[0]["ap"] == "[ap:HUMAN]" and rows(meta)[0]["kind"] == "human"
 
 
-def test_a_duplicate_ap_in_the_same_listing_has_no_chosen_node():
+@pytest.mark.parametrize("conflict", [False, True])
+def test_a_duplicate_ap_in_the_same_listing_has_no_chosen_node(conflict):
     meta, feeds = tracked()
     created(feeds, [{"id": "one", "name": "[ap:COPY] 🗣️ For the human #prog-human"},
-                    {"id": "two", "name": "[AP:copy] 🗣️ For the human #prog-human"}])
+                    {"id": "two", "name": "[AP:copy] " + ("⚖️ DECISION #prog-decision" if conflict
+                                                         else "🗣️ For the human #prog-human")}])
     assert meta.step(T0 + 5)["errors"] == []
     assert (rows(meta)[0]["carriers"], rows(meta)[0]["node"]) == (2, None)
+    assert rows(meta)[0]["kind"] == ("unknown" if conflict else "human")
 
 
 @pytest.mark.parametrize("part", ["classify", "put"])
@@ -96,7 +99,8 @@ def test_a_typing_failure_is_named_without_stopping_the_pass_and_is_read_again(p
     meta, feeds = tracked()
     bad = {"id": "bad", "name": socket_name("BAD001", "build", 1)}
     good = {"id": "good", "name": "[ap:GOOD01] 🗣️ For the human #prog-human"}
-    created(feeds, [bad, good])
+    copy = {"id": "bad-copy", "name": "[ap:BAD001] ⚖️ DECISION #prog-decision"}
+    created(feeds, [bad, good, copy])
     feeds["claude"].put(card(W1, socket="[ap:BAD001]", parent=C1, busy=True, created=T0 + 1))
     cursor = index.cursors(meta.store)["workflowy"]["cursor"]
     classify, put = kinds.classify, records.put
@@ -121,7 +125,29 @@ def test_a_typing_failure_is_named_without_stopping_the_pass_and_is_read_again(p
     assert [row["ap"] for row in rows(meta)] == (["[ap:GOOD01]"] if part == "classify" else ["[ap:BAD001]"])
     assert meta.step(T0 + 10)["errors"] == []
     assert [row["ap"] for row in rows(meta)] == ["[ap:BAD001]", "[ap:GOOD01]"]
+    assert records.record(meta.store, "bad001")["kind"] == "unknown"  # no failed or conflicting carrier wins
     assert index.cursors(meta.store)["workflowy"]["cursor"] != cursor
+
+
+@pytest.mark.parametrize("part", ["classify", "put"])
+def test_first_seen_typing_failures_retry_without_another_workflowy_read(part, monkeypatch):
+    child = {"id": "human", "name": "[ap:HUMAN] 🗣️ For the human #prog-human"}
+    meta, feeds, _ = build(children=[child])
+    feeds["records"].roots[P]["name"] = f"{P} Demo #prog-root"
+    feeds["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+
+    def failed(*a, **kw):
+        raise RuntimeError("first-sight typing failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kinds if part == "classify" else records, part, failed)
+        report = meta.step(T0)
+    assert any("record kinds" in line and "RuntimeError" in line for line in report["errors"])
+    assert index.program(meta.store, P) is not None and records.record(meta.store, "human") is None
+    reads = feeds["records"].reads
+    assert meta.step(T0 + 5)["errors"] == []
+    assert records.record(meta.store, "human")["kind"] == "human"
+    assert feeds["records"].reads == reads
 
 
 def test_the_children_loop_has_no_typing_cap():

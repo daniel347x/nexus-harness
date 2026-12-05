@@ -395,6 +395,8 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
             report["inserted"] = put(tx, pending)
     report["elapsed_seconds"] = time.monotonic() - started
     return report
+
+
 # @beacon[
 #   id=engine-meta-records@reconcile_carriers,
 #   slice_labels=opc-engine,

@@ -145,6 +145,7 @@ class Meta:
         self.snapshot = snapshot
         self.clock = clock
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
+        self._kind_retry: dict[tuple, tuple] = {}   # failed first-sight facts, retried without another Workflowy read
 
     @classmethod
     def open(cls, *, seats=None, **kw) -> "Meta":
@@ -180,6 +181,9 @@ class Meta:
         changed: dict[str, dict] = {}
         inferred: dict[str, dict] = {}
         carriers: dict[str, set] = {}
+        inputs: dict[tuple, tuple] = {}
+        attempted: set[tuple] = set()
+        failed_aps: set[str] = set()
         typed = None
         typing_failed = False
 
@@ -187,28 +191,50 @@ class Meta:
         # children loop; no second inventory pass or Workflowy read, and never a new judgment of a stored AP.
         def infer_record(child, program, ap):
             nonlocal typed, typing_failed
+            key = (program, ap, child.get("id"))
+            if key in attempted:
+                return
+            attempted.add(key)
             try:
                 if typed is None:
                     record_kinds.ensure(self.store)
                     typed = {row["ap"] for row in self.store.read("SELECT ap FROM meta_records")}
                 if ap in typed:
                     return
+                inputs[key] = (dict(child), program, ap)
+                if ap in failed_aps:
+                    self._kind_retry[key] = inputs[key]
+                    return
                 nodes = carriers.setdefault(ap, set())
                 if child.get("id"):
                     nodes.add(child["id"])
-                if ap in inferred:
-                    inferred[ap].update(carriers=len(nodes), node=next(iter(nodes)) if len(nodes) == 1 else None)
-                    return
                 catalog = kinds.load_kinds()
                 answer = kinds.classify(child, ({"name": f"{program} #prog-root"},), catalog=catalog)
+                if ap in inferred:
+                    inferred[ap].update(carriers=len(nodes), node=next(iter(nodes)) if len(nodes) == 1 else None)
+                    if any(inferred[ap].get(field) != answer[field] for field in ("kind", "program", "rule")):
+                        inferred[ap].update(kind="unknown", program=None, rule=None)
+                    if inferred[ap]["created_at"] != _epoch(child.get("created")):
+                        inferred[ap]["created_at"] = None
+                    return
                 inferred[ap] = {"ap": ap, **answer, "list_version": catalog.list_version,
                                 "node": next(iter(nodes)) if len(nodes) == 1 else None, "carriers": len(nodes),
                                 "source": "inferred", "typed_at": now, "created_at": _epoch(child.get("created")),
                                 "seen_at": now}
             except Exception as error:  # noqa: BLE001 — typing is Overlay information, never a failed keeper pass
                 typing_failed = True
+                failed_aps.add(ap)
+                inferred.pop(ap, None)
+                self._kind_retry.update({key: args for key, args in inputs.items() if args[2] == ap})
+                self._kind_retry[key] = (dict(child), program, ap)
                 report["errors"].append(f"record kinds {ap}: {type(error).__name__}: "
                                         f"{' '.join(str(error).split())[:200]}")
+
+        # Only failed facts are replayed: a first-seen program is already indexed next pass, so retaining just its
+        # journal cursor would not revisit its children. This is not another inventory pass or a Workflowy read.
+        retry, self._kind_retry = self._kind_retry, {}
+        for args in retry.values():
+            infer_record(*args)
 
         def feed(name, work):
             try:
@@ -275,6 +301,7 @@ class Meta:
                     record_kinds.put(tx, list(inferred.values()))
                 except Exception as error:  # noqa: BLE001 — the journal stays so the next pass reads it again
                     typing_failed = True
+                    self._kind_retry.update(inputs)
                     report["errors"].append(f"record kinds put: {type(error).__name__}: "
                                             f"{' '.join(str(error).split())[:200]}")
             if typing_failed:
