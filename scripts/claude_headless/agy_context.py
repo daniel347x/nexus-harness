@@ -36,12 +36,13 @@ def positive_count(value, *, zero=True):
 #   id=opc@AgyTranscript,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read only the hook-supplied full transcript for this native conversation, verify its committed prefix, retain complete new records and exact cursors, and qualify previous-call usage without cumulative or tokenizer estimates.,
+#   comment=Verify and retain the stable completed native prefix including generic tool errors, stop before mutable records or trailing bytes without claiming continuity loss, and qualify only completed model usage.,
 # ]
 class Transcript:
     """One source identity and committed prefix per frontend generation.
 
-    A partial trailing record is retained by the native file, not projected.
+    A mutable row or partial tail stays beyond the committed frontier. Completed
+    generic ERROR rows are tool facts, not successful model usage or turn errors.
     Replacement, changed prefixes and malformed records are unavailable facts;
     they are never silently treated as a new empty trajectory.
     """
@@ -56,7 +57,7 @@ class Transcript:
             'native_session_id': self.record.get('native_session_id')}
 
     def unavailable(self, reason, source=None):
-        current = dict(source or self.source(), ok=False, reason=reason)
+        current = dict(source or self.source(), ok=False, pending=False, prefix_ok=False, reason=reason)
         if any(fragment in reason for fragment in (
                 'prefix continuity', 'file was replaced', 'repeat or reorder', 'capture differs', 'step gap')):
             current['continuity_lost'] = True
@@ -68,7 +69,7 @@ class Transcript:
                 if entry['generation'] == self.generation]
 
     def observe(self, payload, *, arrival=None):
-        """Complete current-generation rows only; source continuity is P1's responsibility."""
+        """Commit a contiguous completed prefix; qualify pending suffixes without skipping them."""
         source = self.source()
         if source.get('continuity_lost'):
             return source  # No automatic new parse origin after a lost native trajectory.
@@ -105,7 +106,7 @@ class Transcript:
         last_newline = raw.rfind(b'\n')
         end = last_newline + 1
         suffix = raw[offset:end]
-        parsed, position = [], offset
+        parsed, position, pending_reason = [], offset, None
         old_rows = self.rows()
         last_step = old_rows[-1]['step_index'] if old_rows else -1
         epoch = self.record.get('context_epoch', 0)
@@ -120,16 +121,21 @@ class Transcript:
                     raise ValueError('native complete records repeat or reorder a step')
                 if step != last_step + 1:
                     raise ValueError('native complete prefix has a step gap')
-                if row.get('status') != 'DONE':
-                    raise ValueError('native record is not complete')
-                if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
-                    raise ValueError('native record explicitly marks incomplete or cropped content')
                 kind, origin = row.get('type'), row.get('source')
                 if not isinstance(kind, str) or not isinstance(origin, str):
                     raise ValueError('native record lacks type or source provenance')
+                status = row.get('status')
+                if status == 'RUNNING':
+                    pending_reason = 'native record is pending: RUNNING at step ' + str(step)
+                    break  # Later complete rows cannot bridge a mutable gap.
+                if status != 'DONE' and not (status == 'ERROR' and kind == 'GENERIC'):
+                    raise ValueError('native record has an unsupported completion status')
+                if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
+                    raise ValueError('native record explicitly marks incomplete or cropped content')
                 cursor = f'{self.generation}:{position}:{next_position}:{digest(line)}'
                 normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
-                              'content_texts': content_texts(row.get('content')), 'model': row.get('model')}
+                              'status': status, 'content_texts': content_texts(row.get('content')),
+                              'model': row.get('model')}
                 if kind == 'CHECKPOINT':
                     epoch += 1
                 entry = {'generation': self.generation, 'native_session_id': native,
@@ -151,6 +157,12 @@ class Transcript:
                 last_step, position = step, next_position
         except (UnicodeError, ValueError, KeyError, TypeError) as error:
             return self.unavailable(str(error), source)
+        # Only the contiguous completed prefix becomes immutable evidence. A
+        # RUNNING row can be rewritten in place, including its length and all
+        # following offsets, without changing any previously committed byte.
+        end, suffix = position, raw[offset:position]
+        if pending_reason is None and end < len(raw):
+            pending_reason = 'native transcript has a partial trailing record'
         capture = Path(self.record['run_dir']) / f'transcript-{self.generation}.bin'
         try:
             if not capture.exists():
@@ -168,8 +180,8 @@ class Transcript:
         source.update(path=str(path), artifact_root=str(root), file_identity=identity,
                       offset=end, prefix_sha256=digest(raw[:end]), last_step=last_step,
                       observed_at=arrival, capture_path=str(capture), context_epoch=epoch,
-                      ok=end == len(raw), reason='continuous complete native prefix' if end == len(raw) else
-                      'native transcript has a partial trailing record')
+                      ok=pending_reason is None, prefix_ok=True, pending=pending_reason is not None,
+                      reason=pending_reason or 'continuous complete native prefix')
         with self.store.batch():
             for entry in parsed:
                 self.store.agy_put('native', self.sid, entry, entry['normalized']['cursor'])
@@ -188,7 +200,7 @@ def clock(now):
 #   id=opc@agy_context_report,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Report one completed current-generation native input plus cache read, actual reported window, separately labeled measured planning reference and advisory target, and all delivery failures; no context policy blocks a launch or Send.,
+#   comment=Report one DONE model invocation with separate window and advisory references, pending native frontier or actual source failures and qualified delivery residency; no context policy blocks a launch or Send.,
 # ]
 def context_report(store, record, delivery, *, now=None):
     """The private bound tool and operator use this exact same qualified report."""
@@ -198,7 +210,7 @@ def context_report(store, record, delivery, *, now=None):
     generation = record['generation']
     entries = [entry for entry in store.agy_records('native', record['host_uuid'])
                if entry['generation'] == generation and entry['normalized']['type'] == 'PLANNER_RESPONSE'
-               and entry['normalized']['source'] == 'MODEL']
+                and entry['normalized']['source'] == 'MODEL' and entry.get('status') == 'DONE']
     latest = entries[-1] if entries else None
     # The alias owns its measured reference. P2 carries that immutable launch
     # provenance in an ordinary scalar label, not another context_target type.

@@ -384,3 +384,49 @@ def test_actual_p3_boundary(tmp_path):
                    for r in owner.results())
     finally:
         store.db.close()
+
+
+def test_pending_native_frontier_keeps_queue_and_historical_proofs_separate(tmp_path, recording_pure):
+    _, proof = recording_pure
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        owner.retain(post(tmp_path, record), 1)
+        pending = {'ok': False, 'pending': True, 'prefix_ok': True,
+                   'last_step': 1, 'reason': 'native tool record is RUNNING'}
+        # A pending PreInvocation does not poison or consume the retained queue.
+        assert owner.prepare({'initialNumSteps': 3, 'invocationNum': 1}, 'pending boundary',
+                             continuity=pending, watermark=1) == {}
+        assert owner.results()[0]['state'] == 'retained'
+        assert store.agy_records('batch', record['host_uuid']) == []
+        owner.prepare({'initialNumSteps': 3, 'invocationNum': 2}, 'complete boundary',
+                      continuity={'ok': True, 'last_step': 2}, watermark=1)
+        proof.update(state='delivered', delivered=True, reason='synthetic completed delivery',
+                     next_invocation={'cursor': 'consuming native call', 'step_index': 4,
+                                      'model': 'gemini-4-neon-xhigh'})
+        owner.reconcile([], {'ok': True})
+        historical = copy.deepcopy(owner.results()[0]['delivered_at_invocation'])
+        owner.reconcile([], pending)
+        result = owner.results()[0]
+        assert result['state'] == 'delivered' and result['proof']['delivered']
+        assert result['delivered_at_invocation'] == historical and result['observation_pending']
+        assert result['residency'] != 'full original observed'
+        report = owner.report(compact=True)
+        assert report['required_incomplete'] and not report['complete'] and report['observation_pending']
+        assert report['results'][0]['observation_pending']
+        assert report['results'][0]['proof']['delivered']
+        # Once complete observation returns, current residency can be proved again.
+        owner.reconcile([], {'ok': True})
+        assert not owner.report()['observation_pending'] and owner.report()['complete']
+        assert owner.results()[0]['residency'] == 'full original observed'
+        assert owner.results()[0]['delivered_at_invocation'] == historical
+        for state in ('incomplete', 'unknown', 'compacted'):
+            result = owner.results()[0]
+            result.update(state=state, reason='synthetic genuine delivery failure')
+            owner.put(result)
+            owner.reconcile([], pending)
+            assert owner.results()[0]['state'] == state
+            assert owner.report()['required_incomplete']
+    finally:
+        store.db.close()
