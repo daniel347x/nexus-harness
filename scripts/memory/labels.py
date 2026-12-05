@@ -105,12 +105,10 @@ def _mark(text: str) -> str:
 
 
 def _title_core(title) -> str:
-    """Remove the shared own-ID span, preserving decoration and later citations."""
+    """Remove the shared leading identity and decoration, leaving later citations."""
     text = str(title or "")
     own = leading_ap(text)
-    if own:
-        text = text[:own.start()] + text[own.end():]
-    return _mark(text).strip()
+    return _mark(text[own.end():] if own else text).strip()
 
 
 def _tag_set(tags) -> set[str]:
