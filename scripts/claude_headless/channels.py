@@ -443,11 +443,12 @@ def pending_write_bytes(process):
 #   id=opc@channels.tail_tick,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=The sole 50 ms channel poll: stat each resident channel reader once and wake only for new bytes, errors or proved exit; idle sessions have no poll task or wake, and pipe sessions are untouched.,
+#   comment=The sole 50 ms channel poll for Claude and Antigravity: stat each resident channel reader once and wake only for new bytes, errors or proved exit; idle sessions have no poll task or wake, and pipes are untouched.,
 # ]
 async def tail_tick(host):
     while True:
-        for session in list(host.sessions.values()):
+        native = getattr(getattr(host, 'antigravity', None), 'sessions', {})
+        for session in (*host.sessions.values(), *native.values()):
             if isinstance(session.process, Process):
                 session.process.stdout.tick()
                 session.process.stderr.tick()
