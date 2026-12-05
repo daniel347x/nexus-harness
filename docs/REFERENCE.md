@@ -971,7 +971,7 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 ## HTML reports: `oc.sh html`
 
 ```bash
-bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request
+bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
                              [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
@@ -983,11 +983,16 @@ program X sits in (a sealed, archived or missing one needs `--under`), mints the
 folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
 (`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
+and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
 report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
+For card-linked reports, use `oc.sh desk explain`: [Manager memory](memory.md#grill-me-and-explanation-reports).
+
+On every landing, `land` copies a usable `<section id="lead">` to `lead.json` beside the page
+(keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;
+other reports without one land with a warning and no lead.
 
 `land` checks `index.html` (there, not empty, nothing over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid
 without `deterministicIds` warns) and publishes nothing when a check fails. Then it commits the folder to nexus-data,
