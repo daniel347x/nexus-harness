@@ -523,6 +523,423 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
         e.box().value === 'Keep the refused source words.' && e.shown().note.includes('refine failed') &&
         e.sends.rows.length === 0 && !e.d.querySelector('.opc-note-toast') && paid.length === 1);
     });
+    await test(label + ' · Reply core controls and layout · first paint and live tips', async () => {
+      const e = await create(layout);
+      e.open();
+      const q = e.q, box = e.box(), rect = node => node.getBoundingClientRect();
+      check(label + ' · Reply core controls and layout · it opens at once empty focused fixed and titled over the text box',
+        box.value === '' && e.d.activeElement === box && e.w.getComputedStyle(e.d.querySelector('.opc-reply')).position === 'fixed' &&
+        q('.opc-note-title').textContent.startsWith('↩ Replying to Manager’s reply'));
+      check(label + ' · Reply core controls and layout · Refine After --- RA&B Full and Short retain their order and message',
+        q('.opc-note-refine').textContent === 'Refine' && q('.opc-note-after').textContent === 'After ---' &&
+        q('.opc-note-ras').textContent === 'RA&B' && q('.opc-reply-full').textContent === '✍️ Full' &&
+        q('.opc-note-save').textContent === '✍️ Short' && q('.opc-note-end').lastElementChild === q('.opc-note-save') &&
+        q('.opc-reply-full').nextElementSibling === q('.opc-note-save') && q('.opc-reply-card').hidden &&
+        q('.opc-msg-text').textContent.includes('The retry bug is fixed.') && !e.w.opcReply.waiting(TURN));
+      for (const [key, value] of [['refine_think_level', 'xhigh'], ['refine_note_writer_thinking', 'max']]) {
+        e.w.localStorage.setItem(key, value);
+        e.w.dispatchEvent(new e.w.StorageEvent('storage', {key, newValue: value}));
+      }
+      check(label + ' · Reply core controls and layout · Refine warnings are orange and writers and all eight chain choices are red',
+        q('.opc-note-refine').dataset.refineWarning === 'orange' && q('.opc-note-after').dataset.refineWarning === 'orange' &&
+        ['.opc-note-save', '.opc-reply-full', '.opc-note-ras'].every(s => q(s).dataset.refineWarning === 'red') &&
+        e.all('.opc-reply-rab-row button').length === 8 &&
+        e.all('.opc-reply-rab-row button').every(n => n.dataset.refineWarning === 'red'));
+      for (const key of ['refine_think_level', 'refine_note_writer_thinking']) {
+        e.w.localStorage.setItem(key, 'medium');
+        e.w.dispatchEvent(new e.w.StorageEvent('storage', {key, newValue: 'medium'}));
+      }
+      check(label + ' · Reply core controls and layout · changing either setting updates the open controls without disabling work',
+        !q('[data-refine-warning]') && !q('.opc-note-refine').disabled && !q('.opc-note-save').disabled);
+      check(label + ' · Reply core controls and layout · instruction descriptions keep passage rules source context and the four actual writers',
+        /instruction you will give Claude/.test(q('.opc-note-refine').title) &&
+        /nothing goes to that agent until ✍️ Short or ✍️ Full/i.test(q('.opc-note-refine').title) &&
+        /the turn and its conversation go as context/i.test(q('.opc-note-refine').title) &&
+        q('.opc-note-after').title.includes('after the last break line (---, ... or …) or the selection') &&
+        ['Refine → Short blocks', 'Refine → Full blocks', 'After --- → Short blocks', 'After --- → Full blocks',
+          'complete instruction with only that passage replaced'].every(t => q('.opc-note-ras').title.includes(t)) &&
+        /SHORT summary blocks/.test(q('.opc-note-save').title) && /FULL summary blocks/.test(q('.opc-reply-full').title) &&
+        /what you want to ask/.test(q('.opc-note-refine').title) &&
+        /Claude drafts your words for that block/.test(q('.opc-note-save').title) &&
+        /its box stays empty/.test(q('.opc-note-save').title));
+      e.input('PREFIX\n\n---\n\nraw tail'); e.click('.opc-note-after');
+      const call = await e.models.at(0);
+      check(label + ' · Reply core controls and layout · the Refine button waits and After --- reads Cancel with its real stop description',
+        q('.opc-note-refine').disabled && q('.opc-note-after').textContent === 'Cancel' &&
+        /^Stop this Refine/.test(q('.opc-note-after').title));
+      call.answer('Clean tail.'); await e.c.settled();
+      check(label + ' · Reply core controls and layout · successful After --- replaces only its passage and exposes the one Undo',
+        e.box().value === 'PREFIX\n\n---\n\nClean tail.' && !q('.opc-note-undo').hidden);
+      e.click('.opc-note-undo');
+      check(label + ' · Reply core controls and layout · Undo and Redo labels and descriptions follow the actual swap both ways',
+        e.box().value.endsWith('raw tail') && q('.opc-note-undo').textContent === 'Redo' &&
+        /refined text back/.test(q('.opc-note-undo').title) &&
+        (e.click('.opc-note-undo'), e.box().value.endsWith('Clean tail.')) &&
+        q('.opc-note-undo').textContent === 'Undo' && /from before the last Refine/.test(q('.opc-note-undo').title));
+      if (!layout.sheet) {
+        const panel = rect(q('.opc-note-panel')), message = rect(q('.opc-msg')), text = rect(box);
+        check(label + ' · Reply core controls and layout · the desktop panel keeps the larger message beside the box and no phone help button',
+          panel.width >= Math.min(1500, e.w.innerWidth - 40) && message.right <= text.left &&
+          message.width > text.width && message.height >= panel.height * .9 && !q('.opc-msg-grow') && !q('.opc-reply-help'));
+      }
+    });
+    await test(label + ' · Reply core controls and layout · picker headings and read marks', async () => {
+      const e = await create(layout); e.open();
+      await write(e, 'First words. Third words. Fourth words.',
+        related('First heading', 'First words.') + '\n' + MARK + '\n### Unanswered heading\nNo answer yet.' +
+        '\n' + related('Third heading', 'Third words.') + '\n' + related('Fourth heading', 'Fourth words.'));
+      const rows = e.all('.opc-note-block');
+      check(label + ' · Reply core controls and layout · draft previews sit under real summary headings while a blank block has no preview',
+        rows.length === 4 && rows[0].querySelector('.opc-reply-block-draft').textContent === '✎ First words.' &&
+        !rows[1].querySelector('.opc-reply-block-draft') &&
+        rows[2].querySelector('.opc-reply-block-draft').textContent === '✎ Third words.' &&
+        rows[0].querySelector('.opc-note-block-text').firstElementChild.tagName === 'H3' &&
+        !rows[0].querySelector('.opc-note-block-text').textContent.includes('First words.') &&
+        e.w.getComputedStyle(rows[0].querySelector('.opc-reply-block-draft')).fontSize !==
+          e.w.getComputedStyle(rows[0].querySelector('.opc-note-block-text')).fontSize);
+      check(label + ' · Reply core controls and layout · the picker keeps desktop message space and the phone panel host',
+        e.q('.opc-note-picker').parentNode === e.q(layout.sheet ? '.opc-note-panel' : '.opc-note-work'));
+      choose(e, [0, 1, 2, 3]);
+      const blocks = e.pills().filter(p => p.role === 'block'), chip = n => e.q('[data-id="' + blocks[n].id + '"]');
+      check(label + ' · Reply core controls and layout · OK restores focus and only the read draft counts for Send',
+        e.d.activeElement === e.box() && e.box().value === 'First words.' && e.q('.opc-note-save').textContent === 'Send · 1' &&
+        chip(0).querySelector('.dr-mark').textContent === '✓' && chip(1).querySelector('.dr-mark').textContent === '' &&
+        chip(2).querySelector('.dr-mark').textContent === '✎' && chip(3).querySelector('.dr-mark').textContent === '✎' &&
+        e.box().dataset.ring === 'true');
+      check(label + ' · Reply core controls and layout · heading labels tooltips and rendered summaries never include the draft',
+        chip(0).querySelector('.dr-label').textContent === 'First heading' &&
+        chip(0).title === 'First heading' && e.q('.opc-reply-summary').firstElementChild.tagName === 'H3' &&
+        !e.q('.opc-reply-summary').textContent.includes('First words.'));
+      e.pick(blocks[1].id);
+      check(label + ' · Reply core controls and layout · a blank block stays empty with the tick disabled and keeps other read choices',
+        e.box().value === '' && e.q('.opc-reply-tick input').disabled && e.q('.opc-note-save').textContent === 'Send · 1');
+      e.pick(blocks[2].id);
+      check(label + ' · Reply core controls and layout · opening a draft ticks it once and removes its unread mark',
+        e.box().value === 'Third words.' && chip(2).querySelector('.dr-mark').textContent === '✓' &&
+        e.q('.opc-note-save').textContent === 'Send · 2' && !e.pill(blocks[2].id).meta.unread);
+      e.click('.opc-reply-tick input'); e.pick(blocks[0].id); e.pick(blocks[2].id);
+      check(label + ' · Reply core controls and layout · an explicitly unchecked read draft stays held back after switching pills',
+        !e.q('.opc-reply-tick input').checked && e.q('.opc-note-save').textContent === 'Send · 1');
+      e.pick(blocks[0].id); e.click('.opc-note-save'); await e.c.settled();
+      check(label + ' · Reply core controls and layout · Send takes only the read checked draft and leaves unseen and unanswered blocks',
+        e.sends.rows.length === 1 && e.sends.rows[0].text.endsWith('First words.') &&
+        !e.sends.rows[0].text.includes('Third words.') && !e.sends.rows[0].text.includes('Fourth words.') &&
+        !e.pill(blocks[0].id) && e.pill(blocks[1].id).meta.summary.includes('Unanswered heading') &&
+        e.pill(blocks[2].id).text === 'Third words.' && e.pill(blocks[3].id).meta.unread);
+    });
+    await test(label + ' · Reply core controls and layout · menu and help', async () => {
+      const e = await create(layout); e.open(); e.input('Summarize both topics.');
+      e.click('.opc-note-ras');
+      const q = e.q, visible = () => e.all('.opc-reply-rab-row').filter(n => !n.hidden);
+      check(label + ' · Reply core controls and layout · RA&B opens four labelled rows each with its adjacent Send and accessible menu state',
+        visible().length === 4 && visible().every(row => row.children.length === 2 &&
+          row.children[1].textContent === '→ Send' && row.children[1].previousElementSibling === row.children[0]) &&
+        q('.opc-note-ras').getAttribute('aria-haspopup') === 'menu' && q('.opc-note-ras').getAttribute('aria-expanded') === 'true' &&
+        /^Refine → Short blocks → Send: the same, then Send with no further tap/.test(visible()[0].children[1].title) &&
+        e.models.rows.length === 0 && e.writers.rows.length === 0);
+      e.click('.opc-note-ras');
+      check(label + ' · Reply core controls and layout · tapping RA&B again closes only its menu',
+        q('.opc-note-ras-menu').hidden && e.w.opcReply.isOpen() && e.models.rows.length === 0);
+      e.click('.opc-note-ras');
+      e.box().dispatchEvent(new e.w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+      check(label + ' · Reply core controls and layout · Escape closes only the RA&B menu',
+        q('.opc-note-ras-menu').hidden && e.w.opcReply.isOpen());
+      e.click('.opc-note-ras');
+      e.box().dispatchEvent(new e.w.PointerEvent('pointerdown', {bubbles: true}));
+      check(label + ' · Reply core controls and layout · an ordinary press elsewhere closes only the RA&B menu',
+        q('.opc-note-ras-menu').hidden && e.w.opcReply.isOpen());
+      if (layout.sheet) {
+        const before = e.box().getBoundingClientRect().height;
+        e.click('.opc-reply-help');
+        const help = q('.opc-reply-help-sheet'), list = [...help.querySelectorAll('dt')].map(n => n.textContent);
+        check(label + ' · Reply core controls and layout · phone help lists current live descriptions main action first without taking focus or box space',
+          help.dataset.step === 'instruction' && list[0] === '✍️ Short' && list.includes('✍️ Full') &&
+          list.includes('RA&B') && list.includes('Delete pill') && list.includes('⤢') &&
+          help.textContent.includes(q('.opc-note-refine').title) && help.textContent.includes(q('.opc-note-ras').title) &&
+          e.d.activeElement === e.box() && e.box().getBoundingClientRect().height === before);
+        e.input('Words while reading help.');
+        check(label + ' · Reply core controls and layout · input closes only help and keeps exact current words',
+          !q('.opc-reply-help-sheet') && e.box().value === 'Words while reading help.' && e.w.opcReply.isOpen());
+        e.click('.opc-reply-help');
+        e.box().dispatchEvent(new e.w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+        check(label + ' · Reply core controls and layout · Escape closes help without closing Reply',
+          !q('.opc-reply-help-sheet') && e.w.opcReply.isOpen());
+      }
+    });
+    if (layout.sheet) await test(label + ' · Reply core controls and layout · keyboard and lift parity', async () => {
+      const e = await create(layout);
+      const up = height => Object.defineProperty(e.w.visualViewport, 'height', {configurable: true, get: () => height});
+      const press = node => {
+        const event = new e.w.PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true});
+        node.dispatchEvent(event); return event.defaultPrevented;
+      };
+      const touch = (node, {dx = 0, cancel = false} = {}) => {
+        const r = node.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const event = (type, extra = {}) => node.dispatchEvent(new e.w.PointerEvent(type, {
+          bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true, pointerId: 7, clientX: x, clientY: y, ...extra,
+        }));
+        event('pointerdown'); event(cancel ? 'pointercancel' : 'pointerup', {clientX: x + dx});
+      };
+      up(e.w.innerHeight - 300);
+      e.open();
+      await write(e, 'First words. Second words.', related('First heading', 'First words.') + '\n' + related('Second heading', 'Second words.'));
+      const ticks = e.all('.opc-note-block input'), rows = e.all('.opc-note-block');
+      check(label + ' · Reply core controls and layout · keyboard-up presses on a checkbox row or sheet preserve textarea focus',
+        press(ticks[0]) && press(rows[0]) && press(e.q('.opc-note-picker')) && e.d.activeElement === e.box());
+      touch(ticks[0]);
+      check(label + ' · Reply core controls and layout · touch toggles on lift without a click and the late click toggles nothing twice',
+        ticks[0].checked && (ticks[0].click(), ticks[0].checked) && e.d.activeElement === e.box());
+      touch(ticks[0]);
+      check(label + ' · Reply core controls and layout · a second tap unticks once',
+        !ticks[0].checked);
+      touch(ticks[0], {dx: 40}); touch(ticks[0], {cancel: true});
+      check(label + ' · Reply core controls and layout · slop and cancelled pointer touches activate nothing',
+        !ticks[0].checked);
+      touch(rows[1]); touch(rows[0].querySelector('.opc-reply-block-draft'));
+      check(label + ' · Reply core controls and layout · row and draft-preview taps select their own blocks once',
+        ticks[0].checked && ticks[1].checked && e.d.activeElement === e.box());
+      touch(e.q('.opc-note-picker .opc-reply-help'));
+      check(label + ' · Reply core controls and layout · picker help is above the picker with its actual OK and Cancel descriptions',
+        e.q('.opc-reply-help-sheet').dataset.step === 'picker' &&
+        [...e.q('.opc-reply-help-sheet').querySelectorAll('dt')].map(n => n.textContent).join('|') === 'OK · 2 of 2|Cancel' &&
+        +e.w.getComputedStyle(e.q('.opc-reply-help-sheet')).zIndex > +e.w.getComputedStyle(e.q('.opc-note-picker')).zIndex &&
+        e.d.activeElement === e.box());
+      touch(e.q('.opc-reply-help-sheet'), {dx: 40});
+      check(label + ' · Reply core controls and layout · a panned help sheet stays open',
+        !!e.q('.opc-reply-help-sheet'));
+      touch(e.q('.opc-reply-help-sheet'));
+      touch(e.q('.opc-note-picker-ok'));
+      const blocks = e.pills().filter(p => p.role === 'block');
+      check(label + ' · Reply core controls and layout · OK acts on lift and returns focus with first draft shown and second unread',
+        !e.q('.opc-note-picker') && e.d.activeElement === e.box() && e.box().value === 'First words.' &&
+        e.pill(blocks[1].id).meta.unread && e.q('.opc-note-save').textContent === 'Send · 1');
+      touch(e.q('[data-id="' + blocks[1].id + '"]')); e.q('[data-id="' + blocks[1].id + '"]').click();
+      check(label + ' · Reply core controls and layout · a waiting pill opens on lift once with focus and its read tick',
+        e.box().value === 'Second words.' && e.d.activeElement === e.box() && e.q('.opc-note-save').textContent === 'Send · 2');
+      touch(e.q('.opc-reply-tick'));
+      const checked = e.q('.opc-reply-tick input').checked;
+      e.q('.opc-reply-tick input').click();
+      check(label + ' · Reply core controls and layout · a pill tick acts on lift and its late click is swallowed',
+        checked === false && e.q('.opc-reply-tick input').checked === false);
+      const count = e.models.rows.length;
+      touch(e.q('.opc-note-refine')); const refine = await e.models.at(count);
+      e.q('.opc-note-refine').click();
+      check(label + ' · Reply core controls and layout · Refine starts once and its follow-up click cannot cancel it',
+        e.models.rows.length === count + 1 && !refine.signal.aborted && e.q('.opc-note-refine').textContent === 'Cancel');
+      refine.answer('Second words.'); await e.c.settled();
+      up(e.w.innerHeight);
+      const tick = e.q('.opc-reply-tick input'), was = tick.checked;
+      check(label + ' · Reply core controls and layout · keyboard-down pointer presses retain their native default',
+        !press(e.q('.opc-reply-tick')));
+      touch(e.q('.opc-reply-tick'));
+      check(label + ' · Reply core controls and layout · keyboard-down lift does nothing and its native click stands',
+        tick.checked === was && (tick.click(), tick.checked !== was));
+    });
+    await test(label + ' · Reply core context and source · writer shapes', async () => {
+      const e = await create(layout); e.open();
+      const E = e.w.opcNoteEditor.engine, asked = e.w.opcReply.blocksRequest(TURN, context, '', 'full');
+      const note = E.writerRequest({context: {item: TURN}}, {item: 'x'}, '');
+      const fill = text => text.replaceAll('{{block_mark}}', MARK).replaceAll('{{subject}}', 'x')
+        .replaceAll('{{existing_rule}}', NOTE_WRITER_EXISTING_RULES.empty);
+      check(label + ' · Reply core context and source · the source-backed prompt still asks for exact passages headings and explicit directions only',
+        asked.system.includes('EVERY content block opens with its own heading') &&
+        asked.user.includes(MARK + '\n### A few words naming the first topic\nThe first block\'s text.') &&
+        asked.system.includes('SOURCE PASSAGES, NOT REWRITTEN TEXT') && /VERBATIM/.test(asked.system) &&
+        /Never invent a question/.test(asked.system) &&
+        asked.user.includes('with no instruction from him: one block per topic of the whole subject, and no drafts') &&
+        REPLY_MODE_INSTRUCTION.includes('his INSTRUCTION') && /All of his own words stay VERBATIM/.test(REPLY_MODE_INSTRUCTION));
+      check(label + ' · Reply core context and source · Reply adds nothing to the note writer prompt',
+        !note.system.includes(DRAFT) && !note.user.includes(DRAFT) &&
+        note.system === fill(NOTE_WRITER_SYSTEM_PROMPT) &&
+        note.user === [NOTE_WRITER_ITEM_PREAMBLE, NOTE_WRITER_TASK].map(fill).join('\n\n'));
+      const shapes = [
+        ['nothing after the marker', MARK + '\nThe summary.\n' + DRAFT, 'The summary.', '', ''],
+        ['only spaces after it', MARK + '\nThe summary.\n' + DRAFT + '\n   \n', 'The summary.', '', ''],
+        ['his words on the marker line', MARK + '\nThe summary.\n' + DRAFT + ' His words.', 'The summary.', 'His words.', 'His words.'],
+        ['marker at the end of a summary line', MARK + '\nThe summary. ' + DRAFT + '\nHis words.', 'The summary.', 'His words.', 'His words.'],
+        ['marker inside a line', MARK + '\nThe summary. ' + DRAFT + ' His words.', 'The summary.', 'His words.', 'His words.'],
+        ['no block marker', 'The summary.\n' + DRAFT + '\nHis words.', 'The summary.', 'His words.', 'His words.'],
+        ['spaces around marker', MARK + '\nThe summary.\n  ' + DRAFT + '  \nHis words.', 'The summary.', 'His words.', 'His words.'],
+        ['a mentioned marker in backticks', '### The marker\nLines of `' + DRAFT + '` split a block.', '### The marker\nLines of `' + DRAFT + '` split a block.', '', ''],
+      ];
+      for (const [name, output, summary, draft, source] of shapes) {
+        e.close(); e.open(TURN + '-shape-' + shapes.findIndex(row => row[0] === name));
+        await write(e, source, output);
+        const block = e.pills().find(p => p.role === 'block');
+        check(label + ' · Reply core context and source · malformed ' + name + ' keeps the summary whole and draft exact',
+          block.meta.summary === summary && block.text === draft &&
+          !e.w.opcReply.section(e.w.opcReply.reply(e.state().boxes[block.box].meta.key), {...block, ...block.meta, text: 'x'}, target).includes('His words.'));
+      }
+      const second = 'His words. More words.';
+      e.close(); e.open(TURN + '-second-marker');
+      await write(e, second, MARK + '\nThe summary.\n' + DRAFT + '\nHis words.\n' + DRAFT + '\nMore words.');
+      const block = e.pills().find(p => p.role === 'block');
+      check(label + ' · Reply core context and source · a second marker cannot claim source and every original word stays in a words-only block',
+        e.pills().filter(p => p.role === 'block').length === 1 && block.meta.kind === 'words' &&
+        block.text === second && e.box().value === second && e.sends.rows.length === 0);
+    });
+    await test(label + ' · Reply core controls and layout · the message in view', async () => {
+      const e = await create(layout), long = '## Heading\n\nThe **whole** message.\n\n' +
+        'Words to scroll through. '.repeat(400) + '\n\nThe very end.';
+      const real = e.w.opcMessageMarkdown, rect = node => node.getBoundingClientRect();
+      let draws = 0;
+      e.w.opcMessageMarkdown = {render(...args) {draws++; return real.render(...args);}};
+      e.open(TURN + '-message', {text: long});
+      const q = e.q, message = q('.opc-msg'), shown = q('.opc-msg-text'), box = e.box();
+      check(label + ' · Reply core controls and layout · the whole message renders from the row without a context read or old excerpt',
+        e.reads.length === 0 && shown.dataset.rendering === 'markdown' &&
+        shown.querySelector('h2')?.textContent === 'Heading' && shown.textContent.includes('The very end.') && !q('.opc-reply-turn'));
+      e.input('First exact words. Second exact words.');
+      check(label + ' · Reply core controls and layout · typing never redraws the message',
+        draws === 1);
+      if (layout.sheet) {
+        const press = new e.w.PointerEvent('pointerdown', {bubbles: true, cancelable: true, pointerType: 'touch', isPrimary: true});
+        Object.defineProperty(e.w.visualViewport, 'height', {configurable: true, get: () => e.w.innerHeight - 300});
+        shown.dispatchEvent(press);
+        check(label + ' · Reply core controls and layout · the phone message stays above the box and a keyboard-up reading press keeps focus',
+          rect(message).bottom <= rect(box).top && press.defaultPrevented && e.d.activeElement === box &&
+          !q('.opc-note-work') && !q('.opc-reply-turn') && q('.opc-msg-grow').textContent === '⤢');
+        e.click('.opc-msg-grow');
+        check(label + ' · Reply core controls and layout · grow preserves exact words and leaves Close and help reachable',
+          q('.opc-note-panel').dataset.message === 'large' &&
+          box.value === 'First exact words. Second exact words.' && e.d.activeElement === box &&
+          reachable(e, q('.opc-reply-close')) && reachable(e, q('.opc-reply-help')));
+        e.click('.opc-msg-grow');
+        check(label + ' · Reply core controls and layout · shrink restores the reading area without moving or clearing words',
+          q('.opc-note-panel').dataset.message === 'small' && box.value === 'First exact words. Second exact words.');
+      }
+      await write(e, 'First exact words. Second exact words.',
+        related('First topic', 'First exact words.') + '\n' + related('Second topic', 'Second exact words.'));
+      check(label + ' · Reply core controls and layout · the picker uses the working side on desktop or the complete phone panel',
+        q('.opc-note-picker').parentNode === q(layout.sheet ? '.opc-note-panel' : '.opc-note-work') &&
+        (layout.sheet || message.contains(e.d.elementFromPoint(rect(message).left + 40, rect(message).top + 40))));
+      choose(e, [0, 1]);
+      const blocks = e.pills().filter(p => p.role === 'block');
+      check(label + ' · Reply core controls and layout · the rendered summary stays separate from the whole original message',
+        (layout.sheet ? message.contains(q('.opc-reply-summary')) : q('.opc-reply-card').contains(q('.opc-reply-summary'))) &&
+        shown.textContent.includes('The very end.') && q('.opc-reply-summary').textContent.includes('First topic'));
+      q('.opc-msg-body').scrollTop = 200; e.pick(blocks[1].id);
+      check(label + ' · Reply core controls and layout · switching blocks reads the new summary and message from the top',
+        q('.opc-msg-body').scrollTop === 0 && q('.opc-reply-summary').textContent.includes('Second topic'));
+      if (layout.sheet) {
+        e.click('.opc-reply-help');
+        check(label + ' · Reply core controls and layout · block help explains draft marks and the message grow control with its live description',
+          q('.opc-reply-help-sheet').dataset.step === 'pill' &&
+          q('.opc-reply-help-sheet').textContent.includes('✎ on a pill is a draft of your words') &&
+          q('.opc-reply-help-sheet').textContent.includes('once you have opened a draft') &&
+          q('.opc-reply-help-sheet').textContent.includes('A larger view of this message'));
+      }
+    });
+    await test(label + ' · Reply core context and source · whole turn and limits', async () => {
+      const e = await create(layout), middle = 'THE-MIDDLE-TOPIC-HE-NAMED';
+      const whole = 'A message from the assistant:\n' + 'H'.repeat(24 * 1024) + '\n' + middle + '\n' + 'T'.repeat(24 * 1024);
+      e.context({...context, item: whole, availability: 'full'});
+      e.open(); e.input('The middle topic.'); e.click('.opc-note-refine');
+      const refine = await e.models.at(0);
+      check(label + ' · Reply core context and source · the whole turn including its middle reaches Refine',
+        e.reads.at(-1).searchParams.get('subject') === 'whole' &&
+        JSON.stringify(refine.body).includes(middle) && !JSON.stringify(refine.body).includes('left out'));
+      refine.answer('The middle topic.'); await e.c.settled();
+      e.click('.opc-note-save'); const writer = await e.writers.at(0);
+      check(label + ' · Reply core context and source · the same whole turn reaches the writer explicitly whole',
+        writer.body.user.includes(middle) && writer.body.user.includes('Dan is replying to, whole') &&
+        !writer.body.user.includes('left out'));
+      writer.answer(related('Middle topic', 'The middle topic.')); await e.c.settled();
+      e.close(); e.open(TURN + '-huge'); e.input('Kept huge-turn instruction.');
+      e.context({...context, item: 'x'.repeat(8 * 1024 * 1024), availability: 'full'});
+      const n = e.writers.rows.length;
+      e.click('.opc-note-save'); await e.c.settled();
+      check(label + ' · Reply core context and source · the existing 8 MiB refusal keeps words says why and names its existing alternative',
+        e.writers.rows.length === n && e.pills().some(p => p.text === 'Kept huge-turn instruction.') &&
+        e.q('.opc-note-status').dataset.error === 'true' &&
+        /over the 8 MiB one call can take; choose Budgeted history/.test(e.q('.opc-note-status').textContent));
+      e.close(); e.open(TURN + '-partial'); e.context({...context, availability: 'oversize'});
+      e.click('.opc-note-save'); const partial = await e.writers.at(n);
+      check(label + ' · Reply core context and source · a reader-limited turn is disclosed while its actual writer runs',
+        /only part of this turn could be read/.test(e.q('.opc-note-status').textContent));
+      partial.answer(MARK + '\n### One available topic'); await e.c.settled();
+    });
+    for (const cancel of [false, true]) await test(label + ' · Reply core ordering · parallel RA&S ' + (cancel ? 'public Cancel' : 'fresh words'), async () => {
+      const e = await create(layout), posts = [], transportCalls = observable(), deliveries = new Set();
+      const transportTarget = {session: 'claude:cc_parallel_manager', name: 'Manager-Session-244'};
+      const captured = {backend: 'claude', targetRef: 'r.parallel-manager', executionId: 'parallel-manager',
+        uuid: 'parallel-manager-uuid', generation: 1, liveState: 'ready'};
+      let acknowledge, stopTransport;
+      const adapter = e.w.opcComposerDelivery.create({
+        claudeReady: async value => value, busy: () => false,
+        claudeRequest: async (route, body) => {
+          if (route !== '/api/claude/send' || !body) throw new Error('Unexpected inert transport route: ' + route);
+          posts.push({route, body});
+          transportCalls.push({route, body});
+          deliveries.add(body.messageUuid);
+          return new Promise((resolve, reject) => { stopTransport = () => reject(new Error('Unfinished inert transport cleanup'));
+            acknowledge = () => resolve({receipt: {
+            execution_id: body.executionId, generation: body.generation, message_uuid: body.messageUuid,
+            original: body.original, submitted: body.submitted, durable: true, acknowledged: true,
+          }}); });
+        },
+      });
+      e.w.opcReply.configure({host: {target: () => transportTarget, origin: () => captured,
+        deliver: value => {e.sends.push(value); return adapter.send(value);}}});
+      try {
+      e.open();
+      await write(e, 'First captured words. Second captured words.',
+        related('First', 'First captured words.') + '\n' + related('Second', 'Second captured words.'));
+      choose(e, [0, 1]);
+      const blocks = e.pills().filter(p => p.role === 'block');
+      for (const block of blocks) {e.pick(block.id); e.input(block.text + ' edited before admission.');}
+      e.pick(blocks[0].id); e.box().setSelectionRange(0, 0);
+      e.click('.opc-note-ras'); e.click('.opc-note-ras-refine');
+      const first = await e.models.at(0), second = await e.models.at(1);
+      check(label + ' · Reply core ordering · both captured Refines start in parallel and Send waits for both · ' + (cancel ? 'Cancel' : 'complete'),
+        e.models.rows.length === 2 && e.sends.rows.length === 0 && posts.length === 0 &&
+        !first.signal.aborted && !second.signal.aborted);
+      first.answer(blocks[0].text + ' edited before admission.');
+      // The first list can settle independently; the other actual provider
+      // request remains held, so no Send can be admitted yet.
+      await new Promise(resolve => {
+        if (!e.pill(blocks[0].id).work.some(j => j.kind === 'refine')) return resolve();
+        const stop = e.c.subscribe(s => {
+          if (s.pills[blocks[0].id].work.some(j => j.kind === 'refine')) return;
+          stop(); resolve();
+        });
+      });
+      e.pick(blocks[0].id); e.input('Fresh words while the second Refine waits.');
+      const fresh = e.shown().id;
+      check(label + ' · Reply core ordering · typing at the frozen submission creates a visible distinct unsubmitted pill',
+        !blocks.some(p => p.id === fresh) && e.box().value === 'Fresh words while the second Refine waits.' &&
+        e.pill(fresh).phase === 'writing' && !e.pill(fresh).meta?.submitted &&
+        e.sends.rows.length === 0 && posts.length === 0);
+      if (cancel) e.click('.opc-structure-cancel');
+      second.answer(blocks[1].text + ' edited before admission.');
+      if (cancel) {
+        await e.c.settled();
+        check(label + ' · Reply core ordering · public Cancel before the second Refine lands prevents Send and late removal while keeping every word',
+          posts.length === 0 && e.sends.rows.length === 0 &&
+          e.pill(blocks[0].id).text === blocks[0].text + ' edited before admission.' &&
+          e.pill(blocks[1].id).text === blocks[1].text + ' edited before admission.' &&
+          e.pill(fresh).text === 'Fresh words while the second Refine waits.' &&
+          e.box().value === 'Fresh words while the second Refine waits.');
+      } else {
+        const sent = await e.sends.at(0);
+        await transportCalls.at(0);
+        const expected = blocks.map(p => e.w.opcReply.section(e.w.opcReply.reply(TURN),
+          {...p, ...p.meta, text: p.text + ' edited before admission.'}, transportTarget)).join(BREAK);
+        check(label + ' · Reply core ordering · captured original sections Send exactly once after both Refines while fresh words remain outside it',
+          posts.length === 1 && e.sends.rows.length === 1 && sent.text === expected &&
+          posts[0].body.original === expected && posts[0].body.messageUuid === sent.sendId &&
+          posts[0].body.executionId === captured.executionId && deliveries.size === 1 &&
+          !sent.text.includes('Fresh words while') && e.pill(fresh).text === 'Fresh words while the second Refine waits.');
+        acknowledge(); await e.c.settled();
+        check(label + ' · Reply core ordering · the exact earlier ACK clears only its submission and keeps fresh words byte-identical',
+          !e.pill(blocks[0].id) && !e.pill(blocks[1].id) && posts.length === 1 && deliveries.size === 1 &&
+          e.pill(fresh).text === 'Fresh words while the second Refine waits.' &&
+          e.box().value === 'Fresh words while the second Refine waits.');
+      }
+      } finally {
+        stopTransport?.();
+      }
+    });
   }
   await test('Reply core ownership · native documents', async () => {
     const owner = await wrapper(); resetSnapshot();

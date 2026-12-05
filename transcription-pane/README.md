@@ -3886,7 +3886,13 @@ at most 20% of the context budget and 10 KiB even in Whole mode, and a call's in
 head-and-tail cuts. Thus this is not a promise of 100% of an arbitrarily long later chat or tool payload. Those bounds need
 a separately authorized server change; this browser update changes no route and needs only a desktop and `/m` reload.
 
-**Help and storage.** The **?** explains the shared machine and current Reply actions.
+**Help and storage.** The phone's **?** lists the current instruction, block or picker
+actions with their live labels and descriptions, without taking the textarea's focus.
+Typing, changing the shown pill or step, and Escape close it; desktop keeps the same
+descriptions on hover. The picker previews exact drafts below their summaries and returns
+focus on OK. Block chips keep their heading labels and unread **✎** marks; a new long
+draft opens at its head with the caret ready at its end. Later pill selections keep their
+own reading position.
 Instruction, block metadata, tick/read state, words and Undo live only in `pane_composer_v1`.
 Nothing expires, no old Reply key is imported, and tabs never merge. The one-tab owner is
 shared with `/m`; legacy desktop main words keep their separate unchanged owner until their

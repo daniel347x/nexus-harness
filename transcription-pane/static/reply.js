@@ -383,20 +383,73 @@
       return control && control.tagName !== 'A' && !control.closest?.('.opc-dictation-controls') && !control.classList.contains('opc-note-kbd') ? control : null;
     });
   }
+  const HELP = {
+    instruction: {
+      title: 'Asking for summary blocks',
+      lead: 'Say what you are replying to, or leave the box empty for one block per topic. Short and Full change the summaries, never your source words. Words said while the writer runs have their own pill. Pause and tap 📤 to continue to Short blocks; hold 📤 → Finish only stops and structures.',
+    },
+    pill: {
+      title: 'Replying to this block',
+      lead: 'Tap a pill, read its draft and add your words, then Send. ✎ on a pill is a draft of your words: it goes with Send once you have opened a draft here. Uncheck a pill to keep it for later. Words-only blocks send just your words, without a summary. Pause and tap 📤 to finish the chunks and structure, then use this same Reply Send.',
+    },
+    picker: {
+      title: 'Choosing your blocks',
+      lead: 'Check each block you want to reply to. ✎ under a block is a draft of your words. Unchecked blocks stay recoverable on their own pills; words said meanwhile stay on their separate pill, never poured into a generated block.',
+    },
+  };
+  const helpStep = () => view.picker ? 'picker' : shown(boxOf(view.key))?.role === 'instruction' ? 'instruction' : 'pill';
+  function closeHelp() { if (view?.help) { view.help.remove(); view.help = null; } }
+  // @beacon[
+  //   id=opc-pane@replyHelp,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Phone help projects the current instruction block or picker actions with their live labels and descriptions. It keeps focus and closes on input Escape or a changed pill/step. No holding owner or stored help state; desktop retains its hover descriptions.,
+  // ]
+  function showHelp() {
+    if (!view || !config.sheet) return;
+    if (view.help) return closeHelp();
+    const step = helpStep(), words = HELP[step], sheet = el('div', 'opc-reply-help-sheet'), list = el('dl', 'opc-reply-help-list');
+    const controls = step === 'picker' ? [view.picker.querySelector('.opc-note-picker-ok'), view.picker.querySelector('.opc-note-picker-cancel')]
+      : [view.go, view.full, view.chain, view.refine, view.after, view.undo,
+        ...(step === 'pill' ? [view.tickRow, view.more] : []), view.message.grow, view.remove, view.restore, view.shut];
+    for (const control of controls) if (control && !control.hidden)
+      list.append(el('dt', '', control.textContent.trim()), el('dd', '', control.title));
+    sheet.dataset.step = step; sheet.setAttribute('role', 'note');
+    sheet.append(el('p', 'opc-reply-help-close', 'Tap to close'), el('h3', 'opc-reply-help-title', words.title),
+      el('p', 'opc-reply-help-lead', words.lead), list,
+      el('p', '', 'Failed or uncertain Send keeps its words, destination and id. Explicit Send again reuses that id; nothing restarts after reload. Snapshot failure never blocks typing or Send. If a reload restores old words without their id after storage failed through delivery, a later Send can duplicate them.'));
+    sheet.addEventListener('pointerdown', keep); sheet.addEventListener('click', closeHelp);
+    view.help = sheet; view.panel.append(sheet);
+  }
+  function helpButton() {
+    const button = el('button', 'opc-note-button opc-reply-help', '?');
+    button.type = 'button'; button.setAttribute('aria-label', 'What each button does here');
+    button.addEventListener('pointerdown', keep); button.addEventListener('click', showHelp);
+    return button;
+  }
   // @beacon[
   //   id=opc-pane@replyPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Project the current core pill into Reply's controls summary destination and pending state. Keep existing action descriptions thinking disclosures and shown-pill Delete state. Metadata-only trace events label the one Undo swap as Undo or Redo without keeping text. No words work list or Send owner lives in this painter.,
+   //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
   // ]
   function paint() {
     if (!view) return;
     const r = descriptor(view.key), p = shown(r.box), writer = instruction(r.box);
     if (!state().stack.includes(r.box)) { close(false); return; }
+    const beforeStep = helpStep(), changedPill = view.shownPill !== p?.id;
+    if (changedPill) view.message.top();
+    if (p?.role === 'block' && !view.readPills.has(p.id)) {
+      // A new draft is read from its head even though the caret is ready at its
+      // end. The shared binding remembers later numeric positions on return.
+      view.box.scrollTop = 0; view.readPills.add(p.id);
+    }
+    view.shownPill = p?.id;
     const made = pills(r.box).filter(p => p.role === 'block' && !p.meta?.chosen), group = made.map(p => p.id).join('|');
     if (made.length > 1 && group !== view.sheetGroup) {
       view.sheetGroup = group; showPicker(r, made);
     }
+    if (view.help && (changedPill || beforeStep !== helpStep())) closeHelp();
     if (p?.id !== writer?.id && writer?.note && !writer.work.length && !p?.text.trim() && !p?.work.length) {
       composer().tapPill(writer.id); return;
     }
@@ -409,14 +462,33 @@
     const waiting = pills(r.box).some(p => p.phase === 'waiting'), failed=pills(r.box).some(p=>p.phase==='failed');
     view.structureBar.hidden = !waiting && !failed && !p?.work.length && !p?.note && p?.undo == null;
     view.tickRow.hidden = isInstruction || !p;
-    view.tick.checked = p?.meta?.ticked !== false; view.tick.disabled = !p?.text.trim();
+    view.tick.checked = !!p?.text.trim() && p.meta?.ticked !== false; view.tick.disabled = !p?.text.trim();
     view.go.textContent = isInstruction ? writing ? 'Stop Claude' : '✍️ Short' : 'Send' + (pills(r.box).filter(actionable).length ? ' · ' + pills(r.box).filter(actionable).length : '');
+    view.go.disabled = !state().owner || !isInstruction && !pills(r.box).some(actionable);
     view.full.hidden = !isInstruction;
     view.menu.classList.toggle('opc-reply-rab-menu',isInstruction);
     for (const row of view.rabRows) row.hidden = !isInstruction;
     view.rasRefine.hidden = view.rasBreak.hidden = isInstruction;
-    view.chain.textContent = writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
     const refining = ['refine', 'chunk'].includes(job?.kind);
+    view.chain.textContent = refining || writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
+    view.box.dataset.ring = String(p?.role === 'block');
+    view.box.dataset.refining = String(refining);
+    // The shared view owns these nodes and their actions. Reply supplies only
+    // the summary-based label and read/tick presentation of its current pills.
+    for (const item of pills(r.box)) {
+      const chip = view.strip.querySelector('[data-id="' + item.id + '"]');
+      if (!chip || item.role !== 'block') continue;
+      chip.classList.add('opc-reply-pill');
+      const summary = item.meta?.summary || '', name = headingOf(summary);
+      chip.querySelector('.dr-label').textContent = globalThis.opcDrafts?.label?.(name || summary) || (name || summary).slice(0, 32);
+      const busy = item.work.length || ['waiting', 'sending', 'failed'].includes(item.phase);
+      if (!busy && !item.note) {
+        chip.querySelector('.dr-mark').textContent = item.meta?.unread ? '✎' : actionable(item) ? '✓' : '';
+        chip.dataset.mark = item.meta?.unread ? 'draft' : actionable(item) ? 'goes' : '';
+      }
+      chip.title = (item.meta?.unread ? 'A draft of your words: tap to read it, and it goes with Send.\n' : '') +
+        summary.replace(/^\s*#{1,6}[ \t]+/, '').replace(/[`*_]/g, '').slice(0, 200);
+    }
     view.refine.textContent = refining && !job.afterBreak ? 'Cancel' : 'Refine';
     view.after.textContent = refining && job.afterBreak ? 'Cancel' : 'After ---';
     view.refine.disabled = refining && !!job.afterBreak;
@@ -438,18 +510,26 @@
     view.remove.title = 'Delete only this pill. Its words stay in the one Restore slot; other pills are untouched.';
     const ordinary = isInstruction ? 'the instruction you will give Claude' : 'your words about this block';
     view.refine.title = refining && !job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
-      : 'Tidy ' + ordinary + ': the selection, else the whole text. The turn and its conversation go as context. ' +
-        (isInstruction ? 'Nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
+      : 'Tidy ' + ordinary + (isInstruction ? ', including what you want to ask' : '') + ': the selection, else the whole text; the turn and its conversation go as context. ' +
+        (isInstruction ? 'This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
     view.after.title = refining && job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
       : 'Tidy only the text after the last break line (---, ... or …) or the selection. ' +
         (isInstruction ? 'Nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
-    view.chain.title = view.chain.textContent === 'Cancel' ? 'Stop this waiting continuation; nothing is sent and your words stay.'
-      : isInstruction ? 'Refine and Blocks in one tap: Refine → Short blocks, Refine → Full blocks, After --- → Short blocks, After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else its last passage. Full keeps the full summary. → Send continues only if every block has words and no words arrived meanwhile.'
+    view.chain.title = view.chain.textContent === 'Cancel' ? refining ? 'Stop this Refine; your words stay and nothing sends.' : 'Stop this waiting continuation; nothing is sent and your words stay.'
+      : isInstruction ? 'Refine and Blocks in one tap: Refine → Short blocks, Refine → Full blocks, After --- → Short blocks, After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else its last passage outside code fences. The writer uses the complete instruction with only that passage replaced. Full keeps the full summary. → Send beside a choice goes on to Send only if every block has words and no words arrived meanwhile. Close keeps the work running; later words have their own pill.'
         : 'Choose Refine, then Send, or After ---, then Send. EVERY checked pill goes together after its own work; the passage choice applies to the pill shown here.';
     const destination = choiceOf(r).target?.name || 'the Manager';
-    view.go.title = isInstruction ? 'Ask Claude for SHORT summary blocks on your subscription. Leave the box empty for one block per topic, or say what you want to ask. Exact source words stay for you to read; a block with no answer keeps its box empty. Nothing is sent yet.'
-      : 'Every pill with a check mark goes to ' + destination + ' as one message. Failed Send keeps its words and retained id; only acknowledgement removes them.';
+    view.go.title = isInstruction ? 'Ask Claude for SHORT summary blocks on your subscription (exactly one for a tool call, none if all your words are unrelated). Leave the box empty for one block per topic, or say what you want to ask. Claude drafts your words for that block from your exact source; where that is not clear, its box stays empty. Read the drafts before Send. Nothing is sent yet.'
+      : 'Once you have read the drafts, every pill with a check mark goes to ' + destination + ' as one message. Failed Send keeps its words and retained id; only acknowledgement removes them.';
     view.full.title = 'Ask Claude for FULL summary blocks, one block per topic, on your subscription. Keep all source words; nothing is sent yet.';
+    view.tickRow.title = 'A checked pill goes with Send. Open a draft to read it; uncheck it to hold it back for a later message.';
+    view.chain.setAttribute('aria-haspopup', 'menu'); view.chain.setAttribute('aria-expanded', String(!view.menu.hidden));
+    for (const row of view.rabRows) for (let i = 0; i < row.children.length; i++) {
+      const control = row.children[i], passage = control.className.includes('rab-whole') ? 'Selection, else the whole instruction' : 'Selection, else after the last break line (---, ... or …), else the whole instruction';
+      const mode = control.className.includes('-short') ? 'Short' : 'Full';
+      control.title = i === 0 ? passage + '; then write blocks exactly as ✍️ ' + mode + ' does.'
+        : (control.className.includes('rab-whole') ? 'Refine' : 'After ---') + ' → ' + mode + ' blocks → Send: the same, then Send with no further tap if every block has words and nothing arrived meanwhile. This view closes at admission; Close never stops the work.';
+    }
     const E = engine(), core = globalThis.opcRefineCore, refineLevel = E.refineSettings().thinking;
     core.thinkingWarning(refineLevel, view.refine, view.after);
     const writerLevel = E.writerSettings().thinking;
@@ -459,7 +539,7 @@
     core.thinkingWarning(chainLevel, view.chain);
     for (const row of view.rabRows) core.thinkingWarning(chainLevel, ...row.children);
     view.undo.hidden = p?.undo == null;
-    view.box.placeholder = isInstruction ? 'What are you replying to? Leave it blank for one block per topic.' : 'Your words for this block, or another topic.';
+    view.box.placeholder = isInstruction ? (r.turn.who === 'call' ? 'What do you want to ask about this call? Leave it blank for one block.' : 'What do you want to ask? Leave it blank for one block per topic.') : 'Your words for this block, or another topic.';
     const choice = choiceOf(r); view.destination.hidden = !choice.verdict && !choice.toCurrent;
     view.destinationSwitch.textContent = 'Target older Manager: ' + (choice.toCurrent ? 'off' : 'on');
     view.destinationSwitch.setAttribute('aria-checked', String(!choice.toCurrent));
@@ -467,19 +547,26 @@
     view.layer.dataset.pending = String(r.pills.some(p => p.phase === 'waiting' || p.phase === 'sending'));
   }
   function showPicker(r, made) {
+    closeHelp();
     view.picker?.remove();
     const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
     const ticks = made.map(p => {
       const row = el('label', 'opc-note-block'), tick = el('input'), body = el('div', 'opc-note-block-text opc-note-md');
       tick.type = 'checkbox'; tick.checked = p.meta?.kind === 'words';
-      engine().drawBlock(body, p.meta?.summary || 'Your words'); row.append(tick, body); list.append(row); return tick;
+      engine().drawBlock(body, p.meta?.summary || 'Your words');
+      const column = el('div', 'opc-reply-block'); column.append(body);
+      if (p.text) column.append(el('p', 'opc-reply-block-draft', '✎ ' + p.text));
+      row.append(tick, column); list.append(row); return tick;
     });
     const ok = el('button', 'opc-note-button opc-note-picker-ok', 'OK'), cancel = el('button', 'opc-note-button opc-note-picker-cancel', 'Cancel');
     ok.type = cancel.type = 'button';
+    ok.title = 'Make a pill for each checked block. Open a draft to read and edit it before Send. Unchecked blocks stay recoverable; meanwhile words stay on their own pill.';
+    cancel.title = 'Close these choices; your instruction stays and every block and meanwhile pill stays recoverable. Nothing is sent.';
+    sheet.addEventListener('pointerdown', keep);
     const count = () => { const n = ticks.filter(t => t.checked).length; ok.textContent = 'OK · ' + n + ' of ' + made.length; ok.disabled = !n; };
     for (const tick of ticks) tick.addEventListener('change', count);
     count();
-    const finish = () => { sheet.remove(); if (view) { view.picker = null; paint(); } };
+    const finish = () => { closeHelp(); sheet.remove(); if (view) { view.picker = null; view.box.focus(); paint(); } };
     ok.addEventListener('click', () => {
       let first = null;
       made.forEach((p, i) => { composer().annotate(p.id, { ticked: ticks[i].checked, chosen: true }); if (ticks[i].checked && !first) first = p; });
@@ -488,14 +575,15 @@
     });
     cancel.addEventListener('click', () => { const p = instruction(r.box); if (p) composer().tapPill(p.id); finish(); });
     sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
+    if (config.sheet) actions.append(helpButton());
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', 'What are you replying to? Check one or more.'), list, actions);
-    view.picker = sheet; view.panel.append(sheet);
+    view.picker = sheet; view.work.append(sheet);
   }
   // @beacon[
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance older/current Manager choice action descriptions and thinking disclosures. Delete follows only the shown pill's frozen state; Undo/Redo labels observe the one core swap without storing words. The same recorder controls run on phone and desktop. Manual Refine keeps Cancel on its pressed control and reports billed work. Closing preserves work; no old Reply import or independent words owner.,
+   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -507,14 +595,14 @@
       c.boxMeta(box, {turn: {...old.turn, archived: !!archived}});
     if (text) texts.set(key, text);
     const r = descriptor(key); register(r);
-    if (!subscribed) { subscribed = true; c.subscribe(() => { paint(); for (const fn of listeners) fn(); }); }
+    if (!subscribed) { subscribed = true; c.subscribe(() => { for (const fn of listeners) fn(); }); }
     const layer = el('div', 'opc-note-editor opc-reply'), panel = el('div', 'opc-note-panel'), work = config.sheet ? panel : el('div', 'opc-note-work');
     layer.dataset.layout = config.sheet ? 'sheet' : 'panel'; layer.dataset.message = 'true'; panel.dataset.message = 'small';
     layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', 'Reply');
     const button = (text, cls) => { const b = el('button', 'opc-note-button ' + cls, text); b.type = 'button'; b.addEventListener('pointerdown', keep); return b; };
-    const top = el('div', 'opc-note-top'), shut = button('✕', 'opc-reply-close'), remove = button('Delete pill', 'opc-reply-delete'), help = button('?', 'opc-reply-help');
-    help.setAttribute('aria-label','What each button does here');
-    top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r)), help, remove, shut);
+    const top = el('div', 'opc-note-top'), shut = button('✕', 'opc-reply-close'), remove = button('Delete pill', 'opc-reply-delete'), help = config.sheet ? helpButton() : null;
+    shut.title = 'Close Reply, keeping its words and any work already running.';
+    top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r))); if (help) top.append(help); top.append(remove, shut);
     const destination = el('div', 'opc-reply-destination'), destinationSwitch = button('', 'opc-reply-destination-switch'), destinationName = el('strong', 'opc-reply-destination-name');
     destinationSwitch.setAttribute('role', 'switch'); destinationSwitch.setAttribute('aria-label', 'Target older Manager');
     destination.append(el('div', 'opc-reply-destination-text', 'This is an older Manager session. Do you still want to target it?'), destinationSwitch, destinationName);
@@ -541,14 +629,15 @@
     menu.append(rasRefine, rasBreak);
     slot.append(menu,chain);tools.append(controls.node, refine, after, undo); end.append(slot, full, go); actions.append(tools, end);
     const status = el('div', 'opc-note-status'), workStatus = el('div', 'opc-structure-text'), cancel = button('✕ Cancel send', 'opc-structure-cancel'), restore = button('Restore deleted pill', 'dr-restore');
+    restore.title = 'Restore only the last deleted pill from the one bin slot.';
     status.setAttribute('role', 'status'); workStatus.setAttribute('role', 'status');
     const structureBar = el('div','opc-structure-bar');structureBar.append(workStatus,cancel);
     const owner = el('div'), takeBack = button('Take the pills back', 'opc-composer-take-back');
     if (config.sheet) { const band=el('div','opc-reply-strip');band.append(strip,card);panel.append(top, destination, band, message.node, entry.node, structureBar, restore, owner, takeBack, status, actions); }
     else { work.append(top, destination, strip, card, entry.node, structureBar, restore, owner, takeBack, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { key, layer, panel, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, remove,
-      undoFaces: new Set(), undoEvent: null, destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
+    view = { key, layer, panel, work, strip, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, remove, restore, shut,
+      undoFaces: new Set(), undoEvent: null, readPills: new Set(), destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
     const binding = opcComposerView.mount({ composer: c, box, textarea: boxElement, strip, ...controls, undoButton: undo, restoreButton: restore,
       cancelSend: cancel, ownerStatus: owner, takeBack, status: workStatus, notice: (text, error) => said(r, text, error),
       statusText:(s,p,waiting)=>{
@@ -557,32 +646,32 @@
       },
       onFinish: send => c.finish({ send, write: shown(box)?.role === 'instruction' }) });
     view.binding = binding;
+    view.more = strip.querySelector('.dr-add');
+    view.stopPaint = c.subscribe(paint);
     shut.addEventListener('click', () => close());
-    help.addEventListener('click',()=>{
-      if(view?.help){view.help.remove();view.help=null;return;}
-      const sheet=el('div','opc-reply-help-sheet');
-      sheet.append(el('p','opc-reply-help-close','Tap to close'),el('h3','opc-reply-help-title','Reply on the shared composer'),
-        el('p','opc-reply-help-lead','The instruction asks for Short or Full blocks. RA&B refines it first; → Send continues only when every block has words and you said nothing meanwhile. Each block and words spoken meanwhile have their own pill. Open related drafts before Send; words-only blocks send just your words.'),
-        el('p','','Record, pause and tap 📤 to continue: instruction → Short blocks; block → Reply Send. Hold 📤 → Finish only stops and structures. Refine uses the selection, else the whole pill; After --- uses the selection, else the tail. Undo swaps the one saved text. Cancel stops waiting work; words stay. Close keeps your pills.'),
-        el('p','','Failed or uncertain Send keeps its words, destination and id. Explicit Send again reuses that id. Nothing restarts after reload. A snapshot failure does not block typing or Send; after reload old words without their id can be sent again as a new message.'));
-      sheet.addEventListener('pointerdown',keep);sheet.addEventListener('click',()=>{sheet.remove();if(view)view.help=null;});
-      view.help=sheet;panel.append(sheet);
-    });
     remove.addEventListener('click', () => c.dispatch({ type: 'delete', pill: state().shown[box], confirmed: true }));
     destinationSwitch.addEventListener('click', () => c.boxMeta(box, { destination: { toCurrent: !choiceOf(r).toCurrent } }));
     tick.addEventListener('change', () => c.annotate(state().shown[box], { ticked: tick.checked }));
     const doRefine = mode => { const p = shown(box); if (!p) return; if (['refine', 'chunk'].includes(p.work[0]?.kind)) return c.cancelRefine(p.id); return c.refine(p.id, scope(mode)); };
     refine.addEventListener('click', () => doRefine('whole')); after.addEventListener('click', () => doRefine('break'));
     full.addEventListener('click', () => writeBlocks(r, 'full')); go.addEventListener('click', () => goReply(r));
-    chain.addEventListener('click', () => { const p = instruction(box); if (p?.phase === 'waiting') c.cancelSend(p.id); else menu.hidden = !menu.hidden; });
+    chain.addEventListener('click', () => {
+      const p = shown(box), source = instruction(box);
+      if (['refine', 'chunk'].includes(p?.work[0]?.kind)) c.cancelRefine(p.id);
+      else if (source?.phase === 'waiting') c.cancelSend(source.id);
+      else { menu.hidden = !menu.hidden; paint(); }
+    });
     rasRefine.addEventListener('click', () => { menu.hidden = true; send(r, true); }); rasBreak.addEventListener('click', () => { menu.hidden = true; send(r, true, 'break'); });
     view.onKey = event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (view.help) {view.help.remove();view.help=null;} else if (!menu.hidden) menu.hidden = true; else close(); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (view.help) closeHelp(); else if (!menu.hidden) {menu.hidden = true; paint();} else if (view.picker) view.picker.querySelector('.opc-note-picker-cancel').click(); else close(); }
       else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
       else if (engine().refineKey(event)) { event.preventDefault(); event.stopPropagation(); refine.click(); }
     };
     window.addEventListener('keydown', view.onKey, true);
-    boxElement.addEventListener('input',()=>{view?.help?.remove();if(view)view.help=null;});
+    view.onPress = event => { if (!menu.hidden && !slot.contains(event.target)) {menu.hidden = true; paint();} };
+    layer.addEventListener('pointerdown', view.onPress);
+    boxElement.addEventListener('pointerdown', view.onPress);
+    boxElement.addEventListener('input', closeHelp);
     document.body.classList.add('opc-note-open'); document.body.append(layer); paint();
     try { boxElement.focus({ preventScroll: true }); } catch (_) {}
     return true;
@@ -591,7 +680,8 @@
     const current = view; if (!current) return false;
     view = null;
     if (closeCore && state().stack.includes(boxOf(current.key))) composer().closeBox(boxOf(current.key));
-    current.binding.destroy(); current.message.abort(); current.entry.abort();
+    current.stopPaint(); current.binding.destroy(); current.message.abort(); current.entry.abort();
+    current.layer.removeEventListener('pointerdown', current.onPress); current.box.removeEventListener('pointerdown', current.onPress);
     window.removeEventListener('keydown', current.onKey, true); current.layer.remove();
     if (!document.querySelector('.opc-note-editor')) { document.body.classList.remove('opc-note-open'); if (!config.sheet) config.host?.focus?.(); }
     return true;
