@@ -431,6 +431,7 @@ receipt AP is beneath the submitted return page, or beneath live state/the quick
 root for hand-over. It records operation, source, input digest, journal path,
 ordered steps/effects, outcome and the exact next unfinished act. It never claims
 an unacknowledged AP was published. This is evidence, not a second registry.
+Only a completed pass's final receipt, read back equal to `journal.summary()`, freezes; stale text stays writable and is logged, changed repeats unfreeze/edit/refreeze, and the return page and its human child stay writable.
 
 Repeat the same command/id to resume the same receipt; completed effects do not
 run again. A later worker-filled page is recovered from its submitted snapshot,
