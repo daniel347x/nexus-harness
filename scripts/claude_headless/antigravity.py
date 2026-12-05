@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import fcntl
 import hashlib
 import json
 import math
@@ -33,6 +34,7 @@ CLI = '/home/daniel347x/.local/bin/agy'
 SCRIPTS = Path(__file__).resolve().parents[1]
 HOOK_EVENTS = ('SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'PostInvocation', 'Stop')
 CHANNELS_PROTOCOL = 1
+GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -150,10 +152,10 @@ def host_id(value):
 #   id=opc@agy_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Keep real native or delivery failures terminal while active work with a pending observation frontier remains observable; only positive settled work and complete delivery can be done.,
+#   comment=Keep one six-value native oracle: a gone owner is done only on positive settled facts and otherwise needs attention regardless of its historical own turn; pending observation never fabricates completion.,
 # ]
 def phase(record, delivery):
-    """One native oracle: pending observation is not failure or proof of settlement."""
+    """One native oracle: a gone owner's stored turn is history, never live work."""
     if record.get('owner') not in ('owned', 'gone') or record.get('durability') != 'verified':
         return 'unknown'
     if record.get('terminal_error'):
@@ -164,6 +166,16 @@ def phase(record, delivery):
            r['state'] in ('incomplete', 'unknown', 'compacted')]
     if bad:
         return 'attention'
+    tasks = record.get('tasks') or {}
+    settled = bool(record.get('final_response') and record.get('own_turn') == 'idle' and
+                   tasks.get('coverage') == 'complete' and not tasks.get('items') and
+                   record.get('wake_pending') is False and record.get('fully_idle') is True and
+                   not record.get('pending_inputs') and not record.get('active_response') and
+                   not delivery.get('observation_pending') and not delivery['required_incomplete'] and
+                   delivery['complete'])
+    if record.get('owner') == 'gone':
+        return 'done' if settled and not record.get('protocol_unknown_reason') and (
+            not record.get('setup_complete') or record.get('choices', {}).get('verified')) else 'attention'
     if record.get('protocol_unknown_reason'):
         return 'unknown'
     if record.get('setup_complete') and not record.get('choices', {}).get('verified'):
@@ -172,7 +184,6 @@ def phase(record, delivery):
         return 'starting'
     if record.get('own_turn') == 'running':
         return 'running'
-    tasks = record.get('tasks') or {}
     if tasks.get('items') or record.get('wake_pending') is True or record.get('fully_idle') is False:
         return 'waiting'
     pending = record.get('pending_inputs') or []
@@ -189,6 +200,46 @@ def phase(record, delivery):
             record.get('wake_pending') is False and record.get('fully_idle') is True):
         return 'done'
     return 'unknown'
+
+
+# @beacon[
+#   id=opc@agy_owner_evidence,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=At native exit or reconstruction check the recorded process witness and the existing owner lock without creating a missing file; retain positive absence separately from an owner label for pure socket occupancy projection.,
+# ]
+def owner_evidence(record):
+    """Lifecycle observation only; feed and CLI projections never probe a process or lock."""
+    from .host import witness
+    expected = record.get('process_witness')
+    evidence = {'process_witness': copy.deepcopy(expected), 'generation': record['generation'],
+                'run_dir': record.get('run_dir'), 'checked_at': time.time(),
+                'process_checked': False, 'process_absent': False, 'lock_held': None}
+    if expected:
+        try:
+            evidence['observed_process'] = witness(record.get('pid'))
+        except OSError:
+            pass
+        else:
+            evidence['process_checked'] = True
+            evidence['process_absent'] = evidence['observed_process'] is None
+    if record.get('run_dir'):
+        try:
+            fd = os.open(Path(record['run_dir']) / 'owner.lock', os.O_RDWR)
+        except OSError:
+            pass
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                evidence['lock_held'] = True
+            except OSError:
+                pass
+            else:
+                evidence['lock_held'] = False
+            finally:
+                os.close(fd)
+    return evidence
 
 
 def _append(path, raw):
@@ -255,7 +306,7 @@ def build_launch(record, binding):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one official ACP writer on existing channels or legacy pipes; record actual spawn descriptor identities, atomically project complete raw frames and offsets, and reconcile late replies after same-owner attachment without replaying uncertain input or delivery.,
+#   comment=Own one official ACP writer on channels or legacy pipes; atomically project frames and offsets, reconcile late replies without replay, and retain process and lock evidence after exit without rewriting historical own-turn facts.,
 # ]
 class Native:
     """One ACP writer and independent raw drains under the existing Host owner."""
@@ -701,14 +752,15 @@ class Native:
                            exited_at=time.time(), owner='gone')
         if not self.record.get('setup_complete') or self.record.get('pending_inputs'):
             self.record['protocol_unknown_reason'] = 'native frontend exited with unresolved setup or input facts'
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
+        self.record['owner_evidence'] = owner_evidence(self.record)
         self.save()
         for future in list(self.pending.values()):
             if not future.done():
                 future.set_exception(RuntimeError('native process exited; uncertain input is not replayed'))
         self.pending.clear()
-        if self.lock_fd is not None:
-            os.close(self.lock_fd)
-            self.lock_fd = None
 
     def reconcile_receipts(self):
         rows = self.transcript.rows()
@@ -844,7 +896,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same ACP owner through exact process and recorded live descriptor identities, including redirected stdio aliases; restore committed offsets and provenance without a new frontend, replay or reinsertion. Legacy records keep their original strict checks.,
+#   comment=Launch and reattach the same ACP owner through exact process and recorded live descriptor identities; retain checked process and lock evidence for gone records and preserve committed offsets and provenance without a new frontend or replay.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -895,20 +947,12 @@ class Runtime:
 
     def reconstruct(self, record):
         """Attach the witnessed frontend through its exact current channels, never stored ids alone."""
-        from .host import owner_lock, witness
         sid = record['host_uuid']
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
-        alive = bool(record.get('process_witness') and witness(record.get('pid')) == record['process_witness'])
-        held = False
-        path = Path(record['run_dir']) / 'owner.lock'
-        if path.exists():
-            try:
-                fd = owner_lock(path)
-            except RuntimeError:
-                held = True
-            else:
-                os.close(fd)
+        evidence = record['owner_evidence'] = owner_evidence(record)
+        alive = bool(record.get('process_witness') and evidence.get('observed_process') == record['process_witness'])
+        held = evidence['lock_held'] is True
         category = 'uncertain'
         if record.get('channels') is None:
             record.update(owner='unknown' if alive or held else 'gone',
@@ -987,6 +1031,8 @@ class Runtime:
             record.get('terminal_error'), record.get('protocol_unknown_reason'), record.get('ownership_reason'),
             (record.get('native_model_mismatch') or {}).get('reason'))
             if reason]
+        if record.get('owner') == 'gone' and answer['phase'] == 'attention':
+            answer['reasons'].append(GONE_UNSETTLED_REASON)
         answer['reasons'].extend(r['reason'] for r in answer['delivery']['results'] if
                                   r.get('required') and r['state'] in ('incomplete', 'unknown', 'compacted'))
         answer['context'] = context_report(self.store, record, delivery)

@@ -1701,6 +1701,14 @@ inspection (potentially large; redirect to a file). Result tails and numeric wai
 Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
 
+A gone native owner never reports its historical own turn as running: positive settled completion
+still gives `done`, otherwise `attention` explains the unsettled exit. `own_turn` remains history.
+Socket occupancy is the stored-fact projection `oc_agy.socket_occupied(record)`, not another phase
+oracle. Gone releases only with matching host `owner_evidence`: the recorded process witness was
+checked absent and the existing run-directory owner lock was checked unheld. A missing witness,
+run directory or lock supplies no absence proof; unknown ownership remains occupied. These checks
+belong to native exit and reconstruction, never to a feed or CLI read.
+
 Fresh Antigravity frontends now use the existing FIFO/file channels. A host warm restart reattaches the
 **same live ACP process**, native conversation, generation, private context binding and applied choices;
 it does not call native resume/load/fork, set choices again or send another prompt. The inherited owner
