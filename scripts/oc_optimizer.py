@@ -406,26 +406,79 @@ def _bounded(fn, seconds: float):
         pool.shutdown(wait=False)
 
 
-def program_facts(program: str, *, fresh: bool = True) -> dict:
-    """What Program Core's index holds about a program and its passes → {handle, kind, name, status, activity,
-    conductor, first_started, last_active (a member busy now, else its newest reading), passes: [{sid, started,
-    state, at}] newest first}, or {error, passes: []}. The passes
-    are its members stamped ANALYST.wallclock; with `fresh`, each pass's state is read from its backend now."""
+FINISHED = ("done", "halted", "sealed")   # a program's own record says it has stopped: never rung, never counted
+
+
+# @beacon[
+#   id=oc-optimizer@declared_status,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A program's own record's status, its sessions' liveness aside: Program Core's one status rule (engine.meta.rules.program_status) over the view's lifecycle (seal records, program_interface.seal), its 📇 card's current Result and its root's quick_state with no open work, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread.,
+# ]
+def declared_status(view) -> str | None:
+    """The program's own record's status, its sessions' liveness aside: Program Core's one status rule
+    (engine.meta.rules.program_status) over the view's lifecycle (the seal records, program_interface.seal), its 📇
+    card's current Result and its root's quick_state, with no open work, as oc_seal_status.record_finished reads "the
+    record says finished" → sealed · done · halted · running · UNKNOWN; None when the step has not read the root yet."""
+    from engine.meta import rules
+    records, lifecycle = getattr(view, "records", None), getattr(view, "lifecycle", None)
+    if not isinstance(records, dict) and not (lifecycle or {}).get("sealed"):
+        return None
+    records = records if isinstance(records, dict) else {}
+    quick = records.get("quick") if isinstance(records.get("quick"), dict) else {}
+    return rules.program_status(lifecycle, open_work=False, card=records.get("card"), quick_state=quick.get("state"))
+
+
+def finished_reason(facts: dict) -> str | None:
+    """Why the program is finished by its own record (done, halted or sealed), even while Program Core reads it running
+    from leftover sessions; None when it is not, or its record is unread or says nothing (today's reading stands)."""
+    status, declared = facts.get("status"), facts.get("declared")
+    if status in FINISHED:
+        return f"finished: status {status}"
+    if declared in FINISHED:
+        return (f"finished: its own record says {declared} (the seal, its card's current Result or quick_state), "
+                f"though Program Core reads it {status or 'unknown'} from its sessions")
+    return None
+
+
+def pass_sessions(st: dict) -> list[str]:
+    """The pass sessions this program's state file recorded (its last start, then its start history), newest first:
+    start's own record of what it started, whatever role Program Core gives those sessions."""
+    starts = [st.get("last_start") or {}, *(st.get("history") or [])]
+    return list(dict.fromkeys(s.get("session") for s in starts if isinstance(s, dict) and s.get("session")))
+
+
+def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
+    """What Program Core's index holds about a program and its passes → {handle, kind, name, status, declared (its own
+    record's status: declared_status), activity, conductor, first_started, last_active (a member busy now, else its
+    newest reading), passes: [{sid, started, state, at}] newest first}, or {error, passes: []}. The passes are its
+    members stamped ANALYST.wallclock plus `known` (pass_sessions: the starts its state file recorded, because Program
+    Core may carry no stamp row for a pass, as for OpenCode seats); with `fresh`, each pass's state is read from its
+    backend now, so a pass still busy reads running (start refuses, sweep and status say so)."""
     def ask() -> dict:
         import oc_meta
         meta = oc_meta.open_meta()
         view = meta.program(program)
         members = list(view.members or ())
         sessions = meta.sessions(members) if members else {}
-        passes = [s for s in sessions.values() if (s.role or "") == ROW]
-        if fresh and passes:
-            now = meta.sessions([s.id for s in passes], fresh=True)
-            passes = [now.get(s.id) or s for s in passes]
+        ids = list(dict.fromkeys([*(s.id for s in sessions.values() if (s.role or "") == ROW),
+                                  *(k for k in known or () if k)]))
+        read = {}
+        if ids:
+            try:
+                read = meta.sessions(ids, fresh=fresh)
+            except Exception:  # noqa: BLE001 — a fresh read refused: the index's readings stand
+                read = meta.sessions(ids)
+        passes = [read.get(i) or sessions.get(i) for i in ids if read.get(i) or sessions.get(i)]
         started = [s.started for s in sessions.values() if s.started]
         clock = time.time()
         active = [clock if s.state.value == "busy" else (s.state.at or s.started) for s in sessions.values()]
+        try:
+            declared = declared_status(view)
+        except Exception:  # noqa: BLE001 — an unreadable record leaves today's reading in force
+            declared = None
         return {"handle": view.handle, "kind": view.kind, "name": view.name, "status": view.status,
-                "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
+                "declared": declared, "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
                 "first_started": min(started) if started else None,
                 "last_active": max((a for a in active if a), default=None),
                 "passes": sorted(({"sid": s.id, "started": s.started, "state": s.state.value, "at": s.state.at}
@@ -440,11 +493,12 @@ def program_facts(program: str, *, fresh: bool = True) -> dict:
 #   id=oc-optimizer@pass_timing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=When a program's next wall-clock optimizer pass is due, the one reading status and the doorbell share: running (a pass session Program Core reads busy or waiting); skipped (the Conductor's skip, until a time or until done); none (the last pass's done --next none); due/later at the last done's --next; a pass that ended without done is due 2 h after its end (Program Core's newest ANALYST.wallclock session stands in for a lost state file); no pass yet: due once the program has run 2 h.,
+#   comment=When a program's next wall-clock optimizer pass is due, the one reading status and the doorbell share: running (a pass session, stamped ANALYST.wallclock or recorded by start in the state file (program_facts' known), read busy or waiting now: start refuses, the sweep rings nothing); finished (done, halted or sealed by its own record, finished_reason(): never due, whatever its leftover sessions read); skipped (the Conductor's skip, until a time or until done); none (the last pass's done --next none); due/later at the last done's --next; a pass that ended without done is due 2 h after its end (Program Core's newest ANALYST.wallclock session stands in for a lost state file); no pass yet: due once the program has run 2 h.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
-    """→ {state, due_at, last, why, running}: state is running · skipped · none · due · later · unknown. `last` is the
-    newest pass on record ({session, started, ended, hot_list, source}), the state file's, else Program Core's."""
+    """→ {state, due_at, last, why, running}: state is running · finished · skipped · none · due · later · unknown.
+    `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state file's, else
+    Program Core's."""
     passes = facts.get("passes") or []
     running = next((p for p in passes if p.get("state") in RUNNING_STATES), None)
     start, done = st.get("last_start") or {}, st.get("last_done") or {}
@@ -464,8 +518,10 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
     out = {"last": last, "running": running and running["sid"]}
     if running:
         return {**out, "state": "running", "due_at": None, "why": f"pass {running['sid']} is {running['state']}"}
+    if stopped := finished_reason(facts):
+        return {**out, "state": "finished", "due_at": None, "why": stopped}
     skip = st.get("skip") or {}
-    if skip and ((skip.get("until_done") and facts.get("status") not in ("done", "sealed"))
+    if skip and ((skip.get("until_done") and facts.get("status") not in FINISHED)
                  or (skip.get("until") or 0) > now):
         until = "the program is done" if skip.get("until_done") else _iso(skip.get("until"))
         return {**out, "state": "skipped", "due_at": skip.get("until"), "why": f"skipped until {until}: {skip.get('why')}"}
@@ -718,7 +774,7 @@ def _read_text(path: str | None) -> str | None:
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False) -> int:
     now = _now()
     st = load_state(program)
-    facts = program_facts(program)
+    facts = program_facts(program, known=pass_sessions(st))
     timing = pass_timing(st, facts, now)
     if timing["state"] == "running":
         print(f"⛔ a wall-clock optimizer pass already runs in {program}: {timing['running']} "
@@ -869,7 +925,9 @@ def cmd_skip(program: str, until: str | None, why: str | None, clear: bool) -> i
 
 
 def running_programs() -> tuple[list[str], str | None]:
-    """The programs Program Core's index reads as running (overview(): no fresh read), or ([], why)."""
+    """The programs Program Core's index reads as running (overview(): no fresh read), or ([], why). Leftover sessions
+    can make a finished program read running here, so every consumer (sweep's doorbell and its active count, status,
+    fleet's brief) judges each one again by its own record: program_facts' declared status, read by finished_reason."""
     def ask():
         import oc_meta
         return [c.handle for c in oc_meta.open_meta().overview().programs if c.status == "running"]
@@ -881,9 +939,10 @@ def running_programs() -> tuple[list[str], str | None]:
 
 def program_status(program: str, now: float) -> dict:
     st = load_state(program)
-    facts = program_facts(program)
+    facts = program_facts(program, known=pass_sessions(st))
     timing = pass_timing(st, facts, now)
     return {"program": program, "name": facts.get("name"), "status": facts.get("status"), "kind": facts.get("kind"),
+            "declared": facts.get("declared"), "finished": finished_reason(facts),
             "timing": timing, "skip": st.get("skip"), "reminders": st.get("reminders"),
             "last_done": st.get("last_done"), "error": facts.get("error")}
 
@@ -893,9 +952,13 @@ def render_status(row: dict, now: float) -> list[str]:
     when = {"due": lambda: f"DUE since {_iso(t['due_at'])} ({_span(now - t['due_at'])} ago)",
             "later": lambda: f"next due {_iso(t['due_at'])} (in {_span(t['due_at'] - now)})",
             "running": lambda: f"RUNNING · {t['running']}", "skipped": lambda: "skipped",
-            "none": lambda: "no further pass", "unknown": lambda: "unknown"}[t["state"]]()
+            "finished": lambda: "finished: no pass due", "none": lambda: "no further pass",
+            "unknown": lambda: "unknown"}[t["state"]]()
+    status = row.get("status") or "?"
+    if row.get("declared") in FINISHED and row.get("declared") != status:
+        status = f"{row['declared']} by its record (Program Core reads {status})"
     out = [f"{row['program']} · {(_title(row.get('name') or '') or '—')[:70]} · {row.get('kind') or '?'} · "
-           f"{row.get('status') or '?'} · {when}",
+           f"{status} · {when}",
            f"   why: {t['why']}",
            "   last pass: " + (f"{last.get('session') or '—'} started {_iso(last.get('started')) or '—'}"
                                f" · ended {_iso(last.get('ended')) or '—'}" + (f" · hot list {last['hot_list']}"
@@ -915,7 +978,7 @@ def render_status(row: dict, now: float) -> list[str]:
 #   id=oc-optimizer@cmd_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session), when the next is due (pass_timing), any skip, reminders sent and a running pass; then the fleet once-over's newest run and report. Writes nothing.,
+#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session), when the next is due (pass_timing; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent and a running pass; then the fleet once-over's newest run and report. Writes nothing.,
 # ]
 def cmd_status(program: str | None, as_json: bool = False) -> int:
     now = _now()
@@ -975,13 +1038,15 @@ def paused_by_line(blocks: list) -> str | None:
 #   id=oc-optimizer@doorbell,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The doorbell's decision for one program (design §5), pure: ring its Conductor, tell the inbox, or nothing and why. Nothing unless Program Core reads it running with a live Conductor and work in the last 30 minutes, no pass runs, it is not skipped or set to none, and its pass is due and 30 minutes past due. One reminder per 2-hour due period; after two reminders with no pass and no skip, one notice to the inbox, then silence until a pass, a skip or a new due. The allocator-line pause is checked by the sweep after this (a Workflowy read, only for programs this would ring).,
+#   comment=The doorbell's decision for one program (design §5), pure: ring its Conductor, tell the inbox, or nothing and why. Nothing for a program done, halted or sealed by its own record (finished_reason(): the seal, its card's current Result or quick_state, whatever its leftover sessions read); otherwise nothing unless Program Core reads it running with a live Conductor and work in the last 30 minutes, no pass runs, it is not skipped or set to none, and its pass is due and 30 minutes past due. One reminder per 2-hour due period; after two reminders with no pass and no skip, one notice to the inbox, then silence until a pass, a skip or a new due. The allocator-line pause is checked by the sweep after this (a Workflowy read, only for programs this would ring).,
 # ]
 def doorbell(st: dict, facts: dict, now: float) -> tuple[str, str, dict]:
     """→ (action: ring · inbox · none, why, the reminders record this period would carry)."""
     rem = st.get("reminders") or {}
     if facts.get("error"):
         return "none", f"Program Core unreadable ({facts['error']})", rem
+    if stopped := finished_reason(facts):
+        return "none", stopped, rem
     if facts.get("status") != "running":
         return "none", f"status {facts.get('status') or 'unknown'}", rem
     conductor = facts.get("conductor") or {}
@@ -1113,7 +1178,7 @@ class _Lock:
 #   id=oc-optimizer@sweep,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Program Core reads as running, the doorbell's decision (doorbell), then for one it would ring a check of its recorded allocator line (a pause, halt, stop or lines 0 rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send in the program's state file; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old, unless --no-fleet (the installed unit passes it until the once-over can start on the ladder's room check). Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
+#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Program Core reads as running, the doorbell's decision (doorbell: a program done, halted or sealed by its own record is never rung and never counted active), then for one it would ring a check of its recorded allocator line (a pause, halt, stop or lines 0 rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send in the program's state file; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old, unless --no-fleet (the installed unit passes it until the once-over can start on the ladder's room check). Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
 # ]
 def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=None, start_fleet=None,
           lines=None, no_fleet: bool = False) -> dict:
@@ -1130,9 +1195,10 @@ def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=N
         programs, unread = running_programs()
         rows, active = [], []
         for program in programs:
-            st, facts = load_state(program), program_facts(program)
+            st = load_state(program)
+            facts = program_facts(program, known=pass_sessions(st))
             if facts.get("status") == "running" and (facts.get("last_active") or 0) >= now - ACTIVE_WITHIN_S \
-                    and facts.get("conductor"):
+                    and facts.get("conductor") and not finished_reason(facts):
                 active.append(program)
             action, why, rem = doorbell(st, facts, now)
             row = {"program": program, "name": facts.get("name"), "action": action, "why": why, "sent": None}
@@ -1274,7 +1340,7 @@ def fleet_seat(ladders=None, bands=None) -> tuple[dict | None, list[str], str]:
 #   id=oc-optimizer@fleet,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer fleet [--dry-run], also started by the sweep every six hours while two or more programs are active (unless sweep --no-fleet): the once-over across programs (design §7). Picks its seat as a program's pass does (fleet_seat → choose_seat over the wallclock_optimizers ladder by room: Sol on a tie, a family at its wall skipped, nothing below frontier: it waits), writes a run folder FO-‹UTC stamp› (run.json, brief.md; the seat writes report.md) under the optimizer's state folder, writes its socket (its doctrine agents/memory/fleet-optimizer.md, then fleet_brief) in the current primary Manager Session Dock (fleet_home; not certain: it waits), and starts the seat through oc_seat.sh quick --row ANALYST.wallclock --no-wait with no program (seat_command / start_seat). Starts nothing while the tripwire's halt stands, another start holds the lock or the previous once-over still runs; a seat that cannot start is its record's failure. --dry-run prints the seat it would choose and the brief.,
+#   comment=oc.sh optimizer fleet [--dry-run], also started by the sweep every six hours while two or more programs are active (unless sweep --no-fleet): the once-over across programs (design §7). Picks its seat as a program's pass does (fleet_seat → choose_seat over the wallclock_optimizers ladder by room: Sol on a tie, a family at its wall skipped, nothing below frontier: it waits), writes a run folder FO-‹UTC stamp› (run.json, brief.md listing the running programs, never one done, halted or sealed by its own record; the seat writes report.md) under the optimizer's state folder, writes its socket (its doctrine agents/memory/fleet-optimizer.md, then fleet_brief) in the current primary Manager Session Dock (fleet_home; not certain: it waits), and starts the seat through oc_seat.sh quick --row ANALYST.wallclock --no-wait with no program (seat_command / start_seat). Starts nothing while the tripwire's halt stands, another start holds the lock or the previous once-over still runs; a seat that cannot start is its record's failure. --dry-run prints the seat it would choose and the brief.,
 # ]
 def fleet(now: float | None = None, *, dry_run: bool = False, busy=None, rows=None, ladders=None, bands=None,
           home=None, write=None, start=None) -> dict:
@@ -1287,7 +1353,7 @@ def fleet(now: float | None = None, *, dry_run: bool = False, busy=None, rows=No
     previous = fleet_newest()
     if rows is None:
         running, _why = running_programs()
-        rows = [program_status(p, now) for p in running]
+        rows = [row for row in (program_status(p, now) for p in running) if not row.get("finished")]
 
     def stamp(at: float) -> str:
         return datetime.fromtimestamp(at, timezone.utc).strftime("FO-%Y%m%d-%H%M%S")

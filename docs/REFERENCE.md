@@ -1972,10 +1972,12 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
   `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
-  session stamped `ANALYST.wallclock`.
+  session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by `start` in that file,
+  reads busy or waiting now. A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
+  or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
-- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program with a live Conductor,
+- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
   notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
