@@ -75,6 +75,13 @@ def no_live_return_evidence(monkeypatch):
                         lambda series, *, program, observed_at=None: None)
 
 
+@pytest.fixture(autouse=True)
+def no_live_observation_file(tmp_path, monkeypatch):
+    """No child of these tests may reach the live projection under HOME: the seam (production None) is pointed at
+    the test's own temporary path (contract §6.12's gotcha)."""
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
+
+
 def owned_turn(last="an outcome no rule names"):
     """A completed OpenCode-style turn whose idle marker and awaited input the identity fixtures mirror."""
     return TurnEnd("done", None, (), {"messages": [{"id": "u-owned", "type": "user", "text": "the awaited input"},

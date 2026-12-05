@@ -29,6 +29,13 @@ REAL_SEAT_EVIDENCE = B.seat_return_evidence
 REAL_RELAY_EVIDENCE = B.relay_return_evidence
 
 
+@pytest.fixture(autouse=True)
+def no_live_observation_file(tmp_path, monkeypatch):
+    """No child of these tests may reach the live projection under HOME: the seam (production None) is pointed at
+    the test's own temporary path (contract §6.12's gotcha)."""
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
+
+
 def completed(user="input-A", idle="idle-A"):
     return TurnEnd("done", None, (), {
         "messages": [{"id": user, "type": "user", "text": "The exact awaited input."},

@@ -35,6 +35,7 @@ import hashlib
 import re
 import time
 from datetime import datetime
+from pathlib import Path
 
 from ..meta.rules import acting_conductor, conductor_now
 from ..store import Store
@@ -59,6 +60,8 @@ TURN_END = None         # session → a ``seat_turn.TurnEnd`` (defaults: ``seat_
 NOTE_READER = None      # handle → the note text (defaults: the checks' reader)
 POLICY_READER = None    # program → the policy mapping (defaults: U1's own lookup, conductor_bookkeeping._context)
 PROVIDER_LOADER = None  # switchboard → the lane-3 provider or None (defaults: ``lane3_provider``)
+OBSERVATION_FILE = None  # program → the program's returns.jsonl path (defaults: U1's OperationJournal convention
+                         # under HOME, §6.12); tests monkeypatch the module attribute, never HOME, never an env var
 
 _CORE = re.compile(r"\[?ap:([A-Za-z0-9]+)?]")
 
@@ -66,6 +69,20 @@ _CORE = re.compile(r"\[?ap:([A-Za-z0-9]+)?]")
 def _core(handle) -> str | None:
     m = _CORE.search(str(handle or ""))
     return m.group(1).upper() if m else None
+
+
+def observation_file_for(program: str) -> str | None:
+    """The program's projection path (contract §6.12), exactly U1's OperationJournal convention —
+    ``~/.local/state/opencode-companion/conductor-bookkeeping/<CORE>/returns.jsonl``, CORE the program's raw
+    ``[ap:…]`` name as U1's own reader captures it. ``OBSERVATION_FILE`` (tests) replaces it; a program with no
+    core publishes nothing and keeps a named gap."""
+    if OBSERVATION_FILE is not None:
+        return OBSERVATION_FILE(program)
+    m = re.search(r"\[ap:([A-Za-z0-9]+)\]", str(program or ""))
+    if m is None:
+        return None
+    return str(Path.home() / ".local/state/opencode-companion/conductor-bookkeeping" / m.group(1)
+               / "returns.jsonl")
 
 
 def waits_on(w: dict, e: dict) -> bool:
@@ -734,7 +751,8 @@ class ReturnLanes:
 
     def status(self, program: str | None = None) -> dict:
         """``return-status`` (contract §5.3): the return watches with their arms, episodes and schedule, U2's actions,
-        the pending once keys and the program's queued lines."""
+        the pending once keys, the program's queued lines, and the observation projection's unpublished values and
+        named gaps (§6.12)."""
         core = _core(program)
         rows = [w for w in watches.live(self.store)
                 if w.get("rule") == RETURN_WATCH_RULE and (not core or _core(w.get("program")) == core)]
@@ -746,7 +764,26 @@ class ReturnLanes:
         pending = [dict(r) for r in self.store.read("SELECT key, intent_at FROM engine_once WHERE outcome IS NULL "
                                                     "AND key LIKE 'sb:%' ORDER BY intent_at LIMIT 50")]
         return {"watches": rows, "actions": acts, "pending": pending, "digest": digest.queued(self.store, program),
-                "due": due_items(self.store, program, time.time())}
+                "due": due_items(self.store, program, time.time()),
+                "observations": self._observation_status(core)}
+
+    def _observation_status(self, core) -> dict:
+        """The observation projection's read-only view (contract §6.12): unpublished values and named gaps, over the
+        program's return watches, closed rows included."""
+        unpublished, gaps = [], []
+        for r in self.store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+            w = watches.view(r)
+            if core and _core(w.get("program")) != core:
+                continue
+            for episode in _episode_records(w).values():
+                obs = episode.get("observation") or {}
+                if obs.get("gap"):
+                    gaps.append({"program": w.get("program"), "return_id": episode.get("return_id"),
+                                 "gap": obs["gap"]})
+                elif isinstance(obs.get("value"), dict) and obs.get("published") is False:
+                    unpublished.append({"program": w.get("program"),
+                                        "return_id": obs["value"].get("return_id"), "error": obs.get("error")})
+        return {"unpublished": unpublished, "gaps": gaps}
 
     # -- the pass part and the timer case
 
@@ -1075,6 +1112,164 @@ def _update_evidence(store: Store, row: dict, **fields) -> dict:
     return evidence
 
 
+# --------------------------------------------------------------------------- the return projection (§6.12)
+
+def _observation_record(w: dict, episode: dict, *, handler: str) -> dict | None:
+    """The projection record of one established episode (contract §6.12): U1's own id and clock exactly as its
+    evidence owner gave them, the kind from the target, the handler always explicit. A record without the owner's
+    id or clock is never published — and never published without its handler either (U1's validator would default
+    the handler and claim one nobody chose); the episode keeps a named gap instead."""
+    return_id = (episode or {}).get("return_id")
+    returned_at = (episode or {}).get("owner_returned_at")
+    if not return_id or not returned_at:
+        return None
+    target = w.get("return_target") or {}
+    record = {"program": w.get("program"), "return_id": return_id, "returned_at": returned_at,
+              "kind": "relay" if target.get("kind") == "relay" else "seat", "handler": handler}
+    if record["kind"] == "relay":
+        record["series"] = target.get("series") or (episode or {}).get("series")
+    else:
+        record["target_session"] = target.get("session") or w.get("target")
+    return record
+
+
+def _observe_patch(w: dict, episode: dict, handler: str, *, handled_at=None, updates=None, now=None) -> dict:
+    """The durable observation value for one established episode, as its episode's custody merge rides it
+    (contract §6.12): U1's own pending shape — the exact record stored unpublished in the same write as the
+    transition it describes, publication the next step through ``publish_observations``. ``handled_at`` (an epoch)
+    and ``updates`` (a real receipt's native identity) merge onto the value already stored; a record the episode
+    cannot name keeps its gap."""
+    now = time.time() if now is None else now
+    existing = (episode or {}).get("observation") or {}
+    record = _observation_record(w, episode, handler=handler)
+    if record is None:
+        return {"observation": {"gap": existing.get("gap")
+                                or "its owner's return id or clock was not kept beside the episode"}}
+    import conductor_bookkeeping as bookkeeping
+    value = {**(existing.get("value") or {}), **record}
+    if updates:
+        value.update(updates)
+    if handled_at is not None:
+        value["handled_at"] = bookkeeping._utc(handled_at)
+    return {"observation": {"value": value, "published": False, "error": None, "stored_at": now}}
+
+
+def _observe_receipt(store: Store, w: dict, episode: dict, *, wake: dict | None = None,
+                     receipt: dict | None = None, digest_receipt: dict | None = None, now=None) -> None:
+    """A delivered lane-2 receipt finishes the episode's record (contract §6.12): the Door's actual native identity
+    — the receipt's session and its message id, never an action id or a once key — and handled_at at that receipt;
+    a held row's successor Digest receipt contributes only the taken row's clock (a digest key is never an input
+    id). A refused or unknown wake merges nothing."""
+    wake = wake or {}
+    got = receipt or wake.get("receipt") or {}
+    handled_at = wake.get("done_at")
+    updates = {}
+    if digest_receipt:
+        rows = store.read("SELECT taken_at FROM sb_digest WHERE id=?", (digest_receipt.get("digest_id"),))
+        handled_at = (rows[0]["taken_at"] if rows and rows[0]["taken_at"] is not None else None) or handled_at
+    elif got.get("session") and got.get("message_id"):
+        updates = {"base_session": got["session"], "input_id": got["message_id"]}
+        handled_at = handled_at or now
+    _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                   **_observe_patch(w, episode, "Conductor", handled_at=handled_at or now,
+                                                    updates=updates, now=now)})
+    publish_observations(store, w.get("program"))
+
+
+# @beacon[
+#   id=engine-sb@return_publish_observations,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The one observation-repair entry (contract YTGG90 §6.12): publish every stored unpublished projection value of one program, oldest first, through U1's unchanged observe_return into the program's existing returns.jsonl, reading its return watches closed rows included the way U1's _flush_observations retries its pending records. A failed append keeps the exact pending value with its error for the next child; nothing gates on it, nothing else retries, and the keeper's pass never calls this.,
+# ]
+def publish_observations(store: Store, program: str | None = None) -> list[str]:
+    """Publish every stored, unpublished observation value of one program, oldest first (contract §6.12), through
+    U1's unchanged ``observe_return``; the one repair entry, called by ``return_actions.run`` after its claim and
+    by the child paths that finish a record. A program with no ``[ap:…]`` core keeps its named gap."""
+    import conductor_bookkeeping as bookkeeping
+    said = []
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+        w = watches.view(r)
+        if program is not None and _core(w.get("program")) != _core(program):
+            continue
+        path = observation_file_for(w.get("program"))
+        pending = [(episode, episode.get("observation") or {})
+                   for episode in _episode_records(w).values()
+                   if isinstance((episode.get("observation") or {}).get("value"), dict)
+                   and (episode.get("observation") or {}).get("published") is False]
+        pending.sort(key=lambda pair: (pair[1].get("stored_at") or 0, pair[0].get("route_action") or 0))
+        for episode, obs in pending:
+            if path is None:
+                _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                               "observation": {**obs, "published": False,
+                                                               "error": "the program names no [ap:…] core; "
+                                                                        "its projection path is unknown"}})
+                continue
+            try:
+                bookkeeping.observe_return(obs["value"], observation_file=path)
+                _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                               "observation": {**obs, "published": True, "error": None}})
+                said.append(f"{w.get('program')}: return {obs['value'].get('return_id')} published")
+            except Exception as error:  # noqa: BLE001 — the exact pending value survives, and work goes on
+                _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                               "observation": {**obs, "published": False,
+                                                               "error": f"{type(error).__name__}: {error}"}})
+    return said
+
+
+def _start_observation_outcome(store: Store, c: dict, *, proved: bool, now=None) -> None:
+    """A fired COMMITMENT start's outcome reaches the episode awaiting it (contract §6.12): found by its
+    commitment id across the program's return watches, closed rows included — proved, it gains handled_at and
+    publishes; a definite failure stays right-censored with its named gap (its Conductor notice is not joined)."""
+    now = time.time() if now is None else now
+    touched = False
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+        w = watches.view(r)
+        if _core(w.get("program")) != _core(c.get("program")):
+            continue
+        for episode in _episode_records(w).values():
+            if (episode.get("awaits") or {}).get("commitment") != c["id"]:
+                continue
+            obs = episode.get("observation") or {}
+            if proved:
+                import conductor_bookkeeping as bookkeeping
+                value = dict(obs.get("value") or {})
+                value["handled_at"] = bookkeeping._utc(now)
+                obs = {**obs, "value": value, "published": False, "error": None}
+            else:
+                obs = {**obs, "gap": "start failed; its Conductor notice is not joined"}
+            _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "observation": obs})
+            touched = True
+    if touched:
+        publish_observations(store, c.get("program"))
+
+
+def _page_observation_done(store: Store, row: dict, *, now=None) -> None:
+    """A PAGE whose every job is proved finishes the episode awaiting it (contract §6.12): found by the
+    ``run_page`` action id its route child recorded — handled_at at this close, then published. A scheduled page
+    has no awaiting episode and stores nothing."""
+    now = time.time() if now is None else now
+    program = row.get("program")
+    touched = False
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+        w = watches.view(r)
+        if _core(w.get("program")) != _core(program):
+            continue
+        for episode in _episode_records(w).values():
+            if (episode.get("awaits") or {}).get("action") != row["id"]:
+                continue
+            obs = episode.get("observation") or {}
+            value = dict(obs.get("value") or {})
+            import conductor_bookkeeping as bookkeeping
+            value["handled_at"] = bookkeeping._utc(now)
+            _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                           "observation": {**obs, "value": value, "published": False,
+                                                           "error": None}})
+            touched = True
+    if touched:
+        publish_observations(store, program)
+
+
 # @beacon[
 #   id=engine-sb@return_record_notice,
 #   slice_labels=opc-engine,
@@ -1312,15 +1507,17 @@ def _completion_witness(snapshot: dict):
 #   id=engine-sb@return_identity,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The completion episode's stable return id (contract YTGG90 §6.10): consume U1's unchanged id against the already durable native witness and authored input; relay evidence uses its terminal basis and U1's normalized ended clock. Replay keeps the original witness and id; newest-turn mismatches remain qualified and cannot support owned.,
+#   comment=The completion episode's stable return id (contract YTGG90 §6.10): consume U1's unchanged id against the already durable native witness and authored input, keeping the evidence owner's own returned-at clock beside the id for the §6.12 projection; relay evidence uses its terminal basis and U1's normalized ended clock. Replay keeps the original witness, id and clock; newest-turn mismatches remain qualified and cannot support owned.,
 # ]
 def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None) -> dict:
     """The completion episode's stable return id (contract §6.10; U1 identity rule GPD1Z1 §6.12), read in the child
     from U1's existing owners — ``seat_return_evidence`` / ``relay_return_evidence`` — and persisted once on the
-    claimed episode. The claim's own witness (``_snapshot``'s ``identity``, or a relay claim's series, outcome and
-    ended clock) must name this exact completion or input generation: U1 reads the seat's *newest* turn, so a newer
-    turn is another episode, and its id is never used. → the episode fields to persist: ``return_id`` (U1's own
-    value, unchanged), or ``return_id_why`` — a qualified absence that can never support ``owned``."""
+    claimed episode beside the owner's own clock (``owner_returned_at``, the projection's ``returned_at`` — never
+    the pass time, never a reassociated newer turn). The claim's own witness (``_snapshot``'s ``identity``, or a
+    relay claim's series, outcome and ended clock) must name this exact completion or input generation: U1 reads
+    the seat's *newest* turn, so a newer turn is another episode, and its id is never used. → the episode fields to
+    persist: ``return_id`` (U1's own value, unchanged) with ``owner_returned_at``, or ``return_id_why`` — a
+    qualified absence that can never support ``owned``."""
     if (episode or {}).get("return_id"):
         return {}                                    # a re-route or duplicate keeps the id it already carries
     program = w.get("program")
@@ -1334,7 +1531,7 @@ def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None
             if claimed and str(claimed.get("series") or "") == str(series or "") \
                     and claimed.get("completion_basis") == "The relay owner's terminal outcome and ended clock" \
                     and claimed.get("returned_at") == bookkeeping._utc((episode or {}).get("ended")):
-                return {"return_id": claimed["return_id"]}
+                return {"return_id": claimed["return_id"], "owner_returned_at": claimed["returned_at"]}
             return {"return_id_why": "the relay owner's stop identity is another episode or unreadable"}
         session = target.get("session") or w.get("target")
         if not session or str(session).startswith("[ap:"):
@@ -1355,7 +1552,7 @@ def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None
             if same and armed_input and witness.get("last_user") != armed_input:
                 same = False                         # the awaited input is not the newest user message before the marker
         if same:
-            return {"return_id": claimed["return_id"]}
+            return {"return_id": claimed["return_id"], "owner_returned_at": claimed["returned_at"]}
         return {"return_id_why": "U1's identity names another completion than the claimed witness"}
     except Exception as error:  # noqa: BLE001 — a failed or raising read is a qualified absence, never lane 2's stop
         return {"return_id_why": f"the return identity could not be read ({type(error).__name__})"}
@@ -1385,7 +1582,7 @@ def _gate_records(note: str) -> list[dict]:
 #   id=engine-sb@return_route_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The detached return router (contract YTGG90 §§6.1, 6.10): persist the claimed witness and original clock before U1's unchanged identity lookup, compare a newly armed candidate without erasing the prior owner, then run the authored match or current-policy boundary. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
+#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run the authored match or current-policy boundary, storing each episode's projection value with its transition and publishing through the one repair entry. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
 # ]
 def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     """Persist the claimed witness and original clock before U1's identity lookup, then match or route.
@@ -1445,7 +1642,12 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
         _save_episode(store, w["id"], episode, promote=True)
     identity = _establish_return_id(sb, w, episode, snapshot, now=now_now)
     episode = {**episode, **identity}
-    _save_episode(store, w["id"], {"route_action": episode.get("route_action"), **identity})
+    patch = {"route_action": episode.get("route_action"), **identity}
+    if identity.get("return_id_why") and not identity.get("return_id"):
+        # no U1 id: no record and a named coverage gap kept beside the episode (contract §6.12); never an id minted
+        patch["observation"] = {"gap": (episode.get("observation") or {}).get("gap")
+                                or identity["return_id_why"]}
+    _save_episode(store, w["id"], patch)
     w = _route_watch(store, watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0]), row)
     ctx = checks.Ctx(store, sb.meta, now or time.time(), {"id": row.get("event"), "kind": "route_return"}, w,
                      program, sb.world)
@@ -1479,10 +1681,13 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "snapshot": snapshot})
     w = _route_watch(store, watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0]), row)
     if matched is None:
-        return _boundary(sb, store, row, act, w, episode, snapshot, now=now)
-    label, arm, got = matched
-    got = {**got, "matched_ids": ledger}
-    return _matched(sb, store, row, act, w, episode, label, arm, got, now=now)
+        said = _boundary(sb, store, row, act, w, episode, snapshot, now=now)
+    else:
+        label, arm, got = matched
+        got = {**got, "matched_ids": ledger}
+        said = _matched(sb, store, row, act, w, episode, label, arm, got, now=now)
+    publish_observations(store, w.get("program"))
+    return said
 
 
 def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: str, arm: dict, got: dict,
@@ -1502,19 +1707,24 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: still running; its watch is retained, no paid re-arm"
     if kind == "none":
+        _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                       **_observe_patch(w, episode, "script", handled_at=now, now=now)})
         _finish_delivery(store, w, episode, now=now, handled_at=now)
         digest.add(store, w.get("program"), line, now=now)
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: recorded and queued, no gate and no new decision"
     if kind == "wake":
-        _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
-                                       "state": "waking", "handled_at": now})
+        _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "state": "waking",
+                                       "handled_at": now,
+                                       **_observe_patch(w, episode, "Conductor", now=now)})
         got_delivery = deliver(sb, w.get("program"), line, watch_id=w["id"], event=row.get("event"),
                                rule=f"return:{rule_id}", now=now, owner_row=row)
         if "delivered" not in got_delivery:
             _retain_delivery(store, row, w, episode, got_delivery, now=now)
             why = got_delivery.get("held") or got_delivery.get("refused") or "unknown"
             return f"{label}:{rule_id}: lane 2 held ({why}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
+        _observe_receipt(store, w, episode, wake=got_delivery.get("wake"),
+                         digest_receipt=got_delivery.get("digest_receipt"), now=now)
         _finish_delivery(store, w, episode, now=now)
         _close(store, row, act, "done", {"rule": rule_id, "action": kind, **got_delivery}, now=now)
         return f"{label}:{rule_id}: lane 2 to {got_delivery.get('delivered')} with its queue"
@@ -1531,8 +1741,10 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
         sb_returns = sb.returns if getattr(sb, "returns", None) is not None else ReturnLanes(sb)
         said = sb_returns.fire_start(c, {"id": row.get("event"), "kind": "route_return", "session": None},
                                      {"id": row.get("event")}, now, sb.world)
-        _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
-                                       "state": "fired", "handled_at": now, "rule": rule_id})
+        _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "state": "fired",
+                                       "handled_at": now, "rule": rule_id,
+                                       "awaits": {"commitment": c["id"]},
+                                       **_observe_patch(w, episode, "script", now=now)})
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: its armed start dispatched ({'; '.join(said)})"
     return _boundary(sb, store, row, act, w, episode, (episode.get("snapshot") or {}), now=now,
@@ -1555,6 +1767,9 @@ def _fire_action(sb, store: Store, row: dict, act, w: dict, episode: dict, kind:
         return_actions.intend_once(store, fresh)
         spawner = sb.world.get("spawn_action")
         (spawner or return_actions.spawn)(store, fresh, now=now)
+    _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
+                                   "awaits": {"action": fresh["id"] if fresh else None},
+                                   **_observe_patch(w, episode, "script", now=now)})
     _finish_delivery(store, w, episode, now=now, state="fired", handled_at=now)
     digest.add(store, w.get("program"), line, now=now)
     _close(store, row, act, "done", {"fired": kind, "action_row": fresh["id"] if fresh else None}, now=now)
@@ -1669,10 +1884,13 @@ def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot
         return f"owned by action {route['action']}: nothing delivered; its owner settles this return"
     text = f"{w.get('target')} returned: {route.get('reason')}."
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
-                                   "state": "routing", "boundary": route})
+                                   "state": "routing", "boundary": route,
+                                   **_observe_patch(w, episode, "Conductor", now=now)})
     got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
                            rule=f"return:{row.get('rule')}", now=now, owner_row=row)
     if "delivered" in got_delivery:
+        _observe_receipt(store, w, episode, wake=got_delivery.get("wake"),
+                         digest_receipt=got_delivery.get("digest_receipt"), now=now)
         _finish_delivery(store, w, episode, now=now)
         said = f"lane 2 to {got_delivery.get('delivered')} ({route.get('reason')})"
     else:
@@ -1797,6 +2015,9 @@ def _settle_route_reconcile(sb, store: Store, row: dict, act, w: dict, episode: 
     state = receipt.state if receipt is not None else ((wake.get("receipt") or {}).get("state"))
     if state in ("delivered", "pending"):
         attached = _take_attached(sb, row, episode, wake["key"], state)
+        _observe_receipt(store, w, episode, wake=wake,
+                         receipt={"state": state, "message_id": getattr(receipt, "message_id", None),
+                                  "session": getattr(receipt, "session", None)}, now=now)
         _finish_delivery(store, w, episode, now=now)
         return _close(store, row, act, "done",
                       {"settled": f"its notice is out under {(intent or {}).get('message_id')}", "receipt": state,
@@ -1858,6 +2079,8 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
         else:
             return _retain_delivery(store, row, w, episode, got_delivery, now=now)
     if delivered or state in ("delivered", "pending"):
+        _observe_receipt(store, w, episode, wake=(got_delivery or {}).get("wake"),
+                         digest_receipt=(got_delivery or {}).get("digest_receipt"), now=now)
         _finish_delivery(store, w, episode, now=now)
         if (got_delivery or {}).get("digest_receipt"):
             return _close(store, row, act, "done",
@@ -1897,7 +2120,7 @@ def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None
 #   id=engine-sb@return_start_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's armed-start child (contract YTGG90 §6.11): actions.start_seat remains the only starter. Recovery classifies the recorded quick input through finish_first_input; accepted classes adopt, read errors retain the exact identity under this child, and uncertain/withheld retains one attention notice until delivered, then waits on the Conductor without polling or adoption. No read error proves an earlier send absent; no replacement session or input is minted.,
+#   comment=U2's armed-start child (contract YTGG90 §6.11): actions.start_seat remains the only starter. Recovery classifies the recorded quick input through finish_first_input; accepted classes adopt, read errors retain the exact identity under this child, and uncertain/withheld retains one attention notice until delivered, then waits on the Conductor without polling or adoption. No read error proves an earlier send absent; no replacement session or input is minted. A proved done finishes the §6.12 episode awaiting this commitment; a definite failure leaves it right-censored with its named gap.,
 # ]
 def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False, runner=None,
                  sessions_on=None) -> str:
@@ -1922,6 +2145,7 @@ def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     state = {"done": "done", "failed": "failed"}.get(got["state"], "intended")
     if state == "intended":
         return _pending(store, row, {"start": got["key"], "outcome": "unknown"})
+    _start_observation_outcome(store, c, proved=state == "done", now=now)
     return _close(store, row, act, state, {"start": got["key"], **(got.get("evidence") or {})}, now=now)
 
 
@@ -1937,6 +2161,7 @@ def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, no
     until accepted, then judgment waits with the Conductor. Other start kinds keep their existing qualification."""
     start = actions.start_of(store, c["id"])
     if start is not None and start["state"] not in ("intended", "would"):
+        _start_observation_outcome(store, c, proved=start["state"] == "done", now=now)
         return _close(store, row, act, "done", {"start": start["key"], **(start.get("evidence") or {})}, now=now)
     key = start["key"] if start is not None else f"sb:start_seat:-:{c['id']}"
     saved = (return_actions._row(store, row["id"], by_id=True) or row).get("evidence") or {}
@@ -1971,6 +2196,7 @@ def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, no
         return _pending(store, row, {"start": key, "outcome": "pending",
                                     "why": f"{type(error).__name__}: {error}"})
     state = "done" if "done" in said else "failed"
+    _start_observation_outcome(store, c, proved=state == "done", now=now)
     evidence = {"start": key, "settled": said, **({"first_input": first} if first else {}),
                 **({"why": why} if why else {})}
     return _close(store, row, act, state, evidence, now=now)
@@ -2143,6 +2369,7 @@ def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False,
             _update_evidence(store, row, page_attention=attention)
             return _page_attention_notice(store, row, attention, program=program, now=now)
         return _pending(store, row, result)
+    _page_observation_done(store, row, now=now)
     return _close(store, row, act, "done", result, now=now)
 
 

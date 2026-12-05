@@ -27,6 +27,13 @@ from engine.switchboard import return_actions, return_lanes
 from test_engine_switchboard import Adapter, Meta, Seats, S, T0
 from test_switchboard_return_lanes import (  # noqa: F401 — the lanes file's fixtures travel with the moved tests
     _QuietDoor, arm_request, child_on_lanes_board, done_turn, lanes_board, no_live_return_evidence)
+
+
+@pytest.fixture(autouse=True)
+def no_live_observation_file(tmp_path, monkeypatch):
+    """No child of these tests may reach the live projection under HOME: the seam (production None) is pointed at
+    the test's own temporary path (contract §6.12's gotcha)."""
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
 from test_oc_claude import FakeHost
 from test_oc_seat_first_input import OpenCodeWire
 

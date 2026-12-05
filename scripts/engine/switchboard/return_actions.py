@@ -330,6 +330,11 @@ def run(action_id, *, store: Store | None = None, dispatch=None, settle_dispatch
                 return {"action": action_id, "did": "another process holds or finished it: nothing claimed, "
                                                     "nothing done"}
             row = claimed
+        try:              # the one observation repair (contract §6.12): after the claim, before this child's own
+            from . import return_lanes                   # effect; a failed append never gates the child's work
+            return_lanes.publish_observations(store, row.get("program"))
+        except Exception:  # noqa: BLE001 — projection publication is not this child's judgment
+            pass
         said = f"{'settled' if settling else 'ran'}: "
         with store.once(row["key"]) as act:
             if act.outcome is not None:
