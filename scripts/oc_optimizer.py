@@ -448,21 +448,49 @@ def pass_sessions(st: dict) -> list[str]:
     return list(dict.fromkeys(s.get("session") for s in starts if isinstance(s, dict) and s.get("session")))
 
 
+# @beacon[
+#   id=oc-optimizer@native_pass,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=Read a recorded native optimizer pass through the existing host adapter until Meta supports that backend. Reuse its socket occupancy owner so attention or unavailable release never hides a live pass; start no recovery or replacement.,
+# ]
+def native_pass(session: str) -> dict | None:
+    """A native pass's host observation, or None for a session owned by Meta's existing backends."""
+    import oc_agy
+    import oc_backend
+    if not oc_backend.is_agy_handle(session):
+        return None
+    row = {"sid": session, "started": None, "state": "unknown", "at": None, "occupied": True}
+    try:
+        record = oc_agy.state(oc_agy.connect(wait=False), session)
+    except oc_backend.SeatError as error:
+        return {**row, "error": str(error)}
+    if record is None:
+        return {**row, "error": "native host has no matched record; release is unknown"}
+    occupied = oc_agy.socket_occupied(record)
+    phase = record.get("phase") or "unknown"
+    return {**row, "started": record.get("created_at"), "at": record.get("updated_at"),
+            "state": phase, "occupied": occupied}
+
+
 def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
     """What Program Core's index holds about a program and its passes → {handle, kind, name, status, declared (its own
     record's status: declared_status), activity, conductor, first_started, last_active (a member busy now, else its
     newest reading), passes: [{sid, started, state, at}] newest first}, or {error, passes: []}. The passes are its
     members stamped ANALYST.wallclock plus `known` (pass_sessions: the starts its state file recorded, because Program
     Core may carry no stamp row for a pass, as for OpenCode seats); with `fresh`, each pass's state is read from its
-    backend now, so a pass still busy reads running (start refuses, sweep and status say so)."""
+    backend now, so a pass still busy reads running. Recorded native ids use the host's existing occupancy owner
+    until Meta supports that backend; attention is not proof of release."""
     def ask() -> dict:
         import oc_meta
+        native = [row for sid in known if (row := native_pass(sid)) is not None]
+        native_ids = {row["sid"] for row in native}
         meta = oc_meta.open_meta()
         view = meta.program(program)
-        members = list(view.members or ())
+        members = [sid for sid in view.members or () if sid not in native_ids]
         sessions = meta.sessions(members) if members else {}
         ids = list(dict.fromkeys([*(s.id for s in sessions.values() if (s.role or "") == ROW),
-                                  *(k for k in known or () if k)]))
+                                  *(k for k in known or () if k and k not in native_ids)]))
         read = {}
         if ids:
             try:
@@ -481,26 +509,28 @@ def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
                 "declared": declared, "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
                 "first_started": min(started) if started else None,
                 "last_active": max((a for a in active if a), default=None),
-                "passes": sorted(({"sid": s.id, "started": s.started, "state": s.state.value, "at": s.state.at}
-                                  for s in passes), key=lambda p: -(p["started"] or 0))}
+                 "passes": sorted([*native, *({"sid": s.id, "started": s.started, "state": s.state.value, "at": s.state.at}
+                                   for s in passes)], key=lambda p: -(p["started"] or 0))}
     try:
         return _bounded(ask, META_READ_S)
     except Exception as e:  # noqa: BLE001 — an unreadable Program Core is a reading, never a crash
-        return {"error": " ".join(str(e).split())[:200] or type(e).__name__, "passes": []}
+        return {"error": " ".join(str(e).split())[:200] or type(e).__name__,
+                "passes": [{"sid": sid, "started": None, "state": "unknown", "at": None, "occupied": True}
+                           for sid in known if str(sid).startswith("agy-")]}
 
 
 # @beacon[
 #   id=oc-optimizer@pass_timing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=When a program's next wall-clock optimizer pass is due, the one reading status and the doorbell share: running (a pass session, stamped ANALYST.wallclock or recorded by start in the state file (program_facts' known), read busy or waiting now: start refuses, the sweep rings nothing); finished (done, halted or sealed by its own record, finished_reason(): never due, whatever its leftover sessions read); skipped (the Conductor's skip, until a time or until done); none (the last pass's done --next none); due/later at the last done's --next; a pass that ended without done is due 2 h after its end (Program Core's newest ANALYST.wallclock session stands in for a lost state file); no pass yet: due once the program has run 2 h.,
+#   comment=Share pass timing between status and the doorbell: a busy or waiting session or an unreleased native socket keeps the current pass; finished records never become due. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
     """→ {state, due_at, last, why, running}: state is running · finished · skipped · none · due · later · unknown.
     `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state file's, else
     Program Core's."""
     passes = facts.get("passes") or []
-    running = next((p for p in passes if p.get("state") in RUNNING_STATES), None)
+    running = next((p for p in passes if p.get("state") in RUNNING_STATES or p.get("occupied")), None)
     start, done = st.get("last_start") or {}, st.get("last_done") or {}
     newest = passes[0] if passes else None
     last = None
@@ -517,7 +547,9 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
         last = {**(last or {}), "ended": done.get("at"), "hot_list": done.get("hot_list")}
     out = {"last": last, "running": running and running["sid"]}
     if running:
-        return {**out, "state": "running", "due_at": None, "why": f"pass {running['sid']} is {running['state']}"}
+        return {**out, "state": "running", "due_at": None,
+                "why": f"pass {running['sid']} is {running['state']}"
+                + ("; native socket release is not verified" if running.get("occupied") else "")}
     if stopped := finished_reason(facts):
         return {**out, "state": "finished", "due_at": None, "why": stopped}
     skip = st.get("skip") or {}
@@ -1293,8 +1325,10 @@ def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: 
 
 
 def _fleet_busy(session: str) -> bool:
-    """Whether the previous once-over's seat still runs: Program Core's reading of it now, either backend."""
+    """Whether the previous pass is still occupied: the native host owner, otherwise Program Core."""
     def ask() -> bool:
+        if native := native_pass(session):
+            return native["occupied"]
         import oc_meta
         view = oc_meta.open_meta().sessions([session], fresh=True).get(session)
         return bool(view and view.state.value in RUNNING_STATES)
