@@ -327,7 +327,7 @@ def skyview_declarations(job_text: str) -> list[dict]:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write admit the Conductor on its existing backend and its quick worker through the native alias registry or existing agent admission. Native workers need the running host capability, never an invented installed OpenCode agent; Dan's GPT ruling stays on ordinary model routes.,
+#   comment=Before any write admit the Conductor on its backend (Claude, Antigravity via agy_launch_choice + oc_agy.connect, or OpenCode) and its quick worker through the native alias registry or existing agent admission. Native workers and Antigravity Conductors need the running host capability, never an OpenCode catalog check; Dan's GPT ruling stays on ordinary model routes.,
 # ]
 def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: bool = False,
                    allow_gpt62: bool = False) -> str | None:
@@ -336,8 +336,9 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
     OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
     (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
-    validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
-    SystemExit, with the Claude exit code on that side. Dan's model ruling precedes catalog or host admission.
+    validate_claude_conductor checks it; an antigravity/* Conductor --model is checked by validate_agy_conductor
+    (oc_backend.agy_launch_choice + oc_agy.connect); any other Conductor model is checked against OpenCode's catalog.
+    Raises SystemExit, with the host exit code on native sides. Dan's model ruling precedes catalog or host admission.
     No worker (a full program): check only the Conductor and return None."""
     native = oc_backend.native_quick_worker(worker)
     if worker and not native:
@@ -353,6 +354,8 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
         conductor_backend = oc_backend.backend_for(model)
         if conductor_backend == "claude":
             validate_claude_conductor(model, variant, dry_run=dry_run)
+        elif conductor_backend == "antigravity":
+            validate_agy_conductor(model, variant)
     except oc_backend.SeatError as e:
         raise SystemExit(oc_backend.report(e)) from None
     if worker and backend not in ("claude", "antigravity"):
@@ -360,9 +363,19 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
         if worker_level := oc_seat.agent_variant(worker):
             worker_ref["variant"] = worker_level
         oc_seat.validate_quick_runtime(worker_ref, agent=worker, dry_run=dry_run)
-    if conductor_backend != "claude":
+    if conductor_backend not in ("claude", "antigravity"):
         oc_seat.validate_quick_runtime(parse_model_ref(f"{model}#{variant}"))
     return backend
+
+
+def validate_agy_conductor(model: str, variant: str | None) -> dict:
+    """Admission of an Antigravity Conductor before a quick program writes anything: validate model and level through
+    oc_backend.agy_launch_choice and probe the local host through oc_agy.connect(wait=False). Never falls back to
+    OpenCode's catalog."""
+    import oc_agy
+    choice = oc_backend.agy_launch_choice(model, variant)
+    oc_agy.connect(wait=False)
+    return choice
 
 
 def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False) -> dict:
@@ -395,14 +408,14 @@ def launch_output(out: str) -> tuple[str, str | None]:
 
 
 def printed_sid(out: str) -> str | None:
-    """The Conductor's id from oc_launch's output (`sid: ses_…`, or `sid: cc-…` for a Claude Conductor)."""
-    m = re.search(r"^\s*sid:\s*(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
+    """The Conductor's id from oc_launch's output (`sid: ses_…`, `sid: cc-…`, or `sid: agy-…`)."""
+    m = re.search(r"^\s*sid:\s*(ses_\S+|(?:cc|agy)-[0-9a-f-]{36})", out, flags=re.M)
     return m.group(1) if m else None
 
 
 def created_sid(out: str) -> str | None:
-    """The Conductor oc_launch created, bound or not (`CREATED cc-…` / `CREATED ses_…`)."""
-    m = re.search(r"^CREATED\s+(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
+    """The Conductor oc_launch created, bound or not (`CREATED cc-…` / `CREATED agy-…` / `CREATED ses_…`)."""
+    m = re.search(r"^CREATED\s+(ses_\S+|(?:cc|agy)-[0-9a-f-]{36})", out, flags=re.M)
     return m.group(1) if m else None
 
 
@@ -748,6 +761,9 @@ def main() -> int:
         print("DRY RUN — nothing written, no session created.")
         print(RULE)
         return 0
+
+    if oc_backend.backend_for(a.model) == "antigravity":
+        raise SystemExit("❌ Antigravity Conductor launch is not yet supported (Piece B); nothing written.")
 
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))

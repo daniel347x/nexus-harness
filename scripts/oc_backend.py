@@ -266,32 +266,48 @@ def is_agy_handle(handle: str | None) -> bool:
     return str(handle or "").strip().strip("`'\"").startswith("agy-")
 
 
+def _antigravity_entries() -> list[tuple[str, dict]]:
+    """Host-registered Antigravity (alias, definition) pairs from config/native-quick-workers.json."""
+    return [(alias, entry) for alias, entry in native_quick_workers().items()
+            if isinstance(entry, dict) and entry.get("backend") == "antigravity" and entry.get("model")]
+
+
 # @beacon[
 #   id=oc-backend@backend_for,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Route host-only native quick aliases first; preserve anthropic to Claude and all other provider routes to OpenCode with the existing loud Claude backend switch.,
+#   comment=Route host-only native quick aliases first; route antigravity provider references whose model is registered in config/native-quick-workers.json to antigravity; preserve anthropic to Claude and all other provider routes to OpenCode with the existing loud Claude backend switch.,
 # ]
 def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, announce: bool = True,
                 stream=None) -> str:
     """'antigravity', 'claude' or 'opencode' for a host alias, agent or provider/model reference.
     An agent file without a `model:` line cannot be routed (pass its model ref instead). The Claude settings (the
-    switch) are read only for an anthropic/* route, so an OpenCode route never depends on them."""
+    switch) are read only for an anthropic/* route, so an OpenCode or Antigravity route never depends on them."""
     if isinstance(agent_or_model, str) and (native := native_quick_worker(agent_or_model)):
         return native["backend"]
     pinned = None
     if isinstance(agent_or_model, dict) or "/" in str(agent_or_model):
-        provider = model_parts(agent_or_model)["provider"]
+        parts = model_parts(agent_or_model)
+        provider, model = parts["provider"], parts["model"]
         label = agent_or_model if isinstance(agent_or_model, str) else f"{provider}/{agent_or_model.get('id')}"
     else:
         fields = agent_front_matter(str(agent_or_model))
         if not fields["model"]:
             raise SeatError(f"❌ agent {agent_or_model} has no `model:` line: route it by the model you pass (--model)")
-        provider = model_parts(fields["model"])["provider"]
+        parts = model_parts(fields["model"])
+        provider, model = parts["provider"], parts["model"]
         pinned = (fields["backend"] or "").lower() or None
         label = f"{agent_or_model} ({fields['model']})"
     if pinned == "opencode":
         return "opencode"
+    if provider == "antigravity":
+        if pinned in ("claude-code", "claude"):
+            raise SeatError(f"❌ {label}: `backend: claude-code` but its model is not anthropic/*; fix the agent file")
+        known = {entry["model"] for _, entry in _antigravity_entries()}
+        if model in known:
+            return "antigravity"
+        raise SeatError(f"❌ {label}: unsupported antigravity model {model!r} "
+                        f"(supported: {', '.join(sorted(known)) or 'none'})")
     if provider != "anthropic":
         if pinned in ("claude-code", "claude"):
             raise SeatError(f"❌ {label}: `backend: claude-code` but its model is not anthropic/*; fix the agent file")
@@ -343,6 +359,45 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
         raise SeatError(f"❌ {parts['model']}: the Claude host admits haiku/sonnet/opus/fable or "
                         "claude-(haiku|sonnet|opus|fable)-N names only") from None
     return {"model": parts["model"], "effort": effort, "model_ref": f"anthropic/{parts['model']}#{effort}"}
+
+
+# @beacon[
+#   id=oc-backend@agy_launch_choice,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Validate an explicit Antigravity Conductor model and variant against config/native-quick-workers.json (gemini-4-neon at xhigh; variant None resolves to xhigh), returning the normalised launch choice dict or raising SeatError naming the supported pair.,
+# ]
+def agy_launch_choice(model: str, variant: str | None = None) -> dict:
+    """{"model", "effort", "variant", "agent", "model_ref"} for an explicit Antigravity Conductor launch.
+    Accepts `antigravity/gemini-4-neon[#xhigh]` or `gemini-4-neon[#xhigh]` with variant `xhigh` (or `None`, which
+    resolves to `xhigh`). Refuses any other provider, model, or variant loudly, naming the supported pair."""
+    entries = _antigravity_entries()
+    supported = ", ".join(f"antigravity/{e['model']} with variant {e.get('effort')}" for _, e in entries) or "none"
+    if not model or (isinstance(model, str) and not model.strip()):
+        raise SeatError(f"❌ no Antigravity model: supported pair is {supported}")
+    if isinstance(model, dict) or "/" in str(model):
+        parts = model_parts(model)
+        if parts["provider"] != "antigravity":
+            raise SeatError(f"❌ {model} is not an antigravity/* model: supported pair is {supported}")
+        model_id, spec_variant = parts["model"], parts["variant"]
+    else:
+        model_id, _, raw_variant = str(model).strip().partition("#")
+        spec_variant = raw_variant or None
+    if variant is not None and not str(variant).strip():
+        raise SeatError(f"❌ empty thinking level for antigravity/{model_id}: supported pair is {supported}")
+    if variant and spec_variant and spec_variant != variant:
+        raise SeatError("❌ --model #thinking conflicts with --variant; choose one thinking level")
+    matched = [(alias, entry) for alias, entry in entries if entry["model"] == model_id]
+    if not matched:
+        raise SeatError(f"❌ {model_id!r} is not a supported Antigravity model: supported pair is {supported}")
+    effort = variant or spec_variant or matched[0][1].get("effort")
+    chosen = next(((alias, entry) for alias, entry in matched if entry.get("effort") == effort), None)
+    if chosen is None:
+        raise SeatError(f"❌ thinking level {effort!r} is not supported for antigravity/{model_id}: "
+                        f"supported pair is {supported}")
+    alias, entry = chosen
+    return {"model": entry["model"], "effort": effort, "variant": effort, "agent": alias,
+            "model_ref": f"antigravity/{entry['model']}#{effort}"}
 
 
 # ------------------------------------------------------------------------------------ the host

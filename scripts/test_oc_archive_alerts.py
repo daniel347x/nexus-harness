@@ -174,6 +174,72 @@ def test_owner_states_say_whether_a_steer_reaches_the_conductor():
     assert alerts.owner_probe({"sessions": []})["reach"] == "none"
 
 
+def test_owner_probe_handles_antigravity_conductors_and_never_calls_unknown_gone(monkeypatch):
+    import oc_agy
+    import oc_backend
+    aid = "agy-12345678-1234-4234-8234-1234567890ab"
+    iface = {"sessions": [{"number": 1, "opencode_session_id": "ses_old1"},
+                          {"number": 2, "execution": {"backend": "antigravity", "id": aid}}]}
+    connect_calls = []
+    state_holder = {}
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: connect_calls.append(kw) or object())
+    monkeypatch.setattr(oc_agy, "state", lambda _host, eid: state_holder["rec"] if eid == aid else None)
+    monkeypatch.setattr(alerts, "_opencode_ids", lambda: pytest.fail("Antigravity row must not query OpenCode"))
+
+    # Live idle -> open (alive)
+    state_holder["rec"] = {"execution_id": aid, "owner": "owned", "durability": "verified",
+                           "phase": "done", "own_turn": "idle", "fully_idle": True, "reasons": []}
+    p = alerts.owner_probe(iface)
+    assert (p["conductor"], p["backend"], p["session"], p["reach"]) == ("-002", "antigravity", aid, "open")
+    assert alerts.owner_short(p) == "owner -002 · alive"
+    assert connect_calls == [{"wait": False}]
+
+    # Live running/waiting/starting -> wait (alive)
+    for phase in ("starting", "running", "waiting"):
+        state_holder["rec"] = {"execution_id": aid, "owner": "owned", "durability": "verified",
+                               "phase": phase, "own_turn": "running" if phase == "running" else "idle"}
+        p = alerts.owner_probe(iface)
+        assert p["reach"] == "wait" and alerts.owner_short(p) == "owner -002 · alive"
+
+    # Ended process (owner gone, verified) -> gone (NOT REACHABLE)
+    state_holder["rec"] = {"execution_id": aid, "owner": "gone", "durability": "verified", "phase": "done"}
+    p = alerts.owner_probe(iface)
+    assert p["reach"] == "gone" and "NOT REACHABLE" in alerts.owner_short(p)
+
+    # Missing record -> gone
+    state_holder["rec"] = None
+    assert alerts.owner_probe(iface)["reach"] == "gone"
+
+    # Owned attention -> refuse
+    state_holder["rec"] = {"execution_id": aid, "owner": "owned", "durability": "verified",
+                           "phase": "attention", "own_turn": "idle", "fully_idle": True,
+                           "reasons": ["required delivery incomplete"]}
+    p = alerts.owner_probe(iface)
+    assert p["reach"] == "refuse" and "required delivery" in p["why"]
+
+    # Unknown ownership or unverified durability -> unknown, NEVER gone
+    for rec in (
+        {"execution_id": aid, "owner": "unknown", "durability": "verified", "phase": "unknown"},
+        {"execution_id": aid, "owner": "gone", "durability": "unknown", "phase": "unknown"},
+        {"execution_id": aid, "owner": "owned", "durability": "verified", "phase": "unknown", "own_turn": "idle"},
+    ):
+        state_holder["rec"] = rec
+        p = alerts.owner_probe(iface)
+        assert p["reach"] == "unknown" and alerts.owner_short(p) == "owner -002 · reach unknown"
+
+    # Host unreachable -> unknown, NEVER gone
+    def down(**_kw):
+        raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_agy, "connect", down)
+    p = alerts.owner_probe(iface)
+    assert p["reach"] == "unknown" and "could not ask" in p["why"]
+
+    # Invalid binding (e.g. legacy agy- in opencode_session_id) -> refuse without querying OpenCode
+    bad_iface = {"sessions": [{"number": 1, "opencode_session_id": aid}]}
+    p = alerts.owner_probe(bad_iface)
+    assert (p["backend"], p["reach"]) == ("invalid", "refuse")
+
+
 def test_repair_text_is_a_ready_to_send_instruction_for_the_owning_conductor():
     held = row("[ap:6MU3WV]", size=13 * MIB, title="Conversation view", holds=[
         "quick program records do not parse (root note policy/quick_state: expected <block end>, but found "

@@ -131,6 +131,7 @@ class Report:
     def __init__(self) -> None:
         self.fail = 0
         self.claude: list[str] = []   # what in this program runs on Claude Code (then the host and quota are checked)
+        self.antigravity: list[str] = []  # what in this program runs on Antigravity (then the host capability is checked)
         self.opencode: list[str] = []   # what runs on OpenCode (then the OpenCode server checks count as failures)
         self.server: list[tuple[str, str]] = []   # OpenCode server problems, judged once the routes are known
 
@@ -1049,35 +1050,72 @@ async def check_seats(wf: "Workflowy", r: Report, cfg: dict) -> None:
 
 def judge_server(r: Report) -> None:
     """The OpenCode server problems collected at the start, judged now that the routes are known: each is a failure
-    when something in the program runs on OpenCode, or when nothing is known to run on Claude Code (the old default);
-    for an all-Claude program it is a loud warning (OpenCode is not needed to launch or run it)."""
+    when something in the program runs on OpenCode, or when nothing is known to run on Claude Code or Antigravity
+    (the old default); for an all-native program it is a loud warning (OpenCode is not needed to launch or run it)."""
     if not r.server:
         return
-    needed = bool(r.opencode) or not r.claude
+    needed = bool(r.opencode) or not (r.claude or r.antigravity)
+    native = "Claude Code" if r.claude and not r.antigravity else "Antigravity" if r.antigravity and not r.claude else "Claude Code/Antigravity"
     for label, detail in r.server:
         if needed:
             r.bad(label, detail)
         else:
-            r.note(f"⚠️ {label} (OpenCode is not needed: everything here runs on Claude Code)", detail)
+            r.note(f"⚠️ {label} (OpenCode is not needed: everything here runs on {native})", detail)
 
 
 def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
-    """--model (as oc_launch takes it): a Claude Code Conductor is recorded in r.claude, and its launch choice (model and
-    a REQUIRED level, as oc_launch requires) is checked here, before any reservation is written."""
+    """--model (as oc_launch takes it): a Claude Code Conductor is recorded in r.claude and an Antigravity Conductor
+    in r.antigravity, with their launch choice validated before any reservation is written."""
     if not model:
         return
+    backend = None
     try:
-        if oc_backend.backend_for(model) != "claude":
+        backend = oc_backend.backend_for(model)
+        if backend == "antigravity":
+            choice = oc_backend.agy_launch_choice(model, variant)
+            r.antigravity.append(f"Conductor --model {model}")
+            r.ok(f"Conductor --model {model} → Antigravity", f"{choice['model']} · {choice['effort']}")
+            return
+        if backend != "claude":
             r.opencode.append(f"Conductor --model {model}")
             r.note(f"Conductor --model {model}", "runs on OpenCode")
             return
         choice = oc_backend.claude_launch_choice(model=model, variant=variant)
     except oc_backend.SeatError as e:
-        r.claude.append(f"Conductor --model {model}")
+        (r.antigravity if backend == "antigravity" or str(model).startswith("antigravity/") else r.claude).append(
+            f"Conductor --model {model}")
         r.bad(f"Conductor --model {model}", str(e).lstrip("❌ ").splitlines()[0][:220])
         return
     r.claude.append(f"Conductor --model {model}")
     r.ok(f"Conductor --model {model} → Claude Code on Max", f"{choice['model']} · {choice['effort']}")
+
+
+def check_agy_host(r: Report) -> None:
+    """Read-only Antigravity host capability check when the program routes to Antigravity (r.antigravity)."""
+    import oc_agy
+    r.note("Antigravity in this program", "; ".join(r.antigravity)[:300])
+    try:
+        host = oc_agy.connect(wait=False)
+    except oc_backend.SeatError as e:
+        r.bad("Antigravity host", str(e).lstrip("❌ ").splitlines()[0][:240])
+        return
+    h = host.health or {}
+    r.ok("Antigravity host", f"{host.socket_path} · antigravity interface {h.get('antigravity_interface')} · host pid {h.get('host_pid', '?')}")
+
+
+def _agy_state_busy(rec: dict) -> tuple[bool, str, str]:
+    """Read-only liveness of one Antigravity state record (no collection, no wait_ready) → (busy, phase, detail)."""
+    import oc_agy
+    phase = str(rec.get("phase") or "unknown")
+    reasons = rec.get("reasons") or []
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    busy = phase in ("starting", "running", "waiting", "unknown") or oc_agy.socket_occupied(rec)
+    detail = "; ".join(str(x) for x in reasons)[:160]
+    if not detail:
+        detail = (f"phase {phase}, owner {rec.get('owner') or 'unknown'}, own_turn {rec.get('own_turn') or 'unknown'}"
+                  if busy else "idle")
+    return busy, phase, detail
 
 
 # @beacon[
@@ -1111,14 +1149,16 @@ def check_claude_host(r: Report) -> None:
 
 def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, status_ok: bool,
                           status: dict) -> list[tuple[str, str]]:
-    """Registry rows OTHER than the newest live one whose session may still be running, on either backend → [(label,
-    why)]: the one-active-Conductor rule ([ap:O2QNOF] §6) holds across OpenCode and the Claude host. A Claude-bound
-    row is asked on the host (busy, background waits, a scheduled recovery or unknown ownership = running); a host
-    that does not answer leaves it unknown, which is not idle. A stopped predecessor with only background tasks
+    """Registry rows OTHER than the newest live one whose session may still be running, on any backend → [(label,
+    why)]: the one-active-Conductor rule ([ap:O2QNOF] §6) holds across OpenCode, Claude and Antigravity. A Claude-bound
+    row is asked on the host (busy, background waits, a scheduled recovery or unknown ownership = running); an
+    Antigravity-bound row is read through oc_agy.state (read-only: no collection, no wait_ready); a host
+    that does not answer leaves it unknown, which is not idle. A stopped Claude predecessor with only background tasks
     prints one warning instead of a failure, using the same exception as launch. The Claude rows' own records are asked
     by id (inventory by ids) on a host that answers the questions, else read through the shared page reader."""
     found: list[tuple[str, str]] = []
-    others = [x for x in rows if row_binding(x) and x is not live_row and row_backend(x) in ("opencode", "claude")]
+    others = [x for x in rows if row_binding(x) and x is not live_row
+              and row_backend(x) in ("opencode", "claude", "antigravity")]
     records: dict | None = None
     problem = ""
     if any(row_backend(x) == "claude" for x in others):
@@ -1137,13 +1177,37 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
             records = {rec.get("execution_id"): rec for rec in found_records}
         except oc_backend.SeatError as e:
             problem = str(e).lstrip("❌ ").splitlines()[0][:160]
+    agy_host = None
+    agy_problem = ""
+    if any(row_backend(x) == "antigravity" for x in others):
+        try:
+            import oc_agy
+            agy_host = oc_agy.connect(wait=False)
+        except (oc_backend.SeatError, OSError) as e:
+            agy_problem = str(e).lstrip("❌ ").splitlines()[0][:160]
     for x in others:
         sid, label = row_session_id(x), f"registry -{int(x.get('number') or 0):03d} {row_session_id(x)}"
-        if row_backend(x) == "opencode":
+        backend = row_backend(x)
+        if backend == "opencode":
             if sid in by_id and status_ok and status.get(sid, "idle") != "idle":
                 found.append((label, f"{status.get(sid)} on OpenCode"))
             elif sid in by_id and not status_ok:
                 found.append((label, "OpenCode status unavailable — cannot tell idle from busy"))
+        elif backend == "antigravity":
+            if agy_host is None:
+                found.append((label + " (Antigravity)", f"the Antigravity host cannot say ({agy_problem})"))
+                continue
+            try:
+                import oc_agy
+                rec = oc_agy.state(agy_host, sid)
+            except (oc_backend.SeatError, OSError) as e:
+                found.append((label + " (Antigravity)",
+                              f"the Antigravity host cannot say ({str(e).lstrip('❌ ').splitlines()[0][:160]})"))
+                continue
+            if rec is not None:
+                busy, _, detail = _agy_state_busy(rec)
+                if busy:
+                    found.append((label + " (Antigravity)", detail))
         elif records is None:
             found.append((label + " (Claude Code)", f"the Claude host cannot say ({problem})"))
         elif sid in records and oc_backend.seat_busy(records[sid]):
@@ -1163,7 +1227,7 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
 #   id=oc-preflight@prior_session,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Read Meta's current Conductor and the caller's own identity: this program's live Conductor checks itself with one note, not an idle failure. Everyone else's prior row is checked on its backend; every other bound row still counts in the one-active rule. Unknown Meta evidence remains a failure; OpenCode down still counts non-stopped OpenCode rows against the server.,
+#   comment=Read Meta's current Conductor and the caller's own identity: this program's live Conductor checks itself with one note, not an idle failure. Everyone else's prior row is checked on its backend (OpenCode, Claude, or Antigravity via read-only oc_agy.state); every other bound row still counts in the one-active rule. Unknown Meta evidence remains a failure; OpenCode down still counts non-stopped OpenCode rows against the server.,
 # ]
 async def prior_session(r: Report, program: str, rows: list[dict], *, model: str | None, oc_up: bool, by_id: dict,
                         sessions: list[dict], status_ok: bool, status: dict) -> None:
@@ -1182,6 +1246,9 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
         if not model and bound and row_backend(bound[-1]) == "claude":
             r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
                             "(a successor presumably too: pass --model to say otherwise)")
+        elif not model and bound and row_backend(bound[-1]) == "antigravity":
+            r.antigravity.append(f"registry -{int(bound[-1].get('number') or 0):03d} is an Antigravity Conductor "
+                                 "(a successor presumably too: pass --model to say otherwise)")
         # the prior Conductor is Meta's one answer, read now: the newest bound registry row, if its session is live
         # (never an older row); UNKNOWN while its backend cannot be read (rules.acting_row over oc_meta.program_now)
         import oc_meta
@@ -1212,6 +1279,21 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
                                                  "; ".join(cst["reasons"])[:160] or "idle")
             except Exception as e:  # noqa: BLE001
                 r.bad(f"{label} status", f"the Claude host cannot say: {str(e).splitlines()[0][:160]}")
+        elif row_backend(live_row) == "antigravity":
+            # An Antigravity Conductor is read via oc_agy.state (read-only: no collection, no wait_ready).
+            aid = row_session_id(live_row)
+            label = f"prior conductor -{int(live_row.get('number') or 0):03d} {aid} (Antigravity)"
+            try:
+                import oc_agy
+                host = oc_agy.connect(wait=False)
+                rec = oc_agy.state(host, aid)
+                if rec is None:
+                    r.bad(f"{label} status", "the Antigravity host cannot say: no record for this session")
+                else:
+                    busy, phase, detail = _agy_state_busy(rec)
+                    (r.bad if busy else r.ok)(f"{label} {phase}", detail)
+            except Exception as e:  # noqa: BLE001
+                r.bad(f"{label} status", f"the Antigravity host cannot say: {str(e).splitlines()[0][:160]}")
         else:
             sid = row_session_id(live_row)
             st = status.get(sid, "idle") if status_ok else "unknown"
@@ -1223,7 +1305,7 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
             else:
                 kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
                 r.bad(f"{label} is {st}", f"{len(kids)} live worker(s) — do not seat a successor while it may still be running")
-        # one active Conductor across BOTH backends: an older row of either kind may still be running
+        # one active Conductor across all backends: an older row of any kind may still be running
         for label, why in other_busy_conductors(rows, live_row, by_id, status_ok, status):
             r.bad(f"older conductor {label} still running", f"{why[:160]} — no second active Conductor")
 
@@ -1286,6 +1368,8 @@ async def run(args: argparse.Namespace) -> int:
         judge_server(r)
         if r.claude:
             check_claude_host(r)
+        if r.antigravity:
+            check_agy_host(r)
         print("=" * 96)
         return 1 if r.fail else 0
 
@@ -1574,6 +1658,8 @@ async def run(args: argparse.Namespace) -> int:
     # the Claude host and the Max quota, whenever the Conductor or any cast/seats row runs on Claude Code
     if r.claude:
         check_claude_host(r)
+    if r.antigravity:
+        check_agy_host(r)
 
     print("-" * 96)
     print(("❌ PREFLIGHT FAILED: %d check(s)" % r.fail) if r.fail else "✅ PREFLIGHT CLEAR")

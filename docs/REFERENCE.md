@@ -2288,7 +2288,11 @@ Ultra $200 allowances and assumed first-use resets, never a measured Google quot
 no room or band. `oc.sh usage_neon [--json]` reads the same meter; `docs/usage-db.md` explains its coverage and
 calibration ([ap:NVRZK6]). Account identity is unknown, and Dan switches native
 accounts by hand. It remains selectable when the measured Claude and GPT families are short, subject to the
-ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias.
+ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias. Explicit
+`--model antigravity/gemini-4-neon --variant xhigh` Conductor routing, admission and
+`execution: {backend: antigravity, id: "agy-…"}` registry binding (`role: worker`, labels
+`standing_role: conductor` + `result_required: "false"`, never reusing `kind`) are wired in the CLI/registry
+foundation (Piece A); Conductor prompt/launch remains Piece B.
 Separately, Kimi Code launches and idle-seat resumes refuse at four
 open seats (exit 10, no override), naming each counted program, role and session plus the same-level Sol fallback.
 Open means active, retrying, pending input or waiting on an own background shell, or an idle Conductor on a

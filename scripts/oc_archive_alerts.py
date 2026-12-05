@@ -87,11 +87,41 @@ def _opencode_ids():
     return _OPENCODE["ids"]
 
 
+def _agy_owner_reach(record) -> tuple[str, str]:
+    """Read-only reachability of an Antigravity Conductor from one oc_agy.state record; unknown is never 'gone'."""
+    if record is None:
+        return "gone", "its Antigravity session no longer exists on the host"
+    owner = record.get("owner")
+    durability = record.get("durability")
+    phase = str(record.get("phase") or "unknown")
+    reasons = record.get("reasons") or []
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    reason_text = "; ".join(str(x) for x in reasons)[:120]
+    if owner == "gone":
+        if durability != "verified":
+            return "unknown", f"Antigravity durability is {durability or 'unknown'}"
+        return "gone", "its Antigravity process has ended"
+    if owner == "owned":
+        if durability != "verified":
+            return "refuse", f"Antigravity durability is {durability or 'unknown'}"
+        if (phase in ("starting", "running", "waiting") or record.get("own_turn") == "running"
+                or record.get("active_response") or record.get("pending_inputs")):
+            return "wait", f"Antigravity session is {phase}"
+        if phase == "attention":
+            return "refuse", reason_text or "Antigravity session needs attention"
+        if phase == "done" or (record.get("own_turn") == "idle" and record.get("fully_idle") is True
+                               and phase != "unknown"):
+            return "open", "its Antigravity session is live and idle"
+        return "unknown", reason_text or "Antigravity session state is unknown"
+    return "unknown", reason_text or f"Antigravity ownership is {owner or 'unknown'}"
+
+
 # @beacon[
 #   id=oc-archive-alerts@owner_probe,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Who must repair a held program's records and whether a steer reaches it now: the newest bound registry row (its current Conductor) and the Claude host's own Send gate (oc_steer.claude_gate: open, steer, wait, resume when its process ended, refuse) or OpenCode's session list. Read-only, no wait on a host restart; unknown is never 'gone'.,
+#   comment=Who must repair a held program's records and whether a steer reaches it now: the newest bound registry row (its current Conductor) and the Claude host's own Send gate (oc_steer.claude_gate: open, steer, wait, resume when its process ended, refuse), Antigravity's read-only oc_agy.state projection, or OpenCode's session list. Read-only, no wait on a host restart; unknown is never 'gone'.,
 # ]
 def owner_probe(interface):
     """{'conductor': '-NNN', 'backend', 'session', 'reach': open|steer|wait|resume|refuse|gone|none|unknown, 'why'}."""
@@ -110,6 +140,13 @@ def owner_probe(interface):
             host = oc_claude.connect(require_seats=False, wait=False)
             record = host.call("state", execution_id=oc_backend.resolve_claude_id(sid, host), wait=False)
             out["reach"], out["why"] = claude_gate(record)
+        elif backend == "antigravity":
+            import oc_agy
+            host = oc_agy.connect(wait=False)
+            record = oc_agy.state(host, sid)
+            out["reach"], out["why"] = _agy_owner_reach(record)
+        elif backend == "invalid":
+            out["reach"], out["why"] = "refuse", "its registry binding is invalid"
         else:
             ids = _opencode_ids()
             out["reach"], out["why"] = (("unknown", "OpenCode did not answer") if ids is None else

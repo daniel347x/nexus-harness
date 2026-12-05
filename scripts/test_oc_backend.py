@@ -50,6 +50,44 @@ def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_rou
     assert not B.is_agy_handle("12345678-0000-4000-8000-000000000000")
 
 
+def test_antigravity_provider_routing_and_agy_launch_choice():
+    s_switch = S(OC_CLAUDE_BACKEND="opencode")
+    assert B.backend_for("antigravity/gemini-4-neon") == "antigravity"
+    assert B.backend_for("antigravity/gemini-4-neon#xhigh", settings=s_switch) == "antigravity"
+    assert B.backend_for({"providerID": "antigravity", "id": "gemini-4-neon"}, settings=s_switch) == "antigravity"
+    # Provider is checked first: other providers naming gemini-4-neon stay on OpenCode
+    assert B.backend_for("google/gemini-4-neon") == "opencode"
+    assert B.backend_for("openrouter/google/gemini-4-neon") == "opencode"
+    # Unknown model under antigravity/* refuses loudly instead of falling through to OpenCode
+    with pytest.raises(SeatError, match="unsupported antigravity model.*gemini-4-neon"):
+        B.backend_for("antigravity/gemini-4-other")
+
+    expected = {"model": "gemini-4-neon", "effort": "xhigh", "variant": "xhigh",
+                "agent": "quick-neon-xhigh", "model_ref": "antigravity/gemini-4-neon#xhigh"}
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", "xhigh") == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", None) == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon") == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", None) == expected
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", "xhigh") == expected
+    assert B.agy_launch_choice("gemini-4-neon", None) == expected
+    assert B.agy_launch_choice("gemini-4-neon", "xhigh") == expected
+
+    with pytest.raises(SeatError, match="conflicts"):
+        B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", "high")
+    for bad_model, bad_variant in (
+        ("antigravity/gemini-4-neon", "high"),
+        ("antigravity/gemini-4-neon", "max"),
+        ("antigravity/gemini-4-neon", ""),
+        ("antigravity/gemini-4-neon#high", None),
+        ("antigravity/other-model", "xhigh"),
+        ("google/gemini-4-neon", "xhigh"),
+        ("anthropic/claude-opus-5-5", "xhigh"),
+        ("", "xhigh"),
+    ):
+        with pytest.raises(SeatError, match="gemini-4-neon.*xhigh"):
+            B.agy_launch_choice(bad_model, bad_variant)
+
+
 def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
     B._announced.clear()
     s = S({"claude_backend": "opencode"})

@@ -434,6 +434,84 @@ def test_native_worker_runtime_admission_uses_the_host_not_an_installed_agent(mo
     assert seen == [{"wait": False}]
 
 
+def test_antigravity_conductor_admission_probes_host_skips_opencode_catalog_and_refuses_bad_choice(monkeypatch, capsys):
+    import oc_agy
+    import oc_backend
+    seen = []
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: seen.append(kw) or object())
+    opencode_calls = []
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: opencode_calls.append((ref, kw)))
+    # Full program (no worker) with Neon Conductor: admits via agy_launch_choice + oc_agy.connect, zero OpenCode catalog calls
+    assert oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "xhigh") is None
+    assert seen == [{"wait": False}] and opencode_calls == []
+    # Quick program with OpenCode worker + Neon Conductor: only worker hits OpenCode catalog
+    assert oc_quick.check_runtimes("quick-sol61-fast-high", "antigravity/gemini-4-neon", "xhigh") == "opencode"
+    assert len(opencode_calls) == 1 and opencode_calls[0][1]["agent"] == "quick-sol61-fast-high"
+    # Unsupported variant is refused loudly before OpenCode catalog
+    opencode_calls.clear()
+    with pytest.raises(SystemExit) as refused:
+        oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "high")
+    assert refused.value.code == oc_backend.EXIT_ERROR and opencode_calls == []
+    assert "gemini-4-neon" in capsys.readouterr().err
+    # Failed host probe refuses loudly with EXIT_NO_HOST, never falls back to OpenCode
+    def absent(**_kw):
+        raise oc_backend.SeatError("❌ the running host does not expose the fresh Antigravity worker interface.",
+                                   oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_agy, "connect", absent)
+    with pytest.raises(SystemExit) as failed_probe:
+        oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "xhigh")
+    assert failed_probe.value.code == oc_backend.EXIT_NO_HOST and opencode_calls == []
+    assert "Antigravity" in capsys.readouterr().err
+
+
+def test_printed_sid_and_created_sid_recognise_antigravity_ids():
+    agy = "agy-12345678-1234-4234-8234-1234567890ab"
+    cc = "cc-12345678-1234-4234-8234-1234567890ab"
+    assert oc_quick.printed_sid(f"LAUNCHED · ⚡ test\n  sid: {agy}\n") == agy
+    assert oc_quick.printed_sid(f"  sid: {cc}\n") == cc
+    assert oc_quick.printed_sid("  sid: ses_abc123\n") == "ses_abc123"
+    assert oc_quick.printed_sid("  sid: agy-12345678\n") is None       # truncated id must not confirm
+    assert oc_quick.created_sid(f"x\nCREATED {agy}  title: 't'\n") == agy
+    assert oc_quick.created_sid(f"CREATED {cc}  title: 't'\n") == cc
+    assert oc_quick.created_sid("CREATED ses_abc  title: 't'") == "ses_abc"
+    assert oc_quick.created_sid("CREATED agy-short  title: 't'") is None
+
+
+def test_antigravity_conductor_dry_run_admits_and_real_launch_explicitly_refuses_until_piece_b(tmp_path, monkeypatch):
+    import oc_agy
+    import oc_seat_posture
+    job = tmp_path / "job.md"
+    job.write_text("## Task\nCheck admission.\n", encoding="utf-8")
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: object())
+    monkeypatch.setattr(oc_seat_posture, "posture_lines", lambda *a, **k: [])
+
+    async def fake_check(a, text):
+        return {"parent": {"uuid": "parent-uuid"}, "maps": [], "skyview": None}
+
+    monkeypatch.setattr(oc_quick, "check", fake_check)
+    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "362"})
+    monkeypatch.setattr(oc_quick, "create_home", lambda *a, **k: pytest.fail("must not write on dry-run or refusal"))
+    monkeypatch.setattr(oc_quick, "write_root", lambda *a, **k: pytest.fail("must not write on dry-run or refusal"))
+    monkeypatch.setattr(oc_quick.subprocess, "run", lambda *a, **k: pytest.fail("must not invoke oc_launch until Piece B"))
+
+    base_argv = ["oc_quick.py", "--full", "--parent", "[ap:DOCK01]", "--title", "neon-check",
+                 "--job", str(job), "--row", "IMPL.primary", "--authority", AUTH,
+                 "--purpose", "Check Neon Conductor admission.", "--no-map",
+                 "--model", "antigravity/gemini-4-neon", "--variant", "xhigh"]
+
+    # Dry run succeeds after admitting via agy_launch_choice + oc_agy.connect
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "argv", base_argv + ["--dry-run"])
+    with contextlib.redirect_stdout(out):
+        assert oc_quick.main() == 0
+    assert "Conductor antigravity/gemini-4-neon#xhigh" in out.getvalue() and "DRY RUN" in out.getvalue()
+
+    # Non-dry-run refuses explicitly before any Workflowy write or oc_launch call
+    monkeypatch.setattr(sys, "argv", base_argv)
+    with pytest.raises(SystemExit, match="Antigravity Conductor launch is not yet supported"):
+        oc_quick.main()
+
+
 class LaunchOrder(unittest.TestCase):
     """main's order of writes and starts: fork and fresh start the primary worker before the Conductor; scouted leaves
     it to the Conductor. Every Workflowy, session and subprocess step is stubbed."""
