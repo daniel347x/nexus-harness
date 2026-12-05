@@ -413,7 +413,13 @@ def test_no_extra_operating_policy(tmp_path):
             await rig.client.acall('antigravity', operation='send', execution_id=session.record['execution_id'],
                                   generation=1, message_uuid=mid, original='ordinary work', submitted='ordinary work')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
-            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'done'
+            state = rig.host.antigravity.state(session.record['execution_id'])
+            assert state['phase'] == 'done'
+            assert state['delivery']['required_incomplete'] is False
+            assert state['delivery']['incomplete_result_ids'] == []
+            assert state['work']['own_turn'] == 'idle' and state['work']['tasks']['items'] == []
+            assert state['usage']['input_tokens'] == 100 and state['usage']['cache_read_tokens'] == 20
+            assert state['usage']['output_tokens'] == 7 and state['usage']['qualified']
             assert session.record['context_target'] == .01
             assert not hasattr(session, 'turn_deadline')
             assert not hasattr(session, 'quota_reserve')

@@ -476,7 +476,8 @@ class Delivery:
                                          last_range_cursor=cursors[-1] if cursors else None)
                 compact_results.append(item)
             results = compact_results
-        return {'results': results, 'required_incomplete': incomplete,
+        return {'results': results, 'required_incomplete': bool(incomplete),
+                'incomplete_result_ids': incomplete,
                 'complete': not incomplete and coverage_known,
                 'hook_coverage_known': coverage_known,
                 'reason': None if coverage_known else 'native hook coverage is unknown or incomplete',
