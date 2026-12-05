@@ -28,6 +28,9 @@ Two adapters stand behind the call, each where its backend's readers live and pr
 (``oc_claude._turn_end``: the record's phase ``_seat_phase``, ``_last_result``, ``_wake_result``, ``_turn_error``).
 The call dispatches by the id's backend (``cc-`` or a bare canonical UUID is Claude's, anything else OpenCode's). It
 never raises for a backend that cannot be read: that is ``unknown``.
+Explicit ``agy-`` host ids dispatch first to Antigravity's host phase projection. Its native conversation UUID is
+not another accepted host-id spelling. Job collection adds the socket Result and required delivery checks in the
+ordinary seat adapter; neither changes the native phase.
 
 What a caller already holds is passed, so nothing is read twice (Claude's only: an OpenCode turn end is one read of
 its server, ``wait_phase``):

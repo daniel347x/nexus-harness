@@ -8,6 +8,8 @@ switch sends anthropic/* back to OpenCode (Anthropic API billing): `"claude_back
 scripts/.oc_config.json, or env OC_CLAUDE_BACKEND=opencode (env wins). It is printed loudly whenever it changes a route.
 An agent file whose front matter says `backend: claude-code` exists only for Claude Code: the switch refuses it loudly
 instead of sending it to OpenCode, where it is not installed.
+Host-only aliases in config/native-quick-workers.json route first, without installing an OpenCode agent or provider.
+Only explicit agy- handles select Antigravity; native UUIDs never become host ids by inference.
 
 IDS. A Claude session's id is `cc-<uuid>`, the host's execution id. `resolve_claude_id` accepts the exact id, a bare
 canonical UUID, or `cc-` plus a unique prefix of at least 8 hex characters among the host's records — nothing fuzzy.

@@ -2094,7 +2094,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     lead's) binds its closures. helper_seat chooses ordinary DeepSeek subscription requests by room, even without a
     program; an explicit --model keeps a deliberate pool choice unless closed. A move can cross backends.
     A worker never comes there.
-    Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input."""
+    Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input.
+    The host-only Neon alias uses start_quick_agy before any OpenCode agent/provider admission."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
@@ -2401,10 +2402,11 @@ def first_input_path(sid: str) -> Path:
 # ]
 def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str) -> dict:
     """Record one fresh start's first message before its session `sid` is created → the record, whose `message_id`
-    is pinned here (new_message_id for OpenCode's prompt id, a UUID for Claude's deliver), so the start sends exactly
+    is pinned here (new_message_id for OpenCode, a UUID for either native host backend), so the start sends exactly
     this message under exactly this id and a later finish_first_input can send the same. Written whole (a .part file,
     then a rename); records older than FIRST_INPUT_DAYS are removed on the way. A failed write prints one ⚠️ line and
-    the start goes on as before, with no later finish possible for it."""
+    the existing backends start as before, with no later finish possible. Antigravity instead requires persistence
+    before host contact, as its exact-input contract specifies."""
     import uuid
     record = {"v": 1, "backend": backend, "session": sid, "socket": socket,
               "message_id": str(uuid.uuid4()) if backend in ("claude", "antigravity") else new_message_id(time.time() * 1000),
@@ -2453,7 +2455,10 @@ def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
     its record was not written), no such OpenCode session, another input already there, the quick folder's
     Workflowy MCP not connected, a full Kimi
     account, a refused send; oc_backend.SeatError from the Claude host (an unknown or ended session is refused by
-    wait_ready; deliver's exit codes); OpenCodeError when a receipt cannot be read. Each leaves nothing sent."""
+    wait_ready; deliver's exit codes); OpenCodeError when a receipt cannot be read. Each leaves nothing sent.
+    Antigravity queries its exact host receipt and validates original/submitted bytes. A present receipt, even
+    uncertain or withheld, never causes another Send. Only a missing durable admission can be completed on the same
+    registered host id under the recorded message UUID; its setup readiness is not native consumption."""
     try:
         record = json.loads(first_input_path(sid).read_text(encoding="utf-8"))
     except (OSError, ValueError):
