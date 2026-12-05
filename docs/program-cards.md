@@ -191,7 +191,11 @@ neither and may carry either. It ships `False` and is switched on by one line at
   reports: {items: [{id, name, address, created_at?} | {id, name, since, created_at?} | {earlier: N} | {text}], at, by} | null,
  owed: {items, at, by} | null,
  state_seen: {value, question, at} | null,
- resumed_at, workflowy_modified, written_at, source: write|sync|fresh}
+ resumed_at, resumed_how?: delivery|accepted,
+ stop?: {since, stops, last_at, anchor, identity, ended},
+ waits?: [{id, decision, source: typed, ref, words: null, since, anchor, ended, from}],
+ milestones?: [{name, on, at, record, by, source: typed, revision}],
+ workflowy_modified, written_at, source: write|sync|fresh}
 ```
 
 `root` is `[ap:CORE]`; `card` is its full UUID. `title` is the whole unprefixed
@@ -201,6 +205,32 @@ first Purpose has rev 1. `items: []` is Owed none. `state_seen` is an observatio
 of quick_state, not another owner of its state or a second Owed record.
 Its `updated` stamp may be minute-, second- or ISO-precision (including a YAML
 datetime); the recorded precision is retained, not rounded to the minute.
+
+`resumed_how`, `stop`, `waits` and `milestones` (optional) are the record's **typed sections** (U04, spec
+[ap:06TT8A] §6.1, §6.5). No part of the Workflowy note renders them (`render_note` is byte-identical with or without
+them), so losing the local record loses them: nothing heals them back from Workflowy. A record that never had one
+keeps its schema; nothing backfills them, and reading an old record writes nothing (without `stop`, no stop is
+recorded). Their one writer is `ProgramCards`, local only (below): `resume` stamps `resumed_how`; `stop`, called only
+by the engine watch at a Conductor's stop on open waits, keeps the current halt episode (`since` when it began, null
+when unknown; `stops` and `last_at`; `anchor`, the epoch second of the stop that opened it; `identity`, its open wait
+ids; `ended`); `typed_wait` and `milestone` keep a decision's typed wait (its id exactly as the Docket issued it,
+never a `w:` key) and a milestone's evidence (one item per `name, on, record, at, revision`), for the Docket's future
+verbs, with no production caller yet. `write`, `sync` and `resume` carry all four from the previous record exactly as
+written. Program Core reads them (`engine.meta.rules.program_records`) and never writes them. An episode ends only
+when each of its waits has a positive ending (applied, withdrawn, resumed, superseded, finished), never on a wake,
+the program's `running` status, a card rewrite that leaves its Result halted, an Owed rewording or a delivery stamp.
+What losing or restoring this record means for the watch's one telling of a halt: [REFERENCE](REFERENCE.md) § *The
+inbox agent*, *Watches*.
+
+`resumed_how` says how the `resumed_at` stamp came: `delivery` from `resume(…, halted_only=True)`, a steer delivered
+to the Conductor (stamped only over a current halt), and `accepted` from `resume()`: `oc.sh launch --resume` or a
+ruling's `follow-up [ap:F]:` line. It describes the stamp `resumed_at` holds, so an older stamp never relabels a
+newer one. A delivery never ends a wait, and an accepted resume at or after a full program's halted Result ends its
+card wait; a stamp there without `resumed_how` (made before U04) cannot say which, so Program Core reads that card's
+waits `unknown`. A Claude host restart of an ended process is transport, never an accepted resume: without the
+`follow-up` line the steer stamps only a halted card, as `delivery`, while the allocator still counts the restart as
+a resume and lifts a `release: resume` hold as before ([REFERENCE](REFERENCE.md) § *The allocator overlay*). The
+hold's release and the card's resume kind are separate facts.
 
 `created_at` is optional report creation metadata in epoch seconds, from that report Anchor
 Point's own `createdAt`, never the opener/reuse clock, publication, file mtime, the Reports stamp
@@ -219,8 +249,10 @@ the replaced JSON inode), read the live note before editing, then write the
 Library file **only after Workflowy succeeds**. Publication is atomic with
 read-back; E: mode bits are not asserted. Locks are 0600 in 0700 WSL folders.
 A crash between Workflowy and local storage is healable, not a
-reason to repeat a create blindly. Resume is the specified local-only lifecycle
-exception; it preserves text/provenance and never writes Workflowy or stars.
+reason to repeat a create blindly. Resume and the typed sections' writers
+(`stop`, `typed_wait`, `milestone`) are the specified local-only exceptions:
+each holds the same lock, reads the previous record strictly, publishes
+atomically, preserves text/provenance and never writes Workflowy or stars.
 
 `sync` re-reads the daemon cache and saves the healed projection under the same
 lock. Older Workflowy versions never overwrite a newer file; equal modifiedAt
