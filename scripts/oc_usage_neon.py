@@ -54,6 +54,8 @@ def _call(row, native):
         return None
     if row.get("status") == "RUNNING":
         return None
+    if any(row.get(key) is True for key in ("partial", "truncated", "content_truncated", "is_truncated")):
+        raise api.ProviderError("Neon invocation explicitly reports incomplete data")
     if row.get("status") != "DONE" or row.get("model") not in MODELS:
         raise api.ProviderError("Neon invocation has an unknown completion or model")
     step, stamp = row.get("step_index"), _moment(row.get("created_at"))
@@ -130,6 +132,8 @@ def read_calls(path, cache):
             native, source = json.loads(encoded)
             if not native or not source:
                 raise api.ProviderError("A host-observed Neon transcript reference is missing")
+            if not isinstance(source, str) or not Path(source).is_absolute():
+                raise api.ProviderError("A host-observed Neon transcript reference is not an absolute path")
             if host not in executions or executions[host][0] != native:
                 raise api.ProviderError("Neon transcript and execution identities disagree")
             sources.append((host, native, source))

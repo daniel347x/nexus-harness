@@ -135,7 +135,7 @@ def test_an_unfinished_tail_is_pending_not_unknown(source):
 @pytest.mark.parametrize("mutation", [
     {"input_tokens": None}, {"cache_read_tokens": -1}, {"output_tokens": True},
     {"model": "some-other-model"}, {"source": None}, {"created_at": "not a clock"},
-    {"step_index": None}, {"status": "ERROR"}, {"type": "NEW_MODEL_RESPONSE"},
+    {"step_index": None}, {"status": "ERROR"}, {"type": "NEW_MODEL_RESPONSE"}, {"partial": True},
 ])
 def test_malformed_completed_invocations_are_unknown_not_zero(source, mutation):
     _, transcript, _ = source
