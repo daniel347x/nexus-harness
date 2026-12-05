@@ -1065,10 +1065,10 @@ class Runtime:
     #   id=opc@Runtime.retract_identity_mismatch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=At reconstruction retract only the exact launch-race latch when the complete retained stdout snapshot names no foreign conversation; journal its hash and counts without replaying any frame or input.,
+    #   comment=At reconstruction retract only the exact launch-race latch when every retained UTF-8 newline-delimited stdout frame names no foreign conversation; journal the snapshot hash and counts without replay.,
     # ]
     def retract_identity_mismatch(self, record):
-        """Retained headers can disprove this latch, never ownership or another unknown reason."""
+        """Parse headers with the stdout owner's framing; disprove only this latch, never ownership."""
         reason = 'ACP update names another native conversation'
         native = record.get('native_session_id')
         if record.get('protocol_unknown_reason') != reason or not isinstance(native, str) or not native:
@@ -1080,8 +1080,8 @@ class Runtime:
             if not raw.endswith(b'\n') or len(raw) < (record.get('acp_offsets') or {}).get('stdout', 0):
                 return
             frames, named = 0, 0
-            for line in raw.splitlines():
-                frame = json.loads(line)
+            for line in raw.split(b'\n')[:-1]:
+                frame = json.loads(line.decode('utf-8'))
                 if not isinstance(frame, dict):
                     return
                 params = frame.get('params')

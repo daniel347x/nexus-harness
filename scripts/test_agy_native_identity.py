@@ -136,7 +136,7 @@ def test_setup_keeps_its_native_identity_validation(tmp_path, fault):
 @pytest.mark.parametrize('fault', ['none', 'foreign', 'partial', 'malformed', 'not an object',
                                    'bad params', 'missing file', 'empty', 'no named frame',
                                    'unknown identity', 'other reason', 'short prefix',
-                                   'unretained bytes'])
+                                   'unretained bytes', 'bare CR separator', 'non UTF-8 JSON'])
 def test_reconstruction_retracts_only_a_disproved_mismatch(owner, fault):
     record = owner.record
     native = record['native_session_id']
@@ -152,6 +152,10 @@ def test_reconstruction_retracts_only_a_disproved_mismatch(owner, fault):
         raw += b'{"params":{"sessionId":'
     elif fault == 'malformed':
         raw += b'{broken}\n'
+    elif fault == 'bare CR separator':
+        raw += b'{}\r{}\n'  # This is one invalid frame, not two valid ACP lines.
+    elif fault == 'non UTF-8 JSON':
+        raw += '{}'.encode('utf-16') + b'\n'
     elif fault == 'not an object':
         raw += b'[]\n'
     elif fault == 'bad params':
