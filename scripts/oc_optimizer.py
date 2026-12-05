@@ -47,11 +47,12 @@ LAUNCHER = f"bash {HERE / 'oc.sh'}"
 KEEP_DIGESTS = 6                      # per program; older digest folders are pruned at each build
 GAP_MS = 10 * 60 * 1000               # a primary-idle interval shorter than this is ordinary turn-taking
 REPEAT_SESSIONS = 3                   # read or run by at least this many sessions = worth preparing once
-# Roles that are support, never a line (Program Core's word for the rest is the program's spine).
-SUPPORT_ROLES = {"CONDUCTOR", "HELPER", "PROMPT AUTHOR", "RECON", "NAVIGATOR", "CONSOLIDATOR", "TEST ANALYST",
-                 "WALL-CLOCK OPTIMIZER", "READINESS READER", "PIECE CHECKER", "PLANNER", "CONSOLIDATION AUDITOR",
-                 "FOCUSED AUDITOR", "WHOLE-UNIT AUDITOR", "FINDINGS AUDITOR", "ADJUDICATOR", "STRICTNESS PASS",
-                 "SERIES AUTHOR", "TEST AUTHOR"}
+# A program's primary sockets: a leg's or unit's RESULT socket (the Toolkit tags each one #prog-result; a quick
+# program's root, where its first leg reports, carries the tag too). The socket's title line is the session's own read.
+PRIMARY_SOCKET_TAG = re.compile(r"#prog-result\b")
+PRIMARY_RULE = ("Primary = no parent seat, and an IMPL row (Program Core's `doing` group), or a RESEARCH or PROSE row "
+                "(the allocator's other `implementers`) or no known row on a leg or unit RESULT socket (#prog-result); "
+                "every other row is support.")
 WF_READ_VERBS = {"read", "scry", "search", "point.read", "dock.peek", "dock.render", "dock.get_description",
                  "estate", "run", "render", "sift", "render_tags", "render_search", "render_symbols", "render_nodes",
                  "snippet", "ancestors"}
@@ -80,9 +81,42 @@ def _union(spans: list[list[int]]) -> list[list[int]]:
     return out
 
 
+def primary_socket(session: dict) -> bool:
+    """Whether the session's own socket is one of the program's primary sockets: its title line (the session's read of
+    it, oc_telemetry's socket_title) carries #prog-result, or Program Core's title parser reads it as a leg's RESULT."""
+    from engine.meta.rules import parse_title
+    title = str(session.get("socket_title") or "")
+    return bool(PRIMARY_SOCKET_TAG.search(title)) or (parse_title(title)["leg"] is not None
+                                                       and bool(re.search(r"\bRESULT\b", title)))
+
+
+# @beacon[
+#   id=oc-optimizer@primary_reason,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Decides a primary worker from what the session is, never by elimination: no parent seat; its codebook row (the launch stamp's, else Program Core's one derived reading of its role words, rules.role_reading) in Program Core's doing group (IMPL) is primary; a RESEARCH or PROSE row (the allocator's other implementers block) or no known row is primary only on a leg or unit RESULT socket (#prog-result); every other row is support. → (primary, why).,
+# ]
+def primary_reason(session: dict, parent: str | None) -> tuple[bool, str]:
+    """(primary, why) for one digest session: Program Core's tables (oc_stamp's codebook rows, rules.role_group's doing
+    group and rules.role_block's implementers block), not a word list of this module's own."""
+    if parent:
+        return False, "helper (has a parent seat)"
+    from engine.meta.rules import role_block, role_group, role_reading
+    role = session.get("role")
+    row, derived = role_reading(session.get("row"), None if role in (None, "", "UNKNOWN") else role)
+    seen = f"{row}{' (from its role words)' if derived and row != 'unknown' else ''}"
+    if role_group(row) == "doing":
+        return True, f"row {seen}"
+    if role_block(row) == "implementers" or row == "unknown":
+        if primary_socket(session):
+            return True, f"row {seen} on a leg or unit RESULT socket"
+        return False, f"row {seen}, not on a leg or unit RESULT socket"
+    return False, f"support row {seen}"
+
+
 def is_primary(session: dict, parent: str | None) -> bool:
-    """A line's own worker: not support, not a helper (a session with a parent seat)."""
-    return not parent and (session.get("role") or "UNKNOWN") not in SUPPORT_ROLES
+    """A line's own worker, decided from what the session is (primary_reason)."""
+    return primary_reason(session, parent)[0]
 
 
 def _steps(session: dict) -> list[list[int]]:
@@ -111,8 +145,9 @@ def critical_path(sessions: list[dict], parents: dict, since: int | None, until:
         for s in sessions:
             for x, y in _steps(s):
                 lo, hi = max(a, x), min(b, y)
-                if hi > lo:
-                    others[s.get("role") or "UNKNOWN"] += hi - lo
+                if hi > lo:   # by role word, else by its codebook row (a report writer reads RESEARCH.explain)
+                    role = s.get("role") if s.get("role") not in (None, "", "UNKNOWN") else s.get("row")
+                    others[role or "UNKNOWN"] += hi - lo
         gaps.append({"start": a, "end": b, "ms": b - a,
                      "others": {k: v for k, v in sorted(others.items(), key=lambda kv: -kv[1])}})
     busy_ms = sum(min(b, end) - max(a, start) for a, b in busy if min(b, end) > max(a, start))
@@ -121,11 +156,18 @@ def critical_path(sessions: list[dict], parents: dict, since: int | None, until:
 
 
 def transitions(sessions: list[dict], parents: dict) -> list[dict]:
-    """Primary worker to primary worker: last step of one, first step of the next (a hand-over or a landing)."""
+    """Primary worker to primary worker (a hand-over or a landing): into each primary's first step from the primary
+    that finished last before it, and only when no earlier primary was still working then (a parallel line that
+    keeps running hands nothing over, so two lines never pair across each other)."""
     spans = sorted((min(a for a, _b in st), max(b for _a, b in st), s["sid"])
                    for s in sessions if is_primary(s, parents.get(s["sid"])) and (st := _steps(s)))
-    return [{"from": p[2], "to": n[2], "start": p[1], "end": n[0], "ms": n[0] - p[1]}
-            for p, n in zip(spans, spans[1:]) if n[0] > p[1]]
+    out = []
+    for n, (start, _end, sid) in enumerate(spans):
+        before = spans[:n]
+        if before and all(b < start for _a, b, _s in before):
+            prev = max(before, key=lambda p: p[1])
+            out.append({"from": prev[2], "to": sid, "start": prev[1], "end": start, "ms": start - prev[1]})
+    return out
 
 
 def repetition(sessions: list[dict]) -> dict:
@@ -166,7 +208,9 @@ def session_rows(sessions: list[dict], parents: dict) -> list[dict]:
         side = s.get("test_side") or {}
         calls = s.get("step_calls") or []
         tooled = [c for c in calls if c]
-        rows.append({"sid": s["sid"], "role": s.get("role"), "primary": is_primary(s, parents.get(s["sid"])),
+        primary, why = primary_reason(s, parents.get(s["sid"]))
+        rows.append({"sid": s["sid"], "role": s.get("role"), "row": s.get("row"), "backend": s.get("backend"),
+                     "primary": primary, "primary_by": why,
                      "title": (s.get("title") or "")[:90], "wall_min": _min(s.get("wall_ms")),
                      "active_min": _min(s.get("active_ms")), "test_min": _min(side.get("test_ms")),
                      "mixed_min": _min(side.get("mixed_ms")), "product_min": _min(side.get("product_ms")),
@@ -193,7 +237,7 @@ def _meta_now(program: str) -> str:
 #   id=oc-optimizer@build_digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The wall-clock optimizer's one file: from oc_telemetry.phase_run(calls=True) over the program's sessions (every role, helpers included), the critical path (primary-idle intervals ≥10 min and what else ran then), transitions between primary workers, per-session time with test-side model minutes and single-tool round trips, test runs, and reads/commands repeated across sessions. Pure over its inputs; Program Core's live account is passed in.,
+#   comment=The wall-clock optimizer's one file: from oc_telemetry.phase_run(calls=True) over the program's sessions (every role, helpers included, all three backends: OpenCode, Claude and Neon/Antigravity), the critical path (primary-idle intervals ≥10 min and what else ran then; primary decided by primary_reason from each session's row and socket), transitions between primary workers, per-session time with test-side model minutes, single-tool round trips and why each is or is not primary, test runs, and reads/commands repeated across sessions. Pure over its inputs; Program Core's live account is passed in.,
 # ]
 def build_digest(res: dict, program: str, since: int | None, until: int | None, parents: dict,
                  meta_text: str = "") -> dict:
@@ -243,14 +287,16 @@ def render(d: dict) -> str:
               f"{_min(d['total_test_side'].get('mixed_ms'))} min · product {_min(d['total_test_side'].get('product_ms'))} min",
               f"Test runs: foreground runner tool time {d['tests']['foreground_tool_min']} min · background "
               f"{json.dumps(d['tests']['background'], ensure_ascii=False) if d['tests']['background'] else 'none matched'}",
-              "", "## Sessions (primary first)",
-              "| session | role | primary | wall | active | test-side | mixed | product | single-tool steps | title |",
+              "", "## Sessions (primary first)", PRIMARY_RULE,
+              "| session | role · row | primary (why) | wall | active | test-side | mixed | product | single-tool steps | title |",
               "|---|---|---|---:|---:|---:|---:|---:|---:|---|"]
     for r in d["sessions"]:
         single = "" if r["single_tool_share"] is None else f"{int(100 * r['single_tool_share'])}%"
-        primary_mark = "yes" if r["primary"] else ""
+        why = str(r.get("primary_by") or "").replace("|", "/")
+        primary_mark = f"yes · {why}" if r["primary"] else why
         title = r["title"].replace("|", "/")
-        lines.append(f"| {r['sid']} | {r['role']} | {primary_mark} | {r['wall_min']} | {r['active_min']} | "
+        role = f"{r['role']} · {r['row']}" if r.get("row") else str(r["role"])
+        lines.append(f"| {r['sid']} | {role} | {primary_mark} | {r['wall_min']} | {r['active_min']} | "
                      f"{r['test_min']} | {r['mixed_min']} | {r['product_min']} | {single} | {title} |")
     rep = d["repetition"]
     lines += ["", f"## Read by {REPEAT_SESSIONS} or more sessions (prepare once, pass to all)"]
@@ -276,7 +322,7 @@ def _prune(folder: Path) -> None:
 #   id=oc-optimizer@digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over every session of the program (both backends, helpers included) with each step's calls kept, reads the optimizer's own earlier passes as support (their row ANALYST.wallclock or their title, never a primary worker), reads Program Core's live account, and writes digest.md + digest.json into ~/.local/state/opencode-companion/optimizer/‹core›/‹stamp›/ (the newest KEEP_DIGESTS kept), printing the path. --since defaults (on the command line) to the last pass's start in the state file. Read-only otherwise.,
+#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over every session of the program (OpenCode, Claude and Neon/Antigravity, helpers included) with each step's calls kept, reads the optimizer's own earlier passes as support (their row ANALYST.wallclock or their title, never a primary worker), reads Program Core's live account, and writes digest.md + digest.json into ~/.local/state/opencode-companion/optimizer/‹core›/‹stamp›/ (the newest KEEP_DIGESTS kept), printing the path. --since defaults (on the command line) to the last pass's start in the state file. Read-only otherwise.,
 # ]
 def digest(program: str, since: int | None = None, until: int | None = None, out: Path | None = None,
            use_cache: bool = True) -> tuple[Path, dict]:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_telemetry.py — job-context phases, or measured OpenCode/Claude stream and tool windows.
 
-    oc.sh telemetry --sid SID                 one session (ses_… prefix, or cc- + ≥8 hex), cut-down line per job segment
+    oc.sh telemetry --sid SID                 one session (ses_… prefix, or cc- / agy- + ≥8 hex), cut-down line per job segment
     oc.sh telemetry "[ap:PROG]"               every implementer job of a program, one line per job segment
         --role IMPLEMENTER                    the only role this build classifies (the default); any other role is
                                               listed as "role not supported yet", never guessed
@@ -43,8 +43,8 @@ scratch and receipts are not source; tool edits outrank shell parsing; report wr
 (the socket's subtree, the leg's job root, register / human-account nodes), never by keywords; finalization starts at
 the first own write after the last file edit, the gap before it shown separately; follow-up messages split jobs.
 
-Read-only and local: OpenCode's database (mode=ro), the Claude host's database (mode=ro) and the native Claude
-transcripts. No Workflowy call at all: roles come from the session title, the socket's own title or its
+Read-only and local: OpenCode's database (mode=ro), the host's database (mode=ro: Claude's sessions and stream events,
+and Neon's Antigravity execution and hook records) and the native Claude transcripts. No Workflowy call at all: roles come from the session title, the socket's own title or its
 `session_role:` line (read from the worker's own history), and children an earlier leg created come from that leg's
 own records. Parsed messages are cached per session under ~/.local/state/opencode-companion/telemetry/
 (OC_TELEMETRY_DIR overrides), keyed by the last message seq (OpenCode) or transcript byte offset (Claude), so a
@@ -73,6 +73,7 @@ import statistics
 import sys
 import tempfile
 import time
+import warnings
 if os.name != "nt":  # Windows CLI entry re-executes in WSL before using the cache.
     import fcntl
 from datetime import datetime, timedelta, timezone
@@ -171,7 +172,7 @@ FILE_READ = {"read", "grep", "glob", "list", "ls", "view"}
 FILE_LIST = {"glob", "list", "ls"}   # names, not source contents, even when the names end in .py
 FILE_EDIT = {"edit", "write", "patch", "apply_patch", "multiedit", "notebookedit"}
 SHELL = {"shell", "bash"}
-SID_RX = re.compile(r"\b(ses_[0-9A-Za-z]{20,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+SID_RX = re.compile(r"\b(ses_[0-9A-Za-z]{20,40}|(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
 # An optional job-root reference in a socket's first paragraph. Every flat leg has its own socket;
 # unit and leg labels come from its title. Its role is the session_role line.
 JOB_ROOT_RX = re.compile(r"\bof job (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})")
@@ -429,20 +430,22 @@ def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
                        for p in data.get("content") or [] if isinstance(p, dict)
                        and p.get("type") in ("reasoning", "tool", "text")]}
     for part, call in zip((p for p in clock["parts"] if p["type"] == "tool"), calls):
-        if call.get("helper_wait"):
-            part["helper_wait"] = call["helper_wait"]
-        if call.get("background_job"):
-            part["background_job"] = call["background_job"]
-        if call.get("test_work"):
-            part["test_work"] = call["test_work"]
-        if call.get("background_test"):
-            part["background_test"] = call["background_test"]
-        for key in ("refresh_work", "refresh_poll", "refresh_receipt", "refresh_link", "refresh_launch", "refresh_wrapper_job", "refresh_detached", "background_refresh", "background_output", "wait_job", "wait_kind"):
-            if key in call:
-                part[key] = call[key]
+        part.update(part_facts(call))
     return {"i": pos, "id": mid, "k": "assistant", "t": created or 0,
             "occ": (tk.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0),
             "calls": calls, "clock": clock}
+
+
+PART_KEYS = ("refresh_work", "refresh_poll", "refresh_receipt", "refresh_link", "refresh_launch", "refresh_wrapper_job",
+             "refresh_detached", "background_refresh", "background_output", "wait_job", "wait_kind")
+
+
+def part_facts(call: dict) -> dict:
+    """What a step clock's tool part carries from its compact call (helper waits, tests, refreshes, background jobs):
+    the facts phase_step and background_work read, the same for every backend that builds OpenCode-shaped clocks."""
+    out = {key: call[key] for key in ("helper_wait", "background_job", "test_work", "background_test") if call.get(key)}
+    out.update({key: call[key] for key in PART_KEYS if key in call})
+    return out
 
 
 def oc_rows(con: sqlite3.Connection, sid: str, after_seq: int | None = None, after_updated: int | None = None,
@@ -939,6 +942,171 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
     return parser.steps, None if parser.streams else "host recording has no partial stream clocks"
 
 
+# ---------------------------------------------------------------------------------------------- loading: Antigravity
+#
+# A Neon (Antigravity) worker runs inside the same host as the Claude seats, which keeps its records in their own
+# tables of the host database (claude_headless.store: agy_records, agy_events). Read here read-only, never through the
+# host's code: the execution record (program, socket, parent, launch labels with the stamp row and title) and every
+# native hook the agent loop fired (SessionStart, PreInvocation/PostInvocation around each model invocation,
+# PreToolUse/PostToolUse around each tool with its name, arguments and result), each timed by the host's own
+# `native hook` event. One invocation becomes one OpenCode-shaped step: its tools run from PreToolUse to PostToolUse;
+# the model's own time inside the invocation (its wait, thinking and writing) has no separate clock and stays `other`.
+
+AGY_PREFIX = "agy-"
+AGY_STEPS_VERSION = 1                        # bump when agy_hook_steps reads the hooks differently (cache identity)
+AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
+             "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
+AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
+AGY_EXIT_RX = re.compile(r"Command exited with code (-?\d+)")
+AGY_PHASE_FLAGS = {
+    "agy_model_unsplit": "Antigravity hook clocks bound the model invocation, not its wait, thinking or writing: the model's own time stays in other",
+}
+AGY_PHASE_NOTE = ("Antigravity: a step is one native model invocation, bounded by the host's PreInvocation/PostInvocation "
+                  "hook clocks; tools run PreToolUse→PostToolUse. The model's own time (wait, thinking, writing) has no "
+                  "separate clock and stays in other.")
+AGY_EXECUTION_FIELDS = ("execution_id", "agent", "model", "program", "socket", "parent", "labels", "role",
+                        "first_launched_at", "cwd", "native_session_id")
+
+
+def agy_executions(host_db: Path) -> dict[str, dict]:
+    """{agy-… id: its execution's launch facts} from the host database, read-only: what an Inventory row needs, never
+    the system prompt or native state. An absent database or table (no Neon worker ever ran) is {}."""
+    if not host_db.exists():
+        return {}
+    paths = ", ".join(f"'$.{key}'" for key in AGY_EXECUTION_FIELDS)
+    out = {}
+    try:
+        with closing(sqlite3.connect(f"file:{host_db}?mode=ro", uri=True, timeout=3)) as con:
+            last = dict(con.execute("select host_uuid, max(time) from agy_events group by host_uuid").fetchall())
+            for host, encoded in con.execute(f"select host_uuid, json_extract(body, {paths}) from agy_records "
+                                             "where kind='execution' and record_key=''"):
+                record = dict(zip(AGY_EXECUTION_FIELDS, json.loads(encoded)))
+                labels = record.get("labels")
+                record["labels"] = json.loads(labels) if isinstance(labels, str) else labels if isinstance(labels, dict) else {}
+                record["host_uuid"], record["last_activity_at"] = host, last.get(host)
+                sid = record.get("execution_id") or AGY_PREFIX + host
+                if str(sid).startswith(AGY_PREFIX):
+                    out[sid] = record
+    except (sqlite3.Error, ValueError, TypeError):
+        return {}
+    return out
+
+
+def agy_call(tool_call: dict) -> tuple[str, dict]:
+    """A native tool call (name, args) in the shape compact_call reads: run_command → bash {command}, read/write/edit
+    → {file_path}, the eager MCP names (mcp_workflowy_node) and the lazy call_mcp_tool route → mcp__server__tool."""
+    name = str(tool_call.get("name") or "")
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    args = {k: v for k, v in args.items() if k != "toolSummary"}
+    if name == "call_mcp_tool":
+        inner = args.get("Arguments")
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except ValueError:
+                inner = {}
+        name = f"mcp__{args.get('ServerName') or '?'}__{args.get('ToolName') or '?'}"
+        args = inner if isinstance(inner, dict) else {}
+    else:
+        m = re.match(r"mcp_(workflowy|context)_(.+)$", name)
+        if m:
+            name = f"mcp__{m.group(1)}__{m.group(2)}"
+    mapped = AGY_TOOLS.get(name)
+    if mapped == "bash":
+        return mapped, {"command": str(args.get("CommandLine") or ""), "cwd": args.get("Cwd")}
+    if mapped:
+        return mapped, {"file_path": str(args.get("Path") or args.get("AbsolutePath") or args.get("DirectoryPath") or "")}
+    return name, args
+
+
+# @beacon[
+#   id=oc-telemetry@agy_steps,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The Antigravity (Neon) reader: one session's compact steps from the host database's own records, read-only (agy_records hooks, each timed by its agy_events native-hook row): the launch message and real later inputs as user steps, each PreInvocation→PostInvocation model invocation as one assistant step whose tool parts run PreToolUse→PostToolUse with their compact calls (paths, commands, Workflowy handles, exits) and part_facts. Cached by the session's event head; a session with no hook records is unavailable, never empty.,
+# ]
+def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
+    """(steps, unavailable reason) for one agy- session; no host IPC, transcript read or token-rate inference."""
+    path = Path(s["host_db"]) if s.get("host_db") else HOST_DB
+    host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
+    if not path.exists():
+        return [], "no host database"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as con:
+        head = con.execute("select coalesce(max(seq), 0), count(*) from agy_events where host_uuid=? "
+                           "and kind='native hook'", (host,)).fetchone()
+        cache_key = s["sid"] + "-agy-steps"
+        identity = [AGY_STEPS_VERSION, str(path), path.stat().st_ino, *head]
+        cached = cache_get(cache_key) if use_cache else None
+        if cached and cached.get("host_ident") == identity:
+            return cached["steps"], cached.get("reason")
+        times = {cb: t for t, cb in con.execute(
+            "select time, json_extract(body, '$.callback_id') from agy_events where host_uuid=? and kind='native hook'",
+            (host,))}
+        hooks = []
+        for n, (text,) in enumerate(con.execute("select body from agy_records where kind='hook' and host_uuid=? "
+                                                "order by rowid", (host,))):
+            try:
+                body = json.loads(text)
+            except ValueError:
+                continue
+            at = times.get(body.get("callback_id"), body.get("emitted_at"))
+            if type(at) in (int, float) and at > 0:
+                hooks.append((int(at * 1000), n, body))
+    hooks.sort(key=lambda h: (h[0], h[1]))
+    steps = agy_hook_steps(hooks)
+    reason = None if any(st["k"] == "assistant" for st in steps) else "no native hook records for this session"
+    if use_cache:
+        cache_put(cache_key, {"backend": "antigravity", "host_ident": identity, "steps": steps, "reason": reason})
+    return steps, reason
+
+
+def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
+    """Ordered (ms, n, hook record) → compact steps (pure; agy_steps reads the records). A tool hook outside an open
+    invocation opens one at its own clock; a Pre without its Post stays incomplete (no duration guessed)."""
+    steps: list[dict] = []
+    open_step, by_call, last_input = None, {}, None
+    for at, _n, hook in hooks:
+        event, payload = hook.get("event"), hook.get("payload") if isinstance(hook.get("payload"), dict) else {}
+        if event in ("SessionStart", "PreInvocation"):
+            text = payload.get("lastUserInput") if isinstance(payload.get("lastUserInput"), str) else ""
+            if text and text != last_input and not text.startswith(AGY_RESULT_DATA):
+                steps.append({"i": len(steps), "id": hook.get("callback_id"), "k": "user", "t": at, "text": text[:2000]})
+            last_input = text or last_input
+        if event == "PreInvocation" or (event == "PreToolUse" and open_step is None):
+            open_step = {"i": len(steps), "id": hook.get("callback_id"), "k": "assistant", "t": at, "calls": [],
+                         "clock": {"backend": "antigravity", "generation": hook.get("generation"), "created": at,
+                                   "completed": None, "invocation": payload.get("invocationNum"), "parts": []}}
+            steps.append(open_step)
+        if event == "PreToolUse":
+            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            name, inp = agy_call(tool_call)
+            call = compact_call(name, inp)
+            part = {"type": "tool", "ran": at, "completed": None}
+            open_step["calls"].append(call)
+            open_step["clock"]["parts"].append(part)
+            by_call[tool_call.get("id")] = (call, part)
+        elif event == "PostToolUse":
+            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            call, part = by_call.pop(tool_call.get("id"), (None, None))
+            if call is None:
+                continue
+            out = payload.get("result") if isinstance(payload.get("result"), str) else ""
+            exit_code = AGY_EXIT_RX.search(out[:2000]) if call["tool"] in SHELL else None
+            if exit_code and int(exit_code.group(1)) != 0:
+                call["shell_exit"] = int(exit_code.group(1))
+            finish_call(call, out, not payload.get("error"))
+            part["completed"] = at
+            part.update(part_facts(call))
+        elif event == "PostInvocation" and open_step is not None:
+            open_step["clock"]["completed"] = at
+            open_step = None
+    for step in steps:   # a call whose Post never came still carries its input facts (tests, waits) on its part
+        for call, part in zip(step.get("calls") or [], (step.get("clock") or {}).get("parts") or []):
+            if part.get("completed") is None:
+                part.update(part_facts(call))
+    return steps
+
+
 # ---------------------------------------------------------------------------------------------- cache
 
 
@@ -1130,7 +1298,8 @@ def open_ro(path: Path) -> sqlite3.Connection | None:
 
 
 class Inventory:
-    """Every session the local records know, both backends, from metadata only (no history read)."""
+    """Every session the local records know, all three backends (OpenCode, Claude and Antigravity on the same host),
+    from metadata only (no history read)."""
 
     def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
         self.con = open_ro(oc_db)
@@ -1143,6 +1312,7 @@ class Inventory:
                 self.host = {r["execution_id"]: r for r in read_host(host_db).values() if r.get("execution_id")}
             except (OSError, sqlite3.Error, ValueError):
                 self.host = {}
+        self.agy = agy_executions(host_db)   # agy- id → its execution's launch facts (the host's own records)
 
     def _oc(self, where: str, args: list) -> list[dict]:
         if self.con is None:
@@ -1160,7 +1330,8 @@ class Inventory:
                         "model": meta.get("model") or "", "program": meta.get("program"), "socket": meta.get("socket"),
                         "kind": meta.get("kind"), "parent": parent or meta.get("parent_seat"),
                         "created": created or 0, "updated": updated or 0, "cwd": cwd or "",
-                        "forked_from": meta.get("forked_from") or meta.get("warm_sid")})
+                        "forked_from": meta.get("forked_from") or meta.get("warm_sid"),
+                        "row": meta.get("row") if meta.get("stamp_v") else None})
         return out
 
     def _cc(self, r: dict) -> dict:
@@ -1171,34 +1342,60 @@ class Inventory:
                 "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
                 "created": int((r.get("first_launched_at") or 0) * 1000),
                 "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
-                "record": r, "host_db": str(self.host_db)}
+                "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
+
+    def _agy(self, r: dict) -> dict:
+        """An Antigravity execution as an Inventory row: its launch labels carry the title, kind and stamp row."""
+        labels = r.get("labels") or {}
+        return {"sid": r["execution_id"], "backend": "antigravity", "title": labels.get("title") or "",
+                "agent": r.get("agent") or "", "model": r.get("model") or "", "program": r.get("program"),
+                "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"), "host_role": r.get("role"),
+                "parent": r.get("parent") or labels.get("parent_seat"),
+                "created": int((r.get("first_launched_at") or 0) * 1000),
+                "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
+                "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
+
+    def _agy_where(self, field: str, wanted: set[str]) -> set[str]:
+        """The agy- executions whose own launch record names one of these programs or sockets (handles compared by
+        norm_handle). Meta's membership does not list Antigravity executions yet; their host records do."""
+        keys = {norm_handle(w) for w in wanted if w}
+        return {sid for sid, r in getattr(self, "agy", {}).items() if r.get(field) and norm_handle(r[field]) in keys}
 
     # @beacon[
     #   id=oc-telemetry@Inventory.program,
     #   slice_labels=opc-basic,opc-engine,
     #   kind=ast,
-    #   comment=Every session of a program, both backends, any age (spec VXED27 §5 M6): which sessions are a program's is Meta's answer (oc_meta.members: program(p).members, its index else its fresh read, on a worker thread), each read here by id from the local records (OpenCode's database, a hundred ids a read; the host's records); a program Meta could not answer whole is added to unread (a lower bound, said by pane_program and the CLI), never read as none.,
+    #   comment=Every session of a program, all three backends, any age (spec VXED27 §5 M6): which sessions are a program's is Meta's answer (oc_meta.members: program(p).members, its index else its fresh read, on a worker thread), plus the Antigravity (Neon) executions whose own host record names the program (Meta does not list them yet), each read here by id from the local records (OpenCode's database, a hundred ids a read; the host's records); a program Meta could not answer whole is added to unread (a lower bound, said by pane_program and the CLI), never read as none.,
     # ]
     def program(self, prog: str) -> list[dict]:
         import oc_meta
         found, unread = oc_meta.members([prog], meta=self.meta)
         if unread:
             self.unread.add(prog)
-        return self._by_ids(found)
+        return self._by_ids(set(found) | self._agy_where("program", {prog}))
 
     def _by_ids(self, found) -> list[dict]:
         """The sessions Meta named, each read here by id from the local records (OpenCode's database, a hundred ids a
-        read; the host's records), oldest first."""
-        ids = sorted(s for s in found if not str(s).startswith("cc-"))
+        read; the host's records, Claude's and Antigravity's), oldest first."""
+        ids = sorted(s for s in found if not str(s).startswith(("cc-", AGY_PREFIX)))
         out = []
         for start in range(0, len(ids), 100):
             part = ids[start:start + 100]
             out += self._oc(f"where id in ({','.join('?' * len(part))})", part)
         out += [self._cc(self.host[sid]) for sid in sorted(found) if sid in self.host]
+        agy = getattr(self, "agy", {})
+        out += [self._agy(agy[sid]) for sid in sorted(found) if sid in agy]
         return sorted(out, key=lambda s: (s["created"], s["sid"]))
 
     def resolve(self, handle: str) -> dict:
         h = handle.strip().strip("`'\"")
+        if h.startswith(AGY_PREFIX):
+            body = h[len(AGY_PREFIX):].lower().replace("-", "")
+            hits = [r for sid, r in self.agy.items() if sid[len(AGY_PREFIX):].replace("-", "").startswith(body)]
+            if len(body) < 8 or len(hits) != 1:
+                raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} Antigravity session(s) on the host "
+                                 "match (an agy- id needs at least 8 hex characters; copy it from the tool output)")
+            return self._agy(hits[0])
         if h.startswith("cc-") or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", h):
             body = (h[3:] if h.startswith("cc-") else h).lower().replace("-", "")
             if len(body) < 8:
@@ -1214,9 +1411,11 @@ class Inventory:
         return hits[0]
 
     def get(self, sid: str) -> dict | None:
-        """One session by its exact id (ses_… or cc-…), or None; never a prefix match."""
+        """One session by its exact id (ses_…, cc-… or agy-…), or None; never a prefix match."""
         if sid.startswith("cc-"):
             return self._cc(self.host[sid]) if sid in self.host else None
+        if sid.startswith(AGY_PREFIX):
+            return self._agy(self.agy[sid]) if sid in self.agy else None
         hits = self._oc("where id = ?", [sid])
         return hits[0] if hits else None
 
@@ -1224,17 +1423,22 @@ class Inventory:
     #   id=oc-telemetry@Inventory.by_socket,
     #   slice_labels=opc-basic,opc-engine,
     #   kind=ast,
-    #   comment=Every session ever on these sockets, both backends (spec VXED27 §5 "sessions on a socket"): which sessions were on a socket is Meta's answer (oc_meta.on_sockets: socket(s).sessions, oc_seat.socket_rows' rule behind it, on a worker thread), each read here by id from the local records; a socket Meta could not answer whole is added to unread (a lower bound). sid_run reads a session's job family through it.,
+    #   comment=Every session ever on these sockets, all three backends (spec VXED27 §5 "sessions on a socket"): which sessions were on a socket is Meta's answer (oc_meta.on_sockets: socket(s).sessions, oc_seat.socket_rows' rule behind it, on a worker thread), plus the Antigravity executions whose own host record names the socket, each read here by id from the local records; a socket Meta could not answer whole is added to unread (a lower bound). sid_run reads a session's job family through it.,
     # ]
     def by_socket(self, sockets: set[str]) -> list[dict]:
         import oc_meta
         found, unread = oc_meta.on_sockets(sorted(sockets), meta=self.meta)
         self.unread.update(h for part in unread for h in part)
-        return self._by_ids(found)
+        return self._by_ids(set(found) | self._agy_where("socket", set(sockets)))
 
 
 def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:
     """A session's compact steps, from the cache plus whatever is new; (steps, how) where how says what was read."""
+    if s["backend"] == "antigravity":   # the host's hook records, with their own cache identity (agy_steps)
+        steps, reason = agy_steps(s, use_cache)
+        if reason:
+            raise RuntimeError(f"{s['sid']}: {reason}")
+        return steps, "read"
     cached = cache_get(s["sid"]) if use_cache else None
     if s["backend"] == "opencode":
         if inv.con is None:
@@ -1515,7 +1719,9 @@ def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, st
     if not re.search(r"\.(?:read_text|read|readlines)\s*\(", script) or not re.search(r"\bprint\s*\(|stdout|stderr", script):
         return "", ""
     try:
-        tree = ast.parse(script)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)   # the parsed script's own escapes: not ours to print
+            tree = ast.parse(script)
     except (SyntaxError, ValueError, RecursionError):
         if re.search(r"read_text\(|\.read(?:lines)?\(", script) and re.search(r"print\(|stdout", script):
             return "src-read-unknown", "unparsed Python file read/output"
@@ -2366,9 +2572,17 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 def probe(inv: Inventory, s: dict) -> tuple | None:
     """A session's change signature without reading a message: OpenCode (rows, last seq, last update, then parts and
     last part update when it has OpenCode 2.4.2's split parts), Claude (transcript inode/size AND retained host event
-    head); native partial streams invalidate the pane before a final transcript block is appended. None when both
-    sources are missing."""
+    head); native partial streams invalidate the pane before a final transcript block is appended; Antigravity (its
+    native-hook event head and count on the host). None when both sources are missing."""
     try:
+        if s["backend"] == "antigravity":
+            host = Path(s["host_db"]) if s.get("host_db") else None
+            if host is None or not host.exists():
+                return None
+            with closing(sqlite3.connect(f"file:{host}?mode=ro", uri=True)) as con:
+                head = con.execute("select max(seq), count(*) from agy_events where host_uuid=? and kind='native hook'",
+                                   ((s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX),)).fetchone()
+            return (str(host), *head) if head and head[0] else None
         if s["backend"] == "opencode":
             if inv.con is None:
                 return None
@@ -3014,6 +3228,8 @@ def phase_step(step: dict) -> dict:
     c = step.get("clock") or {}
     if c.get("backend") == "claude":
         return claude_phase_step(step)
+    if c.get("backend") == "antigravity":
+        return agy_phase_step(step)
     start, end = c.get("created"), c.get("completed")
     flags = []
     spans = {key: [] for key in STEP_PHASES if key != "other"}
@@ -3198,6 +3414,76 @@ def claude_phase_step(step: dict) -> dict:
     return rec
 
 
+# @beacon[
+#   id=oc-telemetry@agy_phase_step,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Measures one Antigravity model invocation from the host's hook clocks: wall = PreInvocation→PostInvocation, tools PreToolUse→PostToolUse split into tests/refresh/other with pure seat waits as helpers (never over own work); wait, thinking and writing have no separate clock (None, flagged agy_model_unsplit), so the model's own time stays in other. A missing Post or step end stays incomplete, never extrapolated.,
+# ]
+def agy_phase_step(step: dict) -> dict:
+    """The same record shape and interval arithmetic as phase_step, over the hook clocks agy_hook_steps kept."""
+    c = step.get("clock") or {}
+    start, end = c.get("created"), c.get("completed")
+    flags = ["agy_model_unsplit"]
+    spans = {key: [] for key in STEP_PHASES if key != "other"}
+    tool_spans = {"tests": [], "refresh": [], "other": []}
+    rec = {"idx": step["i"], "id": step.get("id"), "backend": "antigravity", "generation": c.get("generation"),
+           "start": start, "end": end, "wall_ms": None, "ms": dict.fromkeys(STEP_PHASES),
+           "shares": dict.fromkeys(STEP_PHASES), "flags": flags, "_spans": spans, "_tool_spans": tool_spans,
+           "tool_execution": dict.fromkeys(("tests", "other", "overlap_ms"))}
+
+    def stamp(t):
+        return type(t) in (int, float) and 0 < t < float("inf")
+
+    if not stamp(start) or (end is not None and (not stamp(end) or end < start)):
+        rec.update(start=start if stamp(start) else None, end=end if stamp(end) else None)
+        flags.append("missing_step_time")
+        return rec
+    if end is None:
+        flags.append("incomplete")
+        return rec
+    rec["wall_ms"] = end - start
+    helper_spans = []
+    for part in (p for p in c.get("parts") or [] if p.get("type") == "tool"):
+        a, b = part.get("ran"), part.get("completed")
+        if stamp(a) and stamp(b) and start <= a <= b <= end:
+            if part.get("helper_wait") == "pure" and not part.get("background_job"):
+                helper_spans.append([a, b])
+            else:
+                spans["execution"].append([a, b])
+                tool_spans[tool_bucket(part)].append([a, b])
+        elif "missing_tool_time" not in flags:
+            flags.append("missing_tool_time")
+        for key, flag in (("helper_wait", "mixed_helper_wait"), ("test_work", "mixed_test_work"),
+                          ("refresh_work", "mixed_refresh_work")):
+            if part.get(key) == "mixed" and flag not in flags:
+                flags.append(flag)
+    rec["tool_execution"] = tool_execution_split(tool_spans)
+    spans["helpers"] = subtract_spans(helper_spans, spans["execution"])
+    rec["ms"] = {key: span_ms(xs) for key, xs in spans.items()}
+    rec["ms"]["other"] = end - start - span_ms([x for xs in spans.values() for x in xs])
+    rec["overlap_ms"] = sum(rec["ms"].values()) - rec["wall_ms"]
+    for key in ("wait", "thinking", "writing"):
+        rec["ms"][key] = None
+    if "missing_tool_time" in flags:
+        rec["ms"]["execution"] = None
+    rec["shares"] = {k: v / rec["wall_ms"] if v is not None and rec["wall_ms"] else None for k, v in rec["ms"].items()}
+    return rec
+
+
+def phase_flag_names(steps_or_counts) -> dict:
+    """The flag table a total counts: OpenCode's, plus Claude's or Antigravity's when such a step (or a session row
+    whose counts hold one of their flags) is in it."""
+    names = dict(PHASE_FLAGS)
+    items = list(steps_or_counts)
+    if any(r.get("backend") == "claude" or "retry" in (r.get("ms") or {}) for r in items):
+        names.update(CLAUDE_PHASE_FLAGS)
+    if any(r.get("backend") == "antigravity" or any(f in (r.get("counts") or {}) for f in AGY_PHASE_FLAGS)
+           for r in items):
+        names.update(AGY_PHASE_FLAGS)
+    return names
+
+
 def phase_totals(steps: list[dict], background: list | None = None, occupied: list | None = None) -> dict:
     """Elapsed unions: blocking helper-only time plus matched background waits in gaps; unmatched gaps stay idle.
 
@@ -3223,7 +3509,7 @@ def phase_totals(steps: list[dict], background: list | None = None, occupied: li
     spans["idle"] = subtract_spans(gaps, bg)
     ms = {key: span_ms(xs) for key, xs in spans.items()}
     ms["other"] = wall - span_ms([x for xs in spans.values() for x in xs])
-    flag_names = {**PHASE_FLAGS, **CLAUDE_PHASE_FLAGS} if native else PHASE_FLAGS
+    flag_names = phase_flag_names(steps)
     counts = {flag: sum(flag in r["flags"] for r in steps) for flag in flag_names
               if flag not in ("unmatched_background_test", "mixed_background_test", "mixed_refresh_work", "unmatched_background_refresh", "mixed_background_wait")
               or any(flag in r["flags"] for r in steps)}
@@ -3435,16 +3721,17 @@ def phase_sum(rows: list[dict]) -> dict:
             "overlap_ms": sum(r["overlap_ms"] for r in rows), "steps": sum(r["steps"] for r in rows),
             "completed": sum(r["completed"] for r in rows),
             "counts": {key: sum(r["counts"].get(key, 0) for r in rows)
-                       for key in ({**PHASE_FLAGS, **CLAUDE_PHASE_FLAGS} if native else PHASE_FLAGS)
+                       for key in phase_flag_names(rows)
                        if key not in ("unmatched_background_test", "mixed_background_test", "mixed_refresh_work", "unmatched_background_refresh", "mixed_background_wait")
                        or any(key in r["counts"] for r in rows)}}
 
 
 def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
-    """Labelled sessions plus descendants on either backend: helper suites count on the helper, not its parent."""
+    """Labelled sessions plus descendants on any backend: helper suites count on the helper, not its parent."""
     members = {s["sid"]: s for s in inv.program(prog)}
     children = {}
-    for s in inv._oc("", []) + [inv._cc(r) for r in getattr(inv, "host", {}).values()]:
+    for s in inv._oc("", []) + [inv._cc(r) for r in getattr(inv, "host", {}).values()] \
+            + [inv._agy(r) for r in getattr(inv, "agy", {}).values()]:
         if s.get("parent"):
             children.setdefault(s["parent"], []).append(s)
     pending = list(members)
@@ -3460,7 +3747,7 @@ def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
 #   id=oc-telemetry@phase_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Role-independent CLI phase_measure totals including helpers: blocking tests/refresh/other, separate concurrent test/refresh clocks, test-side model time, and unchanged model/helper/wall accounting, per session and role; calls=True (the wall-clock optimizer's digest) also keeps each selected step's compact tool calls. Native window caveats persist; transcript-only clocks remain explicitly unavailable.,
+#   comment=Role-independent CLI phase_measure totals including helpers, on all three backends (OpenCode, Claude's host stream, Antigravity's host hook records via agy_steps): blocking tests/refresh/other, separate concurrent test/refresh clocks, test-side model time, and unchanged model/helper/wall accounting, per session and role, each session with its stamp row, socket and socket title (what the optimizer's is_primary reads); calls=True (the wall-clock optimizer's digest) also keeps each selected step's compact tool calls. Native window caveats persist; transcript-only clocks and hookless Neon sessions remain explicitly unavailable.,
 # ]
 def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since: int | None = None,
               until: int | None = None, role: str | None = None, calls: bool = False) -> dict:
@@ -3478,6 +3765,12 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
                     loaded, _how = load_steps(inv, s, use_cache)
                 except (RuntimeError, OSError, sqlite3.Error):
                     loaded = own  # phase clocks remain usable when the separate native transcript is absent
+            elif s["backend"] == "antigravity":
+                own, reason = agy_steps(s, use_cache)   # the host's hook records carry both the clocks and the calls
+                if reason:
+                    unsupported.append({"sid": s["sid"], "reason": reason})
+                    continue
+                loaded = own
             else:
                 loaded, _how = load_steps(inv, s, use_cache)
                 own = own_steps(s, loaded)
@@ -3494,7 +3787,11 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
             continue
         measured, summary = phase_measure(own, since, until)
         sessions.append({"sid": s["sid"], "title": s["title"], "role": found_role, "role_source": source or None,
-                         **({"backend": "claude", "method": CLAUDE_PHASE_NOTE} if s["backend"] == "claude" else {}),
+                         "row": s.get("row"), "socket": ctx.get("socket") or None,
+                         "socket_title": (ctx.get("socket_head") or "").split("\n", 1)[0] or None,
+                         **({"backend": "claude", "method": CLAUDE_PHASE_NOTE} if s["backend"] == "claude" else
+                            {"backend": "antigravity", "method": AGY_PHASE_NOTE} if s["backend"] == "antigravity"
+                            else {}),
                           **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured],
                           **({"step_calls": [step.get("calls") or [] for step in phase_window(own, since, until)]} if calls else {})})
     starts = [r["start"] for r in sessions if r["start"] is not None]
@@ -3566,6 +3863,8 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
     if native:
         lines.append(CLAUDE_PHASE_NOTE)
         lines.append("Claude rows append observed retry minutes; --full pins native steps by host event, not copied transcript index.")
+    if any(s.get("backend") == "antigravity" for s in res["sessions"]):
+        lines.append(AGY_PHASE_NOTE)
     lines.append(f"Tools split: pure executed test runners vs other tools; mixed test/work shells stay other and are flagged. "
                  f"Tests own concurrent test/other tool wall time ({minutes(total['tool_execution']['overlap_ms'], 2)} min overlap); "
                  + ("tests + refresh + other = tool elapsed union, not summed process/CPU time."
@@ -3590,9 +3889,10 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
         lines.append(f"  {role} · {minutes(r['wall_ms'], 1)} / {minutes(r['active_ms'], 1)} · {values(r)} · {counts(r)}")
     for flag, n in total["counts"].items():
         if n:
-            lines.append(f"⚑ {flag} ({n} steps): {PHASE_FLAGS.get(flag, CLAUDE_PHASE_FLAGS.get(flag, flag))}")
+            lines.append(f"⚑ {flag} ({n} steps): {({**PHASE_FLAGS, **CLAUDE_PHASE_FLAGS, **AGY_PHASE_FLAGS}).get(flag, flag)}")
     if res["unsupported"]:
-        lines.append(f"Unavailable: {len(res['unsupported'])} Claude session(s) have no retained host stream recording (--full lists them).")
+        lines.append(f"Unavailable: {len(res['unsupported'])} Claude or Antigravity session(s) have no retained host "
+                     "stream or hook recording (--full lists them).")
         if full:
             for r in res["unsupported"]:
                 lines.append(f"  unavailable · {r['sid']} · {r['reason']}")

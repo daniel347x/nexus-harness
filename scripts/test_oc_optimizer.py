@@ -8,14 +8,22 @@ def step(start_min, end_min):
     return {"start": start_min * MIN, "end": end_min * MIN, "wall_ms": (end_min - start_min) * MIN}
 
 
-def session(sid, role, spans, calls=None, side=None):
+LEG_SOCKET = "[name: not editable] [ap:SOCKAA] ⚖️ DISPATCHED · RESULT · Build the core · Leg 4 · contract #prog-result"
+
+
+def session(sid, role, spans, calls=None, side=None, row=None, socket_title=None, backend=None):
     return {"sid": sid, "role": role, "title": f"{sid} title", "wall_ms": 0, "active_ms": 0, "steps": len(spans),
             "step_details": [step(a, b) for a, b in spans], "step_calls": calls or [[] for _ in spans],
-            "test_side": side or {}}
+            "test_side": side or {}, "row": row, "socket_title": socket_title, "backend": backend}
+
+
+def worker(sid, spans, **over):
+    """A primary leg's worker as the launchers stamp it today: row IMPL.primary."""
+    return session(sid, "UNKNOWN", spans, row="IMPL.primary", **over)
 
 
 def test_primary_idle_gaps_name_what_else_ran():
-    sessions = [session("w1", "UNKNOWN", [(0, 30), (31, 60)]),
+    sessions = [worker("w1", [(0, 30), (31, 60)]),
                 session("w2", "IMPLEMENTER", [(200, 260)]),
                 session("c", "CONDUCTOR", [(70, 80), (150, 155)]),
                 session("h", "UNKNOWN", [(100, 120)])]          # a helper: it has a parent, so never a primary
@@ -28,14 +36,57 @@ def test_primary_idle_gaps_name_what_else_ran():
 
 
 def test_short_gaps_are_turn_taking_not_idle():
-    path = O.critical_path([session("w", "UNKNOWN", [(0, 10), (15, 30)])], {}, None, None)
+    path = O.critical_path([worker("w", [(0, 10), (15, 30)])], {}, None, None)
     assert path["gaps"] == [] and path["elapsed_ms"] == 30 * MIN
 
 
 def test_transitions_between_primary_workers_only():
-    sessions = [session("w1", "UNKNOWN", [(0, 50)]), session("a", "PROMPT AUTHOR", [(55, 70)]),
-                session("w2", "UNKNOWN", [(80, 120)])]
+    sessions = [worker("w1", [(0, 50)]), session("a", "PROMPT AUTHOR", [(55, 70)]), worker("w2", [(80, 120)])]
     assert [(t["from"], t["to"], t["ms"] // MIN) for t in O.transitions(sessions, {})] == [("w1", "w2", 30)]
+
+
+def test_transitions_hand_over_from_the_line_that_finished_last_never_across_a_running_line():
+    # pass 6 on unsent words: piece B (b) ran on past piece A's Leg 3 (a3) and handed straight to Leg 4 (a4)
+    sessions = [worker("a3", [(0, 50)]), worker("b", [(5, 89)]), worker("a4", [(90, 123)]),
+                worker("a5", [(328, 342)])]
+    assert [(t["from"], t["to"], t["ms"] // MIN) for t in O.transitions(sessions, {})] == [
+        ("b", "a4", 1), ("a4", "a5", 205)]
+
+
+REPORT_WRITER_SOCKET = "[name: not editable] [ap:YYAGS0] 🖼️ HTML report · Browser tests, the composer rewrite #prog-html"
+
+
+def test_primary_is_decided_from_what_a_session_is_not_by_elimination():
+    cases = {
+        # the HTML report writer of pass 6 (cc-ef4da334): row RESEARCH.explain, no role word, a report socket
+        "report writer": (session("r", "UNKNOWN", [(0, 1)], row="RESEARCH.explain", socket_title=REPORT_WRITER_SOCKET),
+                          None, False),
+        "helper": (worker("h", [(0, 1)]), "w1", False),
+        "unknown row, no role, no socket read": (session("u", "UNKNOWN", [(0, 1)]), None, False),
+        "unknown row on a leg RESULT socket": (session("q", "UNKNOWN", [(0, 1)], socket_title=LEG_SOCKET), None, True),
+        "primary leg (stamped)": (worker("p", [(0, 1)]), None, True),
+        "primary leg (role words only)": (session("i", "IMPLEMENTER", [(0, 1)]), None, True),
+        "Neon primary": (worker("agy-6c50ccaa", [(0, 1)], socket_title=LEG_SOCKET, backend="antigravity"), None, True),
+        "research leg": (session("x", "UNKNOWN", [(0, 1)], row="RESEARCH.measure", socket_title=LEG_SOCKET), None, True),
+        "spec author on a leg socket": (session("s", "UNKNOWN", [(0, 1)], row="SPEC_AUTHOR.write",
+                                                socket_title=LEG_SOCKET), None, False),
+        "conductor": (session("c", "CONDUCTOR", [(0, 1)]), None, False),
+        "an optimizer pass": (session("o", "RECON", [(0, 1)], row="ANALYST.wallclock"), None, False),
+    }
+    got = {name: O.is_primary(s, parent) for name, (s, parent, _want) in cases.items()}
+    assert got == {name: want for name, (_s, _p, want) in cases.items()}
+    assert O.primary_reason(cases["report writer"][0], None) == (
+        False, "row RESEARCH.explain, not on a leg or unit RESULT socket")
+    assert O.primary_reason(cases["primary leg (role words only)"][0], None) == (
+        True, "row IMPL.primary (from its role words)")
+
+
+def test_the_report_writer_is_what_ran_in_a_gap_never_a_primary_line():
+    writer = session("cc-ef4da334", "UNKNOWN", [(100, 128)], row="RESEARCH.explain", socket_title=REPORT_WRITER_SOCKET)
+    path = O.critical_path([worker("a4", [(0, 33)]), writer, worker("a5", [(240, 254)])], {}, 0, 254 * MIN)
+    assert path["primary_sessions"] == ["a4", "a5"]
+    assert [(g["start"] // MIN, g["end"] // MIN) for g in path["gaps"]] == [(33, 240)]
+    assert path["gaps"][0]["others"] == {"RESEARCH.explain": 28 * MIN}
 
 
 def test_repetition_counts_sessions_and_normalizes_commands():
@@ -53,8 +104,8 @@ def test_repetition_counts_sessions_and_normalizes_commands():
 
 
 def test_digest_renders_its_sections():
-    sessions = [session("w1", "UNKNOWN", [(0, 30)], side={"test_ms": 20 * MIN, "test_steps": 4}),
-                session("w2", "UNKNOWN", [(100, 130)])]
+    sessions = [worker("w1", [(0, 30)], side={"test_ms": 20 * MIN, "test_steps": 4}),
+                worker("w2", [(100, 130)])]
     res = {"sessions": sessions, "total": {"test_side": {"test_ms": 20 * MIN}, "tool_execution": {"tests": 0}}}
     d = O.build_digest(res, "[ap:ROOTAA]", 0, 130 * MIN, {}, "lines 1")
     assert d["schema"] == "wallclock-digest/1" and d["primary_test_side"]["test_ms"] == 20 * MIN
@@ -64,6 +115,7 @@ def test_digest_renders_its_sections():
                     "## Program Core now"):
         assert heading in text
     assert "primary idle (gaps ≥ 10 min): 70.0 min" in text and "test-side 20.0 min" in text
+    assert O.PRIMARY_RULE in text and "| w1 | UNKNOWN · IMPL.primary | yes · row IMPL.primary |" in text
 
 
 def test_digest_cli_writes_its_folder(tmp_path, monkeypatch):
