@@ -137,7 +137,7 @@ async def read_page(workflowy, handle):
         reply = _reply(text)
     except PublicationError as error:
         detail = error.error if isinstance(error.error, dict) else {}
-        if detail.get('code') in ('node_not_found', 'handle_not_found', 'ap_id_not_found') or (
+        if detail.get('code') in ('not_found', 'node_not_found', 'handle_not_found', 'ap_id_not_found') or (
                 detail.get('code') == 'operation_failed' and
                 'did not resolve to a Workflowy node' in str(detail.get('message', ''))):
             return None

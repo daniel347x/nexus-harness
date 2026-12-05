@@ -622,6 +622,19 @@ def test_read_failures_and_archives_are_never_mislabelled_as_live_missing_or_con
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('reply', [
+    {'success': False, 'error': {'code': 'not_found', 'message': 'missing node'}},
+    {'success': False, 'error': {'code': 'node_not_found', 'message': 'no such node'}},
+    {'success': False, 'error': {'code': 'operation_failed', 'message': 'handle did not resolve to a Workflowy node'}},
+])
+def test_read_page_treats_not_found_and_legacy_miss_codes_as_absent(reply):
+    async def scenario():
+        async def call(*args):
+            return reply
+        assert await read_page(types.SimpleNamespace(call=call), '[ap:MISSING]') is None
+    asyncio.run(scenario())
+
+
 def test_lifecycle_recovery_and_publication_writers_merge_without_losing_facts(tmp_path, monkeypatch):
     from test_claude_restart_recovery import recovery as fixture, invoke, crash_after_stop
     from test_claude_headless_restart import Harness
