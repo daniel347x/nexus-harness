@@ -2372,8 +2372,9 @@ the box apart from it (a band inside its bottom edge, see *Phone Manager page*),
 
 **↩ Reply has its own core strip.** Its turn's gold ↩ reopens the current instruction and blocks.
 Reply chips in the main strip are LATER, not another store or import. Its pill's ✕ asks once,
-the labelled Delete is direct, and Restore returns the core's one deleted pill. Notes remain
-on their existing owner until their migration.
+the labelled **Delete pill** is direct, and **Restore deleted pill** returns the core's one deleted
+pill; there is no whole-reply Delete. Shared note windows hold their words as core pills on both
+devices; the desktop Recent-root inline note stays deferred (*The Edit Note window*).
 
 **＋ during background work.** New words never replace a frozen core pill: each job stays on
 its stamped owner, and Reply's instruction, generated blocks and words spoken meanwhile have
@@ -3055,8 +3056,8 @@ one Undo and pending dictated cuts. Reopening a pending Save takes a fresh pill;
 clears its later words. Cancel discards changed words into the one Restore slot without a question; a no-op Cancel only
 closes. Save and Delete use the captured operation's acknowledgement. New Manager and sub-session Close keep their
 mounted words. Wispr remains available.
-All recorders share one Read Aloud microphone handoff. No additional unsent-words store or general draft-pill strip is
-added inside Reply or notes; Reply's existing topic pills and the main draft strip are unchanged.
+All recorders share one Read Aloud microphone handoff. Reply and note pills are views of the page's one composer
+snapshot, not additional unsent-words stores; the deferred desktop main draft strip is unchanged.
 Browser assets only: reload the desktop App and `/m`, including View. No pane-server restart is needed.
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
