@@ -40,9 +40,9 @@ def sources(tmp_path):
               "effort": "xhigh", "agent": "quick-neon-xhigh", "program": PROG, "socket": "[ap:BBBBBB]",
               "parent": "ses_parent", "first_launched_at": NOW - 200,
               "labels": {"title": "[ap:AAAAAA]-003 ▸ ⚡ quick worker · [ap:BBBBBB] · implementer · Native work",
-                         "kind": "worker", "stamp_v": "1", "stamp_row": "IMPL.primary",
-                         "stamp_row_by": "prompt", "stamp_launcher": "oc_seat.quick", "stamp_program": PROG,
-                         "stamp_socket": "[ap:BBBBBB]"}}
+                         "kind": "worker", "stamp_v": "1", "row": "IMPL.primary",
+                         "row_by": "default", "launcher": "oc_seat.quick", "program": PROG,
+                         "socket": "[ap:BBBBBB]"}}
     put(host, "execution", "host", "", record)
     put(host, "receipt", "host", "input", {"write_intent": True, "status": "responded"})
     put(host, "source", "host", "1", {"native_session_id": "native", "path": str(native_path)})
@@ -136,7 +136,7 @@ def test_native_content_is_not_copied_to_the_ledger(sources):
 def test_a_helper_inherits_its_program_from_the_known_parent_through_the_same_classifier(sources):
     host_path, host, _, record, ledger, opencode, cache = sources
     record["program"] = None
-    record["labels"].update(kind="helper", stamp_program=None, stamp_row="IMPL.primary",
+    record["labels"].update(kind="helper", program=None, row="IMPL.primary",
                             title="Native helper with no program title")
     put(host, "execution", "host", "", record)
     opencode.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?)",
