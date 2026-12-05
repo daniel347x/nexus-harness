@@ -3,9 +3,75 @@
 The scripts find the host at its default socket unless OC_CLAUDE_HOST_SOCKET says otherwise, and oc_seat now asks the
 Claude host about every socket it guards. Every test therefore starts with OC_CLAUDE_HOST_SOCKET pointing at a private
 path where no host listens (a test that wants a host sets its own), and with the routing switch cleared.
+
+It also holds the parallel mode's two hooks (`run_tests.sh --parallel N`): each xdist worker gets its own TMPDIR, and
+the files in EXCLUSIVE_FILES carry the `exclusive` marker, so they run alone after the parallel pass.
 """
-import pytest
 import json
+import os
+from pathlib import Path
+import tempfile
+
+import pytest
+
+# The exclusive group: whole files that `run_tests.sh --parallel N` keeps out of the parallel pass and runs alone,
+# serially and in their usual order, once it ends. A file belongs here when it asserts a wall-clock bound of two
+# seconds or less or a two-sided wall-clock window, measures the code's own speed or event-loop lag, or runs a real
+# process proof; or when its test ids differ from one collection to the next (xdist aborts the whole parallel pass
+# unless every worker collects the same ids in the same order). A serial run (no --parallel) ignores the marker. A
+# single test may carry @pytest.mark.exclusive.
+EXCLUSIVE_FILES = {
+    "test_claude_observations.py": "random ids: uuid.uuid4() in a parametrize (the cc- wait commands)",
+    "test_claude_rows.py": "random ids: SqliteRows.empty()'s fresh epoch in a parametrize",
+    "test_claude_frontdoor_door.py": "door answers within 1 s while the core's loop is held; 0.9-5 s restart window",
+    "test_claude_questions_c2_views.py": "a 2 s polling window that must see 1-3 reads",
+    "test_claude_reader_catalog.py": "0.9-3 s waits and sub-second wakes",
+    "test_claude_reader_exit.py": "the END_GRACE window (1-3.5 s)",
+    "test_claude_reader_failures.py": "event-loop lag (LOOP_LAG_BLOCKED_MS) and sub-1.5 s waits",
+    "test_claude_reader_life.py": "a kill noticed within 2 s",
+    "test_claude_reader_waits.py": "0.9-3 s waits and sub-second wakes",
+    "test_claude_stdio_probe.py": "probe timeouts within 0.75 s and 2 s",
+    "test_claude_syncer_group.py": "control frames wake within 0.5 s",
+    "test_engine_check.py": "real requests answer within 1 s",
+    "test_engine_deadline.py": "deadline windows (2-8 s)",
+    "test_engine_meta.py": "performance budget: a pass over 5000 cards (0.05 s and 1 s bounds)",
+    "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
+    "test_observer_budget_real.py": "real-process proof; a 0.3-2.5 s cleanup window",
+    "test_oc_allocator_journal.py": "performance budget: reconcile within 0.1 s",
+    "test_oc_allocator_price.py": "performance budget: a 100-row sweep within 5 s",
+    "test_oc_cached_reads.py": "a cached read within 1 s",
+    "test_oc_fork_packet.py": "0.33-0.9 s and 2.0-2.55 s windows",
+    "test_oc_history_concurrency.py": "a concurrent writer finishes within 2 s",
+    "test_oc_payload_proxy.py": "a relayed reply within 2 s",
+    "test_oc_quick_reconnect_real.py": "real-process proof (a throwaway OpenCode server)",
+    "test_oc_view_run.py": "a refusal within 1 s",
+    "test_root_search_guard.py": "performance budget: the guard decides within 0.5 s",
+}
+
+
+def pytest_configure(config):
+    """Register the `exclusive` marker; give each xdist worker its own TMPDIR beneath the runner's private one, so a
+    fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers."""
+    config.addinivalue_line("markers", "exclusive: runs alone after the parallel pass of run_tests.sh --parallel N")
+    worker, base = os.environ.get("PYTEST_XDIST_WORKER"), os.environ.get("TMPDIR")
+    if worker and base:
+        own = Path(base) / worker
+        own.mkdir(exist_ok=True)
+        os.environ["TMPDIR"] = str(own)
+        tempfile.tempdir = None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Mark every test of an EXCLUSIVE_FILES file `exclusive`, before `-m` selects (hence tryfirst)."""
+    here = Path(__file__).parent
+    for item in items:
+        try:
+            name = Path(item.path).relative_to(here).as_posix()
+        except ValueError:
+            continue
+        if name in EXCLUSIVE_FILES:
+            item.add_marker(pytest.mark.exclusive)
 
 
 @pytest.fixture(autouse=True)

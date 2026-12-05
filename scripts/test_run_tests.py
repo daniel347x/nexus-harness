@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import textwrap
@@ -12,12 +13,14 @@ import pytest
 NEXUS_PYTHON = "/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python"
 MODULES = {
     "pytest", "fastmcp", "mcp.shared.exceptions", "yaml", "jsonschema", "highspy", "numpy",
-    "ortools.linear_solver.pywraplp",
+    "ortools.linear_solver.pywraplp", "xdist",
 }
 
 
-def fake_python(path, *, missing=(), exit_code=0):
-    """Execute the real probe against fake imports; record setup and pytest calls."""
+def fake_python(path, *, missing=(), exit_code=0, parallel_exit=None):
+    """Execute the real probe against fake imports; record setup and pytest calls. A pytest call with `-n` (the
+    parallel pass) exits with parallel_exit when given, every other pytest call with exit_code."""
+    parallel_exit = exit_code if parallel_exit is None else parallel_exit
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f"""
         import importlib
@@ -49,7 +52,7 @@ def fake_python(path, *, missing=(), exit_code=0):
                                   "cwd": os.getcwd(), "tmp": os.environ["TMPDIR"],
                                   "tmp_exists": Path(os.environ["TMPDIR"]).is_dir(),
                                   "bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE")}}))
-                sys.exit({exit_code})
+                sys.exit({parallel_exit} if "-n" in args else {exit_code})
     """))
     path.chmod(0o755)
     return path
@@ -197,3 +200,66 @@ def test_setup_installs_requirements_only_in_the_dedicated_venv(sandbox, monkeyp
     assert sandbox["dedicated"].exists() and not build.exists()
     assert sorted(p.name for p in venv.parent.iterdir()) == ["test-venv"]
     assert not sandbox["nexus"].exists()
+
+
+def pytest_calls(sandbox):
+    return [call["args"] for call in calls(sandbox) if call["args"][:2] == ["-m", "pytest"]]
+
+
+def test_parallel_runs_the_parallel_pass_then_the_exclusive_group_alone(sandbox):
+    fake_python(sandbox["dedicated"])
+    result = invoke(sandbox, "--parallel", "4", "tests/a file.py", "-rfE")
+    assert result.returncode == 0
+    first, second = pytest_calls(sandbox)
+    root = Path(json.loads(result.stdout.splitlines()[0])["tmp"]).parent
+    assert first == ["-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", f"--basetemp={root}/pytest",
+                     "-n", "4", "--dist", "loadfile", "-m", "not exclusive", "tests/a file.py", "-rfE"]
+    assert second == ["-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", f"--basetemp={root}/pytest-exclusive",
+                      "-m", "exclusive", "tests/a file.py", "-rfE"]
+    assert "--parallel" not in first + second and not root.exists()
+    assert re.search(r"parallel pass exit 0 \(\d+ s\) · exclusive pass exit 0 \(\d+ s\) · exit 0$",
+                     result.stderr.splitlines()[-1])
+
+
+def test_parallel_narrows_both_passes_by_the_callers_mark_expression(sandbox):
+    fake_python(sandbox["dedicated"])
+    assert invoke(sandbox, "--parallel=3", "-m", "not slow", "x.py").returncode == 0
+    assert invoke(sandbox, "--parallel=3", "-mfast", "x.py").returncode == 0
+    marks = [args[args.index("-m", 2) + 1] for args in pytest_calls(sandbox)]
+    assert marks == ["(not slow) and not exclusive", "(not slow) and exclusive",
+                     "(fast) and not exclusive", "(fast) and exclusive"]
+    assert all(args.count("-m") == 2 and args[-1] == "x.py" for args in pytest_calls(sandbox))
+
+
+@pytest.mark.parametrize("first, second, code", [
+    (0, 0, 0), (1, 0, 1), (0, 1, 1), (2, 1, 2), (5, 0, 0), (0, 5, 0), (5, 1, 1), (5, 5, 5)])
+def test_parallel_exit_is_the_first_failing_pass_and_five_only_when_neither_collected(sandbox, first, second, code):
+    fake_python(sandbox["dedicated"], exit_code=second, parallel_exit=first)
+    result = invoke(sandbox, "--parallel", "2", "x.py")
+    assert result.returncode == code and len(pytest_calls(sandbox)) == 2
+    assert f"parallel pass exit {first} (" in result.stderr and f"exclusive pass exit {second} (" in result.stderr
+
+
+@pytest.mark.parametrize("args", [
+    ["x.py", "--parallel"], ["--parallel=", "x.py"], ["--parallel", "1", "x.py"], ["--parallel", "four", "x.py"],
+    ["--parallel", "4", "-n", "2", "x.py"], ["--parallel", "4", "--dist=load", "x.py"]])
+def test_parallel_refuses_a_bad_count_or_its_own_xdist_options_before_pytest(sandbox, args):
+    fake_python(sandbox["dedicated"])
+    result = invoke(sandbox, *args)
+    assert result.returncode == 2 and result.stdout == "" and "--parallel" in result.stderr
+    assert not sandbox["calls"].exists()
+
+
+def test_parallel_without_xdist_names_the_setup_command_and_runs_nothing(sandbox):
+    fake_python(sandbox["dedicated"], missing={"xdist"})
+    result = invoke(sandbox, "--parallel", "4", "x.py")
+    assert result.returncode == 3 and result.stdout == ""
+    assert "pytest-xdist" in result.stderr and "--setup" in result.stderr
+    assert not sandbox["calls"].exists()
+
+
+def test_serial_run_needs_no_xdist(sandbox):
+    fake_python(sandbox["dedicated"], missing={"xdist"})
+    result = invoke(sandbox, "x.py")
+    assert result.returncode == 0 and result.stderr == ""
+    assert len(pytest_calls(sandbox)) == 1 and "-n" not in pytest_calls(sandbox)[0]
