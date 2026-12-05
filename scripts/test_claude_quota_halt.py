@@ -422,7 +422,8 @@ def test_weekly_halt_arms_nothing_and_claims_no_automatic_recovery(tmp_path):
             mid = await held(session)
             frame(session, {"type": "rate_limit_event", "rate_limit_info": REAL})
             frame(session, {"type": "result", "uuid": "weekly-limit", "is_error": True,
-                            "result": "You've hit your weekly limit", "user_message_uuid": mid, "result_index": 0})
+                            "api_error_status": 429, "result": "You've hit your weekly limit",
+                            "user_message_uuid": mid, "result_index": 0})
             halt = await halted(host, session)
             assert "nothing resumes it automatically" in halt["authority"]
             assert not host.store.records("quota_checks") and not host.store.records("recoveries")
