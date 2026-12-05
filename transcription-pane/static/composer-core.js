@@ -60,7 +60,8 @@
     const s = ctx.s;
     for (const id of [...s.order[box]]) {
       const p = s.pills[id];
-      if (id !== s.shown[box] && p.phase === 'writing' && !p.text.trim() && !p.work.length && p.role !== 'instruction' && !p.meta?.summary) {
+      const keepInstruction = p.role === 'instruction' && !s.order[box].some(x => x !== id && s.pills[x]?.role === 'instruction');
+      if (id !== s.shown[box] && p.phase === 'writing' && !p.text.trim() && !p.work.length && !keepInstruction && !p.meta?.summary) {
         s.order[box] = s.order[box].filter(x => x !== id); delete s.pills[id];
       }
     }
@@ -72,7 +73,9 @@
     const s = ctx.s, id = s.shown[box], list = s.order[box];
     if (id && list.includes(id)) return id;
     if (list.length) { show(ctx, box, list[list.length - 1]); return s.shown[box]; }
-    return showFresh(ctx, box);
+    const fresh = showFresh(ctx, box);
+    if (s.boxes[box].kind === 'reply') s.pills[fresh].role = 'instruction';
+    return fresh;
   }
   function ensureInstruction(ctx, box) {
     const s = ctx.s;

@@ -103,7 +103,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(),
     chat:null, listBusy:false, pollBusy:false, checking:false,
-    stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+    stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, roundsSelfScroll:null, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
@@ -170,7 +170,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@mountMainComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status and Cancel read the same work list after the box advances; exact acknowledgement paints the existing delivered cue and status history preserving the host settings-unverified disclosure and any active snapshot failure notice. Idle state lives on the pill while work failure and Undo use the status line. The labelled Delete stays direct and a pill's cross asks once. No old word store mirror lane or journal is loaded.,
+  //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status, failed-pill status and Cancel read the same box after it advances; exact acknowledgement paints the existing delivered cue and status history preserving the host settings-unverified disclosure and any active snapshot failure notice. Idle state lives on the pill while work failure and Undo use the status line. The labelled Delete stays direct and a pill's cross asks once. No old word store mirror lane or journal is loaded.,
   // ]
   function mountMainComposer() {
     const actions=element('div',undefined,'dr-actions'), del=element('button','Delete draft','dr-active-delete'),
@@ -182,19 +182,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       microphone:$('mic'),chunkButton:$('mic-pause'),keyboardButton:$('kbd'),cancelSend:$('send-cancel'),
       restoreButton:restore,undoButton:$('structure-undo'),ownerStatus:owner,takeBack:take,
       status:$('structure').querySelector('.m-structure-text'),resized:fitDraft,
-      statusText:(s,p,waiting)=>waiting?.work.some(j=>j.kind==='chunk') ? '📤 Sends once the last chunk is in and refined …' : composer.status((waiting || p)?.id),
+      statusText:(s,p,waiting)=>{
+        if (waiting?.work.some(j=>j.kind==='chunk')) return '📤 Sends once the last chunk is in and refined …';
+        if (waiting) return composer.status(waiting.id);
+        const kept=p?.phase==='failed' ? p : (!p?.work.length && !p?.note && p?.undo==null ? (s.order.main || []).map(id=>s.pills[id]).find(x=>x?.phase==='failed') : null);
+        return kept && kept.id!==p?.id ? composer.status(kept.id)+' · Kept in the '+kept.color+' pill.' : p ? composer.status(p.id) : '';
+      },
       finishMenu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       notice:(message,error)=>notice(message,error)});
     del.addEventListener('click',()=>composer.dispatch({type:'delete',pill:mainPill(),confirmed:true}));
     let acknowledged=null,painted=null;
     composer.subscribe(s=>{
-      const p=s.pills[s.shown.main], waiting=(s.order.main || []).some(id=>s.pills[id]?.phase==='waiting');
+      const p=s.pills[s.shown.main], waiting=(s.order.main || []).some(id=>s.pills[id]?.phase==='waiting'),
+        failed=(s.order.main || []).some(id=>s.pills[id]?.phase==='failed');
       if (painted!==p?.id) $('draft').classList.remove('m-refined');
       painted=p?.id;
       $('original').value=p?.undo || '';
       // Idle is already visible on its pill. Keep the work/failure/Undo line, not
       // an extra blank toolbar between the conversation and the words.
-      $('structure').hidden=!waiting && !p?.work.length && p?.phase!=='failed' && p?.undo==null && !p?.note;
+      $('structure').hidden=!waiting && !failed && !p?.work.length && p?.undo==null && !p?.note;
       $('structure-undo').hidden=p?.undo == null;
       del.disabled=!s.owner || ['waiting','sending'].includes(p?.phase);
       const latest=s.recent.find(row=>row.box==='main');
@@ -2645,7 +2651,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSetRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Opens the existing phone Rounds sheet and shares its fit and outline placement across both pills. The unread pill retains the ordinary opening; the notes pill turns on the star filter and aims at the first listed note until the user touches the sheet.,
+  //   comment=Opens the existing phone Rounds sheet and shares its fit and outline placement across both pills, resetting prior-sheet stillness state on open. The unread pill retains the ordinary opening; the notes pill turns on the star filter and aims at the first listed note until the user touches the sheet.,
   // ]
   function setRounds(open, firstNote=false) {
     if (!$('rounds') || (open === roundsOpen() && !firstNote)) return;
@@ -2659,7 +2665,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     state.roundsUnsubscribe?.(); state.roundsUnsubscribe=open ? globalThis.opcItemStars?.subscribe?.(()=>{ if (roundsOpen()) paintRoundsSheet(); }) || null : null;
     offerLatest(shown());  // paints the open sheet
     if (!open) { clearTimeout(state.roundsGrow); return; }
-    state.roundsTouch=false;
+    state.roundsTouch=false; state.roundsMoved=-Infinity; state.roundsSelfScroll=null;
     void phoneOutline(shown());  // the rounds not on the page join the list as their outline arrives
     fitRounds();
   }
@@ -2672,10 +2678,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // view), else the newest. Until Dan touches the sheet, an earlier unread round its outline brings is placed the same way
   // (state.roundsAim, aimRounds).
   function fitRounds() {
-    const panel=$('rounds-panel'), list=$('rounds-list');
+    const panel=$('rounds-panel'), list=$('rounds-list'), prev=list.scrollTop;
     clearTimeout(state.roundsGrow); panel.style.height='';
     panel.style.height=Math.ceil(panel.getBoundingClientRect().height)+'px';
     if (globalThis.opcSeenLatest) opcSeenLatest.placeOpening(list,state.roundsPlace); else list.scrollTop=list.scrollHeight;
+    if (Math.abs(list.scrollTop-prev) >= 1) state.roundsSelfScroll=list.scrollTop;
     roundsHead(); state.roundsAim=true; state.roundsAimDue=false;
   }
   // The outline's rounds read in above the open sheet (phoneOutline marks the aim due; growRounds lets the sheet grow to
@@ -2687,7 +2694,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const list=$('rounds-list');
     if (!roundsOpen() || !state.roundsAim || (state.roundsPlace !== 'note' &&
         (!state.rounds?.first || !list.querySelector('[data-state="first"]')))) return;
-    globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace); roundsHead();
+    const prev=list.scrollTop;
+    globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);
+    if (Math.abs(list.scrollTop-prev) >= 1) state.roundsSelfScroll=list.scrollTop;
+    roundsHead();
   }
   // Rows joining a sheet kept shorter than its rows (the outline's rounds read after it opened, a ★ view's few rows joined
   // by more, a round finishing): it grows to its fitted height, never shrinks; the row in view stays where it was as far
@@ -2697,12 +2707,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const panel=$('rounds-panel'), list=$('rounds-list'), kept=parseFloat(panel.style.height);
     if (!roundsOpen() || !kept || list.scrollHeight <= list.clientHeight+1) { aimRounds(); return; }  // not fitted yet, or every row fits
     clearTimeout(state.roundsGrow);
-    if (state.roundsTouch || performance.now()-state.roundsMoved < STILL_MS) { state.roundsGrow=setTimeout(growRounds,STILL_MS); return; }
+    if (state.roundsTouch || performance.now()-state.roundsMoved < STILL_MS) {
+      const wait=state.roundsTouch ? STILL_MS : Math.max(16,STILL_MS-(performance.now()-state.roundsMoved));
+      state.roundsGrow=setTimeout(growRounds,wait); return;
+    }
     const scroll=list.scrollTop; panel.style.height='';
     const grow=Math.max(0,Math.ceil(panel.getBoundingClientRect().height)-kept);
     panel.style.height=kept+grow+'px';
     // Its bottom stays put and its top rises: the list's scroll comes down by as much (written only when it moved).
-    const to=Math.max(0,scroll-grow); if (Math.abs(list.scrollTop-to) >= 1) list.scrollTop=to;
+    const to=Math.max(0,scroll-grow); if (Math.abs(list.scrollTop-to) >= 1) { list.scrollTop=to; state.roundsSelfScroll=list.scrollTop; }
     roundsHead(); aimRounds();
   }
   // The sheet's head counts the list itself (seen-latest.js listSummary): its unread rounds above, in and below the list's
@@ -2716,13 +2729,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phonePaintRoundsSheet,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Paints the existing phone Rounds sheet through the shared painter with independent OR'd Desk/star/note choices. Keeps existing counts placement note behavior marks and commands; the header choices are presentation only.,
+  //   comment=Paints the existing phone Rounds sheet through the shared painter with independent OR'd Desk/star/note choices, tracking programmatic list scroll adjustments so growRounds defers only for real user scrolling. Keeps existing counts placement note behavior marks and commands; the header choices are presentation only.,
   // ]
   function paintRoundsSheet() {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
     const chat=shown(), reads=roundReads(chat), opened=state.roundsOpened?.key === (chat && thinkingMemory(chat).conversation) ? state.roundsOpened.id : null;
-    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},desk:!!state.roundsDesk,notedOnly:!!state.roundsNoted,reads,opened,you:chat?.you || 'You',
+    const list=$('rounds-list'), prevScroll=list.scrollTop;
+    const listed=lib ? lib.paintRounds(list,s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},desk:!!state.roundsDesk,notedOnly:!!state.roundsNoted,reads,opened,you:chat?.you || 'You',
       hold:globalThis.opcItemStars?.readWhole ? phoneRoundWhole : null,onNoteLayout:()=>{ roundsHead(); growRounds(); }}) : 0;
+    if (Math.abs(list.scrollTop-prevScroll) >= 1) state.roundsSelfScroll=list.scrollTop;
     $('rounds-empty').hidden=listed > 0; roundsHead(s);
     if (s.total) $('rounds-summary').dataset.unseen='true'; else delete $('rounds-summary').dataset.unseen;  // red while any round is unread
     // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
@@ -5898,7 +5913,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // never moves the list from where he took it (aimRounds; a ★ tap places it afresh and aims again).
     for (const kind of ['pointerdown','touchstart','wheel','keydown']) $('rounds').addEventListener(kind,()=>{ state.roundsAim=false; },{passive:true,capture:true});
     for (const kind of ['touchend','touchcancel']) $('rounds').addEventListener(kind,event=>{ state.roundsTouch=event.touches.length > 0; state.roundsMoved=performance.now(); },{passive:true});
-    $('rounds-list').addEventListener('scroll',()=>{ state.roundsMoved=performance.now(); if (roundsOpen()) roundsHead(); },{passive:true});
+    $('rounds-list').addEventListener('scroll',()=>{
+      if (state.roundsSelfScroll !== null && Math.abs($('rounds-list').scrollTop-state.roundsSelfScroll) < 1) state.roundsSelfScroll=null;
+      else { state.roundsSelfScroll=null; state.roundsMoved=performance.now(); }
+      if (roundsOpen()) roundsHead();
+    },{passive:true});
     $('first').addEventListener('click',()=>void phoneFirst());
     thinkingButton(); $('thinking-mode').addEventListener('click',toggleThinkingMode);
     thinkingHeightButton(); $('thinking-height').addEventListener('click',toggleThinkingHeight);

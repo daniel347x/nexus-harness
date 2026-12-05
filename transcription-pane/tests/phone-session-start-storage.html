@@ -263,7 +263,7 @@
       check('old draft keys are neither imported nor modified',
         legacyBefore.every(([key,raw])=>shared.get(key)===raw)&&!JSON.stringify(a.core().state()).includes(LEGACY)&&
         !a.el('sub-added').value.includes(LEGACY)&&!a.el('new-added').value.includes(LEGACY));
-      await open(a,'sub');
+      if(a.el('sub-form').hidden)await open(a,'sub');
       a.el('sub-refine').click();
       await until(()=>a.el('sub-added').value==='Refined complete reason.','pre-failure Refine applies');
       a.f.failVersions=true;

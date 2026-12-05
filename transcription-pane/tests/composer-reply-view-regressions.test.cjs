@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const {page, read} = require('./dictation-scopes-fixture.cjs');
+const {page, read, settle} = require('./dictation-scopes-fixture.cjs');
 const key = 'item:claude:cc-older@reply-view';
 
 function olderFixture() {
@@ -59,4 +59,121 @@ test('a partial Reply Send preserves an unchosen blank summary block for reopeni
   assert.equal(c.state().shown['reply:' + key], kept.id);
   assert.equal(f.q('textarea').value, '');
   assert.equal(f.q('.opc-reply-summary').textContent, 'Second summary.');
+});
+
+test('desktop Reply Shift+F11 reproduction: unchecked words block stays pills[0] so pills[1] is active; selecting the second ticked pill sends both texts via app.js Shift+F11', async () => {
+  const M = '<<<NOTE-BLOCK>>>';
+  const app = read('app.js');
+  const keyStart = app.indexOf("document.addEventListener('keydown', (e) => {");
+  const keyEnd = app.indexOf('  wireSettings();', keyStart);
+  assert.ok(keyStart > 0 && keyEnd > keyStart, 'actual app.js document keydown listener located');
+  const keyListenerBody = app.slice(keyStart, keyEnd);
+
+  async function runScenario(pickSecond) {
+    const f = page({writerText: `${M}\nFirst summary.\n${M}\nSecond summary.`});
+    const docHandlers = {};
+    f.document.addEventListener = (type, fn) => { (docHandlers[type] ||= []).push(fn); };
+    let mainSends = 0;
+    f.ctx.$ = () => null;
+    f.ctx.windowOverBox = () => false;
+    f.ctx.sendWithStructure = () => { mainSends++; };
+    f.ctx.rasChoice = () => {};
+    f.ctx.refine = () => {};
+    vm.runInContext(keyListenerBody, f.ctx);
+    const dispatchKey = init => {
+      const ev = { ...init, target: f.document.activeElement, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+      for (const fn of docHandlers.keydown || []) fn(ev);
+      return ev;
+    };
+    const typeReply = t => { const b = f.q('textarea'); b.value = t; b.fire('input'); };
+    const toggleCheck = cb => { cb.focus(); cb.checked = !cb.checked; cb.fire('change'); };
+
+    f.ctx.opcReply.open({star: {key}, text: 'First and second topics.'});
+    typeReply('Instruction, not ready.');
+    dispatchKey({key: 'F4'});
+    await settle();
+    assert.ok(f.q('.opc-note-picker'), 'F4 on instruction runs Short and opens picker');
+    const pickerInputs = f.q('.opc-note-picker-list').querySelectorAll('input');
+    assert.equal(pickerInputs.length, 3, 'unmatched instruction words survive as words-only block 0');
+    assert.equal(pickerInputs[0].checked, true, 'words-only block starts checked');
+    assert.equal(pickerInputs[1].checked, false);
+    assert.equal(pickerInputs[2].checked, false);
+    for (const cb of pickerInputs) toggleCheck(cb);
+    f.q('.opc-note-picker-ok').click();
+    await settle();
+
+    const afterOk = f.ctx.opcReply.reply(key);
+    const activeAfterOk = afterOk.active;
+    assert.equal(afterOk.pills.length, 3, 'unchecked words block stays recoverable as pills[0]');
+    assert.equal(afterOk.pills[0].ticked, false);
+    assert.equal(afterOk.pills[1].ticked, true);
+    assert.equal(afterOk.pills[2].ticked, true);
+    assert.equal(activeAfterOk, afterOk.pills[1].id, 'first checked pill (pills[1]) is already active');
+
+    typeReply('First pill.');
+    const secondId = pickSecond(afterOk);
+    f.q('.opc-reply-pills').querySelector('[data-id="' + secondId + '"]').click();
+    await settle();
+    typeReply('Second pill.');
+    const tick = f.q('.opc-reply-tick').querySelector('input');
+    toggleCheck(tick);
+    toggleCheck(tick);
+    assert.equal(tick.checked, true);
+
+    const ev = dispatchKey({key: 'F11', shiftKey: true});
+    await f.ctx.opcComposer.get().settled();
+    await settle();
+    return {ev, sends: f.state.sends, mainSends, activeAfterOk, secondId, remaining: f.ctx.opcReply.reply(key)?.pills || []};
+  }
+
+  // Exact current reply-desktop.html:128 indexing (pills[1]) targets the already-active first chosen pill.
+  const broken = await runScenario(r => r.pills[1].id);
+  assert.equal(broken.ev.defaultPrevented, true);
+  assert.equal(broken.mainSends, 0);
+  assert.equal(broken.secondId, broken.activeAfterOk);
+  assert.equal(broken.sends.length, 1);
+  assert.equal(broken.sends[0].includes('First pill.'), false, 'typing Second pill overwrote First pill in pills[1]');
+  assert.equal(broken.sends[0].includes('Second pill.'), true);
+
+  // Selecting the second chosen pill (ticked[1], i.e. pills[2]) joins both texts in one Shift+F11 Send.
+  const fixed = await runScenario(r => r.pills.filter(p => p.ticked)[1].id);
+  assert.equal(fixed.ev.defaultPrevented, true);
+  assert.equal(fixed.mainSends, 0);
+  assert.notEqual(fixed.secondId, fixed.activeAfterOk);
+  assert.equal(fixed.sends.length, 1);
+  assert.ok(fixed.sends[0].includes('First summary.') && fixed.sends[0].includes('First pill.'));
+  assert.ok(fixed.sends[0].includes('Second summary.') && fixed.sends[0].includes('Second pill.'));
+  assert.ok(!fixed.sends[0].includes('Instruction, not ready.'), 'unchecked words block is not sent');
+  assert.equal(fixed.remaining.length, 1, 'only the unchecked words block remains recoverable');
+  assert.equal(fixed.remaining[0].text, 'Instruction, not ready.');
+});
+
+test('deleting the sole Reply instruction pill keeps the open view in clean empty instruction mode, and Restore leaves no phantom empty pill', () => {
+  const f = page();
+  f.ctx.opcReply.open({star: {key}, text: 'Earlier message.'});
+  const c = f.ctx.opcComposer.get();
+  const box = 'reply:' + key;
+  const firstId = c.state().shown[box];
+  f.q('textarea').value = 'Dictated draft to delete.';
+  f.q('textarea').fire('input');
+  f.q('.opc-reply-delete').click();
+
+  const afterDelete = c.state();
+  const replacementId = afterDelete.shown[box];
+  assert.notEqual(replacementId, firstId);
+  assert.equal(afterDelete.bin, firstId);
+  assert.equal(afterDelete.pills[replacementId].role, 'instruction', 'fresh replacement pill keeps instruction role');
+  assert.equal(afterDelete.pills[replacementId].text, '');
+  assert.equal(f.q('textarea').value, '');
+  assert.equal(f.q('.opc-note-save').textContent, '✍️ Short');
+  assert.equal(f.q('.opc-reply-full').hidden, false);
+  assert.equal(f.q('.opc-note-ras').textContent, 'RA&B');
+  assert.equal(f.q('.opc-reply-tick').hidden, true);
+
+  f.q('.dr-restore').click();
+  const afterRestore = c.state();
+  assert.equal(afterRestore.shown[box], firstId);
+  assert.equal(afterRestore.pills[firstId].text, 'Dictated draft to delete.');
+  assert.deepEqual([...afterRestore.order[box]], [firstId], 'temporary empty replacement sweeps when the original instruction is restored');
 });
