@@ -35,7 +35,10 @@ function fixture(backend) {
     status(){},state:{},
     drafts:{stage(text){if(control.stageFails)throw Error('inert staging refusal');const d={id:'legacy-'+(accepted.length+1),text};accepted.push(d);return d;},nameOf:id=>id},
     send(id){sent.push(id);return Promise.resolve();},
+    sendOpeningOpenCode(){return Promise.resolve();},replySendWaiters:new Set(),
   };
+  // app.js's repaint wakes every Reply waiter, exactly as renderTarget() does.
+  ctx.renderTarget=()=>{for(const wake of ctx.replySendWaiters)wake();ctx.replySendWaiters.clear();};
   ctx.globalThis=ctx;vm.createContext(ctx);
   vm.runInContext(['refine-core.js','structure-pass.js','opencode-manager.js','composer-core.js','composer.js','composer-delivery.js'].map(read).join('\n;\n'),ctx);
   const request=async(route,body)=>{
@@ -110,6 +113,48 @@ for(const backend of ['claude','opencode']) {
     assert.equal(failed.phase,'failed');assert.equal(failed.text,'Exact desktop Reply words. 😀');assert.ok(failed.sendId);
     const saved=JSON.parse(f.storage.get('pane_composer_v1')).snapshot.pills.find(p=>p.id===f.id);
     assert.equal(saved.sendId,failed.sendId);assert.equal(saved.text,failed.text);
+  });
+}
+for (const ending of ['checked release', 'opening settles']) {
+  test('desktop Reply waits while the OpenCode opening owns the page Send and is released once when state.sending clears ('+ending+'), forwarding unchanged',async()=>{
+    const f=fixture('opencode'),receiver={},calls=[],flight={operationId:'opening-op'};
+    let finish;const opening=new Promise(yes=>{finish=yes;});
+    f.ctx.sendOpeningOpenCode=function(...args){calls.push({receiver:this,args});f.ctx.state.sending=flight;return opening;};
+    f.ctx.wireReplyAdmission();
+    const returned=f.ctx.sendOpeningOpenCode.call(receiver,'ses_123456789abcABCDEFGHIJKLMN','Opening words.');
+    assert.equal(returned,opening);
+    assert.equal(calls.length,1,'the original runs in the same tick');
+    assert.equal(calls[0].receiver,receiver);
+    assert.deepEqual(calls[0].args,['ses_123456789abcABCDEFGHIJKLMN','Opening words.']);
+    f.control.ack=true;
+    const to=JSON.stringify(f.target);
+    f.core.send(f.id);
+    const waiting=f.core.state().pills[f.id];
+    assert.equal(waiting.phase,'waiting');
+    assert.equal(waiting.sendId,null);
+    assert.equal(waiting.text,'Exact desktop Reply words. 😀');
+    assert.match(f.core.status(f.id),/waits for the earlier Send/);
+    f.ctx.renderTarget();
+    for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r));
+    assert.equal(f.core.state().pills[f.id].phase,'waiting','a repaint while the opening still owns the Send releases nothing');
+    assert.equal(f.observations.length,0);
+    assert.equal(f.accepted.length,0);
+    f.ctx.state.sending=false;
+    if(ending==='opening settles')finish('opening done');
+    f.ctx.renderTarget();
+    await f.core.settled();
+    assert.equal(f.accepted.length,1);
+    assert.equal(f.accepted[0].intent.original,'Exact desktop Reply words. 😀');
+    assert.equal(f.accepted[0].intent.target.sessionId,JSON.parse(to).sessionId,'the destination captured at the tap is kept');
+    assert.equal(f.observations.filter(x=>x.url==='send').length,1);
+    assert.equal(f.core.state().pills[f.id],undefined);
+    assert.equal(vm.runInContext('desktopSendCompletion',f.ctx),null);
+    if(ending==='checked release')finish('late opening');
+    assert.ok(['opening done','late opening'].includes(await returned));
+    f.ctx.renderTarget();
+    for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r));
+    assert.equal(f.accepted.length,1,'released exactly once');
+    assert.equal(f.observations.filter(x=>x.url==='send').length,1);
   });
 }
 test('desktop non-Manager Reply transfers once only after accepted legacy staging; failed staging keeps the core owner',async()=>{

@@ -1224,16 +1224,26 @@ let desktopSendCompletion = null, replyAdmissionWired = false;
 //   id=opc-pane@wireReplyAdmission,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Forward desktop main Send synchronously with identical arguments this and result. Track only its existing completion so the core keeps a later Reply Waiting until success or failure settles. No main words owner transport or timer changes; no reverse-order gate is added.,
+//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track only their existing completion so the core keeps a later Reply Waiting until success or failure settles; a first message also releases it when its checked release clears state.sending, on the ordinary repaint. No main words owner transport or timer changes; no reverse-order gate is added.,
 // ]
 function wireReplyAdmission() {
   if (replyAdmissionWired) return;
-  const original = send;
-  send = function (...args) {
-    const result = original.apply(this, args);
-    const completion = Promise.allSettled(desktopSendCompletion ? [desktopSendCompletion, result] : [result]);
+  const track = (result, released) => {
+    const settled = Promise.allSettled(desktopSendCompletion ? [desktopSendCompletion, result] : [result]);
+    const completion = released ? Promise.race([settled, released]) : settled;
     desktopSendCompletion = completion;
     completion.then(() => { if (desktopSendCompletion === completion) desktopSendCompletion = null; });
+  };
+  const original = send, opening = sendOpeningOpenCode;
+  send = function (...args) {
+    const result = original.apply(this, args);
+    track(result);
+    return result;
+  };
+  sendOpeningOpenCode = function (...args) {
+    const result = opening.apply(this, args);
+    // A checked release retires the first message's page Send before its HTTP settles; the repaint after it wakes this.
+    track(result, (async () => { while (state.sending) await new Promise(wake => replySendWaiters.add(wake)); })());
     return result;
   };
   replyAdmissionWired = true;

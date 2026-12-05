@@ -195,6 +195,8 @@ CDP_SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal')
 CDP_OBSERVER_MS.update(dict.fromkeys(('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal'), 240000))
 # Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
 CDP_OBSERVER_MS['view-table-widths'] = 60000
+# Reply Activity on real frames ([ap:KDOJKQ], Conversation view (BJ) 3b): a 180 s collection horizon, never a product timeout; its DOM/partial evidence is retained.
+CDP_SUITES += ('reply-send-activity',); CDP_OBSERVER_MS['reply-send-activity'] = 180000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices; item-stars holds a finger down on ★ entries, half a
 # second a press; rounds-list holds on rows and their ⋯ menus on both devices; rounds-map reads a 660-row conversation

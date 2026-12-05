@@ -125,7 +125,7 @@
     e.key({key:'F4'});await e.settle();
     check('with the sheet up the go action waits, and still nothing reaches the draft',e.probe.posts.length===0&&e.probe.writes.length===1);
     for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
-    e.w.typeReply('First pill.');const secondId=e.w.opcReply.reply(KEY).pills[1].id;e.$('.opc-reply-pills [data-id="'+secondId+'"]').click();await sleep(5);e.w.typeReply('Second pill.');e.$('.opc-reply-tick input').click();e.$('.opc-reply-tick input').click();
+    e.w.typeReply('First pill.');const secondId=e.w.opcReply.reply(KEY).pills.filter(p=>p.ticked)[1].id;e.$('.opc-reply-pills [data-id="'+secondId+'"]').click();await sleep(5);e.w.typeReply('Second pill.');e.$('.opc-reply-tick input').click();e.$('.opc-reply-tick input').click();
     e.key({key:'F11',shiftKey:true});await e.settle();
     check('Shift+F11 on a pill is its Send: the reply goes, the hidden draft stays',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('First pill.')&&e.probe.posts[0].submitted.includes('Second pill.')&&!e.probe.posts[0].submitted.includes('UNSENT')&&e.main.value==='UNSENT MAIN DRAFT');
     e=await editor();e.draft('UNSENT MAIN DRAFT');await pills(e);e.w.typeReply('By the long chord.');

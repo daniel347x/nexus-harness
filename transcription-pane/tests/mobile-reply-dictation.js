@@ -221,10 +221,12 @@ async function mobileReplyDictationFixture() {
       // The visibility matrix deliberately kept its draft. Start this distinct clean-instruction case through the
       // ordinary Delete action, never by clearing storage or replacing Reply's owner.
       if(document.querySelector('.opc-reply textarea').value || document.querySelector('.opc-reply-pill')) {
+        // Delete pill ([ap:JJ8FHR]) keeps this Reply open on its fresh empty instruction pill; the deleted pill is in the bin.
+        const before=opcComposer.get().state(),shownBefore=new Set(Object.values(before.shown));
         await tap(document.querySelector('.opc-reply-delete'));
-        await until(()=>!document.querySelector('.opc-reply'),'The previous fixture reply is deleted');
-        opener=[...document.querySelectorAll('.m-head .m-reply:not([hidden])')].at(-1); await tap(opener);
-        await until(()=>document.querySelector('.opc-reply'),'A fresh Reply for '+name);
+        await until(()=>{const s=opcComposer.get().state(),p=s.bin&&s.pills[s.bin];
+          return document.querySelector('.opc-reply textarea')?.value===''&&!document.querySelector('.opc-reply-pill')&&
+            !!p&&s.bin!==before.bin&&shownBefore.has(s.bin)&&p.box.startsWith('reply:')&&!(s.order[p.box]||[]).includes(s.bin);},'The previous fixture reply pill is deleted');
       }
       const mic=document.querySelector('.opc-reply .opc-dictation-mic'),side=document.querySelector('.opc-reply .opc-dictation-chunk'),
         box=document.querySelector('.opc-reply textarea'), words=[1,2,3].map(n=>'raw flow '+name+' part '+n),

@@ -53,7 +53,7 @@
         window.fetch=async(url,opts={})=>{
           url=String(url);const u=new URL(url,parent.location.href),q=u.searchParams,body=opts.body?JSON.parse(opts.body):null,path=u.pathname;
           fx.requests.push({url,path,body});
-          if(url.startsWith('https://openrouter.ai/'))return json({choices:[{finish_reason:'stop',message:{content:'A precise Reply instruction.'}}]});
+          if(url.startsWith('https://openrouter.ai/'))return json({choices:[{finish_reason:'stop',message:{content:'Exact staged Reply words 雪.'}}]});
           if(path==='/api/item-stars/note-context')return json({schemaVersion:1,item:'An inert assistant message.',history:'[USER] Earlier words.',after:'',historyBytes:20});
           if(path==='/api/note-writer')return json({schemaVersion:1,text:'<<<NOTE-BLOCK>>>\\n### Reply\\nSummary.\\n<<<REPLY-DRAFT>>>\\nExact staged Reply words 雪.'});
           if(path==='/api/claude/sessions')return json(env({sessions:[t],hasMore:false,status:'complete'}));
@@ -139,15 +139,18 @@
           opening.intent.submitted===text.trim()&&[...fx.store.values()].some(raw=>{try{const r=JSON.parse(raw);return r.kind==='launch'&&r.opening===text&&(phone?r.handledLaunch:r.adopted);}catch(_){return false;}}));
         await until(()=>fx.completed.has(id(opening)),'first-message HTTP completion');await sleep(40);
       }
-      async function checkReplyReload(staged,text) {
+      async function checkReplyReload(pillId,text) {
         const other=document.createElement('iframe');other.hidden=true;
         const reload={...fx,store:new Map(fx.store),requests:[],posts:[],errors:[],trusted:[],waiters:new Map(),completed:new Set(),api:null,finishSend:null};
         try {
           window.heldFixture=reload;
           const ready=new Promise(resolve=>other.onload=resolve);other.srcdoc=frame.srcdoc;document.body.append(other);await ready;
           await until(()=>reload.api&&(!phone||(!reload.api.state.listBusy&&!reload.api.state.pollBusy)),'independent Reply reload');await sleep(40);
-          check(label+' · first-message wait reload keeps the exact staged Reply for MANUAL Send, with no automatic POST',reload.api.drafts().get(staged.id)?.text===text&&
-            !reload.api.drafts().live(staged.id)&&reload.posts.length===0&&reload.errors.length===0);
+          // The desktop Reply's one owner is the core pill: read it through public opcComposer state and its saved snapshot.
+          const reloaded=other.contentWindow.opcComposer.get().state().pills[pillId];
+          let saved=null;try{saved=((JSON.parse(reload.store.get('pane_composer_v1')||'null')||{}).snapshot?.pills||[]).find(p=>p.id===pillId)||null;}catch(_){}
+          check(label+' · first-message wait reload keeps the exact staged Reply for MANUAL Send, with no automatic POST',reloaded?.text===text&&saved?.text===text&&
+            reloaded.phase!=='sending'&&!reloaded.sendId&&reload.posts.length===0&&reload.errors.length===0);
         } finally {other.remove();window.heldFixture=fx;}
       }
       async function tap(node,thumbTarget=phone) {
@@ -388,6 +391,7 @@
             !!P(replyId)&&P(replyId).phase==='waiting'&&!P(replyId).sendId&&!postFor(replyId));
           const writersBefore=fx.requests.filter(r=>r.path==='/api/note-writer').length;
           w.opcReply.open(replyDescriptor);
+          d.querySelector('.opc-reply .dr-add').click();
           const reopened=d.querySelector('.opc-reply textarea'),reopenedWords='Words in the reopened Reply while A is held.';
           reopened.value=reopenedWords;reopened.dispatchEvent(new w.Event('input',{bubbles:true}));
           const reopenedId=C().shown[replyPill.box];
@@ -575,20 +579,26 @@
         w.opcReply.open({star:{key,ref:'offline'},who:'assistant',speaker:'Manager',title:'Manager',text:'An inert assistant message.'});
         const rb=d.querySelector('.opc-reply textarea');rb.value='Please answer this message.';rb.dispatchEvent(new w.Event('input',{bubbles:true}));
         d.querySelector('.opc-reply .opc-note-ras').click();d.querySelector('.opc-reply .opc-reply-rab-whole-short-send').click();
-        await until(()=>store.list().some(x=>/Reply waiting/.test(x.note)),'actual staged Reply wait');
-        const staged=store.list().find(x=>/Reply waiting/.test(x.note)),replyText=staged.text;
-        check(label+' · I2 real Reply is staged and waiting INSIDE first-message A outstanding interval',fx.posts.length===replyStart+1&&replyText.includes('Exact staged Reply words 雪.')&&!!replyAFinish&&!fx.completed.has(replyAId));
-        await checkReplyReload(staged,replyText);
+        // The desktop Reply is the core Reply pill: observe it through public opcComposer state ([ap:FF6EPX], 2g Option 1).
+        const RC=()=>w.opcComposer.get().state(),RP=pid=>RC().pills[pid];
+        const stagedReply=()=>Object.values(RC().pills).find(p=>RC().boxes[p.box]?.kind==='reply'&&RC().boxes[p.box]?.meta?.key===key&&p.work[0]?.kind==='send'&&p.work[0]?.stage==='admission');
+        await until(()=>stagedReply(),'actual staged Reply wait');
+        const staged=stagedReply(),replyText=staged.text,replyPillId=staged.id;
+        check(label+' · I2 real Reply is staged and waiting INSIDE first-message A outstanding interval',fx.posts.length===replyStart+1&&replyText.includes('Exact staged Reply words 雪.')&&!!replyAFinish&&!fx.completed.has(replyAId)&&
+          staged.phase==='waiting'&&staged.sendId===null);
+        await checkReplyReload(replyPillId,replyText);
         await tap(releaseButton());await tap(d.querySelector('.pane-held-send-dialog button:last-child'));
-        await until(()=>fx.posts.length===replyStart+2,'release repaint wakes Reply');const replyBId=id(last()),replyBFinish=fx.waiters.get(replyBId),replyOwner=api.state.sending;
+        await until(()=>fx.posts.length===replyStart+2,'release repaint wakes Reply');const replyBId=fx.posts.at(-1).body.operationId,replyBFinish=fx.waiters.get(replyBId),replyOwner=api.state.sending;
         await poll();await poll();
-        check(label+' · I2 checked release wakes actual Reply once without waiting for A HTTP',fx.posts.length===replyStart+2&&original(journal(replyBId))===replyText&&!!replyBFinish);
+        const replyIntent=fx.requests.find(r=>r.path==='/api/opencode/intent'&&r.body?.operationId===replyBId)?.body;
+        check(label+' · I2 checked release wakes actual Reply once without waiting for A HTTP',fx.posts.length===replyStart+2&&replyIntent?.original===replyText&&replyIntent?.target?.sessionId===sid&&
+          RP(replyPillId)?.sendId===replyBId&&RP(replyPillId)?.text===replyText&&!!replyBFinish);
         status().textContent='Staged Reply B owns current progress';
         Object.assign(fx.ops.get(replyAId),{acknowledged:true,state:'delivered'});fx.missing=false;replyAFinish.resolve();await replyA;
         check(label+' · I2 old first-message completion cannot retire staged Reply B, replace progress or clear either draft',api.state.sending===replyOwner&&sendButton().disabled&&
           d.getElementById(phone?'m-ras-refine':'refine-send-btn').disabled&&status().textContent==='Staged Reply B owns current progress'&&
-          store.get(staged.id)?.text===replyText&&box.value===replyMain);
-        Object.assign(fx.ops.get(replyBId),{acknowledged:true,state:'delivered'});replyBFinish.resolve();await until(()=>!api.state.sending,'Reply B completion');fx.defer=false;
+          RP(replyPillId)?.text===replyText&&RP(replyPillId)?.sendId===replyBId&&box.value===replyMain);
+        Object.assign(fx.ops.get(replyBId),{acknowledged:true,state:'delivered'});replyBFinish.resolve();await until(()=>!api.state.sending&&!RP(replyPillId),'Reply B completion');fx.defer=false;
         check(label+' · I2 actual Reply B settles once and stays quiet, with A released/query-only',fx.posts.length===replyStart+2&&wasReleased(journal(replyAId))&&
           journal(replyAId).receipt?.acknowledged===true&&status().dataset.toast==='quiet'&&!sendButton().disabled);
         const normalMain='  Main draft kept on ordinary opening ACK '+label+' 雪  ',normalOpening='  Ordinary opening ACK '+label+' Ω  ',normalPosts=fx.posts.length;

@@ -90,12 +90,16 @@
         f.hold=true;f.audio.push('and this is the second dictated chunk');
         samples();q('.opc-dictation-mic').click();
         await until(()=>f.releases.length,label+' held second chunk');
+        // The core identity the parked editor element stood for: the same core pill is shown after Close and reopen.
+        const coreBox=(isReply?'reply:'+key:'note:'+args.key),shownPill=()=>w.opcComposer.get().state().shown[coreBox],pillBefore=shownPill();
         q(isReply?'.opc-reply-close':'.opc-note-close').click();
         check(label + ' closes without changing the ordinary chat box',!d.querySelector('.opc-note-editor')&&d.getElementById('ordinary').value==='A quick normal chat message.');
         check(label + ' reopens its owned words while audio arrives',open()&&q('textarea').value==='This is the first dictated chunk.'&&
-          (isReply||d.querySelector('.opc-note-editor')===layer));
+          (isReply||(!!pillBefore&&shownPill()===pillBefore)));
         f.hold=false;for(const done of f.releases.splice(0))done();
         await until(()=>q('textarea')?.value.includes('This is the second dictated chunk.'),label+' second Refine');
+        // Close no longer triggers Finish ([ap:JJ8FHR]): plain Finish through its real control.
+        q('.opc-dictation-finish').click();
         await until(()=>q('textarea')?.value.startsWith('# Dictated notes'),label+' final structure');
         check(label + ' final structure keeps both chunks',q('textarea').value.includes('This is the first dictated chunk.')&&q('textarea').value.includes('This is the second dictated chunk.'));
         check(label + ' plain Finish never saves or sends',f.writes.length===0);
