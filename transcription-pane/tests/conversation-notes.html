@@ -487,7 +487,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marksJs,itemStars,conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),vp=de('history-viewport');

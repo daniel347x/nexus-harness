@@ -728,12 +728,9 @@
       const crypto=w.crypto,text=el('sub-text').value,name=el('new-name').value,postsBefore=fx.launches.length;
       Object.defineProperty(w,'crypto',{configurable:true,value:{}});
       await (sub?api.launchNewSub():api.launchManager());
-      // Native launch allocates before reading an opening; OpenCode's journal allocates afterwards and returns that
-      // opening. With UUID allocation unavailable even the draft store cannot stage a chip, so the existing fallback
-      // retains it in ↳ instead (openingNotSent), without replacing the original draft or posting a launch.
-      const opening='Hello, Manager-Session-950.',kept=runtime==='opencode'&&!sub?(text&&text!==opening?text+'\n\n'+opening:opening):text;
+      // Both runtimes refuse before closing or launching when UUID allocation is unavailable, keeping the form and words untouched.
       check(runtime+' '+(sub?'↳':'＋')+': missing UUID allocation launches nothing; form, original draft and unsent opening stay',!el(sub?'sub-form':'new-form').hidden&&
-        el('new-name').value===name&&el('sub-text').value===kept&&box.value==='Phone crisis draft.'&&fx.launches.length===postsBefore&&api.state.launch===null);
+        el('new-name').value===name&&el('sub-text').value===text&&box.value==='Phone crisis draft.'&&fx.launches.length===postsBefore&&api.state.launch===null);
       Object.defineProperty(w,'crypto',{configurable:true,value:crypto});
     }
 

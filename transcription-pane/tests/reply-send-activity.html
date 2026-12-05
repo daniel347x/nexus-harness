@@ -346,7 +346,7 @@
         row.scrollLeft=0; // Simulate reading the left end of the strip again, with a different draft still active.
         check(name+' · labelled Delete stays outside the scroller when the active chip is offscreen',
           activeDelete?.checkVisibility()&&!row.contains(activeDelete)&&
-          draftChip(e,end)?.parentElement.querySelector(':scope > .dr-delete')?.getBoundingClientRect().left>row.getBoundingClientRect().right&&activeRestore?.hidden);
+          draftChip(e,end)?.parentElement.querySelector(':scope > .dr-delete')?.getBoundingClientRect().left>row.getBoundingClientRect().right&&activeRestore&&!activeRestore.hidden);
         // A real held Send, then a refusal: the labelled action follows the pill the box shows.
         fx.postHold=true;core.send(end);await until(()=>core.state().pills[end]?.phase==='sending','active pill sends');
         core.tapPill(end);
@@ -357,8 +357,9 @@
           core.state().pills[end]?.text==='A long draft in a crowded strip number 8'&&
           core.state().pills[end]?.sendId&&activeDelete?.disabled===false);
         await tap(activeDelete);
+        const kept=crowd.slice(0,-1), shown=core.state().shown.main;
         check(name+' · the phone action deletes the active draft, not the chips in view',
-          !core.state().order.main.includes(end)&&box.value===''&&crowd.slice(0,-1).every(id=>!!core.state().pills[id]),e.snapshot());
+          !core.state().order.main.includes(end)&&kept.includes(shown)&&box.value===core.state().pills[shown]?.text&&kept.every(id=>!!core.state().pills[id]),e.snapshot());
         await tap(activeRestore);
         check(name+' · the phone action restores exactly those words and id without opening a menu',
           box.value===core.state().pills[end]?.text&&core.state().pills[end]?.text==='A long draft in a crowded strip number 8'&&

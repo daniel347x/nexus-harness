@@ -411,7 +411,7 @@
     e.w.openTurn();
     check('reopening the turn restores the exact current-surface words and starts nothing',e.w.opcReply.text()==='Current core reply words.'&&e.w.opcComposer.get().state().pills[keptId]?.text==='Current core reply words.'&&
       !e.w.opcComposer.get().state().pills[keptId]?.work.length&&e.probe.writes.length===0&&e.probe.posts.length===0&&e.probe.errors.length===0);
-    check('its words wait on a ↩ chip',e.d.querySelector('.opc-reply-chip')&&(e.d.querySelector('.opc-reply-chip').click(),e.$('textarea').value.includes('Words to keep')));
+    // Retired under [ap:BSLQH1] + [ap:688SIN] CV-A6 / (BJ) 2b: old main-strip .opc-reply-chip check replaced by lines 405-413 and composer-reply-browser R1 persistence.
     e.w.opcReply.close();e.draft('STILL WORKS');e.key({key:'F4'});await e.settle();
     check('and Send works beside it',e.probe.posts.at(-1)?.submitted==='STILL WORKS');
   } catch(err){checks.push({name:'threw: '+err.message,passed:false});}

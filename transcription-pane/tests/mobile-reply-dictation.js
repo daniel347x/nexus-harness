@@ -247,6 +247,7 @@ async function mobileReplyDictationFixture() {
       holdAudio=true; holdStructure=true; releaseAudio=releaseStructure=null;
       speak(); await tap(mic); await until(()=>mic.dataset.state==='paused' && releaseAudio,name+' pauses with the last chunk in flight');
       check(name+' keeps the continuation visible and reachable',observe(name+' · continuation','.opc-reply .opc-dictation-chunk'));
+      const instructionId=Object.values(opcComposer.get().state().pills).find(p=>p.box.startsWith('reply:')&&p.role==='instruction')?.id;
       if(action==='continue')await tap(side);
       else if(action==='full')await tap(document.querySelector('.opc-reply-full'));
       else {
@@ -256,7 +257,8 @@ async function mobileReplyDictationFixture() {
       check(name+' does not start the writer or Send before the last chunk returns',writers.length===beforeWriters && sends.length===beforeSends);
       holdAudio=false; releaseAudio();
       await until(()=>releaseStructure,name+' waits for required final structure');
-      check(name+' waits for the final structure result before its existing action',writers.length===beforeWriters && sends.length===beforeSends && clean.every(text=>box.value.includes(text)));
+      const frozenInstruction=instructionId&&opcComposer.get().state().pills[instructionId];
+      check(name+' waits for the final structure result before its existing action',writers.length===beforeWriters && sends.length===beforeSends && !!frozenInstruction && clean.every(text=>frozenInstruction.text.includes(text)));
       holdStructure=false; releaseStructure();
       await until(()=>writers.length===beforeWriters+1,name+' enters its existing block writer');
       await until(()=>document.querySelector('.opc-reply-pill') || document.querySelector('.opc-note-picker'),name+' receives blocks');

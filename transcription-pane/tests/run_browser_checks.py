@@ -197,6 +197,9 @@ CDP_OBSERVER_MS.update(dict.fromkeys(('u29-phone-window', 'u29-phone-renewal', '
 CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Reply Activity on real frames ([ap:KDOJKQ], Conversation view (BJ) 3b): a 180 s collection horizon, never a product timeout; its DOM/partial evidence is retained.
 CDP_SUITES += ('reply-send-activity',); CDP_OBSERVER_MS['reply-send-activity'] = 180000
+# Note editor/writer load a distinct http://localhost OOPIF in composer-note-browser.js ([ap:688SIN] CV-B5); real frames avoid virtual-time OOPIF exit.
+CDP_SUITES += ('note-editor', 'note-writer')
+CDP_OBSERVER_MS.update({'note-editor': 60000, 'note-writer': 60000})
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices; item-stars holds a finger down on ★ entries, half a
 # second a press; rounds-list holds on rows and their ⋯ menus on both devices; rounds-map reads a 660-row conversation

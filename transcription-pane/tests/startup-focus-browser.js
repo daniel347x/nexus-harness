@@ -141,7 +141,7 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
       await attempt('background RA&S', async () => { const e = await boot(), box = await open(e, 'item note', 'item:opencode:ses_focus001@background');
         box.value = 'background words'; box.dispatchEvent(new e.w.Event('input', {bubbles: true})); e.d.querySelector('.opc-note-ras').click(); e.d.querySelector('.opc-note-ras-refine').click();
         await until(() => e.probe.models.length === 1 && !e.w.opcNoteEditor.isOpen(), 'background RA&S');
-        const chosen = await open(e, 'item note', 'item:opencode:ses_focus001@chosen'); chosen.value = 'chosen words'; chosen.focus(); chosen.setSelectionRange(4, 4);
+        const chosen = await open(e, 'item note', 'item:opencode:ses_focus001@chosen'); chosen.value = 'chosen words'; chosen.dispatchEvent(new e.w.Event('input', {bubbles: true})); chosen.focus(); chosen.setSelectionRange(4, 4);
         e.probe.models[0]('Background words.'); await e.finish(); chosen.ownerDocument.execCommand('insertText', false, 'X');
         record('unrelated background RA&S and late startup leave the newer note and its caret alone', e.d.activeElement === chosen && chosen.value === 'chosXen words' && e.main.value === 'MAIN WORDS KEPT'); await disposeStartupFocus(e.lifetime); });
     }

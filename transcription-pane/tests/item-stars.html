@@ -470,7 +470,7 @@
        await api.saveNote(message,'Delete from the editor');await open(message);edit(message);type('unsaved edits');
         const before=S.posts.length;confirmed=false;editor().querySelector('.opc-note-delete').click();await sleep(5);
        check(prefix+': Note → Delete cancelled leaves the editor and note intact',!!editor()&&editor().querySelector('textarea').value==='unsaved edits'&&S.posts.length===before&&api.noteOf(message)==='Delete from the editor');
-       confirmed=true;editor().querySelector('.opc-note-delete').click();await until(()=>!editor(),'editor deleted');
+       confirmed=true;const delCore=noteCore();editor().querySelector('.opc-note-delete').click();await until(()=>!editor(),'editor deleted');await delCore.settled();
        check(prefix+': Note → Delete saves empty text, clears the draft, closes and folds just its entry, star kept',
          S.posts.length===before+1&&S.posts.at(-1).text===''&&!api.noteOf(message)&&api.isStarred(message)&&folded(message)&&isOpen(peer)&&
          questions.every(q=>q==='Delete this note?'));
@@ -481,15 +481,21 @@
        try{
          const lostKey=make('lost-reply','message');S.rev++;await api.refresh();await sleep(20);
          await open(lostKey);edit(lostKey);type('phone retry words');
+         const lostBox='note:'+lostKey,lostPillId=noteCore().state().shown[lostBox];
          const before=S.posts.length;S.dropReply=1;
          editor().querySelector('.opc-note-save').click();
+         await until(()=>!editor()&&EW.opcNoteEditor.status(lostKey)==='failed','lost-reply failed');
+         edit(lostKey);
          await until(()=>/The reply did not arrive|Not saved:/.test(editor()?.querySelector('.opc-note-status')?.textContent||''),'lost-reply status');
+         const reopenedPill=noteCore().state().pills[noteCore().state().shown[lostBox]];
          const status=editor().querySelector('.opc-note-status').textContent;
          const first=S.posts.at(-1);
+         const keptOnReopen=reopenedPill?.id===lostPillId&&!!reopenedPill?.sendId&&reopenedPill.sendId===first?.operationId&&
+           reopenedPill.text==='phone retry words'&&editor().querySelector('textarea').value==='phone retry words'&&/The reply did not arrive/.test(status);
          editor().querySelector('.opc-note-save').click();
          await until(()=>S.posts.length>=before+2,'retry posted');
          const second=S.posts.at(-1);
-         wording=/The reply did not arrive/.test(status)&&!/Not saved:/.test(status);
+         wording=/The reply did not arrive/.test(status)&&!/Not saved:/.test(status)&&keptOnReopen;
          same=!!first?.operationId&&first.operationId===second.operationId&&second.retry===true;
          detail=JSON.stringify({status,wording,id:first?.operationId,retry:second?.retry,sameId:first?.operationId===second?.operationId});
          if(editor())editor().querySelector('.opc-note-cancel').click();
@@ -1443,7 +1449,7 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marks,itemStars,...(selectionJs?[selectionJs]:[]),conversationReader,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();
@@ -1607,7 +1613,7 @@
         const frame=document.createElement('iframe'); frame.id='two-doc-'+id; frame.style.cssText='width:390px;height:640px;border:0';
         document.body.append(frame);
         const loaded=new Promise(r=>frame.onload=r);
-        frame.srcdoc='<!doctype html><meta charset="utf-8"><body></body>'.replace('</body>',()=>[frameMock(id),defaults,core,refineSettings + '\n' + contextService,editRecords,noteEditor,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        frame.srcdoc='<!doctype html><meta charset="utf-8"><body></body>'.replace('</body>',()=>[frameMock(id),defaults,core,refineSettings + '\n' + contextService,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,editRecords,noteEditor,marks,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
         await loaded;
         return frame.contentWindow;
       };
@@ -1620,19 +1626,24 @@
       await waitFor(()=>editor()&&editor().querySelector('textarea'),'frame A editor '+JSON.stringify({errors:twoDocErrors.slice(0,4),hasEditor:!!A.opcNoteEditor,edit:!!A.document.querySelector('.opc-note-editor')}));
       const box=editor().querySelector('textarea');
       box.value=W1; box.dispatchEvent(new A.Event('input',{bubbles:true}));
+      const lostBox='note:'+key,lostPillId=A.opcComposer.get().state().shown[lostBox];
       const bufferAtSave=box.value;
       TS.dropReply=1;
       editor().querySelector('.opc-note-save').click();
+      await waitFor(()=>!editor()&&A.opcNoteEditor.status(key)==='failed','lost-reply failed');
+      A.opcItemStars.editNote(key);
       await waitFor(()=>/The reply did not arrive|Not saved:/.test(editor()?.querySelector('.opc-note-status')?.textContent||''),'lost-reply status');
+      const reopenedPill=A.opcComposer.get().state().pills[A.opcComposer.get().state().shown[lostBox]];
       const status=editor().querySelector('.opc-note-status').textContent;
-      const wording=/^The reply did not arrive:/.test(status)&&/your text is kept here\./.test(status)&&/Save again sends the same operation\./.test(status)&&!/Not saved:/.test(status);
+      const firstId=TS.framed.find(row=>row.frame==='A')?.operationId;
+      const wording=/^The reply did not arrive:/.test(status)&&/your text is kept here\./.test(status)&&/Save again sends the same operation\./.test(status)&&!/Not saved:/.test(status)&&
+        reopenedPill?.id===lostPillId&&!!reopenedPill?.sendId&&reopenedPill.sendId===firstId&&reopenedPill.text===W1;
       const appliedFirst=TS.applied&&TS.schedule[0]?.step==='apply'&&TS.schedule[0].frame==='A'&&TS.schedule[0].text===W1&&TS.schedule[1]?.step==='drop'&&TS.schedule[1].applied===true;
       const bufferKept=editor().querySelector('textarea').value===bufferAtSave&&bufferAtSave===W1;
       await B.opcItemStars.refresh();
       await B.opcItemStars.saveNote(key,W2);
       const bPost=TS.framed.filter(row=>row.frame==='B').at(-1);
       const landedAfter=TS.schedule.some(row=>row.step==='apply'&&row.frame==='B'&&row.text===W2)&&(TS.stars[key].note===W2)&&bPost?.base===W1;
-      const firstId=TS.framed.find(row=>row.frame==='A')?.operationId;
       editor().querySelector('.opc-note-save').click();
       await waitFor(()=>TS.framed.filter(row=>row.frame==='A').length>=2,'frame A retry');
       const retry=TS.framed.filter(row=>row.frame==='A').at(-1);

@@ -383,8 +383,8 @@
           w.opcReply.open(replyDescriptor);
           const rb=d.querySelector('.opc-reply textarea');rb.value='Please answer this message.';rb.dispatchEvent(new w.Event('input',{bubbles:true}));
           d.querySelector('.opc-reply .opc-note-ras').click();d.querySelector('.opc-reply .opc-reply-rab-whole-short-send').click();
-          await until(()=>Object.values(C().pills).some(p=>C().boxes[p.box]?.kind==='reply'&&/Exact staged Reply words 雪/.test(p.text)),'the actual Reply writer output');
-          const replyPill=Object.values(C().pills).find(p=>C().boxes[p.box]?.kind==='reply'&&/Exact staged Reply words 雪/.test(p.text));
+          await until(()=>Object.values(C().pills).some(p=>C().boxes[p.box]?.kind==='reply'&&p.role==='block'&&/Exact staged Reply words 雪/.test(p.text)),'the actual Reply writer output');
+          const replyPill=Object.values(C().pills).find(p=>C().boxes[p.box]?.kind==='reply'&&p.role==='block'&&/Exact staged Reply words 雪/.test(p.text));
           const replyId=replyPill.id,replyText=replyPill.text;
           phoneRecord(label+' · I2 actual Reply waits on the same slot on its reply-box pill, never a main draft',
             !Object.values(C().pills).some(p=>p.box==='main'&&p.text.includes('Exact staged Reply words 雪'))&&
