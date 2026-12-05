@@ -46,10 +46,12 @@ A CHECKPOINT row is never a consuming invocation, whatever usage it carries. A c
 witnessed consuming invocation does not erase that proof (P1 projects current residency); a checkpoint
 before the first range is not intervening for this batch (P1 owns the epoch prerequisite). A prefix
 stops at the first range that is missing, repeated or out of place and never assumes bytes from a
-plan. An ordinary invocation observed between ranges does not change the verdict: the candidate is
-always the first ordinary invocation after the last observed range, and whether a batch was ever split
-is P1's queue and continuity concern. A step gap is not checked here (P1 owns source continuity); a
-repeated or reordered step is refused. Other origins' frames are simply not this origin's.
+plan. When several range problems exist the reason names the first of duplicate, missing, out of
+order; ``range_occurrences`` and ``native_order`` carry the whole picture. An ordinary invocation
+observed between ranges does not change the verdict: the candidate is always the first ordinary
+invocation after the last observed range, and whether a batch was ever split is P1's queue and
+continuity concern. A step gap is not checked here (P1 owns source continuity); a repeated or
+reordered step is refused. Other origins' frames are simply not this origin's.
 """
 import hashlib
 

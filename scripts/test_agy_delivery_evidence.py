@@ -352,6 +352,12 @@ def bad_controls(case, reasons):
     order = proof["native_order"]
     assert order[middle - 1:middle + 2] == [middle + 1, middle, middle - 1]
     assert proof["reconstructed_bytes"] == chunks[middle - 1]["start"]
+    # Several problems at once: the reason names the first of duplicate, missing, out of order.
+    repeated = after(case, rows, steps[middle], [dict(sdk_row(steps[middle]))])
+    expect(verify(without(case, repeated, steps[middle] + 2)), "incomplete", "incomplete_duplicate_range",
+           reasons=reasons)
+    expect(verify(without(case, swapped, steps[middle + 4])), "incomplete", "incomplete_missing_range",
+           reasons=reasons)
 
     # Cropped in the middle of the body; one byte changed. The wrapper, header and end marker stay
     # intact, so only the manifest's length and hash can tell these from the genuine frame.

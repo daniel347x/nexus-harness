@@ -18,8 +18,9 @@ The binding origin is ``{native_session_id, tool_call_id, result_id, tool_name, 
 source_bytes, source_sha256, context_epoch}``; ``original_error`` is ``{state: "error" | "not_error" |
 "unknown", native_error: string | null}`` and is rendered as compact UTF-8 JSON in that key order, so
 the error line does not depend on a caller's dictionary order. ``context_epoch`` is carried by the
-origin and appears in no frame line. CR or LF in a single-line identity field is an invalid input: a
-function-domain check, not a host refusal, and it never touches or rewrites source data.
+origin and appears in no frame line. The four identity fields must be non-empty single-line strings;
+CR or LF in one is an invalid input: a function-domain check, not a host refusal, and it never touches
+or rewrites source data. Further keys on the origin or on a range are ignored.
 """
 import hashlib
 import json
