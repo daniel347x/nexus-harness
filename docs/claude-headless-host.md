@@ -1679,6 +1679,24 @@ write point, the position it wrote) is taken on only when the store reports that
 
 ## Seats through the oc_* scripts
 
+**Fresh Antigravity workers share this host, not Claude's native identity.** Ordinary `seat quick --agent
+quick-neon-xhigh`, `wait`, `info`, `socket` and `wait --socket` use the additive
+`call("antigravity", operation=OP, **params)` ABI. `launch` takes the preallocated `host_uuid`, explicit model/effort,
+complete composed `system_prompt`, `doctrine_source`, agent/program/socket/parent and labels; optional numeric
+`context_target` is advisory. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
+text and optional stamp. `state`, `list`, `receipt` and `context` read that same record. Health advertises
+`antigravity_interface: 1`; the adapter never starts or restarts the service. `agy-UUID` is the host execution id,
+not `native_session_id`, `cc-UUID` or `opencode_session_id`.
+
+The native composer is `claude_headless.antigravity.compose_quick_worker_prompt`, with the whole quick doctrine
+and source/hash manifests. Scalar JSON labels `prompt_manifest` and `native_context_reference` retain that
+provenance and the alias's 498,303-token planning reference (separate from the reported native window).
+The CLI records its first message and UUID before launch, reconciles that exact receipt after a lost reply and
+never repeats a possible Send. `ready` means setup and applied choices verified, not work done. The host's `phase`
+owns native work/task/wake state; job collection also requires its socket Result and no required incomplete
+delivery. Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
+public native resume/load/fork are deferred, with the original record, Result and evidence retained.
+
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
 lives in `oc_client.py`. Two modules:

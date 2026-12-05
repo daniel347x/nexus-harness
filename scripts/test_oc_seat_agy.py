@@ -1,0 +1,410 @@
+"""Locked Phase 1 P2 boundary: ordinary parser and starter against a recording host.
+
+The composer module and host are explicit integration fakes, not production
+substitutes. No native binary, account, service or Workflowy effect is exercised.
+"""
+import copy
+import json
+import sys
+import types
+import uuid
+
+import pytest
+
+import oc_agy
+import oc_backend
+import oc_common
+import oc_doorbell
+import oc_seat
+import oc_socket_wait
+import seat_turn
+from engine.meta import vocab
+
+ALIAS, SOCKET, PROGRAM = "quick-neon-xhigh", "[ap:JOB001]", "[ap:ROOT01]"
+
+
+class RecordingHost:
+    """Exact ABI fake with distinct registration, admission and native consumption."""
+    health = {"protocol_version": 1, "antigravity_interface": 1}
+
+    def __init__(self):
+        self.calls, self.rows, self.receipts, self.writes = [], {}, {}, []
+        self.fail = {}
+        self.lose_send = self.lose_launch = False
+        self.setup = True
+
+    def call(self, method, **params):
+        assert method == "antigravity"
+        op = params.pop("operation")
+        self.calls.append((op, copy.deepcopy(params)))
+        if op in self.fail:
+            raise self.fail[op]
+        if op == "launch":
+            assert set(params) <= {"host_uuid", "model", "effort", "system_prompt", "doctrine_source", "agent",
+                                   "program", "socket", "parent", "labels", "context_target"}
+            assert set(params) >= {"host_uuid", "model", "effort", "system_prompt", "doctrine_source", "agent",
+                                   "program", "socket", "parent", "labels"}
+            eid = "agy-" + params["host_uuid"]
+            first = json.loads(oc_seat.first_input_path(eid).read_text())
+            uuid.UUID(first["message_id"])
+            assert first["backend"] == "antigravity" and first["session"] == eid
+            self.rows.setdefault(eid, {
+                **params, "execution_id": eid, "host_uuid": params["host_uuid"], "generation": 1,
+                "backend": "antigravity", "role": "worker", "phase": "running" if self.setup else "starting",
+                "ready": self.setup, "native_session_id": "native-not-the-host-uuid",
+                "cwd": "/private/native/workspace", "created_at": 1800000000,
+                "last_input_uuid": None, "pending_message_uuids": [], "delivery": {
+                    "hook_coverage": "observed", "required_incomplete": False, "results": []}})
+            if self.lose_launch:
+                self.lose_launch = False
+                raise oc_backend.SeatError("Registration reply lost", 5, lost=True)
+            return self.rows[eid]
+        if op == "list":
+            assert set(params) <= {"socket", "execution_ids"}
+            return [r for r in self.rows.values() if
+                    (not params.get("socket") or oc_backend.same_socket(r.get("socket"), params["socket"])) and
+                    (not params.get("execution_ids") or r["execution_id"] in params["execution_ids"])]
+        eid = params["execution_id"]
+        if op == "state":
+            assert set(params) == {"execution_id"}
+            return self.rows.get(eid)
+        if op == "receipt":
+            assert set(params) == {"execution_id", "message_uuid"}
+            return self.receipts.get((eid, params["message_uuid"]))
+        if op == "context":
+            assert set(params) == {"execution_id", "generation"}
+            return {"ok": False, "reason": "No completed native invocation yet.",
+                    "delivery": self.rows[eid]["delivery"]}
+        if op == "send":
+            assert set(params) <= {"execution_id", "generation", "message_uuid", "original", "submitted", "stamp"}
+            assert params["original"] == params["submitted"]
+            key = eid, params["message_uuid"]
+            if key in self.receipts:
+                old = self.receipts[key]
+                if any(old[k] != params[k] for k in ("original", "submitted")):
+                    raise oc_backend.SeatError("Changed duplicate input conflicts")
+                return old
+            receipt = {**params, "status": "accepted", "consumed": False, "completed": False}
+            self.receipts[key] = receipt
+            self.writes.append(copy.deepcopy(params))
+            self.rows[eid]["last_input_uuid"] = params["message_uuid"]
+            self.rows[eid]["pending_message_uuids"] = [params["message_uuid"]]
+            if self.lose_send:
+                self.lose_send = False
+                raise oc_backend.SeatError("Send reply lost", 5, lost=True)
+            return receipt
+        raise AssertionError(op)
+
+
+def forbidden(*a, **k):
+    raise AssertionError("The native id entered another backend")
+
+
+@pytest.fixture
+def host(monkeypatch):
+    fake = RecordingHost()
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake)
+    # This is the agreed P1 integration seam, deliberately explicit until that lane lands.
+    composer = types.ModuleType("claude_headless.antigravity")
+    composer.compose_quick_worker_prompt = lambda agent, **kw: {
+        "text": "Complete doctrine fixture\nNative overlay fixture\n",
+        "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
+        "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}],
+        "warnings": [], "drift": []}
+    monkeypatch.setitem(sys.modules, "claude_headless.antigravity", composer)
+    for name, value in {
+        "SocketRunNumber": lambda socket: None, "armed_commitment": lambda socket: None,
+        "oc_status": lambda: (True, {}), "oc_sessions": lambda: [],
+        "claude_busy_on_socket": lambda socket: [], "claude_sessions_on_socket": lambda socket: [],
+        "manager_session": lambda: "361", "conductor_of": lambda program: ("ses_conductor", 5),
+        "program_title_source": lambda socket: ("RESULT · P2 CLI · Leg 1", "session_role: IMPLEMENTER\n", ""),
+        "quiet_socket_read": lambda socket: ("P2 ordinary CLI", "session_role: IMPLEMENTER\n", ""),
+        "seal_warning": lambda program: None, "resolve_maps": lambda maps: maps,
+        "oc_create_session": forbidden, "resolve_sid": forbidden, "wait_quick_mcp": forbidden,
+        "send": forbidden,
+    }.items():
+        monkeypatch.setattr(oc_seat, name, value)
+    monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: "Task\n\n## Result\nThe fake job landed.\n")
+    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda *a, **k: (None, None))
+    return fake
+
+
+def launch():
+    return oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM,
+                               map_handles=["[ap:MAP001]", "[ap:MAP002]"],
+                               title="CLI task", row="IMPL.primary", line="P2 ordinary CLI")
+
+
+def eid_of(host):
+    return next(iter(host.rows))
+
+
+def test_fresh_quick_and_collection(host, capsys, monkeypatch):
+    assert oc_seat.main(["quick", "--agent", ALIAS, "--socket", SOCKET, "--program", PROGRAM,
+                         "--map", "[ap:MAP001]", "[ap:MAP002]", "--title", "CLI task",
+                         "--row", "IMPL.primary", "--line", "P2 ordinary CLI", "--no-wait"]) == 0
+    eid = eid_of(host)
+    row = host.rows[eid]
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    assert first["text"] == oc_seat.quick_prompt(sid=eid, socket=SOCKET, program=PROGRAM, helper=False,
+                                                 as_said="as your instructions say",
+                                                 map_handles=["[ap:MAP001]", "[ap:MAP002]"])
+    assert row["agent"] == ALIAS and row["model"] == "gemini-4-neon" and row["effort"] == "xhigh"
+    assert row["system_prompt"] == "Complete doctrine fixture\nNative overlay fixture\n"
+    assert json.loads(row["labels"]["prompt_manifest"])["sources"][0]["sha256"] == "2" * 64
+    assert json.loads(row["labels"]["native_context_reference"])["planning_reference"] == 498303
+    assert row["labels"]["line"] == first["stamp"]["line"] == "P2 ordinary CLI"
+    assert row["labels"]["conductor_id"] == "ses_conductor" and row["labels"]["conductor_n"] == 5
+    assert row["labels"]["row"] == "IMPL.primary" and row["labels"]["launcher"] == "oc_seat.quick"
+    assert "IMPLEMENTER" in row["labels"]["title"] and "CLI task" in row["labels"]["title"]
+    assert host.writes[0]["message_uuid"] == first["message_id"]
+    assert host.writes[0]["stamp"] == first["stamp"]
+    assert len(host.writes) == 1
+    assert "registered" in capsys.readouterr().out
+
+    assert oc_seat.main(["info", eid]) == 0
+    info = capsys.readouterr().out
+    assert "native-not-the-host-uuid" in info and "No completed native invocation" in info
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 2
+    assert f"{oc_doorbell.SEAT} wait {eid} --max 3000" in capsys.readouterr().out
+    assert oc_seat.main(["socket", SOCKET]) == 0
+    assert eid in capsys.readouterr().out
+    # Normal socket wait delegates to the same id, never to a stable Result alone.
+    monkeypatch.setattr(oc_socket_wait, "boom_wait", lambda *a, **k: None)
+    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == 2
+    assert eid in capsys.readouterr().out
+    row["phase"] = "done"
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 0
+    assert "The fake job landed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", ["accepted", "uncertain", "withheld", "failed", "unknown"])
+def test_first_input_reconciliation(host, monkeypatch, status):
+    original = oc_agy.deliver
+    monkeypatch.setattr(oc_agy, "deliver", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Starter died")))
+    with pytest.raises(RuntimeError, match="Starter died"):
+        launch()
+    eid = eid_of(host)
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    assert host.writes == []
+    monkeypatch.setattr(oc_agy, "deliver", original)
+    got = oc_seat.finish_first_input(eid, host=host)
+    assert got["sent"] and got["message_id"] == first["message_id"]
+    host.receipts[eid, first["message_id"]]["status"] = status
+    again = oc_seat.finish_first_input(eid, host=host)
+    assert not again["sent"] and again["state"] == status
+    assert len(host.writes) == 1 and [op for op, _ in host.calls].count("launch") == 1
+
+
+def test_lost_send_and_registration_reply_never_relaunch_or_repeat(host):
+    host.lose_launch = host.lose_send = True
+    eid = launch()
+    got = oc_seat.finish_first_input(eid, host=host)
+    assert not got["sent"]
+    assert len(host.writes) == 1 and [op for op, _ in host.calls].count("launch") == 1
+    assert [op for op, _ in host.calls].count("send") == 1
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    with pytest.raises(oc_backend.SeatError, match="conflicts"):
+        oc_agy.deliver(host, eid, 1, "Changed first input", first["message_id"])
+    assert len(host.writes) == 1
+
+
+def test_possible_send_with_unreadable_receipt_is_unknown_and_not_repeated(host):
+    host.lose_send = True
+    host.fail["receipt"] = oc_backend.SeatError("Receipt unavailable", 5)
+    with pytest.raises(oc_backend.SeatError, match="NOT repeated") as error:
+        launch()
+    assert error.value.exit_code == 5 and len(host.writes) == 1
+    host.fail.clear()
+    got = oc_seat.finish_first_input(eid_of(host), host=host)
+    assert not got["sent"] and len(host.writes) == 1
+
+
+def test_input_not_admitted_can_finish_under_same_uuid_but_another_input_cannot(host, monkeypatch):
+    original = oc_agy.deliver
+    monkeypatch.setattr(oc_agy, "deliver", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Starter died")))
+    with pytest.raises(RuntimeError):
+        launch()
+    eid = eid_of(host)
+    host.rows[eid]["last_input_uuid"] = "A different admitted input"
+    monkeypatch.setattr(oc_agy, "deliver", original)
+    with pytest.raises(SystemExit, match="has had another input"):
+        oc_seat.finish_first_input(eid, host=host)
+    assert not host.writes
+
+
+def test_no_false_consumption_from_sdk_data(host):
+    eid = launch()
+    row = host.rows[eid]
+    row["sdk_input"] = {"source": "SYSTEM_SDK", "content": "Tool data"}
+    got = oc_seat.finish_first_input(eid, host=host)
+    assert got["state"] == "accepted" and not got["sent"]
+
+
+def test_wrong_receipt_bytes_and_foreign_execution_never_become_success(host):
+    eid = launch()
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    host.receipts[eid, first["message_id"]]["submitted"] = "Different input"
+    with pytest.raises(oc_backend.SeatError, match="exact input receipt"):
+        oc_seat.finish_first_input(eid, host=host)
+    assert len(host.writes) == 1
+    assert seat_turn.turn_end(eid, record={**host.rows[eid], "execution_id": "agy-foreign",
+                                          "phase": "done"}).phase == "unknown"
+
+
+@pytest.mark.parametrize("phase, code", [("running", 2), ("waiting", 2), ("starting", 2),
+                                         ("attention", 4), ("unknown", 5), ("gone", 1)])
+def test_host_phase_is_the_one_lifecycle_oracle(host, phase, code):
+    eid = launch()
+    host.rows[eid]["phase"] = phase
+    assert seat_turn.turn_end(eid, record=host.rows[eid]).phase == phase
+    assert oc_agy.wait(eid, host=host, max_s=0) == code
+
+
+@pytest.mark.parametrize("delivery_state", ["retained", "prepared", "emitted", "accepted", "incomplete",
+                                           "unknown", "compacted", "failed"])
+def test_required_incomplete_delivery_is_never_success(host, delivery_state, capsys):
+    eid = launch()
+    host.rows[eid].update(phase="done", delivery={"required_incomplete": True, "results": [
+        {"result_id": "result-1", "tool_call_id": "call-1", "source_bytes": 323239,
+         "state": delivery_state, "reason": "No consuming invocation proof"}]})
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
+    assert oc_seat.main(["info", eid]) == 0
+    output = capsys.readouterr().out
+    assert delivery_state in output and "call-1" in output and "323239" in output
+
+
+def test_missing_result_unknown_delivery_and_unreadable_host_stay_honest(host, monkeypatch):
+    eid = launch()
+    host.rows[eid]["phase"] = "done"
+    monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: "No Result yet")
+    assert oc_agy.wait(eid, host=host, max_s=0) == 4
+    host.rows[eid]["delivery"] = None
+    assert oc_agy.wait(eid, host=host, max_s=0) == 5
+    host.fail["state"] = oc_backend.SeatError("Host unavailable", 5)
+    assert oc_agy.wait(eid, host=host, max_s=0) == 5
+    host.fail.clear()
+    assert oc_agy.wait("agy-" + str(uuid.uuid4()), host=host, max_s=0) == 1
+
+
+def test_exact_explicit_prefix_routing_and_no_fuzzy_native_uuid(host):
+    eid = launch()
+    assert oc_agy.resolve_id(eid[:12], host) == eid
+    assert oc_seat.main(["info", eid[:12]]) == 0
+    assert not oc_backend.is_agy_handle(eid[4:])
+    with pytest.raises(oc_backend.SeatError):
+        oc_agy.resolve_id(eid[4:], host)
+    with pytest.raises(SystemExit, match="not an OpenCode session"):
+        oc_common.resolve_sid(eid, sessions=[])
+    other = eid[:12] + str(uuid.uuid4())[8:]
+    host.rows[other] = {**host.rows[eid], "execution_id": other}
+    with pytest.raises(oc_backend.SeatError, match="ambiguous"):
+        oc_agy.resolve_id(eid[:12], host)
+
+
+def test_prefix_wait_transport_gap_is_unknown_not_missing_or_no_host(host, monkeypatch, capsys):
+    eid = launch()
+    def unavailable(**kw):
+        raise oc_backend.SeatError("The native host cannot be read", 8)
+    monkeypatch.setattr(oc_agy, "connect", unavailable)
+    assert oc_seat.main(["wait", eid[:12], "--max", "0"]) == 5
+    assert f"{oc_doorbell.SEAT} wait {eid[:12]} --max 3000" in capsys.readouterr().out
+    assert len(host.writes) == 1
+
+
+def test_deferred_public_operations_keep_old_identity_and_send_nothing(host, capsys):
+    eid = launch()
+    calls = list(host.calls)
+    assert oc_seat.main(["resume", eid, "--socket", SOCKET, "--no-wait"]) == 1
+    assert oc_seat.main(["fork", "--base", eid, "--socket", SOCKET, "--no-wait"]) == 1
+    with pytest.raises(SystemExit, match="deferred"):
+        oc_seat.refuse_claude_fork(eid)
+    output = capsys.readouterr().out
+    assert "fresh quick workers" in output and eid in output and "retained" in output
+    assert host.calls == calls and len(host.writes) == 1
+
+
+def test_capability_and_readiness_are_explicit_without_new_deadline(host, monkeypatch):
+    host.health = {"protocol_version": 1}
+    with pytest.raises(oc_backend.SeatError, match="does not expose") as error:
+        oc_agy.connect()
+    assert error.value.exit_code == 8
+    assert not host.rows
+    host.health = {"antigravity_interface": 1}
+    eid = launch()
+    host.rows[eid].update(ready=False, phase="starting")
+    laps = []
+    def progress(_):
+        laps.append(1)
+        if len(laps) == 4:
+            host.rows[eid].update(ready=True, phase="running")
+    assert oc_agy.wait_ready(host, eid, sleep=progress)["ready"]
+    assert len(laps) == 4
+
+
+def test_parent_stamps_and_relationship_vocabulary_need_no_registry_binding(host):
+    eid = launch()
+    pid, program = oc_seat.quick_parent(eid)
+    assert (pid, program) == (eid, PROGRAM)
+    assert oc_seat._HELPER_ROWS[eid] == "HELPER.Implementer"
+    labels, fields = vocab.antigravity(vocab.Start("helper", program=PROGRAM, socket=SOCKET, parent=eid,
+                                                   conductor=("ses_owner", 5)), title="Helper task")
+    assert fields == {"program": PROGRAM, "socket": SOCKET, "parent": eid}
+    assert labels["parent_seat"] == eid and labels["conductor_id"] == "ses_owner"
+    assert "opencode_session_id" not in labels and "opencode_session_id" not in fields
+
+
+def test_socket_guard_sees_the_native_worker_and_doorbells_keep_normal_outcomes(host, monkeypatch, capsys):
+    eid = launch()
+    with pytest.raises(SystemExit, match="already has a session"):
+        oc_seat.guard_socket(SOCKET, False)
+    assert oc_agy.wait(eid, host=host, superseded=lambda: "HANDED OVER", max_s=0) == 9
+    monkeypatch.setattr(oc_doorbell, "identify_caller", lambda *a, **k: (object(), None))
+    class Bell:
+        refused, lines = False, []
+        def handed_over(self):
+            return None
+        def disarm(self):
+            pass
+    monkeypatch.setattr(oc_doorbell, "arm", lambda *a, **k: Bell())
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 0  # proven Manager boundary only
+    assert "still running" in capsys.readouterr().out
+    host.rows[eid]["phase"] = "attention"
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
+
+
+def test_host_gap_cannot_collect_a_known_native_socket_from_its_result_alone(host, monkeypatch):
+    eid = launch()
+    host.fail["list"] = oc_backend.SeatError("Host inventory unavailable", 5)
+    rows = oc_seat.agy_session_rows(SOCKET)
+    assert len(rows) == 1 and rows[0]["id"] == eid and rows[0]["state"] == "?"
+    observed = []
+    monkeypatch.setattr(oc_seat, "_socket_delegate", lambda label, sid, *a: observed.append(sid) or 5)
+    assert oc_seat._socket_pick(SOCKET, SOCKET, ([], True, {}, None), 0, None) == 5
+    assert observed == [eid]
+
+
+def test_real_doorbell_registry_accepts_the_native_host_id(host):
+    eid = launch()
+    caller = oc_doorbell.Caller("ses_manager", "opencode", 1800000000, "Manager-Session-361")
+    bell = oc_doorbell.arm(eid, caller)
+    assert not bell.refused and bell.target == eid and bell.handed_over() is None
+    bell.disarm()
+
+
+def test_alias_target_is_numeric_advice_and_no_context_based_refusal(host):
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, target=0.99)
+    assert host.rows[eid]["context_target"] == 0.99
+    assert json.loads(host.rows[eid]["labels"]["native_context_reference"]) == {
+        "planning_reference": 498303, "first_checkpoint": 544628, "source": "[ap:DDJT7J] section 4",
+        "preparation_fraction": 0.9, "strong_landing_fraction": 0.95}
+    assert "window" not in host.rows[eid]["labels"]
+
+
+def test_failed_first_input_record_prevents_any_native_contact(host, monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("File")
+    monkeypatch.setenv("OC_FIRST_INPUT_DIR", str(blocker / "records"))
+    with pytest.raises(oc_backend.SeatError, match="could not be persisted"):
+        launch()
+    assert not host.calls

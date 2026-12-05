@@ -1,0 +1,15 @@
+{
+  "quick-neon-xhigh": {
+    "backend": "antigravity",
+    "model": "gemini-4-neon",
+    "effort": "xhigh",
+    "doctrine_source": "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md",
+    "context_reference": {
+      "planning_reference": 498303,
+      "first_checkpoint": 544628,
+      "source": "[ap:DDJT7J] section 4",
+      "preparation_fraction": 0.9,
+      "strong_landing_fraction": 0.95
+    }
+  }
+}

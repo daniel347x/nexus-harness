@@ -308,6 +308,7 @@ import oc_kimi_seats  # noqa: E402 — the Kimi Code count and shared launch adm
 import gpt62_launch_guard  # noqa: E402 — Dan's model ruling, applied only to new sessions
 from claude_headless.client import list_all
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
+import oc_agy  # noqa: E402 — fresh native workers through the same host, with distinct host ids
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
 import oc_fork_packet  # noqa: E402  — fixed reads for Manager self-forks
 import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a job with no id, a manager-quick child
@@ -668,7 +669,7 @@ def next_socket_run_number(socket: str, sessions: list[dict], claude: list[dict]
 #   id=oc-seat@SocketRunNumber,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Best-effort launch-title numbering: prefetch both all-time socket histories on a daemon thread during existing preparation; stamp · #N only when complete, first run unnumbered. An unreadable or still-pending history warns and keeps the old title; never waits, retries, refuses or writes a registry.,
+#   comment=Best-effort launch-title numbering across OpenCode and host workers. Stamp the stored run number only after complete histories; unavailable history never delays or refuses launch.,
 # ]
 class SocketRunNumber:
     """One fresh launch's optional title suffix; no join or wait on the launch path, and no persistent state."""
@@ -692,6 +693,8 @@ class SocketRunNumber:
             # all=True; do not use the lossy warning/[] wrapper. The reader is one fast attempt: a launch never waits
             # on a history, and no host at all must not park this daemon thread on a restart's wait.
             claude = oc_claude.sessions_on_socket(self.socket)
+            backend = "Antigravity"
+            claude += agy_session_rows(self.socket)
             backend = "socket"
             self.number = next_socket_run_number(self.socket, sessions, claude)
         except Exception as e:  # noqa: BLE001 — an unavailable neighbour must never block this backend's launch
@@ -942,9 +945,11 @@ def claude_hints():
 
 
 def seat_backend(agent: str | None, model: str | None) -> str:
-    """'claude' or 'opencode' for a quick start: the --model when given, else the agent file's (oc_backend.backend_for,
+    """Native quick aliases first, else the existing model or agent route (oc_backend.backend_for,
     decision D1). An agent with no file, or a --model without a provider, stays on the OpenCode path, whose own refusal
     names the problem exactly as before."""
+    if oc_backend.native_quick_worker(agent):
+        return "antigravity"
     if model:
         return oc_backend.backend_for(model) if "/" in model else "opencode"
     if not agent or not (REPO / "agents" / "agent" / f"{agent}.md").exists():
@@ -1476,7 +1481,7 @@ def refuse_claude_base(agent: str | None, model: str | None, what: str) -> None:
 
 
 def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
-    """(OpenCode status known?, seats/helpers on this socket that are still BUSY, OpenCode and Claude). The fork guard
+    """(OpenCode status known?, busy seats/helpers across OpenCode and the native host). The fork guard
     (Manager-Session-110, [ap:V0616D]): a second seat on a socket whose first seat is still working races it in the same
     worktree. Claude rows (oc_claude.busy_on_socket) carry `id` and `title` like OpenCode's."""
     core = ap_core(socket) or socket
@@ -1492,7 +1497,7 @@ def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
         on = md.get("socket") or ""
         if md.get("kind") in ("seat", "helper") and (ap_core(on) or on) == core and s.get("id") in status:
             hits.append(s)
-    return ok, hits + claude_busy_on_socket(socket)
+    return ok, hits + claude_busy_on_socket(socket) + [r for r in agy_session_rows(socket) if r.get("busy")]
 
 
 def claude_busy_on_socket(socket: str) -> list[dict]:
@@ -1530,6 +1535,8 @@ def cmd_fork(a) -> int:
     if getattr(a, "timeout", None) is None:
         a.timeout = 540
     a.row = checked_row(getattr(a, "row", None))
+    if oc_backend.is_agy_handle(a.base):
+        return oc_agy.deferred(a.base, "fork")
     if oc_backend.is_claude_handle(a.base):
         return fork_claude(a)
     if getattr(a, "model", None):
@@ -1918,13 +1925,14 @@ def armed_commitment(socket: str) -> dict | None:
 #   kind=ast,
 #   comment=The one socket guard every socket-bound start meets (cmd_fork's copy folded in, spec VXED27 §16): P9 first, a live Switchboard commitment on the socket refuses every start that is not that commitment's own (OC_SB_COMMITMENT), --force included, naming its cancel line (an unreadable commitments table refuses unless --force); then one running session per socket, an unreadable OpenCode list refusing an OpenCode start and warning a Claude one.,
 # ]
-def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
+def guard_socket(socket: str, force: bool, *, claude: bool = False, exclude: str | None = None) -> None:
     """P9 (spec [ap:VXED27] §16): while a live Switchboard commitment targets this socket, every start not made by that
     commitment's own action (``OC_SB_COMMITMENT``) is refused, ``--force`` included, with its cancel line. Then one
     running session per socket: refuse while another is busy on it. An OpenCode start also refuses when OpenCode's
     busy list cannot be read (it needs that server anyway). A Claude start (`claude=True`) does not need OpenCode: an
     unreadable OpenCode list is a loud warning and the Claude half of the check still runs, mirroring an OpenCode start
-    whose Claude host does not answer. --force overrides the refusals, never a commitment's."""
+    whose Claude host does not answer. --force overrides the refusals, never a commitment's.
+    `exclude` is a native starter's preallocated id, whose first-input recovery record already exists."""
     try:
         armed = armed_commitment(socket)
     except Exception as e:  # noqa: BLE001 — whether the socket is armed is unknown: doubt refuses, --force overrides
@@ -1941,6 +1949,7 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
                          f"starts it when {author} lands clear. Cancel it first: oc.sh switchboard cancel "
                          f"{armed['id']}.")
     known, busy = busy_seats_on_socket(socket)
+    busy = [s for s in busy if s.get("id") != exclude]
     if busy and not force:
         rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
         raise SystemExit(f"❌ refusing to start: socket {socket} already has a session that is still running:\n{rows}\n"
@@ -2055,7 +2064,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one quick worker or helper through its existing backend owner with maps title and launch/send stamps. A helper's lead is read once and helper_seat chooses its DeepSeek pool by room before backend selection with program closures and explicit model choices retained; workers stay unchanged. Preserve GPT-6.2 and Kimi admission plus the preallocated session and first-message ids recorded before create/send for interrupted-start recovery.,
+#   comment=Start a quick worker through its explicit native alias or existing Claude/OpenCode owner. Preserve maps title stamps parent identity and preallocated first input; helper pool choice and existing admissions stay unchanged.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2085,7 +2094,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     lead's) binds its closures. helper_seat chooses ordinary DeepSeek subscription requests by room, even without a
     program; an explicit --model keeps a deliberate pool choice unless closed. A move can cross backends.
     A worker never comes there.
-    Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input."""
+    Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input.
+    The host-only Neon alias uses start_quick_agy before any OpenCode agent/provider admission."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
@@ -2095,6 +2105,12 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     if helper:
         agent, model, variant = helper_seat(agent, model=model, variant=variant,
                                             program=program or (parent[1] if parent else None))
+    if seat_backend(agent, model) == "antigravity":
+        return start_quick_agy(agent=agent, socket=socket, program=program, title=title, model=model,
+                               variant=variant, target=target, parent_seat=parent_seat, helper=helper,
+                               force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
+                               map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
+                               attachment=attachment, line=line, parent=parent)
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2150,10 +2166,19 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
 
 
 def quick_parent(handle: str) -> tuple[str, str | None]:
-    """A quick helper's parent seat → (its exact id, its program). A `cc-…` parent is read from the Claude host, any
-    other from OpenCode (through the typo-tolerant resolver). A parent that is itself a helper is refused: one level
+    """A quick helper's parent seat → (its exact id, its program). Explicit `agy-` and `cc-` handles retain their host
+    backend; OpenCode keeps its typo-tolerant resolver. A parent that is itself a helper is refused: one level
     only, quick worker → helper. The same read gives the helper's launch row (helper_row, kept in _HELPER_ROWS)."""
-    if oc_backend.is_claude_handle(handle):
+    if oc_backend.is_agy_handle(handle):
+        host = oc_agy.connect()
+        pid = oc_agy.resolve_id(handle, host)
+        record = oc_agy.state(host, pid)
+        if record is None:
+            raise oc_backend.SeatError(f"❌ no Antigravity parent {pid}")
+        labels = record.get("labels") or {}
+        kind, program = labels.get("kind"), record.get("program")
+        _HELPER_ROWS[pid] = helper_row(labels, record.get("role"))
+    elif oc_backend.is_claude_handle(handle):
         pid, status = claude_parent(handle)
         kind, program = (status.get("labels") or {}).get("kind"), status.get("program")
         _HELPER_ROWS[pid] = helper_row(status.get("labels") or {}, (status.get("record") or {}).get("role"))
@@ -2265,6 +2290,89 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     return eid
 
 
+# @beacon[
+#   id=oc-seat@start_quick_agy,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Launch the host-only Neon alias through ordinary quick seats. Record the exact first input before host launch preparation; consume the single native composer and the existing title map stamp and parent owners.,
+# ]
+def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
+                    parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
+                    map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
+                    line=None, parent=None) -> str:
+    """Fresh host registration and one exact first input; no native owner or doctrine composer here."""
+    choice = oc_backend.native_quick_worker(agent)
+    if not choice or choice.get("backend") != "antigravity":
+        raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
+    if model or (variant and variant != choice["effort"]):
+        raise oc_backend.SeatError("❌ this host-only alias names gemini-4-neon with xhigh effort; "
+                                   "provider overrides remain on their existing routes")
+    if parent_seat:
+        parent_seat, parent_program = parent or quick_parent(parent_seat)
+        program = program or parent_program
+    helper = bool(parent_seat) or helper
+    default_row = default_row or (_HELPER_ROWS.get(parent_seat, "HELPER") if helper else None)
+    who, facts = ("helper" if helper else "worker"), {}
+    tail = socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
+                        quick=True, facts=facts, role_read=not helper)
+    line = vocab.clean_line(line) or facts.get("line")
+    eid = oc_agy.new_execution_id()
+    first = record_first_input(eid, "antigravity",
+                               quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
+                                            as_said="as your instructions say", map_handles=map_handles,
+                                            attachment=attachment),
+                               send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
+    # No child host contact before the durable first-input record, including cosmetic history.
+    run_number = None if helper else SocketRunNumber(socket)
+    guard_socket(socket, force, claude=True, exclude=eid)  # no dependence on OpenCode, nor on our own recovery hint
+    try:
+        from claude_headless.antigravity import compose_quick_worker_prompt
+    except ImportError:
+        raise oc_backend.SeatError("❌ the native quick-worker composer is not integrated yet; nothing launched",
+                                   oc_backend.EXIT_NO_HOST) from None
+    try:
+        composed = compose_quick_worker_prompt(agent, source=Path(choice["doctrine_source"]))
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ native quick-worker prompt could not be composed: {error}") from error
+    oc_backend.composition_warnings(composed)
+    numbered = seat_number(program, conductor_of(program) if lookup_conductor else None, conductor_n)
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {tail}".strip()
+    if run_number:
+        full_title = run_number.stamp(full_title)
+    start = vocab.Start("helper" if helper else "seat",
+                        launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
+                                         default=default_row, facts=facts),
+                        program=program, socket=socket, line=line, parent=parent_seat, conductor=numbered,
+                        quick=True, manager_session=manager_session())
+    labels, provenance = vocab.antigravity(start, title=full_title, variant=choice["effort"],
+                                           prompt_manifest=json.dumps({k: v for k, v in composed.items() if k != "text"},
+                                                                      ensure_ascii=False, separators=(",", ":")),
+                                           native_context_reference=json.dumps(choice["context_reference"],
+                                                                               ensure_ascii=False, separators=(",", ":")))
+    host = oc_agy.connect()
+    try:
+        record = oc_agy.call(host, "launch", host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
+                             system_prompt=composed["text"], doctrine_source=choice["doctrine_source"], agent=agent,
+                             **provenance, labels=labels, **({"context_target": target} if target is not None else {}))
+    except oc_backend.SeatError as error:
+        if not error.lost:
+            raise
+        record = oc_agy.state(host, eid)  # registration is not first-input admission; never launch a replacement
+        if record is None:
+            raise oc_backend.SeatError(f"❓ {eid}: registration outcome unknown; retain this id and first-input record. "
+                                       "Nothing was launched again.", oc_backend.EXIT_UNKNOWN, lost=True) from None
+    if not isinstance(record, dict) or record.get("execution_id") != eid:
+        raise oc_backend.SeatError(f"❓ {eid}: launch did not return its matched registration",
+                                   oc_backend.EXIT_UNKNOWN, lost=True)
+    print(f"⚡ QUICK {who.upper()} {eid} · {agent} ({choice['model']} · {choice['effort']} · Antigravity) · "
+          f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
+    ready = oc_agy.wait_ready(host, eid)
+    receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
+    print(f"   registered · first message {first['message_id']} · {oc_agy.receipt_state(receipt)} "
+          "(durable admission and native consumption are separate)", flush=True)
+    return eid
+
+
 FIRST_INPUT_DAYS = 7   # how long a fresh quick start's first-input record is kept for a later finish_first_input
 
 
@@ -2290,17 +2398,18 @@ def first_input_path(sid: str) -> Path:
 #   id=oc-seat@record_first_input,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before a fresh quick start creates its session: pins the first message's id (an OpenCode msg_ id or a Claude message UUID) and writes the session id, that id, the exact message and its send stamp to one file per session, so finish_first_input can later send that same message to that same session. A failed write warns and the start goes on as before; records older than FIRST_INPUT_DAYS go.,
+#   comment=Persist the first quick input and preallocated session/message ids before creation. Native host messages use UUIDs; Antigravity requires this durable record before host contact while existing backend failure behavior stays unchanged.,
 # ]
 def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str) -> dict:
     """Record one fresh start's first message before its session `sid` is created → the record, whose `message_id`
-    is pinned here (new_message_id for OpenCode's prompt id, a UUID for Claude's deliver), so the start sends exactly
+    is pinned here (new_message_id for OpenCode, a UUID for either native host backend), so the start sends exactly
     this message under exactly this id and a later finish_first_input can send the same. Written whole (a .part file,
     then a rename); records older than FIRST_INPUT_DAYS are removed on the way. A failed write prints one ⚠️ line and
-    the start goes on as before, with no later finish possible for it."""
+    the existing backends start as before, with no later finish possible. Antigravity instead requires persistence
+    before host contact, as its exact-input contract specifies."""
     import uuid
     record = {"v": 1, "backend": backend, "session": sid, "socket": socket,
-              "message_id": str(uuid.uuid4()) if backend == "claude" else new_message_id(time.time() * 1000),
+              "message_id": str(uuid.uuid4()) if backend in ("claude", "antigravity") else new_message_id(time.time() * 1000),
               "text": text, "stamp": stamp, "recorded_at": time.time()}
     path = first_input_path(sid)
     try:
@@ -2316,6 +2425,9 @@ def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *,
         part.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         part.replace(path)
     except OSError as error:
+        if backend == "antigravity":
+            raise oc_backend.SeatError(f"❌ {sid}: its exact first input could not be persisted "
+                                       f"({type(error).__name__}); no host contact was made") from error
         print(f"⚠️  {sid}: its first message was not recorded ({type(error).__name__}); starting as before, but "
               "finish_first_input cannot complete this start if it is cut off", flush=True)
     return record
@@ -2325,7 +2437,7 @@ def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *,
 #   id=oc-seat@finish_first_input,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The later call that finishes an interrupted fresh quick start: the same session and the same first message, never a second one. Reads the record its start wrote before the session existed (record_first_input), checks that message by its pinned id through the existing receipts (OpenCode prompt_evidence; the Claude host's receipt) and sends it only when absent, under its recorded id, text and stamp (send id= after the quick MCP wait inside the Kimi gate; oc_claude.deliver message_uuid= after wait_ready), so a send whose reply was lost is never doubled. No record, no session, or another input already there (it would no longer be first): refused, nothing sent.,
+#   comment=Reconcile an interrupted fresh quick start on its recorded session and input UUID. Existing backend receipts and Antigravity durable receipts prevent a possible Send from being repeated; only an absent first admission may be finished.,
 # ]
 def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
     """Finish the first message of a session a fresh quick start created (start_quick, start_quick_claude), by the
@@ -2343,7 +2455,10 @@ def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
     its record was not written), no such OpenCode session, another input already there, the quick folder's
     Workflowy MCP not connected, a full Kimi
     account, a refused send; oc_backend.SeatError from the Claude host (an unknown or ended session is refused by
-    wait_ready; deliver's exit codes); OpenCodeError when a receipt cannot be read. Each leaves nothing sent."""
+    wait_ready; deliver's exit codes); OpenCodeError when a receipt cannot be read. Each leaves nothing sent.
+    Antigravity queries its exact host receipt and validates original/submitted bytes. A present receipt, even
+    uncertain or withheld, never causes another Send. Only a missing durable admission can be completed on the same
+    registered host id under the recorded message UUID; its setup readiness is not native consumption."""
     try:
         record = json.loads(first_input_path(sid).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -2352,7 +2467,20 @@ def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
         raise SystemExit(f"❌ {sid}: no first-input record (a start before this entry or by another starter, older "
                          f"than {FIRST_INPUT_DAYS} days, or its record was not written): nothing sent")
     backend, mid, text, stamp = record.get("backend"), record["message_id"], record["text"], record.get("stamp")
-    if backend == "claude":
+    if backend == "antigravity":
+        host = host or oc_agy.connect()
+        sid = oc_agy.resolve_id(sid, host)
+        receipt = oc_agy.call(host, "receipt", execution_id=sid, message_uuid=mid)
+        sent = receipt is None
+        if sent:
+            ready = oc_agy.wait_ready(host, sid)
+            if ready.get("last_input_uuid") or ready.get("pending_message_uuids"):
+                raise SystemExit(f"❌ {sid} has had another input, so its recorded first message would not be first: "
+                                 "nothing sent")
+            receipt = oc_agy.deliver(host, sid, ready["generation"], text, mid, stamp)
+        receipt = oc_agy.matched_receipt(receipt, sid, mid, text)
+        state = oc_agy.receipt_state(receipt)
+    elif backend == "claude":
         with claude_hints():
             host = host or oc_claude.connect()
             receipt = host.call("receipt", execution_id=sid, message_uuid=mid, wait=True)
@@ -2596,6 +2724,9 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
 
 
 def refuse_claude_fork(source: str) -> None:
+    if oc_backend.is_agy_handle(source):
+        raise SystemExit("❌ Antigravity public fork is deferred; the first release supports fresh quick workers. "
+                         f"The original id {source}, Result and evidence are retained; nothing was replaced or replayed.")
     """The fork route copies an OpenCode conversation; a Claude Code one (`cc-…`) cannot be forked into OpenCode."""
     if oc_backend.is_claude_handle(source):
         raise SystemExit(f"❌ {source} is a Claude Code session: a Claude conversation cannot be forked into OpenCode. "
@@ -4612,8 +4743,8 @@ def cmd_quick(a) -> int:
                 map_handles = asyncio.run(infer_maps(socket=socket))
         if not (parent_seat or helper):
             from oc_seat_posture import model_of_agent, posture_lines
-            for line in posture_lines([("implementers", "worker", model or model_of_agent(agent))], flag="--agent"):
-                print(line, flush=True)
+            for posture_line in posture_lines([("implementers", "worker", model or model_of_agent(agent))], flag="--agent"):
+                print(posture_line, flush=True)
         seal_warning(program)
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
@@ -4833,11 +4964,15 @@ def cmd_dispatch(a) -> int:
 #   role=cmd_socket,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat socket "[ap:S]"`: every session ever started on one socket (quick, fork, seat or helper; OpenCode and Claude), busy or idle, newest first, from the session metadata and the Claude host's records: how a resumed quick-program Conductor finds a worker whose id was never recorded.,
+#   comment=List ordinary OpenCode Claude and Antigravity socket sessions newest first with each backend state and an exact doorbell line; native ids remain host ids.,
 # ]
 def cmd_socket(a) -> int:
     ok, status = oc_status()
-    rows = socket_rows(a.socket, oc_sessions(), ok, status)
+    try:
+        sessions = oc_sessions()
+    except OSError:
+        sessions, ok = [], False
+    rows = socket_rows(a.socket, sessions, ok, status)
     if not ok:
         print("⚠️  could not read /api/session/active: busy or idle is unknown for every OpenCode row below")
     if not rows:
@@ -4872,8 +5007,49 @@ def socket_rows(socket: str, sessions: list[dict], ok: bool, status: dict) -> li
         flavour = " · quick" if c.get("quick") else (f" · fresh {lab.get('seat_role') or ''}".rstrip() if lab.get("fresh")
                                                     else "")
         rows.append((created, c["id"], "BUSY" if c.get("busy") else "trimmed into 📦 History" if c.get("archived") else "idle",
-                     f"{c.get('kind') or '?'}{flavour} · Claude Code", c.get("title") or ""))
+                      f"{c.get('kind') or '?'}{flavour} · Claude Code", c.get("title") or ""))
+    for c in agy_session_rows(socket):
+        rows.append((int(c["created"] * 1000), c["id"], c["state"], f"{c['kind']} · quick · Antigravity",
+                     c["title"]))
     rows.sort(key=lambda r: r[0], reverse=True)
+    return rows
+
+
+def agy_session_rows(socket: str) -> list[dict]:
+    """Ordinary socket discovery from the complete native inventory and the host's phase."""
+    try:
+        records = oc_agy.sessions_on_socket(socket)
+    except oc_backend.SeatError as error:
+        # Optional neighbour discovery never blocks an existing backend's launch.
+        if oc_backend.host_socket().exists():
+            print(f"⚠️ Antigravity sessions on {socket} are unknown: {error}", flush=True)
+        # Reuse the existing first-input recovery records, not a second registry.
+        # A known native launch must never drop into the socket-note-only done rule
+        # merely because its host observer is unavailable.
+        rows = []
+        root = first_input_path("agy-").parent
+        if root.is_dir():
+            for path in root.glob("agy-*.json"):
+                try:
+                    first = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if first.get("backend") == "antigravity" and oc_backend.same_socket(first.get("socket"), socket):
+                    rows.append({"id": first["session"], "socket": socket,
+                                 "created": first.get("recorded_at") or 0, "title": "Native host state unavailable",
+                                 "kind": "seat", "busy": True, "state": "?", "labels": {}})
+        return rows
+    rows = []
+    for record in records:
+        phase = record.get("phase") or "unknown"
+        labels = record.get("labels") or {}
+        rows.append({"id": record["execution_id"], "socket": record.get("socket"),
+                     "created": record.get("created_at") or record.get("first_launched_at") or 0,
+                     "title": labels.get("title") or "", "kind": labels.get("kind") or "seat",
+                     "busy": phase not in ("done", "attention", "gone"),
+                     "state": "BUSY" if phase in ("starting", "running", "waiting") else
+                              "?" if phase == "unknown" else phase,
+                     "labels": labels})
     return rows
 
 
@@ -5179,14 +5355,17 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One wait for either backend with unchanged numeric outcomes handover and optional tail; fork doorbells can collect the same observed final text, and the boom can opt in to terminal facts for its own socket.,
+#   comment=Route ordinary waits to their explicit native owner before OpenCode fallback. Preserve numeric outcomes handover optional tail and terminal facts across existing backends and fresh Antigravity workers.,
 # ]
 def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
              result_text: list[str] | None = None, terminal: dict | None = None) -> int:
-    """Wait on either backend, optionally returning final text or the requested socket's terminal facts."""
+    """Wait through the id's own backend, optionally returning final text or socket terminal facts."""
     extra = {"result_text": result_text} if result_text is not None else {}
     if terminal is not None:
         extra["terminal"] = terminal
+    if oc_backend.is_agy_handle(sid):
+        return oc_agy.wait(sid, max_s=max_s, superseded=superseded, **extra,
+                           **({"tail": tail} if tail is not None else {}))
     if oc_backend.is_claude_handle(sid):
         with claude_hints():
             return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **extra,
@@ -5734,7 +5913,16 @@ def cmd_wait(a) -> int:
         raise SystemExit("❌ --fork takes the fork's own id: `wait --fork ses_…|cc-… "
                          "[--doorbell auto|launch|program] --max 3000`")
     claude = bool(a.sid) and oc_backend.is_claude_handle(a.sid)
-    sid = None if a.socket else a.sid if claude else resolve_sid(a.sid)
+    agy = bool(a.sid) and oc_backend.is_agy_handle(a.sid)
+    sid = None if a.socket else a.sid if claude or agy else resolve_sid(a.sid)
+    if agy and not oc_agy.exact_id(sid):
+        try:
+            sid = oc_agy.resolve_id(sid, oc_agy.connect(wait=False))
+        except oc_backend.SeatError as error:
+            print(str(error), flush=True)
+            code = (oc_backend.EXIT_UNKNOWN if error.exit_code in (oc_backend.EXIT_UNKNOWN, oc_backend.EXIT_NO_HOST)
+                    else oc_backend.EXIT_ERROR)
+            return rang(a.sid, code)
     caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
     if note:
         print(note, flush=True)
@@ -5778,9 +5966,11 @@ def _wait_target(a, sid, claude, caller, forklift) -> int:
             if claude:
                 with claude_hints():
                     code = oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
+            elif oc_backend.is_agy_handle(sid):
+                code = oc_agy.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
             else:
                 code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail)
-        if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
+        if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION) and not oc_backend.is_agy_handle(sid):
             quick_result(sid)
         return rang(sid, code, wait=rearm)
     finally:
@@ -5900,7 +6090,7 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only seat info prints its proxy lines before even native session resolution (default: live backoff, the one relay marker, an observer note; --relay: the exact relay list), then native status (an idle session's own running background shell named), the error its last turn ended on (the OpenCode adapter's one error reader, _turn_error: the idle marker's own included) and frozen first-NEW-call accounting; a live session gets the one wake line; corrected handles get an exact status reread and cc keeps its native owner.,
+#   comment=Explicit native ids keep their host owner and honest work/delivery report; existing OpenCode info retains its proxy-first status error and first-call accounting with a live-session doorbell line.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
@@ -5908,6 +6098,9 @@ def cmd_info(a) -> int:
     Print the independent proxy lines (oc_relay_marker.info_lines; `--relay` for the exact list) before even the
     native resolver's inventory can block.
     A corrected/prefix handle is reread under the resolver's canonical ID, never guessed from a stream."""
+    if oc_backend.is_agy_handle(a.sid):
+        oc_agy.info(a.sid, tail=a.tail)
+        return 0
     if oc_backend.is_claude_handle(a.sid):
         with claude_hints():
             oc_claude.info(a.sid, tail=a.tail)
@@ -6003,6 +6196,8 @@ def cmd_resume(a) -> int:
     Resuming an idle Kimi worker is new active work and goes through launch admission.
     """
     a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
+    if oc_backend.is_agy_handle(a.sid):
+        return oc_agy.deferred(a.sid, "resume/load")
     if oc_backend.is_claude_handle(a.sid):
         return cmd_resume_claude(a)
     if getattr(a, "model", None):
