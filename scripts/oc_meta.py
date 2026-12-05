@@ -185,12 +185,12 @@ def places(ids, *, meta=None) -> dict:
     if not wanted:
         return {}
     try:
-        from engine.meta import NOT_INDEXED
+        from engine.meta.views import coverage_state
         views = (meta or open_meta()).sessions(wanted)
     except Exception:  # noqa: BLE001 — Meta unreadable: these places are unknown, never guessed
         return {}
     return {sid: {"program": view.program, "conductor_n": view.conductor_n, "parent": view.started_by}
-            for sid, view in views.items() if (view.coverage or {}).get("index") != NOT_INDEXED}
+            for sid, view in views.items() if coverage_state((view.coverage or {}).get("index")) != "not_indexed"}
 
 
 def _gather(handles, meta, question: str) -> tuple[set, list]:
@@ -227,7 +227,7 @@ def _ask(handles, meta, question: str) -> tuple[set, list]:
 
 
 def _silent(view_or_coverage, backend: str | None = None) -> bool:
-    """A source the answer needed was silent: reads typed Meta ``coverage_states`` via ``engine.meta.views.any_silent``."""
+    """A source the answer needed was silent: reads typed Meta coverage via ``engine.meta.views.any_silent``."""
     from engine.meta.views import any_silent
     if backend is None:
         backend = getattr(view_or_coverage, "backend", None)
@@ -235,7 +235,8 @@ def _silent(view_or_coverage, backend: str | None = None) -> bool:
 
 
 def _cov(coverage: dict) -> str:
-    return " · ".join(f"{k} {v}" for k, v in (coverage or {}).items())
+    from engine.meta.views import format_coverage
+    return " · ".join(f"{k} {format_coverage(v)}" for k, v in (coverage or {}).items())
 
 
 def _at_least(coverage: dict, n: int) -> str:
@@ -723,27 +724,31 @@ def compare(meta, reader: str, handle: str) -> dict:
     over ``program(p, fresh=True)``: what the steer asks); UNKNOWN on either side reads ``UNKNOWN``."""
     if reader == "conductor":
         import oc_common
-        from engine.meta.rules import ConductorUnknown, acting_conductor
+        from engine.meta.rules import ConductorStatus, ConductorUnknown, acting_conductor
         try:
             old = asyncio.run(oc_common.current_conductor(handle, workflowy=_light_workflowy))
             old = tuple(old) if old else None
         except ConductorUnknown:
             old = "UNKNOWN"
-        found, why = acting_conductor(meta.program(handle, fresh=True))
-        new = (found["session"], found["number"]) if found else ("UNKNOWN" if why.startswith("UNKNOWN") else None)
+        reading = acting_conductor(meta.program(handle, fresh=True))
+        found, why = reading
+        new = ((found["session"], found["number"]) if found else
+               ("UNKNOWN" if reading.status == ConductorStatus.UNKNOWN else None))
     elif reader == "newest":
         # the newest-bound rule (before M1a, oc_launch's self-resume predecessor and oc_engage.conductor_of, both gone): the
         # highest-numbered registry row with a session, whatever its liveness, beside the Conductor Meta names now
         from engine.meta.feeds import WorkflowyRecords
-        from engine.meta.rules import acting_conductor
+        from engine.meta.rules import ConductorStatus, acting_conductor
         from oc_binding import row_binding, row_session_id
         records = WorkflowyRecords()
         root = records.root(handle) or {}
         bound = [r for r in records.registry(handle, root.get("note") or "") if row_binding(r)]
         top = max(bound, key=lambda r: int(r.get("number") or 0)) if bound else None
         old = (row_session_id(top), int(top.get("number") or 0)) if top else None
-        found, why = acting_conductor(meta.program(handle, fresh=True))
-        new = (found["session"], found["number"]) if found else (why if why.startswith("UNKNOWN") else None)
+        reading = acting_conductor(meta.program(handle, fresh=True))
+        found, why = reading
+        new = ((found["session"], found["number"]) if found else
+               (why if reading.status == ConductorStatus.UNKNOWN else None))
     elif reader == "ledger":
         # a usage-ledger session's program: the report's --program filter before M1a (program_root only) beside the
         # report's filter now (usage_db_report.program_sessions: rules.program_of_row, the one rule posture and the

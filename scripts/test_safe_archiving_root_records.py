@@ -16,7 +16,9 @@ from test_safe_archiving_sweep_v5 import (ROOT, Daemon, folder, frozen_by, gate_
 
 RESULT_RECORD = "```yaml\ngate_record: {artifact: Result}\n```\n"
 
-# The probe's shapes, verbatim in substance (Leg 1's HANDOFF.md, probe_root_bypass.py).
+# The probe's unfinished shapes (P1–P3 and a typed Decision above a later PARTIAL).
+# Title-word cases (P4 `continues`, P5 `DISPATCHED`, and `RUNNING` on a completed Decision) were retired under D2
+# ([ap:ITMXFU], [ap:F0LHJZ] Robustness): the sweep reads the page, never a status word in its title.
 BYPASSES = [
     pytest.param("[ap:PROBE1] ⚖️ RESULT · Leg 3",
                  "prompt\n\n## Result\n\n" + RESULT_RECORD + "\n## PARTIAL\nround 2 running\n",
@@ -37,17 +39,9 @@ BYPASSES = [
                  "```yaml\ngate_record: " + json.dumps({"artifact": "Consolidation", "kind": "PREFIX",
                                                        "status": "DRAFT"}) + "\n```\n",
                  id="P3-a-draft-prefix"),
-    pytest.param("[ap:PROBE1] ⚖️ RESULT · Leg 2 · continues", "prompt\n\n## Result\n\n" + RESULT_RECORD + "round 1\n",
-                 id="P4-a-continuing-leg-with-a-typed-result"),
-    pytest.param("[ap:PROBE1] ⚖️ DISPATCHED · RESULT · QUICK · Leg 5", "prompt\n\n## Result\n\n" + RESULT_RECORD,
-                 id="P5-a-dispatched-leg-with-a-typed-result"),
-    # The same boundary for the other S4 shapes (Unit S Leg 2's judgment, recorded in its Result): a typed Decision
-    # whose last real heading is a PARTIAL, and one titled RUNNING, are explicitly unfinished.
     pytest.param("[ap:PROBE1] ⚖️ DECISION · accept Leg 4",
                  gate_record(artifact="Decision", decision="ACCEPT Leg 4") + "\n## PARTIAL\nstill checking the receipt\n",
                  id="a-typed-decision-above-a-later-partial"),
-    pytest.param("[ap:PROBE1] ⚖️ DECISION · RUNNING · accept Leg 4", gate_record(artifact="Decision"),
-                 id="a-typed-decision-titled-running"),
 ]
 
 
@@ -59,8 +53,8 @@ def rule_of(title, note, where):
 @pytest.mark.parametrize("where", ["root", "filed"])
 @pytest.mark.parametrize("title, note", BYPASSES)
 def test_no_rule_takes_an_unfinished_page_through_s4_at_the_root_or_below_it(title, note, where):
-    """DECISION [ap:TZBKKU] item 1: a typed Result is S3's to judge and a Consolidation S1's; a template, a later
-    PARTIAL and an unfinished title keep a page unfinished. The same rule holds at the root and below it."""
+    """DECISION [ap:TZBKKU] item 1 (under D2): a typed Result is S3's to judge and a Consolidation S1's; an unfilled
+    template placeholder and a later PARTIAL keep a page unfinished from facts on the page itself, at the root and below it."""
     assert rule_of(title, note, where) is None
 
 
@@ -80,6 +74,12 @@ def test_a_draft_final_at_the_root_closes_no_scope():
     pytest.param("[ap:PROBE1] 🤝 HANDOFF · to Conductor 012", gate_record(artifact="Handoff"), "S4", id="typed-handoff"),
     pytest.param("[ap:PROBE1] ⚖️ RESULT · Leg 6 · done", "prompt\n\n## Result\n\n" + RESULT_RECORD + "Done.\n", "S3",
                  id="a-real-result-is-s3"),
+    pytest.param("[ap:PROBE1] ⚖️ RESULT · Leg 2 · continues", "prompt\n\n## Result\n\n" + RESULT_RECORD + "round 1\n", "S3",
+                 id="d2-continuing-title-with-real-result-is-s3"),
+    pytest.param("[ap:PROBE1] ⚖️ DISPATCHED · RESULT · QUICK · Leg 5", "prompt\n\n## Result\n\n" + RESULT_RECORD, "S3",
+                 id="d2-dispatched-title-with-real-result-is-s3"),
+    pytest.param("[ap:PROBE1] ⚖️ DECISION · RUNNING · accept Leg 4", gate_record(artifact="Decision"), "S4",
+                 id="d2-running-title-with-completed-decision-is-s4"),
     pytest.param("[ap:PROBE1] Conductor report", "```yaml\nconductor_report: {version: 1}\n```\n", "S2",
                  id="a-conductor-report-block"),
 ])
@@ -90,10 +90,10 @@ def test_valid_completed_root_records_keep_their_rules(title, note, rule):
 
 
 def test_apply_at_the_root_freezes_the_completed_decision_and_none_of_the_unfinished_pages(monkeypatch):
-    """--apply over P1 to P5 beside a completed root DECISION, three complete work days after the last write: only
-    the DECISION freezes (basis sweep_S4)."""
+    """--apply over unfinished root records beside a completed root DECISION, three complete work days after the last
+    write: only the DECISION freezes (basis sweep_S4)."""
     rows = [program_root(), page("done", "[ap:DONE01] ⚖️ DECISION · accept Leg 4", ROOT, gate_record(artifact="Decision"))]
-    for n, probe in enumerate(BYPASSES[:7]):
+    for n, probe in enumerate(BYPASSES):
         title, note = probe.values
         rows.append(page(f"p{n}", title.replace("[ap:PROBE1]", f"[ap:PROBE{n}]"), ROOT, note))
     daemon = Daemon()
@@ -116,6 +116,8 @@ EXPLICITLY_UNFINISHED = [
     pytest.param(gate_record(artifact="Handoff", status="PARTIAL"), id="a-typed-handoff-marked-partial"),
     pytest.param(gate_record(artifact="Decision", status="DRAFT", decision="ACCEPT Leg 4"),
                  id="a-typed-decision-whose-own-status-is-draft"),
+    pytest.param("```yaml\ngate_record:\n  artifact: Decision\n  decision: ‹ACCEPT or REVISE›\n```\n",
+                 id="a-typed-decision-carrying-the-instruction-placeholder"),
     pytest.param(gate_record(artifact="Verdict", verdict="GO", status="DRAFT"), id="a-settled-value-in-a-draft-verdict"),
 ]
 

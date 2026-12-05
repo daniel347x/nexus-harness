@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from engine.door import Door, Native
+from engine.meta.views import coverage_entry
 from engine.store import Store
 from engine.switchboard import Switchboard, SwitchboardError, actions, checks, commitments, digest, mirror
 from engine.switchboard import rules as R
@@ -32,7 +33,9 @@ class Meta:
         return NS(handle=handle, conductor={"session": self.conductor, "number": 2} if self.conductor else None,
                   tenures=({"number": 1, "session": "cc-old", "state": None},
                            {"number": 2, "session": COND, "state": None}),
-                  running=(NS(socket=S, line="build", leg=1),), coverage={"claude": "silent" if self.silent else "ok"},
+                  running=(NS(socket=S, line="build", leg=1),),
+                  coverage={"claude": coverage_entry("silent", why="host unreachable") if self.silent
+                            else coverage_entry("ok")},
                   records={"quick": None, "card": None, "why": []})
 
     def socket(self, handle):
@@ -173,6 +176,58 @@ def test_each_check_passes_and_fails():
     assert not checks.CHECKS["within_cap"](c).ok
     failed, check = checks.run(["ended_normally", "report_landed"], c)
     assert failed == "report_landed" and not check.ok
+
+
+def test_no_live_conductor_scopes_outage_by_backend_and_keeps_five_shared_cases():
+    """Shared coverage contract with KAGHVA [ap:XX1K83]:
+    1. Claude-only nobody-home decision is NOT held by an Antigravity-only outage.
+    2. Antigravity Conductor stays unknown when antigravity is silent or not_offered.
+    4. not_offered stays non-blocking for non-Antigravity decisions.
+    5. Whole-host outage (claude + antigravity silent) keeps holding.
+    """
+    ok = coverage_entry("ok")
+    agy_silent = coverage_entry("silent", since=T0, why="antigravity down")
+    claude_silent = coverage_entry("silent", since=T0, why="claude host down")
+    agy_not_offered = coverage_entry("not_offered", why="host predates antigravity_feed")
+
+    class ScopedMeta:
+        def __init__(self, tenures, coverage):
+            self.tenures = tenures
+            self.coverage = coverage
+
+        def program(self, handle, fresh=False):
+            return NS(handle=handle, conductor=None, tenures=self.tenures, running=(), coverage=self.coverage,
+                      records={"quick": None, "card": None, "why": []})
+
+    store = Store.memory()
+    Switchboard(store, Seats(), Meta()).status()
+    cc_tenures = ({"number": 2, "session": COND, "state": "ended", "live": False},)
+    agy_sid = "agy-11111111-2222-4333-8444-555555555555"
+    agy_tenures_unk = ({"number": 2, "session": agy_sid, "state": "UNKNOWN", "live": None},)
+    agy_tenures_dead = ({"number": 2, "session": agy_sid, "state": "ended", "live": False},)
+
+    # 1. Claude-only decision not held by Antigravity-only outage (even when linked reflects silent antigravity).
+    m1 = ScopedMeta(cc_tenures, {"claude": ok, "opencode": ok, "antigravity": agy_silent,
+                                 "workflowy": ok, "linked": agy_silent})
+    assert checks.CHECKS["no_live_conductor"](ctx(store, m1)).ok
+
+    # 2. Antigravity-dependent decision stays unknown when antigravity is silent or not_offered.
+    m2a = ScopedMeta(agy_tenures_unk, {"claude": ok, "opencode": ok, "antigravity": agy_silent, "workflowy": ok})
+    m2b = ScopedMeta(agy_tenures_unk, {"claude": ok, "opencode": ok, "antigravity": agy_not_offered, "workflowy": ok})
+    assert not checks.CHECKS["no_live_conductor"](ctx(store, m2a)).ok
+    assert not checks.CHECKS["no_live_conductor"](ctx(store, m2b)).ok
+    # When antigravity IS ok and the agy- Conductor is dead, nobody-home passes.
+    m2c = ScopedMeta(agy_tenures_dead, {"claude": ok, "opencode": ok, "antigravity": ok, "workflowy": ok})
+    assert checks.CHECKS["no_live_conductor"](ctx(store, m2c)).ok
+
+    # 4. not_offered stays non-blocking for Claude-only decisions.
+    m4 = ScopedMeta(cc_tenures, {"claude": ok, "opencode": ok, "antigravity": agy_not_offered, "workflowy": ok})
+    assert checks.CHECKS["no_live_conductor"](ctx(store, m4)).ok
+
+    # 5. Whole-host outage holds both Claude and Antigravity decisions.
+    whole = {"claude": claude_silent, "opencode": ok, "antigravity": agy_silent, "workflowy": ok}
+    assert not checks.CHECKS["no_live_conductor"](ctx(store, ScopedMeta(cc_tenures, whole))).ok
+    assert not checks.CHECKS["no_live_conductor"](ctx(store, ScopedMeta(agy_tenures_unk, whole))).ok
 
 
 def test_a_steer_that_is_not_a_managers_word_suspends_nothing():

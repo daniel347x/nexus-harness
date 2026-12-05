@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 
-from engine.meta import FRESH_NOTES, LEG_NOTES_PER_PASS, UNNOTED, Meta, _claude_row, index
+from engine.meta import (FRESH_NOTES, LEG_NOTES_PER_PASS, UNNOTED, Meta, _claude_row, coverage_state, format_coverage,
+                         index)
 from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.store import FILE_NAME, Store
 from test_engine_meta import card
@@ -138,15 +139,18 @@ def test_the_upgrade_reads_the_earlier_rows_from_their_notes_and_the_landed_legs
     meta = Meta(Store.open(path), None, feeds=feeds(recs, cards=[worker_card()]), clock=lambda: T0,
                 library=tmp_path / "library")
     before = meta.program(PROG)
-    assert running(before) == [STOP, DONE, LIVE] and before.coverage["workflowy"] == "ok"
-    assert before.coverage["legs"] == (f"3 open leg(s) {UNNOTED}, listed on their titles alone and possibly landed: "
-                                       f"{STOP}, {DONE}, {LIVE}")
-    assert meta.socket(STOP).coverage["legs"].startswith(f"this open leg is {UNNOTED}")
+    assert running(before) == [STOP, DONE, LIVE] and before.coverage["workflowy"] == {"state": "ok", "since": None}
+    assert coverage_state(before.coverage["legs"]) == "unnoted"
+    assert format_coverage(before.coverage["legs"]) == (
+        f"3 open leg(s) {UNNOTED}, listed on their titles alone and possibly landed: {STOP}, {DONE}, {LIVE}")
+    assert coverage_state(meta.socket(STOP).coverage["legs"]) == "unnoted"
+    assert format_coverage(meta.socket(STOP).coverage["legs"]).startswith(f"this open leg is {UNNOTED}")
 
     report = meta.step(T0)
     assert report["errors"] == [] and "legs: 3 open leg(s) read from their socket's note, 2 had landed" in report["did"]
     view = meta.program(PROG)
-    assert running(view) == [LIVE] and "legs" not in view.coverage and view.coverage["workflowy"] == "ok"
+    assert running(view) == [LIVE] and "legs" not in view.coverage and view.coverage["workflowy"] == {
+        "state": "ok", "since": None}
     assert statuses(view) == {STOP: "done", DONE: "done", LIVE: "running"}
     for socket, marker, human in ((STOP, "44:## Result", "[ap:L8T9G2]"), (DONE, "82:## Result", "[ap:LUL722]")):
         sock = meta.socket(socket)
@@ -179,8 +183,9 @@ def test_the_rebuild_indexes_from_titles_then_reads_each_open_leg_from_its_note(
     assert meta.step(T0)["errors"] == []                                     # the cold start: the program first seen
     view = meta.program(PROG)
     assert set(running(view)) == {LIVE, STOP, DONE}                          # title status words are not trusted
-    assert view.coverage["legs"].startswith(f"3 open leg(s) {UNNOTED}, ")
-    assert all(s in view.coverage["legs"] for s in (STOP, DONE, LIVE))
+    assert coverage_state(view.coverage["legs"]) == "unnoted"
+    assert format_coverage(view.coverage["legs"]).startswith(f"3 open leg(s) {UNNOTED}, ")
+    assert all(s in format_coverage(view.coverage["legs"]) for s in (STOP, DONE, LIVE))
     assert [e.kind for e in meta.changes().events if e.kind == "leg.changed"] == []
     assert meta.step(T0 + 5)["errors"] == []
     view = meta.program(PROG)
@@ -238,8 +243,9 @@ def test_a_fresh_read_past_its_note_budget_names_the_open_legs_it_left_unread(tm
                 library=tmp_path / "library").program(PROG, fresh=True)
     assert asked == sockets[::-1][:FRESH_NOTES]                              # newest first
     assert running(view) == sockets[:2]
-    assert view.coverage["legs"] == (f"2 open leg(s) {UNNOTED}, listed on their titles alone and possibly landed: "
-                                     f"{sockets[0]}, {sockets[1]}")
+    assert coverage_state(view.coverage["legs"]) == "unnoted"
+    assert format_coverage(view.coverage["legs"]) == (
+        f"2 open leg(s) {UNNOTED}, listed on their titles alone and possibly landed: {sockets[0]}, {sockets[1]}")
 
 
 def test_the_upgrade_reads_a_few_legs_a_pass_newest_first_and_asks_once_for_a_socket_no_record_returns(tmp_path):
@@ -275,7 +281,8 @@ def test_the_upgrade_reads_a_few_legs_a_pass_newest_first_and_asks_once_for_a_so
         passes.append(list(asked))
     assert passes == [sockets[6:3:-1], sockets[3:0:-1], sockets[:1], []]
     assert LEG_NOTES_PER_PASS == 3 and running(meta.program(PROG)) == [gone]
-    assert meta.program(PROG).coverage["legs"].endswith(f"possibly landed: {gone}")
+    assert coverage_state(meta.program(PROG).coverage["legs"]) == "unnoted"
+    assert format_coverage(meta.program(PROG).coverage["legs"]).endswith(f"possibly landed: {gone}")
     asked.clear()
     restarted = Meta(meta.store, None, feeds=meta.feeds, clock=lambda: T0, library=tmp_path / "library")
     restarted.step(T0 + 30)

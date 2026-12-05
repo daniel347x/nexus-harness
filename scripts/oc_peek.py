@@ -331,14 +331,15 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
     # History holds; UNKNOWN (a newer row's backend cannot be read): refused, never an older row.
     import oc_meta
     from engine.meta import NoSuchProgram
-    from engine.meta.rules import acting_conductor
+    from engine.meta.rules import ConductorStatus, acting_conductor
     by_id = sessions_by_id(sessions)
     try:
         view = await oc_meta.program_now(args.program)
     except NoSuchProgram as error:
         raise SystemExit(f"{args.program}: {error} — use --sid") from None
-    current, why = acting_conductor(view)
-    if current is None and why.startswith("UNKNOWN"):
+    reading = acting_conductor(view)
+    current, why = reading
+    if current is None and reading.status == ConductorStatus.UNKNOWN:
         raise SystemExit(f"{args.program}: {why} — use --sid")
     historical = []
     if not current or current["session"] not in by_id or args.worker:

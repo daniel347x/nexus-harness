@@ -1140,3 +1140,25 @@ def test_u03_a_daily_seal_of_a_root_without_a_block_never_asks_program_core(env,
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
     assert asyncio.run(_daily(env)) == 0
     assert index() is not None and env.wf.writes
+
+
+def test_quiet_verdict_treats_not_offered_non_blocking_and_antigravity_silent_as_blocker():
+    from types import SimpleNamespace
+    from engine.meta.views import coverage_entry
+
+    ok = coverage_entry('ok', fresh=True)
+    view_not_offered = SimpleNamespace(coverage={
+        'claude': ok, 'opencode': ok, 'workflowy': ok,
+        'antigravity': coverage_entry('not_offered', why='host predates antigravity_feed'),
+        'linked': coverage_entry('ok'),
+    })
+    clear, _notes, blockers = oc_seal.quiet_verdict([], view_not_offered, {})
+    assert clear is True and blockers == []
+
+    view_agy_silent = SimpleNamespace(coverage={
+        'claude': ok, 'opencode': ok, 'workflowy': ok,
+        'antigravity': coverage_entry('silent', why='SeatError'),
+        'linked': coverage_entry('ok'),
+    })
+    clear2, _notes2, blockers2 = oc_seal.quiet_verdict([], view_agy_silent, {})
+    assert clear2 is False and any('Antigravity (native seats)' in b for b in blockers2)

@@ -34,7 +34,7 @@ from __future__ import annotations
 import re
 import time
 
-from ..meta.rules import acting_conductor, conductor_now
+from ..meta.rules import ConductorStatus, acting_conductor, conductor_now
 from ..store import Store
 from . import actions, checks, commitments, digest, return_actions, watches
 from conductor_return_rules import ReturnRuleError, extract_outcome, match_rule, parse_then, compile_then_start
@@ -863,7 +863,8 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
     except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
         return _hold(sb, watch_id, "unknown", f"its registry could not be read ({type(error).__name__})",
                      now=now, owner_row=owner_row)
-    current, why = acting_conductor(view)
+    reading = acting_conductor(view)
+    current, why = reading
     if current:
         prepared = _prepare_notice(sb, owner_row, watch_id, current["session"], program, text,
                                    event=event, rule=rule) if fresh else None
@@ -889,7 +890,7 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
         return {"held": "unknown", "wake": got or saved,
                 "why": f"its wake is {state or 'unproved'} with no accepted receipt: "
                        f"{json.dumps((got or saved).get('evidence') or {})}"}
-    if why.startswith("UNKNOWN"):
+    if reading.status == ConductorStatus.UNKNOWN:
         return _hold(sb, watch_id, "unknown", why, now=now, owner_row=owner_row)
     if owner_row is None:
         digest.add(sb.store, program, text, held=True, now=now)

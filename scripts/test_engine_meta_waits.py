@@ -606,26 +606,26 @@ STATUS_TABLE = (
 )
 TABLE_STATUSES = ("sealed", "paused", "running", "halted", "done", "UNKNOWN")
 TABLE_CONDUCTORS = (None, {"state": "busy"}, {"state": "waiting"}, {"state": "idle"}, {"state": "UNKNOWN"})
-TABLE_WHYS = ("", "UNKNOWN: its backend cannot be read", "nobody home: its session is not live")
+TABLE_CONDUCTOR_STATUSES = (rules.ConductorStatus.NO_ROW, rules.ConductorStatus.UNKNOWN, rules.ConductorStatus.NOT_LIVE)
 ACTIVITY_CODE = {"s": "sealed", "w": "working", "a": "waiting", "r": "resting", "n": "no live Conductor",
                  "u": "UNKNOWN"}
-# one line per status; each line's 30 codes run over (conductor, why, busy)
+# one line per status; each line's 30 codes run over (conductor, conductor_status, busy)
 ACTIVITY_TABLE = "ssssssssssssssssssssssssssssss" + "nwuwnwwwwwwwawawawrwrwrwuwuwuw" * 5
 
 
 def test_program_status_is_untouched_by_u04():
     """Preserved (§9, §10.2, invariant 3): program_status over every combination of lifecycle, open work, card
     verdict, quick_state and pause (None, unknown, in force, ended: U03's axis), and program_activity over status,
-    Conductor, why and busy, answer exactly the table committed from the merge-base; result_now and card_verdict
-    likewise over the table's cards."""
+    Conductor, conductor_status and busy, answer exactly the table committed from the merge-base; result_now and
+    card_verdict likewise over the table's cards."""
     status_cases = itertools.product(TABLE_LIFECYCLES, (False, True), TABLE_CARDS, TABLE_QUICK, TABLE_PAUSES)
     assert len(STATUS_TABLE) == 4 * 2 * 6 * 7 * 4
     for (life, work, card_, q, pause), code in zip(status_cases, STATUS_TABLE, strict=True):
         got = rules.program_status(life, open_work=work, card=card_, quick_state=q, pause=pause)
         assert got == STATUS_CODE[code], (life, work, card_, q, pause)
-    activity_cases = itertools.product(TABLE_STATUSES, TABLE_CONDUCTORS, TABLE_WHYS, (False, True))
-    for (status, conductor, why, busy), code in zip(activity_cases, ACTIVITY_TABLE, strict=True):
-        assert rules.program_activity(status, conductor, why, busy=busy) == ACTIVITY_CODE[code]
+    activity_cases = itertools.product(TABLE_STATUSES, TABLE_CONDUCTORS, TABLE_CONDUCTOR_STATUSES, (False, True))
+    for (status, conductor, conductor_status, busy), code in zip(activity_cases, ACTIVITY_TABLE, strict=True):
+        assert rules.program_activity(status, conductor, conductor_status, busy=busy) == ACTIVITY_CODE[code]
     assert [rules.result_now(c) for c in TABLE_CARDS] == [None, "done", "halted", "running", None, None]
     assert [rules.card_verdict(c) for c in TABLE_CARDS] == [None, "done", "halted", None, None, None]
 

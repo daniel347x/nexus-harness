@@ -256,7 +256,8 @@ class Program:
         self.sealed_at = 0                          # ms: the seal index line's sealed_at (0 = unknown)
         self.persisted = False                      # root carries #oc-persist: never pruned
         self.conductor: dict | None = None          # Meta's Conductor now {session, number, state}, else None
-        self.no_conductor = ""                      # why Meta names none (rules.acting_conductor; "UNKNOWN: …")
+        self.conductor_status = None                # typed rules.ConductorStatus when conductor is None
+        self.no_conductor = ""                      # why Meta names none (rules.acting_conductor)
         self.unread: tuple = ()                     # backends whose members Meta listed only in part (views.unread)
         self.conductors: dict[int, Node] = {}       # number -> conductor node
         self.orphans: list[Node] = []               # seats/warms whose conductor is unknown
@@ -325,7 +326,7 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
     only_programs: limit the view to these programs (AP-IDs or bare cores); each one named is shown even with no
     sessions on the server, and the Unattributed group is dropped (--program, repeatable / comma-separated)."""
     from engine.meta import unread
-    from engine.meta.rules import acting_conductor, program_handle
+    from engine.meta.rules import ConductorStatus, acting_conductor, program_handle
     wants = list(dict.fromkeys(h for h in (program_handle(x) for x in (only_programs or [])) if h))
     sessions = [dict(s) for s in sessions]   # cost corrections never mutate a caller's server snapshot
     by_id = {s["id"]: s for s in sessions}
@@ -334,9 +335,14 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
     for handle, (view, why) in views.items():
         p = programs[handle] = Program(handle[4:-1])
         if view is None:                          # unreadable (said), or no source has it (a --program name only)
-            p.unread, p.no_conductor = (("claude", "opencode"), f"UNKNOWN: {why}") if why else ((), "no such program")
+            p.unread, p.no_conductor = (("claude", "opencode", "antigravity"), f"UNKNOWN: {why}") if why else ((), "no such program")
+            if why:
+                p.conductor_status = ConductorStatus.UNKNOWN
             continue
-        p.conductor, p.no_conductor = view.conductor, "" if view.conductor else acting_conductor(view)[1]
+        reading = acting_conductor(view)
+        p.conductor = view.conductor
+        p.conductor_status = reading.status
+        p.no_conductor = "" if view.conductor else reading.why
         p.unread = unread(view.coverage)
         lay_out(p, [by_id[m] for m in view.members if m in by_id], view.tenures, by_id)
 
@@ -658,12 +664,13 @@ def session_note(s: dict) -> str:
 def current(p: Program, short: bool = False) -> str:
     """Meta's Conductor now as the snapshot shows it: `current -NNN`; else why there is none (no registry row bound,
     the newest bound row's session not live, or UNKNOWN while its backend cannot be read: never an older row)."""
+    from engine.meta.rules import ConductorStatus
     if p.conductor:
         n = f"-{int(p.conductor.get('number') or 0):03d}"
         return n if short else f"current {n}"
-    if p.no_conductor.startswith("UNKNOWN"):
+    if p.conductor_status == ConductorStatus.UNKNOWN:
         return "UNKNOWN" if short else "current UNKNOWN"
-    if p.no_conductor.startswith("no registry"):
+    if p.conductor_status == ConductorStatus.NO_ROW:
         return "—" if short else "no registry"
     return "none live" if short else "no current Conductor"
 
@@ -1138,10 +1145,15 @@ def busy_count(states: dict[str, str]) -> str:
 
 def coverage_note(coverage: dict) -> str:
     """Meta's coverage when a source is degraded or incomplete (the snapshot then says what its answers rest on),
-    else ''. A feed that is not offered (e.g. antigravity on a host or Meta without it) never warns; a real outage
-    (silent), staleness or incomplete backfill still does."""
-    off = {k: v for k, v in (coverage or {}).items()
-           if str(v) != "ok" and not str(v).startswith("not offered")}
+    else ''. A feed with typed state ``not_offered`` (e.g. antigravity on a host or Meta without it) never warns; a
+    real outage (``silent``), staleness or incomplete backfill still does."""
+    from engine.meta.views import coverage_state, format_coverage, is_incomplete, is_not_offered
+    off = {
+        k: format_coverage(v)
+        for k, v in (coverage or {}).items()
+        if not is_not_offered(v)
+        and not (coverage_state(v) == "ok" and not is_incomplete(v) and not (isinstance(v, dict) and v.get("fresh")))
+    }
     return "⚠️ Meta: " + " · ".join(f"{k} {v}" for k, v in off.items()) if off else ""
 
 
@@ -1629,8 +1641,10 @@ def read_programs(sessions: list[dict], only_programs: list[str] | None, meta) -
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"❌ Meta could not be read ({type(e).__name__}: {str(e)[:200]}): nothing shown, deleted or "
                          "written")
-    if str((coverage or {}).get("index", "")).startswith("absent"):
-        raise SystemExit(f"❌ Meta's index is absent ({coverage['index']}): which program each session belongs to "
+    from engine.meta.views import coverage_state, format_coverage
+    idx = (coverage or {}).get("index")
+    if coverage_state(idx) == "absent":
+        raise SystemExit(f"❌ Meta's index is absent ({format_coverage(idx)}): which program each session belongs to "
                          "cannot be read, so nothing is shown, deleted or written")
     progs.sort(key=lambda p: (-p.busy(states), -p.last()))
     return progs, rest, states, coverage

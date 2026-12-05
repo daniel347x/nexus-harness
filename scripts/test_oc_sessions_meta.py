@@ -113,29 +113,32 @@ def test_a_named_program_is_shown_alone_with_no_unattributed_group(snapshot):
 
 
 def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent(snapshot):
-    """D2.1 regression: 'not offered' never warns in coverage_note; a real antigravity outage ('silent') still must."""
+    """D2.1 regression: typed 'not_offered' never warns in coverage_note; a real antigravity outage ('silent') still must."""
     from engine.meta import feeds as F
+    from engine.meta.views import coverage_entry, coverage_state, format_coverage, is_not_offered, is_silent
 
-    # Pure coverage_note checks across all 'not offered' reasons vs real outages
-    for reason in (
-        "not offered",
-        "not offered: no Antigravity adapter on this Meta",
-        "not offered: host predates antigravity_feed",
-        "not offered: this store's keeper predates the antigravity feed",
+    ok = coverage_entry("ok")
+    # Pure coverage_note checks across all 'not_offered' reasons vs real outages
+    for why in (
+        None,
+        "no Antigravity adapter on this Meta",
+        "host predates antigravity_feed",
+        "this store's keeper predates the antigravity feed",
     ):
-        assert S.coverage_note({"claude": "ok", "opencode": "ok", "antigravity": reason, "workflowy": "ok"}) == ""
+        assert S.coverage_note({"claude": ok, "opencode": ok,
+                                "antigravity": coverage_entry("not_offered", why=why), "workflowy": ok}) == ""
 
-    silent = "silent since 2026-12-05 22:00 UTC: ConnectionError: host down"
+    silent = coverage_entry("silent", since=T0, why="ConnectionError: host down")
     assert S.coverage_note(
-        {"claude": "ok", "opencode": "ok", "antigravity": silent, "workflowy": "ok"}
-    ) == f"⚠️ Meta: antigravity {silent}"
+        {"claude": ok, "opencode": ok, "antigravity": silent, "workflowy": ok}
+    ) == f"⚠️ Meta: antigravity {format_coverage(silent)}"
 
     # Real Meta + HostAntigravity + MemoryAntigravity end-to-end: predating host → no warning; host down → warns
     meta_old = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
     meta_old.feeds["antigravity"] = F.HostAntigravity(F.MemoryAntigravity(feed=False))
     meta_old.step(T0 + 5)
     _, _, _, cov_old = snapshot(meta_old)
-    assert cov_old["antigravity"].startswith("not offered:")
+    assert is_not_offered(cov_old["antigravity"]) and format_coverage(cov_old["antigravity"]).startswith("not offered:")
     assert S.coverage_note(cov_old) == ""
 
     meta_down = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
@@ -143,10 +146,10 @@ def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent
     meta_down.feeds["antigravity"] = F.HostAntigravity(host)
     meta_down.step(T0 + 5)
     _, _, _, cov_ok = snapshot(meta_down)
-    assert cov_ok["antigravity"] == "ok" and S.coverage_note(cov_ok) == ""
+    assert coverage_state(cov_ok["antigravity"]) == "ok" and S.coverage_note(cov_ok) == ""
 
     host.down = True
     meta_down.step(T0 + 10)
     _, _, _, cov_down = snapshot(meta_down)
-    assert cov_down["antigravity"].startswith("silent since ")
+    assert is_silent(cov_down["antigravity"]) and format_coverage(cov_down["antigravity"]).startswith("silent since ")
     assert S.coverage_note(cov_down).startswith("⚠️ Meta: antigravity silent since ")

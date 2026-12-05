@@ -19,6 +19,7 @@ import pytest
 from engine.door import Door
 from engine.store import Store
 from engine.meta.rules import conductor_now
+from engine.meta.views import coverage_entry
 import json
 
 from engine.switchboard import Switchboard, actions, commitments, digest, watches
@@ -879,7 +880,7 @@ def address_meta(tenures, *, sealed=None, coverage=None):
     class Meta:
         def __init__(self):
             self.tenures, self.sealed = tenures, sealed
-            self.coverage = coverage or {"claude": "ok", "opencode": "ok"}
+            self.coverage = coverage or {"claude": coverage_entry("ok"), "opencode": coverage_entry("ok")}
             self.fresh_reads = 0
 
         def program(self, handle, fresh=False):

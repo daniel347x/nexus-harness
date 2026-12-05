@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 import hashlib
 import html
 import json
@@ -51,6 +52,7 @@ import math
 import re
 
 from oc_binding import row_binding, row_session_id
+from .views import format_coverage, is_silent
 
 MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
 _DISPLAY_CONDUCTOR_PREFIX = re.compile(r"^\s*\[ap:[A-Z0-9]+\]-\d{3}\b(?!\s*▸)", re.I)
@@ -652,6 +654,36 @@ def agy_session(card: dict) -> dict:
             "metadata": {k: v for k, v in md.items() if v not in (None, "")}}
 
 
+class ConductorStatus(str, Enum):
+    """Typed status for the one current-Conductor rule (``conductor_now`` / ``acting_conductor``)."""
+    LIVE = "live"
+    SEALED = "sealed"
+    NO_ROW = "no_row"
+    NOT_LIVE = "not_live"
+    UNKNOWN = "unknown"
+
+
+class ConductorReading(tuple):
+    """``(tenure or None, why)`` carrying typed ``.status`` (``ConductorStatus``).
+
+    Unpacks as ``(tenure, why)`` for display callers while every decision branches on ``.status``, never on a
+    prefixed sentence.
+    """
+
+    def __new__(cls, tenure: dict | None, why: str, status: ConductorStatus):
+        obj = super().__new__(cls, (tenure, why))
+        obj.status = status
+        return obj
+
+    @property
+    def tenure(self) -> dict | None:
+        return self[0]
+
+    @property
+    def why(self) -> str:
+        return self[1]
+
+
 class ConductorUnknown(LookupError):
     """``current_conductor``: the newest bound row's backend cannot be read, so the answer is UNKNOWN."""
 
@@ -660,28 +692,29 @@ class ConductorUnknown(LookupError):
 #   id=engine-meta@conductor_now,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The one current-Conductor rule (spec VXED27 §4, R9 as amended by S0QDQS): a sealed program has none (its lifecycle's sealed, R8: it takes nothing); otherwise its newest registry row bound to a session (a row with no session holds no seat), if its backend reports that session live; not live → none, never an older row; its backend cannot say (live → None) → UNKNOWN. A row's closed state does not enter it, so a Conductor stopped at a HALT and a finished program's last Conductor stay reachable by the root while their sessions live; a hand-over binds the successor's newer row, so a predecessor is never chosen again. Meta's answer (program().conductor), acting_conductor and current_conductor all decide through it. → (tenure or None, why).,
+#   comment=The one current-Conductor rule (spec VXED27 §4, R9 as amended by S0QDQS): a sealed program has none (ConductorStatus.SEALED); otherwise its newest registry row bound to a session (none -> NO_ROW), if its backend reports that session live (LIVE); not live -> NOT_LIVE, never an older row; its backend cannot say (live -> None) -> UNKNOWN. Returns a ConductorReading (2-tuple of (tenure or None, why) with typed .status) so callers decide from the enum instead of string prefixes.,
 # ]
-def conductor_now(tenures, live=None, *, sealed=None) -> tuple[dict | None, str]:
-    """→ (the tenure ``{number, session, state, …}`` of the Conductor now, "") or (None, why); ``why`` starts
-    ``UNKNOWN:`` when the newest bound row's backend cannot be read. ``live(session) → True | False | None`` (None: its
-    backend cannot say); without it each tenure's own ``live`` is read (Meta's views carry it). ``sealed``: the
-    program's lifecycle (``lifecycle()['sealed']``, completed or stopped): a sealed program has none."""
+def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
+    """→ ``ConductorReading(tenure or None, why, status)`` (unpacks as ``(tenure, why)``; ``.status`` is a
+    ``ConductorStatus``: ``LIVE`` · ``SEALED`` · ``NO_ROW`` · ``NOT_LIVE`` · ``UNKNOWN``). ``live(session) →
+    True | False | None`` (None: its backend cannot say); without it each tenure's own ``live`` is read (Meta's views
+    carry it). ``sealed``: the program's lifecycle (``lifecycle()['sealed']``, completed or stopped)."""
     if sealed:
-        return None, f"the program is sealed ({sealed}): a sealed program takes nothing"
+        return ConductorReading(None, f"the program is sealed ({sealed}): a sealed program takes nothing",
+                                ConductorStatus.SEALED)
     rows = sorted((t for t in tenures or () if isinstance(t, dict) and t.get("session")),
                   key=lambda t: int(t.get("number") or 0), reverse=True)
     if not rows:
-        return None, "no registry row is bound to a session"
+        return ConductorReading(None, "no registry row is bound to a session", ConductorStatus.NO_ROW)
     newest = rows[0]
     said = live(newest["session"]) if live is not None else newest.get("live")
     row = f"row -{int(newest.get('number') or 0):03d} ({newest['session']})"
     if said is None:
-        return None, (f"UNKNOWN: {row}, the newest bound, is on the {backend_of(newest['session'])} backend, "
-                      "which cannot be read now")
+        return ConductorReading(None, (f"UNKNOWN: {row}, the newest bound, is on the {backend_of(newest['session'])} "
+                                       "backend, which cannot be read now"), ConductorStatus.UNKNOWN)
     if said:
-        return newest, ""
-    return None, f"the newest bound {row} has no live session"
+        return ConductorReading(newest, "", ConductorStatus.LIVE)
+    return ConductorReading(None, f"the newest bound {row} has no live session", ConductorStatus.NOT_LIVE)
 
 
 async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
@@ -708,11 +741,11 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
             return claude(session)
         return None if on_server is None else session in on_server
     sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]), seal_pointer(note))["sealed"]
-    found, why = conductor_now(tenures(oc_common.registry_rows(note)), live, sealed=sealed)
-    if found:
-        return str(found["session"]), int(found.get("number") or 0)
-    if why.startswith("UNKNOWN"):
-        raise ConductorUnknown(f"{program}: {why}")
+    reading = conductor_now(tenures(oc_common.registry_rows(note)), live, sealed=sealed)
+    if reading.tenure:
+        return str(reading.tenure["session"]), int(reading.tenure.get("number") or 0)
+    if reading.status == ConductorStatus.UNKNOWN:
+        raise ConductorUnknown(f"{program}: {reading.why}")
     return None
 
 
@@ -720,21 +753,23 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
 #   id=engine-meta@acting_conductor,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), with the rule's why when there is none (UNKNOWN while the newest bound row's backend cannot be read, or while the registry itself could not be read: no tenures and its records silent in the view's coverage; nobody home: the newest bound row's session is not live). → (conductor or None, why).,
+#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), returning a ConductorReading with typed ConductorStatus (LIVE, UNKNOWN when the newest bound row's backend or Workflowy records coverage is silent, SEALED, NO_ROW, or NOT_LIVE). → ConductorReading(conductor or None, why, status).,
 # ]
-def acting_conductor(view) -> tuple[dict | None, str]:
-    """→ (``{session, number, state}``, "") when the view names a Conductor; else (None, why) from ``conductor_now``
-    over the same tenures: no row bound, the newest bound row not live, or UNKNOWN (its backend cannot be read). A view
-    with no tenures whose records (Workflowy) read silent never read its registry: UNKNOWN, never "no row is bound"."""
+def acting_conductor(view) -> ConductorReading:
+    """→ ``ConductorReading({session, number, state}, "", ConductorStatus.LIVE)`` when the view names a Conductor;
+    else ``ConductorReading(None, why, status)`` from ``conductor_now`` over the same tenures (``NO_ROW``,
+    ``NOT_LIVE``, ``SEALED``, or ``UNKNOWN``). A view with no tenures whose records (Workflowy) coverage reads silent
+    never read its registry: ``ConductorStatus.UNKNOWN``, never ``NO_ROW``."""
     current = getattr(view, "conductor", None)
     if current:
-        return dict(current), ""
+        return ConductorReading(dict(current), "", ConductorStatus.LIVE)
     tenures = getattr(view, "tenures", None) or ()
     sealed = (getattr(view, "lifecycle", None) or {}).get("sealed")
-    records = str((getattr(view, "coverage", None) or {}).get("workflowy") or "")
-    if not tenures and records.startswith("silent") and not sealed:
-        return None, f"UNKNOWN: its registry could not be read (Workflowy {records})"
-    return None, conductor_now(tenures, sealed=sealed)[1]
+    records = (getattr(view, "coverage", None) or {}).get("workflowy")
+    if not tenures and is_silent(records) and not sealed:
+        return ConductorReading(None, f"UNKNOWN: its registry could not be read (Workflowy {format_coverage(records)})",
+                                ConductorStatus.UNKNOWN)
+    return conductor_now(tenures, sealed=sealed)
 
 
 def acting_row(view, rows: list[dict]) -> tuple[dict | None, str]:
@@ -1468,17 +1503,21 @@ def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | Non
 #   id=engine-meta@program_activity,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What a program is doing now, a reading over its status, its Conductor and its sessions' readings (JRXE4M; never stored): sealed; working (a member busy); waiting (its Conductor's turn ended on its own work, nothing busy); resting (its Conductor idle, a leg open or not); no live Conductor (nobody home, R9); UNKNOWN when its Conductor or a backend cannot be read.,
+#   comment=What a program is doing now, a reading over its status, its Conductor (with typed ConductorStatus) and its sessions' readings (JRXE4M; never stored): sealed; working (a member busy); waiting (its Conductor's turn ended on its own work, nothing busy); resting (its Conductor idle, a leg open or not); no live Conductor (NO_ROW, NOT_LIVE or SEALED); UNKNOWN when ConductorStatus is UNKNOWN or unrecognized.,
 # ]
-def program_activity(status: str, conductor: dict | None, why: str, *, busy: bool) -> str:
+def program_activity(status: str, conductor: dict | None, conductor_status: ConductorStatus | str | None, *,
+                     busy: bool) -> str:
     """sealed · working · waiting · resting · no live Conductor · UNKNOWN. ``conductor``: the view's (``{session,
-    number, state}``) or None with ``why`` (``conductor_now``'s); ``busy``: whether any member reads busy."""
+    number, state}``) or None with ``conductor_status`` (``ConductorStatus`` from ``conductor_now``); ``busy``: whether
+    any member reads busy."""
     if status == "sealed":
         return "sealed"
     if busy or (conductor or {}).get("state") == "busy":
         return "working"
     if conductor is None:
-        return "UNKNOWN" if why.startswith("UNKNOWN") else "no live Conductor"
+        if conductor_status in (ConductorStatus.NO_ROW, ConductorStatus.NOT_LIVE, ConductorStatus.SEALED):
+            return "no live Conductor"
+        return "UNKNOWN"
     return {"waiting": "waiting", "idle": "resting"}.get(conductor.get("state"), "UNKNOWN")
 
 

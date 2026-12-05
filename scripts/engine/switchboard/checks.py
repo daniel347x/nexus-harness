@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 import hashlib
 import time
 
+from ..meta.rules import backend_of
+from ..meta.views import is_silent, source_silent
+
 CAP_PER_HOUR = 14   # P12 (§30.4): automatic starts per program per hour, a runaway guard set one above the busiest real
                     # hour: in the usage ledger's 14 days to 2026-12-01 the busiest hour of Conductor-started workers was
                     # 13 ([ap:RT86BM], 2026-11-28 13:57-14:57 UTC; six programs passed the default 6), helper [ap:MRQTGS]
@@ -149,7 +152,7 @@ def within_cap(ctx: Ctx) -> Check:
 #   id=engine-sb@no_live_conductor,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=conductor_gone's one check (spec VXED27 §13, §20): the program's Conductor reads None in Meta's index and again after a fresh read, and the program has an open watch or a live commitment; an unreadable source fails it (nothing decided from doubt).,
+#   comment=conductor_gone's one check (spec VXED27 §13, §20): the program's Conductor reads None in Meta's index and again after a fresh read, and the program has an open watch or a live commitment; silence is scoped to Workflowy plus the deciding Conductor tenure's own backend via the one typed coverage reader (a Claude-only decision is not held by an Antigravity-only outage, while an Antigravity-dependent decision or whole-host outage stays unknown; not_offered stays non-blocking unless the deciding tenure is Antigravity).,
 # ]
 def no_live_conductor(ctx: Ctx) -> Check:
     program = ctx.program
@@ -160,9 +163,21 @@ def no_live_conductor(ctx: Ctx) -> Check:
     fresh = ctx.meta.program(program, fresh=True)
     if fresh.conductor:
         return Check(False, f"its Conductor {fresh.conductor.get('session')} is live (read now)")
-    silent = [k for k, v in (fresh.coverage or {}).items() if str(v).startswith("silent")]
+    cov = fresh.coverage or {}
+    tenures = getattr(fresh, "tenures", None) or ()
+    bound = [t for t in tenures if isinstance(t, dict) and t.get("session")]
+    top = max(bound, key=lambda t: int(t.get("number") or 0)) if bound else None
+    top_backend = backend_of(top["session"]) if top else None
+    if top is not None:
+        needed = ("workflowy", top_backend)
+        silent = [k for k in needed if source_silent(cov, k, backend=top_backend)]
+    else:
+        silent = [k for k, v in cov.items() if k != "antigravity" and is_silent(v)]
     if silent:
         return Check(False, f"its sources are silent ({', '.join(silent)}): nothing is decided")
+    if top is not None and "live" in top and top["live"] is None:
+        return Check(False, f"its Conductor tenure -{int(top.get('number') or 0):03d} ({top['session']}) is UNKNOWN: "
+                            "nothing is decided")
     open_work = ctx.world.get("open_work")
     if open_work is not None and not open_work(program):
         return Check(False, "no open watch or live commitment")

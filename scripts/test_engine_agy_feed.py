@@ -217,14 +217,16 @@ def test_a_host_that_predates_the_feed_is_not_offered_and_costs_nothing():
     assert not said["errors"] and env.meta.session(CC).state.value == "busy"
     row = env.store.read("SELECT * FROM meta_cursors WHERE feed='antigravity'")[0]
     assert (row["state"], row["why"]) == ("silent", F.AGY_ABSENT) == ("silent", "host predates antigravity_feed")
+    from engine.meta.views import coverage_state, format_coverage, is_not_offered
     cover = env.meta.session(CC).coverage
-    assert cover["antigravity"].startswith("not offered") and not oc_meta._silent(cover)
+    assert is_not_offered(cover["antigravity"]) and format_coverage(cover["antigravity"]).startswith("not offered")
+    assert not oc_meta._silent(cover)
     assert env.state(AGY) == "UNKNOWN"                # no record of it, and the feed cannot read one
     env.host.health["antigravity_feed"] = 1          # the host restarted with the feed
     said, _ = env.step(T0 + 5)
     assert not said["errors"] and env.meta.session(AGY).backend == "antigravity"
     assert not env.events("seat.started") or all(e["session"] != AGY for e in env.events("seat.started"))
-    assert env.meta.session(AGY).coverage["antigravity"] == "ok"
+    assert coverage_state(env.meta.session(AGY).coverage["antigravity"]) == "ok"
 
 
 def test_a_meta_without_the_adapter_reads_not_offered_and_raises_nothing():
@@ -244,8 +246,10 @@ def test_a_silent_host_decides_nothing_and_the_other_feeds_continue():
     env.host.down = True
     env.claude.put({"id": CC, "busy": True, "created": T0, "labels": {}, "role": "seat", "state": "ready"})
     said, _ = env.step(T0 + 5)
+    from engine.meta.views import format_coverage, is_silent
     assert any(e.startswith("antigravity:") for e in said["errors"]) and env.state(AGY) == "UNKNOWN"
-    assert env.meta.session(AGY).coverage["antigravity"].startswith("silent since")
+    assert is_silent(env.meta.session(AGY).coverage["antigravity"])
+    assert format_coverage(env.meta.session(AGY).coverage["antigravity"]).startswith("silent since")
     assert env.meta.session(CC).state.value == "busy" and not env.events("seat.ended") and not env.rings
     env.host.down = False
     env.host.put(AGY, **SETTLED)
@@ -527,11 +531,14 @@ def test_last_words_are_the_attributed_result_or_the_hosts_reasons_never_a_wait(
 
 
 def test_oc_meta_shows_three_backends_and_the_feed_decides_only_its_own_answers():
+    from engine.meta.views import coverage_entry
     env = ran(Agy())
     text = oc_meta.show_session(env.meta.session(AGY))
     assert f"Session {AGY} (antigravity)" in text and "antigravity ok" in text
-    assert not oc_meta._silent({"claude": "ok", "antigravity": "not offered: host predates antigravity_feed"})
-    assert oc_meta._silent({"claude": "ok", "antigravity": "silent since x: SeatError"})
+    assert not oc_meta._silent({"claude": coverage_entry("ok"),
+                                "antigravity": coverage_entry("not_offered", why="host predates antigravity_feed")})
+    assert oc_meta._silent({"claude": coverage_entry("ok"),
+                            "antigravity": coverage_entry("silent", since=T0, why="SeatError")})
 
 
 def test_read_result_attribution_is_the_one_attribution_rule():

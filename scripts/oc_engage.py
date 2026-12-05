@@ -266,12 +266,13 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
     never a rule of engage's own. Its state on the host or the server: live_status over the NOW window; its room; the
     model and level of its registry row, for the resume. With nobody home that newest bound row reads gone
     ([ap:FBXR55] B7), even while its row still says running; with no row bound, none."""
-    from engine.meta.rules import acting_conductor, backend_of
+    from engine.meta.rules import ConductorStatus, acting_conductor, backend_of
     from oc_common import row_session_id
     if view is None:
         return {"status": "unknown", "number": None, "session": None,
                 "why": f"Meta could not answer ({view_error or 'not read'})"}
-    current, why = acting_conductor(view)
+    reading = acting_conductor(view)
+    current, why = reading
     seat = current or max((t for t in view.tenures if t.get("session")), key=lambda t: int(t.get("number") or 0),
                           default=None)   # the row the rule examined: the newest bound
     if seat is None:
@@ -283,7 +284,7 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
     session = next((s for s in sessions if s["id"] == sid), None)
     if current:
         status, said = live_status(window, session, sid)
-    elif why.startswith("UNKNOWN"):
+    elif reading.status == ConductorStatus.UNKNOWN:
         status, said = "unknown", why
     else:   # Meta's answer decides: nobody is home, so the newest bound row's session is not live
         status, said = live_status(window, session, sid)

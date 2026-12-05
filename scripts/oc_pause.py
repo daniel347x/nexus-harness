@@ -269,10 +269,12 @@ async def current(program: str, record):
         raise Refusal("transient", f"Can't tell whether it is paused now: Program Core could not read it "
                                    f"({type(error).__name__}: {' '.join(str(error).split())[:120]}). Nothing written; "
                                    "press again later.") from None
-    read = str((view.coverage or {}).get("workflowy") or "")
-    if read.startswith("silent") or not isinstance(view.pause, dict):
+    from engine.meta.views import format_coverage, is_silent
+    read = (view.coverage or {}).get("workflowy")
+    if is_silent(read) or not isinstance(view.pause, dict):
         raise Refusal("transient", "Can't tell whether it is paused now: Program Core did not read the program's "
-                                   f"record ({read or 'no pause answer'}). Nothing written; press again later.")
+                                   f"record ({format_coverage(read) or 'no pause answer'}). Nothing written; press "
+                                   "again later.")
     if "unknown" in view.pause:
         raise Refusal("conflict", f"Its program_pause block {view.pause['unknown']}: `oc.sh records_check "
                                   f"\"{program}\"` names the fix. Nothing written.")
@@ -395,9 +397,11 @@ async def show_status(args, reply: PauseReply) -> int:
     for problem in view.problems:
         if str(problem).startswith(("its program_pause block", "paused since")):
             reply.warn(problem)
-    read = str((view.coverage or {}).get("workflowy") or "")
-    if read.startswith("silent"):
-        reply.warn(f"Program Core could not read the program's records now ({read}): its answer may not show a pause")
+    from engine.meta.views import format_coverage, is_silent
+    read = (view.coverage or {}).get("workflowy")
+    if is_silent(read):
+        reply.warn(f"Program Core could not read the program's records now ({format_coverage(read)}): its answer may "
+                   "not show a pause")
     return reply.done("status", pause_words(view.pause, view.status))
 
 

@@ -1,74 +1,165 @@
 """Meta's answers (spec [ap:VXED27] §3): frozen dataclasses, JSON by ``asdict`` (``as_json``).
 
-Every view carries its ``coverage`` (per source: ``ok`` · ``stale since T`` · ``silent``) and its ``problems``:
-UNKNOWN is a value, a dead source is coverage, and two sources that disagree become a problem naming both, never a
-silent pick. An answer that lists sessions from Meta's index (a program's members, a socket's sessions, the overview)
-also says in its OpenCode coverage when the index's OpenCode history does not reach the beginning: ``backfill
-incomplete since F`` (every session last updated since F is indexed, older ones may be missing), or with no floor when
-none is recorded; alone when the feed reads ok, after ``; `` otherwise. ``unread(coverage)`` is the one reading of it.
+Every view carries its ``coverage`` (per source: a typed ``{state, since, ...}`` dict with ``state`` in
+``ok`` · ``stale`` · ``silent`` · ``not_offered`` · ``absent`` · ``not_indexed`` · ``fresh`` · ``none_named`` ·
+``unnoted``; ``incomplete: True`` with ``floor`` when OpenCode backfill has not reached the beginning; formatted for
+humans by ``format_coverage``) and its ``problems``: UNKNOWN is a value, a dead source is coverage, and two sources
+that disagree become a problem naming both, never a silent pick. ``unread(coverage)`` is the one reading of whether a
+backend's session listing is incomplete or silent.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 UNKNOWN = "UNKNOWN"
-INCOMPLETE = "backfill incomplete"   # an OpenCode coverage reading: the index's history does not reach the beginning
+INCOMPLETE = "backfill incomplete"   # display prefix for an OpenCode coverage reading whose backfill has not finished
+BACKENDS = ("claude", "opencode", "antigravity")
+
+
+def _iso_utc(ts: Any) -> str:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts:
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return "?"
+
+
+# @beacon[
+#   id=engine-meta@coverage_entry,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Builds one typed per-source coverage dict ({state, since, optional why/fresh/incomplete/floor/never_read}) for Meta views so every caller decides from typed fields instead of status-sentence prefixes.,
+# ]
+def coverage_entry(state: str, *, since: float | None = None, why: str | None = None, fresh: bool = False,
+                   incomplete: bool = False, floor: float | None = None, never_read: bool = False) -> dict:
+    """One typed coverage reading: always carries ``state`` and ``since``; optional detail fields when applicable."""
+    out: dict[str, Any] = {"state": state, "since": since}
+    if why is not None:
+        out["why"] = why
+    if fresh:
+        out["fresh"] = True
+    if incomplete:
+        out["incomplete"] = True
+        out["floor"] = floor
+    if never_read:
+        out["never_read"] = True
+    return out
+
+
+def coverage_state(entry: Any) -> str | None:
+    """The typed state of one coverage entry (``ok`` · ``stale`` · ``silent`` · ``not_offered`` · ``absent`` · …),
+    else None."""
+    return entry.get("state") if isinstance(entry, dict) else None
+
+
+def is_silent(entry: Any) -> bool:
+    """Whether one typed coverage entry reports its source silent (unreadable now or never read); ``not_offered`` is
+    never silent."""
+    return coverage_state(entry) == "silent"
+
+
+def is_not_offered(entry: Any) -> bool:
+    """Whether one typed coverage entry reports its feed not offered (non-blocking for other backends and listings)."""
+    return coverage_state(entry) == "not_offered"
+
+
+def is_incomplete(entry: Any) -> bool:
+    """Whether one typed coverage entry marks its backend listing incomplete (backfill floor not yet reached)."""
+    return isinstance(entry, dict) and bool(entry.get("incomplete"))
+
+
+def format_coverage(entry: Any) -> str:
+    """Human-readable sentence for one typed coverage entry; never used to decide state."""
+    if not isinstance(entry, dict):
+        return str(entry or "")
+    state = str(entry.get("state") or "")
+    why = entry.get("why")
+    since = entry.get("since")
+    if state == "ok":
+        base = "ok: read now" if entry.get("fresh") else "ok"
+    elif state == "stale":
+        base = f"stale since {_iso_utc(since)}"
+    elif state == "silent":
+        if since is not None:
+            base = f"silent since {_iso_utc(since)}: {why or '?'}"
+        else:
+            base = f"silent: {why or '?'}"
+    elif state == "not_offered":
+        base = f"not offered: {why}" if why else "not offered"
+    elif state == "absent":
+        base = f"absent: {why}" if why else "absent"
+    elif state == "not_indexed":
+        if why and str(why).startswith("not indexed"):
+            base = str(why)
+        else:
+            base = f"not indexed: {why}" if why else "not indexed"
+    elif state in ("fresh", "none_named", "unnoted"):
+        base = str(why) if why else state
+    else:
+        base = f"{state}: {why}" if why else state
+    if entry.get("incomplete"):
+        floor = entry.get("floor")
+        mark = (f"{INCOMPLETE} since {_iso_utc(floor)}: older sessions may be missing" if floor else
+                f"{INCOMPLETE} (no floor recorded): older sessions may be missing")
+        return mark if base == "ok" else f"{base}; {mark}"
+    return base
 
 
 # @beacon[
 #   id=engine-meta@unread,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The backends whose sessions an answer could not list whole (the reader contract: a lower bound, never none): those its coverage reads silent, and OpenCode while Meta's index does not hold that backend's whole history (backfill incomplete since its floor). Empty: whole as far as its sources say. A reader that shows a program's members or a socket's sessions names them unread when this is not empty.,
+#   comment=The backends (claude, opencode, antigravity) whose sessions an answer could not list whole (the reader contract: a lower bound, never none), read from typed coverage entries: state=='silent' or incomplete==True; state=='not_offered' stays non-blocking (never silent or incomplete). Empty: whole as far as its sources say. A reader that shows a program's members or a socket's sessions names them unread when this is not empty.,
 # ]
 def unread(coverage: dict | None) -> tuple:
-    """(``claude`` and/or ``opencode``): the backends whose sessions this answer lists only in part; () when whole."""
+    """(``claude``, ``opencode`` and/or ``antigravity``): the backends whose sessions this answer lists only in part;
+    () when whole. A feed with state ``not_offered`` is non-blocking."""
     cov = coverage or {}
-    return tuple(b for b in ("claude", "opencode")
-                 if str(cov.get(b, "")).startswith("silent") or INCOMPLETE in str(cov.get(b, "")))
+    return tuple(b for b in BACKENDS
+                 if is_silent(cov.get(b)) or is_incomplete(cov.get(b)))
 
 
-def _states_of(view_or_coverage, states: dict | None = None) -> tuple[dict | None, dict]:
-    """Return ``(typed_states_or_None, legacy_coverage_dict)`` from a Meta view or bare coverage dict."""
-    if isinstance(states, dict) and states:
-        cov = getattr(view_or_coverage, "coverage", view_or_coverage)
-        return states, cov if isinstance(cov, dict) else {}
-    view_states = getattr(view_or_coverage, "coverage_states", None)
-    if isinstance(view_states, dict) and view_states:
-        cov = getattr(view_or_coverage, "coverage", {})
-        return view_states, cov if isinstance(cov, dict) else {}
-    cov = getattr(view_or_coverage, "coverage", view_or_coverage)
-    return None, cov if isinstance(cov, dict) else {}
+def source_silent(view_or_coverage, source: str, *, backend: str | None = None) -> bool:
+    """Whether one named Meta coverage source is unreadable for this decision (one typed coverage reader).
 
-
-def source_silent(view_or_coverage, source: str, *, states: dict | None = None) -> bool:
-    """Whether one named Meta coverage source was silent (typed ``coverage_states`` first; legacy string fallback)."""
-    st_map, cov = _states_of(view_or_coverage, states)
-    if st_map is not None:
-        return st_map.get(source) in ("silent", "never_read")
-    return str(cov.get(source) or "").startswith("silent")
-
-
-def any_silent(view_or_coverage, *, states: dict | None = None, backend: str | None = None) -> bool:
-    """Whether any coverage source needed by a Meta view was silent or stale (typed ``coverage_states`` first).
-
-    An Antigravity feed marked ``not_offered`` counts only for an Antigravity session's own answer (``backend``).
+    An Antigravity feed with state ``not_offered`` counts only when ``backend == 'antigravity'``; for every other
+    backend or listing it stays non-blocking.
     """
-    st_map, cov = _states_of(view_or_coverage, states)
-    if st_map is not None:
-        fresh = st_map.get("index") == "fresh"
-        for k, st in st_map.items():
-            if k == "index":
-                continue
-            bad = ("silent", "stale", "not_offered") if (k == "antigravity" and backend == "antigravity") else ("silent", "stale")
-            if st in bad or (st == "never_read" and not fresh):
-                return True
+    cov = getattr(view_or_coverage, "coverage", view_or_coverage)
+    if not isinstance(cov, dict):
         return False
-    fresh = "now" in str(cov.get("index") or "")
-    native = ("silent", "stale") + (("not offered",) if backend == "antigravity" else ())
-    return any(str(v).startswith(native if k == "antigravity" else ("silent", "stale")) for k, v in cov.items()
-               if k != "index" and (not fresh or "never read" not in str(v)))
+    if backend is None:
+        backend = getattr(view_or_coverage, "backend", None)
+    entry = cov.get(source)
+    if is_silent(entry):
+        return True
+    return source == "antigravity" and backend == "antigravity" and is_not_offered(entry)
+
+
+def any_silent(view_or_coverage, *, backend: str | None = None) -> bool:
+    """Whether any coverage source needed by a Meta view was silent or stale (one typed coverage reader).
+
+    An Antigravity feed marked ``not_offered`` counts only for an Antigravity session's own answer
+    (``backend == 'antigravity'``). A Claude-only or OpenCode-only session answer (``backend in ('claude',
+    'opencode')``) is not held by an Antigravity-only outage.
+    """
+    cov = getattr(view_or_coverage, "coverage", view_or_coverage)
+    if not isinstance(cov, dict):
+        return False
+    if backend is None:
+        backend = getattr(view_or_coverage, "backend", None)
+    idx = cov.get("index")
+    fresh = isinstance(idx, dict) and bool(idx.get("fresh"))
+    for k, v in cov.items():
+        if k == "index":
+            continue
+        if k == "antigravity" and backend in ("claude", "opencode"):
+            continue
+        st = coverage_state(v)
+        bad = ("silent", "stale", "not_offered") if (k == "antigravity" and backend == "antigravity") else ("silent", "stale")
+        if st in bad and (not fresh or not (isinstance(v, dict) and v.get("never_read"))):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -107,7 +198,6 @@ class SessionView:
     coverage: dict = field(default_factory=dict)
     # the registry number of its Conductor (its own for a program's Conductor), ``rules.conductor_number``; None unknown
     conductor_n: int | None = None
-    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -128,7 +218,6 @@ class SocketView:
     coverage: dict = field(default_factory=dict)
     marker: str | None = None     # its newest marker line as ‹line›:‹heading› (a second landing on one socket moves it)
     human: str | None = None      # the landed Result section's own `For the human →` pointer, [ap:…]
-    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -180,7 +269,6 @@ class ProgramView:
     # at}}, times in epoch seconds; while in force status reads paused and it adds underlying, the status the same
     # facts give unpaused (a halted one keeps its question in view). Read, never stored
     pause: dict | None = None
-    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -199,7 +287,6 @@ class Overview:
     programs: tuple = ()
     outside: dict = field(default_factory=dict)   # {managers, standing, jobs, unplaced}: session ids
     coverage: dict = field(default_factory=dict)
-    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

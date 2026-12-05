@@ -168,30 +168,34 @@ def quiet_verdict(rows: list[dict], view, said: dict) -> tuple[bool, list[str], 
     """The seal's verdict over one Program Core answer (``oc_meta.members_now``: the program's view, each member's
     reading now) → (clear, notes, blockers); ``rows`` label the registry's sessions by their numbers."""
     from engine.meta import UNKNOWN as UNREAD
+    from engine.meta.views import coverage_state, format_coverage, is_silent
     bound = {row_session_id(r): int(r.get("number") or 0) for r in rows if row_session_id(r)}
     notes: list[str] = []
     blockers: list[str] = []
     coverage = view.coverage or {}      # the fresh read's: each source as read now, the index, History
-    words = {"opencode": "OpenCode", "claude": "the Claude host", "workflowy": "Workflowy (the program's records)"}
-    silent = {source for source in words if str(coverage.get(source) or "").startswith("silent")}
+    words = {"opencode": "OpenCode", "claude": "the Claude host",
+             "antigravity": "Antigravity (native seats)",
+             "workflowy": "Workflowy (the program's records)"}
+    silent = {source for source in words if is_silent(coverage.get(source))}
     for source in sorted(silent):
-        blockers.append(f"{words[source]} cannot be read now ({coverage[source]}): the program's sessions there "
-                        "cannot be ruled out — cannot verify quiescence; not sealing blind")
-    linked = str(coverage.get("linked") or "ok")
-    if linked != "ok":
-        blockers.append(f"Program Core's index is not current ({linked}): a session it knows only by a link (a child "
-                        "by its parent) cannot be ruled out — check the keeper (`oc.sh engine status`) and seal again; "
-                        "not sealing blind")
-    if str(coverage.get("history") or "").startswith("silent"):
-        notes.append(f"History's pruned sessions could not be read ({coverage['history']}): none of them can run, "
-                     "so the count below is a lower bound")
+        blockers.append(f"{words[source]} cannot be read now ({format_coverage(coverage[source])}): the program's "
+                        "sessions there cannot be ruled out — cannot verify quiescence; not sealing blind")
+    linked = coverage.get("linked")
+    if linked is not None and coverage_state(linked) != "ok":
+        blockers.append(f"Program Core's index is not current ({format_coverage(linked)}): a session it knows only by "
+                        "a link (a child by its parent) cannot be ruled out — check the keeper (`oc.sh engine status`) "
+                        "and seal again; not sealing blind")
+    if is_silent(coverage.get("history")):
+        notes.append(f"History's pruned sessions could not be read ({format_coverage(coverage['history'])}): none of "
+                     "them can run, so the count below is a lower bound")
     counts: dict[str, int] = {}
     unread: list[str] = []
     for sid, v in said.items():
         state = v.state.value
         counts[state] = counts.get(state, 0) + 1
         label = (f"registry -{bound[sid]:03d} {sid}" if sid in bound else
-                 f"{'Claude Code' if v.backend == 'claude' else 'OpenCode'} {v.role or 'session'} {sid}")
+                 f"{'Claude Code' if v.backend == 'claude' else 'Antigravity' if v.backend == 'antigravity' else 'OpenCode'} "
+                 f"{v.role or 'session'} {sid}")
         if state == "busy":
             blockers.append(f"{label} of the program is busy now{_why_busy(v)} — a session of the program working "
                             "now cannot be sealed")

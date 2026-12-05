@@ -9,7 +9,8 @@ import time
 
 import pytest
 
-from engine.meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, index, rules
+from engine.meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, coverage_entry, coverage_state,
+                         format_coverage, index, is_silent, rules)
 from engine.meta.feeds import MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.store import FILE_NAME, Store
 
@@ -117,20 +118,21 @@ def test_sessions_is_question_one_for_many_at_once_reading_the_holders_and_cover
     assert {sid: v.state.value for sid, v in views.items()} == {"ses_one": "idle", "ses_two": "busy", C1: "idle",
                                                                 "ses_never": "UNKNOWN"}
     assert views["ses_two"].holds == "the inbox's holder" and views["ses_one"].program == P
-    assert views["ses_never"].place == "UNKNOWN" and views["ses_never"].coverage["index"].startswith("not indexed")
+    assert views["ses_never"].place == "UNKNOWN" and coverage_state(views["ses_never"].coverage["index"]) == "not_indexed"
     assert all(views[sid] == meta.session(sid) for sid in ("ses_one", "ses_two", C1))   # one answer per question
     meta.feeds["opencode"].busy = {"ses_one"}                                            # turned busy since the step
     meta.feeds["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
     now = meta.sessions(["ses_one", "ses_two", C1], fresh=True)
     assert [now[s].state.value for s in ("ses_one", "ses_two", C1)] == ["busy", "idle", "busy"]
-    assert now["ses_one"].coverage["opencode"] == "ok: read now" and now[C1].coverage["claude"] == "ok: read now"
+    assert now["ses_one"].coverage["opencode"] == {"state": "ok", "since": None, "fresh": True}
+    assert now[C1].coverage["claude"] == {"state": "ok", "since": None, "fresh": True}
     assert meta.sessions(["ses_one"])["ses_one"].state.value == "idle"                  # the index is untouched
 
     def down(*_, **__):
         raise ConnectionError("the server is down")
     meta.feeds["opencode"].active = down
     unread = meta.sessions(["ses_one", C1], fresh=True)
-    assert unread["ses_one"].state.value == "UNKNOWN" and unread["ses_one"].coverage["opencode"].startswith("silent")
+    assert unread["ses_one"].state.value == "UNKNOWN" and is_silent(unread["ses_one"].coverage["opencode"])
     assert unread[C1].state.value == "busy"                                              # Claude was read: known
 
 
@@ -148,19 +150,19 @@ def test_a_programs_members_join_the_sessions_history_pruned_and_a_cold_read_say
     claude = [card(C1, title=f"{P}-001 · Demo", busy=True)]
     cold = meta_over(roots=roots, claude=claude, history=pruned)
     view = cold.program(P, fresh=True)
-    assert set(view.members) == {C1, "ses_gone1"} and view.coverage["history"] == "ok"
-    assert view.coverage["linked"].startswith("silent: never read")                 # no index on this store
+    assert set(view.members) == {C1, "ses_gone1"} and view.coverage["history"] == {"state": "ok", "since": None}
+    assert is_silent(view.coverage["linked"]) and view.coverage["linked"].get("never_read") is True
     assert view.status == "running" and view.conductor["session"] == C1             # C1 keeps the host's own row
     indexed = meta_indexed(roots=roots, claude=claude, history=pruned)
-    assert indexed.program(P, fresh=True).coverage["linked"] == "ok"
+    assert indexed.program(P, fresh=True).coverage["linked"] == {"state": "ok", "since": None}
     assert set(indexed.program(P).members) == {C1, "ses_gone1"}                     # the index path joins them too
     with indexed.store.write("engine") as tx:                                        # the keeper stopped long ago
         tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 9, ?, ?)",
                    (T0 - 900, T0 - 900))
-    assert indexed.program(P, fresh=True).coverage["linked"].startswith("stale since")
+    assert coverage_state(indexed.program(P, fresh=True).coverage["linked"]) == "stale"
     down = meta_over(roots=roots, claude=claude, history=pruned, silent=("history",))
     view = down.program(P, fresh=True)
-    assert view.coverage["history"].startswith("silent") and set(view.members) == {C1}
+    assert is_silent(view.coverage["history"]) and set(view.members) == {C1}
     assert "history" not in meta_over(roots=roots, claude=claude).program(P).coverage   # no History adapter at all
 
 
@@ -175,7 +177,8 @@ def test_a_fresh_read_of_sessions_reads_every_one_now_indexed_or_not():
     said = meta.sessions(["ses_old", W1, "ses_pruned", "cc-55555555-0000-0000-0000-000000000005"], fresh=True)
     assert {sid: v.state.value for sid, v in said.items()} == {
         "ses_old": "idle", W1: "busy", "ses_pruned": "ended", "cc-55555555-0000-0000-0000-000000000005": "ended"}
-    assert said["ses_old"].place == "UNKNOWN" and said["ses_old"].coverage["opencode"] == "ok: read now"
+    assert said["ses_old"].place == "UNKNOWN" and said["ses_old"].coverage["opencode"] == {
+        "state": "ok", "since": None, "fresh": True}
     meta.feeds["opencode"].busy = {"ses_old"}
     assert meta.sessions(["ses_old"], fresh=True)["ses_old"].state.value == "busy"
     assert meta.sessions(["ses_old"])["ses_old"].state.value == "UNKNOWN"            # not fresh: the index alone
@@ -250,14 +253,16 @@ def test_a_programs_activity_is_a_reading_over_its_status_conductor_and_sessions
     turn ended on its own work; resting while its Conductor is idle, a leg open or not; no live Conductor (R9's
     nobody home); UNKNOWN while its Conductor's backend cannot be read."""
     conductor = {"session": C1, "number": 1}
-    assert rules.program_activity("sealed", None, "the program is sealed", busy=True) == "sealed"
-    assert rules.program_activity("running", {**conductor, "state": "idle"}, "", busy=True) == "working"
-    assert rules.program_activity("running", {**conductor, "state": "busy"}, "", busy=False) == "working"
-    assert rules.program_activity("running", {**conductor, "state": "waiting"}, "", busy=False) == "waiting"
-    assert rules.program_activity("running", {**conductor, "state": "idle"}, "", busy=False) == "resting"
-    assert rules.program_activity("done", None, "the newest bound row -001 has no live session",
-                                  busy=False) == "no live Conductor"
-    assert rules.program_activity("running", None, "UNKNOWN: row -001 …", busy=False) == "UNKNOWN"
+    CS = rules.ConductorStatus
+    assert rules.program_activity("sealed", None, CS.SEALED, busy=True) == "sealed"
+    assert rules.program_activity("running", {**conductor, "state": "idle"}, CS.LIVE, busy=True) == "working"
+    assert rules.program_activity("running", {**conductor, "state": "busy"}, CS.LIVE, busy=False) == "working"
+    assert rules.program_activity("running", {**conductor, "state": "waiting"}, CS.LIVE, busy=False) == "waiting"
+    assert rules.program_activity("running", {**conductor, "state": "idle"}, CS.LIVE, busy=False) == "resting"
+    assert rules.program_activity("done", None, CS.NOT_LIVE, busy=False) == "no live Conductor"
+    assert rules.program_activity("done", None, CS.NO_ROW, busy=False) == "no live Conductor"
+    assert rules.program_activity("running", None, CS.UNKNOWN, busy=False) == "UNKNOWN"
+    assert rules.program_activity("running", None, "unrecognized prose", busy=False) == "UNKNOWN"
 
 
 def test_the_five_questions_answer_from_one_place():
@@ -277,7 +282,7 @@ def test_the_five_questions_answer_from_one_place():
     worker = meta.session(W1)
     assert (worker.program, worker.socket, worker.line, worker.leg, worker.state.value, worker.place, worker.role) == (
         P, "[ap:SOCK01]", "build", 1, "busy", "PROGRAM", "IMPL.primary")
-    assert worker.started_by == C1 and worker.coverage["claude"] == "ok"
+    assert worker.started_by == C1 and worker.coverage["claude"] == {"state": "ok", "since": None}
     sock = meta.socket("[ap:SOCK01]")
     assert sock.program == P and [s.id for s in sock.sessions] == [W1] and sock.status == "dispatched"
     overview = meta.overview()
@@ -391,9 +396,12 @@ def test_a_silent_source_gives_unknown_and_decides_nothing():
     report = meta.step(T0 + 5)
     assert report["errors"] and report["errors"][0].startswith("claude: ConnectionError")
     view = meta.session(C1)
-    assert view.state.value == "UNKNOWN" and view.coverage["claude"].startswith("silent since")
+    assert view.state.value == "UNKNOWN" and is_silent(view.coverage["claude"])
+    assert format_coverage(view.coverage["claude"]).startswith("silent since")
     program = meta.program(P)                                       # its Conductor is UNKNOWN, never a guess (R9)
-    assert program.conductor is None and rules.acting_conductor(program)[1].startswith("UNKNOWN: row -001")
+    reading = rules.acting_conductor(program)
+    assert program.conductor is None and reading.status == rules.ConductorStatus.UNKNOWN
+    assert reading.why.startswith("UNKNOWN: row -001")
     assert index.program(meta.store, P)["conductor"] == C1 and phases == []      # nothing decided, nothing moved
 
 
@@ -404,8 +412,10 @@ def test_a_stale_keeper_makes_every_answer_stale():
     with meta.store.write("engine") as tx:
         tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 9, ?, ?)", (T0, T0))
     clock["now"] = T0 + 600
-    assert meta.session(C1).coverage["claude"].startswith("stale since")
-    assert meta.program(P).coverage["opencode"].startswith("stale since")
+    assert coverage_state(meta.session(C1).coverage["claude"]) == "stale"
+    assert format_coverage(meta.session(C1).coverage["claude"]).startswith("stale since")
+    assert coverage_state(meta.program(P).coverage["opencode"]) == "stale"
+    assert format_coverage(meta.program(P).coverage["opencode"]).startswith("stale since")
 
 
 def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
@@ -519,7 +529,7 @@ def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot
     assert rules.acting_conductor(view) == ({"session": C2, "number": 2, "state": "idle"}, "")
     # OpenCode down: the Claude row is still the newest bound row, so it may be acted on
     view = meta_over(roots=roots, claude=claude, opencode=opencode, silent=("opencode",)).program(P, fresh=True)
-    assert view.coverage["opencode"].startswith("silent") and rules.acting_conductor(view)[0]["session"] == C2
+    assert is_silent(view.coverage["opencode"]) and rules.acting_conductor(view)[0]["session"] == C2
     # a newer OpenCode row: read when OpenCode answers, UNKNOWN (never the older Claude row) when it does not
     newer = {P: {**roots[P], "registry": [*registry, {"number": 3, "execution": {"backend": "opencode", "id": oc3}}]}}
     opencode3 = [*opencode, {"id": oc3, "title": f"{P}-003 · Demo", "metadata": {"program": P}}]
@@ -545,9 +555,10 @@ def test_a_registry_that_could_not_be_read_is_unknown_never_unbound():
     roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": QUICK_NOTE, "registry": _claude_rows((1, C1, "running"))}}
     claude = [card(C1, title=f"{P}-001 · Demo")]
     view = meta_over(roots=roots, claude=claude, silent=("records",)).program(P, fresh=True)
-    assert view.coverage["workflowy"].startswith("silent") and view.tenures == () and view.conductor is None
-    found, why = rules.acting_conductor(view)
-    assert found is None and why == ("UNKNOWN: its registry could not be read (Workflowy silent: ConnectionError)")
+    assert is_silent(view.coverage["workflowy"]) and view.tenures == () and view.conductor is None
+    reading = rules.acting_conductor(view)
+    assert reading.tenure is None and reading.status == rules.ConductorStatus.UNKNOWN
+    assert reading.why == ("UNKNOWN: its registry could not be read (Workflowy silent: ConnectionError)")
     assert rules.acting_conductor(meta_over(roots=roots, claude=claude).program(P, fresh=True))[0]["session"] == C1
     unbound = meta_over(roots={P: {**roots[P], "registry": [{"number": 1}]}}, claude=claude).program(P, fresh=True)
     assert rules.acting_conductor(unbound) == (None, "no registry row is bound to a session")
@@ -828,15 +839,16 @@ def test_a_handle_whose_sources_are_silent_answers_with_its_coverage_never_no_su
     every = ("claude", "opencode", "records")
     view = meta_over(silent=every).program(P, fresh=True)
     assert (view.status, view.members, view.conductor) == ("UNKNOWN", (), None)
-    assert all(view.coverage[s].startswith("silent") for s in ("claude", "opencode", "workflowy"))
+    assert all(is_silent(view.coverage[s]) for s in ("claude", "opencode", "workflowy"))
+    assert rules.acting_conductor(view).status == rules.ConductorStatus.UNKNOWN
     assert rules.acting_conductor(view)[1].startswith("UNKNOWN: its registry could not be read")
-    assert meta_over(silent=every).program(P).coverage["opencode"].startswith("silent")      # unindexed: the same read
-    assert meta_over(silent=("opencode",)).program("[ap:NOPE01]").coverage["opencode"].startswith("silent")
+    assert is_silent(meta_over(silent=every).program(P).coverage["opencode"])      # unindexed: the same read
+    assert is_silent(meta_over(silent=("opencode",)).program("[ap:NOPE01]").coverage["opencode"])
     session = meta_over(silent=every).session(C1)
     assert (session.state.value, session.program, session.place) == ("UNKNOWN", None, "UNKNOWN")
-    assert session.coverage["claude"].startswith("silent")
+    assert is_silent(session.coverage["claude"])
     sock = meta_over(silent=every).socket("[ap:SOCK01]")
-    assert (sock.status, sock.sessions) == ("UNKNOWN", ()) and sock.coverage["workflowy"].startswith("silent")
+    assert (sock.status, sock.sessions) == ("UNKNOWN", ()) and is_silent(sock.coverage["workflowy"])
     with pytest.raises(NoSuchProgram):                  # every source answered, and none has it
         meta_over().program("[ap:NOPE01]")
     with pytest.raises(NoSuchSocket):
@@ -858,14 +870,15 @@ def test_a_handle_with_no_ap_core_names_no_session_by_socket_never_every_one():
     assert {r["id"] for r in index.sessions(meta.store)} == {C1, W1}
     f["records"].sockets[f"[ap:{node}]"] = {"name": "a node read by its 8-hex handle", "note": ""}  # Memory's key
     view = meta.socket(node)
-    assert view.sessions == () and view.coverage["sessions"].startswith("none named: a handle with no [ap:] core")
+    assert view.sessions == () and coverage_state(view.coverage["sessions"]) == "none_named"
+    assert format_coverage(view.coverage["sessions"]).startswith("none named: a handle with no [ap:] core")
     assert [s.id for s in meta.socket("[ap:SOCK01]").sessions] == [W1]
     assert oc_meta.on_sockets([node, "[ap:SOCK01]"], meta=meta) == ({W1}, [])
     fresh = meta_over(claude=[card(H1, socket=node), card(W1, socket="[ap:SOCK01]")])
     fresh.feeds["records"].sockets[f"[ap:{node}]"] = {"name": "the same node", "note": ""}
     view = fresh.socket(node)
-    assert view.sessions == () and view.coverage["sessions"].startswith("none named")
-    assert "claude" not in view.coverage or not view.coverage["claude"].startswith("ok: read now")   # never asked
+    assert view.sessions == () and coverage_state(view.coverage["sessions"]) == "none_named"
+    assert "claude" not in view.coverage or not view.coverage["claude"].get("fresh")   # never asked
     assert [s.id for s in fresh.socket("[ap:SOCK01]").sessions] == [W1]
     assert rules.socket_core(node) is None and rules.socket_core(f"{node}-0000-0000-0000-000000000000") is None
     assert rules.socket_core("[ap:sock01]") == rules.socket_core("SOCK01") == "SOCK01"

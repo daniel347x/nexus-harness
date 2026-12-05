@@ -41,6 +41,7 @@ S4_KINDS = (*RECORD_KINDS, "closed_audit_dock")
 RECORD_ARTIFACTS = ("Decision", "Verdict", "Handoff")
 SETTLED_VERDICTS = ("GO", "AMEND", "NO-GO", "REVISE", "UPHOLD")
 UNFINISHED_STATUSES = ("DRAFT", "PARTIAL")  # a record's own publication state, said outright (any case)
+PLACEHOLDER_RE = re.compile(r"^(?:‹[^›]*›|<[^>]*>)$")  # unfilled template value in a gate record's own decision field
 S5_WORK_DAYS = 5  # rev 5 S5 (Idea A, [ap:B3D8BB]): five complete work days of the program, a constant of the rule
 # Write-once records closed by their own tag family at their own record time, at any depth (C-6 §6.5 kind 4 and its
 # proposed siblings). The readers below moved here from the cut (MasterSpec §7.3: the sweep is the one place that
@@ -171,14 +172,19 @@ def bare_verdict(note):
 
 def unfinished_record(gate):
     """A node's own gate record that says outright it is not finished (revision [ap:Z02BI6]): its own `status:` is
-    DRAFT or PARTIAL, or, for a typed Verdict, its own `verdict:` is present and not settled (PENDING, a placeholder).
-    A record that omits both fields is a legacy completed record; a decision's outcome, a stage or any other payload
-    field is never read as its state."""
+    DRAFT or PARTIAL, or, for a typed Verdict, its own `verdict:` is present and not settled (PENDING, a placeholder),
+    or, for a typed Decision, its own `decision:` is an unfilled angle-bracket template placeholder (`‹…›` / `<…>`).
+    A record that omits those fields is a legacy completed record; a decision's settled outcome, a stage or any other
+    payload field is never read as its state."""
     if not isinstance(gate, dict):
         return False
     status = gate.get("status")
     if isinstance(status, str) and status.strip().upper() in UNFINISHED_STATUSES:
         return True
+    if gate.get("artifact") == "Decision":
+        decision = gate.get("decision")
+        if isinstance(decision, str) and PLACEHOLDER_RE.fullmatch(decision.strip()):
+            return True
     verdict = gate.get("verdict")
     return gate.get("artifact") == "Verdict" and "verdict" in gate and not (
         isinstance(verdict, str) and verdict.strip() in SETTLED_VERDICTS)
