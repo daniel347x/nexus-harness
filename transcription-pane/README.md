@@ -809,7 +809,8 @@ without per-folder subsections. The role decides a home section (Manager → Man
 helper → Quick workers and helpers); the working folder only places a session with no such role (label-less
 history in the quick-worker folder, the manager-sessions folder, else Other). Their larger blue-purple section headers keep the same expanders
 and active-only controls (program headers and the rows inside are unchanged). These home sections stay in that order, each listing every
-session of the group, newest created first (`createdAt`: the transcript's first record, else the generation start), 30 at a
+session of the group, newest created first (`createdAt`: the host's first launch, then generation start or activity;
+native history keeps its own transcript's first record), 30 at a
 time behind a **Show N more** at the bottom of that group. **Manager Sessions** alone is ordered by its names
 (`static/manager-order.js`, shared with the phone's chips): by Manager-Session number, highest first,
 Claude Code and OpenCode together, live or not (liveness never moves a row), each primary followed by its sub-sessions, `a` first
