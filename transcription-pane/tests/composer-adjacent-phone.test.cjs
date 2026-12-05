@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {phone} = require('./composer-phone-feedback-fixture.cjs');
+const {page, settle} = require('./dictation-scopes-fixture.cjs');
 
 test('actual phone RA&S refines a second pill while the page slot is occupied, with no second id or POST until the first ACK', async () => {
   const f = phone({holdSend: true, providerText: 'The second exact refined words.'});
@@ -54,4 +55,27 @@ test('actual phone refusal and explicit real-pill retry keep the captured words,
   assert.equal(f.c.state().pills[fresh].text, 'Independent fresh words. ');
   assert.equal(f.el('m-status').dataset.error, 'true');
   await f.c.destroy();
+});
+
+test('the older Manager page waits for actual written Reply words, not the empty fresh pill created while the writer runs', async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const words = 'My words for the current Manager.';
+  const f = page({beforeWriter: () => held,
+    writerText: '<<<NOTE-BLOCK>>>\n### Topic\nOld decisions summarized.\n<<<REPLY-DRAFT>>>\n' + words}),
+    key = 'item:claude:fixture@adjacent-writer';
+  f.ctx.opcReply.open({star: {key}, text: 'An earlier settled turn.'});
+  f.q('textarea').value = words; f.q('textarea').fire('input');
+  const c = f.ctx.opcComposer.get();
+  const blocks = () => Object.values(c.state().pills).filter(p => p.box === f.ctx.opcReply.reply(key).box && p.role !== 'instruction');
+  const ready = () => blocks().some(p => p.text.trim()) && !f.ctx.opcReply.writing(key);
+  f.q('.opc-note-save').click();
+  await settle();
+  assert.equal(f.state.writers.length, 1);
+  assert.equal(f.ctx.opcReply.writing(key), true);
+  assert.equal(ready(), false);
+  release(); await c.settled();
+  assert.equal(ready(), true, JSON.stringify({pills: c.state().pills, notices: f.state.notices}));
+  assert.equal(f.state.sends.length, 0);
+  await c.destroy();
 });
