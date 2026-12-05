@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -61,7 +61,11 @@
       } finally { saving = false; }
     }
     const adapterFor = box => adapters.get(box.id) || adapters.get(box.kind) || {};
-    function publish() { for (const fn of subscribers) fn(state); }
+    function updateView(fn) {
+      try { fn(state); }
+      catch (error) { notice('Composer view could not update: ' + (error?.message || error), true); }
+    }
+    function publish() { for (const fn of subscribers) updateView(fn); }
     function trace(event, out, before) {
       const pill = event.pill || before.shown[core.front(before)], p = state.pills[pill] || before.pills[pill];
       // Never copy a destination object: it can also carry opening words or
@@ -232,7 +236,7 @@
     persist(); // opening this page takes ownership; no old keys are read or removed
     const api = {
       state: () => state,
-      subscribe(fn) { subscribers.add(fn); fn(state); return () => subscribers.delete(fn); },
+      subscribe(fn) { subscribers.add(fn); updateView(fn); return () => subscribers.delete(fn); },
       register(boxOrKind, adapter) { adapters.set(boxOrKind, adapter); return () => { if (adapters.get(boxOrKind) === adapter) adapters.delete(boxOrKind); }; },
       registerAdmission(pendingSend) { admission = pendingSend; },
       dispatch,

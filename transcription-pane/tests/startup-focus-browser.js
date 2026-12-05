@@ -1,6 +1,21 @@
 /* U08 actual startup traces shared by the existing Reply and Edit Note suites. Only IO, storage and timers are inert;
  * app.js is appended byte for byte, including its automatic main() call. Focus is observed in the editing document,
  * not C13's retained sessions-document snapshot. Chrome fixture input is not native Wispr or iPhone evidence. */
+// [ap:EI318B]: dispose only an instance opened by a real consumer. A held
+// provider or target response is never answered or cancelled by this helper.
+async function disposeStartupFocus(entry) {
+  if (entry.disposed) return;
+  entry.disposed = true;
+  try {
+    if (entry.core) {
+      await entry.core.settled();
+      await entry.core.destroy();
+    }
+  } finally {
+    entry.frame?.remove();
+    entry.parent.remove();
+  }
+}
 globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
   const checks = [], frames = [], base = new URL('../static/', location.href), cache = new Map();
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -12,7 +27,13 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     leafRef: null, fileEpoch: null, leafUuid: null, contextIdentity: null, status: 'authority', uuid: '11111111-1111-4111-8111-111111111111', source: 'host', scope: 'main',
     title: 'Fixture Manager', executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, role: 'Manager', lifecycle: 'live', capabilities: {nativeInput: true, controls: true}};
   async function boot({saved = true} = {}) {
-    const frame = document.createElement('iframe'); frame.title = 'Actual delayed startup fixture'; frame.style.cssText = 'width: 1300px; height: 950px'; document.body.append(frame); frames.push(frame);
+    const parent = document.createElement('iframe'); parent.title = 'Independent startup document';
+    parent.style.cssText = 'width: 1300px; height: 950px; border: 0';
+    const lifetime = {parent, frame: null, core: null, disposed: false}; frames.push(lifetime);
+    const parentLoaded = new Promise(resolve => parent.onload = resolve);
+    parent.srcdoc = '<!doctype html><title>Neutral startup parent</title><style>html,body{margin:0}</style>';
+    document.body.append(parent); await parentLoaded;
+    const frame = parent.contentDocument.createElement('iframe'); frame.title = 'Actual delayed startup fixture'; frame.style.cssText = 'width: 1300px; height: 950px'; parent.contentDocument.body.append(frame); lifetime.frame = frame;
     const html = (await asset('index.html')).replace(/<script[\s\S]*?<\/script>/g, '').replace('<head>', '<head><base href="' + base.href + '">');
     const loaded = new Promise(resolve => frame.onload = resolve); frame.srcdoc = html; await loaded;
     const w = frame.contentWindow, d = w.document, entries = new Map([['pane_backend_v1', 'claude'], ['pane_draft', 'MAIN WORDS KEPT'],
@@ -49,7 +70,7 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     const script = d.createElement('script'); script.textContent = await asset('app.js'); d.body.append(script);
     const state = w.eval('state'), main = d.getElementById('transcript');
     await until(() => saved ? probe.held.length === 1 : probe.intervals.includes(700), 'actual main startup');
-    return {frame, w, d, probe, main, state, child, async finish(kind) { probe.held[0]?.release(kind); await until(() => probe.intervals.includes(700), 'main after validation'); await sleep(5); }};
+    return {frame, lifetime, w, d, probe, main, state, child, async finish(kind) { probe.held[0]?.release(kind); await until(() => probe.intervals.includes(700), 'main after validation'); await sleep(5); }};
   }
   function observe(e, box) {
     const doc = box.ownerDocument;
@@ -62,13 +83,14 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
     doc.execCommand('insertText', false, text);
   }
   async function open(e, host, key = 'item:opencode:ses_focus001@message_1') {
-    if (host === 'reply') { e.w.opcReply.open({star: {key, ref: 'inert'}, title: 'Fixture subject', who: 'assistant', text: 'Fixture subject'}); return e.d.querySelector('.opc-reply textarea'); }
+    if (host === 'reply') { const opened = e.w.opcReply.open({star: {key, ref: 'inert'}, title: 'Fixture subject', who: 'assistant', text: 'Fixture subject'}); if (opened) e.lifetime.core = e.w.opcComposer.get(); return e.d.querySelector('.opc-reply textarea'); }
     let w = e.w;
     if (host === 'session note') {
       w = e.child.contentWindow;
       for (const name of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'note-editor.js']) { const s = w.document.createElement('script'); s.textContent = await asset(name); w.document.body.append(s); }
     }
     w.opcNoteEditor.open({title: 'Fixture note', key: host === 'session note' ? 'session:fixture' : key, text: '', save: async () => true});
+    if (w.opcNoteEditor.isOpen()) e.lifetime.core = e.w.opcComposer.get();
     return w.document.querySelector('.opc-note-editor textarea');
   }
   async function trace(host, outcome = 'valid') {
@@ -85,23 +107,23 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
       typed.text === 'before NEXT after' && typed.main === 'MAIN WORDS KEPT' && typed.mainStart === 2 && typed.mainEnd === 6, {before, after, typed});
     record(host + ' ' + outcome + ': normal startup timers resume with no extra transport or uncaught error', after.mainReady && e.probe.errors.length === 0 && !e.probe.requests.some(r => r.method === 'POST'), e.probe.errors);
     if (outcome !== 'valid') record(host + ' ' + outcome + ': failed saved validation stays unaccepted and keeps the draft', !!e.state.claudeTargetError && !e.state.claudeTarget && e.main.value === 'MAIN WORDS KEPT');
-    e.frame.remove();
+    await disposeStartupFocus(e.lifetime);
   }
   async function attempt(name, fn) { try { await fn(); } catch (error) { record(name + ': fixture reached an unexpected setup or runtime failure', false, String(error.stack || error)); } }
   try {
     if (group === 'reply') {
       await attempt('Reply startup', () => trace('reply'));
-      await attempt('uncovered startup', async () => { const e = await boot(); await e.finish(); record('ordinary uncovered startup focuses the main draft', e.d.activeElement === e.main && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
+      await attempt('uncovered startup', async () => { const e = await boot(); await e.finish(); record('ordinary uncovered startup focuses the main draft', e.d.activeElement === e.main && e.main.value === 'MAIN WORDS KEPT'); await disposeStartupFocus(e.lifetime); });
       await attempt('ordinary Send button', async () => { const e = await boot({saved: false}); e.state.backend = 'opencode'; e.state.target = {id: 'ses_focus001', title: 'Fixture', agent: 'manager'};
         const button = e.d.getElementById('send-btn'); button.disabled = false; button.focus(); button.click();
         await until(() => e.probe.requests.some(r => r.url === '/api/send') && !e.state.sending, 'ordinary Send');
-        record('ordinary Send returns focus after its own button disable, without a new choice', e.d.activeElement === e.main && e.main.value === ''); e.frame.remove(); });
+        record('ordinary Send returns focus after its own button disable, without a new choice', e.d.activeElement === e.main && e.main.value === ''); await disposeStartupFocus(e.lifetime); });
       await attempt('ordinary Refine button', async () => { const e = await boot({saved: false}), omit = e.d.getElementById('native-no-context'); omit.checked = true; omit.dispatchEvent(new e.w.Event('change', {bubbles: true}));
         const button = e.d.getElementById('refine-btn'); button.focus(); button.click(); await until(() => e.probe.models.length === 1, 'ordinary Refine');
         e.probe.models[0]('Cleaned words.'); await until(() => e.main.value === 'Cleaned words.', 'Refine result');
-        record('ordinary Refine returns focus after replacing its own button, without a new choice', e.d.activeElement === e.main); e.frame.remove(); });
+        record('ordinary Refine returns focus after replacing its own button, without a new choice', e.d.activeElement === e.main); await disposeStartupFocus(e.lifetime); });
       await attempt('new deliberate focus', async () => { const e = await boot(), input = e.d.createElement('input'); e.d.body.append(input); input.focus(); input.value = 'settings'; input.setSelectionRange(3, 3); await e.finish();
-        input.ownerDocument.execCommand('insertText', false, 'X'); record('a newer uncovered deliberate input keeps its focus, text and caret', e.d.activeElement === input && input.value === 'setXtings' && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
+        input.ownerDocument.execCommand('insertText', false, 'X'); record('a newer uncovered deliberate input keeps its focus, text and caret', e.d.activeElement === input && input.value === 'setXtings' && e.main.value === 'MAIN WORDS KEPT'); await disposeStartupFocus(e.lifetime); });
       await attempt('two independent tabs', async () => { const a = await boot(), b = await boot(), ba = await open(a, 'reply'), bb = await open(b, 'reply');
         ba.value = 'A words'; ba.dispatchEvent(new a.w.Event('input', {bubbles: true})); ba.setSelectionRange(1, 1);
         bb.value = 'B words'; bb.dispatchEvent(new b.w.Event('input', {bubbles: true})); bb.focus(); bb.setSelectionRange(2, 2);
@@ -109,9 +131,9 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
         const before = {a: observe(a, ba), b: observe(b, bb)}; await b.finish(); await a.finish();
         record('two independent editor pages retain their own Reply carets; neither late main focuses and the chosen page keeps focus in reversed completion order',
           lateA === 0 && lateB === 0 && b.d.activeElement === bb && ba.value === 'A words' && bb.value === 'B words' && ba.selectionStart === 1 && bb.selectionStart === 2 && a.main.value === 'MAIN WORDS KEPT' && b.main.value === 'MAIN WORDS KEPT',
-          {before, after: {a: observe(a, ba), b: observe(b, bb)}, lateA, lateB}); a.frame.remove(); b.frame.remove(); });
-      await attempt('renewal', async () => { const old = await boot(); old.frame.remove(); const e = await boot(), box = await open(e, 'reply'); box.value = 'renewed words'; box.setSelectionRange(3, 3);
-        old.probe.held[0].release('generation'); await e.finish(); record('a replacement pane keeps its visible Reply and words when the retired validation returns', e.d.activeElement === box && box.value === 'renewed words' && box.selectionStart === 3 && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
+          {before, after: {a: observe(a, ba), b: observe(b, bb)}, lateA, lateB}); await disposeStartupFocus(a.lifetime); await disposeStartupFocus(b.lifetime); });
+      await attempt('renewal', async () => { const old = await boot(); await disposeStartupFocus(old.lifetime); const e = await boot(), box = await open(e, 'reply'); box.value = 'renewed words'; box.setSelectionRange(3, 3);
+        old.probe.held[0].release('generation'); await e.finish(); record('a replacement pane keeps its visible Reply and words when the retired validation returns', e.d.activeElement === box && box.value === 'renewed words' && box.selectionStart === 3 && e.main.value === 'MAIN WORDS KEPT'); await disposeStartupFocus(e.lifetime); });
     } else {
       for (const host of ['item note', 'session note']) await attempt(host, () => trace(host));
       await attempt('failed validation', () => trace('item note', 'failure'));
@@ -121,8 +143,8 @@ globalThis.runStartupFocusChecks = async function runStartupFocusChecks(group) {
         await until(() => e.probe.models.length === 1 && !e.w.opcNoteEditor.isOpen(), 'background RA&S');
         const chosen = await open(e, 'item note', 'item:opencode:ses_focus001@chosen'); chosen.value = 'chosen words'; chosen.focus(); chosen.setSelectionRange(4, 4);
         e.probe.models[0]('Background words.'); await e.finish(); chosen.ownerDocument.execCommand('insertText', false, 'X');
-        record('unrelated background RA&S and late startup leave the newer note and its caret alone', e.d.activeElement === chosen && chosen.value === 'chosXen words' && e.main.value === 'MAIN WORDS KEPT'); e.frame.remove(); });
+        record('unrelated background RA&S and late startup leave the newer note and its caret alone', e.d.activeElement === chosen && chosen.value === 'chosXen words' && e.main.value === 'MAIN WORDS KEPT'); await disposeStartupFocus(e.lifetime); });
     }
-  } finally { for (const frame of frames) frame.remove(); }
+  } finally { for (const entry of frames) await disposeStartupFocus(entry); }
   return checks;
 };
