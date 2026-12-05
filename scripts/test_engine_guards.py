@@ -225,7 +225,8 @@ WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepe
                "interrupt", "resume", "fork", "start", "stop", "archive", "forget", "tag.batch", "add", "remove"}
 WRITERS_BY_NAME = {"record_steer", "WorkflowyHTTP", "edit_note", "write_note", "oc_prompt", "oc_create_session",
                    "oc_delete", "oc_fork", "oc_interrupt"}
-META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
+META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures",
+               "meta_records", "meta_retypes")
 
 
 def meta_imports_control(engine: Path) -> list[str]:
