@@ -384,6 +384,19 @@ def test_unread_native_caller_retains_its_session_id_not_terminal_authority():
     assert oc_ask.compose("What is next?", who).startswith(f"Question from session {sid} (not Dan).")
 
 
+def test_native_host_worker_role_uses_its_real_helper_label_without_manager_fork_rights():
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    caller = oc_managers.caller_of({}, {}, {"AGY_CONTEXT_EXECUTION_ID": sid}, None)
+    record = {"execution_id": sid, "role": "worker", "parent": "ses_lead", "socket": "[ap:JOB001]",
+              "labels": {"kind": "helper"}}
+    who = oc_managers.identity_of(caller, record)
+    assert who["kind"] == "helper" and who["lead"] == "ses_lead"
+    assert who["label"] == "helper on [ap:JOB001]"
+    record["labels"] = {"kind": "fork", "fork_source": "manager", "manager_session": "361"}
+    who = oc_managers.identity_of(caller, record)
+    assert who["kind"] == "worker" and who["fork"] is False and who["stamp"] is None
+
+
 # ------------------------------------------------------------------------------------ the rule table, non-Managers
 
 CONDUCTOR = oc_managers.identity_of(claude_caller(), {"role": "conductor", "program": "[ap:PROG01]",
