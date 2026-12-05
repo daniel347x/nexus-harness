@@ -463,7 +463,8 @@ def test_default_refresh_only_forces_primary_and_new_providers_without_recursing
     assert calls["claude"] == [("third", True, False), ("personal", False, False), ("work", False, False)]
     assert calls["census"].call_count == 1
     assert [(provider, kwargs.get("force")) for provider, kwargs in calls["read_provider"]] == [
-        ("kimi", True), ("zai", True), ("opencode-go", True), ("grok", True), ("openrouter", True), ("ollama", True)]
+        ("kimi", True), ("zai", True), ("opencode-go", True), ("grok", True), ("openrouter", True), ("ollama", True),
+        ("commandcode", True)]
     assert calls["new"] == []
 
 

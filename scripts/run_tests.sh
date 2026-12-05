@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run pytest with the MCP and allocator dependencies and private, short ext4 temp paths.
 # Paths and pytest selectors are relative to the caller's working directory.
+# --parallel N (opt-in): N pytest-xdist processes, a file each, then the exclusive group alone.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -100,15 +101,94 @@ mkdir "$run/tmp"
 export TMPDIR="$run/tmp"
 # The runner already passes -q; a caller's extra -q would give pytest -qq, which drops the
 # final "N failed, N passed in X s" line. Drop any caller -q/--quiet (one warning) instead.
+# --parallel N (opt-in) is the runner's own flag, never passed to pytest.
 quiet=""
+parallel=""
 args=()
-for arg in "$@"; do
-    case "$arg" in
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         -q|--quiet) quiet=1 ;;
-        *) args+=("$arg") ;;
+        --parallel)
+            if [ "$#" -lt 2 ]; then parallel="none"; else parallel="$2"; shift; fi
+            ;;
+        --parallel=*) parallel="${1#--parallel=}"; [ -n "$parallel" ] || parallel="none" ;;
+        *) args+=("$1") ;;
     esac
+    shift
 done
 if [ -n "$quiet" ]; then
     echo "run_tests.sh: dropping caller -q/--quiet; the runner already passes -q to pytest" >&2
 fi
-"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" "${args[@]}"
+if [ -z "$parallel" ]; then
+    "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" "${args[@]}"
+    exit 0
+fi
+
+# Parallel mode: pass 1 runs everything not marked `exclusive` in N pytest-xdist processes, a whole file per
+# process (--dist loadfile), each with its own basetemp (xdist) and TMPDIR (conftest.py); pass 2 then runs the
+# exclusive group (conftest.EXCLUSIVE: timing guards, performance budgets, real-process proofs) alone and
+# serially. A caller's -m expression narrows both passes. Exit: the first pass's failure, else the second's; 5 (no
+# tests collected) only when neither pass collected anything.
+case "$parallel" in
+    *[!0-9]*) parallel=0 ;;
+esac
+if [ "$parallel" -lt 2 ]; then
+    echo "run_tests.sh: --parallel needs a worker count of 2 or more, e.g. --parallel 4" >&2
+    exit 2
+fi
+markexpr=""
+rest=()
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+    arg="${args[$i]}"
+    case "$arg" in
+        -m) i=$((i + 1)); markexpr="${args[$i]:-}" ;;
+        -m*) markexpr="${arg#-m}" ;;
+        -n|-n*|--numprocesses|--numprocesses=*|--dist|--dist=*)
+            echo "run_tests.sh: --parallel sets the worker count and distribution itself; drop $arg" >&2
+            exit 2
+            ;;
+        *) rest+=("$arg") ;;
+    esac
+    i=$((i + 1))
+done
+xdist_missing="$("$PY" - <<'PY' 2>/dev/null || echo "pytest-xdist"
+import importlib
+
+try:
+    importlib.import_module("xdist")
+except Exception:
+    print("pytest-xdist")
+PY
+)"
+if [ -n "$xdist_missing" ]; then
+    echo "run_tests.sh: --parallel needs pytest-xdist in $PY (pinned in requirements-test.txt). Run: bash \"$SCRIPT_DIR/run_tests.sh\" --setup" >&2
+    exit 3
+fi
+parallel_expr="not exclusive"
+exclusive_expr="exclusive"
+if [ -n "$markexpr" ]; then
+    parallel_expr="($markexpr) and not exclusive"
+    exclusive_expr="($markexpr) and exclusive"
+fi
+started=$SECONDS
+first=0
+"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" -n "$parallel" --dist loadfile \
+    -m "$parallel_expr" "${rest[@]}" || first=$?
+first_s=$((SECONDS - started))
+echo "run_tests.sh --parallel $parallel: parallel pass exit $first in ${first_s} s; the exclusive group runs alone next" >&2
+started=$SECONDS
+second=0
+"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest-exclusive" -m "$exclusive_expr" "${rest[@]}" \
+    || second=$?
+second_s=$((SECONDS - started))
+code=0
+if [ "$first" -ne 0 ] && [ "$first" -ne 5 ]; then
+    code=$first
+elif [ "$second" -ne 0 ] && [ "$second" -ne 5 ]; then
+    code=$second
+elif [ "$first" -eq 5 ] && [ "$second" -eq 5 ]; then
+    code=5
+fi
+echo "run_tests.sh --parallel $parallel: parallel pass exit $first (${first_s} s) · exclusive pass exit $second (${second_s} s) · exit $code" >&2
+exit "$code"

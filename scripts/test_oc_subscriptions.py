@@ -70,9 +70,10 @@ def test_missing_file_is_legal_compatibility_set(tmp_path):
 def test_example_loads_and_shows_n_accounts_and_m_credentials():
     registry = subs.load(str(EXAMPLE))
     assert registry.error is None
-    assert len(registry.accounts) == 12
+    assert len(registry.accounts) == 13
     assert [a.provider for a in registry.accounts] == [
-        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "ledger"]
+        "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go",
+        "commandcode", "ledger"]
     assert [a.label for a in registry.accounts if a.provider == "claude"] == ["home", "office"]
     assert [a.label for a in registry.accounts if a.provider == "chatgpt"] == ["home", "office"]
     openrouter = next(a for a in registry.accounts if a.provider == "openrouter")
@@ -463,7 +464,7 @@ def test_clean_text_redacts_secrets_paths_and_emails_but_keeps_source():
 
 
 def test_api_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
-    providers = ("kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go")
+    providers = ("kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode")
     rows = [document(provider)["accounts"][0] for provider in providers]
     path = write_registry(tmp_path, {"schemaVersion": 1, "accounts": rows})
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
@@ -587,7 +588,8 @@ def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeyp
 
 def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):
     monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
-    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "ledger"]
+    assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go",
+                                   "commandcode", "ledger"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
     assert set(subs.SWITCHES) == {"claude", "chatgpt"}
     result = subs.snapshot()

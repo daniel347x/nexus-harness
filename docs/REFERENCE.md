@@ -95,7 +95,7 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
   warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
   that balance unknown rather than zero while `/key` usage still shows.
-- **A plan with no usage endpoint** (OpenCode Go, Command Code, StepFun, Copilot): a `ledger` account in the registry
+- **A plan with no usage endpoint** (StepFun, Copilot; OpenCode Go and Command Code have real readers): a `ledger` account in the registry
   (`--account ledger:LABEL`) estimates its windows from the usage database, our own calls at list prices against the
   plan's per-model allowance; it says it is an estimate, names unpriced calls, and is stale when calls have not loaded
   for 45 minutes.
@@ -258,8 +258,17 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   The launcher disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
   on exit. For another WSL venv, install the same requirements and set `OC_PY` to its Python.
   Only when assigned, the broad run is `bash scripts/run_tests.sh scripts --ignore=scripts/test_opencode_server.py
-  --ignore=scripts/oc_mcp_silence_test.py` (about 10 minutes), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
+  --ignore=scripts/oc_mcp_silence_test.py` (about an hour serially), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
   `oc_mcp_silence_test.py` is a live check, not a suite test. Windows cannot collect the suite (`os.getuid` and `fcntl`).
+  **`--parallel N` (opt-in; needs the pinned `pytest-xdist`):** pass 1 runs everything not marked `exclusive` in N
+  processes, a whole file each (`--dist loadfile`), each with its own basetemp and `TMPDIR`; pass 2 then runs the
+  exclusive group alone and serially: the files and tests in `EXCLUSIVE` (`scripts/conftest.py`, each with its reason:
+  wall-clock bounds of 2 s or less, performance budgets, loop lag, real-process proofs, ids that change per collection)
+  and any test marked `@pytest.mark.exclusive`; `test_run_tests.py` fails on an entry that names nothing. A caller's
+  `-m` narrows both passes; each pass prints its own summary, the runner a last stderr line with both exits, and the
+  exit is the first failing pass's. Test ids must be the same in every collection, or xdist refuses the whole parallel
+  pass and names the difference: give the parametrize fixed ids, or list the test. A new tight timing assertion goes
+  in the exclusive group too. Without the flag the run is serial.
 - **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
   compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
@@ -1820,7 +1829,7 @@ exactly the solver's pool-unit `rates` list (`--json --detail`: the whole report
 `allocator pools` reads); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units in the solver input.
 `usage_db sample` records one snapshot, including explicitly estimated ledger windows for
-Go, Command Code and Open Design. `oc.sh posture` bands those separate pools by the same
+any pool still on a ledger account (Open Design's month today; Go and Command Code read real meters). `oc.sh posture` bands those separate pools by the same
 worst-window rule as provider meters; their source data age and estimate labels stay visible.
 Posture treats a meter older than 15 minutes, or one reporting a failed or stale status, as unknown:
 it contributes no usage, room or burn. A family's bands use only its fresh logins, and read unknown when
