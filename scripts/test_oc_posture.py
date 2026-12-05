@@ -248,6 +248,30 @@ def test_new_deepseek_pools_keep_separate_families_without_inventing_missing_led
     conn.close()
 
 
+def test_a_configured_command_code_reader_retires_the_retained_ledger_estimate(tmp_path, monkeypatch):
+    import oc_subscriptions as subs
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    seed_meter(conn, "ledger", "commandcode", "monthly", [(M1 - HOUR, 6.0), (M1, 6.2)], resets=M1 + 600 * HOUR)
+    conn.execute("UPDATE quota_readings SET raw=? WHERE provider='ledger'",
+                 (json.dumps({"provider_data": {"opencode_providers": ["commandcode"]}}),))
+    seed_meter(conn, "commandcode", "main", "monthly", [(M1 - HOUR, 43.0), (M1, 44.5)],
+               resets=M1 + 312 * HOUR, unit="credits", limit=70.0)
+    conn.commit()
+    # With no reader enrolled the retained estimate is still the family's month, beside any real reading.
+    logins, _ = posture.read_logins(conn, M1, None, 95.0)
+    assert sorted((login["provider"], login["window"]) for login in logins) == [
+        ("commandcode", "monthly"), ("ledger", "monthly")]
+    registry = tmp_path / "subscriptions.json"
+    registry.write_text(json.dumps({"schemaVersion": 1, "accounts": [
+        {"provider": "commandcode", "label": "main", "plan": "GOAT",
+         "credentials": [{"kind": "opencode", "integration": "commandcode", "id": None}]}]}))
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(registry))
+    logins, _ = posture.read_logins(conn, M1, None, 95.0)
+    assert [(login["family"], login["provider"], login["used"], login["estimated"]) for login in logins] == [
+        ("cmdcode", "commandcode", 44.5, False)]
+    conn.close()
+
+
 @pytest.mark.parametrize("provider,window", [
     ("ollama", "monthly"), ("grok", "weekly"), ("kimi", "monthly"), ("zai", "weekly"),
     ("claude", "weekly"), ("chatgpt", "weekly"),

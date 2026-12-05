@@ -95,7 +95,7 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
   warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
   that balance unknown rather than zero while `/key` usage still shows.
-- **A plan with no usage endpoint** (OpenCode Go, Command Code, StepFun, Copilot): a `ledger` account in the registry
+- **A plan with no usage endpoint** (StepFun, Copilot; OpenCode Go and Command Code have real readers): a `ledger` account in the registry
   (`--account ledger:LABEL`) estimates its windows from the usage database, our own calls at list prices against the
   plan's per-model allowance; it says it is an estimate, names unpriced calls, and is stale when calls have not loaded
   for 45 minutes.
@@ -258,8 +258,17 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   The launcher disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
   on exit. For another WSL venv, install the same requirements and set `OC_PY` to its Python.
   Only when assigned, the broad run is `bash scripts/run_tests.sh scripts --ignore=scripts/test_opencode_server.py
-  --ignore=scripts/oc_mcp_silence_test.py` (about 10 minutes), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
+  --ignore=scripts/oc_mcp_silence_test.py` (about an hour serially), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
   `oc_mcp_silence_test.py` is a live check, not a suite test. Windows cannot collect the suite (`os.getuid` and `fcntl`).
+  **`--parallel N` (opt-in; needs the pinned `pytest-xdist`):** pass 1 runs everything not marked `exclusive` in N
+  processes, a whole file each (`--dist loadfile`), each with its own basetemp and `TMPDIR`; pass 2 then runs the
+  exclusive group alone and serially: the files and tests in `EXCLUSIVE` (`scripts/conftest.py`, each with its reason:
+  wall-clock bounds of 2 s or less, performance budgets, loop lag, real-process proofs, ids that change per collection)
+  and any test marked `@pytest.mark.exclusive`; `test_run_tests.py` fails on an entry that names nothing. A caller's
+  `-m` narrows both passes; each pass prints its own summary, the runner a last stderr line with both exits, and the
+  exit is the first failing pass's. Test ids must be the same in every collection, or xdist refuses the whole parallel
+  pass and names the difference: give the parametrize fixed ids, or list the test. A new tight timing assertion goes
+  in the exclusive group too. Without the flag the run is serial.
 - **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
   compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
@@ -1252,9 +1261,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   once, as the delivery table says, and `rule N --file F` is its own ruling on a halt the halt bar clearly answers,
   `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission; logged `ruled`). Any other `--rules` from it is
   refused. **`hold`'s class:** a class recorded where the item entered (a ring, a notice) decides, whatever `--urgent`
-  says; otherwise a held message of a program Dan waits on or a critical one goes at once, and so does `--urgent` (free
-  text whose own words are an at-once row); the rest wait for the batch. `hold` says when the table's class is not what
-  `--urgent` asked. It takes no cadence (no `--every`): the window is the table's.
+  says; otherwise a held message of a program Dan waits on or a critical one goes at once, to the Desk first (its
+  question, or a HALT stated only in its words: *The batch*, below), and `--urgent` (free text whose own words are an
+  at-once row) goes at once with the primary's copy first; the rest wait for the batch. `hold` records the kind that
+  decided (`delivery_kind`), and says when the table's class is not what `--urgent` asked and when an at-once item goes
+  to the Desk first. It takes no cadence (no `--every`): the window is the table's.
 - **The batch:** the role's batch duty (`engine.seats.batch.advance`, one step per pass of the engine's keeper; `tick
   --now` runs it by hand; no background process) sends one `📦 Batch B0007` to the primary's holder once its turn is
   closed, at the window's stored due time: the delivery table's window after the window opened (15 minutes, always;
@@ -1263,10 +1274,16 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
   spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
   (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
-  the Desk answers what it takes. An item a standing role answers is never
+  the Desk answers what it takes. A program's question goes the other way (Dan, [ap:C7XHYT]): a message the inbox held
+  by the table's `hold` row (a program's question, or a HALT stated only in its words; a recorded HALT rings as itself)
+  and a watch's `question` ring are left out of that copy and offered to the Desk first, as the allocator's own notices
+  are (below); what the Desk does not take, whatever the reason, reaches the primary at once, and a batch whose only
+  urgent items are these has no copy (`engine.seats.batch._desk_first`). Each offered item carries `primary_copy`,
+  whether the primary was sent it at once: a delivery fact, never a sign that Dan read it. An item held before these
+  kinds were recorded keeps its copy. An item a standing role answers is never
   offered, except the allocator's own notices ([ap:F8AWGW]): while someone holds the allocator, each is offered
-  under its current holder's page and left out of an urgent batch's at-once copy (with no other urgent item, the
-  batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
+  under its current holder's page and left out of an urgent batch's at-once copy (with no urgent item that keeps the
+  copy, the batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
   does not take it, keep `role:allocator`.
   A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
   nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
@@ -1299,7 +1316,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.failed` for an error stop, `seat.stalled`,
   `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question,
   death or error stop of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at
-  once (an urgent item the keeper sends on its next pass, whoever is on duty), and a finish sent at once ends Dan's
+  once (an urgent item the keeper sends on its next pass, whoever is on duty; its item records the ring's own kind,
+  `ring_kind`, and a question goes to the Desk first: *The batch*), and a finish sent at once ends Dan's
   wait on it; any other ring is held for the batch, whoever is on duty (a HALT held while the inbox covers also tells
   the inbox to apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is
   logged only (one
@@ -1356,8 +1374,9 @@ engine check.
 - `oc.sh standing delivery [--json]`: the delivery table in words, class by class, as the inbox's job page carries it;
   a table that does not load says why.
 - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: the Manager's mark that Dan is waiting on a program
-  (`seats_waits`): while it stands, the program's finish, HALT, question, death or error stop reaches the primary at
-  once. The delivery of its finish at once clears it by itself (`inbox_agent log`: `⏳ … Dan's wait on it ends`); a
+  (`seats_waits`): while it stands, the program's finish, HALT, death or error stop reaches the primary at once, and
+  its question (a `question` ring, or a message the inbox holds) goes at once to the Desk first, reaching the primary
+  at once if the Desk does not take it. The delivery of its finish at once clears it by itself (`inbox_agent log`: `⏳ … Dan's wait on it ends`); a
   HALT or an error stop leaves it standing; `--clear` clears it now. With no program it lists the marks in one line, as `oc.sh managers` shows them
   (`Dan waits on:`, only while one stands). A program whose status-page entry [ap:153CP4] says `class: critical` is
   sent at once the same way, unmarked.
@@ -1820,7 +1839,7 @@ exactly the solver's pool-unit `rates` list (`--json --detail`: the whole report
 `allocator pools` reads); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units in the solver input.
 `usage_db sample` records one snapshot, including explicitly estimated ledger windows for
-Go, Command Code and Open Design. `oc.sh posture` bands those separate pools by the same
+any pool still on a ledger account (Open Design's month today; Go and Command Code read real meters). `oc.sh posture` bands those separate pools by the same
 worst-window rule as provider meters; their source data age and estimate labels stay visible.
 Posture treats a meter older than 15 minutes, or one reporting a failed or stale status, as unknown:
 it contributes no usage, room or burn. A family's bands use only its fresh logins, and read unknown when

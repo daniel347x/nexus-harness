@@ -20,6 +20,10 @@
 #             "critical" (its entry on the status page [ap:153CP4] says class: critical)
 #   class     "at once" (straight to the primary, now) · "batch" (the inbox's next batch, within the window) ·
 #             "log only" (journalled, `oc.sh inbox_agent log` prints it, never sent)
+#             At once, a program's question goes to the Desk first (Dan, [ap:C7XHYT]): a message the inbox holds by
+#             the `hold` kind, and a watch's question (a seat.halted ring of kind question), are offered to the Desk
+#             before the primary, and what the Desk does not take reaches the primary at once
+#             (engine.seats.batch._desk_first); a finish, HALT, PARTIAL, death or error stop reaches it first.
 #   why       the row in words (the inbox's job page shows them)
 # A message no row matches goes in the batch: when in doubt it reaches the Manager, never log only.
 
@@ -28,7 +32,7 @@ window = "15m"   # the batch window, always: Dan's ruling; the hourly window whi
 # ------------------------------------------------------------------------------------------------------ at once
 
 [[row]]
-why = "a finish, HALT, question, death or turn that ended on an error of a program Dan is waiting on (`oc.sh standing wait-on`), or of a critical one"
+why = "a finish, HALT, death or turn that ended on an error of a program Dan is waiting on (`oc.sh standing wait-on`), or of a critical one; its question goes at once to the Desk first, and to the primary if the Desk does not take it"
 kinds = ["socket.landed", "seat.halted", "seat.gone", "seat.failed"]
 programs = ["waited on", "critical"]
 class = "at once"
@@ -57,7 +61,7 @@ senders = ["Engine check"]
 class = "at once"
 
 [[row]]
-why = "a message the inbox holds from a program Dan is waiting on, or a critical one: its HALT or question"
+why = "a message the inbox holds from a program Dan is waiting on, or a critical one (its question, or a HALT it states only in words): at once to the Desk first, and to the primary if the Desk does not take it"
 kinds = ["hold"]
 programs = ["waited on", "critical"]
 class = "at once"

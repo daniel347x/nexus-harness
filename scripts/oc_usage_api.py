@@ -289,7 +289,8 @@ def _safe_error(error: BaseException) -> str:
 
 def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: str, path: Path,
                  fetch: Callable[[str, dict], Any], now: float, fixed_now: bool, force: bool) -> dict:
-    """Read through the default single GET or a provider's composite-fetch hook, then normalize."""
+    """Read through the default single GET or a provider's composite hook (``fetch(fetch, url, headers,
+    context)``: the same GET, and the last good read's provider_data with the clock), then normalize."""
     state = _read_state(path, identity)
     good = state.get("last_good") if isinstance(state.get("last_good"), dict) else None
     retry_at = state.get("retry_at") if isinstance(state.get("retry_at"), (int, float)) else 0
@@ -300,8 +301,14 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
     if good and not force and isinstance(observed, (int, float)) and 0 <= now - observed < CACHE_TTL:
         return _fresh(good, account, now)
     try:
-        fetch = spec.get("fetch") or fetch
-        body = fetch(spec["url"], spec["headers"](api_key))
+        compose = spec.get("fetch")
+        if compose is None:
+            body = fetch(spec["url"], spec["headers"](api_key))
+        else:
+            # A composite hook wraps the same single GET (the injected or the default one) and sees what the
+            # last good read learned, so an optional later read can wait while its answer still holds.
+            context = {"previous": good.get("provider_data") if good else None, "now": now}
+            body = compose(fetch, spec["url"], spec["headers"](api_key), context)
         parsed = spec["parse"](body)
         if not parsed.get("windows") and not parsed.get("balances") and not spec.get("allow_empty"):
             raise ProviderError("usage endpoint returned no quota windows or balances")

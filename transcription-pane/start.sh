@@ -3,12 +3,19 @@
 #   bash transcription-pane/start.sh          start in the background (log: ~/.local/state/opencode-companion/transcription-pane.log)
 #   bash transcription-pane/start.sh stop     stop it
 #   bash transcription-pane/start.sh status   is it running?
+#   -h | --help anywhere in the arguments    show usage without starting or stopping
 #   bash transcription-pane/start.sh restart [--max SECONDS]
 #       waits for a quiet moment (no Send, Refine or control in flight in the pane, and every live
 #       Manager's reply finished), then stops, starts and checks that the page answers. Open pane tabs
 #       resync by themselves. From a Manager's own turn, run it in the background: it restarts once
 #       that turn has ended. --max gives up (exit 3, nothing restarted) instead of waiting on.
 set -u
+for arg in "$@"; do
+  case "$arg" in
+    -h|--h|--he|--hel|--help)
+      echo "usage: $0 [start|stop|status|restart [--max SECONDS]]"; exit 0 ;;
+  esac
+done
 HERE="$(cd "$(dirname "$0")" && pwd)"
 STATE="$HOME/.local/state/opencode-companion"
 PID="$STATE/transcription-pane.pid"

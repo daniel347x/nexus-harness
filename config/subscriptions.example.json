@@ -77,6 +77,12 @@
       "credentials": [{"kind": "opencode", "integration": "opencode-go", "id": null}]
     },
     {
+      "provider": "commandcode",
+      "label": "main",
+      "plan": "GOAT",
+      "credentials": [{"kind": "opencode", "integration": "commandcode", "id": null}]
+    },
+    {
       "provider": "ledger",
       "label": "go",
       "enabled": false,

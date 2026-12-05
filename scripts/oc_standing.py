@@ -16,9 +16,9 @@
                                                  handed over (the keeper runs the same step every minute)
     oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]
                                                  Dan is waiting on a program (the Manager's mark): its finish, HALT,
-                                                 question, death or error stop reaches the primary at once; the
-                                                 finish's delivery clears it by itself. No program: the programs
-                                                 waited on now
+                                                 death or error stop reaches the primary at once, its question goes
+                                                 to the Desk first; the finish's delivery clears it by itself. No
+                                                 program: the programs waited on now
     oc.sh standing delivery [--json]             the delivery table (config/delivery.toml), in words: what reaches
                                                  Dan at once, in the batch (its window) or only in the log
 
@@ -211,14 +211,15 @@ def waits_line(marks: list[dict]) -> str:
     if not marks:
         return "Dan waits on: no program (oc.sh standing wait-on \"[ap:PROG]\" marks one)"
     return "Dan waits on: " + " · ".join(f"{m['program']} (since {_hhmm(m['set_at'])})" for m in marks) + \
-        " — each one's finish, HALT, question, death or error stop reaches the primary at once"
+        " — each one's finish, HALT, death or error stop reaches the primary at once, and its question goes to " \
+        "the Desk first"
 
 
 # @beacon[
 #   id=oc-standing@wait_on,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing wait-on "[ap:PROG]" [--clear]: the Manager's mark that Dan is waiting on a program (engine.seats.policy.wait_on / clear, table seats_waits), so the delivery table sends its finish, HALT, question, death or error stop at once; the ring that sends its finish clears it by itself. With no program it lists the programs waited on now (one line, as oc.sh managers shows it); the log records each change.,
+#   comment=oc.sh standing wait-on "[ap:PROG]" [--clear]: the Manager's mark that Dan is waiting on a program (engine.seats.policy.wait_on / clear, table seats_waits), so the delivery table sends its finish, HALT, question, death or error stop at once (its question to the Desk first: engine.seats.batch._desk_first); the ring that sends its finish clears it by itself. With no program it lists the programs waited on now (one line, as oc.sh managers shows it); the log records each change.,
 # ]
 def wait_on(program: str | None, *, clear: bool = False, as_json: bool = False) -> int:
     """Set, clear or list the waited-on mark → exit code (0; 2 for a handle that is not a program root)."""
@@ -236,8 +237,9 @@ def wait_on(program: str | None, *, clear: bool = False, as_json: bool = False) 
     elif program:
         mark = policy.wait_on(store, program, by=by)
         oc_inbox_agent.log_event("wait-on", program=mark["program"], by=by)
-        print(f"{mark['program']}: Dan is waiting on it: its finish, HALT, question, death or error stop reaches the "
-              "primary at once; the delivery of its finish clears this by itself (--clear clears it now)")
+        print(f"{mark['program']}: Dan is waiting on it: its finish, HALT, death or error stop reaches the primary at "
+              "once, and its question goes to the Desk first; the delivery of its finish clears this by itself (--clear "
+              "clears it now)")
     marks = policy.waits(store)
     print(json.dumps(marks, ensure_ascii=False, indent=1) if as_json else waits_line(marks))
     return 0
@@ -361,8 +363,9 @@ def main(argv=None) -> int:
     moves.add_argument("--titles", help="a JSON {page: title} instead of reading the role Docks")
     moves.add_argument("--coverage", help="a JSON of the host's coverage state (next_wake_at, last_check_at)")
     moves.add_argument("--json", action="store_true")
-    waiting = verbs.add_parser("wait-on", help="Dan is waiting on a program: its finish, HALT, question, death or "
-                                               "error stop goes at once (the Manager's mark; no program: list them)")
+    waiting = verbs.add_parser("wait-on", help="Dan is waiting on a program: its finish, HALT, death or error stop "
+                                               "goes at once, its question to the Desk first (the Manager's mark; no "
+                                               "program: list them)")
     waiting.add_argument("program", nargs="?", help="the program's root, [ap:PROG]")
     waiting.add_argument("--clear", action="store_true", help="clear the mark now (its finish's delivery clears it)")
     waiting.add_argument("--json", action="store_true")
