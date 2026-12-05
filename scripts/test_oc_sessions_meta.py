@@ -69,20 +69,20 @@ def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot)
     meta = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
     progs, rest, states, coverage = snapshot(meta)
     by = {p.handle: p for p in progs}
-    assert set(by) == {P, Q} and [s["id"] for s in rest] == ["ses_probe01"]
+    assert set(by) == {P, Q} and [s["id"] for s in rest] == ["ses_title", "ses_probe01"]
     p = by[P]
     # its Conductor now is Meta's (the newest bound row's session is gone: none), never C7's highest number (-002)
     assert p.conductor is None and S.current(p) == "no current Conductor" and "current -002" not in S.program_row(p, states)
     assert (p.name, p.persisted, p.report_of_n) == ("Demo program", True, {1: "[ap:REPRT1]"})
-    # laid out by each member's own links (display only): -001 is its tenure; worker, seat and title seat under it
+    # laid out by each member's own links (display only): -001 is its tenure; worker and stamped seats under it
     assert list(p.conductors) == [1] and p.conductors[1].sid == "ses_c1" and not p.orphans
     under = {n.sid: n for n in p.conductors[1].children}
-    assert set(under) == {"ses_w", "ses_seat", "ses_title", "ses_hc"} and under["ses_w"].kind == "worker"
+    assert set(under) == {"ses_w", "ses_seat", "ses_hc"} and under["ses_w"].kind == "worker"
     assert under["ses_hc"].kind == "helper"      # a helper its Conductor leads directly (the old ladder: Unattributed)
     assert [(h.sid, h.kind) for h in under["ses_seat"].children] == [("ses_h", "helper")]
     assert states["ses_c1"] == "busy" and states["ses_probe01"] == "idle" and p.busy(states) == 1
     row = S.program_row(p, states)
-    assert row.startswith("🟢 ") and "· 6 sessions · 1 busy · last " in row and "📌 persisted" in row
+    assert row.startswith("🟢 ") and "· 5 sessions · 1 busy · last " in row and "📌 persisted" in row
     # Q is known to Meta only by its sessions (its root unread): listed with its member, read on Meta's cold path
     assert [n.sid for n in by[Q].nodes()] == ["ses_q"] and by[Q].read_error
     assert S.coverage_note(coverage) == ""
@@ -100,7 +100,7 @@ def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapsh
     p = next(p for p in progs if p.handle == P)
     row = S.program_row(p, states)
     assert row.startswith("❔ ") and "idle" not in row            # a lower bound, its Conductor UNKNOWN: never a pick
-    assert "· current UNKNOWN · at least 6 sessions, unread: opencode · 6 UNKNOWN · last " in row
+    assert "· current UNKNOWN · at least 5 sessions, unread: opencode · 5 UNKNOWN · last " in row
     assert S.coverage_note(coverage).startswith("⚠️ Meta: opencode silent since")
     plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, states)
     assert plans == [] and "UNKNOWN" in dict(refused)["ses_probe01"]
@@ -110,3 +110,43 @@ def test_a_named_program_is_shown_alone_with_no_unattributed_group(snapshot):
     meta = meta_indexed(roots=ROOTS, opencode=SESSIONS)
     progs, rest, _, _ = snapshot(meta, ["[ap:PROGAA]"])
     assert [p.handle for p in progs] == [P] and rest == []
+
+
+def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent(snapshot):
+    """D2.1 regression: 'not offered' never warns in coverage_note; a real antigravity outage ('silent') still must."""
+    from engine.meta import feeds as F
+
+    # Pure coverage_note checks across all 'not offered' reasons vs real outages
+    for reason in (
+        "not offered",
+        "not offered: no Antigravity adapter on this Meta",
+        "not offered: host predates antigravity_feed",
+        "not offered: this store's keeper predates the antigravity feed",
+    ):
+        assert S.coverage_note({"claude": "ok", "opencode": "ok", "antigravity": reason, "workflowy": "ok"}) == ""
+
+    silent = "silent since 2026-12-05 22:00 UTC: ConnectionError: host down"
+    assert S.coverage_note(
+        {"claude": "ok", "opencode": "ok", "antigravity": silent, "workflowy": "ok"}
+    ) == f"⚠️ Meta: antigravity {silent}"
+
+    # Real Meta + HostAntigravity + MemoryAntigravity end-to-end: predating host → no warning; host down → warns
+    meta_old = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    meta_old.feeds["antigravity"] = F.HostAntigravity(F.MemoryAntigravity(feed=False))
+    meta_old.step(T0 + 5)
+    _, _, _, cov_old = snapshot(meta_old)
+    assert cov_old["antigravity"].startswith("not offered:")
+    assert S.coverage_note(cov_old) == ""
+
+    meta_down = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    host = F.MemoryAntigravity(feed=True)
+    meta_down.feeds["antigravity"] = F.HostAntigravity(host)
+    meta_down.step(T0 + 5)
+    _, _, _, cov_ok = snapshot(meta_down)
+    assert cov_ok["antigravity"] == "ok" and S.coverage_note(cov_ok) == ""
+
+    host.down = True
+    meta_down.step(T0 + 10)
+    _, _, _, cov_down = snapshot(meta_down)
+    assert cov_down["antigravity"].startswith("silent since ")
+    assert S.coverage_note(cov_down).startswith("⚠️ Meta: antigravity silent since ")

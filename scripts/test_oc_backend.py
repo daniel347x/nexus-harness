@@ -530,3 +530,19 @@ def test_start_lock_serializes_and_reports(tmp_path):
                 pass
     with B.start_lock(host, budget=0.3):
         pass
+
+
+def test_preflight_claude_route_uses_typed_error_not_message_text(tmp_path, monkeypatch):
+    import oc_preflight as P
+    monkeypatch.setattr(B, "AGENT_DIR", tmp_path)
+    (tmp_path / "quick-opus55-high.md").write_text(
+        "---\nmodel: anthropic/claude-opus-5-5#high\nbackend: claude-code\n---\n")
+    with pytest.raises(B.ClaudeOnlyBackendError) as e:
+        B.backend_for("quick-opus55-high", settings=S(OC_CLAUDE_BACKEND="opencode"))
+    assert e.value.code == "claude_only_backend" and e.value.backend == "claude"
+    monkeypatch.setattr(B, "backend_for", lambda *a, **k: (_ for _ in ()).throw(
+        B.ClaudeOnlyBackendError("Completely reworded refusal.")))
+    assert P.claude_route("quick-opus55-high") == ("error", "Completely reworded refusal.")
+    monkeypatch.setattr(B, "backend_for", lambda *a, **k: (_ for _ in ()).throw(
+        SeatError("no model on this agent", code="missing_model")))
+    assert P.claude_route("conductor") == ("opencode", "no model on this agent")

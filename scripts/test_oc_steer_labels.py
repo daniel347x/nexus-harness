@@ -381,7 +381,8 @@ def test_the_inbox_agents_ruling_round_trips_every_parser(text):
         "text": message, "origin": "steer", "source_uuid": None}
     assert oc_claude_view.STEER_HEAD.match(message)                      # the vocabulary History reads with
     m = usage_db_turns.LABEL_RX.match(message)
-    assert m["sender"] == "Inbox-001" and m["verb"] == "rules" and usage_db_turns._sender_kind(m["sender"]) == "inbox"
+    assert m["sender"] == "Inbox-001" and m["verb"] == "rules"
+    assert not hasattr(usage_db_turns, "_sender_kind")
     assert oc_ask.question_of(message) == message
     assert oc_steer.STEER_KINDS[head["kind"]] == "relay"                  # the send stamp's kind for a ruling
 
@@ -397,8 +398,10 @@ def test_a_primarys_reply_route_names_the_manager_on_duty_while_the_inbox_agent_
 
 
 def test_the_usage_ledger_reads_the_inbox_agent_as_its_own_sender():
+    import oc_stamp
     import usage_db_turns
-    assert usage_db_turns._sender_kind("Inbox-001") == "inbox"
+    stamp, warnings = oc_stamp.send_stamp(kind="steer", sender="Inbox-001", sender_kind="inbox")
+    assert stamp["sender_kind"] == "inbox" and not warnings
     assert usage_db_turns.LABEL_RX.match(f"Inbox-001 writes: {TEXT} (from Inbox-001, not Dan)")["sender"] == "Inbox-001"
 
 

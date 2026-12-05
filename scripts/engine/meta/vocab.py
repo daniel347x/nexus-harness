@@ -21,18 +21,17 @@ written as given on OpenCode (a given None clears what a fork's base had), and w
 
 A reader learns no spelling either: ``metadata_of(record)`` is a Claude host record's relationships in the OpenCode
 spelling (Meta's Claude adapter, ``rules.session_of``, reads through it), and ``line_of(session)`` is the line a
-session's start stamped, on either backend. ``socket_line(title)`` is the line a socket's title names (Meta's one
-parser, ``rules.parse_title``): a start's default when it is given no ``--line``.
+session's start stamped, on either backend. ``socket_line(title, note=None)`` reads a socket note's typed
+``dispatch.line`` field (never title wording) as a start's default when it is given no ``--line``.
 
 Pure: the standard library, ``oc_stamp`` (the handle form) and Meta's rules. No I/O.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 import oc_stamp
-
-from . import rules
 
 # Each fact a Start states → (its OpenCode metadata key, its Claude label key, its Claude record field); None: that
 # backend has no such spelling. Two facts are spelled apart: a Conductor's own number is the Claude label `registry_n`,
@@ -125,10 +124,25 @@ def clean_line(value) -> str | None:
     return text if len(text) <= LINE_MAX else text[:LINE_MAX - 1].rstrip() + "…"
 
 
-def socket_line(title) -> str | None:
-    """The line a socket's title names (Meta's one parser, ``rules.parse_title``: the words before ``· Leg N``), the
-    default of a start given no --line; None when the title names none."""
-    return clean_line(rules.parse_title(title).get("line")) if title else None
+_DISPATCH_FENCE_RE = re.compile(r"```(?:yaml)?[ \t]*\n(.*?)```", re.S | re.I)
+_DISPATCH_LINE_RE = re.compile(r"^[ \t]+line[ \t]*:[ \t]*([^\n#]+)", re.M)
+
+
+def socket_line(title=None, *, note: str | None = None) -> str | None:
+    """The typed `dispatch.line:` declared in a socket note, as a start's default when given no --line.
+
+    Socket titles are never parsed for line names; a socket without a typed `dispatch.line` returns None.
+    """
+    if not isinstance(note, str) or not note:
+        return None
+    for block in _DISPATCH_FENCE_RE.findall(note):
+        if re.search(r"^\s*dispatch\s*:\s*$", block, re.M):
+            match = _DISPATCH_LINE_RE.search(block)
+            if match:
+                val = match.group(1).strip().strip("\"'")
+                if val and val.lower() not in ("null", "none", "~"):
+                    return clean_line(val)
+    return None
 
 
 def _facts(start: Start) -> dict:
@@ -203,7 +217,7 @@ def antigravity(start: Start, **own) -> tuple[dict, dict]:
 #   id=engine-meta@metadata_of,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A Claude host record's relationships in the OpenCode spelling (the read half of the two spellings; rules.session_of, Meta's Claude adapter, reads through it): program from the record or its program_core label, socket, kind (else a helper or base role), quick, quick_program, parent seat, the Conductor's id (conductor_id label, else owning_conductor) and number, Manager Session, seat role, fork source and the stamped line.,
+#   comment=A Claude or Antigravity host record's relationships in the OpenCode spelling (the read half of the two spellings; rules.session_of and rules.agy_session read through it): program from the record or its program_core label, socket, kind (else a conductor, helper or base role), standing_role, quick, quick_program, parent seat, the Conductor's id (conductor_id label, else owning_conductor) and number, Manager Session, seat role, fork source (forked_from and fork_source) and the stamped line.,
 # ]
 def metadata_of(record: dict) -> dict:
     """The relationship keys of one Claude host record (or a Catalog card in the record's names), spelled as OpenCode
@@ -211,16 +225,22 @@ def metadata_of(record: dict) -> dict:
     labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
     role = record.get("role")
     core = labels.get("program_core")
+    n = labels.get("conductor_n")
+    if n is None:
+        n = labels.get("registry_n")
     return {
         "program": record.get("program") or (f"[ap:{core}]" if core else None), "socket": record.get("socket"),
-        "kind": labels.get("kind") or (role if role in ("helper", "base") else None), "quick": labels.get("quick"),
+        "kind": labels.get("kind") or (role if role in ("conductor", "helper", "base") else None),
+        "standing_role": labels.get("standing_role"),
+        "quick": labels.get("quick"),
         "quick_program": labels.get("quick_program"),
         "parent_seat": record.get("parent") or labels.get("parent_seat"),
         "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
-        "conductor_n": labels.get("conductor_n"), "manager_session": labels.get("manager_session"),
+        "conductor_n": n, "manager_session": labels.get("manager_session"),
         "seat_role": labels.get("seat_role"),
         # A fork's base: a Manager's quick fork worker is grouped under that Manager (the ladder's "fork source").
         "forked_from": record.get("forked_from"),
+        "fork_source": labels.get("fork_source"),
         "line": clean_line(labels.get("line")),
     }
 

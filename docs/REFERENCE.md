@@ -1340,7 +1340,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
 - **Watches** (the engine's, `engine.switchboard.watches`, spec [ap:D0GOY0] §15; the inbox arms nothing): every
   Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's, a self-resume) registers its program, owned by the
   Manager on duty and resolved when it rings, whether or not the inbox covers; by hand, `watch (SESSION | "[ap:PROG]")
-  [--program "[ap:P]"] [--by WHO]`, `unwatch`, `watches [--json]` (the keeper, and each live watch). The keeper looks
+  [--program "[ap:P]"] [--by WHO]` (SESSION `cc-…`, `ses_…` or an exact `agy-‹uuid›`), `unwatch`, `watches [--json]`
+  (the keeper, and each live watch). An `agy-` seat rings `finished` only on a done turn whose required delivery is
+  complete and whose socket's newest Result or PARTIAL carries its own attribution line (`oc_agy.collection`'s rule);
+  anything else is attention, and attention while its native writer may still run says so: never start a replacement.
+  Its last words are that Result, or the host's reasons; never a `seat wait` on it. The keeper looks
   at each watched Conductor or seat every pass, follows a handover to the program's newest Conductor, and journals each
   new input with its **cause**, read from its send stamp: the inbox's relay, a question (`oc.sh ask`), Dan's ruling, a
   Manager's steer, a launch or resume, a notice, a message from inside the program, or unknown. A turn end **rings only
@@ -1569,8 +1573,13 @@ closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.js
 Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]), two steps of the keeper's pass on the
 same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
 program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
-a cursor), from three feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the NEXUS write
-journal) into an index in the store that `oc.sh meta rebuild` can drop. Durable record kinds live separately in
+a cursor), from four feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the host's stored
+Antigravity cards, the NEXUS write journal) into an index in the store that `oc.sh meta rebuild` can drop. An `agy-`
+session (a native Neon seat) is a first-class session: its state is the host's stored phase (`UNKNOWN` while the host is
+unsure or silent; `busy` while its card reads attention with its writer not proved settled; `ended` once its owner is
+gone), read through `changes`, `select` and `inputs` only, never the host's `state`. A host that does not advertise
+`antigravity_feed` leaves the feed `not offered` (its cursor row: `silent: host predates antigravity_feed`), which
+changes nothing for Claude, OpenCode or Workflowy. Durable record kinds live separately in
 `engine.meta.records` (`meta.records`, independent of the index); rebuilding the index never drops kinds or retype
 history. A source it cannot read is `UNKNOWN` in the
 answer's coverage, never idle or gone. **The Switchboard** (`scripts/engine/switchboard/`) acts on what Program Core
@@ -2188,8 +2197,9 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
   session of the program on OpenCode, Claude and Neon (Antigravity, read from the host's own hook records). A primary
-  worker has no parent seat and an IMPL row, or a RESEARCH, PROSE or unknown row on a leg or unit RESULT socket
-  (`#prog-result`); each session row says why.
+  worker has no parent seat, is not on a SUPPORT socket, and has an IMPL row, or a RESEARCH, PROSE or unknown row on a
+  leg or unit RESULT socket (classified from the current Workflowy cache title and tags when resolved, falling back to
+  telemetry's socket title); each session row says why.
 - `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
@@ -2296,10 +2306,13 @@ no room or band. `oc.sh usage_neon [--json]` reads the same meter; `docs/usage-d
 calibration ([ap:NVRZK6]). Account identity is unknown, and Dan switches native
 accounts by hand. It remains selectable when the measured Claude and GPT families are short, subject to the
 ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias. Explicit
-`--model antigravity/gemini-4-neon --variant xhigh` Conductor routing, admission and
-`execution: {backend: antigravity, id: "agy-…"}` registry binding (`role: worker`, labels
-`standing_role: conductor` + `result_required: "false"`, never reusing `kind`) are wired in the CLI/registry
-foundation (Piece A); Conductor prompt/launch remains Piece B.
+`--model antigravity/gemini-4-neon --variant xhigh` Conductor routing, admission, `systemPrompt.append`
+Conductor prompt composition (`seat_prompt.compose_agy_conductor_prompt`), `oc.sh launch` / `oc.sh quick`
+launch, ignition, adoption, fresh-successor self-resume and handover bookkeeping (`conductor_bookkeeping`),
+`oc_freeze.live_sessions` liveness, and `execution: {backend: antigravity, id: "agy-…"}` registry binding
+(`role: worker`, labels `standing_role: conductor` + `result_required: "false"`, never reusing `kind`) are
+wired (Pieces A–B); Meta/watch (Piece D), incoming steer/ask (Piece E), native fork/resume (Piece F) and the
+live proof (Piece G) follow.
 Separately, Kimi Code launches and idle-seat resumes refuse at four
 open seats (exit 10, no override), naming each counted program, role and session plus the same-level Sol fallback.
 Open means active, retrying, pending input or waiting on an own background shell, or an idle Conductor on a

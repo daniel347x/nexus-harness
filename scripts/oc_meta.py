@@ -22,7 +22,10 @@ A count of listed sessions (a program's members, a socket's sessions, the overvi
 ‹backends›`` when Meta lists them only in part (``engine.meta.unread``: a backend silent, or the index's OpenCode
 history not whole: ``backfill incomplete`` in the coverage), never 0 as if there were none.
 
-Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Reads and dry runs open the store read-only
+Sessions come from three backends (``claude``, ``opencode``, ``antigravity``: the Claude host's native ``agy-`` seats,
+read from its stored cards); while the host does not offer the Antigravity feed its coverage reads ``not offered``.
+Every verb takes --json. Exit 0 known · 3 a source silent (the Antigravity feed not offered counts only for an
+``agy-`` session's own answer) · 4 not found. Reads and dry runs open the store read-only
 (``Store.reader``); only ``rebuild``, ``backfill``, ``retype`` and ``backfill-kinds`` write it.
 ``export`` writes only the Library's files;
 ``rebuild`` empties the index (``--dry-run`` says what it would empty); ``backfill`` adds only the OpenCode sessions the
@@ -223,11 +226,14 @@ def _ask(handles, meta, question: str) -> tuple[set, list]:
     return found, unread
 
 
-def _silent(coverage: dict) -> bool:
-    """A source the answer needed was silent: the index's feeds when the index answered, else the sources it read."""
+def _silent(coverage: dict, backend: str | None = None) -> bool:
+    """A source the answer needed was silent: the index's feeds when the index answered, else the sources it read. The
+    Antigravity feed not offered (a host that predates antigravity_feed) counts only for an Antigravity session's own
+    answer (``backend``); for every other answer it changes nothing."""
     cov = coverage or {}
     fresh = "now" in str(cov.get("index") or "")
-    return any(str(v).startswith(("silent", "stale")) for k, v in cov.items()
+    native = ("silent", "stale") + (("not offered",) if backend == "antigravity" else ())
+    return any(str(v).startswith(native if k == "antigravity" else ("silent", "stale")) for k, v in cov.items()
                if k != "index" and (not fresh or "never read" not in str(v)))
 
 
@@ -429,25 +435,15 @@ def _workers_read():
 
 
 def _old_socket(session, prompt):
-    """``oc_view_reports.socket_of_worker`` before Leg 6, over the first prompt it read: the stamp's socket, else the
-    worker clause's successor ("then read"), else "socket … [ap:…]", else the first "read [ap:…]"."""
-    import re
-    from engine.meta.rules import metadata, program_handle
-    socket = program_handle(metadata(session).get("socket"))
-    if socket or prompt is None:
-        return socket
-    match = re.search(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", prompt, re.I)
-    if not match:
-        match = re.search(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", prompt, re.I)
-    if not match:
-        match = re.search(r"\bread\s+(\[ap:[A-Z0-9]+\])", prompt, re.I)
-    return program_handle(match[1]) if match else None
+    """Typed session socket reader (shares ``rules.session_socket``; never parses prompt prose)."""
+    from engine.meta.rules import session_socket
+    return session_socket(session)[0]
 
 
 def _old_kind(card, root, entry):
-    """``oc_view_now.program_kind`` before Leg 6: the card's kind, a cached root heading's (its title words), then the
-    sessions' evidence (a Conductor's ``quick_program`` stamp, its title's ⚡, a member's ``quick`` flag)."""
-    from oc_running import CONDUCTOR_RE, metadata
+    """Program kind from typed sources only: card kind, root kind, Conductor ``quick_program`` stamp, or member
+    ``quick`` stamp (never title emoji)."""
+    from engine.meta.rules import metadata
     for source in (card, root):
         if source and source.get("kind") in ("full", "quick"):
             return source["kind"]
@@ -457,11 +453,6 @@ def _old_kind(card, root, entry):
         stamp = metadata(conductor).get("quick_program")
         if isinstance(stamp, bool):
             return "quick" if stamp else "full"
-    if entry.conductors:
-        title = entry.conductors[-1].get("title") or ""
-        prefix = CONDUCTOR_RE.match(title)
-        name = title[prefix.end():].lstrip(" ·:-–—") if prefix else title.strip()
-        return "quick" if name.startswith("⚡") else "full"
     return "quick" if any(metadata(s).get("quick") is True for s in entry.members) else "full"
 
 
@@ -722,8 +713,8 @@ def _seal_compare(meta, handle) -> dict:
             "blockers": {"old": old_blockers[:5], "meta": new_blockers[:5]},
             "ended": {"old": len(old_ids) - len(old_live), "meta": len(said) - len(new_live),
                       "history_pruned": len(pruned & set(said))},
-            "coverage": {k: v for k, v in (view.coverage or {}).items() if k in ("claude", "opencode", "workflowy",
-                                                                                  "linked", "history")}}
+            "coverage": {k: v for k, v in (view.coverage or {}).items() if k in ("claude", "opencode", "antigravity",
+                                                                                  "workflowy", "linked", "history")}}
 
 
 def compare(meta, reader: str, handle: str) -> dict:
@@ -1271,7 +1262,7 @@ def main(argv=None) -> int:
         if verb in ("me", "session"):
             v = meta.session(None if verb == "me" else args.id)
             print(json.dumps(as_json(v), default=str) if args.json else show_session(v))
-            return 3 if _silent(v.coverage) else 0
+            return 3 if _silent(v.coverage, v.backend) else 0
         if verb == "socket":
             v = meta.socket(args.handle)
             print(json.dumps(as_json(v), default=str) if args.json else show_socket(v))

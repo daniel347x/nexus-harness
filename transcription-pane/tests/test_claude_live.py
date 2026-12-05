@@ -584,6 +584,8 @@ class LiveTests(unittest.TestCase):
         self.assertNotIn('SECRET', context['text'])
         self.assertTrue(context['text'].startswith('[USER]\n…🌈'))
         self.assertEqual(context['bytes'], len(context['text'].encode()))
+        self.assertTrue(context['exclusions'])
+        self.assertTrue(all(e.get('kind') == 'filtered' for e in context['exclusions']))
 
     def test_incidents_gap_missing_offload_oversize_and_no_control_routes(self):
         self.host.add(kind='incident', detail={'incident_id':'incident','category':'unknown',
@@ -651,6 +653,8 @@ class LiveTests(unittest.TestCase):
         # The oversized frame is listed and left out of Refine context; the rest stays (audit #7).
         context = self.reader.context(page['targetRef'], 1)
         self.assertIn('replay diagnostic, not in context: source-limit', [e['reason'] for e in context['exclusions']])
+        self.assertTrue(any(e.get('kind') == 'replay_diagnostic' and 'source-limit' in e['reason']
+                            for e in context['exclusions']))
         self.assertIn('[ASSISTANT]\n3', context['text'])
 
     def test_fallback_past_old_event_count_still_drains_and_refines(self):
@@ -818,7 +822,8 @@ class LiveTests(unittest.TestCase):
         self.assertIn('the question', context['text'])
         self.assertIn('a good answer', context['text'])
         self.assertNotIn('not qualified', context['text'])
-        self.assertTrue(any(e['reason'].startswith('replay diagnostic') and 'unsupported-native-block' in e['reason']
+        self.assertTrue(any(e.get('kind') == 'replay_diagnostic' and e['reason'].startswith('replay diagnostic')
+                            and 'unsupported-native-block' in e['reason']
                             for e in context['exclusions']))
 
     def test_selected_final_and_model_result_raw_hashes_refuse_substituted_bodies(self):

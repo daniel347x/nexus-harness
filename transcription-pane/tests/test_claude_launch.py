@@ -276,8 +276,10 @@ class NamesAndDefaults(unittest.TestCase):
         config = Path(self.temp.name) / '.oc_config.json'
         config.write_text(json.dumps({'manager_session': '182'}))
         self.assertEqual(next_session_name([], [], config), 'Manager-Session-183')
-        self.assertEqual(next_session_name(['Manager-Session-183'], [], config), 'Manager-Session-184')
-        self.assertEqual(next_session_name([], ['Manager-Session-190-a'], config), 'Manager-Session-191')
+        # Free-text names and transcript labels are never regex-parsed; only typed stamps count.
+        self.assertEqual(next_session_name(['Manager-Session-183'], ['Manager-Session-190-a'], config), 'Manager-Session-183')
+        self.assertEqual(next_session_name([], [], config, stamped=['183']), 'Manager-Session-184')
+        self.assertEqual(next_session_name([], [], config, stamped=['190']), 'Manager-Session-191')
         self.assertEqual(next_session_name([], [], Path(self.temp.name) / 'missing.json'), 'Manager-Session-1')
 
     def test_first_messages_default_to_dans_opener_save_privately_and_restore(self):

@@ -60,27 +60,11 @@ def short_title(value):
     return " ".join(str(value or "").split())[:120]
 
 
-FORK_MESSAGE = re.compile(r"^You are a FORK \(session cc-([0-9a-f-]{36})\) of cc-([0-9a-f-]{36})\b")
-
-
 def fork_base(record):
-    """The cc id whose seat this host record was forked from (forked_from, else the seat_base label), else None."""
-    base = record.get("forked_from") or (record.get("labels") or {}).get("seat_base")
+    """The cc id whose seat this host record was forked from (shared rules.fork_origin), else None."""
+    from engine.meta.rules import fork_origin
+    base = fork_origin(record)
     return base.removeprefix("cc-") if isinstance(base, str) and base else None
-
-
-def fork_message_base(row, sid):
-    """The base cc id when this row is the fork's own first message naming `sid` — a fork's own start, above which
-    every assistant record in its transcript is the base's, copied in and already read. Not this file's message
-    (an ancestor's, or any other row): None."""
-    content = (row.get("message") or {}).get("content")
-    if isinstance(content, list):
-        content = " ".join(part.get("text") or "" for part in content
-                           if isinstance(part, dict) and part.get("type") == "text")
-    if not isinstance(content, str):
-        return None
-    found = FORK_MESSAGE.match(content)
-    return found.group(2) if found and found.group(1) == sid else None
 
 
 def _object(value):
@@ -276,15 +260,12 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                 diagnostics["missing_agent_metadata"] += 1
             except (OSError, ValueError):
                 diagnostics["unreadable_agent_metadata"] += 1
-        # A fork's transcript carries the base's conversation above the fork message: those records are the base's
-        # API responses. A labelled fork without the message splits at its own launch time; with neither, the file's
-        # rows stay its own, exactly as before.
+        # A fork's transcript carries the base's conversation before the fork's typed launch boundary: those records
+        # are the base's API responses (shared rules.fork_origin / fork_boundary_epoch; never parsed from prompt text).
+        from engine.meta.rules import fork_boundary_epoch
         record = records.get(file_sid) or {}
         base = fork_base(record)
-        launch = record.get("first_launched_at")
-        launched = (launch if base and isinstance(launch, (int, float))
-                    and not isinstance(launch, bool) else None)
-        boundary = None
+        launched = fork_boundary_epoch(record) if base else None
         seen = []
         try:
             with path.open("rb") as handle:
@@ -307,11 +288,6 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                     sid = row.get("sessionId") or file_sid
                     if row.get("type") == "custom-title":
                         titles[sid] = short_title(row.get("customTitle"))
-                    if row.get("type") == "user" and boundary is None and not child:
-                        own = fork_message_base(row, file_sid)
-                        if own:
-                            boundary = line_number
-                            base = base or own
                     if row.get("type") != "assistant":
                         continue
                     msg = row.get("message") or {}
@@ -342,8 +318,7 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
             diagnostics["unreadable_transcript_files"] += 1
         for line_number, mid, sid, agent, at, request, counts in seen:
             copied = None
-            if base and (line_number < boundary if boundary is not None else
-                         launched is not None and at.timestamp() < launched):
+            if base and launched is not None and at.timestamp() < launched:
                 copied = base
                 diagnostics["copied_response_blocks"] += 1
             claims.setdefault(mid, []).append((sid, agent, copied))
@@ -361,7 +336,7 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                 if counts is not None:
                     old = response["counts"] or dict.fromkeys(FIELDS, 0)
                     response["counts"] = {k: max(old[k], counts[k]) for k in FIELDS}
-        if base and (boundary is not None or launched is not None):
+        if base and launched is not None:
             diagnostics["fork_boundaries"] += 1
 
     # A response belongs to the session that made the call: a row inside a session's own region wins over copies of

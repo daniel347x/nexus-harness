@@ -57,9 +57,7 @@ def _lane(call):
     if code in ("MGR_TOOL.INBOX", "MGR_TOOL.ALLOCATOR"):
         return code.split(".")[-1].lower()
     launcher = call["stamp_launcher"] or ""
-    title = (call["title"] or "").removeprefix("▸ ⚡ quick worker · ")
-    if (code == "MGR_TOOL.BOOM" or launcher.startswith(("oc_view.", "oc_view_find."))
-            or title.startswith(("Boom answer · ", "Boom research · ", "Boom evidence · ", "Boom find · "))):
+    if code in ("MGR_TOOL.BOOM", "MGR_TOOL.FINDER") or launcher.startswith(("oc_view.", "oc_view_find.")):
         return "boom"
     return "unattributed"
 

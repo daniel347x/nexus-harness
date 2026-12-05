@@ -948,6 +948,10 @@ def host_row_fields(record, placed=None) -> dict:
         fields['socket'] = record['socket']
     if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
         fields['managerSession'] = labels['manager_session']
+    from engine.meta.rules import fork_boundary_epoch
+    fork_at = fork_boundary_epoch(record)
+    if fork_at is not None:
+        fields['forkAt'] = fork_at
     if isinstance(record.get('label'), str) and record['label'].strip():
         fields['sessionLabel'] = fields['title']
     elif (fields['title'] == record.get('native_uuid') and isinstance(labels.get('title'), str)
@@ -1827,14 +1831,10 @@ class ClaudeFacade:
             return value if type(value) is int and 1 <= value <= 999 else None
 
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        # Field by field: Meta's number where it has one, else the labels' (a title's only when neither gives one).
+        # Field by field: Meta's number where it has one, else the typed launch labels (never parsed from title).
         n = number(placed.get('conductor_n'))
         if n is None:
             n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
-            if n is None and title and core and not fork:
-                prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
-                if prefix and number(int(prefix.group(1))):
-                    n, lineage['numberSource'] = int(prefix.group(1)), 'title'
         if n is not None:
             lineage['conductorN'] = n
         parent = placed.get('parent')            # Meta's parent where it has one, else the labels' by Meta's rule
@@ -2051,7 +2051,7 @@ class ClaudeFacade:
             'lifecycle': summary.get('lifecycle', self._lifecycle(summary)),
             'historySeam': {'policy': 'independent-provenance',
                 'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-        for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor'):
+        for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor', 'forkAt'):
             if key in summary:
                 row[key] = summary[key]
         for key in ('reconnectBlocked', 'lastContext'):
@@ -3318,7 +3318,10 @@ class ClaudeFacade:
             # Thinking levels come from the session's own native transcript records; an
             # unreadable or missing transcript only leaves the levels out (display only).
             try:
-                turns = self.history.host_turn_ledger(state.get('native_uuid'), state.get('cwd')) if scope == 'main' else None
+                from engine.meta.rules import fork_boundary_epoch
+                turns = (self.history.host_turn_ledger(
+                    state.get('native_uuid'), state.get('cwd'), fork_at=fork_boundary_epoch(state))
+                    if scope == 'main' else None)
             except (ReaderError, OSError):
                 turns = None
             numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
@@ -4035,7 +4038,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. An unsettled native body stays unread and reaches that rule as partial, preserving the shared body batches. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
+    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. An unsettled native body stays unread and reaches that rule as partial, preserving the shared body batches. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; each exclusion carries a typed kind (replay_diagnostic, body_limit, filtered) beside its human reason; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
@@ -4081,10 +4084,10 @@ class ClaudeFacade:
                 hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
                 if hit is not None:
                     touched.update(c for c in self._row_frames(row) if c in damaged)
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'replay diagnostic: ' + str(hit)[:160]})
+                    exclusions.append({'uuid': row['uuid'], 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic: ' + str(hit)[:160]})
                     continue
                 if row['prose_bytes'] > BODY_LIMIT:
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'body-limit'})
+                    exclusions.append({'uuid': row['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
                     continue
                 # A streaming row has no settled context body. Keep its frames unread, as the
                 # batch hint does, and still let the shared rule see its original partial fact.
@@ -4097,7 +4100,7 @@ class ClaudeFacade:
                     'kind': row['kind'], 'isMeta': False, 'text': prose,
                     'textBytes': len(prose.encode()), 'partial': row['status'] == 'partial'})
                 if admitted is None:
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'partial/internal/recovery/tool/unknown'})
+                    exclusions.append({'uuid': row['uuid'], 'kind': 'filtered', 'reason': 'partial/internal/recovery/tool/unknown'})
                     continue
                 label, prose = admitted
                 status = history.add(row['uuid'] or row['origin'], label, prose)
@@ -4111,7 +4114,7 @@ class ClaudeFacade:
             if not found:
                 raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
             # Diagnostics no context row carries (an event skipped whole) are listed first.
-            exclusions[:0] = [{'uuid': None, 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
+            exclusions[:0] = [{'uuid': None, 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
                               for cursor, status in damaged.items() if cursor not in touched][:20]
             self._authority_state(execution, generation, archived)
             changed = self._rows_changes(idx, 'main', revision) if stored else rows

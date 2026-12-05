@@ -35,10 +35,19 @@ META_KEYS = ("sid", "backend", "title", "agent", "model", "program", "socket", "
 LATER = 4_000_000_000_000   # 'now' far after every fixture: nothing is live
 
 
+GOLDEN_STAMPS = {
+    "ses_eae1fc423ffeFmtv1Wa6KXIkeL": {"line": "N07", "row": "IMPL.primary"},
+    "ses_eac38000affeSFv3D0cwcrXZ0Y": {"leg": 6, "row": "IMPL.primary"},
+    "cc-26927f06-595a-43ba-96aa-c1e0b7145e63": {"line": "U01", "row": "IMPL.primary"},
+    "ses_ead29a579ffeikSwkuC55ESien": {"row": "IMPL.primary"},
+    "ses_eb2048a54ffeCRflVs18nep52l": {"row": "IMPL.primary"},
+}
+
+
 def load_fixture(sid):
     with gzip.open(FIXTURES / f"{sid}.json.gz", "rt", encoding="utf-8") as f:
         d = json.load(f)
-    return d["session"], d["steps"]
+    return {**d["session"], **GOLDEN_STAMPS.get(sid, {})}, d["steps"]
 
 
 def classify(*sids):
@@ -86,7 +95,7 @@ def test_n07_leg6_shell_read_is_flagged_and_unit_comes_from_the_job():
     # the report-evidence etch under the job root [ap:65U1XB] (named by the leg's socket) starts finalization
     assert bd(leg6, "first_report_write") == (146, 427_020)
     assert leg6["job_root"] == "[ap:65U1XB]" and leg6["unit"] == "N07" and leg6["label"] == "Leg 6"
-    assert leg6["role_source"] == "title"
+    assert leg6["role_source"] == "launch stamp"
     assert leg6["line"] == ("N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · "
                             "report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2")
 
@@ -365,16 +374,23 @@ def fork_steps(sid):
     ]
 
 
-@pytest.mark.parametrize("provenance", [{}, {"kind": "fork", "created": 8_999_000}])
-def test_fork_starts_at_its_own_prompt_not_an_ancestor_even_without_labels(provenance):
-    s = {"sid": "cc-self", "backend": "claude", "title": "PROMPT AUTHOR", **provenance}
+@pytest.mark.parametrize("provenance", [
+    {"kind": "fork", "created": 8_999_000},
+    {"forked_from": "cc-ancestor", "created": 8_999_000},
+])
+def test_fork_starts_at_its_typed_launch_boundary_not_prompt_prose(provenance):
+    s = {"sid": "cc-self", "backend": "claude", "title": "Retitled fork", "row": "PROMPT_AUTHOR", **provenance}
     steps = fork_steps(s["sid"])
+    steps[4]["text"] = "Reworded fork launch prompt."
     first, later = T.basic_records(s, steps)
     assert first["start"] == {"idx": 4, "t": 9_000_000, "tokens": 336_499}
     assert first["end"]["tokens"] == 621_558
     assert T.pane_texts(first) == ("context 336 → 622 KT · 11 min",) * 2
     assert later["kind"] == "follow_up" and later["start"]["idx"] == 7
     assert len(steps) == 9 and steps[0]["i"] == 0  # no mutation or renumbering
+    # Without typed fork provenance, prompt wording alone never drops earlier steps.
+    bare = {"sid": "cc-self", "backend": "claude", "title": ""}
+    assert T.basic_records(bare, fork_steps("cc-self"))[0]["start"]["idx"] == 0
 
 
 @pytest.mark.parametrize("backend,provenance", [
@@ -392,16 +408,15 @@ def test_original_launch_is_the_fallback_not_latest_resume(backend, provenance):
     assert T.basic_records(s, steps)[0]["start"]["idx"] == 4
 
 
-@pytest.mark.parametrize("prompt", [
-    "You are a LEAD SEAT (session ses_self), forked from seat base sb-base for program [ap:ABCDEF].",
-    "You are a HELPER (session ses_self), forked from seat base sb-base for program [ap:ABCDEF].",
-    "You are no longer the Manager. You are a QUICK WORKER (session ses_self) for program [ap:ABCDEF], forked from a Manager session so that you carry its conversation.",
-    "You are no longer the Manager. You are a QUICK WORKER (session ses_self), forked from a Manager session so that you carry its conversation.",
+@pytest.mark.parametrize("provenance", [
+    {"kind": "seat", "forked_from": "sb-base", "created": 8_999_000},
+    {"kind": "helper", "forked_from": "sb-base", "created": 8_999_000},
+    {"kind": "fork", "forked_from": "ses_mgr", "created": 8_999_000},
 ])
-def test_opencode_seat_helper_and_quick_fork_prompts(prompt):
+def test_opencode_seat_helper_and_quick_forks_use_typed_provenance(provenance):
     steps = fork_steps("ses_self")
-    steps[4]["text"] = prompt
-    assert T.basic_records({"sid": "ses_self", "title": ""}, steps)[0]["start"]["idx"] == 4
+    steps[4]["text"] = "Reworded launch message."
+    assert T.basic_records({"sid": "ses_self", "title": "", **provenance}, steps)[0]["start"]["idx"] == 4
 
 
 def test_unknown_provenance_keeps_legacy_numbers_and_an_empty_fork_has_no_base_work():
@@ -415,7 +430,8 @@ def test_unknown_provenance_keeps_legacy_numbers_and_an_empty_fork_has_no_base_w
 
 
 def test_forked_implementer_phases_and_growth_ignore_base_calls_and_preserve_peek_indexes():
-    s = {"sid": "cc-self", "title": "IMPLEMENTER", "backend": "claude", "agent": "opus", "socket": "[ap:SELF]"}
+    s = {"sid": "cc-self", "title": "Retitled implementer", "backend": "claude", "agent": "opus", "socket": "[ap:SELF]",
+         "kind": "fork", "forked_from": "cc-ancestor", "created": 8_999_000, "row": "IMPL.primary"}
     steps = fork_steps(s["sid"])[:7]
     base = T.compact_call("Edit", {"file_path": REPO + "/base.py"})
     steps[1]["calls"] = [base]
@@ -691,30 +707,31 @@ def test_open_code_shell_exit_and_pending_edit_do_not_set_worktree_boundary():
     assert segment["boundaries"]["first_edit"] is None
 
 
-@pytest.mark.parametrize("title,role", [
-    ("[ap:Z362II]-018 ▸ ⚖️ RESULT · [ap:DZA9UW] · IMPLEMENTER · Leg 6 · continues", "IMPLEMENTER"),
-    ("▸ ⚡ quick worker · Astra implementer: install report-bloat spec", "IMPLEMENTER"),
-    ("[ap:Z362II]-014 ▸ seat · [ap:L8IZWU] · PROMPT AUTHOR · strictness pass + implementer · N07's", "PROMPT AUTHOR"),
-    ("[ap:S5XKWO]-001 ▸ seat · [ap:VH80XA] · spec author + implementer · then each unit's · CONSOLIDATOR",
-     "CONSOLIDATOR"),
-    ("[ap:9RS4ME]-001 ▸ ⚡ quick helper · [ap:F4YZ39] · helper · fixtures", "HELPER"),
-    ("[ap:Z362II]-015 ▸ ⚡ quick worker · [ap:U7QL4R] · STRICTNESS · strictness pass · UnitSpec N07", "STRICTNESS PASS"),
-    ("[ap:9RS4ME]-002 ▸ ⚡ quick worker · [ap:KQ5XVT] · QUICK · Findings · MasterSpec · QUICK · FINDINGS AUDITOR",
-     "FINDINGS AUDITOR"),
-    ("[ap:9RS4ME]-004 ▸ ⚖️ RESULT · [ap:C7XMUC] · QUICK · Leg 2 · continues", None),
+@pytest.mark.parametrize("session,ctx,expected", [
+    ({"row": "IMPL.primary", "title": "Retitled"}, {}, ("IMPLEMENTER", "launch stamp")),
+    ({"row": "IMPL.step_up", "title": "Retitled"}, {}, ("STEP UP IMPLEMENTER", "launch stamp")),
+    ({"row": "PROMPT_AUTHOR", "title": "Retitled"}, {}, ("PROMPT AUTHOR", "launch stamp")),
+    ({"row": "CONSOLIDATOR.report", "title": "Retitled"}, {}, ("CONSOLIDATOR", "launch stamp")),
+    ({"kind": "helper", "title": "Retitled"}, {}, ("HELPER", "metadata")),
+    ({"row": "AUDIT_SPEC.strictness", "title": "Retitled"}, {}, ("STRICTNESS", "launch stamp")),
+    ({"row": "AUDIT_IMPL.findings", "title": "Retitled"}, {}, ("FINDINGS AUDITOR", "launch stamp")),
+    ({"title": "[ap:Z362II]-018 ▸ ⚖️ RESULT · [ap:DZA9UW] · IMPLEMENTER · Leg 6 · continues"}, {}, (None, "")),
+    ({"title": "Retitled"}, {"srole": "STEP_DOWN_IMPLEMENTER"}, ("STEP DOWN IMPLEMENTER", "socket session_role")),
 ])
-def test_role_of_title(title, role):
-    assert T.role_of_title(title) == role
+def test_session_role_uses_typed_metadata_never_title(session, ctx, expected):
+    assert T.session_role(session, ctx) == expected
 
 
 def test_role_label_unit_and_formatting():
     assert T.role_of_label("IMPLEMENTER") == "IMPLEMENTER"
-    assert T.role_of_label("implementer and then") == "IMPLEMENTER"
+    assert T.role_of_label("implementer (leg 6)") == "IMPLEMENTER"
+    assert T.role_of_label("random title IMPLEMENTER") is None
     assert T.role_of_label("strictness pass") == "STRICTNESS PASS"
     assert T.role_of_label("whatever") is None
-    assert T.unit_of("[ap:Z362II]-009 ▸ ⚡ quick worker · [ap:1YP3KR] · IMPLEMENTER · PARTIAL · stage 0 · N06b") == "N06b"
-    assert T.unit_of("… · IMPLEMENTER · stage 0 · CUT-2A") == "CUT-2A"
-    assert T.unit_of("[ap:DZA9UW] ⚖️ RESULT · Leg 6 · continues · quick-sol61-fast-xhigh") is None
+    assert not hasattr(T, "unit_of") and not hasattr(T, "leg_of") and not hasattr(T, "role_of_title")
+    assert T.job_label(6) == "Leg 6" and T.job_label(None) == "fresh"
+    assert T.socket_of([{"k": "user", "text": "Your socket is [ap:ABCDEF]."}], None) == ""
+    assert T.socket_of([], "[ap:ABCDEF]") == "[ap:ABCDEF]"
     assert (T.kt(50_264), T.kt(431_175), T.kt(None), T.kt(6_928, sign=True)) == ("50.3 KT", "431 KT", "—", "+6.9 KT")
     assert T.short_sid("ses_eac38000affeSFv3D0cwcrXZ0Y") == "ses_eac38000a"
     assert T.short_sid("cc-26927f06-595a-43ba-96aa-c1e0b7145e63") == "cc-26927f06"
@@ -895,39 +912,15 @@ if __name__ == "__main__" and "--freeze" in sys.argv:
 
 
 # Relay series additions: existing test bodies above remain unchanged.
-def test_relay_role_entries_precede_implementer_and_are_supported():
-    names = [name for name, _ in T.ROLE_RULES]
-    i = names.index("IMPLEMENTER")
-    assert names[i - 2:i] == ["STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"]
+def test_relay_role_entries_are_supported_by_exact_label_lookup():
     assert T.SUPPORTED == {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
-    for name in names[i - 2:i]:
-        assert T.role_of_title(f"worker · {name} · piece P1") == name
+    for name in ("STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER", "IMPLEMENTER"):
         assert T.role_of_label(name.replace(" ", "_")) == name
+        assert T.role_of_label(name) == name
 
 
-def test_relay_roles_leave_every_existing_role_test_title_unchanged(monkeypatch):
-    import ast
-    import usage_db_sources
+def test_relay_roles_preserve_session_role_declarations():
     import oc_seat
-    names = {"STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
-    assert names <= {name for name, _ in T.ROLE_RULES}
-    titles = set()
-    # Every old string literal, not just the handpicked title parametrizations;
-    # also freeze-generated golden titles and the actual seat hint corpus.
-    for filename in ("test_oc_telemetry.py", "test_usage_db_roles.py", "test_oc_seat_titles.py"):
-        text = Path(__file__).with_name(filename).read_text().split("# Relay series additions:", 1)[0]
-        titles.update(n.value for n in ast.walk(ast.parse(text))
-                      if isinstance(n, ast.Constant) and isinstance(n.value, str))
-    titles.update(load_fixture(sid)[0]["title"] for sid in GOLDEN)
-    def readings(title):
-        return (T.role_of_title(title), T.role_of_label(title),
-                usage_db_sources.role({"title": title, "metadata": {}}),
-                usage_db_sources.role({"title": title, "metadata": {"quick": True}}))
-    before = {title: readings(title) for title in titles}
-    from engine.meta import rules  # the table's one home since M1a Leg 7 (oc_telemetry imports it)
-    with monkeypatch.context() as old:
-        old.setattr(rules, "ROLE_RULES", tuple(row for row in rules.ROLE_RULES if row[0] not in names))
-        for title in titles:
-            assert readings(title) == before[title], title
-    for role in ("IMPLEMENTER", "PROSE_WORKER", "FINDINGS_AUDITOR", "SPEC_AUTHOR"):
+    for role in ("IMPLEMENTER", "STEP_DOWN_IMPLEMENTER", "STEP_UP_IMPLEMENTER",
+                 "PROSE_WORKER", "FINDINGS_AUDITOR", "SPEC_AUTHOR"):
         assert oc_seat.title_role("Task", f"session_role: {role}") == role.replace("_", " ")

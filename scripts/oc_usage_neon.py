@@ -33,8 +33,8 @@ NOTES = [
     "First-use anchors are reconstructed from our own retained completed calls; reset times are assumed.",
     "Account identity is unknown. Use outside our host is not counted, so this can read low. Manual account "
     "switches pool both accounts in these records, so this can read high. Dan switches accounts by hand.",
-    "Only completed native model invocations at or before this reading's clock count; an in-flight call, "
-    "an unfinished trailing line, or a call stamped slightly after the clock is pending.",
+    "Completed and errored native model invocations on known Neon models at or before this reading's clock "
+    "count; an in-flight call, an unfinished trailing line, or a call stamped slightly after the clock is pending.",
     "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
 ]
 MODELS = {"gemini-4-neon", "gemini-4-neon-xhigh"}
@@ -59,11 +59,13 @@ def _call(row, native, *, include_checkpoints=False):
         return None
     if not checkpoint and (row.get("type") != "PLANNER_RESPONSE" or row.get("source") != "MODEL"):
         return None
-    if row.get("status") == "RUNNING":
+    status = row.get("status")
+    if status == "RUNNING":
         return None
     if any(row.get(key) is True for key in ("partial", "truncated", "content_truncated", "is_truncated")):
         raise api.ProviderError("Neon invocation explicitly reports incomplete data")
-    if row.get("status") != "DONE" or (not checkpoint and row.get("model") not in MODELS):
+    errored = not checkpoint and status == "ERROR"
+    if (status != "DONE" and not errored) or (not checkpoint and row.get("model") not in MODELS):
         raise api.ProviderError("Neon invocation has an unknown completion or model")
     step, stamp = row.get("step_index"), _moment(row.get("created_at"))
     counts = [row.get(key) for key in ("input_tokens", "cache_read_tokens", "output_tokens")]
@@ -71,7 +73,9 @@ def _call(row, native, *, include_checkpoints=False):
             or any(type(n) is not int or n < 0 for n in counts)):
         raise api.ProviderError("Neon invocation has missing or invalid identity, timestamp or token counts")
     return {"native": native, "step": step, "at": stamp, "tokens": counts,
-            "model": None if checkpoint else row["model"], **({"kind": "checkpoint"} if checkpoint else {})}
+            "model": None if checkpoint else row["model"],
+            **({"kind": "checkpoint"} if checkpoint else {}),
+            **({"status": "ERROR"} if errored else {})}
 
 
 def _merge(calls, row):
@@ -102,10 +106,14 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
             break  # A native writer has not committed this last record yet.
         row = json.loads(line)
         if (not isinstance(row, dict) or row.get("type") not in
-                {"USER_INPUT", "SYSTEM_MESSAGE", "GENERIC", "CHECKPOINT", "PLANNER_RESPONSE"}
+                {"USER_INPUT", "SYSTEM_MESSAGE", "GENERIC", "CHECKPOINT", "PLANNER_RESPONSE", "ERROR_MESSAGE"}
                 or not isinstance(row.get("source"), str)
-                or (row["type"] == "PLANNER_RESPONSE" and row["source"] != "MODEL")):
+                or (row["type"] == "PLANNER_RESPONSE" and row["source"] != "MODEL")
+                or (row["type"] == "ERROR_MESSAGE" and row["source"] != "SYSTEM")):
             raise api.ProviderError("Neon transcript format is unknown")
+        if row["type"] == "ERROR_MESSAGE" and any(
+                row.get(key) is not None for key in ("input_tokens", "cache_read_tokens", "output_tokens")):
+            raise api.ProviderError("Neon transcript contains a token-bearing error message")
         if row["type"] not in {"PLANNER_RESPONSE", "CHECKPOINT"} and any(
                 row.get(key) not in (None, 0) for key in ("input_tokens", "cache_read_tokens", "output_tokens")):
             raise api.ProviderError("Neon transcript contains an unrecognized usage-bearing record")
@@ -120,7 +128,7 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read hook-recorded native token scalars with conversation and step deduplication; strict meter reads include planners only while ledger recovery can also retain separately typed checkpoints with unknown model, launch metadata and explicit partial-source errors, never transcript content.,
+#   comment=Read hook-recorded native token scalars with conversation and step deduplication; strict meter reads include DONE and ERROR planners on known Neon models and admit tokenless ERROR_MESSAGE/SYSTEM rows while ledger recovery also retains separately typed checkpoints with unknown model, launch metadata and explicit partial-source errors, never transcript content.,
 # ]
 def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
     """Read one host snapshot; partial ledger recovery never turns incomplete history into a quota reading."""
@@ -327,6 +335,7 @@ def parse_neon(calls, now, calibration=None):
     priced = []
     pending_future_calls = 0
     max_future_skew = 0.0
+    errored_calls = 0
     for call in calls:
         skew = call["at"] - now
         if skew > MAX_FUTURE_SKEW:
@@ -336,6 +345,8 @@ def parse_neon(calls, now, calibration=None):
             if skew > max_future_skew:
                 max_future_skew = skew
             continue
+        if call.get("status") == "ERROR":
+            errored_calls += 1
         usd = sum(n * rate for n, rate in zip(call["tokens"], PRICES)) / 1_000_000
         if usd > 0:
             priced.append((call["at"], usd, call["tokens"]))
@@ -389,7 +400,8 @@ def parse_neon(calls, now, calibration=None):
     data = {"estimated": True, "account_identity": "unknown",
             "assumed_resets": any(value != "Google hand reading" for value in reset_sources.values()),
             "burn_per_hour": rates, "totals": totals, "calibration_source": "[ap:XFNFQR]",
-            "reset_sources": reset_sources, "pending_future_calls": pending_future_calls,
+            "reset_sources": reset_sources, "errored_calls": errored_calls,
+            "pending_future_calls": pending_future_calls,
             "pending_future_skew_limit_seconds": MAX_FUTURE_SKEW}
     if pending_future_calls:
         data["pending_future_max_skew_seconds"] = round(max_future_skew, 3)
@@ -458,7 +470,7 @@ def render_neon(reading):
 #   id=oc-usage-neon@neon_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; exclude bounded post-clock calls as pending, preserve the manual reading's true age, fail unknown on bad or far-future sources, and never run a native quota command or alter a host.,
+#   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; count errored known-model planner debits, admit tokenless ERROR_MESSAGE/SYSTEM rows, exclude bounded post-clock calls as pending, preserve the manual reading's true age, fail unknown on bad or far-future sources, and never run a native quota command or alter a host.,
 # ]
 def neon_usage(**kwargs):
     return api.read_provider("neon", **kwargs)

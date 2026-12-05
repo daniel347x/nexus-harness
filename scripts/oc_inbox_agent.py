@@ -860,7 +860,7 @@ CAUSE_WORDS = {"relay": "the inbox's relay of the primary's answer", "ask": "a q
 
 
 def _is_session(handle) -> bool:
-    return str(handle or "").strip().startswith(("cc-", "ses_"))
+    return str(handle or "").strip().startswith(("cc-", "ses_", "agy-"))
 
 
 def _ap(handle) -> str | None:
@@ -924,7 +924,7 @@ def describe_target(handle: str) -> dict:
     if not _is_session(h):
         program = _ap(h)
         if not program:
-            raise ValueError(f"{handle!r} is neither a session id (cc-…, ses_…) nor a program root ([ap:PROG])")
+            raise ValueError(f"{handle!r} is neither a session id (cc-…, ses_…, agy-…) nor a program root ([ap:PROG])")
         try:
             return {"target": _conductor_now(program), "program": program, "conductor": True, "why": None}
         except Exception as exc:  # noqa: BLE001 - the keeper looks for its Conductor again
@@ -933,6 +933,8 @@ def describe_target(handle: str) -> dict:
     try:
         from oc_stamp import ap_handle
 
+        if h.startswith("agy-"):
+            return _describe_agy(h)
         if h.startswith("cc-"):
             import oc_claude
             host = oc_claude.connect(require_seats=False, wait=False)
@@ -952,6 +954,34 @@ def describe_target(handle: str) -> dict:
     except Exception as exc:  # noqa: BLE001 - watched as given: its stop still rings
         return {"target": h, "program": None, "conductor": False,
                 "why": f"its own record could not be read ({' '.join(str(exc).split())[:120]})"}
+
+
+def _describe_agy(handle: str) -> dict:
+    """An agy- seat's own program, socket and Conductor role (Neon Piece 1, [ap:IA22MR] §3.3; Neon Conductor contract),
+    read through Meta's Antigravity adapter: the host's stored card by its exact id (``select``, never ``state``).
+    A Neon Conductor keeps ``role: worker`` and carries ``labels.standing_role == 'conductor'`` (never keyed on
+    ``labels.kind``, whose values are ``seat``/``helper``; a Conductor fork with ``fork_source == 'conductor'`` is not
+    a Conductor). An id that is not exact, or that the host does not hold, is watched as given with why; the host's
+    failure is the caller's to name."""
+    import oc_agy
+    from engine.meta.feeds import HostAntigravity
+    from oc_stamp import ap_handle
+    eid = oc_agy.exact_id(handle)
+    if not eid:
+        return {"target": handle, "program": None, "conductor": False,
+                "why": "not an exact agy- id: Meta knows a native session by its whole agy-‹uuid›"}
+    card = HostAntigravity().session(eid)
+    if card is None:
+        return {"target": eid, "program": None, "conductor": False, "why": "the host holds no such Antigravity record"}
+    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+    socket = card.get("socket")
+    is_conductor = (
+        labels.get("fork_source") != "conductor"
+        and (card.get("role") == "conductor" or labels.get("standing_role") == "conductor")
+    )
+    return {"target": eid,
+            "program": _ap(card.get("program") or labels.get("program") or labels.get("program_core")),
+            "socket": ap_handle(socket) or socket, "conductor": is_conductor, "why": None}
 
 
 # @beacon[
@@ -1054,7 +1084,10 @@ def _sentence_excerpt(text: str, budget: int, *, leading_cut: bool = False) -> s
 
 def last_words(target: str) -> tuple[int, str]:
     """A watched session's final text and state, read once (a zero-second `seat wait`, as a stopped Conductor's
-    closing message is read) → (its exit code, its output). Unreadable: (5, why)."""
+    closing message is read; an agy- seat's never by a wait: ``_agy_words``) → (its exit code, its output).
+    Unreadable: (5, why)."""
+    if str(target or "").startswith("agy-"):
+        return _agy_words(target)
     try:
         import oc_seat
         buf = io.StringIO()
@@ -1065,18 +1098,47 @@ def last_words(target: str) -> tuple[int, str]:
         return 5, f"(its last words could not be read: {' '.join(str(exc).split())[:120]})"
 
 
+def _result_not_required(card: dict) -> bool:
+    value = (card.get("labels") or {}).get("result_required")
+    return value is False or (isinstance(value, str) and value.strip().lower() == "false")
+
+
+def _agy_words(target: str) -> tuple[int, str]:
+    """An agy- seat's last words without its transcript or a wait (Neon Piece 1): its stored card (Meta's Antigravity
+    adapter, select by exact id), then on a done turn (unless ``labels.result_required`` is false, e.g. a Neon
+    Conductor) its attributed socket Result (``oc_agy.collection``: this execution's own Result or PARTIAL, never an
+    older one) as its final text after `seat wait`'s divider; otherwise the host's reasons, and the collection's, as
+    attention lines (``   - …``) and no final text. → (exit code, output)."""
+    import oc_agy
+    from engine.meta.feeds import HostAntigravity
+    try:
+        card = HostAntigravity().session(target)
+        if card is None:
+            return 1, f"(no Antigravity host record {target})"
+        phase, reasons = str(card.get("phase") or "unknown"), [str(r) for r in card.get("reasons") or []]
+        code = {"done": 0, "attention": 4, "starting": 2, "running": 2, "waiting": 2}.get(phase, 5)
+        if phase == "done" and not _result_not_required(card):
+            code, said = oc_agy.collection(card)
+            if code == 0:
+                return 0, f"{target} done · attributed Result\n{'─' * 40}\n{said}"
+            reasons = [said, *reasons]
+        return code, "\n".join([f"{target} {phase}"] + [f"   - {r}" for r in reasons])
+    except Exception as exc:  # noqa: BLE001 - the ring still goes, without its last words
+        return 5, f"(its last words could not be read: {' '.join(str(exc).split())[:120]})"
+
+
 # @beacon[
 #   id=oc-inbox-agent@ring_facts,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention and an error stop (failed, its error first), unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
+#   comment=Builds a ring's notice from the facts the keeper decided on, worded as its kind and nothing else (finished, halt, partial, question, owed, gone, attention and an error stop (failed, its error first), unreadable facts, waiting on its own background work, rested after it answered someone, stalled after Dan's or a Manager's word: the one kind said as stopped without a next step), the watched seat's socket and the Result's explicit human pointer; last words fitted at sentence boundaries after the handles. An agy- target shows as its first 12 characters, and a stop while its native writer may be live says so in the summary (the watches' LIVE_WRITER: never start a replacement). A stall names its cause; nothing here decides whether to ring (the Switchboard's watches do) or what kind a turn end is (the kind is required: no default).,
 # ]
 def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_reader=None, cause: str | None = None,
                reasons_: list | None = None, said: str | None = None) -> dict:
     """The ring's compact notice (summary) and full text, handles before any last-words excerpt. ``kind`` is the
     watches' (``EVENT_OF``'s keys); ``said`` the words they decided a rest on."""
     target, program = watch_entry.get("target") or "?", watch_entry.get("program")
-    short = target[:11] if str(target).startswith("cc-") else target
+    short = target[:11] if str(target).startswith("cc-") else target[:12] if str(target).startswith("agy-") else target
     observed_final = _last_words(output)
     final = observed_final.strip()
     leading_cut = len(observed_final) >= WAIT_TAIL
@@ -1143,7 +1205,9 @@ def ring_facts(watch_entry: dict, code: int, output: str, *, kind: str, facts_re
         summary = f"{subject} ended a turn the engine calls {kind!r}"
         show_last = True
     human_link = f" · For the human → {facts['human']}" if facts.get("human") else ""
-    summary = clip(summary, 300 - len(human_link)) + human_link
+    live = _watches().LIVE_WRITER
+    warn = f" · ⚠️ {live}" if live in reasons and kind not in ("result", "owed", "rested", "waiting") else ""
+    summary = clip(summary, 300 - len(human_link) - len(warn)) + warn + human_link
     if show_last:
         label = "; last words: "
         budget = min(LAST_WORDS_EXCERPT, 300 - len(summary) - len(label))

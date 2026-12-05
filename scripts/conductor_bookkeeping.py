@@ -2741,15 +2741,18 @@ def _startup_facts(plan, state, *, observation_file, carried_ids=(), registry=No
 def _handoff_report_body(plan, *, sizes, recorded_at, author, human=None, continuation=False):
     request, session = plan["input"], plan["session"]
     from oc_binding import row_session_id
+    sid = row_session_id(session)
     header = {
         "schema_version": 1, "program": plan["program"], "session_number": request["session_number"],
-        "opencode_session_id": row_session_id(session) if row_session_id(session).startswith("ses_") else None,
+        "opencode_session_id": sid if sid.startswith("ses_") else None,
         "recorded_at": recorded_at, "author": author,
         "reconstructed": False, "occasion": request["occasion"],
         "observed_state": request["report"]["observed_state"], "conductor_state": plan["state"]["handle"],
     }
-    if row_session_id(session).startswith("cc-"):
-        header["execution"] = {"backend": "claude", "id": row_session_id(session)}
+    if sid.startswith("cc-"):
+        header["execution"] = {"backend": "claude", "id": sid}
+    elif sid.startswith("agy-"):
+        header["execution"] = {"backend": "antigravity", "id": sid}
     pointer = f"For the human → {human}" if human else "<!-- handoff-human:" + request["id"] + " -->"
     text = (f"## Continuation · {recorded_at}\n\n" if continuation else "") + pointer + "\n\n"
     text += _fenced({"conductor_report_update" if continuation else "conductor_report": header})
@@ -4944,14 +4947,17 @@ async def _handoff_successor_record(journal, *, runtime):
              "The live hand-over block changed before successor recording; preserve it and reconcile the bound successor.",
              code="state_conflict", step="record successor", outcome="unknown")
     desired = copy.deepcopy(live)
+    target_backend = ("claude" if receipt["target"].startswith("cc-")
+                      else "antigravity" if receipt["target"].startswith("agy-")
+                      else "opencode")
     desired["handoff"]["successor"] = {
         "number": receipt["number"], "session_id": receipt["target"], "seated_at": receipt.get("seated_at") or _clock(runtime),
-        "by": "self-resume", "backend": "claude" if receipt["target"].startswith("cc-") else "opencode",
+        "by": "self-resume", "backend": target_backend,
     }
-    if receipt["target"].startswith("ses_"):
+    if target_backend == "opencode":
         desired["handoff"]["successor"]["opencode_session_id"] = receipt["target"]
     else:
-        desired["handoff"]["successor"]["execution"] = {"backend": "claude", "id": receipt["target"]}
+        desired["handoff"]["successor"]["execution"] = {"backend": target_backend, "id": receipt["target"]}
     await _state_phase(journal, "record successor", desired, runtime=runtime, baseline=live)
     if not receipt.get("predecessor_archived"):
         await _handoff_owner(journal, "predecessor archive", lambda: runtime.close_handoff_row(
@@ -5774,22 +5780,45 @@ class BookkeepingRuntime:
                         record.get("role") == "conductor")
             return {"identity_verified": identity, "first_send": record.get("last_input_uuid"),
                     "record": record, "phase": value.get("phase")}
-        from oc_client import oc_get, oc_messages, msg_type, msg_text
+        if target.startswith("agy-"):
+            import oc_agy
+
+            def _read_agy():
+                host = oc_agy.connect(wait=False)
+                return oc_agy.state(host, target)
+
+            record = await asyncio.to_thread(_read_agy)
+            if not isinstance(record, dict):
+                return {"identity_verified": False, "first_send": None, "record": None, "phase": "gone"}
+            labels = record.get("labels") or {}
+            identity = (
+                labels.get("registry_n") == number
+                and str(labels.get("program_core") or "").upper() == (ap_core(program) or "").upper()
+                and record.get("role") == "worker"
+                and labels.get("standing_role") == "conductor"
+                and str(labels.get("result_required") or "").strip().lower() == "false"
+                and "kind" not in labels
+            )
+            return {"identity_verified": identity, "first_send": record.get("last_input_uuid"),
+                    "record": record, "phase": record.get("phase")}
+        from oc_client import oc_get, oc_messages, msg_type
+        import oc_stamp
         record = await asyncio.to_thread(oc_get, f"/api/session/{target}")
         meta = record.get("metadata") or {}
         identity = (meta.get("kind") == "conductor" and meta.get("conductor_n") == number and
                     (ap_core(str(meta.get("program") or "")) or "").upper() == (ap_core(program) or "").upper())
         messages = await asyncio.to_thread(oc_messages, target)
-        ignition = next((m for m in messages if msg_type(m) == "user" and
-                         msg_text(m).startswith("You are the CONDUCTOR.") and
-                         f"Registry session number {number}" in msg_text(m) and program in msg_text(m)), None)
+        ignition = next((m for m in messages if msg_type(m) == "user"
+                         and (stamp := oc_stamp.read_send_stamp(m))
+                         and stamp.get("kind") == "launch"
+                         and stamp.get("leg") in (None, 1)), None)
         return {"identity_verified": identity, "first_send": ignition.get("id") if ignition else None, "record": record}
 
     # @beacon[
     #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_handoff,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Observe the stored self-resume through the complete registry native identity and accepted ignition evidence; adopt a bound successor finish archival through its owner or retain the exact existing recovery instructions. A title match alone never proves creation absence or permission to launch.,
+    #   comment=Observe the stored self-resume through the complete registry native identity and accepted ignition evidence; adopt a bound successor finish archival through its owner or retain the exact existing recovery instructions. Unverified typed Conductor records never prove creation absence or permission to launch.,
     # ]
     async def reconcile_handoff(self, *, journal, receipt):
         """Read evidence only: an unresolved native create or send never becomes a new launch."""
@@ -5829,8 +5858,10 @@ class BookkeepingRuntime:
                         "candidates": ids, "binding": row}
             target = target or receipt.get("target") or owner_session
             if not target:
-                # Creation stamps these identities; a title alone is not evidence.
+                # Creation stamps these identities; a title is never read.
                 predecessor = row_session_id(journal.plan["session"])
+                core = (ap_core(journal.program) or "").upper()
+                existing_sids = {row_session_id(r) for r in rows if row_session_id(r)}
                 if predecessor.startswith("cc-"):
                     import oc_launch
                     _, records, why = await asyncio.to_thread(
@@ -5838,30 +5869,51 @@ class BookkeepingRuntime:
                     _require(records is not None and not why, why or "The Claude inventory is unavailable.",
                              step="seat the successor", outcome="unknown")
                     candidates = [r["execution_id"] for r in records.values() if
-                                  (r.get("labels") or {}).get("registry_n") == number and
-                                  str((r.get("labels") or {}).get("program_core") or "").upper() ==
-                                  (ap_core(journal.program) or "").upper()]
-                    title_candidates = [r["execution_id"] for r in records.values() if
-                                        str((r.get("labels") or {}).get("title") or "").startswith(
-                                            f"{journal.program}-{number:03d}") and
-                                        oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+                                  oc_launch.conductor_matches_row(r, program=journal.program, n=number, claude=True)]
+                    unverified = [r["execution_id"] for r in records.values()
+                                  if r["execution_id"] not in existing_sids and r["execution_id"] not in candidates
+                                  and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))
+                                  and ((r.get("labels") or {}).get("launched_by") == predecessor
+                                       or ((r.get("labels") or {}).get("registry_n") is None
+                                           and (str((r.get("labels") or {}).get("program_core") or "").upper() == core
+                                                or (ap_core(str(r.get("program") or "")) or "").upper() == core)))]
+                elif predecessor.startswith("agy-"):
+                    import oc_launch
+                    _, records, why = await asyncio.to_thread(
+                        oc_launch.agy_records, None, required=True, program=journal.program)
+                    _require(records is not None and not why, why or "The Antigravity inventory is unavailable.",
+                             step="seat the successor", outcome="unknown")
+                    candidates = [r["execution_id"] for r in records.values() if
+                                  oc_launch.conductor_matches_row(r, program=journal.program, n=number, antigravity=True)]
+                    unverified = [r["execution_id"] for r in records.values()
+                                  if r["execution_id"] not in existing_sids and r["execution_id"] not in candidates
+                                  and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"),
+                                                               (r.get("labels") or {}).get("standing_role"))
+                                  and ((r.get("labels") or {}).get("launched_by") == predecessor
+                                       or ((r.get("labels") or {}).get("registry_n") is None
+                                           and (str((r.get("labels") or {}).get("program_core") or "").upper() == core
+                                                or (ap_core(str(r.get("program") or "")) or "").upper() == core)))]
                 else:
                     from oc_client import oc_sessions
-                    from oc_launch import conductor_like
+                    import oc_launch
                     records = await asyncio.to_thread(oc_sessions)
-                    candidates = [r["id"] for r in records if (r.get("metadata") or {}).get("conductor_n") == number and
-                                  (ap_core(str((r.get("metadata") or {}).get("program") or "")) or "").upper() ==
-                                  (ap_core(journal.program) or "").upper()]
-                    title_candidates = [r["id"] for r in records if str(r.get("title") or "").startswith(
-                        f"{journal.program}-{number:03d}") and conductor_like((r.get("metadata") or {}).get("kind"))]
+                    candidates = [r["id"] for r in records if
+                                  oc_launch.conductor_matches_row(r, program=journal.program, n=number, claude=False)]
+                    unverified = [r["id"] for r in records
+                                  if r["id"] not in existing_sids and r["id"] not in candidates
+                                  and not r.get("parentID")
+                                  and oc_launch.conductor_like((r.get("metadata") or {}).get("kind"))
+                                  and ((r.get("metadata") or {}).get("launched_by") == predecessor
+                                       or ((r.get("metadata") or {}).get("conductor_n") is None
+                                           and (ap_core(str((r.get("metadata") or {}).get("program") or "")) or "").upper() == core))]
                 if len(candidates) == 1:
                     target = candidates[0]
                 elif candidates:
                     return {**result, "candidates": candidates,
                             "error": "Several native identities name the expected successor row; no replacement was launched."}
-                elif title_candidates:
-                    return {**result, "candidates": title_candidates,
-                            "error": "A title-only native candidate remains unverified; neither a successor binding nor its absence is established."}
+                elif unverified:
+                    return {**result, "candidates": unverified,
+                            "error": "An unverified native Conductor candidate remains without its row stamp; neither a successor binding nor its absence is established."}
                 elif receipt.get("child_finished"):
                     return {**result, "status": "absent", "phase": "no successor created", "absence_proven": True,
                             "evidence": {"registry_row": row, "native_candidates": [],

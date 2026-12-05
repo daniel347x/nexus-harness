@@ -530,13 +530,13 @@ def wording_kind(text, *, first, manager):
             sender = relay.group(1) if relay else "Dan"
             return VERB_KIND[label.group("dan")], sender, "manager" if relay else "human"
         sender = label.group("sender")
-        return VERB_KIND[label.group("verb")], sender, _sender_kind(sender)
+        return VERB_KIND[label.group("verb")], sender, "unknown"
     asked = DAN_QUESTION.match(text)
     if asked:
         return "relay", asked.group(1), "manager"
     asked = QUESTION_FROM.match(text)
     if asked:
-        return "question", asked.group(1), _sender_kind(asked.group(1))
+        return "question", asked.group(1), "unknown"
     if FOLLOWUP_RX.search(text[:2000]):
         return "follow-up", None, None
     if RECOVERY_RX.search(text[:400]):
@@ -548,19 +548,6 @@ def wording_kind(text, *, first, manager):
     if manager:
         return "human", "dan", "human"
     return "unknown", None, None
-
-
-def _sender_kind(sender):
-    sender = sender or ""
-    if sender == "Seat allocator":
-        return "allocator"
-    if re.fullmatch(r"Inbox-\d{3,}", sender):
-        return "inbox"
-    for prefix, kind in (("Manager-Session-", "manager"), ("Conductor ", "conductor"), ("worker ", "worker"),
-                         ("lead seat ", "lead seat"), ("helper ", "helper"), ("session ", "session")):
-        if sender.startswith(prefix):
-            return kind
-    return "unknown"
 
 
 def _send_stamp(source, warnings):
@@ -630,6 +617,8 @@ def build_facts(items, *, session, receipts=None, manager=False, launch=None):
             row.update(kind=kind, kind_source="wording", sender=sender, sender_kind=sender_kind)
             if kind == "unknown":
                 warnings["unknown_kind"] += 1
+            if sender_kind == "unknown":
+                warnings["unknown_sender_kind"] += 1
         if row["at"] is None:
             warnings["turn_without_time"] += 1
         rows.append(row)

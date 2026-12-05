@@ -327,7 +327,7 @@ def skyview_declarations(job_text: str) -> list[dict]:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write admit the Conductor on its backend (Claude, Antigravity via agy_launch_choice + oc_agy.connect, or OpenCode) and its quick worker through the native alias registry or existing agent admission. Native workers and Antigravity Conductors need the running host capability, never an OpenCode catalog check; Dan's GPT ruling stays on ordinary model routes.,
+#   comment=Before any write admit the Conductor on its backend (Claude, Antigravity via agy_launch_choice + Conductor prompt composition + oc_agy.connect, or OpenCode) and its quick worker through the native alias registry or existing agent admission. Native workers and Antigravity Conductors need the running host capability, never an OpenCode catalog check; Dan's GPT ruling stays on ordinary model routes.,
 # ]
 def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: bool = False,
                    allow_gpt62: bool = False) -> str | None:
@@ -370,10 +370,15 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
 
 def validate_agy_conductor(model: str, variant: str | None) -> dict:
     """Admission of an Antigravity Conductor before a quick program writes anything: validate model and level through
-    oc_backend.agy_launch_choice and probe the local host through oc_agy.connect(wait=False). Never falls back to
-    OpenCode's catalog."""
+    oc_backend.agy_launch_choice, verify the Antigravity Conductor prompt composes, and probe the local host through
+    oc_agy.connect(wait=False). Never falls back to OpenCode's catalog."""
     import oc_agy
+    from claude_headless.seat_prompt import compose_agy_conductor_prompt
     choice = oc_backend.agy_launch_choice(model, variant)
+    try:
+        compose_agy_conductor_prompt()   # its warnings print once, at oc_launch
+    except ValueError as e:
+        raise oc_backend.SeatError(f"❌ {e}") from None
     oc_agy.connect(wait=False)
     return choice
 
@@ -805,9 +810,6 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         rec["outcome"] = "dry_run"
         return 0
 
-    if oc_backend.backend_for(a.model) == "antigravity":
-        raise SystemExit("❌ Antigravity Conductor launch is not yet supported (Piece B); nothing written.")
-
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))
     rec["root"] = root
@@ -880,9 +882,9 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         print("Board row: the Manager adds it (a full program)")
     if proc.returncode != 0 or not conductor:
         print(f"  ⚠️  oc_launch exited {proc.returncode}. Inspect first (look, above). The one way to finish is this "
-              "same launch again: it starts the Conductor if none was created, binds the Claude Conductor an earlier "
-              "attempt created and ignited (checked on the host), and otherwise refuses and writes nothing; it never "
-              "starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
+              "same launch again: it starts the Conductor if none was created, binds the Claude or Antigravity Conductor "
+              "an earlier attempt created and ignited (checked on the host), and otherwise refuses and writes nothing; "
+              "it never starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
         again = relaunch_command(root, a.model, a.variant, a.authority, a.title, allow_gpt62=a.allow_gpt62,
                                  **({"full": True, "brief": a.brief_handle} if a.full else {}))
         print(f"     {again}")

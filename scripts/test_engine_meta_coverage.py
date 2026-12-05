@@ -181,7 +181,8 @@ def test_a_multi_page_history_drains_to_the_beginning_and_a_stopped_drain_keeps_
     view = meta.program(P)
     assert len(view.members) == 31 and view.coverage["opencode"] == "ok" and "Members 31 ·" in oc_meta.show_program(view)
     assert [e.session for e in meta.changes().events if e.kind == "seat.started"] == ["ses_0072"]   # history: no news
-    assert set(meta.session("ses_0072").coverage) == {"claude", "opencode", "workflowy"}   # no record is a source
+    assert set(meta.session("ses_0072").coverage) == {"claude", "opencode", "antigravity", "workflowy"}   # no record
+    # is a source: the four feeds only (Neon Piece 1 added antigravity, not offered on a Meta without its adapter)
 
 
 def test_a_gap_drained_in_mid_history_restores_the_floor_held_before_it():

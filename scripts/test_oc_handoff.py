@@ -721,9 +721,11 @@ def test_production_reconciliation_reads_native_identity_not_a_title(tmp_path, m
     monkeypatch.setattr(oc_claude, "status", lambda target: {"record": record, "phase": "busy"})
     monkeypatch.setattr(oc_client, "oc_get", lambda path: {"metadata": {
         "kind": "conductor", "conductor_n": 4, "program": "[ap:PROG]"}})
+    import oc_stamp
     monkeypatch.setattr(oc_client, "oc_messages", lambda target: [
         {"id": "native-input", "type": "user",
-         "text": "You are the CONDUCTOR. Resuming from [ap:PROG]. Registry session number 4."}])
+         "text": "Reworded ignition message.",
+         "metadata": {"stamp": oc_stamp.send_stamp(kind="launch", leg=1)[0]}}])
     receipt = {"number": 4, "target": target, "output_path": str(tmp_path / "native.log"),
                "output": "CREATED " + target, "raw_exit": 2, "child_finished": True}
     value = asyncio.run(runtime.reconcile_handoff(journal=journal, receipt=receipt))

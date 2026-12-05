@@ -68,6 +68,7 @@ import re as _re
 import time
 
 from anchor_ids import own_ap
+import oc_stamp
 from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
@@ -79,7 +80,12 @@ from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, Program
 __all__ = ["Meta", "NoSuchProgram", "NoSuchSession", "NoSuchSocket", "SessionView", "SocketView", "ProgramView",
            "Overview", "Changes", "Reading", "as_json", "unread"]
 
-FEEDS = ("claude", "opencode", "workflowy")
+FEEDS = ("claude", "opencode", "antigravity", "workflowy")
+BACKENDS = ("claude", "opencode", "antigravity")   # the session feeds, each read through its own adapter
+# The antigravity feed while the host does not offer it (``feeds.FeedUnsupported``: a host that predates
+# antigravity_feed, no adapter, or a store whose keeper never read it): its cursor row says why, and every answer's
+# coverage reads it ``not offered``, never ``silent``, so a check that holds on any silent source decides as before.
+NOT_OFFERED = "not offered"
 # meta_cursors' row for the OpenCode history: its cursor is the floor (ms) since which the index holds every OpenCode
 # session ("0": from the beginning; NULL or no row: not known, so incomplete). The feed's own record, never a source.
 HISTORY = "opencode.history"
@@ -122,7 +128,7 @@ class NoSuchSocket(LookupError):
 #   id=engine-meta@Meta,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses (a program's status paused, and its pause, from rules.pause_now: U03 2UPBBM; what it waits on, its milestones and its stop episode in records.waits, .milestones and .stop: rules.program_records at index time from the same card read, rules.finish_records at view time with the optional waits hand-in, U04 06TT8A); step(now) is the keeper's one look at the three feeds (Claude cards, OpenCode sessions, the write journal) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone · pause.changed in the same meta transaction.,
+#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses (a program's status paused, and its pause, from rules.pause_now: U03 2UPBBM; what it waits on, its milestones and its stop episode in records.waits, .milestones and .stop: rules.program_records at index time from the same card read, rules.finish_records at view time with the optional waits hand-in, U04 06TT8A); step(now) is the keeper's one look at the four feeds (Claude cards, OpenCode sessions, Antigravity cards, the write journal; Neon Piece 1: an agy- session is a first-class session, UNKNOWN while its host is silent, unsure or does not offer the feed) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone · pause.changed in the same meta transaction.,
 # ]
 class Meta:
     """The read model over one store. ``feeds`` (tests): ``{claude, opencode, journal, records}`` adapters (default:
@@ -169,7 +175,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read the three feeds once per keeper pass with independent failure reporting. Journal births become source birth rows before the existing first-sight inference in the same meta transaction; births replace guesses only and unreadable facts leave inference running. Existing ownership input phase registry card children socket history rehydration turn-end pause and export rules remain with their original owners; unread Workflowy observations retain their cursor. Returns did and errors.,
+    #   comment=Read the four feeds once per keeper pass with independent failure reporting (Claude cards, OpenCode sessions, Antigravity stored cards — not offered without an error when the host predates antigravity_feed and phase changes while idle emit seat.ended with stored native facts — and the Workflowy write journal). Journal births become source birth rows before the existing first-sight inference in the same meta transaction; births replace guesses only and unreadable facts leave inference running. Existing ownership input phase registry card children socket history rehydration turn-end pause and export rules remain with their original owners; unread Workflowy observations retain their cursor. Returns did and errors.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once; persist birth kinds before fallback inference in the same meta transaction.
@@ -245,6 +251,9 @@ class Meta:
         def feed(name, work):
             try:
                 return work()
+            except _feeds.FeedUnsupported as why:   # not offered (a host that predates it): its cursor says so, no error
+                silent[name] = str(why)
+                return None
             except Exception as error:  # noqa: BLE001 — one feed's failure never stops the others (D0 §5)
                 silent[name] = f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"
                 report["errors"].append(f"{name}: {silent[name]}")
@@ -274,9 +283,17 @@ class Meta:
                     changed[row["id"]] = {**row, "busy": 0}
             moved["opencode"] = (str(opencode.cursor), None)
             self._backfill(opencode, cursors, active, changed, moved, report)
+        agy = feed("antigravity", lambda: _feeds.read_antigravity(self._port("antigravity"), _load(
+            (cursors.get("antigravity") or {}).get("cursor"))))
+        if agy is not None:
+            for card in agy.items:
+                if card.get("id"):
+                    changed[card["id"]] = _antigravity_row(card)
+            moved["antigravity"] = (json.dumps(agy.cursor), (agy.cursor or {}).get("store"))
+            if agy.reset:
+                report["did"].append("antigravity: the host's store changed: resynced from 0")
         for row in index.sessions(self.store, phase=UNREAD):   # a turn end whose phase was unread: read it again
-            backend = "claude" if row.get("backend") == "claude" else "opencode"
-            if row["id"] not in changed and backend not in silent:
+            if row["id"] not in changed and _backend(row) not in silent:
                 changed[row["id"]] = row
         journal = feed("workflowy", lambda: _feeds.read_journal(self.feeds["journal"],
                                                                 (cursors.get("workflowy") or {}).get("cursor")))
@@ -299,7 +316,7 @@ class Meta:
                     report["errors"].append(f"record kinds births: {type(error).__name__}: "
                                             f"{' '.join(str(error).split())[:200]}")
 
-        looked = {name: (cursors.get(name) or {}).get("at") for name in ("claude", "opencode")}
+        looked = {name: (cursors.get(name) or {}).get("at") for name in BACKENDS}
         plan = self._plan(changed, now, report, silent, looked)
         self._pending = plan.sessions                  # this pass's sessions count as known before they are written
         self._silent_now = set(silent)                 # and this pass's silent feeds decide liveness (UNKNOWN)
@@ -560,7 +577,7 @@ class Meta:
             if program and not row.get("backfill"):            # history read late (a backfill) touches no program
                 plan.touched.add(program)
             who = {"program": program, "session": sid, "subject": row.get("socket")}
-            backend = "claude" if row["backend"] == "claude" else "opencode"
+            backend = _backend(row)
             previous = looked.get(backend)
             baseline = old is None and (bool(row.get("backfill")) or previous is None
                                         or float(row.get("created") or 0) < float(previous))
@@ -573,7 +590,7 @@ class Meta:
             took = False
             seen = (old or {}).get("last_input")
             after = None
-            if backend == "claude":                    # the card names its newest input
+            if backend in ("claude", "antigravity"):   # the card names its newest input
                 newest = row.get("last_input")
                 due = bool(newest and newest != seen) and not baseline
                 after = (old or {}).get("recency")     # the card that named ``seen``: every input since is newer
@@ -607,11 +624,12 @@ class Meta:
             was_busy = bool((old or {}).get("busy"))
             # a turn idle on its own background work runs on: when it changes, its phase is read again (its wait ended)
             waiting = (old or {}).get("phase") == "waiting"
-            ended = (was_busy or took or waiting or (old or {}).get("phase") == UNREAD) and not row.get("busy")
+            # an Antigravity card carries the host's phase: a change of it while idle is a turn end too (attention → done)
+            moved = backend == "antigravity" and old is not None and _phase(old) != _phase(row)
+            ended = (was_busy or took or waiting or moved or (old or {}).get("phase") == UNREAD) and not row.get("busy")
             if row.get("archived") and not (old or {}).get("archived"):
                 ended = True
             if ended and old is not None:
-                backend = "claude" if row["backend"] == "claude" else "opencode"
                 if backend in silent:
                     continue
                 try:
@@ -624,7 +642,9 @@ class Meta:
                 if phase in ENDED_PHASES:
                     row["phase"], row["phase_at"] = ENDED_PHASES[phase], now
                     plan.events.append(("seat.ended", now, {**who, "phase": ENDED_PHASES[phase],
-                                                            "reasons": list(reasons)}))
+                                                            "reasons": list(reasons),
+                                                            **({"native": _native(row)} if backend == "antigravity"
+                                                               else {})}))
                 else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
                     row["phase"], row["phase_at"] = UNREAD, now
         return plan
@@ -647,10 +667,9 @@ class Meta:
                 break
             found = {r["id"]: r.get("facts") or {} for r in index.sessions(self.store, ids=pending)}
             for parent in sorted(pending - set(found)) if fetch else ():
-                got = _quiet(self.feeds[rules.backend_of(parent)].session, parent)
+                got = _quiet(lambda p: self._port(rules.backend_of(p)).session(p), parent)
                 if got:      # an unread parent: the ladder says so (session/parent absent)
-                    found[parent] = (_claude_row(got) if rules.backend_of(parent) == "claude"
-                                     else _opencode_row(got, set())).get("facts") or {}
+                    found[parent] = _row_of(rules.backend_of(parent), got).get("facts") or {}
             sessions.update(found)
             pending = {p for f in found.values() for p in rules.links(f)} - set(sessions)
         registries = {p["handle"]: (p.get("name"), p.get("registry") or []) for p in index.programs(self.store)}
@@ -670,6 +689,17 @@ class Meta:
         bound = {s for registry in roots.values() for s in (rules.row_session_id(r) for r in registry) if s}
         if not bound:
             return
+        # Include descendants (parent links) of newly bound sessions so a Conductor's
+        # subagent children move into the program in the same pass as their Conductor.
+        pending = set(bound)
+        while pending:
+            more = {sid for sid, r in plan.sessions.items() if sid not in bound and r.get("parent") in pending}
+            marks = ",".join("?" * len(pending))
+            for r in self.store.read(f"SELECT id FROM meta_sessions WHERE parent IN ({marks})", tuple(pending)):
+                if r["id"] not in bound:
+                    more.add(r["id"])
+            bound |= more
+            pending = more
         rows = {r["id"]: r for r in index.sessions(self.store, ids=bound - set(plan.sessions))}
         rows.update({sid: dict(plan.sessions[sid]) for sid in bound & set(plan.sessions)})
         if not rows:
@@ -869,23 +899,20 @@ class Meta:
                 infer(child, handle, socket)
             if not socket or "#prog-result" not in name:
                 continue
-            title = rules.parse_title(name)
             known = out.legs.get(socket) or index.leg(self.store, socket)
             if known is not None:
                 if every:
-                    out.legs[socket] = {**known, "program": handle, "line": title["line"] or known.get("line"),
-                                        "leg": title["leg"] if title["leg"] is not None else known.get("leg"),
+                    out.legs[socket] = {**known, "program": handle,
                                         "title": _name(name) or known.get("title"),
-                                        "status": title["status"] if title["status"] in rules.LEG_STATES
-                                        else known.get("status") or "dispatched",
+                                        "status": known.get("status") or "dispatched",
                                         "node": child.get("id") or known.get("node")}
                 elif not known.get("node") and child.get("id"):
                     out.legs[socket] = {**known, "node": child["id"]}
                 continue
-            status = title["status"] if title["status"] in rules.LEG_STATES else "dispatched"
+            status = "dispatched"
             # dispatched_at is the socket node's created time as the record gives it, or none: never this pass's
             # clock, since a leg's dispatch is the work that ends a pause (U03, rules.worked_at)
-            row = {"socket": socket, "program": handle, "line": title["line"], "leg": title["leg"],
+            row = {"socket": socket, "program": handle, "line": None, "leg": None,
                    "title": _name(name), "status": status, "heading": None, "result": None,
                    "node": child.get("id"), "dispatched_at": _epoch(child.get("created")), "started_at": None,
                    "landed_at": None, "worker": None, "read_at": now}
@@ -1064,13 +1091,10 @@ class Meta:
                 return self._session_view({"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
                                           self._holds().get(sid), coverage)
             coverage = {**coverage, row["backend"]: "ok: read now", "index": "not indexed: read from its backend now"}
-            row["line"] = vocab.line_of(row.get("facts"))   # §4: the line its start stamped first
-            if row.get("socket"):           # else its line, and its leg, from its socket's title, read now (one read)
-                try:
-                    title = rules.parse_title((self.feeds["records"].socket(f"[ap:{row['socket']}]") or {}).get("name"))
-                    row["line"], row["leg"] = row["line"] or title["line"], title["leg"]
-                except Exception:  # noqa: BLE001 — unread: its line stays unknown
-                    pass
+            row["line"] = vocab.line_of(row.get("facts"))
+            stamp = oc_stamp.read_launch_stamp(row.get("facts")) or {}
+            if row.get("leg") is None and isinstance(stamp.get("leg"), int):
+                row["leg"] = stamp["leg"]
         return self._session_view(row, self._holds().get(sid), coverage)
 
     # @beacon[
@@ -1106,13 +1130,20 @@ class Meta:
         (its place UNKNOWN: no ladder here; gone when no backend has it) → each backend's read, ``ok: read now`` or
         ``silent: why``."""
         read = {}
-        for backend in ("opencode", "claude"):
+        for backend in ("opencode", "claude", "antigravity"):
             mine = [sid for sid in ids if rules.backend_of(sid) == backend]
             if not mine:
                 continue
             try:
                 now = {}
-                if backend == "opencode":
+                if backend == "antigravity":    # its stored card: busy, and the host's facts the state reads
+                    for sid in mine:
+                        card = self._port(backend).session(sid)
+                        now[sid] = ((({**_antigravity_row(card), "place": UNKNOWN}) if sid not in rows else
+                                     {k: v for k, v in _antigravity_row(card).items() if k in ("busy", "facts")})
+                                    if card else (_gone(sid, backend) if sid not in rows else
+                                                  {"busy": 0, "phase": "gone"}))
+                elif backend == "opencode":
                     active = set(self.feeds["opencode"].active())
                     for sid in mine:
                         if sid in rows:
@@ -1129,6 +1160,9 @@ class Meta:
                             now[sid] = ({"busy": 1 if card.get("busy") else 0,
                                          "archived": 1 if card.get("archived") else 0}
                                         if card else {"busy": 0, "phase": "gone"})
+            except _feeds.FeedUnsupported as why:   # not offered: its sessions read UNKNOWN by the index's coverage
+                read[backend] = f"{NOT_OFFERED}: {why}"
+                continue
             except Exception as error:  # noqa: BLE001 — that backend unread now: its sessions read UNKNOWN (§3)
                 read[backend] = f"silent: {type(error).__name__}"
                 continue
@@ -1160,12 +1194,14 @@ class Meta:
             coverage = {**coverage, **read}
             if found is None and not on and not _any_silent(read):
                 raise NoSuchSocket(f"no source has the socket {handle}")
-            title = rules.parse_title((found or {}).get("name"))
             status, heading = rules.leg_status((found or {}).get("note"), (found or {}).get("name"), started=bool(on))
             if found is None and _any_silent({"workflowy": read["workflowy"]}):
                 status, heading = UNKNOWN, None        # its note unread: never dispatched or running by default
             marks = rules.socket_marks((found or {}).get("note"))
-            leg = {"socket": socket, "program": None, "line": title["line"], "leg": title["leg"], "status": status,
+            line = next((r.get("line") or vocab.line_of(r.get("facts")) for r in on
+                         if r.get("line") or vocab.line_of(r.get("facts"))), None)
+            leg_n = next((r.get("leg") for r in on if r.get("leg") is not None), None)
+            leg = {"socket": socket, "program": None, "line": line, "leg": leg_n, "status": status,
                    "heading": heading, "marker": marks["marker"], "human": marks["human"]}
             coverage = {**coverage, "index": "not indexed: read from its records now"}
         programs = {r.get("program") for r in on if r.get("program")}
@@ -1278,7 +1314,8 @@ class Meta:
         so its Conductor number reads each program's tenures once (``sessions``)."""
         facts = row.get("facts") or {}
         leg = index.leg(self.store, f"[ap:{row['socket']}]") if row.get("socket") else None
-        title = rules.parse_title(facts.get("title"))
+        stamp = oc_stamp.read_launch_stamp(facts) or {}
+        stamp_leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
         program = row.get("program")
         if program and tenures is not None and program not in tenures:
             tenures[program] = index.tenures(self.store, program)
@@ -1286,9 +1323,11 @@ class Meta:
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
                            f"[ap:{row['socket']}]" if row.get("socket") else None,
-                           # §4: the stamped line (its start's, or a later follow-up's) first, else its socket's title
-                           row.get("line") or (leg or {}).get("line") or title["line"],
-                           (leg or {}).get("leg") or row.get("leg") or title["leg"], _state(row, coverage),
+                           # §4: the stamped line (its start's, or a later follow-up's) first, else its indexed leg
+                           row.get("line") or (leg or {}).get("line"),
+                           (leg or {}).get("leg") if (leg or {}).get("leg") is not None else (
+                               row.get("leg") if row.get("leg") is not None else stamp_leg),
+                           _state(row, coverage),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
                            rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")))
@@ -1298,7 +1337,7 @@ class Meta:
         # its Conductor now, decided here by the one rule (rules.conductor_now, R9 of [ap:IPTGJH]) over the tenures
         # and this answer's liveness: a session it read, or the index's, neither archived nor gone; None (UNKNOWN)
         # while its backend reads silent in this answer's coverage. acting_conductor reads the same tenures.
-        silent = {b for b in ("claude", "opencode") if str((coverage or {}).get(b, "")).startswith("silent")}
+        silent = {b for b in BACKENDS if str((coverage or {}).get(b, "")).startswith(("silent", NOT_OFFERED))}
         read = {m["id"]: m for m in members}
         live = self._live([t.get("session") for t in snap.get("tenures") or []], rows=read, silent=silent)
         tenures = tuple({"number": t["number"], "session": t.get("session"), "state": t.get("state"),
@@ -1327,17 +1366,20 @@ class Meta:
                          "state": _state(c, coverage).value if c else UNKNOWN}
         lines: dict[str, list] = {}
         running = []
-        # §4 a leg's line: the line its newest session's start (or follow-up) stamped first, else its socket's title
-        stamped = {m["socket"]: m["line"] for m in sorted(members, key=lambda m: m.get("created") or 0)
-                   if m.get("socket") and m.get("line")}
+        # §4 a leg's line and leg number: what its newest session's start (or follow-up) stamped, else the leg row's
+        ordered = sorted(members, key=lambda m: m.get("created") or 0)
+        stamped = {m["socket"]: m["line"] for m in ordered if m.get("socket") and m.get("line")}
+        stamped_leg = {m["socket"]: m["leg"] for m in ordered if m.get("socket") and m.get("leg") is not None}
         for leg in legs:
-            line = stamped.get(_core(leg["socket"])) or leg.get("line")
+            core = _core(leg["socket"])
+            line = stamped.get(core) or leg.get("line")
+            leg_n = stamped_leg.get(core) if core in stamped_leg else leg.get("leg")
             lines.setdefault(line or "(no line)", []).append(
-                {"socket": leg["socket"], "leg": leg.get("leg"), "status": leg.get("status"),
+                {"socket": leg["socket"], "leg": leg_n, "status": leg.get("status"),
                  "worker": leg.get("worker"), "dispatched": leg.get("dispatched_at"),
                  "started": leg.get("started_at"), "landed": leg.get("landed_at")})
             if leg.get("status") in OPEN_LEGS:
-                running.append(RunningLeg(line, leg.get("leg"), leg["socket"], leg.get("worker"),
+                running.append(RunningLeg(line, leg_n, leg["socket"], leg.get("worker"),
                                           leg.get("started_at") or leg.get("dispatched_at")))
         # W6: an open leg whose status was never taken from its socket's note is still listed, and the answer says so
         unnoted = [leg["socket"] for leg in legs if leg.get("status") in OPEN_LEGS and not leg.get("noted")]
@@ -1399,12 +1441,28 @@ class Meta:
     # ------------------------------------------------------------------ the cold paths (read-only)
 
     def _fresh_session(self, sid: str) -> dict:
-        backend = "claude" if str(sid).startswith("cc-") else "opencode"
-        found = self.feeds[backend].session(sid)
+        backend = rules.backend_of(sid)
+        found = self._port(backend).session(sid)
         if not found:
             raise NoSuchSession(f"no source has the session {sid}")
-        row = _claude_row(found) if backend == "claude" else _opencode_row(found, set())
+        row = _row_of(backend, found)
         return _own(row, self._owners({sid: row}, fetch=True).owner(sid), self._holds().get(sid))
+
+    def _port(self, backend: str):
+        """One session feed's adapter; an Antigravity adapter this Meta was not given is not offered (FeedUnsupported)."""
+        port = self.feeds.get(backend)
+        if port is None and backend == "antigravity":
+            raise _feeds.FeedUnsupported("no Antigravity adapter on this Meta")
+        return port if port is not None else self.feeds[backend]
+
+    def note(self, handle: str) -> str:
+        """A socket's note read now through Meta's records adapter (read-only; the one records source its marks come
+        from): the text a watch checks an Antigravity turn end's Result attribution on (``oc_agy.collection``). Raises
+        when the records do not have it or cannot be read (the watch's doubt)."""
+        found = self.feeds["records"].socket(handle)
+        if found is None:
+            raise NoSuchSocket(f"no source has the socket {handle}")
+        return found.get("note") or ""
 
     def _fresh_on_socket(self, socket: str) -> tuple[list[dict], dict]:
         """The sessions both backends hold on this socket now, judged by the one ladder → (rows, each backend's read:
@@ -1413,14 +1471,16 @@ class Meta:
         if rules.socket_core(socket) is None:
             return [], {"sessions": NO_SOCKET_CORE}
         out, read = [], {}
-        for backend in ("claude", "opencode"):
+        for backend in BACKENDS:
             try:
-                found = self.feeds[backend].select("socket", socket)
+                found = self._port(backend).select("socket", socket)
                 read[backend] = "ok: read now"
+            except _feeds.FeedUnsupported:   # not offered: no source this answer could read (the index's coverage says)
+                continue
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = f"silent: {type(error).__name__}"
                 continue
-            out.extend(_claude_row(s) if backend == "claude" else _opencode_row(s, set()) for s in found)
+            out.extend(_row_of(backend, s) for s in found)
         owners = self._owners({r["id"]: r for r in out}, fetch=True) if out else None
         for r in out:
             _own(r, owners.owner(r["id"]))
@@ -1446,12 +1506,14 @@ class Meta:
         except Exception as error:  # noqa: BLE001 — the records unread: the backends may still know it
             root, read["workflowy"] = None, f"silent: {type(error).__name__}"
         rows: dict[str, dict] = {}
-        for backend in ("claude", "opencode"):
+        for backend in BACKENDS:
             try:
-                for s in self.feeds[backend].select("program", handle):
-                    row = _claude_row(s) if backend == "claude" else _opencode_row(s, set())
+                for s in self._port(backend).select("program", handle):
+                    row = _row_of(backend, s)
                     rows[row["id"]] = row
                 read[backend] = "ok: read now"
+            except _feeds.FeedUnsupported:   # not offered: no source this answer could read (the index's coverage says)
+                continue
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = f"silent: {type(error).__name__}"
         if root is None and not rows and not _any_silent(read):    # every source answered, and none has it (§3)
@@ -1473,8 +1535,8 @@ class Meta:
                 continue
             known = index.session(self.store, sid)
             if known is None:
-                got = _quiet(self.feeds[backend].session, sid)
-                known = (_claude_row(got) if backend == "claude" else _opencode_row(got, set())) if got else None
+                got = _quiet(lambda s: self._port(backend).session(s), sid)
+                known = _row_of(backend, got) if got else None
             if known:     # an unstamped Conductor is a member by its binding, as on the index
                 rows[sid] = known
         # the sessions the index links to these (a child by its parent, transitively): the step judged a child once,
@@ -1520,10 +1582,15 @@ class Meta:
         stale (D0 §13.2)."""
         out = {name: "silent: never read (the keeper's Meta step has not run on this store)" for name in FEEDS}
         if index.present(self.store):
-            for name, c in index.cursors(self.store).items():
+            held = index.cursors(self.store)
+            if "antigravity" not in held and any(name in held for name in FEEDS):   # its keeper predates the feed
+                out["antigravity"] = f"{NOT_OFFERED}: this store's keeper predates the antigravity feed"
+            for name, c in held.items():
                 if name not in FEEDS:      # a feed's own record (HISTORY) is never a source of its own
                     continue
-                if c.get("state") == "silent":
+                if c.get("state") == "silent" and name == "antigravity" and _not_offered(c.get("why")):
+                    out[name] = f"{NOT_OFFERED}: {c.get('why')}"
+                elif c.get("state") == "silent":
                     out[name] = f"silent since {_iso(c.get('since'))}: {c.get('why') or '?'}"
                 elif c.get("at"):
                     out[name] = "ok"
@@ -1577,9 +1644,12 @@ def _claude_row(card: dict) -> dict:
     s = rules.card_session(card)
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     md = s.get("metadata") or {}
+    stamp = oc_stamp.read_launch_stamp(labels) or {}
+    leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
     return {"id": card.get("id"), "backend": "claude", "socket": _core(card.get("socket") or md.get("socket")),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
+            "line": vocab.line_of(labels), "leg": leg,
             "title": s.get("title"), "created": card.get("created"), "last_input": card.get("last_input_uuid"),
             "last_input_at": card.get("last_input_at"), "recency": card.get("recency"),
             "archived": 1 if card.get("archived") else 0, "busy": 1 if card.get("busy") else 0,
@@ -1592,12 +1662,81 @@ def _opencode_row(s: dict, active) -> dict:
     md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
     t = s.get("time") or {}
     stamp = md.get("stamp") if isinstance(md.get("stamp"), dict) else {}
+    parsed_stamp = oc_stamp.read_launch_stamp(md) or {}
+    leg = parsed_stamp.get("leg") if isinstance(parsed_stamp.get("leg"), int) else None
     return {"id": s.get("id"), "backend": "opencode", "socket": _core(md.get("socket")),
             "parent": s.get("parentID") or md.get("parent_seat"), "launched_by": md.get("launched_by"),
-            "kind": md.get("kind"), "role": stamp.get("row") or md.get("seat_role"), "title": s.get("title"),
+            "kind": md.get("kind"), "role": stamp.get("row") or md.get("seat_role"),
+            "line": vocab.line_of(md), "leg": leg, "title": s.get("title"),
             "created": (t.get("created") or 0) / 1000 or None, "last_input": md.get("last_input"),
             "recency": (t.get("updated") or 0) / 1000 or None, "archived": 0,
             "busy": 1 if s.get("id") in active else 0, "facts": dict(s)}
+
+
+# the host's stored native facts an Antigravity row keeps verbatim (its card's names), with their freshness
+AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "occupied", "own_turn", "fully_idle",
+             "wake_pending", "tasks", "pending_inputs", "delivery", "terminal_error", "reasons", "native_session_id",
+             "generation", "agy_version", "updated_at", "last_input_uuid")
+
+
+# @beacon[
+#   id=engine-meta@_antigravity_row,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=One host AgyCard as Meta's session row (Neon Piece 1 IA22MR §3.3): its relationships through rules.agy_session (the one vocabulary: program, socket, parent, kind, standing_role, role, stamped line and leg, title), backend antigravity, busy as the host derives it (starting or running), its newest input and recency; its facts keep the stored native facts verbatim (owner, durability, state, phase, occupied, own turn, tasks, pending inputs, the stored delivery summary, terminal_error, reasons, native id, generation) with their freshness (agy_version, updated_at: a card grows no fresher by being read) and the launch boundary a watch checks a Result against (the socket as launched, the first input, result_boundary).,
+# ]
+def _antigravity_row(card: dict) -> dict:
+    s = rules.agy_session(card)
+    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+    md = s.get("metadata") or {}
+    stamp = oc_stamp.read_launch_stamp(labels) or {}
+    leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
+    return {"id": card.get("id"), "backend": "antigravity", "socket": _core(card.get("socket") or md.get("socket")),
+            "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
+            "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
+            "line": vocab.line_of(labels), "leg": leg,
+            "title": s.get("title"), "created": card.get("created"), "last_input": card.get("last_input_uuid"),
+            "last_input_at": card.get("last_input_at"), "recency": card.get("recency"),
+            "archived": 1 if card.get("archived") else 0, "busy": 1 if card.get("busy") else 0,
+            "facts": {**s, **{k: card.get(k) for k in AGY_FACTS}, "socket": card.get("socket"),
+                      "result_boundary": labels.get("result_boundary")}}
+
+
+def _row_of(backend: str, found: dict, active=()) -> dict:
+    """One session read from its backend as an index row: the step's and every cold read's one mapping."""
+    if backend == "claude":
+        return _claude_row(found)
+    if backend == "antigravity":
+        return _antigravity_row(found)
+    return _opencode_row(found, set(active))
+
+
+def _backend(row: dict | None) -> str:
+    """A row's session feed: claude or antigravity as recorded, every other row OpenCode's (as before)."""
+    backend = (row or {}).get("backend")
+    return backend if backend in ("claude", "antigravity") else "opencode"
+
+
+def _phase(row: dict | None) -> str | None:
+    """The host's phase an Antigravity row's card carried."""
+    return ((row or {}).get("facts") or {}).get("phase")
+
+
+def _native(row: dict) -> dict:
+    """The stored host facts an Antigravity turn end is decided on, journalled with its seat.ended (the watch reads
+    Meta's events): the launch boundary (socket as launched, first input, result_boundary), the stored delivery
+    summary, occupancy and owner, and their freshness (agy_version, updated_at)."""
+    facts = row.get("facts") or {}
+    return {"socket": facts.get("socket"), "last_input": facts.get("last_input_uuid"),
+            "boundary": facts.get("result_boundary"), "delivery": facts.get("delivery"),
+            "occupied": facts.get("occupied"), "owner": facts.get("owner"),
+            "agy_version": facts.get("agy_version"), "updated_at": facts.get("updated_at")}
+
+
+def _not_offered(why) -> bool:
+    """A feed's silent reason that is its not being offered (``feeds.FeedUnsupported``), not an outage."""
+    text = str(why or "")
+    return text == _feeds.AGY_ABSENT or text.startswith("no Antigravity adapter")
 
 
 # ---------------------------------------------------------------------- small helpers
@@ -1612,7 +1751,7 @@ def _own(row: dict, owner: rules.Owner, holds: str | None = None, watched=()) ->
     row["problems"] = [owner.problem] if owner.problem else []
     row["place"] = rules.place(facts, owner, holds)
     row["conductor"] = md.get("conductor_sid") or md.get("conductor") or (
-        row.get("id") if row["program"] and rules.CONDUCTOR_RE.match(str(facts.get("title") or "")) else None)
+        row.get("id") if row["program"] and rules.is_conductor_session(facts) else None)
     row["tracked"] = 1 if (row["program"] or row["place"] != "UNPLACED" or row.get("id") in watched) else 0
     return row
 
@@ -1625,9 +1764,11 @@ def _gone(sid: str, backend: str) -> dict:
 def _state(row: dict | None, coverage: dict | None = None) -> Reading:
     if not row:
         return Reading(UNKNOWN, None)
-    backend = "claude" if row.get("backend") == "claude" else "opencode"
-    if coverage and str(coverage.get(backend, "")).startswith("silent"):
+    backend = _backend(row)
+    if coverage and str(coverage.get(backend, "")).startswith(("silent", NOT_OFFERED)):
         return Reading(UNKNOWN, row.get("updated_at"))
+    if backend == "antigravity":
+        return _agy_state(row)
     if row.get("archived") or row.get("phase") == "gone":
         return Reading("ended", row.get("phase_at") or row.get("updated_at"))
     if row.get("busy"):
@@ -1637,6 +1778,24 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
     if row.get("phase") == "waiting":
         return Reading("waiting", row.get("phase_at"))
     return Reading("idle", row.get("phase_at") or row.get("updated_at"))
+
+
+def _agy_state(row: dict) -> Reading:
+    """An Antigravity session's state from the host's stored facts on its row (Neon Piece 1): ended when the host no
+    longer holds it, it is archived, or its owner is gone and it is not busy; busy while starting or running, and while
+    its card reads attention with its writer not proved settled (occupied: never idle); UNKNOWN while its phase is
+    unread or the host's phase is unknown; waiting on its own background work; else idle (done, or attention settled)."""
+    facts = row.get("facts") or {}
+    phase, at = facts.get("phase"), row.get("phase_at") or row.get("updated_at")
+    if row.get("archived") or row.get("phase") == "gone" or (facts.get("owner") == "gone" and not row.get("busy")):
+        return Reading("ended", at)
+    if row.get("busy") or (phase == "attention" and facts.get("occupied") is not False):
+        return Reading("busy", row.get("updated_at"))
+    if row.get("phase") == UNREAD or phase in (None, "unknown"):
+        return Reading(UNKNOWN, at)
+    if phase == "waiting" or row.get("phase") == "waiting":
+        return Reading("waiting", at)
+    return Reading("idle", at)
 
 
 def _holding(role: str | None) -> str | None:

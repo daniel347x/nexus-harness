@@ -27,8 +27,12 @@ ACTIVE_SECONDS = 30         # the active list: a loaded OpenCode answers slowly 
 INVENTORY_SECONDS = 30      # the API session listing's deadline when OpenCode's database cannot be read
 # The ownership ladder lives in Meta's rules (spec [ap:VXED27] §5 M1) and its callers import it from there (M1a); its
 # helpers are re-exported here until their callers move.
-from engine.meta.rules import (CONDUCTOR_RE, MANAGER_AGENTS, MANAGER_RE, SEAT_RE, Owner,  # noqa: E402,F401
-                               brief, metadata, program_handle, title_program)
+from engine.meta.rules import MANAGER_AGENTS, Owner, brief, metadata, program_handle  # noqa: E402,F401
+
+# Compatibility re-exports retained only for out-of-scope legacy callers (oc_managers.py, oc_kimi_seats.py);
+# Meta's own ownership ladder no longer parses session titles.
+CONDUCTOR_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d+)\b(?!\s*[▸>])")
+SEAT_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d+)\s*[▸>]\s*(.+)$")
 
 # @beacon[
 #   id=oc-running@is_manager_session,

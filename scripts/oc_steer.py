@@ -164,11 +164,12 @@ from oc_common import (
     verify_manager_session,
     normalize_session_id,
 )
+import oc_agy
 import oc_backend
 import oc_claude
 import oc_doorbell
 import oc_managers
-from oc_backend import is_claude_handle
+from oc_backend import is_agy_handle, is_claude_handle
 from oc_card import resume_card
 from oc_running import is_manager_session
 from oc_registry import state_node
@@ -573,13 +574,13 @@ def seat_socket(session: dict) -> str | None:
 
 
 def worker_agent(session: dict) -> str | None:
-    """A worker session's agent: the session's own `agent` field, else the `@agent` in its title
-    (e.g. 'Implement U7 … (@qwen3-max subagent)' → 'qwen3-max')."""
+    """A worker session's agent from its typed `agent` field (or metadata `agent`); None when absent."""
     if session.get("agent"):
         return str(session["agent"])
-    import re
-    m = re.search(r"@([A-Za-z0-9._-]+)", session.get("title") or "")
-    return m.group(1) if m else None
+    md = session.get("metadata")
+    if isinstance(md, dict) and md.get("agent"):
+        return str(md["agent"])
+    return None
 
 
 # @beacon[
@@ -631,28 +632,65 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
     return None, f"{len(rows)} in_flight sockets and no unique agent match (worker @{agent or '?'})"
 
 
+async def _meta_program_now(program: str) -> tuple[object | None, str]:
+    """Narrow Meta seam for resolve_conductor: returns (ProgramView, "") when Meta answers, (None, "not_found")
+    on NoSuchProgram, or (None, "unavailable (...)") when Meta is absent or fails rather than raising."""
+    try:
+        import oc_meta
+        from engine.meta import NoSuchProgram
+    except Exception as e:  # noqa: BLE001 — Meta absent/unimportable: degrade cleanly
+        return None, f"unavailable ({type(e).__name__}: {str(e)[:120]})"
+    try:
+        return await oc_meta.program_now(program), ""
+    except NoSuchProgram:
+        return None, "not_found"
+    except Exception as e:  # noqa: BLE001 — Meta read unavailable: degrade cleanly
+        return None, f"unavailable ({type(e).__name__}: {str(e)[:120]})"
+
+
+def _agy_without_meta_feed(program: str, view) -> tuple[dict, dict] | None:
+    """Degraded Antigravity resolution while Meta lacks the antigravity feed (pre-Piece D): when the program is
+    not sealed, Meta's coverage omits 'antigravity', and the newest bound tenure is an agy- id, check the
+    Antigravity host directly (R9: never an older row). Returns (target, row) or None."""
+    if (getattr(view, "lifecycle", None) or {}).get("sealed"):
+        return None
+    if "antigravity" in (getattr(view, "coverage", None) or {}):
+        return None
+    bound = sorted((t for t in (getattr(view, "tenures", None) or ()) if isinstance(t, dict) and t.get("session")),
+                   key=lambda t: int(t.get("number") or 0), reverse=True)
+    if not bound or not is_agy_handle(bound[0]["session"]):
+        return None
+    sid = str(bound[0]["session"])
+    row = {"number": int(bound[0].get("number") or 0), "session": sid}
+    return agy_target(sid), row
+
+
 # @beacon[
 #   id=auto-beacon@resolve_conductor-0hda,
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the explicit target, or the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_conductor: Meta's one answer, the newest bound registry row, if its backend reports its session live, never an older row; UNKNOWN, nothing sent, while that backend cannot be read, so with OpenCode down only a Claude Conductor on the newest bound row is steered); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
+#   comment=Resolve the explicit target (OpenCode, Claude, or Antigravity agy-), or the program's Conductor as Meta answers it now through _meta_program_now (degrading cleanly when Meta is unavailable or predates the antigravity feed: acting_conductor on the newest bound registry row, never an older row, so OpenCode down still steers a Claude or Antigravity Conductor); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
     """→ (session, root_name_line, program short name, registry row ``{number, session}`` or None). The session is an
-    OpenCode session dict, or for a Claude Code target the dict claude_target returns (`backend: claude`, with its host
-    record). Without --sid the Conductor is Meta's one answer, read now: ``program(p, fresh=True)`` through
-    ``rules.acting_conductor``, the newest bound registry row, if its backend reports its session live (never an older
-    row), and UNKNOWN while that backend cannot be read (R9 as amended: decided once, in Meta's own fresh read).
-    sessions None = this run's OpenCode read failed (oc_error says why): a Claude Conductor is still steered; an
-    OpenCode one, or none, is refused as OpenCode unavailable.
+    OpenCode session dict, a Claude Code target (`backend: claude`), or an Antigravity target (`backend: antigravity`).
+    Without --sid the Conductor is Meta's one answer, read now through `_meta_program_now`: ``program(p, fresh=True)``
+    through ``rules.acting_conductor``, the newest bound registry row, if its backend reports its session live (never
+    an older row), and UNKNOWN while that backend cannot be read (R9 as amended). When Meta is absent/unavailable,
+    degrades cleanly instead of raising; while Meta predates the antigravity feed (Piece D), an agy- newest bound row
+    checks the Antigravity host directly under the same R9 rule.
+    sessions None = this run's OpenCode read failed (oc_error says why): a Claude or Antigravity Conductor is still
+    steered; an OpenCode one, or none, is refused as OpenCode unavailable.
     An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
     by_id = sessions_by_id(sessions) if sessions is not None else {}
     root_name = ""
     row = None
     if explicit_sid:
-        if is_claude_handle(explicit_sid):
+        if is_agy_handle(explicit_sid):
+            s = agy_target(explicit_sid)
+        elif is_claude_handle(explicit_sid):
             s = claude_target(explicit_sid)
         elif sessions is None:
             raise SystemExit(f"OpenCode unavailable: {oc_error}")
@@ -666,26 +704,30 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         except Exception as e:  # noqa: BLE001
             print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
         return s, root_name, program_short_name(root_name, program), None
-    import oc_meta
-    from engine.meta import NoSuchProgram
-    from engine.meta.rules import acting_conductor
-    try:
-        view = await oc_meta.program_now(program)   # on a thread: see program_now
-    except NoSuchProgram:
-        view = None
+    view, meta_status = await _meta_program_now(program)
+    if meta_status.startswith("unavailable"):
+        raise SystemExit(f"{program}: Meta {meta_status} — give --sid")
     if view is None or not view.tenures:
         unread = str(((view.coverage if view else {}) or {}).get("workflowy") or "")
         raise SystemExit(f"{program}: " + (f"its root could not be read ({unread})" if unread.startswith("silent")
                                            else "no `sessions` registry rows in the root note") + " — give --sid")
-    current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of both backends (R9)
+    from engine.meta.rules import acting_conductor
+    current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of its backends (R9)
+    root_name = view.name or ""
+    if current is None:
+        if fallback := _agy_without_meta_feed(program, view):
+            target, agy_row = fallback
+            return target, root_name, program_short_name(root_name, program), agy_row
     if current is None and sessions is None:
         raise SystemExit(f"OpenCode unavailable: {oc_error}")
     if current is None:
         listing = "\n".join(f"  -{int(t.get('number') or 0):03d} sid={t.get('session') or 'null'} state={t.get('state')}"
                             for t in view.tenures)
         raise SystemExit(f"{program}: no registry row has a LIVE session ({why}):\n{listing}\n(give --sid to override)")
-    root_name = view.name or ""
     row = {"number": int(current.get("number") or 0), "session": current["session"]}
+    if is_agy_handle(current["session"]):
+        # the program's current Conductor runs on Antigravity: never fall back to an older OpenCode or Claude row
+        return agy_target(current["session"]), root_name, program_short_name(root_name, program), row
     if is_claude_handle(current["session"]):
         # the program's current Conductor runs on Claude Code: never fall back to an older OpenCode row
         return claude_target(current["session"]), root_name, program_short_name(root_name, program), row
@@ -961,10 +1003,11 @@ def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict
     import uuid
     from oc_client import new_message_id
 
-    mid = str(uuid.uuid4()) if backend == "claude" else new_message_id(time.time() * 1000)
+    uuid_backend = backend in ("claude", "antigravity")
+    mid = str(uuid.uuid4()) if uuid_backend else new_message_id(time.time() * 1000)
     hook({"conversation": conversation, "backend": backend, "message_id": mid,
           "inbox_item": manager.get("inbox_item"), "target": manager.get("target")})
-    return {"message_uuid" if backend == "claude" else "id": mid}
+    return {"message_uuid" if uuid_backend else "id": mid}
 
 
 # @beacon[
@@ -1277,6 +1320,392 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     return 0
 
 
+# ----------------------------------------------------------------------------- Antigravity (Neon) targets
+
+def _agy_describe(record: dict) -> str:
+    """'conductor · quick-neon-xhigh (gemini-4-neon · xhigh)'."""
+    labels = record.get("labels") or {}
+    role = "conductor" if _is_agy_conductor(record) else str(record.get("role") or "?")
+    bits = [role]
+    kind = labels.get("kind")
+    if kind and kind != role:
+        bits.append(str(kind))
+    if labels.get("quick"):
+        bits.append("⚡ quick")
+    model = f"{record.get('model') or '?'} · {record.get('effort') or '?'}"
+    bits.append(f"{record.get('agent') or '—'} ({model})")
+    return " · ".join(bits)
+
+
+def _is_agy_conductor(record: dict, *, row: dict | None = None, target: dict | None = None) -> bool:
+    """Antigravity Conductors keep launch role='worker' (Q4 [ap:17JJDA]) with labels.standing_role or labels.kind
+    set to 'conductor', or carry a registry binding row."""
+    labels = record.get("labels") or {}
+    return bool(
+        record.get("role") == "conductor"
+        or labels.get("standing_role") == "conductor"
+        or labels.get("kind") == "conductor"
+        or row is not None
+        or (target or {}).get("_program_conductor")
+    )
+
+
+def _agy_waiting_in_background(record: dict) -> bool:
+    tasks = record.get("tasks")
+    items = tasks.get("items") if isinstance(tasks, dict) else None
+    return bool((isinstance(items, list) and items) or record.get("fully_idle") is False)
+
+
+def _agy_busy_detail(error: oc_backend.SeatError) -> str:
+    """Extract the typed SendBusy reason (own_turn, pending_input, wake_due, retry, not_ready) and detail."""
+    reason = getattr(error, "reason", None) or (getattr(error, "extra", None) or {}).get("reason") or ""
+    first_line = str(error).splitlines()[0][:200]
+    if reason and reason not in first_line:
+        return f"{reason}: {first_line}"
+    return first_line or reason or "busy"
+
+
+# @beacon[
+#   id=oc_steer@agy_target,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Resolve an Antigravity (Neon) host target through oc_agy.connect/resolve_id/state; never falls through to OpenCode and stops with nothing sent when the host or session is absent.,
+# ]
+def agy_target(handle: str) -> dict:
+    """An Antigravity (Neon) session to steer: {id, backend, title, host, record}. Uses the exact `agy-` router
+    (oc_agy.resolve_id), never OpenCode's resolver."""
+    try:
+        host = oc_agy.connect(wait=True)
+        eid = oc_agy.resolve_id(handle, host)
+        record = oc_agy.state(host, eid)
+    except oc_backend.SeatError as e:
+        raise SystemExit(f"{e}\n(nothing sent: the Antigravity host must answer before a Neon session can be steered)") \
+            from None
+    if record is None:
+        raise SystemExit(f"❌ no Antigravity host session {eid}\n(nothing sent)")
+    return {"id": eid, "backend": "antigravity", "title": (record.get("labels") or {}).get("title") or "",
+            "host": host, "record": record}
+
+
+# @beacon[
+#   id=oc_steer@agy_gate,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Read-only idle-send gate over one Antigravity host record mirroring Native.idle_blocker: open (idle or own turn closed while background tasks run), wait (own_turn, pending_input, wake_due, retry, not_ready starting), or refuse (owner gone/unknown, durability unverified, failed/closing/closed, Manager).,
+# ]
+def agy_gate(record: dict) -> tuple[str, str]:
+    """Can an idle-only steer reach this Antigravity session now? Mirrors Native.idle_blocker(include_tasks=False)
+    -> (verdict: 'open' | 'wait' | 'refuse', plain reason)."""
+    owner, state = record.get("owner"), record.get("state")
+    if record.get("role") == "Manager":
+        return "refuse", "a Manager conversation: only `oc.sh steer --manager` reaches one (`oc.sh managers`)"
+    if owner == "unknown":
+        return "refuse", ("ownership unknown: the host lost sight of its native process; no second writer until "
+                          "settled")
+    if owner == "gone":
+        failure = record.get("start_failure") or {}
+        if failure:
+            return "refuse", f"its launch failed ({failure.get('code') or 'start_failure'})"
+        return "refuse", (f"its process has ended ({state or 'gone'}): Antigravity native resume is not implemented "
+                          "yet")
+    if owner != "owned":
+        return "refuse", f"native owner is {owner or 'unavailable'}"
+    if record.get("durability") != "verified":
+        return "refuse", f"native logging durability is {record.get('durability') or 'unknown'}: no durable input can be admitted"
+    if record.get("start_failure") or state in ("launch_failed", "launch_blocked", "closing failed start"):
+        return "refuse", f"its launch did not complete ({state or 'start_failure'})"
+    if state in ("closing", "closed"):
+        return "refuse", f"not_ready: native frontend is {state}"
+    choices = record.get("choices")
+    if (state in ("launching", "initializing") or record.get("ready") is False
+            or record.get("setup_complete") is False
+            or (isinstance(choices, dict) and choices.get("verified") is False)):
+        return "wait", "not_ready: native frontend is not ready yet (initialize and model/effort readback)"
+    if state != "ready":
+        return "refuse", f"state {state}, owner {owner}"
+    if record.get("own_turn") != "idle" or record.get("active_response"):
+        return "wait", "own_turn: the native session is working on its own turn"
+    if record.get("pending_inputs") or record.get("pending_message_uuids"):
+        return "wait", "pending_input: an earlier input is still unresolved"
+    if record.get("wake_pending") is True:
+        return "wait", "wake_due: a background task wake-up turn is due"
+    if record.get("native_retry_active"):
+        return "wait", "retry: native retry is unsettled"
+    if _agy_waiting_in_background(record):
+        tasks = record.get("tasks") or {}
+        items = tasks.get("items") if isinstance(tasks, dict) else None
+        count = len(items) if isinstance(items, list) and items else "active"
+        return "open", (f"its own turn is closed, waiting in the background on {count} task(s): it reads the message "
+                        "now, and its background waits keep running")
+    return "open", "idle: it reads the message now"
+
+
+# @beacon[
+#   id=oc_steer@agy_queue,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=--queue mid-turn wait loop for Antigravity targets: polls on agy_gate and delegates live-turn waiting to oc_agy.wait (EXIT_RUNNING while work is live) until the gate opens, refuses, or hits --max/UNKNOWN; never sends inside the wait.,
+# ]
+def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
+              clock=None) -> tuple[str, str, dict] | None:
+    """--queue on an Antigravity target: wait until agy_gate opens -> (verdict, reason, record), None when
+    deadline passes still mid-turn/not ready, or ("unknown", why, {}) when the host is unavailable at deadline.
+    Delegates live-turn polling to oc_agy.wait (which returns EXIT_RUNNING while work is live) while re-checking
+    agy_gate so an idle own-turn with background tasks opens promptly."""
+    poll = CLAUDE_POLL if poll is None else poll
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
+    seen, was_unknown = None, False
+    t0 = clock()
+    while True:
+        try:
+            record = oc_agy.state(host, eid)
+            if record is None:
+                raise SystemExit(f"REFUSED while waiting: {eid}: no Antigravity host session {eid}. Nothing sent.")
+            verdict, reason = agy_gate(record)
+        except oc_backend.SeatError as e:
+            if not _host_gap(e):
+                raise
+            unreachable = str(e).splitlines()[0][:200]
+            if ("unknown", unreachable) != seen:
+                seen = ("unknown", unreachable)
+                out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: the Antigravity host does not answer ({unreachable}); "
+                    "the message is still held HERE, watching until --max")
+            was_unknown = True
+            if clock() >= deadline:
+                return "unknown", unreachable, {}
+            sleep(max(0.0, min(poll, deadline - clock())))
+            continue
+        if was_unknown:
+            out(f"   ▶ {time.strftime('%H:%M:%S')} the Antigravity host answers again; still watching its turn")
+            was_unknown = False
+        if verdict == "open":
+            out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
+            return verdict, reason, record
+        if verdict == "refuse":
+            raise SystemExit(f"REFUSED while waiting: {eid}: {reason}. Nothing sent.")
+        if reason != seen:
+            seen = reason
+            out(f"   ⏳ {time.strftime('%H:%M:%S')} still {reason}; sending the moment it ends")
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return None
+        step = max(0.0, min(poll, remaining))
+        wait_code = oc_agy.wait(eid, max_s=step, host=host, out=lambda _line: None,
+                                poll=min(step, 5.0), sleep=sleep, clock=clock)
+        if step == 0.0:
+            sleep(0.0)
+        if wait_code == oc_backend.EXIT_UNKNOWN and clock() >= deadline:
+            return "unknown", "Antigravity host unavailable at deadline", {}
+
+
+# @beacon[
+#   id=oc_steer@agy_send,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Deliver one steer to an idle Antigravity session with only_if_idle=True via oc_agy.deliver; requires antigravity_send_only_if_idle capability and propagates typed oc_backend.SeatBusy without retrying or re-parsing.,
+# ]
+def agy_send(host, eid: str, record: dict, message: str, *, stamp: dict | None = None,
+             message_uuid: str | None = None) -> dict:
+    """One idle-gated delivery to a live Antigravity session via oc_agy.deliver(..., only_if_idle=True).
+    Requires the Piece C host capability `antigravity_send_only_if_idle`; lets oc_backend.SeatBusy (parsed from
+    SendBusy by oc_backend.HostConnection) propagate to the caller cleanly. Never resends on a lost reply."""
+    if not oc_agy.supports_only_if_idle(host):
+        raise oc_backend.SeatError(
+            "❌ the running Antigravity host does not yet advertise only_if_idle send "
+            "(Piece C host activation pending); nothing was sent.", oc_backend.EXIT_NO_HOST)
+    import uuid
+    mid = message_uuid or str(uuid.uuid4())
+    return oc_agy.deliver(host, eid, record["generation"], message, mid, stamp=stamp, only_if_idle=True)
+
+
+# @beacon[
+#   id=oc_steer@run_agy,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Steer an Antigravity (Neon) Conductor or worker with only_if_idle=True, label grammar, program_digest, --queue via agy_queue/oc_agy.wait, typed SendBusy refusals, may_resume/resume_card/steer_event, and record_delivered.,
+# ]
+async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
+                  manager: dict | None = None, who: dict | None = None) -> int:
+    """Deliver one steer to an Antigravity (Neon) target using only_if_idle=True, preserving program_digest,
+    may_resume, resume_card, steer_event, record_delivered, and the label grammar."""
+    host, eid, record = target["host"], target["id"], target["record"]
+    live_recipient_only = getattr(args, "live_recipient_only", False)
+    if live_recipient_only and record.get("owner") != "owned":
+        print("NOT SENT: the current Antigravity recipient is unavailable; this notice does not reopen conversations.")
+        return 1
+    role = str(record.get("role") or "?")
+    labels = record.get("labels") or {}
+    is_conductor = not manager and _is_agy_conductor(record, row=row, target=target)
+    is_worker = not manager and not is_conductor and (
+        role in oc_backend.SEAT_ROLES or str(labels.get("kind") or "") in SEAT_KINDS)
+    relay = getattr(args, "relay", None)
+    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
+              allocator=getattr(args, "allocator", False), relay=relay)
+    if not manager and not is_worker:
+        text = close_relayed_ask(text)
+    message = manager["message"] if manager else compose(text, args.rules, nnn,
+                                                         worker_reminder=is_worker and not args.no_reminder,
+                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
+                                                         reminder=v["reminder"], via=v.get("via"),
+                                                         adds=getattr(args, "adds", None))
+    recorded = _record_by_default(args, message, manager, who)
+    take = None
+    if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
+        message, take = program_digest(args, eid, message, who)
+    refusal = None if manager or relay or not args.rules else rules_refusal(
+        who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
+        under=getattr(args, "under", None))
+    verdict, reason = agy_gate(record)
+    in_background = _agy_waiting_in_background(record)
+    worker_socket, socket_note = None, ""
+    if is_worker:
+        if args.socket:
+            worker_socket, socket_note = args.socket, "--socket"
+        elif record.get("socket"):
+            worker_socket, socket_note = str(record["socket"]), "its host record"
+    status = {"open": "waiting in background" if in_background else "idle",
+              "wait": "mid-turn", "refuse": "refused"}[verdict]
+
+    print("=" * 96)
+    print(f"STEER → {target['title'] or _agy_describe(record)}   [Antigravity]")
+    if manager:
+        for line in manager["header"]:
+            print(f"  {line}")
+    else:
+        route = (f"  registry row -{int(row.get('number') or 0):03d}" if row else
+                 "  [explicit --sid]")
+        print(f"  program: {args.program}  ({short}){route}")
+    if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
+                                                  != oc_backend.ap_core(args.program)):
+        print(f"  ⚠️  its host record names program {record['program']}, not {args.program}")
+    if is_worker:
+        print(f"  target: {role.upper()} (@{record.get('agent') or '?'}) — an Antigravity seat; its parent "
+              f"{record.get('parent') or '?'}  [direct steer, doctrine [ap:UP7YVO]]")
+        if args.record or args.dry_run:
+            print(f"  record: under socket {worker_socket} ({socket_note})" if worker_socket
+                  else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
+    home = None
+    if not manager and not is_worker and (args.record or args.dry_run):
+        home = await program_record_home(args.program)
+        print(f"  record: in {home[1]}")
+    print(f"  sid: {eid}  status: {reason}")
+    kind = manager["kind"] if manager else v["kind"]
+    print(f"  kind: {kind}{recorded}")
+    print("-" * 96)
+    print(message)
+    print("-" * 96)
+
+    if refusal:
+        print(f"REFUSED: {refusal}. Nothing sent.")
+        return 1
+    if verdict == "refuse":
+        print(f"REFUSED: {reason}. Nothing sent.")
+        return 1
+    if is_worker and verdict == "wait" and not (args.queue and args.force):
+        if args.queue:
+            print(f"REFUSED: --queue holds the message until this {role}'s turn ends, which is its run's end: nobody "
+                  "would be awaiting it. Add --force if its Conductor will wait on it again, or steer its Conductor. "
+                  "Nothing sent.")
+        else:
+            print(f"NOT SENT: this Antigravity {role} is {reason}. Re-run with --queue --force if its Conductor will "
+                  "wait on it again, or steer its Conductor. Nothing sent.")
+        return 1
+    worker_idle = is_worker and verdict == "open" and not in_background
+    if worker_idle and not args.force:
+        print("REFUSED: the worker is idle — its run has landed, so no one is awaiting it. Steer the Conductor "
+              "instead, or pass --force if you know its Conductor will wait on it again.")
+        return 1
+    if verdict == "wait" and not args.queue:
+        print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue: the command then "
+              f"watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
+        return 1
+
+    if args.dry_run:
+        print("DRY RUN — nothing sent, nothing written. A real run would "
+              + {"open": "send now with only_if_idle=True through the Antigravity host.",
+                 "wait": f"wait here up to {args.max:.0f}s for its own turn to end, then send with only_if_idle=True."}[verdict])
+        return 0
+
+    if not oc_agy.supports_only_if_idle(host):
+        print("❌ the running Antigravity host does not yet advertise only_if_idle send "
+              "(Piece C host activation pending); nothing was sent.")
+        return 1
+
+    deadline = time.monotonic() + args.max
+    waited_from = time.monotonic()
+    send_stamp = steer_stamp(message, who)
+    if verdict == "wait":
+        print(f"⏳ --queue: held HERE (never in a hidden host queue) until its own turn ends; watching up to "
+              f"{args.max:.0f}s. Ctrl-C = nothing sent.")
+    while True:
+        if verdict == "wait":
+            got = agy_queue(host, eid, deadline=deadline)
+            if got is None:
+                headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
+                            "re-arm with the same command in the background (or a longer --max).")
+                print(headline)
+                from oc_doorbell import Outcome, normal_code
+                notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+                return Outcome(normal_code(2, notifying), headline)
+            if got[0] == "unknown":
+                print(f"❓ UNKNOWN after {args.max:.0f}s: the Antigravity host is unavailable at the deadline, so its "
+                      f"current turn could not be read ({got[1]}). NOTHING SENT: the message was never handed to the "
+                      "host. Run the same command again when it is back.")
+                return oc_backend.EXIT_UNKNOWN
+            verdict, reason, record = got
+            status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
+        if live_recipient_only and record.get("owner") != "owned":
+            print("NOT SENT: the current Antigravity recipient ended while waiting; this notice does not reopen it.")
+            return 1
+        try:
+            receipt = agy_send(host, eid, record, message, stamp=send_stamp,
+                               **dispatch_hook(manager or program_hooks(args), eid, "antigravity"))
+            break
+        except oc_backend.SeatError as e:
+            if _host_refused_busy(e):
+                why = _agy_busy_detail(e)
+                if args.queue:
+                    print(f"   ↺ busy ({why}) just before the send (the host refused it: nothing delivered); "
+                          "watching again")
+                    verdict = "wait"
+                    continue
+                print(f"NOT SENT: the Antigravity session is busy ({why}). Nothing was delivered. Re-run with --queue.")
+                return 1
+            print(f"❌ {e}")
+            print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
+            return 1
+
+    rstate = oc_agy.receipt_state(receipt)
+    mid = receipt.get("message_uuid")
+    if rstate in ("consumed", "completed"):
+        detail = f"{rstate}: Antigravity received message {mid}"
+        print(f"✅ {detail}")
+    elif rstate in ("accepted", "admitted"):
+        detail = f"accepted and durable on the host (message {mid}, state {rstate}); Antigravity is reading it now"
+        print(f"✅ {detail}")
+    else:
+        detail = f"receipt {mid} has state {rstate}; it was NOT resent"
+        print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
+    if take:
+        take("delivered" if rstate in ("consumed", "completed") else "pending", mid)
+    delivered_hook(manager or program_hooks(args), eid, mid, detail)
+    if not manager:
+        print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
+
+    if (is_conductor and not is_worker and rstate in ("accepted", "admitted", "consumed", "completed")):
+        stamp = await may_resume(args)
+        resume_line = stamp and bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I))
+        resumed = resume_card(args.program, halted_only=not bool(resume_line)) if stamp else None
+        from oc_allocator_queue import steer_event
+        await steer_event(args.program, args, text, fact=f"steer to {eid}",
+                          resumed=bool(resumed) or resume_line)
+
+    if args.record:
+        return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
+                                      is_worker=is_worker, manager=manager, home=home)
+    return 0
+
+
 async def record_delivered(args: argparse.Namespace, short: str, row: dict | None, sid: str, message: str,
                            status: str, detail: str, *, worker_socket: str | None, is_worker: bool,
                            manager: dict | None = None, home: tuple[str, str] | None = None) -> int:
@@ -1429,10 +1858,10 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve a program, explicit session or current standing agent page and send on either backend. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
+#   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Relay/confirm on either backend; --allocator never relays Dan or needs a Manager stamp.
+    """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
     Record failures never redeliver, and only confirmed Conductors stamp a resume."""
     allocator = getattr(args, "allocator", False)
     relay = getattr(args, "relay", None)
@@ -1445,7 +1874,10 @@ async def run(args: argparse.Namespace) -> int:
         return 1
     switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
     if switching and args.sid and not is_claude_handle(args.sid):
-        print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
+        if is_agy_handle(args.sid):
+            print("❌ --model/--variant are not supported for Antigravity sessions; nothing sent.")
+        else:
+            print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
         return 1
     adds_file = getattr(args, "adds_file", None)
     if adds_file and (not args.rules or getattr(args, "under", None) or allocator):
@@ -1505,6 +1937,14 @@ async def run(args: argparse.Namespace) -> int:
         sessions, oc_error = None, str(e)   # only a Claude target can still be steered (resolve_conductor decides)
     session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
     stamp = (nnn, source) if nnn and source else None
+    if session.get("backend") == "antigravity":
+        if switching:
+            print(f"❌ --model/--variant are not supported for Antigravity sessions ({session.get('id')}); nothing sent.")
+            return 1
+        from oc_doorbell import manager_notice_async
+        notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+        return await manager_notice_async(lambda: run_agy(args, session, short, row, text, nnn, who=who),
+                                          manager=notifying and args.queue, target=session["id"])
     if session.get("backend") == "claude":
         if (session.get("record") or {}).get("role") == "Manager":
             return await run_manager(args, text, session["id"], who=who, stamp=stamp)
@@ -2037,8 +2477,9 @@ def build_parser() -> argparse.ArgumentParser:
                                                       "[ap:X]:' (never Dan's); from the inbox agent, only "
                                                       f"{INBOX_PERMISSION}, its own ruling under Dan's standing "
                                                       "permission")
-    ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix) or Claude Code `cc-…` "
-                                  "(exact, or cc- plus 8+ hex); overrides the registry lookup")
+    ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix), Claude Code `cc-…` "
+                                  "(exact, or cc- plus 8+ hex), or Antigravity `agy-…` (exact, or agy- plus 8+ hex); "
+                                  "overrides the registry lookup")
     ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
     ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: under the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root). Dan's own words (Dan rules: / Dan writes:) and Manager steers (primary, sub-session or its fork/forklift; own words, delegated rulings and adds below Dan's words) into a program are recorded with or without it; the report door still gathers only Dan's words")

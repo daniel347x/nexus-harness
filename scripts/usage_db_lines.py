@@ -51,7 +51,6 @@ ONE_LINE_KINDS = {"job": "job: one line", "manager": "Manager conversation: one 
 
 _PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]+\]-\d+\s*")            # the launch title's `[ap:PROG]-NNN ` prefix
 _HANDLES = re.compile(r"\[ap:[A-Za-z0-9]+\]|\b[0-9a-f]{8}\b")    # socket handles and commit or UUID segments
-_UNIT = re.compile(r"(?<![A-Za-z0-9])(?:W(\d{1,2})-)?U(\d{1,3})([a-z]?)(?![A-Za-z0-9])")
 _REMEDIATION = re.compile(r"·\s*REMEDIATION\s*·")
 _QUICK_REST = re.compile(r"·\s*QUICK\s*·\s*(.*)$")
 _PIECES = (   # (pattern, name) — the leftmost match names the component
@@ -101,27 +100,6 @@ def _meta(row) -> dict:
 def _detail(title) -> str:
     """The launch title without its program prefix and without handles (so `[ap:U18ABC]` is never a unit)."""
     return _HANDLES.sub(" ", _PREFIX.sub("", title or ""))
-
-
-def units_named(title) -> list[str]:
-    """Every unit token a title names, canonical and sorted: `U8` → `U08`, `W2-U3` → `W2-U03`, `U3a` → `U03a`."""
-    names = {(f"W{int(m[1])}-" if m[1] else "") + f"U{int(m[2]):02d}{m[3]}" for m in _UNIT.finditer(_detail(title))}
-    return sorted(names)
-
-
-def _waved(units) -> dict:
-    """A bare unit → its one waved spelling (`U05` → `W2-U05`) when exactly one wave of the program has it, None when
-    several do (ambiguous); a unit no wave has is absent and stays bare."""
-    by_bare: dict = defaultdict(set)
-    for unit in units:
-        if unit.startswith("W"):
-            by_bare[unit.split("-", 1)[1]].add(unit)
-    return {bare: (next(iter(spellings)) if len(spellings) == 1 else None) for bare, spellings in by_bare.items()}
-
-
-def _canon(unit, waved) -> str | None:
-    """A unit in its program's spelling: waved units as named; a bare one through `waved` (None when ambiguous)."""
-    return unit if unit.startswith("W") or unit not in waved else waved[unit]
 
 
 def component_named(title, kind) -> str | None:
@@ -186,7 +164,7 @@ def _is_helper(row) -> bool:
 #   id=usage-db-lines@label,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, others the unit their title names when a non-helper session names it alone (never in a program launched quick), else Meta's line from its socket's title), kind (row, else seat role, else Toolkit title words; REMEDIATION marker) and component (leftmost chain round, audit, readiness, FINAL or PREFIX, else a leg), each with its basis; unplaced stays NULL.,
+#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (row, else seat role, else Toolkit title words; REMEDIATION marker) and component, each with its basis; unplaced stays NULL.,
 # ]
 def label(sessions, lines=None) -> list[dict]:
     """One label dict (COLUMNS) per session dict, from `id, program_root, program_kind, seat_role, row_code,
@@ -218,11 +196,6 @@ def label(sessions, lines=None) -> list[dict]:
     for program, members in programs.items():
         program_kind = members[0].get("program_kind") if program is not None else None
         shape, launched_quick = program_shape(program_kind, members) if program is not None else ("none", 0)
-        declared, waved = set(), {}
-        if shape == "full" and not launched_quick:
-            own = [units_named(r.get("title")) for r in members if not _is_helper(r)]
-            waved = _waved({u for named in own for u in named})
-            declared = {_canon(named[0], waved) for named in own if len(named) == 1} - {None}
         for r in members:
             out[r["id"]] = {"session_id": r["id"], "program_root": program, "program_shape": shape,
                             "launched_quick": launched_quick, "rules": LINES_VERSION, "kind": r["kind"],
@@ -251,23 +224,12 @@ def label(sessions, lines=None) -> list[dict]:
             elif r["own_kind"] == "authoring" and (r.get("seat_role") == "pre-pass / base"
                                                    or (r.get("row_code") or "").upper().startswith("PREPASS")):
                 got.update(line=WHOLE, line_basis="pre-pass base: the whole program")
+            elif said:
+                got.update(line=said, line_basis="Meta's line")
+            elif launched_quick:
+                got.update(line=None, line_basis="unplaced: launched quick, no line stamped")
             else:
-                named = [] if launched_quick else [_canon(u, waved) for u in units_named(r.get("title"))]
-                units = sorted({u for u in named if u in declared})
-                if len(units) == 1:
-                    got.update(line=units[0], line_basis="title: one declared unit")
-                elif units:
-                    got.update(line=SEVERAL, serves=",".join(units), line_basis="title: several declared units")
-                elif said:
-                    got.update(line=said, line_basis="Meta's line")     # its socket's title, through Meta's parser
-                elif launched_quick:
-                    got.update(line=None, line_basis="unplaced: launched quick, no line stamped or named")
-                elif None in named:
-                    got.update(line=None, line_basis="unplaced: its unit is in several waves")
-                elif named:
-                    got.update(line=None, line_basis="unplaced: its units are not declared")
-                else:
-                    got.update(line=None, line_basis="unplaced: no unit named")
+                got.update(line=None, line_basis="unplaced: no line stamped")
             return got["line"]
 
         for r in members:

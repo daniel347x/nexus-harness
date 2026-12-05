@@ -1269,26 +1269,74 @@ def cache_sweep(force=False, now=None) -> dict:
 
 # ---------------------------------------------------------------------------------------------- sessions and roles
 
-# The role words of a session or socket title are Meta's (engine.meta.rules.title_role / label_role, the one parser
-# the derived role reading, the usage ledger and this file read; moved there in M1a Leg 7).
-from engine.meta.rules import ROLE_RULES, ROLE_WORDS  # noqa: E402,F401  (the table, for its readers and tests)
-from engine.meta.rules import label_role as role_of_label, title_role as role_of_title  # noqa: E402
+# Typed role/fork readers from Meta and oc_stamp (never title or prompt prose).
+from engine.meta import vocab as _meta_vocab  # noqa: E402
+from engine.meta.rules import (fork_boundary_epoch, fork_origin, label_role as role_of_label)  # noqa: E402
+import oc_stamp  # noqa: E402
 
 SUPPORTED = {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
 
+_STAMP_ROW_ROLES = {
+    "IMPL.step_up": "STEP UP IMPLEMENTER",
+    "IMPL.acceptance_tests": "TEST AUTHOR",
+    "SPEC_AUTHOR.write": "SPEC AUTHOR",
+    "PROMPT_AUTHOR": "PROMPT AUTHOR",
+    "CONSOLIDATOR.report": "CONSOLIDATOR",
+    "AUDIT_CONSOL.single": "CONSOLIDATION AUDITOR",
+    "AUDIT_REMED.focused": "FOCUSED AUDITOR",
+    "AUDIT_IMPL.closure": "CLOSURE AUDITOR",
+    "AUDIT_IMPL.single": "WHOLE UNIT AUDITOR",
+    "AUDIT_SPEC.single": "SPEC AUDITOR",
+    "AUDIT_SPEC.strictness": "STRICTNESS",
+    "AUDIT_SPEC.readiness": "READINESS READER",
+    "ANALYST.test_analyst": "TEST ANALYST",
+    "ANALYST.wallclock": "WALL-CLOCK OPTIMIZER",
+    "READER.navigator": "NAVIGATOR",
+    "READER.planner": "PLANNER",
+    "PROSE.prose": "PROSE WORKER",
+    "PROSE.docs": "DOCUMENTATION MAINTAINER",
+    "PREPASS.base": "PRE PASS",
+    "SURVEY.support": "SUPPORT",
+    "RECON_FALLBACK": "RECON",
+}
 
-UNIT_RX = re.compile(r"\b(CUT-[A-Z0-9]+|[A-Z]{1,2}\d{1,3}[a-z]?)\b")
+
+def _row_to_role(row: str | None) -> str | None:
+    """Canonical telemetry role name from a typed launch-stamp codebook row, or None."""
+    if not isinstance(row, str) or not row:
+        return None
+    if row in _STAMP_ROW_ROLES:
+        return _STAMP_ROW_ROLES[row]
+    family, _, sub = row.partition(".")
+    if family == "IMPL":
+        return "IMPLEMENTER"
+    if family == "CONDUCTOR":
+        return "CONDUCTOR"
+    if family == "HELPER":
+        return "HELPER"
+    if family == "MANAGER":
+        return "MANAGER"
+    if family == "SPEC_AUTHOR":
+        return "SPEC AUTHOR"
+    if family == "CONSOLIDATOR":
+        return "CONSOLIDATOR"
+    if family == "PREPASS":
+        return "PRE PASS"
+    if family == "SURVEY":
+        return "SUPPORT"
+    if family.startswith("AUDIT_"):
+        if sub == "findings":
+            return "FINDINGS AUDITOR"
+        if sub == "adjudicator":
+            return "ADJUDICATOR"
+        return "AUDITOR"
+    return None
 
 
-def unit_of(title: str) -> str | None:
-    t = re.sub(r"\[ap:[0-9A-Z]+\]|\b[0-9a-f]{8}\b", " ", title or "")
-    m = UNIT_RX.search(t)
-    return m.group(1) if m else None
-
-
-def leg_of(title: str) -> str | None:
-    m = re.search(r"\bLeg (\d+)\b", title or "")
-    return f"Leg {m.group(1)}" if m else None
+def _stamp_leg(source) -> int | None:
+    stamp = oc_stamp.read_launch_stamp(source) or {}
+    leg = stamp.get("leg")
+    return leg if isinstance(leg, int) and not isinstance(leg, bool) and leg >= 1 else None
 
 
 def open_ro(path: Path) -> sqlite3.Connection | None:
@@ -1314,13 +1362,26 @@ class Inventory:
                 self.host = {}
         self.agy = agy_executions(host_db)   # agy- id → its execution's launch facts (the host's own records)
 
+    def _oc_columns(self) -> set[str]:
+        if self.con is None:
+            return set()
+        if not hasattr(self, "_oc_cols"):
+            try:
+                self._oc_cols = {r[1] for r in self.con.execute("pragma table_info(session_v2)")}
+            except sqlite3.Error:
+                self._oc_cols = set()
+        return self._oc_cols
+
     def _oc(self, where: str, args: list) -> list[dict]:
         if self.con is None:
             return []
+        has_fork_col = "fork_session_id" in self._oc_columns()
+        cols = "id, title, agent, metadata, parent_id, time_created, time_updated, directory" + (
+            ", fork_session_id" if has_fork_col else "")
         out = []
-        for sid, title, agent, md, parent, created, updated, cwd in self.con.execute(
-                "select id, title, agent, metadata, parent_id, time_created, time_updated, directory from session_v2 " + where,
-                args):
+        for row_vals in self.con.execute(f"select {cols} from session_v2 " + where, args):
+            sid, title, agent, md, parent, created, updated, cwd = row_vals[:8]
+            fork_sid = row_vals[8] if has_fork_col else None
             try:
                 meta = json.loads(md) if md else {}
             except ValueError:
@@ -1328,9 +1389,11 @@ class Inventory:
             meta = meta if isinstance(meta, dict) else {}
             out.append({"sid": sid, "backend": "opencode", "title": title or "", "agent": agent or meta.get("agent") or "",
                         "model": meta.get("model") or "", "program": meta.get("program"), "socket": meta.get("socket"),
-                        "kind": meta.get("kind"), "parent": parent or meta.get("parent_seat"),
+                        "kind": meta.get("kind"), "seat_role": meta.get("seat_role"),
+                        "line": _meta_vocab.line_of(meta), "leg": _stamp_leg(meta),
+                        "parent": parent or meta.get("parent_seat"),
                         "created": created or 0, "updated": updated or 0, "cwd": cwd or "",
-                        "forked_from": meta.get("forked_from") or meta.get("warm_sid"),
+                        "forked_from": fork_origin({"metadata": meta, "fork_session_id": fork_sid}),
                         "row": meta.get("row") if meta.get("stamp_v") else None})
         return out
 
@@ -1339,7 +1402,9 @@ class Inventory:
         return {"sid": r["execution_id"], "backend": "claude", "title": labels.get("title") or "",
                 "agent": r.get("agent") or "", "model": r.get("requested_model") or "", "program": r.get("program"),
                 "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
+                "seat_role": labels.get("seat_role"), "line": _meta_vocab.line_of(r), "leg": _stamp_leg(r),
                 "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
+                "forked_from": fork_origin(r),
                 "created": int((r.get("first_launched_at") or 0) * 1000),
                 "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
                 "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
@@ -1349,8 +1414,10 @@ class Inventory:
         labels = r.get("labels") or {}
         return {"sid": r["execution_id"], "backend": "antigravity", "title": labels.get("title") or "",
                 "agent": r.get("agent") or "", "model": r.get("model") or "", "program": r.get("program"),
-                "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"), "host_role": r.get("role"),
-                "parent": r.get("parent") or labels.get("parent_seat"),
+                "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
+                "seat_role": labels.get("seat_role"), "line": _meta_vocab.line_of(r), "leg": _stamp_leg(r),
+                "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
+                "forked_from": fork_origin(r),
                 "created": int((r.get("first_launched_at") or 0) * 1000),
                 "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
                 "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
@@ -2076,29 +2143,27 @@ def learn(c: dict, cat: str, ctx: dict) -> None:
 #   id=oc-telemetry@own_steps,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Exclude copied fork history before segmenting or learning roles and report targets: exact self fork prompt first then original launch time for labelled forks; preserve full-transcript message indexes and legacy fallback.,
+#   comment=Exclude copied fork history before segmenting or learning roles and report targets using typed fork provenance and launch/creation timestamps only (never prompt wording); preserve full-transcript message indexes.,
 # ]
 def own_steps(s: dict, steps: list[dict]) -> list[dict]:
     """Only this session's work, with original oc.sh peek indexes intact (including fork-of-fork histories).
 
-    The fixed launch message names THIS session, so an ancestor fork's launch in copied history cannot match.
-    When that message is unavailable, a known fork's original launch/creation stamp separates the copied prefix.
-    Missing provenance and timestamps leave today's behaviour unchanged, never suppressing a telemetry line.
+    Uses typed fork provenance (`fork_origin`, `kind == 'fork'`, or non-warm `seat_base`) and the session's
+    launch/creation timestamp (`created` or `fork_boundary_epoch`); prompt wording is never parsed.
+    Missing provenance or timestamps leave the steps unchanged, never suppressing a telemetry line.
     """
-    sid = re.escape(s["sid"])
-    prompt = re.compile(rf"^(?:You are a (?:FORK \(session {sid}\) of |"
-                        rf"(?:LEAD SEAT|HELPER) \(session {sid}\), forked from seat base )|"
-                        rf"You are no longer the Manager\. You are a QUICK WORKER \(session {sid}\)"
-                        rf"(?: for program \[ap:[0-9A-Z]+\])?, forked from a Manager session\b)")
-    for n, step in enumerate(steps):
-        if step["k"] == "user" and prompt.search(step.get("text", "")):
-            return steps[n:]
     record = s.get("record") or {}
     labels = record.get("labels") or {}
-    fork = s.get("forked_from") or record.get("forked_from") or s.get("kind") == "fork" \
-        or (s.get("kind") != "warm" and labels.get("seat_base"))
+    fork = (bool(fork_origin(s)) or bool(fork_origin(record)) or s.get("kind") == "fork"
+            or (s.get("kind") != "warm" and bool(labels.get("seat_base"))))
+    if not fork:
+        return steps
     created = s.get("created") or 0
-    if fork and created > 0:
+    if not created:
+        epoch = fork_boundary_epoch(record) or fork_boundary_epoch(s)
+        if epoch is not None:
+            created = int(epoch * 1000)
+    if created > 0:
         return [step for step in steps if not step.get("t") or step["t"] >= created]
     return steps
 
@@ -2276,11 +2341,8 @@ def new_ctx(socket: str) -> dict:
 
 
 def socket_of(steps: list[dict], meta_socket: str | None) -> str:
-    if meta_socket:
-        return norm_handle(meta_socket)
-    first = next((s for s in steps if s["k"] == "user"), None)
-    m = re.search(r"Your socket is (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})", (first or {}).get("text", ""))
-    return norm_handle(m.group(1)) if m else ""
+    """Typed session socket handle from metadata/host record only (never parsed from prompt prose)."""
+    return norm_handle(meta_socket) if meta_socket else ""
 
 
 def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> dict:
@@ -2307,40 +2369,38 @@ def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> d
 
 
 def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
-    """(role, source) from the session title, then the role word in the socket's own title, then its `session_role:` line.
-
-    A quick worker's role is that word. One with no role word stays unclassified: it is not an implementer, and the
-    programs pane shows context and wall clock only, never a phase split.
-    """
-    if s.get("agent") == "conductor" or s.get("host_role") == "conductor":
+    """(role, source) from typed session/socket metadata only: agent/host_role/kind, socket `session_role:`,
+    typed `seat_role`, or launch-stamp codebook `row`. Session and socket titles are never parsed for roles."""
+    if s.get("agent") == "conductor" or s.get("host_role") == "conductor" or s.get("kind") == "conductor":
         return "CONDUCTOR", "agent"
     if s.get("kind") == "helper" or s.get("host_role") == "helper":
         return "HELPER", "metadata"
-    r = role_of_title(s.get("title", ""))
-    if r:
-        return r, "title"
-    head = ctx.get("socket_head", "")
-    title_line = head.split("\n", 1)[0]
-    r = role_of_title(title_line)
-    if r:
-        return r, "socket title"
+    if s.get("row"):
+        r = _row_to_role(s["row"])
+        if r:
+            return r, "launch stamp"
     if ctx.get("srole"):
         r = role_of_label(ctx["srole"])
         if r:
             return r, "socket session_role"
+    if s.get("seat_role"):
+        r = role_of_label(s["seat_role"])
+        if r:
+            return r, "seat_role"
     return None, ""
 
 
-def job_label(title: str, title_line: str = "") -> str:
-    """A session's first job: 'Leg N' (session or socket title), '#N' (a numbered start), else 'fresh'."""
-    m = re.search(r"· #(\d+)\b", title or "")
-    return leg_of(title) or leg_of(title_line) or (f"#{m.group(1)}" if m else "fresh")
+def job_label(leg: int | None = None) -> str:
+    """A session's first job from its typed launch stamp `leg` (`Leg N`), else `'fresh'`."""
+    if isinstance(leg, int) and not isinstance(leg, bool) and leg >= 1:
+        return f"Leg {leg}"
+    return "fresh"
 
 
 def records(s: dict, analysis: dict, role: str, role_src: str, unit: str | None, now_ms: int) -> list[dict]:
     """The JSON records (one per job segment) for one analysed session."""
     ctx = analysis["ctx"]
-    label = job_label(s.get("title", ""), ctx.get("socket_head", "").split("\n", 1)[0])
+    label = job_label(s.get("leg"))
     out = []
     last_t = max((seg["t_end"] or 0) for seg in analysis["segments"]) if analysis["segments"] else 0
     for seg in analysis["segments"]:
@@ -2404,8 +2464,7 @@ def classify_all(loaded: list[tuple[dict, list[dict]]], target_ids: set[str], no
                 role, src = family_role, "job root"
             if role and family_role is None and src != "job root":
                 family_role = role
-            unit = unit_of(s.get("title", "")) or unit_of(analysis["ctx"].get("socket_head", "").split("\n", 1)[0]) \
-                or family_unit
+            unit = s.get("line") or family_unit
             family_unit = family_unit or unit
             if s["sid"] not in target_ids:
                 continue
@@ -2453,7 +2512,9 @@ def sid_run(inv: Inventory, s: dict, use_cache: bool = True, first: tuple | None
     extra = [x for x in inv.by_socket(sockets) if x["sid"] != s["sid"] and x["created"] < s["created"]]
     if s.get("program"):
         extra += [x for x in program_targets(inv, s["program"])[0]
-                  if x["sid"] != s["sid"] and x["created"] < s["created"] and leg_of(x["title"]) and x not in extra]
+                  if x["sid"] != s["sid"] and x["created"] < s["created"]
+                  and ((s.get("line") and x.get("line") == s.get("line")) or x.get("leg") is not None)
+                  and x not in extra]
     return run(inv, [s], use_cache, extra, preloaded={s["sid"]: first})
 
 
@@ -4097,23 +4158,32 @@ def claude_pane_phases(s: dict, steps: list[dict]) -> dict[int, dict | None]:
 
 
 def listed_role(s: dict) -> str | None:
-    """The role a session's metadata or title states (no history read): Conductor and helper from metadata first."""
-    return "CONDUCTOR" if s.get("agent") == "conductor" or s.get("host_role") == "conductor" else \
-        "HELPER" if s.get("kind") == "helper" or s.get("host_role") == "helper" else role_of_title(s["title"])
+    """The role a session's typed metadata or launch stamp states (no history read; never title)."""
+    if s.get("agent") == "conductor" or s.get("host_role") == "conductor" or s.get("kind") == "conductor":
+        return "CONDUCTOR"
+    if s.get("kind") == "helper" or s.get("host_role") == "helper":
+        return "HELPER"
+    if s.get("seat_role"):
+        r = role_of_label(s["seat_role"])
+        if r:
+            return r
+    if s.get("row"):
+        return _row_to_role(s["row"])
+    return None
 
 
 def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
-    """(targets, skipped): every worker session of the program that may be an implementer job. Conductors and helpers
-    (recognised from metadata or title) are skipped without reading; sessions whose title names no role are read, since
-    a leg's role is in its socket."""
+    """(targets, skipped): every worker session of the program that may be an implementer job. Conductors, helpers
+    and non-implementer roles recognised from typed metadata or launch stamps are skipped without reading; sessions
+    without a typed role are read, since a leg's role may be in its socket."""
     targets, skipped = [], []
     for s in inv.program(prog):
         role = listed_role(s)
         if role is None or role in SUPPORTED:
             targets.append(s)
         else:
-            skipped.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role, "role_source": "title",
-                            "title": s["title"]})
+            skipped.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role,
+                            "role_source": "metadata", "title": s["title"]})
     return targets, skipped
 
 

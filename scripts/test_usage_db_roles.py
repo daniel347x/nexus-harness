@@ -30,11 +30,14 @@ class RoleLadder(unittest.TestCase):
         self.assertEqual(role(s, forked=True)[0], "pre-pass fork")
 
     def test_a_fork_with_a_role_keeps_it(self):
-        s = {"title": "[ap:6MU3WV]-168 ▸ seat · [ap:0DMZ6W] · PROMPT AUTHOR · U05", "metadata": {}}
+        s = {"title": "Retitled prompt author", "metadata": {"stamp_v": 1, "row": "PROMPT_AUTHOR"}}
         self.assertEqual(role(s, forked=True)[0], "prompt author")
+        # Title words alone never supply a role on a fork.
+        title_only = {"title": "[ap:6MU3WV]-168 ▸ seat · [ap:0DMZ6W] · PROMPT AUTHOR · U05", "metadata": {}}
+        self.assertEqual(role(title_only, forked=True)[0], "pre-pass fork")
 
     def test_prose_worker_is_a_role(self):
-        s = {"title": "[ap:JF1AS0]-001 ▸ fork · [ap:K333JC] · PROSE WORKER · README", "metadata": {"kind": "fork"}}
+        s = {"title": "Retitled prose worker", "metadata": {"kind": "fork", "stamp_v": 1, "row": "PROSE.prose"}}
         self.assertEqual(role(s, forked=True)[0], "prose worker")
 
     def test_pre_pass_label_wins_over_the_dispatch_role(self):
@@ -52,10 +55,12 @@ class RoleLadder(unittest.TestCase):
                               row="MGR_TOOL.allocator"), ("allocator", "Launch row"))
         self.assertEqual(role({"title": "▸ ⚡ quick worker · Inbox-018", "metadata": quick},
                               row="MGR_TOOL.inbox"), ("inbox agent", "Launch row"))
-        # Unstamped or stamped otherwise (an early Allocator-001 on MGR_TOOL.watch): its own name decides.
-        self.assertEqual(role({"title": "Inbox-017", "metadata": quick})[0], "inbox agent")
+        # Unstamped title-only names no longer classify standing agents: launch row decides alone.
+        self.assertEqual(role({"title": "Inbox-017", "metadata": quick})[0], "quick worker")
         self.assertEqual(role({"title": "▸ ⚡ quick worker · Allocator-001", "metadata": quick},
-                              row="MGR_TOOL.watch")[0], "allocator")
+                              row="MGR_TOOL.watch")[0], "quick worker")
+        # Retitled standing agents still classify from their launch row.
+        self.assertEqual(role({"title": "Renamed", "metadata": quick}, row="MGR_TOOL.inbox")[0], "inbox agent")
         # A job whose task text names the allocator stays a quick worker.
         self.assertEqual(role({"title": "[ap:H2PH8R]-002 ▸ ⚡ quick worker · [ap:X21UMR] · QUICK · Allocator-011 check",
                                "metadata": quick})[0], "quick worker")
@@ -79,13 +84,16 @@ class RoleLadder(unittest.TestCase):
         s = {"title": "[ap:U7TWLE]-001 ▸ ⚡ quick worker · Toolkit: prompt-writing recon role", "metadata": {"quick": True}}
         self.assertEqual(role(s)[0], "quick worker")
 
-    def test_the_own_slot_wins_over_a_role_word_in_the_detail(self):
-        s = {"title": "[ap:Z362II]-008 ▸ seat · [ap:41P3BJ] · implementer · N06b's prompts · resident recon A",
-             "metadata": {"kind": "seat"}}
+    def test_typed_seat_role_and_launch_row_win_over_title_words(self):
+        s = {"title": "Retitled task · resident recon A", "metadata": {"kind": "seat", "seat_role": "IMPLEMENTER"}}
         self.assertEqual(role(s)[0], "implementer")
+        # Without typed seat_role or launch row, title words alone stay unknown.
+        title_only = {"title": "[ap:Z362II]-008 ▸ seat · [ap:41P3BJ] · implementer · N06b's prompts · resident recon A",
+                      "metadata": {"kind": "seat"}}
+        self.assertEqual(role(title_only)[0], "unknown")
 
-    def test_a_recon_slot_is_still_recon(self):
-        s = {"title": "[ap:6MU3WV]-170 ▸ ⚡ quick worker · [ap:S3X29O] · RECON · recon · U06", "metadata": {"quick": True}}
+    def test_a_recon_stamp_is_still_recon(self):
+        s = {"title": "Retitled recon", "metadata": {"quick": True, "stamp_v": 1, "row": "RECON_FALLBACK"}}
         self.assertEqual(role(s)[0], "RECON")
 
     def test_a_conductor_fork_is_a_slice_of_its_own_on_both_backends(self):
@@ -140,8 +148,9 @@ class Classification(unittest.TestCase):
                              kind="seat", seat_role="lead", pre_pass=True, socket="[ap:JCAL6Y]")
         fork = claude_record("fork1", "[ap:ZN65YR]-072 ▸ fork · [ap:5EJJ7O] · WORKER · Fork · A10",
                              kind="fork", seat_base="cc-base", forked_from="cc-base")
-        author = claude_record("fork2", "[ap:ZN65YR]-072 ▸ fork · [ap:AAAAAA] · PROMPT AUTHOR · U4",
-                               kind="fork", seat_base="cc-base", forked_from="cc-base")
+        author = claude_record("fork2", "Retitled prompt author",
+                               kind="fork", seat_base="cc-base", forked_from="cc-base",
+                               stamp_v=1, row="PROMPT_AUTHOR", launcher="oc_seat.fork")
         got = self.roles([base, fork, author])
         self.assertEqual(got["cc-base"][0], "pre-pass / base")
         self.assertTrue(got["cc-base"][1].get("pre_pass"))
@@ -203,7 +212,7 @@ def test_relay_header_role_reaches_the_ledger_for_all_three_seats():
     import oc_seat
     import oc_stamp
     roles = [
-        ("STEP_DOWN_IMPLEMENTER", "STEP DOWN IMPLEMENTER", "step down implementer", "IMPL.primary"),
+        ("STEP_DOWN_IMPLEMENTER", "STEP DOWN IMPLEMENTER", "implementer", "IMPL.primary"),
         ("STEP_UP_IMPLEMENTER", "STEP UP IMPLEMENTER", "step up implementer", "IMPL.step_up"),
         ("IMPLEMENTER", "IMPLEMENTER", "implementer", "IMPL.primary"),
     ]
@@ -211,14 +220,14 @@ def test_relay_header_role_reaches_the_ledger_for_all_three_seats():
     for header, slot, ledger_role, row in roles:
         note = f"```yaml\nsession_role: {header}\nseries_leg:\n  pieces: [P1]\n```\n"
         assert oc_seat.title_role("⏳ Unit · S1 Leg 1", note) == slot
-        title = f"[ap:PROG]-001 ▸ ⚡ quick worker · [ap:SOCKET] · {slot} · Unit"
-        actual.append(role({"title": title, "metadata": {"quick": True}})[0])
         assert oc_stamp.role_row(slot) == row
+        actual.append(role({"title": "Retitled worker", "metadata": {"quick": True, "stamp_v": 1, "row": row}},
+                           row=row)[0])
     assert actual == [r[2] for r in roles]
 
 
 @pytest.mark.parametrize("identifier,ledger_role,row", [
-    ("SERIES_AUTHOR", "series author", "SPEC_AUTHOR.write"),
+    ("SERIES_AUTHOR", "spec author", "SPEC_AUTHOR.write"),
     ("TEST_AUTHOR", "test author", "IMPL.acceptance_tests"),
     ("READINESS_READER", "readiness reader", "AUDIT_SPEC.readiness"),
     ("PIECE_CHECKER", "piece checker", "AUDIT_IMPL.piece_check"),
@@ -229,10 +238,9 @@ def test_relay_front_end_role_reaches_the_ledger(identifier, ledger_role, row):
     import oc_telemetry
     slot = identifier.replace("_", " ")
     assert oc_seat.title_role("Relay work", f"session_role: {identifier}\n") == slot
-    assert oc_telemetry.role_of_title(f"{slot} · U2, spec audit and implementation") == slot
-    title = f"[ap:PROG]-001 ▸ ⚡ quick worker · [ap:SOCKET] · {slot} · Unit"
-    assert role({"title": title, "metadata": {"quick": True}})[0] == ledger_role
+    assert oc_telemetry.role_of_label(slot) == slot
     assert oc_stamp.role_row(slot) == row
+    assert role({"title": "Retitled", "metadata": {"quick": True, "stamp_v": 1, "row": row}}, row=row)[0] == ledger_role
 
 
 def test_series_author_uses_the_dispatch_role_before_its_header_or_manual():
@@ -306,7 +314,6 @@ def test_wall_clock_optimizer_reaches_the_ledger_and_its_row():
     slot = oc_seat.title_role("⚡ QUICK · WALL-CLOCK OPTIMIZER · since 05:00 UTC · quick-opus55-xhigh",
                               "session_role: WALLCLOCK_OPTIMIZER\n")
     assert slot == "WALLCLOCK OPTIMIZER"
-    title = f"[ap:PROG]-001 ▸ ⚡ quick worker · [ap:SOCKET] · {slot} · since 05:00 UTC · quick-opus55-xhigh"
-    assert role({"title": title, "metadata": {"quick": True}})[0] == "wall-clock optimizer"
     assert {oc_stamp.role_row(w) for w in ("wall-clock optimizer", slot, "WALLCLOCK_OPTIMIZER")} == {"ANALYST.wallclock"}
+    assert role({"title": "Retitled pass", "metadata": {"quick": True}}, row="ANALYST.wallclock")[0] == "wall-clock optimizer"
     assert usage_db_lines.SEAT_KINDS["wall-clock optimizer"] == "sidecar"

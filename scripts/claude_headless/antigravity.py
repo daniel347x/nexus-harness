@@ -25,7 +25,13 @@ import uuid
 from . import channels
 from .agy_context import Transcript, context_report
 from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
-from .seat_prompt import QUICK_SOURCE, QUICK_OVERRIDES, SEPARATOR, adapt
+from .seat_prompt import (
+    QUICK_SOURCE,
+    QUICK_OVERRIDES,
+    SEPARATOR,
+    adapt,
+    compose_agy_conductor_prompt,
+)
 from .store import private_dir, private_file
 from .wire import member_raw
 from .workflowy import WorkflowyInvocations, probe_workflowy_invocation
@@ -138,6 +144,18 @@ def compose_quick_worker_prompt(agent: str = 'quick-neon-xhigh', *, strict: bool
             'doctrine_source': str(path), 'sources': [{'path': str(path), 'sha256': source_hash}],
             'prompt_sha256': sha(text.encode()), 'bytes': len(text.encode()),
             'overrides': applied, 'drifted': skipped, 'warnings': drift}
+
+
+# @beacon[
+#   id=opc@compose_agy_conductor_prompt,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Compose the native Antigravity Conductor systemPrompt.append overlay via seat_prompt.compose_agy_conductor_prompt, sharing the Conductor doctrine family with Claude Code while overriding the built-in coding persona by instruction.,
+# ]
+def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None,
+                             agent_source: Path | None = None) -> dict:
+    """Antigravity Conductor composer beside compose_quick_worker_prompt, delegating to seat_prompt."""
+    return compose_agy_conductor_prompt(strict=strict, source=source, agent_source=agent_source)
 
 
 def host_id(value):

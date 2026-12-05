@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 import time
 
+from ..meta.rules import backend_of
+
 HANG_MINUTES = 15.0      # §30.1, measured over a week of Conductor turns (2026-11-24 → 12-01, 18,325 gaps, helper
                          # [ap:AWZ9JE]): the longest silence in a healthy busy turn was 857 s (a 490K-context first-token
                          # wait that recovered); every longer tool gap is bridged by tool_progress frames ~30 s apart; so
@@ -87,10 +89,12 @@ def restarts(world: dict | None = None) -> list[dict]:
 #   id=engine-sb@stop_cause,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A stop explained by the world (spec VXED27 §20): a Claude host restart or an OpenCode service restart up to RESTART_WINDOW before the stop, or an account switch that closed this very session, is the stop's cause, named; the watch then rests (seat.rested) instead of ringing a death or a stall.,
+#   comment=A stop explained by the world (spec VXED27 §20): a Claude host restart or an OpenCode service restart up to RESTART_WINDOW before the stop, or an account switch that closed this very session, is the stop's cause, named; the watch then rests (seat.rested) instead of ringing a death or a stall. An Antigravity session's stop never rests (Neon Piece 1): a host restart that closed its native pipe left its job unfinished, so native_restart names it for an attention ring instead.,
 # ]
 def stop_cause(session: str, at: float, found: list[dict]) -> str | None:
-    backend = "claude" if str(session).startswith("cc-") else "opencode"
+    backend = backend_of(session)
+    if backend == "antigravity":
+        return None
     for r in sorted(found, key=lambda r: -float(r["at"])):
         gap = float(at) - float(r["at"])
         if r["cause"] == "an account switch":   # a switch names the sessions it closed: only those
@@ -98,6 +102,17 @@ def stop_cause(session: str, at: float, found: list[dict]) -> str | None:
                 return r["cause"]
             continue
         if 0 <= gap <= RESTART_WINDOW and (r["cause"] == "a Claude host restart") == (backend == "claude"):
+            return r["cause"]
+    return None
+
+
+def native_restart(session: str, at: float, found: list[dict]) -> str | None:
+    """The Claude host restart up to RESTART_WINDOW before an Antigravity session's stop (its native frontend runs in
+    that host): named for the stop's attention ring, never a rest (Neon Piece 1). None for any other session."""
+    if backend_of(session) != "antigravity":
+        return None
+    for r in sorted(found, key=lambda r: -float(r["at"])):
+        if r["cause"] == "a Claude host restart" and 0 <= float(at) - float(r["at"]) <= RESTART_WINDOW:
             return r["cause"]
     return None
 
@@ -120,11 +135,13 @@ def _cheap_activity(target: str) -> tuple[bool, float | None]:
 #   id=engine-sb@stalled,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The hang signal's reader (spec VXED27 §20, §30.1): a busy target whose newest activity is older than HANG_MINUTES (15, measured) is confirmed by the relay's own stall readers (claude_stall: the record's last_activity_at with no open tool or background task; opencode_stall: the newest session, message and tool clock, no running tool or shell); returns {stalled, why}, or None when unreadable (UNKNOWN decides nothing). It only tells.,
+#   comment=The hang signal's reader (spec VXED27 §20, §30.1): a busy target whose newest activity is older than HANG_MINUTES (15, measured) is confirmed by the relay's own stall readers (claude_stall: the record's last_activity_at with no open tool or background task; opencode_stall: the newest session, message and tool clock, no running tool or shell); returns {stalled, why}, or None when unreadable (UNKNOWN decides nothing; an agy- target, which has no stall reader here, is None without an OpenCode read). It only tells.,
 # ]
 def stalled(target: str, now: float, world: dict | None = None) -> dict | None:
     if world and "stall" in world:
         return world["stall"](target, now)
+    if backend_of(target) == "antigravity":   # no native stall reader: unread, and never asked of OpenCode
+        return None
     try:
         busy, last = _cheap_activity(target)
         if not busy or last is None or now - float(last) < HANG_MINUTES * 60:

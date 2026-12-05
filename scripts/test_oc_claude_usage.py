@@ -295,7 +295,9 @@ def test_copied_fork_history_counts_for_the_base_not_the_fork(tmp_path, fork_fir
     fork_dir, base_dir = ("a", "z") if fork_first else ("z", "a")  # read order is path order
     write(tmp_path, f"{fork_dir}/{FORK}.jsonl", fork_rows)
     write(tmp_path, f"{base_dir}/{BASE}.jsonl", [base_1, base_2])
-    records = {BASE: host("worker"), FORK: host("worker")}
+    launched = usage.timestamp("2026-10-16T12:00:00Z").timestamp()
+    records = {BASE: host("worker"),
+               FORK: {**host("worker"), "forked_from": f"cc-{BASE}", "first_launched_at": launched}}
     report = usage.analyze(tmp_path, records, START, END)
     lines = {s["id"]: s for s in report["top_sessions"]}
     base_line, fork_line = lines[f"cc-{BASE}"], lines[f"cc-{FORK}"]
@@ -312,9 +314,12 @@ def test_forks_own_first_cache_write_survives_a_gone_base_transcript(tmp_path):
     never mistaken for copied history, and copies a gone base left behind in the fork's file stay with the base."""
     write(tmp_path, f"p/{FORK}.jsonl", [
         copy_of(ask(BASE, "base-1", "2026-10-16T11:00:00Z", read=36_653, write=1_355), FORK),
-        fork_prompt(),
+        {"type": "user", "sessionId": FORK, "timestamp": "2026-10-16T12:00:00Z",
+         "message": {"content": "Reworded fork prompt."}},
         ask(FORK, "fork-1", "2026-10-16T12:00:09Z", output=139, read=0, write=336_472)])
-    report = usage.analyze(tmp_path, {}, START, END)
+    launched = usage.timestamp("2026-10-16T12:00:00Z").timestamp()
+    records = {FORK: {"forked_from": f"cc-{BASE}", "first_launched_at": launched}}
+    report = usage.analyze(tmp_path, records, START, END)
     lines = {s["id"]: s for s in report["top_sessions"]}
     assert lines[f"cc-{FORK}"]["total_tokens"] == 336_472 + 2 + 139
     assert lines[f"cc-{FORK}"]["cache_read_input_tokens"] == 0
@@ -349,7 +354,11 @@ def test_fork_of_fork_copies_chase_to_the_original(tmp_path):
     write(tmp_path, f"p/{second}.jsonl", [copy_of(original, second),
           copy_of(ask(first, "first-own", "2026-10-16T12:00:09Z", read=0, write=336_472), second),
           fork_prompt(second, first), ask(second, "second-own", "2026-10-16T12:01:09Z", read=0, write=100)])
-    report = usage.analyze(tmp_path, {}, START, END)
+    t1 = usage.timestamp("2026-10-16T12:00:00Z").timestamp()
+    t2 = usage.timestamp("2026-10-16T12:01:00Z").timestamp()
+    records = {first: {"forked_from": f"cc-{BASE}", "first_launched_at": t1},
+               second: {"forked_from": f"cc-{first}", "first_launched_at": t2}}
+    report = usage.analyze(tmp_path, records, START, END)
     lines = {s["id"]: s for s in report["top_sessions"]}
     assert lines[f"cc-{BASE}"]["round_trips"] == 1  # the original's own response, not a fork's
     assert lines[f"cc-{first}"]["round_trips"] == 1

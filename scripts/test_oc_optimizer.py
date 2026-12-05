@@ -11,10 +11,10 @@ def step(start_min, end_min):
 LEG_SOCKET = "[name: not editable] [ap:SOCKAA] ⚖️ DISPATCHED · RESULT · Build the core · Leg 4 · contract #prog-result"
 
 
-def session(sid, role, spans, calls=None, side=None, row=None, socket_title=None, backend=None):
+def session(sid, role, spans, calls=None, side=None, row=None, socket_title=None, backend=None, socket=None):
     return {"sid": sid, "role": role, "title": f"{sid} title", "wall_ms": 0, "active_ms": 0, "steps": len(spans),
             "step_details": [step(a, b) for a, b in spans], "step_calls": calls or [[] for _ in spans],
-            "test_side": side or {}, "row": row, "socket_title": socket_title, "backend": backend}
+            "test_side": side or {}, "row": row, "socket": socket, "socket_title": socket_title, "backend": backend}
 
 
 def worker(sid, spans, **over):
@@ -135,6 +135,158 @@ def test_digest_cli_writes_its_folder(tmp_path, monkeypatch):
     assert seen["calls"] is True and seen["since"] == T.iso_to_ms("2026-12-03T16:45:00Z")
     assert (tmp_path / "digest.md").read_text().startswith("# Wall-clock digest · [ap:ROOTAA]")
     assert (tmp_path / "digest.json").exists()
+
+
+def test_primary_socket_prefers_current_workflowy_cache_and_excludes_support():
+    live = {
+        "[ap:3RJMV2]": "[ap:3RJMV2] ⚖️ RESULT · Dan's 12-05 weave · Leg 1 · continues · quick-neon-xhigh #prog-result",
+        "[ap:EP3SES]": "[ap:EP3SES] 🔎 SUPPORT · Conversation view sanity pass · goal, elapsed time #prog-recon",
+        "[ap:RECON1]": "[ap:RECON1] 🔎 Proof preparation · Historical cut #prog-recon",
+        "[ap:SUP001]": "[ap:SUP001] 🔎 SUPPORT · Investigation still tagged result #prog-result",
+        "[ap:SUP002]": "[ap:SUP002] ⚡ QUICK · SUPPORT · Audit helper #prog-result",
+        "[ap:K0K62N]": "[ap:K0K62N] 🖼️ HTML report · Why Conversation view took a month #prog-html",
+        "[ap:MSMP9V]": "[ap:MSMP9V] ⚡ QUICK · Optimizer primary socket classification · authorized support fix #prog-result",
+        "[ap:ADD001]": "[ap:ADD001] Support native quick aliases #prog-result",
+        "518b5e64-a3e3-47b2-a2be-25bfbf36a956": "[ap:UUID01] ⚖️ RESULT · Leg 2 · done #prog-result",
+    }
+    # Antigravity omitted socket_title on live #prog-result socket (the [ap:3RJMV2] regression).
+    leg1 = session("agy-leg1", "DOCUMENTATION MAINTAINER", [(0, 20)], row="PROSE.docs",
+                   socket="[ap:3RJMV2]", socket_title=None, backend="antigravity")
+    assert O.primary_socket(leg1, live) is True
+    assert O.primary_reason(leg1, None, live) == (True, "row PROSE.docs on a leg or unit RESULT socket")
+    # Missing telemetry title on a live non-result socket stays non-primary.
+    html_s = session("agy-html", "UNKNOWN", [(0, 10)], row="RESEARCH.explain",
+                     socket="[ap:K0K62N]", socket_title=None, backend="antigravity")
+    assert O.primary_socket(html_s, live) is False
+    assert O.is_primary(html_s, None, live) is False
+    # Stale telemetry #prog-result overridden by current SUPPORT / #prog-recon socket (the [ap:EP3SES] regression).
+    stale_ep = "[name: not editable] [ap:EP3SES] 🔎 SUPPORT · Conversation view sanity pass #prog-result"
+    ep = session("agy-ep", "UNKNOWN", [(0, 70)], row="RESEARCH.measure",
+                 socket="[ap:EP3SES]", socket_title=stale_ep, backend="antigravity")
+    assert O.primary_socket(ep, live) is False
+    assert O.primary_reason(ep, None, live) == (False, "row RESEARCH.measure on a SUPPORT socket")
+    # Stale telemetry #prog-result overridden when current live socket is retagged #prog-recon (even without SUPPORT).
+    stale_recon = "[name: not editable] [ap:RECON1] 🔎 Proof preparation · Historical cut #prog-result"
+    recon = session("agy-recon", "UNKNOWN", [(0, 15)], row="RESEARCH.design",
+                    socket="[ap:RECON1]", socket_title=stale_recon)
+    assert O.primary_socket(recon, live) is False
+    assert O.primary_reason(recon, None, live) == (False, "row RESEARCH.design, not on a leg or unit RESULT socket")
+    # SUPPORT sockets are excluded even if still carrying #prog-result or an IMPL row.
+    sup_res = session("s-sup1", "UNKNOWN", [(0, 10)], row="RESEARCH.measure", socket="[ap:SUP001]", socket_title=None)
+    sup_q = session("s-sup2", "UNKNOWN", [(0, 10)], row=None, socket="[ap:SUP002]", socket_title=None)
+    sup_impl = session("s-sup3", "IMPLEMENTER", [(0, 10)], row="IMPL.repair", socket="[ap:SUP001]", socket_title=None)
+    assert O.primary_socket(sup_res, live) is False and O.is_primary(sup_res, None, live) is False
+    assert O.primary_socket(sup_q, live) is False and O.is_primary(sup_q, None, live) is False
+    assert O.primary_reason(sup_impl, None, live) == (False, "row IMPL.repair on a SUPPORT socket")
+    # Ordinary lowercase "support" in a primary topic title is never mistaken for a SUPPORT socket.
+    msmp = session("agy-msmp", "UNKNOWN", [(0, 10)], row="RESEARCH.measure", socket="[ap:MSMP9V]", socket_title=None)
+    add_sup = session("s-add", "UNKNOWN", [(0, 10)], row="PROSE.docs", socket="[ap:ADD001]", socket_title=None)
+    assert O.primary_socket(msmp, live) is True and O.is_primary(msmp, None, live) is True
+    assert O.primary_socket(add_sup, live) is True and O.is_primary(add_sup, None, live) is True
+    # 8-hex UUID socket handle resolves against full UUID in cache.
+    by_uuid = session("s-uuid", "UNKNOWN", [(0, 10)], row="PROSE.docs", socket="518b5e64", socket_title=None)
+    assert O.primary_socket(by_uuid, live) is True
+
+
+def test_primary_socket_preserves_historical_fallback_and_excludes_support_without_cache():
+    # Unresolved live socket falls back to valid historical telemetry socket_title.
+    hist = session("ses-old", "UNKNOWN", [(0, 15)], row="RESEARCH.measure",
+                   socket="[ap:OLD001]", socket_title=LEG_SOCKET)
+    assert O.primary_socket(hist, {}) is True
+    assert O.primary_socket(hist) is True
+    assert O.is_primary(hist, None, {}) is True
+    # Unresolved report socket stays non-primary on fallback.
+    rep = session("ses-rep", "UNKNOWN", [(0, 15)], row="RESEARCH.explain",
+                  socket="[ap:REP001]", socket_title=REPORT_WRITER_SOCKET)
+    assert O.primary_socket(rep, {}) is False and O.is_primary(rep, None, {}) is False
+    # Even without live cache, a SUPPORT socket carrying stale #prog-result is excluded on fallback.
+    stale_support = "[name: not editable] [ap:EP3SES] 🔎 SUPPORT · Conversation view sanity pass #prog-result"
+    sup_fb = session("agy-ep", "UNKNOWN", [(0, 30)], row="RESEARCH.measure",
+                     socket="[ap:EP3SES]", socket_title=stale_support)
+    assert O.primary_socket(sup_fb) is False
+    assert O.primary_reason(sup_fb, None) == (False, "row RESEARCH.measure on a SUPPORT socket")
+    # Missing live socket AND missing telemetry title never fabricates a primary classification.
+    absent = session("agy-miss", "UNKNOWN", [(0, 20)], row="PROSE.docs",
+                     socket="[ap:MISS01]", socket_title=None)
+    assert O.primary_socket(absent, {}) is False and O.is_primary(absent, None, {}) is False
+
+
+def test_digest_uses_single_cache_read_and_falls_back_when_cache_unreadable(tmp_path, monkeypatch):
+    import oc_common
+    import oc_telemetry as T
+
+    rows = [
+        {"uuid": "ad696847-966a-46b4-b5ae-e8361340f993", "depth": 0,
+         "name": "[ap:KQKFH1] PROGRAM · Weave #prog-root"},
+        {"uuid": "518b5e64-a3e3-47b2-a2be-25bfbf36a956", "depth": 1,
+         "name": "[ap:3RJMV2] ⚖️ RESULT · Leg 1 · continues #prog-result"},
+        {"uuid": "9f0f5c1a-c6a5-46c8-a27f-0fc6cf7bbb8d", "depth": 1,
+         "name": "[ap:FERV9A] ⚖️ DECISION · promote · on [ap:3RJMV2] · conductor #prog-decision--expand"},
+        {"uuid": "9cf698b1-a35a-4e8c-bb7b-a4334dfdb385", "depth": 1,
+         "name": "[ap:EP3SES] 🔎 SUPPORT · Conversation view sanity pass #prog-recon"},
+        {"uuid": "c8eb1056-4012-44b9-954b-48b3cf515499", "depth": 2,
+         "name": "[ap:3MNF2M] 🔎 Proof preparation · frozen inputs #prog-recon"},
+    ]
+    wf_calls = []
+
+    class FakeWF:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def call(self, family, verb, params=None, **_kw):
+            wf_calls.append((family, verb, dict(params or {})))
+            return json.dumps({"markdown": "", "rows": rows})
+
+    sessions = [
+        session("agy-leg1", "DOCUMENTATION MAINTAINER", [(0, 20)], row="PROSE.docs",
+                socket="[ap:3RJMV2]", socket_title=None, side={"test_ms": 2 * MIN}, backend="antigravity"),
+        session("agy-ep", "UNKNOWN", [(20, 90)], row="RESEARCH.measure", socket="[ap:EP3SES]",
+                socket_title="[name: not editable] [ap:EP3SES] 🔎 SUPPORT · Conversation view #prog-result",
+                side={"test_ms": 10 * MIN}, backend="antigravity"),
+        session("agy-recon", "RECON", [(30, 50)], row="RESEARCH.design", socket="[ap:3MNF2M]",
+                socket_title="[name: not editable] [ap:3MNF2M] 🔎 Proof preparation #prog-result",
+                backend="antigravity"),
+        session("ses-hist", "UNKNOWN", [(90, 110)], row=None, socket="[ap:HIST01]",
+                socket_title=LEG_SOCKET),
+    ]
+    monkeypatch.setattr(T, "Inventory", lambda: object())
+    monkeypatch.setattr(T, "phase_program_targets", lambda inv, prog: [{"sid": s["sid"], "parent": None} for s in sessions])
+    monkeypatch.setattr(T, "phase_run", lambda inv, targets, use_cache, since, until, calls=False: {
+        "sessions": [dict(s) for s in sessions], "total": {"test_side": {"test_ms": 12 * MIN}}})
+    monkeypatch.setattr(O, "_meta_now", lambda program: "now")
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FakeWF)
+
+    _path, d = O.digest("[ap:KQKFH1]", out=tmp_path / "live")
+    # Strictly one cache-only subtree read for all 4 sessions (no per-row requests).
+    assert len(wf_calls) == 1
+    assert wf_calls[0][:2] == ("glimpse", "run")
+    assert wf_calls[0][2] == {
+        "root_handle": "[ap:KQKFH1]", "recursive": True, "descend_policy": "all",
+        "allow_anchor_dock": True, "headings_only": True, "include_rows": True,
+    }
+    assert d["critical_path"]["primary_sessions"] == ["agy-leg1", "ses-hist"]
+    assert d["primary_test_side"]["test_ms"] == 2 * MIN
+    by_sid = {r["sid"]: r for r in d["sessions"]}
+    assert by_sid["agy-leg1"]["primary"] is True
+    assert by_sid["agy-ep"]["primary"] is False and "SUPPORT socket" in by_sid["agy-ep"]["primary_by"]
+    assert by_sid["agy-recon"]["primary"] is False
+    assert by_sid["ses-hist"]["primary"] is True
+
+    # When Workflowy cache is unreadable, digest falls back cleanly without crashing or fabricating primary work.
+    class FailingWF(FakeWF):
+        async def call(self, family, verb, params=None, **_kw):
+            raise RuntimeError("daemon offline")
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FailingWF)
+    _path2, d2 = O.digest("[ap:KQKFH1]", out=tmp_path / "offline")
+    assert d2["critical_path"]["primary_sessions"] == ["agy-recon", "ses-hist"]
+    by_sid2 = {r["sid"]: r for r in d2["sessions"]}
+    assert by_sid2["agy-leg1"]["primary"] is False   # absent evidence: never fabricated
+    assert by_sid2["agy-ep"]["primary"] is False     # SUPPORT excluded even on telemetry fallback
+    assert by_sid2["ses-hist"]["primary"] is True    # valid historical fallback preserved
 
 
 # ------------------------------------------------------------------------------ start · done · skip · status
@@ -551,8 +703,10 @@ def test_start_seat_reads_the_session_from_the_launch_line(monkeypatch):
 
 
 def test_the_optimizers_own_passes_are_support_in_the_digest():
-    assert O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · WALLCLOCK OPTIMIZER · since"})
-    assert O.is_pass_session({"title": "x"}, {"record": {"labels": {"stamp_v": 1, "row": "ANALYST.wallclock"}}})
+    # Title wording alone never classifies a pass session; typed launch stamp row does (even when retitled).
+    assert not O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · WALLCLOCK OPTIMIZER · since"})
+    assert O.is_pass_session({"title": "Renamed session"}, {"record": {"labels": {"stamp_v": 1, "row": "ANALYST.wallclock"}}})
+    assert O.is_pass_session({"title": "Renamed session", "row": "ANALYST.wallclock"})
     assert not O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · IMPLEMENTER"})
     s = session("p", "WALL-CLOCK OPTIMIZER", [(0, 30)])
     assert O.critical_path([s], {}, 0, 60 * MIN)["primary_sessions"] == []
@@ -977,7 +1131,8 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
     assert "digest_since" not in start_env
     assert start_env["agent"] == "quick-opus55-xhigh" and start_env["parent"] == "[ap:ROOTAA]"
     assert start_env["name"] == "⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · 08:00 UTC · quick-opus55-xhigh"
-    assert O.is_pass_session({"title": start_env["name"]})
+    assert O.is_pass_session({"row": O.ROW, "title": start_env["name"]})
+    assert not O.is_pass_session({"title": start_env["name"]})
     prompt = start_env["content"]
     assert prompt.startswith("session_role: WALLCLOCK_OPTIMIZER\n")
     for line in (

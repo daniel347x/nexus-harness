@@ -78,6 +78,7 @@ import os
 import re
 import shlex
 import sys
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -158,7 +159,7 @@ def compose_row(n: int, entry_action: str, human_present: bool, authority: str, 
     )
 
 
-_IGNITION_HARNESS = {"claude": "Claude Code", "opencode": "OpenCode"}
+_IGNITION_HARNESS = {"claude": "Claude Code", "opencode": "OpenCode", "antigravity": "Antigravity"}
 
 
 def _ignition_family(model_id: str) -> str | None:
@@ -260,6 +261,98 @@ def claude_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: 
             f"host · ignition {delivery} · model {model_ref} variant {variant}")
 
 
+# @beacon[
+#   id=oc-launch@agy_binding,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Binds an Antigravity Conductor with backend, id, model and variant on its live row in place of the null opencode_session_id line; retains the dated model comment for self-resume and never writes an agy- id into opencode_session_id.,
+# ]
+def agy_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: str, variant: str) -> str:
+    """The Antigravity binding and its live model facts, replacing the null OpenCode sid line."""
+    return (f"- number: {n}\n{row_indent}  execution: {{backend: antigravity, id: {json.dumps(eid)}, "
+            f"model: {json.dumps(model_ref)}, variant: {json.dumps(variant)}}}   "
+            f"# bound by oc_launch.py {today()} · Antigravity · title label, model and level verified on the "
+            f"host · ignition {delivery} · model {model_ref} variant {variant}")
+
+
+# @beacon[
+#   id=oc-launch@agy_records,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Read-only Antigravity host lookup for oc_launch and handoff reconciliation: selects program records via indexed select (or list fallback) and reads each bound agy- registry row via oc_agy.state.,
+# ]
+def agy_records(host: "oc_backend.HostConnection | None", *, required: bool, ids=(),
+                program: str | None = None) -> tuple:
+    """(host, {agy-id: record} or None, problem or None) using read-only oc_agy calls.
+    `required` (an Antigravity launch): failures raise SeatError and wait out a restarting host.
+    Otherwise ONE fast attempt; any failure returns `(None, None, reason)` so callers treat it as UNKNOWN."""
+    import oc_agy
+    wait = bool(required)
+    try:
+        host = host or oc_agy.connect(wait=wait)
+    except (oc_backend.SeatError, OSError) as e:
+        if required:
+            if isinstance(e, oc_backend.SeatError):
+                raise
+            raise oc_backend.SeatError(f"❓ Antigravity host unavailable: {e}", oc_backend.EXIT_UNKNOWN) from None
+        return None, None, str(e).splitlines()[0][:200]
+    try:
+        found: dict[str, dict] = {}
+        if program:
+            core = (ap_core(program) or "").upper()
+            canonical_prog = f"[ap:{core}]" if core else program
+            if oc_agy.supports_operation(host, "select"):
+                selected = oc_agy.call(host, "select", by="program", value=canonical_prog)
+                rows = selected.get("rows") if isinstance(selected, dict) else None
+                if not isinstance(rows, list):
+                    raise oc_backend.SeatError("❓ Antigravity select response is malformed", oc_backend.EXIT_UNKNOWN)
+                for rec in rows:
+                    if isinstance(rec, dict) and rec.get("execution_id"):
+                        found[rec["execution_id"]] = rec
+            else:
+                for rec in oc_agy.records(host):
+                    if rec.get("execution_id"):
+                        found[rec["execution_id"]] = rec
+        for sid in dict.fromkeys(i for i in ids if isinstance(i, str) and i.startswith("agy-")):
+            rec = oc_agy.state(host, sid)
+            if rec is not None:
+                found[sid] = rec
+        return host, found, None
+    except (oc_backend.SeatError, OSError) as e:
+        if required:
+            if isinstance(e, oc_backend.SeatError):
+                raise
+            raise oc_backend.SeatError(f"❓ Antigravity host unavailable: {e}", oc_backend.EXIT_UNKNOWN) from None
+        return None, None, str(e).splitlines()[0][:200]
+
+
+def agy_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) -> tuple[list, list]:
+    """Antigravity-bound rows other than the caller's → (busy [(row, why)], unknown [(row, why)]).
+    Read-only: checks phase and oc_agy.socket_occupied on the state/card records already read."""
+    import oc_agy
+    busy, unknown = [], []
+    for r in rows:
+        if row_backend(r) != "antigravity" or row_session_id(r) == me_id:
+            continue
+        sid = row_session_id(r)
+        if records is None:
+            unknown.append((r, "the Antigravity host does not answer"))
+            continue
+        rec = records.get(sid)
+        if rec is None:
+            continue
+        phase = str(rec.get("phase") or "unknown")
+        reasons = rec.get("reasons") or []
+        if isinstance(reasons, str):
+            reasons = [reasons]
+        occupied = rec["occupied"] if isinstance(rec.get("occupied"), bool) else oc_agy.socket_occupied(rec)
+        if phase in ("starting", "running", "waiting", "unknown") or occupied:
+            why = ("; ".join(str(x) for x in reasons)[:160]
+                   or f"phase {phase}, owner {rec.get('owner') or 'unknown'}, own_turn {rec.get('own_turn') or 'unknown'}")
+            busy.append((r, why))
+    return busy, unknown
+
+
 def claude_records(host: "oc_backend.HostConnection | None", *, required: bool, ids=(),
                    program: str | None = None) -> tuple:
     """(host, {cc-id: record} or None, problem or None). `required` (a Claude launch): any failure raises SeatError,
@@ -353,22 +446,63 @@ def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) 
     return busy, unknown
 
 
+def conductor_matches_row(session: dict, *, program: str, n: int, claude: bool = False,
+                          antigravity: bool = False) -> bool:
+    """Typed check: whether an OpenCode session, Claude host record, or Antigravity host record is labelled as Conductor row `n` of `program`."""
+    core = (ap_core(program) or "").upper()
+    if not core:
+        return False
+    if antigravity:
+        if not str(session.get("execution_id") or "").startswith("agy-"):
+            return False
+        labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+        prog_core = str(labels.get("program_core") or "").upper() or (ap_core(str(session.get("program") or "")) or "").upper()
+        return (prog_core == core and labels.get("registry_n") == int(n)
+                and (labels.get("standing_role") == "conductor" or session.get("role") == "conductor"))
+    if claude:
+        labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+        prog_core = str(labels.get("program_core") or "").upper() or (ap_core(str(session.get("program") or "")) or "").upper()
+        return (prog_core == core and labels.get("registry_n") == int(n)
+                and conductor_like(labels.get("kind"), session.get("role")))
+    if session.get("parentID"):
+        return False
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    prog_core = (ap_core(str(md.get("program") or "")) or "").upper()
+    return prog_core == core and md.get("conductor_n") == int(n) and conductor_like(md.get("kind"))
+
+
 # @beacon[
 #   id=oc-launch@earlier_conductor,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude Conductor an earlier attempt started for this reservation (host labels: program core and registry number; conductor kind), and why a re-run must not bind it: role, program, model, level, an accepted ignition. No problems = run() adopts it (binds, never a second Conductor); otherwise OUT OF SYNC.,
+#   comment=The Claude or Antigravity Conductor an earlier attempt started for this reservation (host labels: program core, registry number, conductor identity), and why a re-run must not bind it: role/label contract, program, model, level, an accepted ignition. No problems = run() adopts it (binds, never a second Conductor); otherwise OUT OF SYNC.,
 # ]
 def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: str,
-                      variant: str) -> tuple[dict | None, list[str]]:
+                      variant: str, backend: str = "claude") -> tuple[dict | None, list[str]]:
     """(record, problems): the one host session labelled as this program's Conductor for row n, and why a re-run may not
     bind it (none = it may). An attempt that created and ignited it but could not write the binding left exactly this.
-    Matched by label, case-insensitively, so a lowercase handle cannot miss it as the title glance would."""
+    Matched by typed launch labels, case-insensitively on the program core."""
     core = (ap_core(program) or "").upper()
-    mine = [r for r in (records or {}).values()
-            if str((r.get("labels") or {}).get("program_core") or "").upper() == core
-            and (r.get("labels") or {}).get("registry_n") == int(n)
-            and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+    if backend == "antigravity":
+        mine = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, antigravity=True)]
+        if len(mine) != 1:
+            return None, ([f"{len(mine)} Antigravity sessions are labelled as row -{int(n):03d}'s Conductor"]
+                          if mine else [])
+        rec = mine[0]
+        lab = rec.get("labels") or {}
+        problems = [what for what, ok in (
+            (f"its role is {rec.get('role')!r}, not 'worker'", rec.get("role") == "worker"),
+            (f"its standing_role label is {lab.get('standing_role')!r}", lab.get("standing_role") == "conductor"),
+            (f"its result_required label is {lab.get('result_required')!r}",
+             str(lab.get("result_required") or "").strip().lower() == "false"),
+            (f"it carries disallowed kind label {lab.get('kind')!r}", "kind" not in lab),
+            (f"it was launched for {rec.get('program')!r}",
+             (ap_core(str(rec.get("program") or "")) or "").upper() == core),
+            (f"its model is {rec.get('model')!r}, not {model_id!r}", rec.get("model") == model_id),
+            (f"its level is {rec.get('effort')!r}, not {variant!r}", rec.get("effort") == variant),
+            ("no ignition was ever accepted", bool(rec.get("last_input_uuid") or rec.get("last_input_at")))) if not ok]
+        return rec, problems
+    mine = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, claude=True)]
     if len(mine) != 1:
         return None, ([f"{len(mine)} Claude sessions are labelled as row -{int(n):03d}'s Conductor"] if mine else [])
     rec = mine[0]
@@ -471,29 +605,39 @@ def rerun_command(args: argparse.Namespace) -> str:
 
 
 _CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 # @beacon[
 #   id=oc-launch@launched_by,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launching session for either Conductor backend: native cc- or ses_ environment; when both were inherited, the nearest runtime process chooses the real caller. Preserve the existing Claude fallback when ancestry is unavailable. A forklift's shared doorbell finds its own Conductor by this provenance.,
+#   comment=The launching session across all three Conductor backends: CC_CONTEXT_EXECUTION_ID (cc-), AGY_CONTEXT_EXECUTION_ID (agy-) or OPENCODE_SESSION_ID (ses_); when more than one was inherited, the nearest runtime process chooses the real caller, preserving the Claude-first fallback when ancestry is unavailable.,
 # ]
 def launched_by(environ: dict | None = None) -> str | None:
-    """The real launching session, not an inherited identity from the other runtime.
-    Both variables can be present in an OpenCode shell started by a Claude process (or vice versa);
-    nearest-runtime ancestry then chooses. With no witness keep the existing Claude-first fallback.
+    """The real launching session, not an inherited identity from another runtime.
+    Multiple variables can be present in a shell started across runtimes; nearest-runtime ancestry then chooses.
+    With no witness keep the existing Claude-first fallback, then Antigravity, then OpenCode.
     Resumes and self-resumes stamp whoever runs them; nothing follows it."""
     env = os.environ if environ is None else environ
     eid = str(env.get("CC_CONTEXT_EXECUTION_ID") or "")
+    aid = str(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     sid = str(env.get("OPENCODE_SESSION_ID") or "")
+    candidates: dict[str, str] = {}
     if _CC_ID.fullmatch(eid):
-        if sid.startswith("ses_"):
-            from oc_doorbell import nearest_runtime
-            if nearest_runtime(env) == "opencode":
-                return sid
-        return eid
-    return sid if sid.startswith("ses_") else None
+        candidates["claude"] = eid
+    if _AGY_ID.fullmatch(aid):
+        candidates["antigravity"] = aid
+    if sid.startswith("ses_"):
+        candidates["opencode"] = sid
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        from oc_doorbell import nearest_runtime
+        rt = nearest_runtime(env)
+        if rt in candidates:
+            return candidates[rt]
+    return candidates.get("claude") or candidates.get("antigravity") or candidates.get("opencode")
 
 
 def conductor_launcher(args) -> str:
@@ -547,6 +691,29 @@ def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: s
     return labels
 
 
+def agy_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
+                         composed: dict, launcher: str = "oc_launch") -> tuple[dict, dict]:
+    """The immutable host labels and provenance of an Antigravity Conductor (MOU3W0 launch-label contract):
+    keeps host role='worker', NEVER writes labels['kind'] (other readers key on seat/helper), and marks
+    standing_role='conductor' + result_required='false' alongside program_core, registry_n and the launch stamp."""
+    from claude_headless.seat_prompt import drift_label
+    from engine.meta import vocab
+    labels, provenance = vocab.antigravity(
+        conductor_start(program, n, quick, launcher),
+        title=title,
+        standing_role="conductor",
+        result_required="false",
+        entry_action=entry_action,
+        model_ref=choice["model_ref"],
+        variant=choice["effort"],
+        composer=composed["kind"],
+        prompt_sha256=composed["prompt_sha256"][:16],
+        prompt_drift=drift_label(composed) or None,
+    )
+    labels.pop("kind", None)   # MOU3W0 launch-label contract: never reuse `kind` for a Conductor
+    return labels, provenance
+
+
 def conductor_start(program: str, n: int, quick: bool, launcher: str):
     """Where a Conductor stands (engine.meta.vocab.Start): its program, its own registry number, its Manager Session,
     the session that launched it, whether its program was launched quick, and its launch stamp. No socket, no line: a
@@ -560,11 +727,12 @@ def conductor_start(program: str, n: int, quick: bool, launcher: str):
 NOT_CONDUCTOR_KINDS = ("seat", "worker", "helper", "warm")
 
 
-def conductor_like(kind, role=None) -> bool:
+def conductor_like(kind, role=None, standing_role=None) -> bool:
     """Whether a session carrying a Conductor's title prefix counts as that Conductor for the one-session-per-row check:
-    labelled `conductor` (kind or host role), or unlabelled (old Conductors carry no kind). A seat, worker, helper or warm
-    fork never does: oc_quick's pre-Conductor worker carries `[ap:CORE]-001` before its Conductor launches."""
-    if "conductor" in (kind, role):
+    labelled `conductor` (kind, host role, or Antigravity standing_role), or unlabelled (old Conductors carry no kind).
+    A seat, worker, helper or warm fork never does: oc_quick's pre-Conductor worker carries `[ap:CORE]-001` before its
+    Conductor launches."""
+    if "conductor" in (kind, role, standing_role):
         return True
     return kind not in NOT_CONDUCTOR_KINDS
 
@@ -582,18 +750,45 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   id=oc-launch@self_resume_predecessor,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The row a self-resume hands over from: the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_row: the newest bound registry row, if its backend reports its session live; never an older row, so a newer bound row whose session is gone leaves no predecessor; UNKNOWN while that backend cannot be read), found in the launcher's own read of the registry. Refuses, nothing written, when there is none.,
+#   comment=The row a self-resume hands over from: the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_row), with a defensive read-only oc_agy.state fallback when the newest bound row is Antigravity and Meta lacks an Antigravity feed yet. Refuses, nothing written, when there is none.,
 # ]
 async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
     """The registry row of the Conductor a self-resume replaces: Meta's acting Conductor, matched in ``rows`` (this
-    run's read of the same registry, rules.acting_row). Refuses, nothing written, when Meta names none (or UNKNOWN) or
-    names a row ``rows`` lacks."""
+    run's read of the same registry, rules.acting_row). Until Piece D lands Meta's Antigravity feed, if Meta cannot
+    confirm a newest bound ``antigravity`` row, fall back defensively to read-only ``oc_agy.state`` on that newest
+    bound row alone (never an older row). Refuses, nothing written, when there is no live predecessor."""
     import oc_meta
     from engine.meta.rules import acting_row
-    me, why = acting_row(await oc_meta.program_now(program), rows)
-    if me is None:
-        raise SystemExit(f"--self-resume: no live predecessor to resume from ({why}); nothing written")
-    return me
+    bound = [r for r in rows if row_binding(r)]
+    newest = max(bound, key=lambda r: int(r.get("number") or 0)) if bound else None
+    meta_err = None
+    try:
+        me, why = acting_row(await oc_meta.program_now(program), rows)
+    except Exception as exc:  # noqa: BLE001 — fallback only when newest bound row is Antigravity
+        if newest is None or row_backend(newest) != "antigravity":
+            raise
+        me, why, meta_err = None, str(exc)[:200], exc
+    if me is not None:
+        return me
+    if newest is not None and row_backend(newest) == "antigravity":
+        import oc_agy
+        sid = row_session_id(newest)
+        try:
+            rec = oc_agy.state(oc_agy.connect(wait=False), sid)
+        except (oc_backend.SeatError, OSError) as exc:
+            raise SystemExit(
+                f"--self-resume: no live predecessor to resume from (Antigravity host unreadable for {sid}: "
+                f"{str(exc).splitlines()[0][:160]}); nothing written") from None
+        if isinstance(rec, dict) and rec.get("owner") == "owned" and rec.get("phase") != "gone":
+            detail = f"Meta error: {str(meta_err)[:120]}" if meta_err else f"Meta answered: {why}"
+            print(f"(note: {detail}; confirmed newest bound Antigravity predecessor {sid} live via oc_agy.state)")
+            return newest
+        phase = rec.get("phase") if isinstance(rec, dict) else "gone"
+        owner = rec.get("owner") if isinstance(rec, dict) else "gone"
+        raise SystemExit(
+            f"--self-resume: no live predecessor to resume from (newest bound Antigravity row "
+            f"-{int(newest.get('number') or 0):03d} {sid} is not live: owner={owner}, phase={phase}); nothing written")
+    raise SystemExit(f"--self-resume: no live predecessor to resume from ({why}); nothing written")
 
 
 # ----------------------------------------------------------------------------- main
@@ -604,7 +799,7 @@ async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve quick reservation output archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
+#   comment=Seat any Conductor backend (OpenCode, Claude Code, or Antigravity) with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve quick reservation output archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -734,7 +929,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             raise SystemExit("a registry binding no script can read — the registry is OUT OF SYNC; settle it by hand; "
                              "nothing written")
         me: dict | None = None
-        me_record: dict | None = None   # a Claude predecessor's host record (model and target fall back to it)
+        me_record: dict | None = None   # a Claude or Antigravity predecessor's host record (model and target fall back to it)
         if args.self_resume:
             bound = [r for r in rows if row_binding(r)]
             if not bound:
@@ -746,6 +941,12 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                     me_record = oc_claude.status(row_session_id(me))["record"]
                 except oc_backend.SeatError as e:
                     print(f"(note: the predecessor's Claude record is unreadable: {str(e).splitlines()[0][:160]})")
+            elif row_backend(me) == "antigravity":
+                try:
+                    import oc_agy
+                    me_record = oc_agy.state(oc_agy.connect(wait=False), row_session_id(me))
+                except (oc_backend.SeatError, OSError) as e:
+                    print(f"(note: the predecessor's Antigravity record is unreadable: {str(e).splitlines()[0][:160]})")
             if not args.authority:
                 args.authority = (me.get("authority") or "").strip() or None
                 if not args.authority:
@@ -759,13 +960,15 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                          model_from_binding(binding_line(root_note, int(me.get("number") or 0))))
                 if not found and me_record and me_record.get("requested_model"):
                     found = (f"anthropic/{me_record['requested_model']}", me_record.get("requested_effort"))
+                if not found and row_backend(me) == "antigravity" and me_record and me_record.get("model"):
+                    found = (f"antigravity/{me_record['model']}", me_record.get("effort"))
                 if not found:
                     raise SystemExit("--self-resume: could not read the predecessor's model from its registry row comment — pass --model (and --variant)")
                 args.model = found[0]
                 if not args.variant and found[1]:
                     args.variant = found[1]
             if args.target is None:   # a target set for the predecessor travels to its successor
-                if row_backend(me) == "claude":
+                if row_backend(me) in ("claude", "antigravity"):
                     t_me = (me_record or {}).get("context_target")
                 else:
                     c_me, s_me = oc_request("GET", f"/api/session/{row_session_id(me)}")
@@ -776,7 +979,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                     args.target = None
         if args.target is not None and not 0 < args.target <= 1:
             raise SystemExit(f"❌ --target {args.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
-        # ---- the backend (decision D1): anthropic/* → a Claude Code Conductor on Max; everything else → OpenCode
+        # ---- the backend (decision D1): anthropic/* → Claude Code on Max; antigravity/* → Antigravity; else → OpenCode
         try:
             backend = oc_backend.backend_for(args.model) if "/" in args.model else "opencode"
         except oc_backend.SeatError as e:
@@ -784,8 +987,9 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             rec["outcome"] = "unknown" if (e.lost or code == oc_backend.EXIT_UNKNOWN) else "failed"
             rec["error"] = oc_receipt.make_error(e)
             raise SystemExit(code) from None
-        choice = composed = host = None
+        choice = composed = host = agy_host = None
         records: dict | None = None
+        agy_recs: dict | None = None
         earlier, earlier_problems = None, []   # this reservation's Conductor, started by an earlier attempt (adopted)
         if backend == "claude":
             # Everything a Claude launch needs is checked BEFORE a row is reserved: the level, the composed prompt
@@ -818,23 +1022,61 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             oc_backend.composition_warnings(composed)
             provider, model_id = "anthropic", choice["model"]
             args.variant = choice["effort"]
+        elif backend == "antigravity":
+            # Everything an Antigravity Conductor launch needs is checked BEFORE a row is reserved: model/effort pair
+            # via agy_launch_choice, the Antigravity Conductor prompt composer, and the Antigravity host capability.
+            from claude_headless.seat_prompt import compose_agy_conductor_prompt
+            try:
+                choice = oc_backend.agy_launch_choice(args.model, args.variant)
+                try:
+                    composed = compose_agy_conductor_prompt()
+                except ValueError as e:
+                    raise oc_backend.SeatError(f"❌ {e}") from None
+                agy_host, agy_recs, _ = agy_records(
+                    None, required=True,
+                    ids=[row_session_id(r) for r in rows if row_backend(r) == "antigravity"],
+                    program=program,
+                )
+                if reservations:
+                    earlier, earlier_problems = earlier_conductor(
+                        agy_recs, program=program, n=candidate_n,
+                        model_id=choice["model"], variant=choice["effort"], backend="antigravity",
+                    )
+            except oc_backend.SeatError as e:
+                code = oc_backend.report(e, sys.stdout)
+                rec["outcome"] = "unknown" if (e.lost or code == oc_backend.EXIT_UNKNOWN) else "failed"
+                rec["error"] = oc_receipt.make_error(e)
+                raise SystemExit(code) from None
+            oc_backend.composition_warnings(composed)
+            provider, model_id = "antigravity", choice["model"]
+            args.variant = choice["effort"]
         else:
             provider, model_id = parse_model(args.model)
         gpt62_launch_guard.check_launch(
             {"providerID": provider, "id": model_id, **({"variant": args.variant} if args.variant else {})},
             allow_gpt62=getattr(args, "allow_gpt62", False))
-        if oc_down and backend != "claude":
+        if oc_down and backend not in ("claude", "antigravity"):
             raise SystemExit(f"OpenCode unavailable: {oc_down}")
         if oc_down:
-            print(f"⚠️  OpenCode is unavailable ({oc_down}): a Claude Conductor does not need it, so the launch goes "
+            who_backend = "a Claude" if backend == "claude" else "an Antigravity"
+            print(f"⚠️  OpenCode is unavailable ({oc_down}): {who_backend} Conductor does not need it, so the launch goes "
                   "ahead; OpenCode sessions are not glanced at (an OpenCode-bound registry row still refuses below)")
-        if backend != "claude" and not args.variant:
+        if backend not in ("claude", "antigravity") and not args.variant:
             print("⚠️  no --variant: this conductor gets NO thinking level, so the provider's default applies (a silent "
                   "choice, like a default model). Name one (low|medium|high|xhigh|max) unless that is obviously fine.")
-        # A Claude-bound row needs the host to say whether its Conductor may still run (an OpenCode launch asks too).
+        # A Claude-bound or Antigravity-bound row needs its host to say whether its Conductor may still run.
         host_problem = None
         if records is None and any(row_backend(r) == "claude" for r in rows):
             host, records, host_problem = claude_records(None, required=False, ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
+        agy_host_problem = None
+        if agy_recs is None and any(row_backend(r) == "antigravity" for r in rows):
+            import oc_agy
+            agy_hint = host if (host is not None and oc_agy.supported(host)) else None
+            agy_host, agy_recs, agy_host_problem = agy_records(
+                agy_hint, required=False,
+                ids=[row_session_id(r) for r in rows if row_backend(r) == "antigravity"],
+                program=program,
+            )
         # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with NO binding of either kind (no
         # opencode_session_id, no execution) AND state `registered` is a RESERVATION, not a session. (A legacy row whose
         # session ID is simply unknown is `stopped` — registered from evidence, never a reservation.) When oc.sh quick
@@ -877,46 +1119,58 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         short = args.name or program_short_name(root_name, program)
         title = f"{title_prefix} · {short}"
 
-        clash = [s for s in sessions if not s.get("parentID") and (s.get("title") or "").startswith(title_prefix)
-                 and conductor_like((s.get("metadata") or {}).get("kind"))]
+        clash = [s for s in sessions if conductor_matches_row(s, program=program, n=n, claude=False)]
         if clash:
             for s in clash:
                 print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
             raise SystemExit("registry and server are OUT OF SYNC — settle it with Dan before launching; nothing written")
         if records is None and backend != "claude" and host_problem is None:
-            host, records, host_problem = claude_records(host, required=False,   # the title glance covers the host too
+            host, records, host_problem = claude_records(host, required=False,   # the label check covers the host too
                                                              ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
-        cc_clash = [r for r in (records or {}).values()
-                    if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)
-                    and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+        if agy_recs is None and backend != "antigravity" and agy_host_problem is None and host is not None:
+            import oc_agy
+            if oc_agy.supported(host):
+                agy_host, agy_recs, agy_host_problem = agy_records(host, required=False, ids=[], program=program)
+        cc_clash = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, claude=True)]
+        agy_clash = [r for r in (agy_recs or {}).values() if conductor_matches_row(r, program=program, n=n, antigravity=True)]
         # An earlier attempt created and ignited this reservation's Conductor but never bound it: bind it (ADOPT),
         # never a second one. One the re-run cannot bind (another model or level, never ignited …) is OUT OF SYNC.
         adopting: dict | None = None
         if adopt is not None and n == candidate_n and (earlier is not None or earlier_problems):
+            host_label = "the Antigravity host" if backend == "antigravity" else "the Claude host"
             if earlier is None or earlier_problems:
-                print(f"❌ {(earlier or {}).get('execution_id') or 'the Claude host'}: labelled as row -{n:03d}'s "
+                print(f"❌ {(earlier or {}).get('execution_id') or host_label}: labelled as row -{n:03d}'s "
                       f"Conductor, and a re-run cannot bind it: {'; '.join(earlier_problems)}")
-                raise SystemExit("registry and the Claude host are OUT OF SYNC — settle it with Dan before launching; "
+                raise SystemExit(f"registry and {host_label} are OUT OF SYNC — settle it with Dan before launching; "
                                  "nothing written")
             adopting = earlier
-            cc_clash = [r for r in cc_clash if r.get("execution_id") != earlier.get("execution_id")]
+            if backend == "antigravity":
+                agy_clash = [r for r in agy_clash if r.get("execution_id") != earlier.get("execution_id")]
+            else:
+                cc_clash = [r for r in cc_clash if r.get("execution_id") != earlier.get("execution_id")]
         if cc_clash:
             for r in cc_clash:
                 print(f"❌ a Claude Code session already carries {title_prefix}: {r.get('execution_id')}  "
                       f"'{(r.get('labels') or {}).get('title')}' (role {r.get('role')})")
             raise SystemExit("registry and the Claude host are OUT OF SYNC — settle it with Dan before launching; nothing written")
+        if agy_clash:
+            for r in agy_clash:
+                print(f"❌ an Antigravity session already carries {title_prefix}: {r.get('execution_id')}  "
+                      f"'{(r.get('labels') or {}).get('title')}' (role {r.get('role')})")
+            raise SystemExit("registry and the Antigravity host are OUT OF SYNC — settle it with Dan before launching; nothing written")
         if records is None and host_problem and not any(row_backend(r) == "claude" for r in rows):
-            print(f"(note: the Claude host did not answer, so its titles were not glanced at: {host_problem})")
+            print(f"(note: the Claude host did not answer, so its Conductor labels were not checked: {host_problem})")
         me_id = row_session_id(me) if me is not None else None
         busy_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id
                      and status_ok and status.get(row_session_id(r), "idle") != "idle"
                      and not (me is not None and row_session_id(r) == me_id)]
         cc_busy, cc_unknown = claude_busy_rows(rows, records, me_id)
+        agy_busy, agy_unknown = agy_busy_rows(rows, agy_recs, me_id)
         # OpenCode down: an OpenCode-bound row not marked stopped may still be running, and nobody can tell.
         oc_unknown = [r for r in rows if oc_down and row_backend(r) == "opencode"
                       and str(r.get("state") or "").strip() != "stopped"
                       and not (me is not None and row_session_id(r) == me_id)]
-        if (busy_rows or cc_busy or cc_unknown or oc_unknown) and not args.force:
+        if (busy_rows or cc_busy or cc_unknown or agy_busy or agy_unknown or oc_unknown) and not args.force:
             for r in busy_rows:
                 print(f"❌ registry row -{int(r.get('number') or 0):03d} session {row_session_id(r)} is still BUSY")
             for r in oc_unknown:
@@ -927,6 +1181,11 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             for r, why in cc_unknown:
                 print(f"❌ registry row -{int(r.get('number') or 0):03d} Claude Conductor {row_session_id(r)}: UNKNOWN whether "
                       f"it still runs ({why}{': ' + host_problem if host_problem else ''})")
+            for r, why in agy_busy:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} Antigravity Conductor {row_session_id(r)} is still BUSY ({why})")
+            for r, why in agy_unknown:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} Antigravity Conductor {row_session_id(r)}: UNKNOWN whether "
+                      f"it still runs ({why}{': ' + agy_host_problem if agy_host_problem else ''})")
             raise SystemExit("no second active conductor while the first may still be running ([ap:O2QNOF] §6) — "
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
 
@@ -970,9 +1229,18 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if args.variant:
             model_ref["variant"] = args.variant
         create_body: dict = {"title": title, "agent": CONDUCTOR_AGENT, "model": model_ref}
-        labels = (claude_conductor_labels(title=title, program=program, n=n, entry_action=entry_action, quick=bool(qp),
-                                          choice=choice, composed=composed, launcher=conductor_launcher(args))
-                  if backend == "claude" else None)
+        agy_provenance: dict | None = None
+        if backend == "claude":
+            labels = claude_conductor_labels(title=title, program=program, n=n, entry_action=entry_action,
+                                             quick=bool(qp), choice=choice, composed=composed,
+                                             launcher=conductor_launcher(args))
+        elif backend == "antigravity":
+            labels, agy_provenance = agy_conductor_labels(title=title, program=program, n=n,
+                                                          entry_action=entry_action, quick=bool(qp),
+                                                          choice=choice, composed=composed,
+                                                          launcher=conductor_launcher(args))
+        else:
+            labels = None
 
         print(RULE)
         print(f"LAUNCH · {title}")
@@ -983,6 +1251,12 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if backend == "claude":
             print(f"  backend: CLAUDE CODE on Max (host {host.socket_path}) · role conductor (prompt replaces Claude Code's) · "
                   f"cwd {CONDUCTOR_CWD}" + (f" · context target {args.target}" if args.target is not None else ""))
+            print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
+                  f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
+        elif backend == "antigravity":
+            print(f"  backend: ANTIGRAVITY (host {agy_host.socket_path}) · role worker "
+                  "(standing_role conductor, result_required false, systemPrompt.append)"
+                  + (f" · context target {args.target}" if args.target is not None else ""))
             print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
                   f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
         if me is not None:
@@ -1007,6 +1281,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         print(THIN)
         if backend == "claude":
             print(f"title: {title!r}   host launch: role conductor · labels {json.dumps(labels, ensure_ascii=False)}")
+        elif backend == "antigravity":
+            print(f"title: {title!r}   host launch: antigravity role worker · labels {json.dumps(labels, ensure_ascii=False)}")
         else:
             print(f"title: {title!r}   POST /api/session body: {json.dumps(create_body)}")
         anchor_lines = to_replace.splitlines()
@@ -1120,6 +1396,101 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             except oc_backend.SeatError:
                 st = "unknown"
             print(f"ignition {delivery}: {mid} · status: {st}")
+        elif backend == "antigravity" and adopting is not None:
+            # ---- 3–4 already done by an earlier attempt (earlier_conductor verified MOU3W0's launch-label contract,
+            # model, level and accepted ignition); only the binding is owed.
+            import oc_agy
+            sid = adopting["execution_id"]
+            rec.update(session=sid, allocation="adopted", ignited=True)
+            mid = f"message {adopting.get('last_input_uuid') or '(sent by the earlier attempt)'}"
+            delivery, landed = "accepted by an earlier attempt", True
+            try:
+                rec_now = oc_agy.state(agy_host, sid)
+                st = (rec_now or {}).get("phase") or "unknown"
+            except (oc_backend.SeatError, OSError):
+                st = "unknown"
+            print(f"ADOPTED {sid}: created and ignited by an earlier attempt · status: {st}")
+        elif backend == "antigravity":
+            # ---- 3–4 (Antigravity). Preallocate agy- host id + ignition UUID; launch with role='worker' and MOU3W0's
+            # immutable labels (standing_role='conductor', result_required='false', never labels.kind); verify the
+            # host's launch record BEFORE waiting/igniting; wait_ready then deliver via oc_agy.deliver. Never falls
+            # through to OpenCode POST /api/session.
+            import oc_agy
+            eid = oc_agy.new_execution_id()
+            input_uuid = str(uuid.uuid4())
+            launched_rec = None
+            try:
+                try:
+                    launched_rec = oc_agy.call(
+                        agy_host, "launch", host_uuid=eid[4:], model=model_id, effort=args.variant,
+                        system_prompt=composed["text"], doctrine_source=composed["doctrine_source"],
+                        agent=CONDUCTOR_AGENT, **agy_provenance, labels=labels,
+                        **({"context_target": args.target} if args.target is not None else {}),
+                    )
+                except oc_backend.SeatError as e:
+                    if not e.lost:
+                        raise
+                    launched_rec = oc_agy.state(agy_host, eid)
+                    if launched_rec is None:
+                        raise oc_backend.SeatError(
+                            f"❓ {eid}: registration outcome unknown; inspect {eid} first. Nothing was launched again.",
+                            oc_backend.EXIT_UNKNOWN, lost=True) from None
+                if not isinstance(launched_rec, dict) or launched_rec.get("execution_id") != eid:
+                    raise oc_backend.SeatError(
+                        f"❓ {eid}: launch did not return its matched registration",
+                        oc_backend.EXIT_UNKNOWN, lost=True)
+                rec.update(session=eid, allocation="created", ignited=False)
+                lab = launched_rec.get("labels") or {}
+                print(f"CREATED {eid}  title label: {lab.get('title')!r} · Antigravity", flush=True)
+                wrong = [what for what, ok in (
+                    ("title", lab.get("title") == title),
+                    ("role", launched_rec.get("role") == "worker"),
+                    ("standing_role", lab.get("standing_role") == "conductor"),
+                    ("result_required", str(lab.get("result_required") or "").strip().lower() == "false"),
+                    ("kind", "kind" not in lab),
+                    ("model", launched_rec.get("model") == model_id),
+                    ("level", launched_rec.get("effort") == args.variant),
+                    ("program", (ap_core(str(launched_rec.get("program") or "")) or "").upper() == core.upper()),
+                ) if not ok]
+                if wrong:
+                    raise oc_backend.SeatError(
+                        f"❌ NOT VERIFIED for {eid} (the host's launch record differs in: {', '.join(wrong)}) — "
+                        f"not igniting. Row -{n:03d} reserved with no session bound; the session exists, unignited: "
+                        f"`oc.sh seat info {eid}`.",
+                        oc_backend.EXIT_ATTENTION)
+                print(f"✅ VERIFY title ok: {title!r} · role ok: worker (standing_role=conductor, "
+                      f"result_required=false) · model ok: {provider}/{model_id}#{args.variant}", flush=True)
+                ready = oc_agy.wait_ready(agy_host, eid)
+                receipt = oc_agy.deliver(agy_host, eid, ready["generation"], ignition, input_uuid, ignition_stamp())
+            except oc_backend.SeatError as e:
+                code = oc_backend.report(e, sys.stdout)
+                rec["error"] = oc_receipt.make_error(e)
+                rec["bound"] = False
+                if launched_rec is None:
+                    rec.update(outcome="unknown" if e.lost else "failed", session=None, allocation=None,
+                               ignited=None if e.lost else False)
+                    print(f"   row -{n:03d} stays reserved with no session bound ("
+                          + (f"the launch outcome is UNKNOWN: inspect {eid} first" if e.lost else "nothing started")
+                          + ") — reconcile by hand (do not re-run blindly)")
+                    return code or 1
+                rec.update(outcome="unknown" if e.lost else "failed", session=eid, allocation="created",
+                           ignited=None if e.lost else False)
+                print(f"   {eid} exists; row -{n:03d} stays reserved with no session bound — inspect it before anything "
+                      "else (do not re-run blindly)")
+                return 2
+            sid = eid
+            rec.update(session=sid, allocation="created", ignited=True)
+            mid = f"message {receipt['message_uuid']}"
+            rstate = oc_agy.receipt_state(receipt)
+            delivery = "acknowledged" if rstate in ("consumed", "completed") else "accepted"
+            take_digest("delivered" if rstate in ("consumed", "completed") else "pending", receipt["message_uuid"])
+            landed = True
+            try:
+                rec_now = oc_agy.state(agy_host, eid)
+                st = (rec_now or {}).get("phase") or "unknown"
+            except (oc_backend.SeatError, OSError):
+                st = "unknown"
+            print(f"ignition {delivery}: {mid} ({rstate}) · status: {st}")
         else:
             # ---- 3. create → verify title and model
             code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
@@ -1183,6 +1554,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         def compose(row_indent: str) -> str:
             if backend == "claude":
                 return claude_binding(n, row_indent, sid, delivery, f"{provider}/{model_id}", args.variant)
+            if backend == "antigravity":
+                return agy_binding(n, row_indent, sid, delivery, f"{provider}/{model_id}", args.variant)
             return (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
                     f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
                     f" · model {provider}/{model_id}"
@@ -1190,7 +1563,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                     f"{row_indent}  execution: {{backend: opencode, id: {json.dumps(sid)}, "
                     f"model: {json.dumps(provider + '/' + model_id)}, variant: {json.dumps(args.variant)}}}")
         bound, note_final, why = await bind_row(program, n, sid, compose)
-        bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
+        bind_field = (f"execution {{backend: {backend}}}" if backend in ("claude", "antigravity")
+                      else "opencode_session_id")
         if not bound:
             state = row_bind_state(note_final, n, sid)[0] if note_final else "unknown"
             rec.update(outcome="failed", bound=None if state == "unknown" else False,
@@ -1200,7 +1574,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 print("   inspect the root note: nothing more is written")
             elif state == "missing":
                 print(f"   bind {sid} into row -{n:03d} by hand")
-            elif backend == "claude":
+            elif backend in ("claude", "antigravity"):
                 print(f"   {sid} is created and ignited. The one way to finish, once Workflowy answers: run this same "
                       "command again; it binds this Conductor (checked on the host) and never starts a second one:\n"
                       f"   {rerun_command(args)}")
@@ -1247,6 +1621,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     print(f"  ignition {mid}: {delivery}" + ("" if landed else " ⚠️ NOT confirmed") + f" · status: {st}")
     if backend == "claude":
         print(f"  backend: Claude Code on Max · id {sid} · look: oc.sh seat info {sid}")
+    elif backend == "antigravity":
+        print(f"  backend: Antigravity · id {sid} · look: oc.sh seat info {sid}")
     print(f"  bound: {bind_field} written {today()}")
     from oc_doorbell import NO_NOTICE, handoff_line, seat_wake_line
     watched = inbox_watch(sid, program, args)   # while the inbox agent covers, its bell rings for this program

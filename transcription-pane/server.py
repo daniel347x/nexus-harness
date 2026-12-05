@@ -2669,7 +2669,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(400, "schema", "turns needs one Claude uuid and optional cwd") from None
                 reader = getattr(self.server, "claude_reader", _claude_reader)
                 native = reader.history if isinstance(reader, ClaudeFacade) else reader
-                ledger = native.host_turn_ledger(q["uuid"][0], q.get("cwd", [None])[0])
+                fork_at = None
+                if isinstance(reader, ClaudeFacade):
+                    snap = getattr(getattr(reader, "claude_list", None), "snapshot", None)
+                    rec = snap.records.get("cc-" + q["uuid"][0]) if snap is not None else None
+                    if isinstance(rec, dict):
+                        from engine.meta.rules import fork_boundary_epoch
+                        fork_at = fork_boundary_epoch(rec)
+                ledger = native.host_turn_ledger(q["uuid"][0], q.get("cwd", [None])[0], fork_at=fork_at)
                 return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": q["uuid"][0],
                                        "turnFacts": ledger.summary() if ledger else None})
             schemas = {
@@ -2984,8 +2991,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/claude/launch-defaults':
             if self.command != 'GET' or query:
                 raise ReaderError(405, 'method', 'GET launch defaults takes no query')
-            labels = [label for _, label in getattr(reader.history, 'label_cache', {}).values() if label]
-            return self._json(200, envelope(name=claude_launch.next_session_name(names.all().values(), labels),
+            snap = getattr(getattr(reader, 'claude_list', None), 'snapshot', None)
+            stamped = []
+            if snap is not None:
+                for execution in snap.members.get('Manager', ()):
+                    rec = snap.records.get(execution)
+                    lbls = rec.get('labels') if isinstance(rec, dict) and isinstance(rec.get('labels'), dict) else {}
+                    if lbls.get('manager_session'):
+                        stamped.append(lbls['manager_session'])
+            return self._json(200, envelope(name=claude_launch.next_session_name(stamped=stamped),
                 model=claude_launch.DEFAULT_MODEL, effort=claude_launch.DEFAULT_EFFORT,
                 models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max']))
         if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':

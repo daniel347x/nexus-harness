@@ -182,3 +182,39 @@ def test_checkpoint_recovery_is_not_specific_to_one_conversation_or_one_step(sou
     receipt = load(sources)
     assert receipt["checkpoint_records"] == 2 and receipt["planner_calls"] == 2
     assert sources[4].execute("SELECT count(*) FROM calls WHERE finish='checkpoint' AND model IS NULL").fetchone()[0] == 2
+
+
+def test_errored_planner_call_ingests_identifiably_and_tokenless_error_message_is_ignored(sources):
+    errored = model_call(76, NOW - 5, status="ERROR", input_tokens=3198, cache_read_tokens=163359, output_tokens=18684,
+                         error="PRIVATE ERROR PROSE")
+    err_msg = {"type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE", "step_index": 77,
+               "created_at": NOW - 4, "error": "PRIVATE SYSTEM ERROR"}
+    with sources[2].open("a") as stream:
+        stream.write(json.dumps(errored) + "\n")
+        stream.write(json.dumps(err_msg) + "\n")
+    receipt = load(sources)
+    assert receipt["status"] == "ok" and receipt["calls"] == 3
+    assert receipt["planner_calls"] == 3 and receipt["errored_calls"] == 1 and receipt["checkpoint_records"] == 0
+    ledger = sources[4]
+    err_row = dict(ledger.execute("SELECT * FROM calls WHERE id='antigravity:native:76'").fetchone())
+    assert err_row["finish"] == "error" and err_row["error_code"] == "native_error" and err_row["usage_known"] == 1
+    assert err_row["model"] == "gemini-4-neon" and err_row["thinking_level"] == "xhigh"
+    assert (err_row["input_uncached"], err_row["cache_read"], err_row["output"]) == (3198, 163359, 18684)
+    done_row = dict(ledger.execute("SELECT * FROM calls WHERE id='antigravity:native:1'").fetchone())
+    assert done_row["finish"] is None and done_row["error_code"] is None
+    seed_prices(ledger, catalog={})
+    price_calls(ledger)
+    priced = ledger.execute("SELECT api_proxy_usd FROM calls WHERE id='antigravity:native:76'").fetchone()[0]
+    assert priced == pytest.approx((3198 * 3 + 163359 * 0.15 + 18684 * 15) / 1_000_000)
+    dump = "\n".join(ledger.iterdump())
+    assert "PRIVATE ERROR PROSE" not in dump and "PRIVATE SYSTEM ERROR" not in dump
+
+
+def test_token_bearing_error_message_is_rejected_by_ledger_and_meter(sources):
+    with sources[2].open("a") as stream:
+        stream.write(json.dumps({"type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE",
+                                 "step_index": 77, "created_at": NOW - 4, "output_tokens": 5}) + "\n")
+    receipt = load(sources)
+    assert receipt["status"] == "partial" and receipt["source_errors"]
+    with pytest.raises(neon.api.ProviderError, match="token-bearing error message"):
+        neon.read_history(path=sources[0], cache_dir=sources[6])

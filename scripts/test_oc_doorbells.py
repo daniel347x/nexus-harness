@@ -79,7 +79,7 @@ class Host:
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):
             assert wait is False
             from claude_headless.client import HostError
-            raise HostError("ValueError: unknown method")
+            raise HostError("ValueError: unknown method", code="unknown_method")
         assert method in ("list", "state", "tool_snapshot", "health")
         if method in ("list", "tool_snapshot"):
             assert wait is False          # read-only inventory calls: one fast attempt, never a host restart's wait
@@ -137,12 +137,14 @@ def test_mentions_are_not_executed_calls(command):
     assert db.command_calls(command) == []
 
 
-def test_scopes_use_own_names_not_other_sessions_stamps_or_shared_config():
-    rows = [record(), record(OTHER), record(FORK, "worker", forked_from=M,
-            labels={"kind": "fork", "manager_session": "226"})]
-    actual = db.manager_scopes(rows, {M[3:]: "Manager-Session-226", OTHER[3:]: "Manager-Session-225"})
+def test_scopes_use_own_stamps_not_names_or_other_sessions_stamps_or_shared_config():
+    rows = [record(labels={"manager_session": "226"}), record(OTHER, labels={"manager_session": "225"}),
+            record(FORK, "worker", forked_from=M, labels={"kind": "fork", "manager_session": "226"})]
+    actual = db.manager_scopes(rows, {M[3:]: "Renamed Manager", OTHER[3:]: "Other Manager"})
     assert actual[M]["numbers"] == {"226"} and actual[OTHER]["numbers"] == {"225"}
-    assert db.manager_scopes(rows, {})[M]["numbers"] == set()  # a fork's shared current stamp proves no identity
+    # An unstamped Manager with only a Manager-Session-N display name stays unknown (never parsed from title/name).
+    unstamped = [record(), record(FORK, "worker", forked_from=M, labels={"kind": "fork", "manager_session": "226"})]
+    assert db.manager_scopes(unstamped, {M[3:]: "Manager-Session-226"})[M]["numbers"] == set()
     host = Host(rows)
     args = SimpleNamespace(all=False, session="0226", manager=None)
     assert db.select_managers(args, host, rows, actual, {}) == ([M], {"226"})
@@ -154,11 +156,14 @@ def test_scopes_use_own_names_not_other_sessions_stamps_or_shared_config():
         db.select_managers(args, host, rows, actual, {})
 
 
-def test_renamed_manager_number_falls_back_to_own_first_human_token():
-    r = record(native_transcript_path_expected="/host/manager.jsonl")
-    actual = db.manager_scopes([r], {M[3:]: "A renamed conversation"}, lambda _: "Manager-Session-226")
+def test_renamed_manager_number_uses_typed_stamp_never_transcript_prose():
+    r = record(native_transcript_path_expected="/host/manager.jsonl", labels={"manager_session": "226"})
+    actual = db.manager_scopes([r], {M[3:]: "A renamed conversation"}, lambda _: "Manager-Session-999")
     assert actual[M]["numbers"] == {"226"}
     assert actual[M]["title"] == "A renamed conversation"
+    # Without a typed stamp, transcript prose does not invent a number.
+    bare = record(native_transcript_path_expected="/host/manager.jsonl")
+    assert db.manager_scopes([bare], {M[3:]: "A renamed conversation"}, lambda _: "Manager-Session-226")[M]["numbers"] == set()
 
 
 def test_only_selected_live_host_tasks_count_and_unknown_input_is_visible():
@@ -400,7 +405,7 @@ def test_the_engines_watches_are_listed_never_registered_and_what_it_watches_cou
 
 
 def test_main_only_uses_read_rpc_and_gets(monkeypatch, capsys):
-    rows = [record(background_tasks={"t1": task("bash oc.sh seat wait ses_quick")})]
+    rows = [record(labels={"manager_session": "226"}, background_tasks={"t1": task("bash oc.sh seat wait ses_quick")})]
     host = Host(rows)
     monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(db, "oc_list", lambda path, **kw: [session(SEAT, kind="seat", quick=True, manager_session="226")]
@@ -429,10 +434,10 @@ def test_backend_failure_is_not_silently_empty(monkeypatch, capsys):
     assert "OpenCode sessions UNKNOWN: offline" in capsys.readouterr().out
 
 
-def test_main_renamed_manager_uses_own_transcript_token_and_missing_token_is_unknown(monkeypatch, tmp_path, capsys):
+def test_main_renamed_manager_uses_typed_stamp_and_missing_stamp_is_unknown(monkeypatch, tmp_path, capsys):
     path = tmp_path / "manager.jsonl"
     path.write_text(json.dumps({"type": "user", "message": {"content": "This is Manager-Session-226"}}) + "\n")
-    rows = [record(native_transcript_path_expected=str(path))]
+    rows = [record(native_transcript_path_expected=str(path), labels={"manager_session": "226"})]
     host = Host(rows)
     monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: [session(SEAT, kind="seat", quick=True, manager_session="226")])
@@ -443,7 +448,7 @@ def test_main_renamed_manager_uses_own_transcript_token_and_missing_token_is_unk
     monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Renamed conversation"})
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     assert f"{SEAT} · quick seat · unwatched" in capsys.readouterr().out
-    rows[0].pop("native_transcript_path_expected")
+    rows[0]["labels"] = {}
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 1
     assert "Manager-Session attribution UNKNOWN" in capsys.readouterr().out
 
@@ -467,8 +472,9 @@ def test_main_label_fallback_and_old_host_show_known_data_not_a_refusal(monkeypa
 # ------------------------------------------------------------------------------------ OpenCode Managers
 
 def test_opencode_managers_require_a_root_actual_manager_agent_with_no_seat_stamp():
-    rows = [oc_session(OP),
-            oc_session("ses_gpt", title="Manager-Session-224", agent="manager-gpt"),
+    rows = [oc_session(OP, metadata={"kind": "manager", "manager_session": "225-a"}),
+            oc_session("ses_gpt", title="Renamed GPT Manager", agent="manager-gpt",
+                       metadata={"kind": "manager", "manager_session": "224"}),
             oc_session("ses_child", parent=OP),
             oc_session("ses_worker", agent="quick-ds41-flash", metadata={"quick": True, "kind": "seat"}),
             oc_session("ses_fork", metadata={"kind": "fork", "quick": True, "forked_from": OP}),
@@ -479,35 +485,39 @@ def test_opencode_managers_require_a_root_actual_manager_agent_with_no_seat_stam
     assert set(scopes) == {OP, "ses_gpt", "ses_stamped"}
     assert scopes[OP]["numbers"] == {"225-a"} and scopes[OP]["backend"] == "opencode"
     assert scopes["ses_stamped"]["numbers"] == {"225-b"}
-    # A title alone proves nothing (the agent is not a Manager agent).
+    # A title alone proves nothing (neither Manager agent nor typed manager_session).
     assert db.opencode_managers([oc_session("ses_plain", title="Manager-Session-157-a", agent="planner")]) == {}
-    # A Manager whose title carries no number has only a provenance gap, not a false identity.
-    assert db.opencode_managers([oc_session("ses_old", title="Manager Session 157-a Setup")])["ses_old"]["numbers"] == set()
+    assert db.opencode_managers([oc_session("ses_old", title="Manager-Session-157-a")])["ses_old"]["numbers"] == set()
 
 
 def test_select_opencode_manager_by_handle_label_all_and_calling_session():
-    claude = db.manager_scopes([record()], {M[3:]: "Manager-Session-226"})
-    opened = db.opencode_managers([oc_session(OP), oc_session("ses_gpt", title="Manager-Session-224", agent="manager-gpt")])
-    host = Host([record()])
+    claude_row = record(labels={"manager_session": "226"})
+    claude = db.manager_scopes([claude_row], {M[3:]: "Renamed"})
+    opened = db.opencode_managers([
+        oc_session(OP, metadata={"kind": "manager", "manager_session": "225-a"}),
+        oc_session("ses_gpt", title="Renamed", agent="manager-gpt",
+                   metadata={"kind": "manager", "manager_session": "224"}),
+    ])
+    host = Host([claude_row])
     args = SimpleNamespace(all=False, session=None, manager="ses_9999")
-    assert db.select_managers(args, host, [record()], claude, {}, opencode=opened) == ([OP], {"225-a"})
+    assert db.select_managers(args, host, [claude_row], claude, {}, opencode=opened) == ([OP], {"225-a"})
     args.manager = "ses_gpt"
-    assert db.select_managers(args, host, [record()], claude, {}, opencode=opened) == (["ses_gpt"], {"224"})
+    assert db.select_managers(args, host, [claude_row], claude, {}, opencode=opened) == (["ses_gpt"], {"224"})
     args.manager, args.session = None, "224"
-    assert db.select_managers(args, host, [record()], claude, {}, opencode=opened) == (["ses_gpt"], {"224"})
+    assert db.select_managers(args, host, [claude_row], claude, {}, opencode=opened) == (["ses_gpt"], {"224"})
     args.session, args.all = None, True
-    managers, numbers = db.select_managers(args, host, [record()], claude, {}, opencode=opened)
+    managers, numbers = db.select_managers(args, host, [claude_row], claude, {}, opencode=opened)
     assert set(managers) == {M, OP, "ses_gpt"} and numbers == {"226", "225-a", "224"}
     args.all = False
     # The calling conversation: its own runtime decides, so an inherited variable from the other cannot pick it.
     both = {"OPENCODE_SESSION_ID": OP, "CC_CONTEXT_EXECUTION_ID": M}
-    assert db.select_managers(args, host, [record()], claude, both, opencode=opened, runtime="opencode") == ([OP], {"225-a"})
-    assert db.select_managers(args, host, [record()], claude, both, opencode=opened, runtime="claude") == ([M], {"226"})
+    assert db.select_managers(args, host, [claude_row], claude, both, opencode=opened, runtime="opencode") == ([OP], {"225-a"})
+    assert db.select_managers(args, host, [claude_row], claude, both, opencode=opened, runtime="claude") == ([M], {"226"})
     with pytest.raises(ValueError, match="is not an OpenCode Manager session"):
-        db.select_managers(args, host, [record()], claude, {"OPENCODE_SESSION_ID": "ses_worker"},
+        db.select_managers(args, host, [claude_row], claude, {"OPENCODE_SESSION_ID": "ses_worker"},
                            opencode=opened, runtime="opencode")
     with pytest.raises(ValueError, match="is not an OpenCode Manager session"):
-        db.select_managers(SimpleNamespace(all=False, session=None, manager="ses_worker"), host, [record()], claude,
+        db.select_managers(SimpleNamespace(all=False, session=None, manager="ses_worker"), host, [claude_row], claude,
                            {}, opencode=opened)
 
 
