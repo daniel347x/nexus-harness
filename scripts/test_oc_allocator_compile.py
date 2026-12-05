@@ -62,6 +62,8 @@ def seats(program, ladder="builders"):
 
 def test_native_quick_alias_compiles_as_a_quick_only_route(statements, agents):
     catalog = compile.SeatCatalog(agents)
+    assert catalog.agents.model("quick-neon-xhigh", "test") == "antigravity/gemini-4-neon"
+    assert ("antigravity/gemini-4-neon", "neon") in catalog.table
     route = {"agent": "quick-neon-xhigh", "seat": "gemini-4-neon@xhigh",
              "model": "antigravity/gemini-4-neon", "pool": "neon", "launch": "quick"}
     assert catalog.resolve("neon-xhigh") == [route]
