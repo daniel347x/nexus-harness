@@ -1433,3 +1433,72 @@ def test_the_outside_gatherer_gets_a_small_packet_inline_byte_for_byte_and_the_s
     monkeypatch.setattr(research, "INLINE_PACKET_CHARACTERS", len(packet_file) - 1)
     large = research.prepare_research(tool_run(tmp_path / "large"), bundle, tools={**TOOLS, "job": "outside"})
     assert not large["packetInline"] and "# The packet\n" not in large["attachment"]
+
+
+def _first_turn_fakes(tmp_path, monkeypatch, wf, *, reasons, manifest_on):
+    launches, waits = [], []
+
+    def start(**kwargs):
+        launches.append(kwargs["agent"])
+        sid = f"ses_{len(launches)}"
+        print(f"⚡ QUICK WORKER {sid} · {kwargs['agent']}", flush=True)
+        if len(launches) == manifest_on:
+            output_manifest(wf.prompt).write_text(f"file {tmp_path / 'dossier.md'}\n", encoding="utf-8")
+        return sid
+
+    def wait(sid, max_s, *, terminal):
+        waits.append(sid)
+        reason = reasons.get(sid)
+        if reason:
+            terminal["reason"] = reason
+            return research.oc_backend.EXIT_ATTENTION
+        return 0
+
+    async def handoff(run, text, frozen, *, wf=None):
+        return {"text": "PACKET PART", "outsideText": "", "items": [], "earlier": [], "gaps": []}
+
+    monkeypatch.setattr(research.seat, "start_quick", start)
+    monkeypatch.setattr(research.seat, "wait_any", wait)
+    monkeypatch.setattr(research, "render_handoff", handoff)
+    monkeypatch.setattr(research, "_collect_native_usage",
+                        lambda sid: {"gatherer": {"sessionId": sid, "status": "unavailable"}, "helpers": []})
+    return launches, waits
+
+
+XAI_WALL = ("personal-team-blocked:spending-limit: gRPC error: You have run out of credits or need a Grok "
+            "subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok.")
+
+
+def test_tool_grok_refused_in_its_first_turn_falls_back_once_and_not_to_gpt(tmp_path, monkeypatch, capsys):
+    """Five tool-mode booms on 12-05 died as 'no manifest': the Grok seat started, then xAI refused its first reply
+    (out of credits at the weekly wall). That is the start refusal seen one turn later: fall back once, as at start."""
+    wf = ToolWF()
+    launches, waits = _first_turn_fakes(tmp_path, monkeypatch, wf, reasons={"ses_1": XAI_WALL}, manifest_on=2)
+    result = asyncio.run(research.gather_research(tool_run(tmp_path, route="gathered"), tool_bundle(), wf=wf))
+    assert launches == [research.TOOL_RESEARCH_AGENT, research.research_fallback()]
+    assert waits == ["ses_1", "ses_2"]
+    assert result["sessionId"] == "ses_2"
+    assert result["investigator"]["fallback"] is True
+    assert result["investigator"]["requested"] == research.TOOL_RESEARCH_AGENT
+    assert not any(agent.startswith("quick-sol") for agent in launches)
+    assert "out of credits" in capsys.readouterr().err
+
+
+def test_a_first_turn_refusal_falls_back_only_once_and_the_failure_names_its_reason(tmp_path, monkeypatch):
+    wf = ToolWF()
+    launches, _ = _first_turn_fakes(tmp_path, monkeypatch, wf,
+                                    reasons={"ses_1": XAI_WALL, "ses_2": "503 Service Unavailable"}, manifest_on=0)
+    with pytest.raises(research.ResearchError, match="Its turn ended: 503 Service Unavailable"):
+        asyncio.run(research.gather_research(tool_run(tmp_path, route="gathered"), tool_bundle(), wf=wf,
+                                             progress=lambda **kw: None))
+    assert launches == [research.TOOL_RESEARCH_AGENT, research.research_fallback()]
+
+
+def test_a_named_non_grok_gatherer_refused_in_its_first_turn_is_not_relaunched(tmp_path, monkeypatch):
+    wf = ToolWF()
+    launches, _ = _first_turn_fakes(tmp_path, monkeypatch, wf, reasons={"ses_1": "429 Too Many Requests"},
+                                    manifest_on=0)
+    with pytest.raises(research.ResearchError, match="Its turn ended: 429 Too Many Requests"):
+        asyncio.run(research.gather_research(tool_run(tmp_path, route="gathered", researchAgent="quick-sol61-high"),
+                                             tool_bundle(), wf=wf, progress=lambda **kw: None))
+    assert launches == ["quick-sol61-high"]

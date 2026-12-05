@@ -93,7 +93,8 @@ OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in it
 RESEARCH_INCOMPLETE = "Research incomplete"
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
-_START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b")
+# A provider refusal: quota or payment (429/402, xAI's spending-limit / out-of-credits words) or a 5xx.
+_START_REFUSAL = re.compile(r"\b(?:429|402|500|502|503|504)\b|spending-limit|out of credits")
 _WINDOW_KEYS = ("start_line", "end_line", "offset", "limit")
 _BODY_KEYS = {"text", "body", "note", "content", "rendered", "renderedtext", "currenttext", "account"}
 
@@ -231,6 +232,15 @@ def _start_refusal(error) -> bool:
     if isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError)):
         return True
     return bool(_START_REFUSAL.search(str(error)))
+
+
+def _first_turn_refusal(launch, terminal: dict, manifest_path) -> bool:
+    """The same Grok refusal seen one turn later: the seat started, the provider refused its first reply (a wall
+    with overage off reads 'out of credits'), and no manifest exists. Tool mode then falls back once, as at start."""
+    manifest = Path(manifest_path)
+    return bool(launch and not launch.get("fallback") and _grok_launch(launch) and terminal.get("reason")
+                and _start_refusal(terminal["reason"])
+                and not (manifest.is_file() and manifest.read_text(encoding="utf-8").strip()))
 
 
 def _model_text(value) -> str | None:
@@ -1364,7 +1374,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or recollects one programless gatherer and returns its rendered manifest native usage and investigator provenance. Keeps the one Grok start fallback to GLM or Haiku under the no-Chinese rule. Tool mode renders by identity and keeps usable evidence from a confirmed native cutoff with Research incomplete; a cutoff with no usable evidence still fails.,
+#   comment=Starts or recollects one programless gatherer and returns its rendered manifest native usage and investigator provenance. Keeps the one Grok start fallback to GLM or Haiku under the no-Chinese rule; in tool mode a Grok seat refused in its first reply (out of credits at a wall) with no manifest gets the same one fallback. Tool mode renders by identity and keeps usable evidence from a confirmed native cutoff with Research incomplete; a cutoff with no usable evidence still fails.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:
@@ -1377,7 +1387,8 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
     files unchanged. A stale sessionId alone never implies a resume or a new run.
     The investigator is ``run['researchAgent']`` when the caller resolved one, else
     the flag/env/default choice. Its model and level come from the agent file.
-    A Grok start that refuses before a session exists falls back once to GLM.
+    A Grok start that refuses before a session exists falls back once to GLM; in tool mode, so does a Grok seat
+    whose provider refuses its first reply (out of credits at a wall) before any manifest exists.
     The no-Chinese rule (run_no_chinese: the run record's or the program's) is
     applied here again, whoever requested the run: no Chinese model starts.
     Every start carries its first-message attachment (the frame inline).
@@ -1435,12 +1446,32 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
         if recovery["sessionId"] != sid:
             recovery["sessionId"] = sid
             await _notify(progress, sessionId=sid, phase="gathering")
-        while True:
-            terminal = {"socket": socket}
-            code = await asyncio.to_thread(_quiet_call, prepared["logPath"], seat.wait_any, sid, WAIT_SECONDS,
-                                           **({"terminal": terminal} if tools else {}))
-            if code != 2:
-                break
+        async def collect(sid):
+            while True:
+                terminal = {"socket": socket}
+                code = await asyncio.to_thread(_quiet_call, prepared["logPath"], seat.wait_any, sid, WAIT_SECONDS,
+                                               **({"terminal": terminal} if tools else {}))
+                if code != 2:
+                    return code, terminal
+
+        code, terminal = await collect(sid)
+        fallback = research_fallback(no_chinese=no_chinese) if tools else None
+        if tools and _first_turn_refusal(launch, terminal, prepared["manifestPath"]) and _registered_quick(fallback):
+            print(f"⚠️  {launch['agent']} refused in its first turn ({terminal['reason']}); falling back once to "
+                  f"{fallback}, not to GPT", file=sys.stderr)
+            requested, refusal = launch.get("requested") or launch.get("agent"), terminal["reason"]
+            recovery["sessionId"] = None
+            sid, launch = await asyncio.to_thread(
+                _launch_gatherer, fallback, socket=socket, title="Boom research · " + str(run.get("title") or "program"),
+                log_path=prepared["logPath"], allocated=allocated, session_known=lambda: recovery.get("sessionId"),
+                no_chinese=no_chinese, attachment=prepared.get("attachment"), fallback=fallback, target=target)
+            launch.update(fallback=True, requested=requested, refusal=refusal)
+            recovery["investigator"] = investigator_of(launch)
+            await _notify(progress, investigator=recovery["investigator"])
+            if recovery["sessionId"] != sid:
+                recovery["sessionId"] = sid
+                await _notify(progress, sessionId=sid, phase="gathering")
+            code, terminal = await collect(sid)
         incomplete = (tools is not None and code in (0, oc_backend.EXIT_ATTENTION)
                       and (bool(terminal.get("reason")) or terminal.get("finish") == "length"))
         usage = await asyncio.to_thread(_quiet_call, prepared["logPath"], _collect_native_usage, sid)
@@ -1454,7 +1485,8 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
                                 nativeWaitExit=code)
         manifest_file = Path(prepared["manifestPath"])
         if not manifest_file.is_file() or not manifest_file.read_text(encoding="utf-8").strip():
-            raise ResearchError("Research gatherer stopped without a nonempty manifest file; no source approval was invented.")
+            raise ResearchError("Research gatherer stopped without a nonempty manifest file; no source approval was invented."
+                                + (f" Its turn ended: {terminal['reason']}" if terminal.get("reason") else ""))
         manifest = manifest_file.read_text(encoding="utf-8")
         await _notify(progress, phase="rendering", sessionId=sid, usage=usage,
                       investigator=recovery.get("investigator"))
