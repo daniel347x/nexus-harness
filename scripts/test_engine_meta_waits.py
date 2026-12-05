@@ -689,10 +689,10 @@ def test_reading_old_records_writes_nothing(tmp_path):
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
     assert [dict(r) for r in store.read("SELECT name, version FROM engine_schema WHERE name=?",
                                         (index.SCHEMA_NAME,))] == [{"name": "meta.index", "version": 3}]
-    row = dict(store.read("SELECT * FROM meta_programs WHERE handle=?", (P,))[0])
+    row = index.program(store, P)                   # the index row as stored (its columns, records JSON parsed)
     assert list(row) == ["handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                          "conductor_n", "launched_by", "read_at", "version", "updated_at", "records"]
-    assert {"waits", "milestones", "stop"} <= set(json.loads(row["records"]))
+    assert {"waits", "milestones", "stop"} <= set(row["records"])
 
 
 def test_wait_ended_by_a_wake_or_a_running_leg_never():
