@@ -573,7 +573,7 @@ class Supervisor:
     #   id=opc@Supervisor.login_expiry,
     #   slice_labels=opc-claude-restart,opc-claude-seats,
     #   kind=ast,
-    #   comment=Bind expiry or typed annual auth failure to the exact generation and revision. Retire that annual revision and retain a one-shot handoff; only an explicit zero-token synthetic turn with no model or tool activity carries proof for original-input re-delivery.,
+    #   comment=Bind expiry or typed annual auth failure to the exact generation and revision. Retire the revision and retain one handoff; only a scheduled action may gain zero-effect synthetic proof for original-input re-delivery. Claimed and handled actions stay fixed.,
     # ]
     def login_expiry(self, record, cursor, mids, native_basis=None, *, terminal=False, interrupted=False,
                      annual_proof=None):
@@ -614,11 +614,12 @@ class Supervisor:
             # One recovery row per generation. Further native frames can refresh the evidence
             # while that row is scheduled, but cannot rearm a cancelled or claimed action.
             recovery = self.schedule(record, incident, 'login_expiry', mids, self.clock(), basis)
-            if (recovery and typed_annual and annual_proof.get('unreached')
+            if (recovery and recovery['status'] == 'scheduled' and typed_annual and annual_proof.get('unreached')
                     and record.get('annual_turn_unreached') is True and len(mids) == 1):
                 receipt = self.store.get('receipts', sid, mids[0])
                 if (receipt and receipt.get('generation') == generation and receipt.get('kind') != 'steer'
                         and record.get('last_input_uuid') == mids[0] and receipt.get('acknowledged')
+                        and recovery['expiry']['last_input_uuid'] == mids[0]
                         and annual_proof.get('zero_result')):
                     recovery.update(original_replay=True, replay_source_uuid=mids[0],
                         submitted=receipt['submitted'], effects='proved not reached model; no tool effects',

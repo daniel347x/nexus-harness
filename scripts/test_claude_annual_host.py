@@ -686,11 +686,34 @@ def test_startup_keeps_a_legacy_revocation_after_its_recovery_is_forgotten(nativ
                     'execution_id': 'cc-old-session', 'recovery_id': 'login-expiry:1',
                     'reason': 'login_expiry', 'status': 'completed', 'expiry': {'binding': binding},
                     'generation': 1, 'source_message_uuids': [], 'due_at': 0}, 'login-expiry:1')
+        (lane.cwd / 'h.sock').unlink(missing_ok=True)  # teardown closed this fixture's server, not its socket path.
         async with running(lane) as (host, _):
             with host.store.batch():
                 host.store.db.execute('DELETE FROM recoveries WHERE sid=?', ('old-session',))
             assert accounts.known_login_expiry(binding, db=host.store.db) == accounts.ANNUAL_AUTH_FAILED
             assert annual.status('personal')['phase'] == 'revoked'
+    asyncio.run(scenario())
+
+
+def test_handled_recovery_is_not_rewritten_by_a_repeated_zero_effect_proof(native_lane):
+    lane = native_lane
+    grant(lane, 'personal')
+
+    async def scenario():
+        async with running(lane) as (host, client):
+            sid = str(uuid.uuid4())
+            await client.acall('launch', **request(sid, lane, role='Manager'))
+            failed = await ready(host, sid)
+            mid, _ = await send(client, failed, 'fault:synthetic')
+            await settled_result(host, failed, mid)
+            action, = host.store.records('recoveries', sid)
+            action.update(status='cancelled', original_replay=False, submitted='retained handled action')
+            host.store.put('recoveries', sid, action, action['recovery_id'])
+            host.supervisor.login_expiry(failed, failed['last_result_cursor'], [mid],
+                accounts.ANNUAL_AUTH_FAILED, terminal=True, annual_proof=failed['annual_auth_failure'])
+            after = host.store.get('recoveries', sid, action['recovery_id'])
+            assert after['status'] == 'cancelled' and after['original_replay'] is False
+            assert after['submitted'] == 'retained handled action'
     asyncio.run(scenario())
 
 @pytest.mark.parametrize('case', ['generic', 'transport', 'monthly', 'child', 'stale', 'quota'])
