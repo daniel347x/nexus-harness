@@ -95,19 +95,21 @@ async def read_pages() -> tuple[tuple[int, dict] | None, list[dict]]:
 
 
 def _pane_readers(notes: list[str]):
-    """The Manager App's session names and first-message label reader (read-only imports, as oc_doorbells does)."""
+    """The Manager App's display names, label reader, and typed manager_session stamps (read-only imports)."""
     try:
         sys.path.append(str(REPO / "transcription-pane"))
         from claude_launch import SessionNames
         from claude_reader import ClaudeReader
-        names = SessionNames().all()
+        store = SessionNames()
+        names = store.all()
+        session_numbers = store.manager_sessions()
     except Exception as e:  # noqa: BLE001
         notes.append(f"Manager App session names unreadable ({str(e)[:100]}): Claude numbers come from host labels only")
-        return {}, lambda path: None
+        return {}, lambda path: None, {}
 
     def read_label(path):
         return ClaudeReader([{"id": "host", "root": str(path.parent)}]).session_label("host", path)
-    return names, read_label
+    return names, read_label, session_numbers
 
 
 def claude_status(record: dict) -> tuple[str, bool | None]:
@@ -142,8 +144,11 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
         if records is None:   # the Managers only, any age (inventory by role), never every record
             host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
             records = asked_rows(observer_call(host), "role", ["Manager"])
-        names, read_label = _pane_readers(notes)
-        for eid, scope in oc_doorbells.manager_scopes(records, names, read_label).items():
+        pane = _pane_readers(notes)
+        names, read_label = pane[0], pane[1]
+        session_numbers = pane[2] if len(pane) > 2 else {}
+        for eid, scope in oc_doorbells.manager_scopes(records, names, read_label,
+                                                      session_numbers=session_numbers).items():
             r = scope["record"]
             convs[eid] = conversation(eid, "claude", scope, *claude_status(r),
                                       r.get("last_activity_at") or r.get("first_launched_at"))

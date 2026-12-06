@@ -166,6 +166,32 @@ def test_renamed_manager_number_uses_typed_stamp_never_transcript_prose():
     assert db.manager_scopes([bare], {M[3:]: "A renamed conversation"}, lambda _: "Manager-Session-226")[M]["numbers"] == set()
 
 
+def test_manager_scopes_read_typed_session_numbers_without_parsing_display_names(monkeypatch, capsys):
+    # App-launched Manager: host record has labels=None, typed number lives in SessionNames.manager_sessions().
+    app_row = record(labels=None)
+    actual = db.manager_scopes([app_row], {M[3:]: "Renamed display title"}, session_numbers={M[3:]: "0363"})
+    assert actual[M]["numbers"] == {"363"} and actual[M]["title"] == "Renamed display title"
+    # Sub-session letters normalize too; host labels.manager_session still wins over SessionNames.
+    sub_row = record(OTHER, labels=None)
+    stamped_row = record(labels={"manager_session": "364"})
+    both = db.manager_scopes([stamped_row, sub_row], {}, session_numbers={M[3:]: "363", OTHER[3:]: "363-A"})
+    assert both[M]["numbers"] == {"364"} and both[OTHER]["numbers"] == {"363-a"}
+    # A display name alone with no typed entry stays unknown (no title regex).
+    assert db.manager_scopes([app_row], {M[3:]: "Manager-Session-363"}, session_numbers={})[M]["numbers"] == set()
+    # End-to-end through db.main(): SessionNames().manager_sessions() wires into --session lookup.
+    host = Host([record(labels=None)])
+    monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(db, "oc_list", lambda path, **kw: [])
+    monkeypatch.setattr(db, "oc_get", lambda path, **kw: {})
+    import sys
+    sys.path.append(str(db.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-363"})
+    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "363"})
+    assert db.main(["--session", "363"], environ={}) == 0
+    assert M in capsys.readouterr().out
+
+
 def test_only_selected_live_host_tasks_count_and_unknown_input_is_visible():
     rows = [record(background_tasks={"t1": task("bash oc.sh seat wait ses_quick"),
                                      "mystery": {"task_type": "local_bash", "description": "opaque task"}}),

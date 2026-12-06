@@ -823,3 +823,36 @@ def test_antigravity_conductor_never_satisfies_manager_tests_or_gains_manager_ri
     assert oc_managers.steer_rule(s, None, "260", who=cond)["allowed"] is True
     sender, line = oc_managers.sender_identity(s, "260", "--session")
     assert sender is None and "never acts as a Manager" in line
+
+
+def test_app_launched_manager_without_host_label_resolves_via_typed_session_names(tmp_path, monkeypatch):
+    import sys
+    sys.path.append(str(oc_managers.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+    store = SessionNames(tmp_path / "session-names.json", tmp_path / "session-names.lock")
+    uid = "3f550099-d7c8-4117-bd31-bbfa42d54b45"
+    eid = "cc-" + uid
+    store.set(uid, "Custom display title", manager_session="363")
+    monkeypatch.setattr(oc_managers, "_pane_readers",
+                        lambda notes: (store.all(), lambda path: None, store.manager_sessions()))
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
+    host_row = {"execution_id": eid, "native_uuid": uid, "role": "Manager", "owner": "host", "state": "ready",
+                "labels": None, "first_launched_at": 100.0, "last_activity_at": 200.0}
+    convs, ok, notes = oc_managers.read_conversations(records=[host_row])
+    assert ok["claude"] is True and not notes
+    assert convs[eid]["numbers"] == ["363"]
+    docks = [{"name": "Manager-Session-363 #wfy-ns--local", "uuid": "c2ec67d2-fa1c-44dd-a02b-3a77c6515d30"}]
+    assembled = oc_managers.assemble(oc_common.newest_session_row(docks), [], convs, ok,
+                                     {"conversation": None, "backend": None, "manager": None, "numbers": []})
+    primary = oc_managers.current_target(assembled, primary=True)
+    assert primary["id"] == "363" and primary["conversation"]["id"] == eid
+    tid, conv_hit, why = oc_managers.resolve_target(assembled, eid)
+    assert (tid, conv_hit["id"], why) == ("363", eid, "")
+    assert f"Current Manager: Manager-Session-363 · Dock c2ec67d2 · {eid} (Claude Code) · idle" in oc_managers.render(assembled)
+    # Without the typed manager_session field, a Manager-Session-363 display title alone stays unnumbered.
+    store.set_manager_session(uid, None)
+    store.set(uid, "Manager-Session-363")
+    convs_unstamped, _, _ = oc_managers.read_conversations(records=[host_row])
+    assert convs_unstamped[eid]["numbers"] == []

@@ -483,6 +483,29 @@ def test_launch_refuses_a_non_canonical_uuid_without_calling_the_host(fake_host,
     assert "exact canonical UUID" in capsys.readouterr().err
 
 
+def test_launch_stamps_typed_manager_session_label_and_merges_with_drift(fake_host, tmp_path, monkeypatch, capsys):
+    client = fake_host({"launch": {"execution_id": "cc-" + CANONICAL, "generation": 1}})
+    assert launcher.main(["launch", "--model", "claude-opus-5-5", "--effort", "xhigh",
+                          "--uuid", CANONICAL, "--manager-session", "0364"]) == 0
+    assert client.calls[0][1]["labels"] == {"manager_session": "364"}
+    assert launcher.main(["launch", "--model", "claude-opus-5-5", "--effort", "xhigh",
+                          "--uuid", CANONICAL, "--manager-session", "364-A"]) == 0
+    assert client.calls[1][1]["labels"] == {"manager_session": "364-a"}
+    # Combines with drift_labels when doctrine drift also occurs.
+    fake = tmp_path / "manager.md"
+    fake.write_text("---\nname: fake\n---\n# BODY\nNo anchor.\n", encoding="utf-8")
+    monkeypatch.setattr(manager, "MANAGER_PATH", fake)
+    assert launcher.main(["launch", "--model", "claude-opus-5-5", "--effort", "xhigh",
+                          "--uuid", CANONICAL, "--manager-session", "365"]) == 0
+    merged = client.calls[2][1]["labels"]
+    assert merged["manager_session"] == "365" and "prompt_drift" in merged
+    # Bad --manager-session refuses before calling host.
+    before = len(client.calls)
+    assert launcher.main(["launch", "--model", "claude-opus-5-5", "--effort", "xhigh",
+                          "--manager-session", "not-a-number"]) == 1
+    assert len(client.calls) == before and "--manager-session" in capsys.readouterr().err
+
+
 def test_host_transport_failure_is_reported_with_exit_1(monkeypatch, capsys, tmp_path):
     class Unreachable:
         """Call-only, like the pane adapter: the shared required_call preserves its own transport policy."""

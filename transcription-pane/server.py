@@ -2967,7 +2967,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_launch_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, model, thinking), POST one named launch with a browser-allocated UUID through the operator launcher, POST a sidebar rename into the same display-only name store, GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
+    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, typed managerSession number, model, thinking from host labels and SessionNames stamps), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
     def _claude_launch_route(self, path, query):
         if path == '/api/claude/first-messages':
@@ -3000,7 +3000,10 @@ class Handler(BaseHTTPRequestHandler):
                     lbls = rec.get('labels') if isinstance(rec, dict) and isinstance(rec.get('labels'), dict) else {}
                     if lbls.get('manager_session'):
                         stamped.append(lbls['manager_session'])
-            return self._json(200, envelope(name=claude_launch.next_session_name(stamped=stamped),
+            stamped.extend(names.manager_sessions().values())
+            next_num = claude_launch.next_session_number(stamped=stamped)
+            return self._json(200, envelope(name=f'Manager-Session-{next_num}',
+                managerSession=str(next_num),
                 model=claude_launch.DEFAULT_MODEL, effort=claude_launch.DEFAULT_EFFORT,
                 models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max']))
         if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -3023,13 +3026,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, 'schema', 'a canonical session UUID and a printable name of at most '
                                   f'{claude_launch.NAME_LIMIT} characters are required') from error
             return self._json(200, envelope(uuid=args['uuid'], name=name))
+        required = {'schemaVersion', 'backend', 'nativeUuid', 'name', 'model', 'effort'}
+        allowed = required | {'managerSession'}
         if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
                 or args.get('backend') != 'claude'
-                or set(args) != {'schemaVersion', 'backend', 'nativeUuid', 'name', 'model', 'effort'}
-                or any(not isinstance(args[k], str) or not args[k] or len(args[k]) > 256 for k in ('nativeUuid', 'name', 'model', 'effort'))):
-            raise ReaderError(400, 'schema', 'New Manager needs exactly schemaVersion, backend, nativeUuid, name, model, effort')
+                or not required <= set(args) or not set(args) <= allowed
+                or any(not isinstance(args[k], str) or not args[k] or len(args[k]) > 256 for k in ('nativeUuid', 'name', 'model', 'effort'))
+                or ('managerSession' in args and args['managerSession'] is not None
+                    and (not isinstance(args['managerSession'], str) or len(args['managerSession']) > 32))):
+            raise ReaderError(400, 'schema', 'New Manager needs schemaVersion, backend, nativeUuid, name, model, effort (and optional managerSession)')
         result = claude_launch.launch_manager(native_uuid=args['nativeUuid'], name=args['name'], model=args['model'],
-            effort=args['effort'], names=names, client=getattr(self.server, 'claude_launch_client', None) or claude_launch.PaneLaunchClient(),
+            effort=args['effort'], manager_session=args.get('managerSession'), names=names,
+            client=getattr(self.server, 'claude_launch_client', None) or claude_launch.PaneLaunchClient(),
             start_host=getattr(self.server, 'claude_host_starter', claude_launch.start_host_process),
             run_launch=getattr(self.server, 'claude_run_launch', None))
         return self._json(200, envelope(**result))

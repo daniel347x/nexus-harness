@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import uuid as uuid_module
 
@@ -39,6 +40,21 @@ MANAGER_CWD = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
 
 MANAGER_ROLE = "Manager"
 """The only host role this launcher launches or resumes: the native Manager seat."""
+
+_MANAGER_SESSION_RE = re.compile(r"0*(\d{1,6})(-[a-z])?", re.I)
+
+
+def valid_manager_session(value: str | None) -> str | None:
+    """Normalized typed Manager-Session number ('363' or '363-a'), or None when absent."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    match = _MANAGER_SESSION_RE.fullmatch(text)
+    if not match:
+        raise ValueError(f"--manager-session must be NNN or NNN-x (e.g. 363 or 363-a): {value!r}")
+    return str(int(match[1])) + (match[2] or "").lower()
 
 
 def exact_uuid(value: str) -> str:
@@ -79,6 +95,15 @@ def drift_labels(prompt: dict) -> dict | None:
     labels at all, as before) when nothing drifted."""
     drifted = prompt.get("drifted") or []
     return {"prompt_drift": ", ".join(drifted)[:2000]} if drifted else None
+
+
+def launch_labels(prompt: dict, manager_session: str | None = None) -> dict | None:
+    """Immutable launch labels for a native Manager: prompt drift (when any) plus typed manager_session."""
+    labels = dict(drift_labels(prompt) or {})
+    stamped = valid_manager_session(manager_session)
+    if stamped is not None:
+        labels["manager_session"] = stamped
+    return labels or None
 
 
 def build_launch_params(prompt_text: str, *, native_uuid: str, cwd: str, model: str, effort: str,
@@ -179,7 +204,7 @@ def run_launch(client, args: argparse.Namespace) -> dict:
         prompt["text"], native_uuid=native_uuid, cwd=args.cwd or MANAGER_CWD, model=args.model,
         effort=args.effort, agent=args.agent, program=args.program,
         socket_handle=args.socket_handle, parent=args.parent, workflowy_url=args.workflowy_url,
-        labels=drift_labels(prompt)))
+        labels=launch_labels(prompt, getattr(args, "manager_session", None))))
     return {"status": "launch_requested", "sent": False, **_prompt_facts(prompt),
             "latest_prompt_path": latest, "record": record}
 
@@ -232,6 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--parent", default=None, help="optional provenance: the parent seat")
     launch.add_argument("--workflowy-url", default=None,
                         help="operator Workflowy MCP endpoint override")
+    launch.add_argument("--manager-session", default=None,
+                        help="optional typed Manager-Session number (e.g. 363 or 363-a) stamped into host labels")
 
     resume = commands.add_parser(
         "resume", help="resume the host-owned UUID with its exact stored prompt/config/choices")

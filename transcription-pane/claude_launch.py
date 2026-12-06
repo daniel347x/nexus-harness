@@ -51,6 +51,10 @@ HOST_TRANSITION_PAUSE_SECONDS = 5.0
 _launch_lock = threading.Lock()
 
 
+_MANAGER_SESSION_RE = re.compile(r'0*(\d{1,6})(-[a-z])?', re.I)
+_KEEP = object()
+
+
 def valid_name(value):
     """A bounded, printable display name, or None."""
     if not isinstance(value, str):
@@ -61,27 +65,35 @@ def valid_name(value):
     return name
 
 
+def valid_manager_session(value):
+    """Normalized typed Manager-Session number ('363' or '363-a'), or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    match = _MANAGER_SESSION_RE.fullmatch(str(value).strip())
+    return str(int(match[1])) + (match[2] or '').lower() if match else None
+
+
 # @beacon[
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Display-only names in the Library with a WSL flock: set/forget read strictly, propagate failed damaged-byte preservation and publish atomically with read-back; display reads stay mtime-cached. Names never grant identity or Send authority.,
+#   comment=Display-only names and optional typed manager_session numbers in the Library with a WSL flock: set/set_manager_session/forget read strictly, propagate failed damaged-byte preservation and publish atomically with read-back; display and typed-number reads stay mtime-cached. Display names never grant identity or Send authority; renames preserve any existing typed manager_session stamp.,
 # ]
 class SessionNames:
-    """Durable Library display names; locked mutations propagate failed preservation before publication."""
+    """Durable Library display names and typed manager_session stamps; locked mutations propagate preservation errors."""
 
     def __init__(self, path=None, lock_path=None):
         settings = oc_history_settings.load() if path is None or lock_path is None else None
         self.path = Path(path if path is not None else settings.mark_path('names'))
         self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock('names'))
         self.lock = threading.Lock()
-        self._cache, self._stamp = {}, None
+        self._cache, self._numbers, self._stamp = {}, {}, None
 
     def _read(self):
         try:
             stat = self.path.stat()
         except OSError:
-            self._cache, self._stamp = {}, None
+            self._cache, self._numbers, self._stamp = {}, {}, None
             return self._cache
         stamp = (stat.st_mtime_ns, stat.st_size)
         if stamp != self._stamp:
@@ -90,8 +102,11 @@ class SessionNames:
                 names = data.get('names') if isinstance(data, dict) else None
                 self._cache = {k: v['name'] for k, v in (names or {}).items()
                                if isinstance(v, dict) and valid_name(v.get('name'))}
+                self._numbers = {k: num for k, v in (names or {}).items()
+                                 if isinstance(v, dict)
+                                 and (num := valid_manager_session(v.get('manager_session')))}
             except (OSError, ValueError, AttributeError):
-                self._cache = {}
+                self._cache, self._numbers = {}, {}
             self._stamp = stamp
         return self._cache
 
@@ -103,20 +118,52 @@ class SessionNames:
         with self.lock:
             return dict(self._read())
 
-    def set(self, native_uuid, name):
-        """Name a session (New Manager launch or a sidebar rename)."""
+    def manager_session(self, native_uuid):
+        """Typed manager_session number stored for native_uuid, or None (never parsed from display name)."""
+        with self.lock:
+            self._read()
+            return self._numbers.get(native_uuid)
+
+    def manager_sessions(self):
+        """{native_uuid: manager_session} from the typed manager_session field only (never parsed from names)."""
+        with self.lock:
+            self._read()
+            return dict(self._numbers)
+
+    def set(self, native_uuid, name, *, manager_session=_KEEP):
+        """Name a session (New Manager launch or a sidebar rename); preserves any existing typed manager_session."""
         name = valid_name(name)
         if name is None or str(uuid_module.UUID(native_uuid)) != native_uuid:
             raise ValueError('a canonical native UUID and a printable name of at most 80 characters are required')
-        return self._write(native_uuid, name)
+        stamped = _KEEP
+        if manager_session is not _KEEP:
+            if manager_session is None:
+                stamped = None
+            else:
+                stamped = valid_manager_session(manager_session)
+                if stamped is None:
+                    raise ValueError('manager_session must be a Manager-Session number (e.g. 363 or 363-a)')
+        return self._write(native_uuid, name, stamped)
 
-    def forget(self, native_uuid):
-        """Drop a session's chosen name: the sidebar falls back to its automatic name."""
+    def set_manager_session(self, native_uuid, manager_session):
+        """Stamp (or clear with None) the typed manager_session number for native_uuid without altering its name."""
         if str(uuid_module.UUID(native_uuid)) != native_uuid:
             raise ValueError('a canonical native UUID is required')
-        self._write(native_uuid, None)
+        if manager_session is None:
+            stamped = None
+        else:
+            stamped = valid_manager_session(manager_session)
+            if stamped is None:
+                raise ValueError('manager_session must be a Manager-Session number (e.g. 363 or 363-a)')
+        return self._write(native_uuid, _KEEP, stamped)
 
-    def _write(self, native_uuid, name):
+    def forget(self, native_uuid):
+        """Drop a session's chosen display name; preserves any typed manager_session stamp."""
+        if str(uuid_module.UUID(native_uuid)) != native_uuid:
+            raise ValueError('a canonical native UUID is required')
+        self._write(native_uuid, None, _KEEP)
+
+    def _write(self, native_uuid, name, manager_session=_KEEP):
         with self.lock, mark_files.locked(self.lock_path):
             state, data, error = mark_files.read_document(self.path)
             if state == 'unreadable':
@@ -124,16 +171,25 @@ class SessionNames:
             if state == 'unparseable':
                 mark_files.preserve_unreadable(self.path)
             names = data.get('names') if isinstance(data, dict) and isinstance(data.get('names'), dict) else {}
-            if name is None:
+            existing = names.get(native_uuid) if isinstance(names.get(native_uuid), dict) else {}
+            kept_name = valid_name(existing.get('name')) if name is _KEEP else name
+            kept_session = (valid_manager_session(existing.get('manager_session'))
+                            if manager_session is _KEEP else manager_session)
+            if kept_name is None and kept_session is None:
                 names.pop(native_uuid, None)
             else:
-                names[native_uuid] = {'name': name, 'named_at': time.time()}
+                entry = {'named_at': existing.get('named_at') or time.time() if name is _KEEP else time.time()}
+                if kept_name is not None:
+                    entry['name'] = kept_name
+                if kept_session is not None:
+                    entry['manager_session'] = kept_session
+                names[native_uuid] = entry
             while len(names) > NAMES_LIMIT:
                 names.pop(min(names, key=lambda k: names[k].get('named_at') or 0))
             body = json.dumps({'schemaVersion': 1, 'names': names}, ensure_ascii=False, indent=1).encode('utf-8')
             mark_files.publish(self.path, body)
             self._stamp = None
-            return name
+            return kept_session if name is _KEEP else kept_name
 
 
 FIRST_MESSAGE_LIMIT = 16 * 1024
@@ -220,13 +276,8 @@ def apply_names(rows, names):
     return rows
 
 
-def next_session_name(names=(), labels=(), config_path=OC_CONFIG, *, stamped=()):
-    """Default name: one above the highest stamped Manager-Session number.
-
-    Sources: the Manager scripts' ``.oc_config.json`` ``manager_session`` stamp and any typed numeric
-    ``manager_session`` launch labels supplied in ``stamped``. Free-text session names and transcript
-    labels are never regex-parsed. Dan can edit the default name.
-    """
+def next_session_number(config_path=OC_CONFIG, *, stamped=()):
+    """Next numeric Manager-Session integer: one above the highest typed stamp, or 1."""
     numbers = []
     try:
         stamp = json.loads(Path(config_path).read_text(encoding='utf-8')).get('manager_session')
@@ -238,7 +289,17 @@ def next_session_name(names=(), labels=(), config_path=OC_CONFIG, *, stamped=())
         text = str(value).strip() if value is not None else ''
         if re.fullmatch(r'[0-9]{1,6}', text):
             numbers.append(int(text))
-    return f'Manager-Session-{max(numbers) + 1}' if numbers else 'Manager-Session-1'
+    return max(numbers) + 1 if numbers else 1
+
+
+def next_session_name(names=(), labels=(), config_path=OC_CONFIG, *, stamped=()):
+    """Default name: one above the highest stamped Manager-Session number.
+
+    Sources: the Manager scripts' ``.oc_config.json`` ``manager_session`` stamp and any typed numeric
+    ``manager_session`` launch labels supplied in ``stamped``. Free-text session names and transcript
+    labels are never regex-parsed. Dan can edit the default name.
+    """
+    return f'Manager-Session-{next_session_number(config_path, stamped=stamped)}'
 
 
 def _launcher():
@@ -309,17 +370,19 @@ def _reach_host(client, start_host, clock, sleep):
 #   id=opc-pane@launch_manager,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=New Manager: names the browser-allocated UUID, then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then the operator launcher's exact run_launch (compose, publish, one host launch with role Manager). A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
+#   comment=New Manager: names the browser-allocated UUID (recording any typed manager_session in SessionNames and host launch labels), then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then the operator launcher's exact run_launch (compose, publish, one host launch with role Manager). A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
-                   clock=time.monotonic, sleep=time.sleep):
+                   manager_session=None, clock=time.monotonic, sleep=time.sleep):
     """One fresh named Manager launch through the host's own launch path; nothing is sent.
 
     ``client.call(method, **params)`` reaches the host (``health``/``launch``/``state``);
     ``client.host_owned()`` and ``client.wait_host()``, when present, say a host is coming and
     wait a lap for it; ``start_host()`` starts a stopped host nobody owns (its own lock refuses
-    a second host); ``run_launch`` defaults to ``claude_manager_headless.run_launch``. Returns
-    a small JSON-safe summary.
+    a second host); ``run_launch`` defaults to ``claude_manager_headless.run_launch``;
+    ``manager_session`` is the optional typed number (e.g. ``'364'`` or ``'364-a'``) stamped into
+    both ``SessionNames`` and the host's immutable ``labels.manager_session``. Returns a small
+    JSON-safe summary.
     """
     if not isinstance(native_uuid, str) or not native_uuid:
         raise ReaderError(400, 'schema', 'a canonical native UUID is required')
@@ -332,6 +395,11 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
     clean = valid_name(name)
     if clean is None:
         raise ReaderError(400, 'schema', 'the name must be printable text of at most 80 characters')
+    stamped_session = None
+    if manager_session is not None and str(manager_session).strip():
+        stamped_session = valid_manager_session(manager_session)
+        if stamped_session is None:
+            raise ReaderError(400, 'schema', 'managerSession must be a Manager-Session number (e.g. 364 or 364-a)')
     model, effort = _validated_choices(model, effort)
     joined, host_started = False, False
     while True:
@@ -341,12 +409,16 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
             raise ReaderError(409, 'busy', 'a New Manager launch is already in progress; wait for it to appear')
         try:
             if not joined:
-                names.set(native_uuid, clean)  # the row shows its name from its very first appearance
+                if stamped_session is not None:
+                    names.set(native_uuid, clean, manager_session=stamped_session)
+                else:
+                    names.set(native_uuid, clean)  # the row shows its name from its very first appearance
             reached = _reach_host(client, start_host, clock, sleep)
             result = None
             if reached is not None:
                 host_started = host_started or reached
-                result = _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep)
+                result = _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep,
+                                         manager_session=stamped_session)
             if result is not None:
                 return result
         finally:
@@ -360,15 +432,17 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
 #   id=opc-pane@_request_launch,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=One staged Manager UUID through the existing operator launcher; joins only confirmed no-effect connect/transition refusals, reads a registered UUID instead of relaunching, and leaves possible-write losses query-only.,
+#   comment=One staged Manager UUID through the existing operator launcher (passing any typed manager_session for host launch labels); joins only confirmed no-effect connect/transition refusals, reads a registered UUID instead of relaunching, and leaves possible-write losses query-only.,
 # ]
-def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep):
+def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep,
+                    manager_session=None):
     """One launch request and its summary, or None when it certainly never launched: rejoin."""
     from claude_headless.client import HostNotSent
     launcher = None if run_launch is not None else _launcher()
     runner = run_launch or launcher.run_launch
     args = argparse.Namespace(uuid=native_uuid, cwd=None, model=model, effort=effort, agent=None,
-                              program=None, socket_handle=None, parent=None, workflowy_url=None, strict=False)
+                              program=None, socket_handle=None, parent=None, workflowy_url=None,
+                              manager_session=manager_session, strict=False)
     already = False
     try:
         result = runner(client, args)
@@ -395,10 +469,13 @@ def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_
                           'starting and is selected automatically when it appears') from error
     if not isinstance(record, dict) or record.get('native_uuid') != native_uuid or record.get('role') != 'Manager':
         raise ReaderError(502, 'reply-mismatch', 'the host answered a different session; re-read the session list')
-    return {'executionId': 'cc-' + native_uuid, 'uuid': native_uuid, 'name': clean,
-            'generation': record.get('generation'), 'state': record.get('state'),
-            'model': model, 'effort': effort, 'hostStarted': host_started, 'alreadyLaunched': already,
-            'warnings': [str(w)[:400] for w in (warnings or [])][:20], 'sent': False}
+    summary = {'executionId': 'cc-' + native_uuid, 'uuid': native_uuid, 'name': clean,
+               'generation': record.get('generation'), 'state': record.get('state'),
+               'model': model, 'effort': effort, 'hostStarted': host_started, 'alreadyLaunched': already,
+               'warnings': [str(w)[:400] for w in (warnings or [])][:20], 'sent': False}
+    if manager_session is not None:
+        summary['managerSession'] = manager_session
+    return summary
 
 
 # @beacon[

@@ -27,7 +27,7 @@ from claude_launch import DEFAULT_FIRST_MESSAGES, FirstMessages, SessionNames, l
 from claude_reader import ClaudeReader, ReaderError
 from claude_live import ClaudeFacade
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-from claude_manager_headless import MANAGER_CWD, build_launch_params
+from claude_manager_headless import MANAGER_CWD, build_launch_params, launch_labels
 from test_claude_host_gap import ScratchHost
 
 NEW = '12345678-1234-4234-8234-123456789abc'
@@ -66,10 +66,13 @@ class FakeHost:
 def fake_run_launch(names, seen):
     """The launcher's exact launch request (role Manager, resume false, default CWD), no prompt I/O."""
     def run(client, args):
-        seen.append({'name_at_launch': names.get(args.uuid), 'args': vars(args)})
+        seen.append({'name_at_launch': names.get(args.uuid),
+                     'manager_session_at_launch': names.manager_session(args.uuid),
+                     'args': vars(args)})
+        labels = launch_labels({'drifted': []}, getattr(args, 'manager_session', None))
         record = client.call('launch', **build_launch_params(
             'COMPOSED MANAGER PROMPT', native_uuid=args.uuid, cwd=args.cwd or MANAGER_CWD,
-            model=args.model, effort=args.effort))
+            model=args.model, effort=args.effort, labels=labels))
         return {'status': 'launch_requested', 'sent': False, 'warnings': [], 'record': record}
     return run
 
@@ -271,6 +274,28 @@ class NamesAndDefaults(unittest.TestCase):
                 names.set(OLD, bad)
         with self.assertRaises(ValueError):
             names.set('not-a-uuid', 'Manager-Session-9')
+
+    def test_typed_manager_session_is_stored_preserved_across_renames_and_never_parsed_from_names(self):
+        names = SessionNames(self.path)
+        names.set(OLD, 'Manager-Session-999')  # display name only, no typed stamp
+        self.assertIsNone(names.manager_session(OLD))
+        self.assertEqual(names.manager_sessions(), {})
+        names.set(NEW, 'Manager-Session-364', manager_session='0364')
+        self.assertEqual(names.manager_session(NEW), '364')
+        self.assertEqual(SessionNames(self.path).manager_sessions(), {NEW: '364'})
+        # Sidebar rename preserves the typed manager_session stamp.
+        names.set(NEW, 'Custom topic title')
+        self.assertEqual((names.get(NEW), names.manager_session(NEW)), ('Custom topic title', '364'))
+        # Forgetting the display name preserves the typed manager_session stamp.
+        names.forget(NEW)
+        self.assertIsNone(names.get(NEW))
+        self.assertEqual(SessionNames(self.path).manager_session(NEW), '364')
+        # Direct set_manager_session updates or clears without disturbing an existing display name.
+        names.set(OLD, 'Keep me')
+        self.assertEqual(names.set_manager_session(OLD, '364-A'), '364-a')
+        self.assertEqual((names.get(OLD), names.manager_session(OLD)), ('Keep me', '364-a'))
+        self.assertIsNone(names.set_manager_session(OLD, None))
+        self.assertEqual((names.get(OLD), names.manager_session(OLD)), ('Keep me', None))
 
     def test_next_name_is_one_above_the_highest_known_session(self):
         config = Path(self.temp.name) / '.oc_config.json'
@@ -659,6 +684,25 @@ class LaunchRoutes(unittest.TestCase):
         state = self.reader._call('state', execution_id='cc-' + NEW)
         self.assertEqual(self.reader._label(state), 'Manager-Session-183')
         self.assertEqual(self.reader._inventory_record(state)['sessionLabel'], 'Manager-Session-183')
+
+    def test_launch_route_stamps_typed_manager_session_in_host_labels_and_session_names(self):
+        self.names.set(OLD, 'Prior Manager', manager_session='363')
+        status, defaults = self.request('/api/claude/launch-defaults')
+        self.assertEqual(status, 200, defaults)
+        self.assertEqual((defaults['name'], defaults['managerSession']), ('Manager-Session-364', '364'))
+        status, body = self.request('/api/claude/launch-manager', 'POST',
+                                    self.body(name='Manager-Session-364', managerSession='364'))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['managerSession'], '364')
+        launch_params = next(args for method, args in self.host.calls if method == 'launch')
+        self.assertEqual(launch_params['labels'], {'manager_session': '364'})
+        self.assertEqual(self.names.manager_session(NEW), '364')
+        self.assertEqual(self.seen[-1]['manager_session_at_launch'], '364')
+        # Sidebar rename through /api/claude/rename preserves the typed stamp.
+        status, _ = self.request('/api/claude/rename', 'POST',
+                                 {'schemaVersion': 1, 'backend': 'claude', 'uuid': NEW, 'name': 'Renamed 364'})
+        self.assertEqual(status, 200)
+        self.assertEqual((self.names.get(NEW), self.names.manager_session(NEW)), ('Renamed 364', '364'))
 
     def test_the_route_accepts_no_paths_prompts_or_extra_fields(self):
         for body in (self.body(cwd='/tmp'), self.body(system_prompt='x'), self.body(schemaVersion=2),

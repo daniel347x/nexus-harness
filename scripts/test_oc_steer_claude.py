@@ -821,6 +821,53 @@ def test_a_manager_mid_turn_is_steered_at_its_next_tool_step_and_a_dry_run_sends
     assert oc_steer.claude_gate(steer_env.host.records[ids["260-a"]])[0] == "refuse"   # only the --manager path
 
 
+def test_app_launched_manager_with_typed_session_names_is_reachable_by_primary_and_cc_id(steer_env, tmp_path, monkeypatch):
+    """P19: a running App-launched Manager (labels=None on host) with typed SessionNames.manager_session
+    resolves through real oc_managers.read_conversations -> oc_doorbells.manager_scopes and accepts steers
+    addressed via both --manager primary and --manager cc-…."""
+    import sys
+    sys.path.append(str(oc_managers.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+    uid = "3f550099-d7c8-4117-bd31-bbfa42d54b45"
+    eid = "cc-" + uid
+    store = SessionNames(tmp_path / "session-names.json", tmp_path / "session-names.lock")
+    store.set(uid, "Manager-Session-363", manager_session="363")
+    steer_env.host.records[eid] = {
+        "execution_id": eid, "native_uuid": uid, "role": "Manager", "owner": "host", "state": "ready",
+        "labels": None, "first_launched_at": 100.0, "last_activity_at": 200.0, "native_session_state": "idle",
+        "primary_turn_open": False, "generation": 1,
+    }
+    monkeypatch.setattr(oc_managers, "_pane_readers",
+                        lambda notes: (store.all(), lambda path: None, store.manager_sessions()))
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
+    monkeypatch.setattr(oc_managers, "read_inbox_agent", lambda: {"status": "stopped", "session": None, "reason": "none"})
+    monkeypatch.setattr(oc_managers, "adopt_primary", lambda *a, **k: None)
+    monkeypatch.setattr(oc_managers, "elect_watch", lambda *a, **k: None)
+    monkeypatch.setattr(oc_managers, "read_standing", lambda *a, **k: {"roles": {}, "keeper": None})
+    monkeypatch.setattr(oc_managers, "read_allocator", lambda *a, **k: {"status": "stopped"})
+
+    async def pages():
+        return (363, {"uuid": "c2ec67d2-fa1c-44dd-a02b-3a77c6515d30"}), []
+    monkeypatch.setattr(oc_managers, "read_pages", pages)
+    real_read_convs = oc_managers.read_conversations
+    monkeypatch.setattr(oc_managers, "read_conversations", lambda: real_read_convs(records=[steer_env.host.records[eid]]))
+    conductor_who = {"conversation": "cc-cond0001-0000-4000-8000-000000000001", "backend": "claude",
+                     "manager": False, "kind": "conductor", "program": PROG, "conductor_n": 3,
+                     "label": f"Conductor -003 of {PROG}", "reply": f'oc.sh steer "{PROG}"', "numbers": []}
+    for var in ("AGY_CONTEXT_EXECUTION_ID", "CC_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(oc_steer, "identify", lambda: conductor_who)
+    monkeypatch.setattr(oc_managers, "caller_identity", lambda *a, **k: conductor_who)
+    code_p, out_p = steer(steer_env, program=None, manager="primary", session=None, rules=False, asks=True)
+    assert code_p == 0 and "acknowledged" in out_p, out_p
+    steer_env.host.records[eid]["pending_message_uuids"] = []
+    code_id, out_id = steer(steer_env, program=None, manager=eid, session=None, rules=False, asks=True)
+    assert code_id == 0 and "acknowledged" in out_id, out_id
+    assert len(steer_env.host.sent) == 2
+
+
 @pytest.mark.parametrize("ends_while_waiting", [False, True])
 def test_expiry_notice_does_not_reopen_an_ended_manager(steer_env, monkeypatch, ends_while_waiting):
     ids = managers(steer_env, monkeypatch)

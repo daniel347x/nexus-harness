@@ -171,7 +171,28 @@ def related_claude(call, records, bells, registry=(), now=None):
     return related_records(call, records, ids=[labels(r).get("launched_by") for r in records if conductor(r)])
 
 
-def manager_scopes(records, names, read_label=lambda path: None):
+# @beacon[
+#   id=oc-doorbells@manager_number,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=One typed Manager-Session number reader for a Claude Manager record: immutable host labels.manager_session, else record.manager_session, else the Manager App SessionNames typed manager_session field for native_uuid; never parses display titles or transcript prose.,
+# ]
+def manager_number(record, session_numbers=None):
+    """Normalized typed Manager-Session number ('363' or '363-a') for one Claude Manager record, or None."""
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    eid = str(record.get("execution_id") or "")
+    native_uuid = record.get("native_uuid") or (eid[3:] if eid.startswith("cc-") else "")
+    mapped = session_numbers.get(native_uuid) if isinstance(session_numbers, dict) and native_uuid else None
+    return number(labels.get("manager_session")) or number(record.get("manager_session")) or number(mapped)
+
+
+# @beacon[
+#   id=oc-doorbells@manager_scopes,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Claude Manager scopes keyed by execution_id: host role Manager is authority; the Manager-Session number comes solely from manager_number (host labels.manager_session, record.manager_session, or typed SessionNames.manager_sessions()[native_uuid]), never from display titles or transcript prose.,
+# ]
+def manager_scopes(records, names, read_label=lambda path: None, *, session_numbers=None):
     scopes = {}
     for r in records:
         if r.get("role") != "Manager":   # not a second Manager rule: the host's role is a Claude session's authority
@@ -179,7 +200,7 @@ def manager_scopes(records, names, read_label=lambda path: None):
         eid = r["execution_id"]
         labels = r.get("labels") or {}
         title = names.get(r.get("native_uuid") or eid[3:]) or labels.get("title") or ""
-        stamped = number(labels.get("manager_session")) or number(r.get("manager_session"))
+        stamped = manager_number(r, session_numbers)
         nums = {stamped} - {None}
         scopes[eid] = {"backend": "claude", "record": r, "title": title, "numbers": nums}
     return scopes
@@ -931,14 +952,16 @@ def main(argv=None, *, environ=None):
         except Exception as e:  # noqa: BLE001 — an unavailable backend is not an empty inventory
             opencode, opencode_ok = [], False
             notes.append("OpenCode sessions UNKNOWN: " + (plain(e) or type(e).__name__))
-        # Reuse the pane's name and bounded first-human-message token readers, never the shared current stamp.
+        # Reuse the pane's display names and typed manager_session numbers (never the shared current config stamp).
         sys.path.append(str(REPO / "transcription-pane"))
         from claude_launch import SessionNames
         from claude_reader import ClaudeReader
         def read_label(path):
             reader = ClaudeReader([{"id": "host", "root": str(path.parent)}])
             return reader.session_label("host", path)
-        scopes = manager_scopes(records, SessionNames().all(), read_label)
+        session_names = SessionNames()
+        scopes = manager_scopes(records, session_names.all(), read_label,
+                                session_numbers=session_names.manager_sessions())
         oc_scopes = opencode_managers(opencode)
         if not opencode_ok and (
                 (args.manager and str(args.manager).strip().startswith("ses_"))
