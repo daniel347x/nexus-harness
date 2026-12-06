@@ -6427,7 +6427,7 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.return_loop_enabled,
     #   slice_labels=opc-basic,opc-engine,
     #   kind=ast,
-    #   comment=U2 §6.3 adoption boundary (ruled 53GJN0): true only when the Switchboard has the program live in stage 2 (the switch field of oc.sh switchboard return-status --json, through oc_switchboard.run_verb) AND the program's own policy says return_loop: adopted (read through _context, where the conductor_fork dial lives). The switch alone never adopts; a missing or unreadable field, an unknown switch or a failed read is simply not adopted, with no refusal or warning. One answer per runtime and program, so the plan's then check and the wait's arming agree.,
+    #   comment=U2 §6.3 adoption boundary (ruled 53GJN0) for U1's step: reads the Switchboard's switch for the program (the switch field of oc.sh switchboard return-status --json, through oc_switchboard.run_verb) and, only when it is live in stage 2, the program's own policy (through _context, where the conductor_fork dial lives), then decides with the one shared rule conductor_return_rules.return_loop_adopted (the fork lane decides with the same function). The switch alone never adopts; a missing or unreadable field, an unknown switch or a failed read is simply not adopted, with no refusal or warning. One answer per runtime and program, so the plan's then check and the wait's arming agree.,
     # ]
     async def return_loop_enabled(self, program):
         """U2 §6.3 boundary: whether this program's return ownership is adopted.
@@ -6435,8 +6435,10 @@ class BookkeepingRuntime:
         Adoption is the program's own DECISION, written as its policy field ``return_loop: adopted``; the
         existing stage-2 switch (``oc.sh switchboard on --program P``) must also have it live. The switch is
         read first (a local verb child), so a program not in stage 2 costs no policy read; anything missing,
-        unreadable or unknown reads as not adopted. Installing this code adopts no program.
+        unreadable or unknown reads as not adopted. The decision itself is the one shared rule,
+        ``conductor_return_rules.return_loop_adopted``. Installing this code adopts no program.
         """
+        import conductor_return_rules
         import oc_switchboard
         cache = self.__dict__.setdefault("_return_loop", {})
         if str(program) in cache:
@@ -6446,10 +6448,9 @@ class BookkeepingRuntime:
             code, out = await asyncio.to_thread(oc_switchboard.run_verb,
                                                 ["return-status", "--program", str(program), "--json"])
             switch = json.loads(out).get("switch") if code == 0 else None
-            if isinstance(switch, dict) and switch.get("stage") == 2 and switch.get("live") is True:
+            if conductor_return_rules.return_loop_live(switch):
                 policy = (await _context(program, self)).get("policy")
-                value = policy.get("return_loop") if isinstance(policy, dict) else None
-                adopted = isinstance(value, str) and value.strip().lower() == "adopted"
+                adopted = conductor_return_rules.return_loop_adopted(policy, switch)
         except Exception:  # noqa: BLE001 — an unknown switch or unreadable policy is not adopted, never a refusal
             adopted = False
         cache[str(program)] = adopted

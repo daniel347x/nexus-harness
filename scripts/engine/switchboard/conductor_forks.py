@@ -4,9 +4,10 @@ through a Conductor fork to its one settled U1 page.
 
 What a caller learns:
 
-- ``adoption(program, policy, switch)`` — the return loop's adoption rule, one small function (the same rule as U2's
-  ``return_loop_enabled``): the program's own policy says ``return_loop: adopted`` AND the engine switch has it live in
-  stage 2. A missing or unreadable field, or an unknown switch, is not adopted; the stage-2 switch alone never adopts.
+- ``adoption(program, policy, switch)`` — the fork lane's adoption record over the return loop's one rule,
+  ``conductor_return_rules.return_loop_adopted`` (the same function U2's ``return_loop_enabled`` decides with): the
+  program's own policy says ``return_loop: adopted`` AND the engine switch has it live in stage 2. A missing or
+  unreadable field, or an unknown switch, is not adopted; the stage-2 switch alone never adopts.
 - ``ForkLane(switchboard)`` — the provider. ``route(context)`` runs in U2's routing child at the no-rule boundary,
   after explicit off was ruled out: it reads the program's adoption (``adoption`` over the ReturnContext's policy and
   the engine's switch) and answers lane 2 at once when it is not adopted, applies P1's ``select_fork`` to the
@@ -240,18 +241,14 @@ def _variants(model) -> list[str] | None:
 #   id=engine-sb@fork_adoption,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The return loop's adoption rule for the fork lane (Conductor ruling 53GJN0, the same rule as U2's return_loop_enabled): adopted only when the program's own policy mapping says return_loop: adopted AND the engine switch has the program live in stage 2 (opted in, not off). A missing or unreadable field or an unknown switch is not adopted, with no refusal or warning; the stage-2 switch alone never adopts. One pure function, so the integration can point it at U2's.,
+#   comment=The fork lane's adoption (Conductor ruling 53GJN0): decided by the return loop's one rule, conductor_return_rules.return_loop_adopted, the same function U2's return_loop_enabled calls — the program's own policy mapping says return_loop: adopted AND the engine switch has the program live in stage 2 (opted in, not off). Answers the adoption record the action keeps, or None; a missing or unreadable field or an unknown switch is not adopted, with no refusal or warning; the stage-2 switch alone never adopts.,
 # ]
 def adoption(program, policy, switch) -> dict | None:
     """The adoption record the fork lane keeps, or None: the program's own DECISION (its policy's ``return_loop:
-    adopted``) and the engine's stage-2 switch, both; anything missing, unreadable or unknown is not adopted."""
-    field = policy.get("return_loop") if isinstance(policy, dict) else None
-    if not (isinstance(field, str) and field.strip() == "adopted"):
-        return None
-    if not isinstance(switch, dict) or not isinstance(switch.get("opted_in"), bool) \
-            or not isinstance(switch.get("off"), bool):
-        return None
-    if not switch["opted_in"] or switch["off"]:
+    adopted``) and the engine's stage-2 switch, both, as ``conductor_return_rules.return_loop_adopted`` decides;
+    anything missing, unreadable or unknown is not adopted."""
+    from conductor_return_rules import return_loop_adopted
+    if not return_loop_adopted(policy, switch):
         return None
     return {"owner": "the program's policy (return_loop: adopted) and the engine switch (stage 2 live)",
             "scope": _core(program), "policy": {"return_loop": "adopted"}, "opted_in": True, "off": False}

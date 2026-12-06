@@ -549,3 +549,25 @@ def compile_then_start(rule: dict, *, refs: dict) -> dict:
     from conductor_bookkeeping import compile_start
     return compile_start({"command": command, "argv": replaced},
                          {"socket": socket, "program": refs.get("program"), "page": refs.get("page")})
+
+
+# @beacon[
+#   id=conductor-return-rules@return_loop_adopted,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The return loop's one adoption rule (U2 §6.3, ruled 53GJN0), called by U1's step (BookkeepingRuntime.return_loop_enabled) and U3's fork lane (conductor_forks.adoption) alike: adopted only when the program's own policy mapping says return_loop: adopted AND the existing stage-2 switch has it live (opted_in true, off false, read as booleans). A missing or unreadable field, an unknown switch or a non-boolean reading is not adopted, with no refusal or warning; the switch alone never adopts. Pure: the callers read the policy and the switch.,
+# ]
+def return_loop_adopted(policy, switch) -> bool:
+    """Whether a program has adopted the return loop (U2 contract §6.3; ruled [ap:53GJN0]): its own policy mapping
+    says ``return_loop: adopted`` (any case, surrounding space ignored) AND ``return_loop_live(switch)``. ``switch``
+    is the engine's switch reading for the program: ``Switchboard.switch`` itself or ``oc.sh switchboard
+    return-status``'s ``switch`` field, which carries the same ``opted_in`` and ``off``."""
+    field = policy.get("return_loop") if isinstance(policy, dict) else None
+    return isinstance(field, str) and field.strip().lower() == "adopted" and return_loop_live(switch)
+
+
+def return_loop_live(switch) -> bool:
+    """The rule's switch half, alone never an adoption: the program is opted in and the Switchboard is on for it
+    (stage 2 live), both read as booleans; anything else (None, a missing key, a non-boolean) is not live. A caller may
+    test it first to skip the policy read for a program not in stage 2."""
+    return isinstance(switch, dict) and switch.get("opted_in") is True and switch.get("off") is False
