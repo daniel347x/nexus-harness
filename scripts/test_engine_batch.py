@@ -1497,3 +1497,70 @@ def test_the_published_page_is_the_day_s_digest_not_the_copied_history(tmp_path)
     assert f"log.jsonl: {log}" in body and f"sha256 {hashlib.sha256(log.read_bytes()).hexdigest()}" in body
     assert "Open items now: 2" in body
     assert "Two pages wait on the plan" not in body                     # the history itself is not copied
+
+
+# ------------------------------------------------------------------ a held relay line never blocks the inbox (keeper bound part 2, Leg 3)
+
+ASKING = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "Run the check?",
+          "reply": f'oc.sh steer "{PROGRAM}"'}
+
+
+def still_starting():
+    """A program relay whose Claude Conductor is still starting: oc_steer sends nothing and says so (its STILL_STARTING
+    line), so the batch holds the line like a busy holder's (Leg 2)."""
+    import oc_steer
+    return Relay((1, f"NOT SENT: the Conductor is {oc_steer.CLAUDE_STARTING}. Re-run with --queue …\n"
+                     f"{oc_steer.STILL_STARTING}"))
+
+
+def test_a_held_relay_line_never_blocks_the_inbox_an_urgent_item_reaches_the_primary_at_once():
+    from engine.seats.clock import RETRY_AFTER
+    s, backend = seated()
+    n = a_sent_batch(s, ASKING)
+    assert advance(s, T0 + 902, reader=answered(LINE)) == "B0001 answered: 1 line"
+    starting = still_starting()
+    assert "relay waits" in advance(s, T0 + 903, relay=starting) and len(starting.calls) == 1
+    urgent, = hold(s, {"sender": "Conductor -002 of [ap:PROG02]", "state": "urgent", "summary": "It finished: Dan waits"},
+                   at=T0 + 904)
+    assert advance(s, T0 + 905, relay=starting) == "B0002 composed (1 item)"   # base: None, the inbox never advances
+    assert advance(s, T0 + 906, relay=starting) == "B0002 sent to Manager-Session-341 (delivered)"
+    assert backend.sent[-1]["when"] == "now" and "It finished" in backend.sent[-1]["message"]
+    doc = queue.read(s.store, "inbox")
+    assert doc["batches"]["B0001"]["state"] == "replied" and len(starting.calls) == 1   # held: its own retry
+    assert doc["items"][str(n)]["state"] == "held" and not doc["items"][str(n)].get("asked")
+    assert urgent not in doc["batches"]["B0001"]["items"] and n not in doc["batches"]["B0002"]["items"]
+
+    ready = Relay((0, "relayed"))                         # its retry, the Conductor up: the line goes once
+    assert advance(s, T0 + 903 + RETRY_AFTER + 1, relay=ready).startswith("B0001 settled: 1 sent")
+    assert len(ready.calls) == 1 and queue.read(s.store, "inbox")["items"][str(n)]["state"] == "relayed"
+    assert queue.read(s.store, "inbox")["batches"]["B0002"]["state"] == "sent"   # the urgent batch, untouched
+    advance(s, T0 + 903 + 2 * RETRY_AFTER + 2, relay=ready)
+    assert len(ready.calls) == 1                          # never a second relay
+
+
+def test_a_relay_line_held_past_its_delivery_window_fails_and_its_item_rides_the_next_batch_once():
+    from engine.seats import policy
+    from engine.seats.clock import RETRY_AFTER
+    s, backend = seated()
+    n = a_sent_batch(s, ASKING)
+    assert advance(s, T0 + 902, reader=answered(LINE)) == "B0001 answered: 1 line"   # replied_at T0 + 902
+    starting = still_starting()
+    assert "relay waits" in advance(s, T0 + 903, relay=starting)
+    assert "relay waits" in advance(s, T0 + 903 + RETRY_AFTER + 1, relay=starting)   # inside the window: held
+    every = policy.window()
+    past = T0 + 902 + every + 1
+    said = advance(s, past, relay=starting)               # base: "relay waits", held for ever
+    assert said == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open", said
+    doc = queue.read(s.store, "inbox")
+    assert doc["batches"]["B0001"]["state"] == "answered" and doc["batches"]["B0001"]["left"] == [n]
+    assert doc["items"][str(n)]["asked"] == 1 and doc["items"][str(n)]["state"] == "held"   # exactly as before Leg 2
+    entry, = doc["batches"]["B0001"]["relays"].values()
+    assert entry["rc"] == 1 and "delivery window" in entry["output"]
+    calls = len(starting.calls)
+
+    sends = len(backend.sent)
+    assert advance(s, past + every).startswith("B0002 composed")        # it rides the next batch, once
+    assert advance(s, past + every + 1).startswith("B0002 sent")
+    doc = queue.read(s.store, "inbox")
+    assert doc["batches"]["B0002"]["items"] == [n] and len(backend.sent) == sends + 1
+    assert len(starting.calls) == calls                   # the failed line is never relayed again
