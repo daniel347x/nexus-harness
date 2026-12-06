@@ -183,6 +183,9 @@ STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a d
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
 CLAUDE_POLL = 3.0           # seconds between host observations while --queue waits
 CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery, or a send's acknowledgement, is watched (observation only)
+# A Claude steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written):
+# said so, so the keeper's relay reads "not sent" (engine.seats.batch._sent) and its line may go again, once.
+NOT_SENT_LINE = "NOT SENT: nothing of this message reached the Claude host; it may be sent again (once)."
 MANAGER_CAP = 1500          # characters of a message from a non-Manager sender to a Manager (detail goes by handle)
 WORKER_REMINDER = (
     "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
@@ -958,23 +961,30 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 #   id=oc_steer@claude_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Delivers one steer to an open Claude session: resume or switch first if needed, then one exact Send with the caller's stamp, optional preassigned message UUID and idle admission. A lost reply reads the receipt and never resends.,
+#   comment=Delivers one steer to an open Claude session: resume or switch first if needed, then one exact Send with the caller's stamp, optional preassigned message UUID and idle admission. Inside a keeper pass the resume's readiness watch is the caller's few seconds (oc_claude.pass_ready_budget), not READY_BUDGET's hour; any failure before the Send, or a Send never written, is oc_claude.NotSent. A lost reply reads the receipt and never resends.,
 # ]
 def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
                 out=print, stamp: dict | None = None, only_if_idle: bool = False,
                 message_uuid: str | None = None, budget: float | None = None) -> dict:
-    """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
-    model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
-    fresh or preassigned message UUID, observed until Claude echoes it, for at most `budget` seconds when given, else
-    oc_claude.deliver's own 120: the engine's Door passes a few seconds, so a keeper pass never waits on an
+    """One delivery: `resume` → host resume (same conversation, same id) and wait until ready (READY_BUDGET; inside a
+    keeper pass, `budget`, at most what remains on the pass's Claude host leg: oc_claude.pass_ready_budget); `changes`
+    (a planned model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host
+    Send with a fresh or preassigned message UUID, observed until Claude echoes it, for at most `budget` seconds when
+    given, else oc_claude.deliver's own 120: the engine's Door passes a few seconds, so a keeper pass never waits on an
     acknowledgement and reads a later one by the message UUID; `only_if_idle` as oc_claude.deliver takes it). Raises
-    oc_backend.SeatError (oc_backend.SeatBusy when an only-if-idle Send is refused)."""
-    if verdict == "resume":
-        out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
-        host.call("resume", execution_id=eid)
-        record = oc_claude.wait_ready(host, eid, out=out)
-    if changes:
-        record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
+    oc_claude.NotSent when nothing of the message reached the host (a failure before the Send, or a Send never
+    written), oc_backend.SeatBusy when an only-if-idle Send is refused, else oc_backend.SeatError."""
+    try:   # everything before the Send: a failure here means nothing of this message reached the host
+        if verdict == "resume":
+            out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
+            host.call("resume", execution_id=eid)
+            record = oc_claude.wait_ready(host, eid, out=out, budget=oc_claude.pass_ready_budget(budget))
+        if changes:
+            record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
+    except oc_backend.SeatBusy:
+        raise
+    except oc_backend.SeatError as error:
+        raise oc_claude.not_sent(error) from None
     return oc_claude.deliver(host, eid, record["generation"], message, out=out, stamp=stamp,
                              **({"only_if_idle": True} if only_if_idle else {}),
                              **({"message_uuid": message_uuid} if message_uuid else {}),
@@ -1101,7 +1111,7 @@ async def may_resume(args: argparse.Namespace, text: str) -> bool:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds); unconfirmed then is reported with its receipt id, never resent.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1284,6 +1294,9 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                       "was delivered. Re-run with --queue.")
                 return 1
             print(f"❌ {e}")
+            if isinstance(e, oc_claude.NotSent):
+                print(NOT_SENT_LINE)
+                return 1
             print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
             return 1
 
@@ -1293,7 +1306,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                                       stamp=send_stamp, **dispatch_hook(manager or program_hooks(args), eid, "claude"))
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
-            print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
+            print(NOT_SENT_LINE if isinstance(e, oc_claude.NotSent) else
+                  "NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
             return 1
         mid = receipt.get("message_uuid")
         if receipt.get("delivered") or receipt.get("acknowledged") or receipt.get("completed"):

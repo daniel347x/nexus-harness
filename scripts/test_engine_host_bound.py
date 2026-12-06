@@ -8,10 +8,17 @@ the next pass with its key free; one that was handed over keeps its receipt id.
 
 Through the real relay path (``batch._relay`` → ``oc_inbox_agent.relay_send`` → ``oc_steer.run`` → ``run_claude``)
 against a Claude host on a private socket that accepts connections and never answers the methods it is told to stall
-(the real ``claude_headless.client.Client`` underneath); only Workflowy, OpenCode and the caller's identity are stubbed."""
+(the real ``claude_headless.client.Client`` underneath); only Workflowy, OpenCode and the caller's identity are stubbed.
+
+Part 2 (proposals 1, 3 and 4 of [ap:LCEG2C], contract [ap:9V32RP]): a send that must first resume an ended session
+watches its readiness for the pass's own budget, not ``READY_BUDGET``'s hour, and one still initializing then is not
+sent (the Door refuses it, the relay says NOT SENT) and goes next pass, once; the host leg has its own per-call figure
+(``CLAUDE_HOST_CALL``, 10 s), not Workflowy's 25 s; and a steer or Send the host never got reads "not sent", never
+"unknown", so its line goes next pass, once."""
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import struct
@@ -26,13 +33,17 @@ import oc_backend
 import oc_claude
 import oc_steer
 import workflowy_invocation as I
+from engine.door import ClaudeAdapter, Door
 from engine.keeper import Keeper
 from engine.seats import queue
+from engine.store import Store
 from test_engine_batch import LINE, PROGRAM, T0, a_sent_batch, advance, answered, seated
 from test_engine_keeper import memory_feeds
 
 BOUND = 1.0        # the test pass's per-call bound (production: WORKFLOWY_DEADLINE, 25 s)
 SLACK = 4.0        # the relay's own work around the bound, at most
+STEER_WATCH = ClaudeAdapter.STEER_WATCH   # the Door's watch, and the keeper relay's --deliver-wait: 5 s
+HOST_FIGURE = 10.0   # the host leg's own per-call figure in production (CLAUDE_HOST_CALL), not Workflowy's 25 s
 CONDUCTOR = "cc-c0c0c0c0-0000-4000-8000-0000000000c0"
 HOST_KEY = "claude host"   # the pass's error key for the Claude host leg (engine.keeper.CLAUDE_HOST)
 HEALTH = {"protocol_version": 1, "seat_interface": 1, "implemented": ["send", "steer", "receipt"]}
@@ -45,7 +56,9 @@ ITEM = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary"
 class StalledHost:
     """The host's wire (8-byte length, JSON envelope) on a private socket. Every method answers as the host does,
     except those in ``hang``: their request is read and never answered (a stalled host: the connection is accepted,
-    no reply comes) until the host is released. ``delay`` slows every answer by that many seconds."""
+    no reply comes) until the host is released. ``delay`` slows every answer by that many seconds. ``resume`` starts
+    an ended session again, initializing until the test makes it ready; ``vanish`` takes the socket's name away (a
+    connect finds no host, so nothing can be written) until ``back``."""
 
     def __init__(self, path: Path, record: dict):
         self.path, self.record = path, record
@@ -53,6 +66,9 @@ class StalledHost:
         self.delay = 0.0
         self.calls: list[str] = []
         self.steers: list[dict] = []
+        self.sends: list[dict] = []
+        self.resumes = 0
+        self.steer_delivered = False
         self.release = threading.Event()
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(str(path))
@@ -114,13 +130,37 @@ class StalledHost:
             return {"ok": True, "result": self.record}
         if method == "steer":
             self.steers.append(params)
-            return {"ok": True, "result": {"message_uuid": params["mid"], "queued": True, "status": "queued"}}
-        if method == "receipt":
-            return {"ok": True, "result": {"message_uuid": params["message_uuid"], "queued": True,
-                                           "status": "queued"}}
+            return {"ok": True, "result": self._steered(params["mid"])}
+        if method == "send":
+            self.sends.append(params)
+            return {"ok": True, "result": {"message_uuid": params["mid"], "submitted": params["submitted"],
+                                           "acknowledged": True, "status": "acknowledged"}}
+        if method == "resume":   # the ended process starts again and initializes until the test says it is ready
+            self.resumes += 1
+            self.record.update(owner="host", state="initializing")
+            return {"ok": True, "result": dict(self.record)}
+        if method == "receipt":   # only a message the host was handed has a receipt
+            mid = params["message_uuid"]
+            sent = next((s for s in self.sends if s["mid"] == mid), None)
+            if sent is not None:
+                return {"ok": True, "result": {"message_uuid": mid, "submitted": sent["submitted"],
+                                               "acknowledged": True, "status": "acknowledged"}}
+            steered = any(s["mid"] == mid for s in self.steers)
+            return {"ok": True, "result": self._steered(mid) if steered else None}
         if method == "recoveries":
             return {"ok": True, "result": []}
         return {"ok": False, "error": {"code": "unknown_method", "message": f"{method}: not in this fake host"}}
+
+    def _steered(self, mid: str) -> dict:
+        if self.steer_delivered:
+            return {"message_uuid": mid, "delivered": True, "status": "delivered"}
+        return {"message_uuid": mid, "queued": True, "status": "queued"}
+
+    def vanish(self):
+        os.rename(self.path, self.path.with_name(self.path.name + ".away"))
+
+    def back(self):
+        os.rename(self.path.with_name(self.path.name + ".away"), self.path)
 
     def close(self):
         self.release.set()
@@ -371,3 +411,151 @@ def test_a_role_relay_refused_after_a_host_miss_waits_for_the_next_pass_instead_
         assert advance(s, T0 + 904).startswith("B0001 settled: 1 sent")
     assert [m["session"] for m in backend.sent].count(ALLOCATOR_1) == 1 and item_state(s, n) == "relayed"
     assert batch is not None
+
+
+# ------------------------------------------------------------------ 4 · part 2: the resume's watch, the host's own figure, not sent
+
+def gone(host):
+    """The program's Claude Conductor has ended (its process is gone): a send resumes it first."""
+    host.record.update(owner="gone", state="exited", last_input_uuid="u-0", native_session_state="idle")
+
+
+def free(s) -> bool:
+    return not any(row["key"].startswith("batch:B0001:1:") for row in s.store.read("SELECT key FROM engine_once"))
+
+
+def test_a_resumed_session_still_initializing_ends_the_pass_at_its_bound_and_the_next_pass_relays_the_line_once(
+        relay_world, host):
+    s, keeper, n, recorded = relay_world
+    gone(host)                                   # the relay resumes it; it stays initializing past the pass's watch
+    report, took = within(keeper, T0 + 903, STEER_WATCH + BOUND + SLACK)   # base: READY_BUDGET's hour
+    assert took < STEER_WATCH + BOUND + SLACK
+    assert host.resumes == 1 and host.sends == []            # resumed, never ready inside the watch: nothing sent
+    assert HOST_KEY not in report["errors"]                  # the host answered every call: no host outage
+    assert any("ClaudeHostUnreachable" in e and "settles next pass" in e for e in report["errors"]["seats"])
+    assert batch_row(s)["state"] == "replied" and not batch_row(s).get("relays")
+    assert item_state(s, n) != "relayed" and recorded == [] and free(s)   # its key is free: nothing went out
+
+    host.record.update(state="ready")            # it finished initializing: the next pass sends the line, once
+    within(keeper, T0 + 904, BOUND + SLACK)
+    assert item_state(s, n) == "relayed" and len(host.sends) == 1 and host.resumes == 1 and len(recorded) == 1
+    within(keeper, T0 + 905, BOUND + SLACK)
+    assert len(host.sends) == 1                  # never a second message
+
+
+def test_the_doors_resume_still_initializing_is_refused_at_the_pass_bound_and_sent_once_when_ready(host):
+    gone(host)
+    door = Door(Store.memory(), {"claude": ClaudeAdapter()})
+    reach = I.PassDeadline(BOUND, total=60.0)
+    mark = reach.host_mark()
+
+    def send():
+        with I.pass_deadline(reach):
+            return door.send(CONDUCTOR, "Check-in due.", key="k", label="Inbox-037")
+    thread, out = run_in_thread(send, STEER_WATCH + BOUND + SLACK)
+    assert not thread.is_alive(), "the Door's send is frozen in the resume's readiness watch"
+    receipt = out["value"]
+    assert host.resumes == 1 and host.sends == []
+    assert receipt.state == "refused" and "not ready" in receipt.detail and door.receipt("k") is None
+    assert reach.host_first is None and reach.host_missed_since(mark)   # counted for its caller, never an outage
+
+    host.record.update(state="ready")
+    with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
+        sent = door.send(CONDUCTOR, "Check-in due.", key="k", label="Inbox-037")
+    assert sent.state == "delivered" and [m["mid"] for m in host.sends] == [sent.message_id]
+    with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
+        assert door.send(CONDUCTOR, "Check-in due.", key="k", label="Inbox-037") == sent
+    assert len(host.sends) == 1 and host.resumes == 1
+
+
+def test_the_readiness_watch_fits_the_pass_inside_one_and_keeps_its_hour_outside(host):
+    assert oc_claude.pass_ready_budget(STEER_WATCH) == oc_claude.READY_BUDGET   # outside a pass: unchanged
+    assert oc_claude.pass_ready_budget(None) == oc_claude.READY_BUDGET
+    host.record.update(state="initializing")
+    connection = oc_claude.connect(require_seats=False, wait=False)
+    reach = I.PassDeadline(BOUND, total=60.0)
+    with I.pass_deadline(reach):
+        assert oc_claude.pass_ready_budget(STEER_WATCH) == STEER_WATCH
+        mark, began = reach.host_mark(), time.monotonic()
+        with pytest.raises(oc_backend.SeatError, match="not ready"):
+            oc_claude.wait_ready(connection, CONDUCTOR, budget=1.0)   # the caller's watch: ends there, sent nothing
+        assert 1.0 <= time.monotonic() - began < 1.5
+        assert reach.host_first is None and reach.host_missed_since(mark)   # counted for its caller, never a trip
+        assert 58.5 < reach.host_remaining() <= 59.0                         # its waiting is the leg's
+
+    spent = I.PassDeadline(BOUND, total=2.0)   # a leg with 2 s left: the watch ends there, never READY_BUDGET's hour
+    with I.pass_deadline(spent):
+        began = time.monotonic()
+        with pytest.raises(oc_backend.SeatError):
+            oc_claude.wait_ready(connection, CONDUCTOR, budget=oc_claude.READY_BUDGET)
+        assert 2.0 <= time.monotonic() - began < 3.0
+    assert spent.host_remaining() == 0   # the leg's total is spent, which trips it as any spent total does
+
+
+def test_with_the_host_stalled_a_production_pass_spends_the_hosts_own_figure_not_workflowys_25_s(relay_world, host):
+    s, keeper, n, recorded = relay_world
+    production = Keeper(s.store, s, boot_at=None, world=keeper.world)   # WORKFLOWY_DEADLINE 25 s, WORKFLOWY_TOTAL 60 s
+    host.hang = {"health"}
+    report, took = within(production, T0 + 903, HOST_FIGURE + SLACK)  # base: 25 s on the first host call
+    assert HOST_FIGURE <= took < HOST_FIGURE + SLACK
+    assert report["errors"][HOST_KEY][0].startswith(
+        f"unreachable: no answer to the Claude host's health within {HOST_FIGURE:g} s")
+    assert I.CLAUDE_HOST_CALL == HOST_FIGURE
+
+
+def test_the_host_legs_figure_is_its_own_never_above_the_passs_and_workflowys_stays_25_s():
+    from engine.keeper import WORKFLOWY_DEADLINE, WORKFLOWY_TOTAL
+    reach = I.PassDeadline(WORKFLOWY_DEADLINE, total=WORKFLOWY_TOTAL)
+    assert reach.host_seconds == I.CLAUDE_HOST_CALL == HOST_FIGURE
+    assert reach.begin("a node read") - time.monotonic() == pytest.approx(WORKFLOWY_DEADLINE, abs=0.5)
+    assert reach.host_begin("the Claude host's state") - time.monotonic() == pytest.approx(HOST_FIGURE, abs=0.5)
+    assert I.PassDeadline(BOUND).host_seconds == BOUND          # never above the pass's own per-call figure
+    assert I.PassDeadline(25.0, host_seconds=3.0).host_seconds == 3.0
+
+
+def test_a_steer_the_host_never_got_reads_not_sent_and_the_next_pass_relays_the_line_once(relay_world, host,
+                                                                                          monkeypatch):
+    s, keeper, n, recorded = relay_world
+    real = oc_claude.steer
+
+    def vanishing(*args, **kwargs):              # the host's socket goes away just before the steer: never written
+        host.vanish()
+        monkeypatch.setattr(oc_claude, "steer", real)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(oc_claude, "steer", vanishing)
+    report, _ = within(keeper, T0 + 903, BOUND + SLACK)
+    assert host.steers == []
+    assert report["errors"][HOST_KEY][0].startswith(
+        f"unreachable: no answer to the Claude host's steer within {BOUND:g} s")
+    assert batch_row(s)["state"] == "replied" and not batch_row(s).get("relays")   # base: "unknown", never again
+    assert item_state(s, n) != "relayed" and recorded == [] and free(s)
+
+    host.back()
+    within(keeper, T0 + 904, STEER_WATCH + BOUND + SLACK)
+    assert item_state(s, n) == "relayed" and len(host.steers) == 1 and len(recorded) == 1
+    entry, = batch_row(s)["relays"].values()
+    assert entry["sent"] == "sent" and entry["message_id"] == host.steers[0]["mid"]
+    within(keeper, T0 + 905, BOUND + SLACK)
+    assert len(host.steers) == 1                 # never a second message
+
+
+def test_a_steer_the_host_never_got_is_refused_at_the_door_and_its_key_is_sent_once_next_pass(host, monkeypatch):
+    host.steer_delivered = True
+    real = oc_claude.steer
+
+    def vanishing(*args, **kwargs):
+        host.vanish()
+        monkeypatch.setattr(oc_claude, "steer", real)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(oc_claude, "steer", vanishing)
+    door = Door(Store.memory(), {"claude": ClaudeAdapter()})
+    reach = I.PassDeadline(BOUND, total=60.0)
+    with I.pass_deadline(reach):
+        receipt = door.send(CONDUCTOR, "Nudge.", key="k", label="Inbox-037")
+    assert host.steers == [] and reach.host_first.startswith("no answer to the Claude host's steer")
+    assert receipt.state == "refused" and door.receipt("k") is None   # base: pending, kept for a message never sent
+
+    host.back()
+    with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
+        again = door.send(CONDUCTOR, "Nudge.", key="k", label="Inbox-037")
+    assert again.state == "delivered" and [m["mid"] for m in host.steers] == [again.message_id]

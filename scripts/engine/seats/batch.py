@@ -886,9 +886,10 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     whatever became of its record (a failed record is record debt, kept visible on the entry, never a reason to send
     again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
     WorkflowyUnreachable, and one that met its Claude host bound ClaudeHostUnreachable, so the batch is settled again
-    next pass, the line sent then, once); unknown keeps the exact message id oc_steer bound before its first write as
-    the key's intent, which the keeper reconciles by that id (the Door's receipt): settled, never sent again. The
-    entry's ``sent`` says which."""
+    next pass, the line sent then, once; that bound includes a resumed session's readiness watch that ran out, and a
+    steer or Send the host never got reads not sent, never unknown); unknown keeps the exact message id oc_steer bound
+    before its first write as the key's intent, which the keeper reconciles by that id (the Door's receipt): settled,
+    never sent again. The entry's ``sent`` says which."""
     target = line["target"]
     entry = {"target": target, "kind": line["kind"], "under": line.get("under"), "text": line["text"],
              **({"adds": line["adds"]} if line.get("adds") else {})}
@@ -911,8 +912,8 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect,
                     "sent": "busy", "output": got.receipt.detail}
         if got.state == "refused" and host_missed_since(hosted):   # the Door freed its key: nothing went out
-            raise ClaudeHostUnreachable(f"the relay to {target} could not reach the Claude host: the batch settles "
-                                        "next pass", what=f"relay to {target}")
+            raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything was "
+                                        "sent: the batch settles next pass", what=f"relay to {target}")
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
@@ -944,9 +945,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             if missed_since(mark):   # it met the keeper's Workflowy deadline: the batch settles again next pass
                 raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles "
                                            "next pass", what=f"relay to {target}")
-            if host_missed_since(hosted):   # it met the pass's Claude host bound: likewise
-                raise ClaudeHostUnreachable(f"the relay to {target} could not reach the Claude host: the batch "
-                                            "settles next pass", what=f"relay to {target}")
+            if host_missed_since(hosted):   # it met the pass's Claude host bound (or its readiness watch): likewise
+                raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything "
+                                            "was sent: the batch settles next pass", what=f"relay to {target}")
             return {**entry, "sid": sid, "rc": rc or 1, "sent": sent, "output": out[-1500:].strip()}
         if act.intent is None:   # a relay that reported its send without binding its message id first
             act.intend({"target": target, "text": line["text"]})
@@ -964,8 +965,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
 def _sent(rc: int, out: str, seen: dict) -> str:
     """What became of one relay's send, read at oc_steer's own receipt boundary: ``sent`` (its delivery hook fired, it
     exited 0, or it said the steer WAS delivered and only its record failed), ``not sent`` (it bound no message before
-    its first possible write, or said NOT SENT: nothing was handed over) or ``unknown`` (it bound an exact message id,
-    and neither a delivery nor a refusal followed)."""
+    its first possible write, or said NOT SENT: nothing was handed over, a steer or Send the host never got
+    (``oc_claude.NotSent``) included) or ``unknown`` (it bound an exact message id, and neither a delivery nor a
+    refusal followed: possibly written)."""
     if seen.get("delivered") or rc == 0 or DELIVERED in out:
         return "sent"
     if not seen.get("dispatched") or "NOT SENT" in out:
