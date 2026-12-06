@@ -3068,23 +3068,24 @@ def _start_history(tree, assignment, policy):
 #   id=conductor-bookkeeping@plan_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects, each ordered-core refusal naming the first input that differs from the derived core; in a full program every created self or relay-resume start is classified for history at the run's scope (a quick job with its prompt's session_role line as its role) and refused as DISPATCH SCHEMA check 4 exactly as a full-form job while a quick program's job carries derived null with its reason.,
+#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects, each ordered-core refusal naming the first input that differs from the derived core; in a full program every start (created self adopted or relay-resume) is classified for history at the run's scope (a quick job with its own prompt's session_role line as its role) and refused as DISPATCH SCHEMA check 4 exactly as a full-form job while a quick program's job carries derived null with its reason.,
 # ]
 async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Read-only preflight, including exact per-job instruction projections; no effects.
 
-    In a full program preflight classifies history for every start it creates,
-    hands to a self-mode page or resumes: derive_inputs runs over the same tree at
-    the run's scope, and a history_invalid or not-permitted outcome refuses the step
-    as DISPATCH SCHEMA check 4 with the history status as its code, exactly as for a
-    full-form job. A quick-form create or self job is classified with the role on
-    its own prompt's column-0 session_role line (the submitted page for self, the
-    projected socket for create; none when absent), and a next.mode none relay
-    resume with no role; a quick prompt's reading set stays in its prose and is never
-    compared with the derived core. In a quick program a quick job or relay resume
-    carries derived None and a derived_reason saying no history classification
-    applies. U2's adoption of a pre-made quick socket (the existing branch) is
-    unchanged here."""
+    In a full program preflight classifies history for every start it plans: a
+    created job, a self-mode page, an adopted pre-made socket or a relay resume.
+    derive_inputs runs over the same tree at the run's scope, and a history_invalid
+    or not-permitted outcome refuses the step as DISPATCH SCHEMA check 4 with the
+    history status as its code, exactly as for a full-form job. A quick-form job is
+    classified with the role on its own prompt's column-0 session_role line (the
+    submitted page for self, the projected socket for create, the adopted socket's
+    note for existing; none when absent), and a next.mode none relay resume with no
+    role; a quick prompt's reading set stays in its prose and is never compared with
+    the derived core. In a quick program a quick job (created, self or adopted) or a
+    relay resume carries derived None and a derived_reason saying no history
+    classification applies; no derived value is ever one derive_inputs did not
+    compute."""
     name, note = await runtime.wf.read_note(page)
     parsed = parse_return_page(note, page)
     run = parsed["run"]
@@ -3192,7 +3193,16 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 headings = {h[1] for h in _visible_headings(existing_note)}
                 _require({"Task", "Purpose", "Materials", "Known", "Readings", "May change", "Bring back"}.issubset(
                     headings), "§6.3: the existing quick socket must already hold its complete prompt.")
-                derived = {"inputs": [], "history_status": "valid", "frontier": [], "diagnostics": [], "permitted": True}
+                if state["kind"] == "full":
+                    # Classified as a created or self quick job is: the history decision
+                    # only, with the adopted socket's own column-0 session_role line as
+                    # its role; its prose reading set is never compared with the core.
+                    role = SESSION_ROLE_HEADER.search(existing_note)
+                    derived = _start_history(tree, {"scope": run["scope"], **({"role": role[1]} if role else {})},
+                                             policy)
+                else:
+                    derived = None
+                    job["derived_reason"] = QUICK_PROGRAM_HISTORY
             # The $socket reference is that node; state registration, native start,
             # id recording, receipts and the wait are the same U1 steps.
             compiled = compile_start(start_by_job.pop(key, None),

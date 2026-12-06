@@ -382,9 +382,15 @@ def history_runtime(directory, *, quick=False, **shape):
     return runtime
 
 
-def quick_job(mode):
+def quick_job(mode, runtime=None, role=None):
+    """A quick job of one mode; for existing, a pre-made quick socket whose own
+    prompt carries the role line (self and create take theirs from the page)."""
     if mode == "self":
         return {"mode": "self", "form": "quick"}
+    if mode == "existing":
+        line = f"session_role: {role}\n\n" if role else ""
+        runtime.notes["[ap:SOCKET]"] = "[ap:SOCKET] Pre-made quick socket", line + QUICK
+        return {"mode": "existing", "form": "quick", "handle": "[ap:SOCKET]"}
     return {"mode": "create", "form": "quick", "parent": "[ap:PROG]", "title": "⚖️ DISPATCHED · RESULT · The next leg",
             "node_type": "ordinary", "tags": ["prog-result"]}
 
@@ -397,36 +403,40 @@ def refused_without_effects(runtime, directory, status):
     assert not list(Path(directory).iterdir())
 
 
-@pytest.mark.parametrize("shape", ["full form", "quick create", "quick self", "relay resume"])
+@pytest.mark.parametrize("shape", ["full form", "quick create", "quick self", "quick existing", "relay resume"])
 def test_every_start_in_a_full_program_is_refused_over_invalid_history(tmp_path, shape):
     # The findings half's three seam shapes ([ap:8QWIO2]/F1, seams.py), plus a quick
-    # self job: over one history_invalid tree each start fails preflight exactly as
-    # the full form does, before any socket, state, log, card or start effect.
+    # self job and an adopted pre-made quick socket: over one history_invalid tree
+    # each start fails preflight exactly as the full form does, before any socket,
+    # state, log, card or start effect.
     runtime = history_runtime(tmp_path, advanced=True)
     if shape == "full form":
         run = run_block(next=full_job(), start=start_for())
     elif shape == "relay resume":
         run = run_block(next={"mode": "none"}, start=RELAY_RESUME)
     else:
-        run = run_block(next=quick_job(shape.split()[1]), start=start_for(command="seat.quick"))
+        run = run_block(next=quick_job(shape.split()[1], runtime), start=start_for(command="seat.quick"))
     install(runtime, run)
     direct = B.derive_inputs(asyncio.run(runtime.inventory("[ap:PROG]")), {"scope": run["scope"]}, {})
     assert direct["history_status"] == "history_invalid" and not direct["permitted"]
     refused_without_effects(runtime, tmp_path, "history_invalid")
 
 
-@pytest.mark.parametrize("mode", ["self", "create"])
+@pytest.mark.parametrize("mode", ["self", "create", "existing"])
 @pytest.mark.parametrize("role, admitted", [("IMPLEMENTER", False), ("CONSOLIDATOR", True), (None, False)])
 def test_quick_job_at_an_owed_scope_is_admitted_only_for_the_handoffs_lineage(tmp_path, mode, role, admitted):
     # The role is the quick prompt's own column-0 session_role line: the submitted
-    # page for self, the projected socket (its briefing) for create; none, no role.
+    # page for self, the projected socket (its briefing) for create, the adopted
+    # socket's own note for existing; none, no role.
     runtime = history_runtime(tmp_path)
     line = f"session_role: {role}\n\n" if role else ""
-    run = run_block(scope="[ap:PAST]", next=quick_job(mode), start=start_for(command="seat.quick"))
+    run = run_block(scope="[ap:PAST]", next=quick_job(mode, runtime, role), start=start_for(command="seat.quick"))
     if mode == "self":
         install(runtime, run, header=line)
-    else:
+    elif mode == "create":
         install(runtime, run, briefing=line + QUICK)
+    else:
+        install(runtime, run)
     tree = asyncio.run(runtime.inventory("[ap:PROG]"))
     assert B.derive_inputs(tree, {"scope": "[ap:PAST]"}, {})["history_status"] == "owed"
     if not admitted:
@@ -458,9 +468,11 @@ def test_quick_program_jobs_say_no_history_classification_applies(tmp_path):
     job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
     assert job["derived"] is None and "no history classification applies" in job["derived_reason"]
     assert execute(runtime)["outcome"] == "completed" and len(runtime.started) == 1
-    install(runtime, run_block(id="relay-return", next={"mode": "none"}, start=RELAY_RESUME))
-    job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
-    assert job["derived"] is None and "no history classification applies" in job["derived_reason"]
+    for run_id, job, start in (("relay-return", {"mode": "none"}, RELAY_RESUME),
+                               ("adopt-return", quick_job("existing", runtime), start_for(command="seat.quick"))):
+        install(runtime, run_block(id=run_id, next=job, start=start))
+        job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
+        assert job["derived"] is None and "no history classification applies" in job["derived_reason"]
     # The no-job support return is unchanged: no start, no derived value.
     install(runtime, run_block(id="support-return", next={"mode": "none"}, start=None))
     job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
