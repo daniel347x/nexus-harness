@@ -1074,20 +1074,29 @@ def window_period_hours(window_or_id) -> float | None:
     return _WINDOW_KIND_HOURS.get(base)
 
 
+# @beacon[
+#   id=allocator-providers@is_model_scoped_window,
+#   slice_labels=opc-allocator,opc-allocator-agent,
+#   kind=ast,
+#   comment=Exclude supplemental model sublimits by their qualified identity or explicit scoped kind; primary account periods remain capacity even when scope metadata records the plan's model coverage.,
+# ]
 def is_model_scoped_window(window_or_id) -> bool:
-    """Whether a quota window is model-scoped (e.g. Claude Fable weekly) rather than an account window."""
+    """Distinguish additional model sublimits from primary periods carrying model-coverage metadata."""
+    model_scope = False
     if isinstance(window_or_id, dict):
-        if window_or_id.get("window_scope") == "model" or window_or_id.get("scope") == "model":
-            return True
         if window_or_id.get("window_kind") == "weekly_scoped" or window_or_id.get("kind") == "weekly_scoped":
             return True
+        model_scope = window_or_id.get("window_scope") == "model" or window_or_id.get("scope") == "model"
         wid = str(window_or_id.get("window") or window_or_id.get("id") or "").strip().lower()
     else:
         wid = str(window_or_id or "").strip().lower()
     if not wid or wid.startswith("balance:"):
-        return False
+        return model_scope and not wid
     base, sep, suffix = wid.partition(":")
-    return bool(sep and suffix and base in ("weekly", "5h", "monthly", "daily"))
+    if sep and suffix and base in ("weekly", "5h", "monthly", "daily"):
+        return True
+    primary = wid in ("weekly", "5h", "monthly", "daily") or re.fullmatch(r"window-\d+(?:-\d+)?", wid)
+    return model_scope and not primary
 
 
 def is_opus_scoped_window(window: dict) -> bool:

@@ -244,3 +244,18 @@ def test_unified_model_window_and_subscription_readers():
     assert providers.is_claude_max_plan("maximum_trial") is False
     assert providers.is_claude_api_key_auth({"authMethod": "api_key"}) is True
     assert providers.is_claude_api_key_auth({"authMethod": "my_api_hotkey"}) is False
+
+
+@pytest.mark.parametrize("window,expected", [
+    ("weekly", False),
+    ({"window": "weekly", "window_scope": "model", "window_kind": "weekly"}, False),
+    ({"id": "5h", "scope": "model", "model": "deepseek-v4.1-flash"}, False),
+    ({"window": "window-7200", "window_scope": "model", "window_kind": "period"}, False),
+    ({"window": "weekly:fable", "window_scope": "model"}, True),
+    ({"id": "5h:codex", "scope": "model"}, True),
+    ({"id": "weekly", "kind": "weekly_scoped", "model": "Fable"}, True),
+    ({"id": "period", "scope": "model", "model": "Codex"}, True),
+    ({"scope": "model", "model": "Fable"}, True),
+])
+def test_primary_window_identity_is_not_supplemental_model_coverage(window, expected):
+    assert providers.is_model_scoped_window(window) is expected
