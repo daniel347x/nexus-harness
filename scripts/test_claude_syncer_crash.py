@@ -29,6 +29,7 @@ import uuid
 import pytest
 
 from claude_headless.client import Client, HostError
+from claude_headless.store import decode_incident, decode_permission
 from test_claude_syncer_group import HERE as GROUP, lines
 
 STREAMING, IDLE = 8, 2
@@ -288,8 +289,9 @@ def in_flight(db, sid, generation):
         if intent.get('intent_kind') == 'permission' and not intent.get('duplicate') and seq not in written:
             row = db.execute('SELECT body FROM permissions WHERE sid=? AND generation=? AND rid=?',
                              (sid, generation, intent.get('request_id'))).fetchone()
-            if row is not None:
-                found[intent['request_id']] = json.loads(row[0])['response_raw'].encode('utf-8') + b'\n'
+            if row is not None:  # v1 or compact v2 body ([ap:DFA71G] §6.1): the decision view holds response_raw
+                decision = decode_permission(json.loads(row[0]), view='decision')
+                found[intent['request_id']] = decision['response_raw'].encode('utf-8') + b'\n'
     return found
 
 
@@ -478,9 +480,12 @@ def test_an_imitated_machine_crash_loses_nothing_acknowledged(tmp_path):
         db = harness.store()
         assert db.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
         assert db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()[0] == '1'
-        incident = db.execute("SELECT seq, detail FROM events WHERE kind='incident' AND detail LIKE "
-                              "'%group_sync_machine_crash%'").fetchone()
-        newest = json.loads(incident['detail'])['detail']['events_resume_after']
+        # The incident event is a v2 reference ({storage_version, incident_id}, [ap:DFA71G] §6.1); its keyed body
+        # carries the flat category and the immutable detail.
+        incident = db.execute("SELECT e.seq AS seq, i.body AS body FROM events e JOIN incidents i ON i.sid=e.sid "
+                              "AND i.rid=json_extract(e.detail, '$.incident_id') WHERE e.kind='incident' "
+                              "AND json_extract(i.body, '$.category')='group_sync_machine_crash'").fetchone()
+        newest = decode_incident(json.loads(incident['body']), view='original')['detail']['events_resume_after']
         assert incident['seq'] > newest
         receipts = {row['mid'] for row in db.execute('SELECT mid FROM receipts')}
         assert set(acked) <= receipts
