@@ -2167,7 +2167,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   id=oc-seat@worker_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain report writers use the recorded prose worker seat or their default, then the existing prose_writers step_down ladder when closed or walled; the selected Claude login must have subscription room, never paid extra usage. Preserve company-facing exclusions and one explanation. Other workers retain the existing DeepSeek closed-pool choice and posture warnings.,
+#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain lets the recorded prose worker seat replace only the built-in writer; explicit alternative agents stay chosen unless closed or walled, then use the existing prose_writers step_down ladder. The selected Claude login must have subscription room, never paid extra usage. Preserve company-facing exclusions and one explanation. Other workers retain the existing DeepSeek closed-pool choice and posture warnings.,
 # ]
 def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
                 closure=None, row: str | None = None) -> tuple[str, str | None, str | None]:
@@ -2178,18 +2178,20 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     breaking ties), with one printed line. It never leaves the DeepSeek pools, so with none open, or in a
     company-facing program, it stops with nothing started. Any other family, and an open pool, starts as asked; a
     closed non-DeepSeek choice is named by the posture lines (stepping it down its role's ladder needs a reading of the
-    start's role this call site does not have). RESEARCH.explain supplies the report writer's role: use its recorded
-    prose worker default, then step_down on prose_writers for a closed or walled family. Check the selected Claude
+    start's role this call site does not have). RESEARCH.explain supplies the report writer's role: its recorded
+    prose worker default replaces only the built-in writer, not an explicit alternative agent. Both use step_down
+    on prose_writers for a closed or walled family. Check the selected Claude
     login through the existing subscription-only quota guard before choosing it; actual launch repeats that guard
     on its captured account. Unknown readings warn, never invent room or a wall."""
     import oc_seat_posture as posture
     closure = closure or posture.Closure()
     families = posture.call_families()
     if row == "RESEARCH.explain" and not posture.disabled():
+        from oc_html import WRITER_AGENT
         from oc_view_research import company_facing, non_chinese_agent
         requested = agent
         default = closure.seats.get("prose worker")
-        if default and not model:
+        if default and agent == WRITER_AGENT and not model:
             candidate = str(default).removeprefix("quick-")
             if posture.model_of_agent(f"quick-{candidate}"):
                 agent, variant = f"quick-{candidate}", None
@@ -2225,7 +2227,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
                 raise SystemExit(f"❌ no report writer seat is open on the prose_writers ladder {source}; "
                                  f"closed or walled families: {', '.join(sorted(blocked)) or 'none'}. Nothing started.")
             agent, model, variant = rung.agent, None, None
-        print(f"🎛️ report writer starts on {agent}: allocator prose worker default, then the next open prose_writers "
+        print(f"🎛️ report writer starts on {agent}: explicit agent or allocator prose worker default, then the next open prose_writers "
               f"rung when closed or walled; Claude uses subscription room only"
               + (f", not {requested}" if agent != requested else "")
               + (f" · posture {at}" if at else "")

@@ -71,6 +71,19 @@ def test_role_seat_default_overrides_the_builtin_writer(reading):
     assert not reading["checks"]
 
 
+@pytest.mark.parametrize("agent,closed,band,expected", [
+    ("quick-ds41go-flash", (), "cold", "quick-ds41go-flash"),
+    ("quick-ds41go-flash", ("go",), "cold", "quick-opus55-max"),
+    ("quick-ds41go-flash", (), "wall", "quick-opus55-max"),
+    (DEFAULT, (), "cold", "quick-neon-xhigh"),
+], ids=["explicit open", "explicit closed", "explicit walled", "built-in default"])
+def test_report_agent_override_precedes_the_overlay_but_not_closures_or_walls(reading, agent, closed, band, expected):
+    reading["bands"]["go"] = band
+    closure = posture.Closure({family: ["the program line"] for family in closed},
+                              seats={"prose worker": "neon-xhigh"})
+    assert seat.worker_seat(agent, program=PROGRAM, closure=closure, row=ROW) == (expected, None, None)
+
+
 def test_a_closed_role_default_uses_the_same_ladder(reading):
     closure = posture.Closure({"neon": ["the program line"]}, seats={"prose worker": "neon-xhigh"})
     assert choose(closure) == ("quick-glm54sub-max", None, None)

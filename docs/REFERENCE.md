@@ -1014,8 +1014,9 @@ folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
 and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
 The printed start and structured `report.start` both go through `seat quick` with row `RESEARCH.explain`.
-Opus xhigh remains the default. At launch, the program's allocator `prose worker` seat default takes precedence;
-closed or walled families step down on the existing `prose_writers` ladder, with company-facing exclusions.
+Opus xhigh remains the default. At launch, the program's allocator `prose worker` seat can replace that built-in
+choice; a different explicit `--agent` takes precedence over the overlay. Closed or walled families still step down
+on the existing `prose_writers` ladder, with company-facing exclusions.
 The selected Claude login is checked separately from its family: report support uses subscription room, never
 paid extra usage reserved for Managers. Updates through `--reuse` follow the same launch path. Nothing running is moved.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
