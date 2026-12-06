@@ -256,25 +256,101 @@ def test_u03_a_paused_claude_conductor_takes_no_resume_from_a_question_or_alloca
     assert not steer_env.resumed and [kw["resume"] for _, kw in events] == [False, False]
 
 
-def test_u03_a_ruling_resumes_a_paused_claude_conductor_and_a_question_an_unpaused_one(steer_env):
-    """U03 A2: a ruling (--rules) is never asked about and stamps the card as before (halted_only), also while the
-    program is paused; a question while paused stamps nothing, and once the block is gone the same question stamps it
-    again, exactly as before the pause."""
+def test_u03_a2_only_an_explicit_resume_stamps_a_paused_claude_conductor_and_any_steer_an_unpaused_one(steer_env):
+    """U03 A2 as amended ([ap:9JMZ9A]): while the program is paused, a plain ruling (--rules) and a question stamp
+    nothing, and only the explicit follow-up line (a ruling that opens `follow-up [ap:X]:`) stamps the card, as an
+    accepted resume (halted_only False). Once the block is gone, the same plain ruling and question stamp it exactly as
+    before the pause (halted_only)."""
     import time
     from test_engine_meta import pause_block
     conductor(steer_env)
     unpaused = steer_env.wf.note
     steer_env.wf.note += pause_block(at=int(time.time()) + 1)
-    code, out = steer(steer_env)                                     # --rules
+    code, out = steer(steer_env)                                     # --rules, a plain ruling: paused, no stamp
     assert code == 0, out
-    assert steer_env.resumed == [(PROG, {"halted_only": True})]
-    code, out = steer(steer_env, rules=False, asks=True)             # paused: no stamp
+    assert not steer_env.resumed and "⏸ [ap:PROG01] is paused (Program Core)" in out
+    code, out = steer(steer_env, rules=False, asks=True)             # a question: paused, no stamp
     assert code == 0, out
-    assert steer_env.resumed == [(PROG, {"halted_only": True})]
+    assert not steer_env.resumed
+    steer_env.steer_file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    code, out = steer(steer_env)                                     # the explicit resume
+    assert code == 0, out
+    assert steer_env.resumed == [(PROG, {"halted_only": False})] and "⏸" not in out
     steer_env.wf.note = unpaused                                     # Dan unpauses: no block
+    steer_env.steer_file.write_text(STEER_TEXT, encoding="utf-8")
+    code, out = steer(steer_env)
+    assert code == 0, out
     code, out = steer(steer_env, rules=False, asks=True)
     assert code == 0, out
-    assert steer_env.resumed == [(PROG, {"halted_only": True}), (PROG, {"halted_only": True})]
+    assert steer_env.resumed[1:] == [(PROG, {"halted_only": True}), (PROG, {"halted_only": True})]
+
+
+def u03_a2_paused_program(steer_env, monkeypatch, rec):
+    """A halted program Dan paused a minute ago, after its Conductor started (so its start is no work after the pause):
+    the real resume_card into this env's Library card, the real allocator lifecycle on a scratch queue page holding it
+    for release on resume, and Program Core (the real Meta over this env) reading that same card's stamp. Returns
+    (page, cards); Program Core reads the program paused."""
+    import time
+    from test_engine_meta import pause_block
+    from test_oc_launch_claude import env_meta
+    now = time.time()
+    rec.update(first_launched_at=now - 120)
+    page = u04_real_stamps(monkeypatch, held_at=now - 3600)
+    cards = u04_card("halted")
+
+    def program_core(**_):
+        meta = env_meta(steer_env)
+        meta.feeds["records"].card = lambda handle: cards.load(PROG, strict=True)
+        return meta
+    monkeypatch.setattr(oc_meta, "open_meta", program_core)
+    steer_env.wf.note += pause_block(at=now - 60)
+    assert oc_meta.open_meta().program(PROG).status == "paused"
+    return page, cards
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_u03_a2_a_stay_idle_ruling_leaves_a_paused_programs_pause_and_its_resume_hold_standing(steer_env, monkeypatch,
+                                                                                            restarted):
+    """RE7EUZ's acceptance test ([ap:0YSS3Y] item 7; A2 as amended, [ap:9JMZ9A]): a stay-idle ruling delivered to a
+    paused program's Conductor (live, or its ended process restarted by the host: transport) reaches it, yet its halted
+    card keeps no resume stamp, the allocator's `release: resume` hold stays held, and Program Core still reads the
+    program paused. Its one line says how to resume it when that is what Dan meant."""
+    import oc_posture as posture
+    _, rec = conductor(steer_env)
+    page, cards = u03_a2_paused_program(steer_env, monkeypatch, rec)
+    if restarted:
+        rec.update(owner="gone", state="exited")
+    steer_env.steer_file.write_text("Stay idle: start nothing until Dan says resume.", encoding="utf-8")
+    code, out = steer(steer_env)                                     # --rules: Dan's ruling, relayed
+    assert code == 0, out
+    assert steer_env.host.sent[-1].startswith("Dan rules: Stay idle")
+    assert ("resume" in steer_env.host.methods()) is restarted
+    card = cards.load(PROG, strict=True)
+    assert card["resumed_at"] is None and "resumed_how" not in card
+    assert posture.parse_queue(page.note)["entries"][0]["held"]
+    assert oc_meta.open_meta().program(PROG).status == "paused"
+    assert "⏸ [ap:PROG01] is paused (Program Core)" in out
+    assert "follow-up [ap:" in out and 'oc.sh pause "[ap:PROG01]" --undo --by Dan' in out
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_u03_a2_an_explicit_follow_up_line_still_ends_a_paused_programs_pause_and_lifts_its_hold(steer_env,
+                                                                                               monkeypatch, restarted):
+    """A2 as amended: the explicit resume, a relayed ruling that opens `follow-up [ap:X]:`, still stamps a paused
+    program's card as an accepted resume, which ends the pause (Program Core no longer reads it paused) and lifts the
+    allocator's `release: resume` hold, whether the Conductor's process was live or ended."""
+    import oc_posture as posture
+    _, rec = conductor(steer_env)
+    page, cards = u03_a2_paused_program(steer_env, monkeypatch, rec)
+    if restarted:
+        rec.update(owner="gone", state="exited")
+    steer_env.steer_file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    code, out = steer(steer_env)
+    assert code == 0, out
+    card = cards.load(PROG, strict=True)
+    assert card["resumed_how"] == "accepted" and card["resumed_at"] > card["result"]["at"]
+    assert not posture.parse_queue(page.note)["entries"][0]["held"]
+    assert oc_meta.open_meta().program(PROG).status != "paused" and "⏸" not in out
 
 
 def test_u03_a_paused_claude_conductors_ended_process_is_not_resumed_by_a_question(steer_env):

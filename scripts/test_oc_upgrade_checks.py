@@ -16,6 +16,10 @@ Evidence classes:
     the candidate fixture they prove the checker accepts both shapes, and their mutations fail the same groups.
   · The v2.3.2 consumer tests replace the three changed UP-12 and UP-14 regions in the older fixture with the
     corresponding upstream excerpts, so the new shapes and their mutations are tested without a local clone.
+  · scripts/fixtures/upgrade_source/overlay-v2.4.5/ holds verbatim v2.4.5 excerpts of every locus the checker reads
+    there (regen_upgrade_fixture.py --out, its manifest removed): 2.4.5 renamed the stream publisher, moved the
+    request's headers and options under `http`/`native`, and rewrote Code Mode, the after hook, MCP recovery, the
+    location list, resume and the shell handoff. Laid over the candidate fixture it passes; each mutation fails its group.
   · No test fetches, installs, upgrades, restarts or launches anything. The bash tests use a throwaway HOME with a
     fake candidate clone and a git stub that logs and FAILS if it is called at all: a complete clone must need no
     acquisition, and a clone missing packages/ai/src must fail honestly instead of being checked partially.
@@ -42,11 +46,12 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "scripts" / "fixtures" / "upgrade_source" / "candidate"
 OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0"
+OVERLAY_2_4_5 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.4.5"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
-                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2")]
-LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json")
+                  for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5")]
+LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
               "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02", "WR-03")
@@ -1118,6 +1123,132 @@ def test_v2_4_2_shape_change_fails_its_group(consumers_v2_4_2, rel, old, new, ui
     output = run_checker(consumers_v2_4_2).stdout
     assert row_marks(output)[uid] == "❌", output
     assert rel in output
+
+
+# ───────────────────────────── the v2.4.5 shapes (overlay): renamed publisher, http/native carriers ─────────────────────────────
+
+def overlaid_v2_4_5(dest: Path) -> Path:
+    """The candidate fixture with the v2.4.5 overlay laid over it; returns its packages/ directory."""
+    packages = copy_fixture(dest)
+    shutil.copytree(OVERLAY_2_4_5, packages, dirs_exist_ok=True)
+    return packages
+
+
+def test_overlay_v2_4_5_contract_is_green(tmp_path):
+    """2.4.5 moved the loci of eleven groups with the guarded behaviour unchanged: its shapes pass."""
+    packages = overlaid_v2_4_5(tmp_path / "candidate")
+    result = run_checker(packages)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0, result.stdout
+    assert set(row_marks(result.stdout)) == set(ALL_GROUPS)
+
+
+def test_overlay_v2_4_5_publisher_rename_is_the_one_read(tmp_path):
+    """Without the renamed file the old name stands in only while it still exists; with neither, UP-02 names both."""
+    packages = overlaid_v2_4_5(tmp_path / "candidate")
+    for rel in ("core/src/session/runner/publish-stream-event.ts", "core/src/session/runner/publish-llm-event.ts"):
+        (packages / rel).unlink()
+    output = run_checker(packages).stdout
+    assert row_marks(output)["UP-02"] == "❌", output
+    assert "publish-stream-event.ts or core/src/session/runner/publish-llm-event.ts" in output
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "uid"), [
+    # UP-09: the body's prompt-cache key (renamed `affinity`) is still the session affinity, followed to the body.
+    ("core/src/session/model-request.ts", "affinity: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,",
+     "affinity: undefined,", "UP-09"),
+    ("ai/src/protocols/shared.ts", "OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH) return request.affinity",
+     "OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH) return undefined", "UP-09"),
+    # UP-10: the hook's headers ride request.http.headers to the wire, and that carrier is followed end to end.
+    ("core/src/session/model-request.ts",
+     "http: { ...base.http, headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers },",
+     "http: base.http,", "UP-10"),
+    ("ai/src/route/client.ts", "headers: { ...headers, ...resolved.http?.headers }",
+     "headers: { ...resolved.http?.headers, ...headers }", "UP-10"),
+    ("ai/src/route/transport/http.ts", "...input.request.http?.headers,", "...input.request.headers,", "UP-10"),
+    # UP-12: protocol support, the compiled body, and the `native` options carrier.
+    ("ai/src/effort-updates.ts",
+     "Api.record(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
+     "stripEffortUpdates(request)", "UP-12"),
+    ("ai/src/route/client.ts", "const body = yield* api.protocol.body.from(resolved)",
+     "const body = yield* api.protocol.body.from(request)", "UP-12"),
+    ("ai/src/protocols/openai-responses.ts", "if (request.native?.contextManagement !== undefined) return false",
+     "if (request.providerOptions?.contextManagement !== undefined) return false", "UP-12"),
+    # UP-14: every Code Mode path runs the hook's input; a hook's error survives; expiry re-runs the same call.
+    ("core/src/tool.ts", ": executeTool(codemode.tool, name, event.input, ctx, reachable)",
+     ": executeTool(codemode.tool, name, input.call.input, ctx, reachable)", "UP-14"),
+    ("core/src/tool.ts", "if (found) return yield* background(context, run)",
+     "if (found) return yield* background(context, (ctx) => executeTool(found.registration, found.id, "
+     "input.call.input, ctx, reachable))", "UP-14"),
+    ("core/src/tool.ts", "if (error instanceof Tool.Error) return error",
+     'if (error instanceof Tool.Error) return new Tool.Error({ message: "failed" })', "UP-14"),
+    ("core/src/mcp/connection.ts", "return replacement ? attempt(replacement) : Effect.fail(error)",
+     "return Effect.fail(error)", "UP-14"),
+    ("core/src/mcp/index.ts", "            call(connection).pipe(",
+     "            connection.callTool({ name: input.name, args: {}, sessionID: input.sessionID }).pipe(", "UP-14"),
+    # UP-16: the renamed publisher's identities, the step's use of it and the shared native-id key.
+    ("core/src/session/runner/publish-stream-event.ts",
+     "bus.publish(SessionEvent.Step.Started, {\n      sessionID: input.sessionID,", "bus.publish(SessionEvent.Step.Started, {",
+     "UP-16"),
+    ("core/src/session/runner/step.ts", 'from "./publish-stream-event.js"', 'from "./publish-other.js"', "UP-16"),
+    ("ai/src/provider.ts", "metadataKey: api.metadataKey ?? input.metadataKey ?? input.id,",
+     "metadataKey: api.metadataKey,", "UP-16"),
+    ("ai/src/protocols/open-responses.ts", "StreamEvent.toolInputStart({\n        id: item.call_id,",
+     "StreamEvent.toolInputStart({\n        id: item.id,", "UP-16"),
+    # UP-17: registration, and every callTool message against the plugin's NOT_SENT_MESSAGE in both directions.
+    ("core/src/tool/mcp.ts", "namespace: namespace(tool.server),", "namespace: undefined,", "UP-17"),
+    ("core/src/mcp/index.ts",
+     "lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling "
+     "it again.", "failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?", "UP-17"),
+    ("core/src/mcp/index.ts", 'on ${owner} "${server}" failed: ${error.message}`',
+     'on ${owner} "${server}" errored: ${error.message}`', "UP-17"),
+    # UP-18 and UP-15: the list reads cached keys only; the catalog handler still serves available models.
+    ("server/src/handlers/debug.ts", "return yield* locations.keys", "return yield* locations.reload", "UP-18"),
+    ("core/src/location-services.ts", "const cached = Effect.map(RcMap.keys(inner.rcMap),",
+     "const cached = Effect.map(RcMap.values(inner.rcMap),", "UP-18"),
+    ("server/src/handlers/model.ts", "response(models.available(ctx.query.types))", "response(models.all())", "UP-15"),
+    # WR-01: only prepareResume admits a resume, and an exhausted turn releases its claim with its Failed event.
+    ("core/src/session/execution/restart.ts", "return yield* prepareResume(sessionID)", "return true", "WR-01"),
+    ("core/src/session/execution/restart.ts",
+     "                return false\n              }\n              return yield* prepareResume(sessionID)",
+     "                return true\n              }\n              return yield* prepareResume(sessionID)", "WR-01"),
+    ("core/src/session/execution/restart.ts", "{ commit: (seq) => store.release(sessionID, seq) }", "{}", "WR-01"),
+    # WR-03: a shell being handed over is left running by the job and by the call's durable cancel.
+    ("core/src/tool/plugin/shell.ts", "if (!data.automation && shell.handoffPrepared(data.shellID)) return",
+     "if (!data.automation && false) return", "WR-03"),
+    ("core/src/tool/plugin/shell.ts", "onSome: cancel,", "onSome: () => Effect.void,", "WR-03"),
+    ("core/src/shell.ts", "handoffPrepared: (id) => daemonRuns?.get(id) !== undefined && daemon.handoffPrepared(),",
+     "handoffPrepared: () => false,", "WR-03"),
+    ("client/src/service-probe.ts", 'process.env["XDG_STATE_HOME"] || join(', 'process.env["XDG_CONFIG_HOME"] || join(',
+     "WR-03"),
+])
+def test_overlay_v2_4_5_shape_change_fails_its_group(tmp_path, rel, old, new, uid):
+    packages = overlaid_v2_4_5(tmp_path / "candidate")
+    path = packages / rel
+    text = path.read_text()
+    assert text.count(old) == 1, f"overlay drift: `{old}` in {rel}"
+    path.write_text(text.replace(old, new, 1))
+    output = run_checker(packages).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output
+
+
+def test_up17_reads_the_plugins_own_not_sent_match(tmp_path):
+    """A NOT_SENT_MESSAGE that also caught 2.4.5's lost-reply message would retry a call that may have run."""
+    repo = tmp_path / "repo"
+    for rel in LOCAL_FILES:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, repo / rel)
+    plugin = repo / "plugins/mcp-fetch-timeout.ts"
+    lines = plugin.read_text().split("\n")
+    at = next(i for i, line in enumerate(lines) if line.startswith("const NOT_SENT_MESSAGE = /"))
+    lines[at] = ('const NOT_SENT_MESSAGE = /^MCP tool "[^"]+" on server "workflowy" (?:failed: ECONNREFUSED: Unable to '
+                 r'connect\. Is the computer able to access the url\?|lost its reply.*)$/')
+    plugin.write_text("\n".join(lines))
+    packages = overlaid_v2_4_5(tmp_path / "candidate")
+    output = run_checker(packages, repo=repo).stdout
+    assert row_marks(output)["UP-17"] == "❌", output
+    assert "would be retried" in output
 
 
 # ───────────────────────────── WR-03: the PTY handoff --warm drives ─────────────────────────────

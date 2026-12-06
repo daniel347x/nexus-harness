@@ -280,7 +280,8 @@ held notice and note pointer enters the engine's one digest with a deterministic
 source key; a repeat of the same source returns the first line. Queued lines ride
 the next message that reaches the Conductor, under `From the Switchboard, not Dan
 · since you last looked:`: a Switchboard delivery, a program steer, a successor's
-ignition or a question. They are taken only on a delivered or pending receipt; a
+ignition or, in an adopted program, a question. They are taken only on a
+delivered or pending receipt; a
 refused or unknown send leaves them queued. `oc.sh switchboard status --program P`
 and `return-status` list them meanwhile. There is no queue cap, age drain or
 count-based wake.
@@ -300,22 +301,23 @@ quiet: it is set aside and sent at once as an ordinary steer, and the engine ver
 refuses (exit 2) a request whose sender label or text claims Dan's words or a
 ruling. In an adopted program the line is read at the next Switchboard delivery
 or any other message. In an unadopted one, the Conductor's own background wait
-ending is not a message: the line waits for the next steer, question, delivery
-or ignition.
+ending is not a message and a question carries no queued lines: the line waits
+for the next steer, delivery or ignition.
 
 `--queue` is different: it is a real steer whose delivery waits out the target's
 open turn; it is sent, and it can wake.
 
-**A question carries the queued lines.** `oc.sh ask` to a program's current
-Conductor prepares the digest (`return-message`) immediately before the send,
+**In an adopted program a question carries the queued lines.** `oc.sh ask` to an
+adopted program's current Conductor prepares the digest (`return-message`) immediately before the send,
 after persisting its `attachment` in the ask ledger, so the lines ride inside the
 same question input. After the native outcome it marks exactly that snapshot
 taken under the native message key (`return-message-receipt`: `delivered` on
 Claude and Antigravity, `pending` for OpenCode's queued delivery). There is no
 second send and no shifted answer window; `--wait-on` repeats a lost receipt under
 the same attachment. If preparation fails, the question goes unchanged, the lines
-stay queued and the ledger records the gap. A question to an ordinary worker
-carries nothing.
+stay queued and the ledger records the gap. A question to an unadopted program's
+Conductor, or to an ordinary worker, carries nothing and goes exactly as before:
+no digest, no ledger `attachment`, no `⚠️` line.
 
 ## Relay targets and clock starts
 

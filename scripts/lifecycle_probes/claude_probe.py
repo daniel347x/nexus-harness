@@ -37,6 +37,10 @@ restart command. Its signals are SIGTERM for warm departure and SIGKILL for the
 second trial's abrupt end during an admitted close, to its own host subprocess only;
 native sessions are closed through their runtime's ordinary close. Both modes
 record owned IDs before follow-up work and attempt cleanup on a discarded run.
+If an L1 observer stops after its second input and before close, --continue-from
+can read that run's saved first-turn record, original baseline and owned ID into
+a separate output directory. It sends neither of the two completed inputs again,
+records the sampling gap, and finishes the unchanged close and resume assertions.
 """
 
 from __future__ import annotations
@@ -725,16 +729,22 @@ class Probe:
     #   id=claude-probe@Probe.assert_close,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Prepare L1 with two native Claude turns normal close and compared ancestry and environment-binding censuses plus drain descriptor lock and retained-row proofs; assert the installed launch is collectable and resume the same conversation as a new generation before final cleanup closes it again.,
+    #   comment=Measure L1 with two native Claude turns or continue saved evidence without resending inputs; keep the original baseline and census drain descriptor lock collection and retained-row checks, identify the installed claude_context_mcp.py helper within the owned census, then resume and close the new generation normally.,
     # ]
     def assert_close(self) -> None:
-        """L1: two turns, close, tree/drain/row proof, resume the retained conversation, close again."""
-        baseline = self.sampler.sample()
-        session = self.launch_owned("claude", self.args.socket)
-        first = self.wait_owned_turn(session)
-        self.oc("Owned second turn", "seat", "resume", session,
-                "--socket", self.args.resume_socket, "--no-wait")
-        second = self.wait_owned_turn(session)
+        """L1: use two native input records, then the same close/retention/resume assertions in either observer leg."""
+        continued = getattr(self, "continuation", None)
+        if continued:
+            baseline = continued["baseline"]
+            session, first = continued["session"], continued["first_record"]
+            second = self.wait_owned_turn(session)
+        else:
+            baseline = self.sampler.sample()
+            session = self.launch_owned("claude", self.args.socket)
+            first = self.wait_owned_turn(session)
+            self.oc("Owned second turn", "seat", "resume", session,
+                    "--socket", self.args.resume_socket, "--no-wait")
+            second = self.wait_owned_turn(session)
         self.check("Two distinct inputs ended in the same native generation",
                    bool(first.get("last_input_uuid"))
                    and first.get("last_input_uuid") != second.get("last_input_uuid")
@@ -755,7 +765,7 @@ class Probe:
                    comparison=before_close["census_comparison"])
         self.check("The native Claude process and its context helper were observed",
                    any(is_claude_print(row) for row in before_close["processes"])
-                   and any(Path(arg).name in ("context_mcp.py", "cc_context_mcp.py")
+                    and any(Path(arg).name in ("context_mcp.py", "claude_context_mcp.py")
                            for row in before_close["processes"] for arg in row["argv"]),
                    processes=before_close["processes"])
         self.close_owned(session)
@@ -1006,12 +1016,13 @@ class Probe:
     #   id=claude-probe@Probe.run_assertions,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Run the requested L1 or isolated L5 measurement on demand and write one JSON verdict with individual evidence checks owned session IDs exact cleanup results and source identity; failed and discarded runs still attempt each owned runtime close without signalling native sessions or forgetting data.,
+    #   comment=Run L1 or isolated L5 and write a JSON verdict with evidence checks owned IDs cleanup and source identity; an explicit L1 continuation restores the saved first-turn record original baseline and recorded incarnations without replay, and names the observer interruption and sampling gap beside the verdict.,
     # ]
     def run_assertions(self) -> dict:
-        """One JSON verdict, including cleanup failures; never used by the unit test runner."""
+        """One JSON verdict, including cleanup failures and any explicit observer continuation."""
         started, errors, cleanup = utc(), [], []
         baseline = None
+        continuation_evidence = None
         if self.args.assertion == "L5":
             self.isolated_root = self.output / f"isolated-state-{os.getpid()}"
             self.env["OC_CLAUDE_HOST_SOCKET"] = f"/tmp/opencode/re7euz-l5-{os.getpid()}.sock"
@@ -1020,6 +1031,38 @@ class Probe:
                       else self.host("Initial assertion health", "health")["value"])
             self.sampler = Sampler(self.output, health, self.args.poll)
             baseline = self.sampler.sample()
+            if getattr(self.args, "continue_from", None):
+                prior = self.args.continue_from
+                commands = json.loads((prior / "commands.json").read_text())
+                samples = [json.loads(line) for line in (prior / "samples.jsonl").read_text().splitlines()]
+                first_read = next(row for row in commands if row["label"] == "Owned Claude record")
+                first_record = json.loads(Path(first_read["stdout"]).read_text())
+                baseline = samples[0]
+                self.continuation = {"baseline": baseline, "first_record": first_record,
+                                     "session": first_record["execution_id"]}
+                self.sampler.sid = first_record["execution_id"]
+                self.owned = json.loads((prior / "owned_sessions.json").read_text())
+                for owned in self.owned:
+                    self.remember_owned(owned["session"], owned["backend"])
+                for sample in samples:
+                    for process in sample["processes"]:
+                        self.sampler.tracked[process["pid"]] = process["start_ticks"]
+                write_json(self.output / "owned_sessions.json", self.owned)
+                prior_health = json.loads(Path(commands[0]["stdout"]).read_text())
+                self.check("Continuation retained the original host incarnation",
+                           prior_health.get("process_witness") == health.get("process_witness"),
+                           before=prior_health.get("process_witness"), after=health.get("process_witness"))
+                resumed_sample = self.sampler.sample()
+                continuation_evidence = {
+                    "prior_output": str(prior), "prior_source": json.loads((prior / "probe_source.json").read_text()),
+                    "observer_restarted_at": started, "last_sample_before": samples[-1]["at"],
+                    "first_sample_after": resumed_sample["at"],
+                    "cause": "The shell tool terminated the original observer at its 120-second background timeout",
+                    "sampling_qualification": "The gap between observers was not sampled; no uninterrupted sampling is claimed",
+                    "continuation_point": "After the second input and before the first close",
+                }
+                started = commands[0]["started_at"]
+                write_json(self.output / "continuation.json", continuation_evidence)
             self.sampler.thread.start()
             if self.args.assertion == "L1":
                 self.assert_close()
@@ -1065,6 +1108,7 @@ class Probe:
                    "contract": "[ap:E7O4O0] rev 1.1, section 8.2",
                    "started_at": started, "finished_at": utc(), "status": "pass" if passed else "fail",
                    "checks": self.assertion_checks, "sessions": self.owned, "cleanup": cleanup, "errors": errors,
+                   "continuation": continuation_evidence,
                    "isolation": {"socket": self.env.get("OC_CLAUDE_HOST_SOCKET"),
                                  "state_root": str(self.isolated_root) if self.args.assertion == "L5" else None,
                                  "host_pid": self.isolated_host.pid if self.isolated_host else None,
@@ -1182,7 +1226,7 @@ class Probe:
 #   id=claude-probe@main,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Entry point for an owned Claude lifecycle measurement a read-only census or prepared L1 and isolated L5 assertions; writes a JSON verdict for assertion runs and uses published launchers with an explicit isolated socket for every L5 child operation.,
+#   comment=Entry point for Claude lifecycle measurements a read-only census L1 assertions with explicit saved-evidence continuation or isolated L5; writes a JSON verdict and records an L1 observer gap without resending prior inputs, while every L5 child uses its isolated socket.,
 # ]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1196,6 +1240,8 @@ def main() -> int:
     parser.add_argument("--resume-socket")
     parser.add_argument("--session", help="exact owned seat ID for native reattachment")
     parser.add_argument("--neon-socket", help="the trivial Neon assignment used only by isolated L5")
+    parser.add_argument("--continue-from", type=Path,
+                        help="continue L1 after the second input from an interrupted run's saved evidence")
     parser.add_argument("--not-before", help="ISO timestamp of the measurement validity boundary")
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
@@ -1211,6 +1257,8 @@ def main() -> int:
         parser.error("--assert is a fresh run, not a census or a pre-existing session resume")
     if args.assertion == "L5" and not args.neon_socket:
         parser.error("L5 needs --neon-socket")
+    if args.continue_from and args.assertion != "L1":
+        parser.error("--continue-from is the saved-evidence continuation of L1")
     if args.not_before:
         boundary = datetime.fromisoformat(args.not_before.replace("Z", "+00:00")).timestamp()
         time.sleep(max(0, boundary - time.time()))

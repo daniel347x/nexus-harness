@@ -4,8 +4,11 @@ The docs are the operator reference; the Toolkit owns judgment. This test reads 
 §10.2, parses their examples with the real owners (the `then` grammar, U1's next-descriptor and start compilers, the
 switchboard and steer parsers) and checks that no destination introduces a mandatory Conductor acceptance per
 delegated check, a whole-page support read, a fork, a second loop or sender, a cap, or an override of `off`.
-The Toolkit half of the §9.1 row (captured page edits and readbacks) belongs to whoever applies those pages.
+The Toolkit half of the §9.1 row is the captured inventory of the Toolkit pages applied so far, checked with U1's
+`_witness`: evidence of each edit and its readback, not a second rule owner, and no claim that a live page still has
+its captured bytes.
 """
+import json
 import re
 from pathlib import Path
 
@@ -17,6 +20,7 @@ import conductor_return_rules as R
 import oc_steer
 import oc_switchboard
 import relay_piece_checks
+from test_conductor_bookkeeping_docs import _witness
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +30,7 @@ BOOK = DOCS / "conductor-bookkeeping.md"
 RELAY = DOCS / "relay.md"
 REFERENCE = DOCS / "REFERENCE.md"
 HOST = DOCS / "claude-headless-host.md"
+INVENTORY = ROOT / "scripts/fixtures/return_loop_toolkit_inventory.json"
 
 # The five ordinary (non-relay) uses of contract §6.8, each a marked example in the operator reference, with the
 # jobs its U1 operation starts (the `job:KEY` references must name one).
@@ -168,3 +173,17 @@ def test_runtime_forms_and_prohibitions_inventory(capsys):
                        ("host", host)):
         for pattern in FORBIDDEN:
             assert not re.search(pattern, text), (name, pattern)
+
+    # The Toolkit half: each applied page's captured edits and readback, witnessed as U1's are. Every applied
+    # passage names the adopted path in its own words; every other item of the draft is listed as held.
+    inventory = json.loads(INVENTORY.read_text(encoding="utf-8"))
+    assert inventory["schema_version"] == 1 and inventory["contract"] == "[ap:YTGG90]"
+    items = []
+    for row in inventory["pages"]:
+        for page in (row, row["rationale"]):
+            _witness(page)
+            items += page["draft_items"]
+            for edit in page["edits"]:
+                assert "adopted" in edit["after"], (page["handle"], edit["after_lines"])
+    held = [row["draft_item"] for row in inventory["held"]]
+    assert sorted(items + held, key=int) == [str(n) for n in range(1, 23)]

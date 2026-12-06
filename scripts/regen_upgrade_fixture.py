@@ -43,6 +43,8 @@ EXTRA = {
     "plugin/src/promise/session.ts": ['"model.request": SessionModelRequest', '"context"', '"get"', "  response: Response"],
     "core/src/session/affinity.ts": ["session.parentID ?? session.fork?.sessionID ?? session.id"],
     "plugin/src/promise/tool.ts": ["readonly transform"],
+    # UP-04 matches the active list's promise over the whole file ("Sessions absent|missing from the result are …").
+    "protocol/src/groups/session.ts": ["from the result are"],
 }
 # Only these version-sensitive H4 inputs get a committed provenance manifest; every other locus keeps the existing
 # generator behavior and bytes. The manifest is new: no earlier candidate/manifest.json is assumed or validated.
@@ -73,7 +75,7 @@ def block(self, rel, marker, body_marker=None):
     chunk, locus = orig_block(self, rel, marker, body_marker)
     text = self.read(rel)
     if chunk is not None and text is not None:
-        at = text.find(marker)
+        at, _ = M.find_first(text, marker)  # a marker may be a tuple of a locus's alternative shapes
         end = text.find(chunk, at) + len(chunk)
         record(rel, text, at, end)
     return chunk, locus
@@ -83,7 +85,7 @@ def window(self, rel, start, end=None):
     chunk, locus = orig_window(self, rel, start, end)
     text = self.read(rel)
     if chunk is not None and text is not None:
-        at = text.find(start)
+        at = text.find(chunk)
         record(rel, text, at, at + len(chunk))
     return chunk, locus
 
@@ -92,9 +94,10 @@ def need_in(self, check, rel, patterns, root="packages"):
     if root == "packages":
         text = self.read(rel)
         for pattern in patterns:
-            at = text.find(pattern) if text is not None else -1
-            if at >= 0:
-                record(rel, text, at, at + len(pattern))
+            for shape in (pattern if isinstance(pattern, tuple) else (pattern,)):
+                at = text.find(shape) if text is not None else -1
+                if at >= 0:
+                    record(rel, text, at, at + len(shape))
     return orig_need_in(self, check, rel, patterns, root)
 
 
