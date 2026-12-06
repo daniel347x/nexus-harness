@@ -11,11 +11,12 @@
 
 The wall-clock optimizer (design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]) is a frontier seat the Conductor starts
 in two modes: `clock` (default, every few hours to find any way the program could finish sooner) and `tower` (control
-tower outside the program clearing mapped-source specifications at takeoff and landing). `start` is the one command: in
+tower outside the program clearing mapped-source specifications in one combined flight by default, or optional takeoff
+and landing). `start` is the one command: in
 clock mode it refuses while a pass runs (exit 2), builds the digest, picks the seat from the `wallclock_optimizers`
 ladder (exit 3 when no rung is open), writes the socket and its prompt, starts the seat --no-wait and prints the
 background wait. With `--mode tower` it uses the same frontier ladder and `--row ANALYST.wallclock` support stamp,
-builds no digest, writes a Tower takeoff/landing prompt, leaves clock-mode pass state (`last_start`, `last_done`, `skip`,
+builds no digest, writes a Tower clearance prompt, leaves clock-mode pass state (`last_start`, `last_done`, `skip`,
 `reminders`) and the hot list untouched, and never calls `done` (recorded under `tower_history` so `pass_timing` keeps
 clock cadence isolated). Clock passes end with `done`, which says when the next is due; `skip` is the Conductor's
 recorded exception; `release` is the operator's word that a pass which cannot settle holds its slot no longer (a native
@@ -942,9 +943,9 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
     if mode == "tower":
         return "\n".join([
             "session_role: WALLCLOCK_OPTIMIZER",
-            (f"You are this program's wall-clock optimizer in **Tower mode** (takeoff and landing). Read your manual first: {MANUAL} (§6). "
+            (f"You are this program's wall-clock optimizer in **Tower mode** (one combined flight by default, or optional takeoff and landing when chosen by the caller — never your choice to split). Read your manual first: {MANUAL} (§6). "
              "You sit outside the program as a control tower: not an audit, no code or specification edits, and no design proposals of your own. "
-             "Grill the specification author in `grill-me` frontier rounds using `CODEBASE-DESIGN.md` vocabulary (the deletion test first at landing), "
+             "Grill the specification author in `grill-me` frontier rounds using `CODEBASE-DESIGN.md` vocabulary (checking committed ground truth first and pressing the deletion test on the Architecture delta), "
              "and write your clearance ruling (`cleared` or `not cleared`, with unanswered questions and any curation pass ordered or started) in `## Result` of this socket."),
             "",
             f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
@@ -1042,7 +1043,7 @@ def _read_text(path: str | None) -> str | None:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]: the Conductor's one command for a wall-clock optimizer pass (clock mode, default) or a Tower takeoff/landing clearance seat (--mode tower). Clock mode refuses while a clock pass runs (exit 2, naming it), builds the digest since the last pass, writes ⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · agent (#prog-recon), and records last_start/history while clearing skip/reminders. Tower mode uses the same frontier ladder (choose_seat; exit 3 when no rung is open) and --row ANALYST.wallclock support stamp, builds no digest, writes ⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · agent (#prog-recon), and records only tower_history so clock cadence and hot-list state stay untouched. --dry-run reads only.,
+#   comment=oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]: the Conductor's one command for a wall-clock optimizer pass (clock mode, default) or a Tower clearance seat (--mode tower: one combined flight by default, or optional takeoff/landing). Clock mode refuses while a clock pass runs (exit 2, naming it), builds the digest since the last pass, writes ⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · agent (#prog-recon), and records last_start/history while clearing skip/reminders. Tower mode uses the same frontier ladder (choose_seat; exit 3 when no rung is open) and --row ANALYST.wallclock support stamp, builds no digest, writes ⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · agent (#prog-recon), and records only tower_history so clock cadence and hot-list state stay untouched. --dry-run reads only.,
 # ]
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False,
               mode: str = "clock") -> int:
@@ -1144,7 +1145,7 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"🛎️ Collect it beside your wait, in the background (Claude Code Bash run_in_background: true; OpenCode "
               f"background: true); exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
         print(f"   Record it as support (quick_state.support, or ConductorState in_flight): the Tower · "
-              f"{socket} · {sid}. Its Result carries its takeoff/landing clearance ruling (cleared or not cleared); "
+              f"{socket} · {sid}. Its Result carries its clearance ruling (cleared or not cleared); "
               "it leaves the clock-mode hot list and `oc.sh optimizer done` untouched.")
         return 0
     st["last_start"] = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"], "digest": digest_path,
@@ -1874,11 +1875,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh optimizer", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("start", help="start a wall-clock optimizer pass (clock mode, default: digest, seat, socket, "
-                                     "--no-wait start; exit 2 a pass runs, 3 no rung open) or a Tower takeoff/landing "
-                                     "clearance seat (--mode tower: no digest, leaves clock state untouched)")
+                                     "--no-wait start; exit 2 a pass runs, 3 no rung open) or a Tower clearance seat "
+                                     "(--mode tower: one combined flight by default, or optional takeoff/landing; no digest, leaves clock state untouched)")
     s.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
     s.add_argument("--mode", choices=MODES, default="clock",
-                   help="clock (default: wall-clock pass with digest and hot list) or tower (specification takeoff/landing clearance, no digest or hot list)")
+                   help="clock (default: wall-clock pass with digest and hot list) or tower (specification clearance — one combined flight by default, or optional takeoff/landing; no digest or hot list)")
     s.add_argument("--note-file", help="what only the Conductor knows (what comes next, a suspicion), passed verbatim "
                                        "into the prompt; - reads stdin")
     s.add_argument("--agent", help="another frontier seat (a quick-* agent), as a StageConfiguration "

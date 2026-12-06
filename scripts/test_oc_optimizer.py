@@ -1141,6 +1141,11 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
     assert prompt.startswith("session_role: WALLCLOCK_OPTIMIZER\n")
     for line in (
         "Tower mode",
+        "one combined flight by default",
+        "optional takeoff and landing",
+        "never your choice to split",
+        "committed ground truth first",
+        "pressing the deletion test on the Architecture delta",
         "[ap:3XGMY1]",
         "cleared",
         "not cleared",
@@ -1164,6 +1169,8 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
     assert st["tower_history"][0]["socket"] == "[ap:SOCKET]"
     assert "oc_seat.sh wait cc-12345678-1234-1234-1234-123456789abc --max 3000" in out
     assert "Tower started:" in out
+    assert "Its Result carries its clearance ruling (cleared or not cleared);" in out
+    assert "takeoff/landing clearance ruling" not in out
 
 
 def test_tower_start_dry_run_agent_override_wall_and_running_clock_pass(start_env, state, monkeypatch, capsys):
