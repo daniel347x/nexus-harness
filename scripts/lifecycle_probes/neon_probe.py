@@ -38,7 +38,7 @@ Prepared first-frontier measurements, run only after the Conductor releases the
 hold, reopens Neon and clears L3's roughly fifteen-minute scenario:
 
     python3 scripts/lifecycle_probes/neon_probe.py measure --assert L3 \
-        --output /absolute/scratch/L3 --program '[ap:PROGRAM]' --duration 900
+        --output /absolute/scratch/L3 --program '[ap:PROGRAM]' --duration 1800
     python3 scripts/lifecycle_probes/neon_probe.py measure --assert L4 \
         --output /absolute/scratch/L4 --program '[ap:PROGRAM]' --duration 300
 
@@ -56,6 +56,9 @@ differences require an observer or narrower rule. Only inability to decide is a
 measurement failure; process release still has its own pass/fail checks. Each
 Stop's fullyIdle is retained beside native task text, and process censuses use
 both private environment bindings and ancestry.
+The Conductor's live clarification gives each L3 turn up to ten minutes and
+samples descriptors immediately, thirty seconds and two minutes after each
+close. This is observation time, not a deadline imposed on native work.
 """
 from __future__ import annotations
 
@@ -448,6 +451,7 @@ class AssertionRun:
             "binding_census_unreadable_pids": unreadable,
             "binding_hashes_by_generation": dict(self.bindings),
             "stop_and_task_evidence": self.stop_task_evidence(),
+            "turn_witness_timing": self.turn_witness_timing(),
             "host_zombies": [row for row in table.values()
                              if row["ppid"] == host_pid and row["state"] == "Z"],
             "host_identity": {key: health.get(key) for key in (
@@ -501,6 +505,43 @@ class AssertionRun:
             })
         return answer
 
+    def turn_witness_timing(self):
+        """Retain correlated response and Stop clocks without a state observation."""
+        with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True) as db:
+            receipts = [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM agy_records WHERE kind='receipt' AND host_uuid=?", (self.eid[4:],))]
+            hooks = [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=?", (self.eid[4:],))]
+            times = dict(db.execute(
+                "SELECT seq,time FROM agy_events WHERE host_uuid=? AND kind='native hook'", (self.eid[4:],)))
+        receipts.sort(key=lambda receipt: (receipt.get("accepted_at", 0), receipt["message_uuid"]))
+        answer = []
+        for index, receipt in enumerate(receipts):
+            lower = receipt.get("accepted_at", 0)
+            upper = receipts[index + 1].get("accepted_at") if index + 1 < len(receipts) else None
+            response_at = receipt.get("response_at")
+            stops = []
+            for hook in hooks:
+                at = times.get(hook["cursor"])
+                if (hook.get("event") != "Stop" or hook.get("generation") != receipt.get("generation")
+                        or at is None or at < lower or upper is not None and at >= upper):
+                    continue
+                stops.append({
+                    "callback_id": hook["callback_id"], "at": at, "at_utc": utc(at),
+                    "fullyIdle": (hook.get("payload") or {}).get("fullyIdle"),
+                    "seconds_after_response": at - response_at if response_at is not None else None})
+            stops.sort(key=lambda stop: stop["at"])
+            answer.append({
+                "message_uuid": receipt["message_uuid"], "generation": receipt.get("generation"),
+                "rpc_id": receipt.get("rpc_id"), "accepted_at": lower,
+                "response_at": response_at, "response_at_utc": utc(response_at) if response_at else None,
+                "response": receipt.get("response"), "completed": receipt.get("completed"),
+                "stop_arrived": bool(stops), "stops": stops,
+                "seconds_observed_after_response": time.time() - response_at if response_at else None,
+                "basis": "Host receipt response_at and native hook event clocks, bounded by the next accepted input. "
+                         "A negative delay means the Stop was already present before the ACP response."})
+        return answer
+
     def changes(self, label):
         while True:
             page = self.call("antigravity", operation="changes", since=self.cursor, limit=200)
@@ -513,12 +554,15 @@ class AssertionRun:
             if not page["has_more"]:
                 return self.card
 
-    def observe(self, label, predicate):
+    def observe(self, label, predicate, *, seconds=None, observed=None):
         # --duration bounds this measurement's observation, not native work.
         # No state, context, list, wait or transcript reconciliation is called.
-        while time.monotonic() < self.deadline:
+        until = self.deadline if seconds is None else time.monotonic() + seconds
+        while time.monotonic() < until:
             card = self.changes(label)
-            self.census(label)
+            sample = self.census(label)
+            if observed is not None:
+                observed(card, sample)
             if card and predicate(card):
                 return card
             time.sleep(self.args.interval)
@@ -536,7 +580,7 @@ class AssertionRun:
         write_json(self.output / f"receipt_{mid}.json", answer)
         return mid
 
-    def launch(self):
+    def launch(self, *, turn_observation=None):
         sys.path.insert(0, str(SCRIPTS))
         from claude_headless.antigravity import compose_quick_worker_prompt
 
@@ -555,9 +599,10 @@ class AssertionRun:
         self.send("This is an owned lifecycle measurement, not a repository job. "
                   "Reply with one short sentence, use no tools and then finish your turn. "
                   "No Workflowy Result is required.")
-        return self.observe("first turn settled", lambda card: card.get("phase") == "done")
+        return self.observe("first turn settled", lambda card: card.get("phase") == "done",
+                            seconds=turn_observation)
 
-    def close(self, label, *, cleanup=False):
+    def close(self, label, *, cleanup=False, aftercare=False):
         before = self.census(label + " before close")
         record = before["record"]
         answer = self.call(
@@ -565,8 +610,11 @@ class AssertionRun:
             only_if_idle=not cleanup, force=cleanup, timeout=30.0,
             **({"authority": "This lifecycle probe owns this exact execution and is closing its failed run."}
                if cleanup else {}))
+        closed_at = time.monotonic()
         after = self.census(label + " after close")
-        result = {"label": label, "reply": answer, "before": before, "after": after}
+        result = {"label": label, "reply": answer, "before": before, "after": after,
+                  "aftercare": [{"requested_offset_s": 0, "observed_offset_s": time.monotonic() - closed_at,
+                                 "sample": after}]}
         self.closes.append(result)
         write_json(self.output / "closes.json", self.closes)
         absent = not after["processes"] and not after["binding_processes"] and not after["ancestry_processes"]
@@ -589,27 +637,50 @@ class AssertionRun:
         self.check(label + " retained conversation identity",
                    record.get("native_session_id") == after["record"].get("native_session_id"),
                    {"before": record, "after": after["record"]})
+        if aftercare:
+            # Conductor addition [ap:3RM3SS]: preserve the immediate result,
+            # then measure delayed descriptor release rather than erasing it.
+            for offset in (30, 120):
+                time.sleep(max(0, closed_at + offset - time.monotonic()))
+                sample = self.census(label + f" aftercare at {offset} seconds")
+                result["aftercare"].append({
+                    "requested_offset_s": offset, "observed_offset_s": time.monotonic() - closed_at,
+                    "sample": sample})
+                write_json(self.output / "closes.json", self.closes)
+                self.check(label + f" process tree absent at {offset} seconds",
+                           not sample["processes"] and not sample["binding_processes"]
+                           and not sample["ancestry_processes"], sample)
+            last = result["aftercare"][-1]["sample"]["host_process"]
+            self.check(label + " descriptors released by two-minute aftercare",
+                       bool(last) and "fd_error" not in last and last.get("fds") == [], last)
         return after
 
     def l3(self):
         task_ids, mid, checkpoint_error = [], None, None
         try:
-            first = self.launch()
+            first = self.launch(turn_observation=600)
             self.check("first turn settled through changes", first["phase"] == "done", first)
             mid = self.send(
                 "Second lifecycle input: use the native run_command tool once to start sleep 30 "
                 "as a background task with WaitMsBeforeAsync set to 1000. Finish your own turn "
                 "while that task is still running. Do not poll or call manage_task. When the "
                 "native task completion wakes you, acknowledge it and finish. Do no other work.")
-            waiting = self.observe(
-                "idle agent with background work",
-                lambda card: card.get("own_turn") == "idle" and ((card.get("tasks") or {}).get("count") or 0) > 0)
-            task_ids = [item["id"] for item in (execution_rows(self.eid)[0].get("tasks") or {}).get("items", [])]
+            waiting = []
+
+            def background_checkpoint(card, sample):
+                if card and card.get("own_turn") == "idle" and (
+                        (card.get("tasks") or {}).get("count") or 0) > 0:
+                    if not waiting:
+                        waiting.append(card)
+                    task_ids.extend(item["id"] for item in (sample["record"].get("tasks") or {}).get("items", [])
+                                    if item.get("id") not in task_ids)
+
             final = self.observe(
                 "background completion and wake settled",
-                lambda card: card.get("phase") == "done" and card.get("last_input_uuid") == mid)
+                lambda card: card.get("phase") == "done" and card.get("last_input_uuid") == mid,
+                seconds=600, observed=background_checkpoint)
             self.l3_checkpoint_error = (
-                None if waiting["phase"] == "waiting" and final["phase"] == "done"
+                None if waiting and waiting[0]["phase"] == "waiting" and final["phase"] == "done"
                 else "The stored phase did not match the named background-work checkpoints.")
         except AssertionError as failure:
             checkpoint_error = str(failure)
@@ -621,7 +692,7 @@ class AssertionRun:
             self.l3_final_state(mid, task_ids)
         record, _ = execution_rows(self.eid)
         native_id, generation = record["native_session_id"], record["generation"]
-        self.close("first generation", cleanup=checkpoint_error is not None)
+        self.close("first generation", cleanup=checkpoint_error is not None, aftercare=True)
         reply = self.call("antigravity", operation="resume", execution_id=self.eid)
         write_json(self.output / "resume.json", reply)
         resumed = self.observe("new generation ready", lambda card: card.get("ready")
@@ -633,7 +704,7 @@ class AssertionRun:
         # Resume alone is not positive settled-turn proof in the new generation.
         # Release this owned attachment through the operator close, without a
         # third prompt or an invented idle claim.
-        self.close("resumed generation", cleanup=True)
+        self.close("resumed generation", cleanup=True, aftercare=True)
 
     def l3_final_state(self, mid, task_ids):
         final = self.changes("last stored card before final state")
@@ -666,6 +737,7 @@ class AssertionRun:
             outcome=("boundary evidence suffices in this case" if matches and decisive else
                      "an owner-side observer or a narrower rule is needed" if decisive else "cannot decide"),
             checkpoint_difference=self.l3_checkpoint_error, stop_and_task_evidence=stops)
+        comparison["turn_witness_timing"] = after_state["turn_witness_timing"]
         write_json(self.output / "L3_comparison.json", comparison)
         self.check("L3 measurement decides between its two valid outcomes", decisive, comparison)
         self.check("exactly one explicit state observation",
@@ -785,7 +857,7 @@ class AssertionRun:
 #   id=opc@neon_lifecycle_assertions,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Run rev 1.1 L3 two-outcome boundary evidence with Stop task text and independent binding and ancestry censuses or L4 active-turn waiter cost; retain preallocated identity and JSON checks and close only owned generations including failed runs.,
+#   comment=Run L3 two-outcome boundary evidence with per-turn Stop timing and 0 30 and 120 second close aftercare or L4 active-turn waiter cost; checkpoint identity and checks and close only owned generations with independent binding and ancestry censuses.,
 # ]
 def run_assertions(args):
     run, error, baseline = None, None, None
@@ -803,7 +875,8 @@ def run_assertions(args):
             last_generation = ((run.closes[-1].get("reply") or {}).get("generation") if run and run.closes else None)
             if record and (record.get("generation") != last_generation or record.get("owner") != "gone"
                            or run.census("final cleanup check")["processes"]):
-                run.close("failed or interrupted measurement cleanup", cleanup=True)
+                run.close("failed or interrupted measurement cleanup", cleanup=True,
+                          aftercare=args.assertion == "L3")
         except Exception as failure:
             error = (error + "; " if error else "") + "Cleanup: " + type(failure).__name__ + ": " + str(failure)
         passed = error is None and run is not None and bool(run.checks) and all(check["passed"] for check in run.checks)
