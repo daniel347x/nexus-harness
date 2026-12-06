@@ -2657,7 +2657,8 @@ The warning shows the early cutoff and final date in UTC and links the
 [renewal steps](https://workflowy.com/#/a1b2c3d4e5f6).
 Tap **Renew ‹label›**. The form and **Open authorization for** link show that label's email when
 available, so you can open the link in the intended Claude account before pasting the code into
-the private field. Closing the form, an unknown reading or a successful reply on its own
+the private field. The same flow signs an already signed-out account back in; no account switch
+is needed first. Closing the form, an unknown reading or a successful reply on its own
 does not clear the warning: a fresh, verified date for that login must move outside the warning
 window. With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
 default and running sessions are unaffected.

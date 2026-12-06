@@ -293,30 +293,38 @@ def test_recovery_outcome_uses_the_existing_duty_route_without_reopening(monkeyp
     assert sent == [('current', text, 'Claude login monitor')]
 
 
-def test_manual_paste_round_trip_is_private_in_a_real_pty(capsys, tmp_path):
+@pytest.mark.parametrize('link', [
+    URL,
+    'https://claude.ai/oauth/authorize?native_opaque_authorization_id',
+    'https://claude.ai/oauth/authorize?native_opaque_authorization_id&login_hint=personal%40example.invalid',
+])
+def test_manual_paste_round_trip_is_private_in_a_real_pty(link, capsys, tmp_path):
     fixture = tmp_path / 'native.py'
     fixture.write_text(
-        'import sys, termios, time\n'
+        'import select, sys, termios, time\n'
         'assert sys.stdin.isatty() and sys.stdout.isatty()\n'
         'assert not termios.tcgetattr(sys.stdin.fileno())[3] & termios.ECHO\n'
         'print("private output must not escape", flush=True)\n'
-        f'url = {URL!r}\n'
+        f'url = {link!r}\n'
         'print("\\x1b]8;;" + url[:25], end="", flush=True)\n'
         'time.sleep(.05)\n'
         'print(url[25:] + "\\x1b\\\\Open this link\\x1b]8;;\\x1b\\\\", flush=True)\n'
+        'assert select.select([sys.stdin], [], [], 2)[0], "The wrapper did not recognize the link"\n'
         'assert sys.stdin.readline().strip() == "synthetic#paste"\n'
         'print("private output after paste must not escape", flush=True)\n'
     )
     seen = []
     login_flow.run_login_flow([sys.executable, str(fixture)], {}, lambda url: seen.append(url) or 'synthetic#paste')
-    assert seen == [URL]
+    assert seen == [link]
     assert not any(capsys.readouterr())
 
 
-def test_renewal_targets_a_signed_out_folder_and_verifies_the_email_without_reselecting(tmp_path, monkeypatch):
-    path = str(tmp_path / '.claude-third')
-    expected = 'third@example.invalid'
-    row = {'label': 'third', 'config_dir': path, 'email': expected, 'auth': {'loggedIn': False}}
+@pytest.mark.parametrize('label', ['personal', 'third'])
+def test_renewal_targets_a_signed_out_folder_and_verifies_the_email_without_reselecting(label, tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    path = None if label == 'personal' else str(tmp_path / '.claude-third')
+    expected = label + '@example.invalid'
+    row = {'label': label, 'config_dir': path, 'email': expected, 'auth': {'loggedIn': False}}
     monkeypatch.setattr(accounts, 'login_rows', lambda: [row])
     monkeypatch.setenv('CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'not public')
     monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'not public')
@@ -327,15 +335,17 @@ def test_renewal_targets_a_signed_out_folder_and_verifies_the_email_without_rese
 
     def flow(argv, env, callback):
         assert not any(key in env for key in ('CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'))
-        assert env['CLAUDE_CONFIG_DIR'] == path
+        assert env.get('CLAUDE_CONFIG_DIR') == path
+        if path is None:
+            assert 'CLAUDE_CONFIG_DIR' not in env
         seen.append(argv[1:])
 
     monkeypatch.setattr(login_flow, 'run_login_flow', flow)
     monkeypatch.setattr(accounts, 'auth_status', lambda directory: {**AUTH, 'email': 'wrong@example.invalid'})
     with pytest.raises(ValueError, match='not the expected Max account'):
-        login_flow.renew_login('third', None)
+        login_flow.renew_login(label, None)
     monkeypatch.setattr(accounts, 'auth_status', lambda directory: {**AUTH, 'email': expected})
-    assert login_flow.renew_login('third', None)['logged_in'] is True
+    assert login_flow.renew_login(label, None)['logged_in'] is True
     assert seen == [['auth', 'login', '--claudeai', '--email', expected]] * 2
     assert selector.read_text() == 'untouched'
 
