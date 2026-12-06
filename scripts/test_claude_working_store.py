@@ -50,7 +50,7 @@ from claude_headless.lexical import ReaderError, parse_record
 from claude_headless.rows import (MemoryRows, RowProjector, RowsSource, SqliteRows,
                                   backfill_rows_page, project_through, replay_complete,
                                   retirement_plan, stream_header)
-from claude_headless.store import FORGET_TABLES, Store, private_dir
+from claude_headless.store import FORGET_TABLES, Store, _stream_retired, private_dir
 from test_claude_headless_host import auth, builder, until
 from test_claude_projector_identity import close as close_host, host_in, project as run_projector
 from test_oc_history import FakeSources, archive_and_export, fake_oc_delete, jsonl, record as tx_record
@@ -1474,6 +1474,465 @@ def test_parts_legacy_retirement_and_link_packet_bounds(tmp_path, monkeypatch):
         asyncio.run(test_receive_failures())
     finally:
         close_host(pkt_h)
+
+    # 4. Bounded resumable candidate discovery in BOTH inline and file modes ([ap:LK0DQU]):
+    #    - Many retired & ineligible rows across enough row_sets to require multiple bounded slices
+    #    - Repeated empty eligible pages that still advance resumable selection keys safely
+    #    - Finite per-pass SQLite LIMIT / inspection proof (no full-history fetchall + Python slicing)
+    #    - Cooperative 20 ms deadline respected DURING discovery (not only after discovery returns)
+    #    - Legacy-before-source ordering preserved across multi-slice walks in file mode
+    #    - Old active origin & stopped-before-final origin NEVER marked retired or swallowed by stream_floors
+    #      across a multi-page sid, then discovered & retired once they later finalize, followed by
+    #      sound multi-page stream_floors compaction.
+    import re as _re
+    limit_re = _re.compile(r'\bLIMIT\s+(\d+)\b', _re.IGNORECASE)
+
+    def _emit_open_stream(store: Store, sid: str, gen: int, msg_id: str, *,
+                          scope_parent: str | None = None, stop_before_final: bool = False,
+                          base_time: float = 1800010000.0) -> dict:
+        """Emit an active (or stopped-before-final) streamed assistant turn without its final assistant frames."""
+        t = base_time
+        stdout_path = store.path(sid, gen, 'stdout')
+        private_dir(stdout_path.parent)
+        offset_box = [stdout_path.stat().st_size if stdout_path.exists() else 0]
+        cursors = {}
+
+        def wrap_stream(inner: dict) -> dict:
+            ev = {'type': 'stream_event', 'event': inner}
+            if scope_parent is not None:
+                ev['parent_tool_use_id'] = scope_parent
+            return ev
+
+        with stdout_path.open('ab') as fh, store.batch():
+            def emit(frame: dict) -> str:
+                nonlocal t
+                t += 0.01
+                return _write_frame(store, sid, gen, frame, tagged=True, stamp=t,
+                                    file_handle=fh, offset_box=offset_box)
+
+            cursors['start'] = emit(wrap_stream({'type': 'message_start', 'message': {'id': msg_id, 'role': 'assistant'}}))
+            emit(wrap_stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}))
+            cursors['text_deltas'] = [
+                emit(wrap_stream({'type': 'content_block_delta', 'index': 0,
+                                  'delta': {'type': 'text_delta', 'text': f'open-{i} '}}))
+                for i in range(6)
+            ]
+            emit(wrap_stream({'type': 'content_block_stop', 'index': 0}))
+            call_id = f'toolu_{msg_id}'
+            emit(wrap_stream({'type': 'content_block_start', 'index': 1,
+                              'content_block': {'type': 'tool_use', 'id': call_id, 'name': 'Read', 'input': {}}}))
+            cursors['input_deltas'] = [
+                emit(wrap_stream({'type': 'content_block_delta', 'index': 1,
+                                  'delta': {'type': 'input_json_delta', 'partial_json': '{"file_path":"'}})),
+                emit(wrap_stream({'type': 'content_block_delta', 'index': 1,
+                                  'delta': {'type': 'input_json_delta', 'partial_json': '/late/path"}'}})),
+            ]
+            cursors['stop_tool'] = emit(wrap_stream({'type': 'content_block_stop', 'index': 1}))
+            if stop_before_final:
+                cursors['message_stop'] = emit(wrap_stream({'type': 'message_stop'}))
+            fh.flush()
+        cursors['call_id'] = call_id
+        cursors['msg_id'] = msg_id
+        cursors['scope_parent'] = scope_parent
+        return cursors
+
+    def _finalize_open_stream(store: Store, sid: str, gen: int, cursors: dict, *,
+                              need_message_stop: bool = True, base_time: float = 1800020000.0) -> None:
+        """Emit the final assistant frames (and message_stop when needed) for an earlier open stream."""
+        t = base_time
+        stdout_path = store.path(sid, gen, 'stdout')
+        offset_box = [stdout_path.stat().st_size if stdout_path.exists() else 0]
+        scope_parent = cursors['scope_parent']
+        msg_id = cursors['msg_id']
+        call_id = cursors['call_id']
+        with stdout_path.open('ab') as fh, store.batch():
+            def emit(frame: dict) -> str:
+                nonlocal t
+                t += 0.01
+                return _write_frame(store, sid, gen, frame, tagged=True, stamp=t,
+                                    file_handle=fh, offset_box=offset_box)
+
+            for idx_b, content in (
+                (0, [{'type': 'text', 'text': 'late finalized text'}]),
+                (1, [{'type': 'tool_use', 'id': call_id, 'name': 'Read', 'input': {'file_path': '/late/path'}}]),
+            ):
+                emit({'type': 'assistant', 'uuid': f'{msg_id}-fin-{idx_b}', 'session_id': sid,
+                      **({'parent_tool_use_id': scope_parent} if scope_parent else {}),
+                      'message': {'id': msg_id, 'role': 'assistant', 'content': content}})
+            if need_message_stop:
+                ev = {'type': 'stream_event', 'event': {'type': 'message_stop'}}
+                if scope_parent is not None:
+                    ev['parent_tool_use_id'] = scope_parent
+                emit(ev)
+            fh.flush()
+
+    def _assert_bounded_sql(sql_log: list[str], max_limit: int, label: str) -> None:
+        set_queries = [s for s in sql_log if 'FROM main.row_sets' in s or 'FROM row_sets' in s]
+        row_queries = [s for s in sql_log if 'FROM main.rows' in s or 'FROM rows' in s]
+        # Every discovery scan over row_sets/rows with ORDER BY must carry an explicit bounded LIMIT.
+        for q in set_queries:
+            if 'ORDER BY sid' in q:
+                m = limit_re.search(q)
+                assert m is not None, f'{label}: unbounded row_sets query: {q}'
+                assert int(m.group(1)) <= max_limit + 1, f'{label}: row_sets LIMIT {m.group(1)} > {max_limit + 1}: {q}'
+        for q in row_queries:
+            if 'ORDER BY changed, ordinal, origin' in q:
+                m = limit_re.search(q)
+                assert m is not None, f'{label}: unbounded rows query: {q}'
+                assert int(m.group(1)) <= max_limit + 1, f'{label}: rows LIMIT {m.group(1)} > {max_limit + 1}: {q}'
+        # Total rows/row_sets SELECT queries per pass must stay bounded, never walking all 90+ row_sets at once.
+        ordered_row_q = [q for q in row_queries if 'ORDER BY changed, ordinal, origin' in q]
+        assert len(ordered_row_q) <= max_limit, f'{label}: too many rows scans in one pass ({len(ordered_row_q)})'
+
+    for mode in ('inline', 'file'):
+        bd_root = tmp_path / f'bounded-disc-{mode}'
+        bd_h = host_in(bd_root, mode)
+        try:
+            page_limit = 25
+            sid_main = '100-main-' + str(uuid.uuid4())
+            sid_tail = '200-tail-' + str(uuid.uuid4())
+
+            # Create sid_main and sid_tail as real sessions first.
+            for s in (sid_main, sid_tail):
+                bd_h.store.put('sessions', s, {'native_uuid': s, 'execution_id': 'cc-' + s,
+                                               'generation': 1, 'state': 'ready', 'owner': 'host'})
+
+            # In sid_main:
+            # 1) Old active open stream R_old (gen=1, main) — stays unfinished during Walk 1!
+            r_old = _emit_open_stream(bd_h.store, sid_main, 1, 'msg-old-active', stop_before_final=False)
+            # 2) Stopped-before-final stream R_sbf (gen=1, agent:sbf) — stream_stopped=True but missing finals!
+            r_sbf = _emit_open_stream(bd_h.store, sid_main, 1, 'msg-sbf-open',
+                                      scope_parent='sbf', stop_before_final=True)
+            # 3) 40 real closed streams in gen=2 that are already retired BEFORE Walk 1 (so >32 origins in
+            #    ws['continuations']['stream']['origins'] sit ABOVE R_old and R_sbf, spanning >1 page of limit=25!).
+            retired_origins_main = []
+            for k in range(40):
+                ck = _emit_closed_stream(bd_h.store, sid_main, 2, f'msg-ret-{k}', 3, tagged=True,
+                                         base_time=1800011000.0 + k * 5.0)
+                retired_origins_main.append(int(ck['start'].rsplit(':', 1)[1]))
+            # 4) 1 real later eligible closed stream R_late (gen=3, main) AFTER all 40 retired streams!
+            r_late = _emit_closed_stream(bd_h.store, sid_main, 3, 'msg-late-elig', 12, tagged=True,
+                                         base_time=1800015000.0)
+            # In sid_tail: 1 real closed stream R_tail (with legacy copy kept in file mode for legacy-before-source).
+            r_tail = _emit_closed_stream(bd_h.store, sid_tail, 1, 'msg-tail-elig', 12, tagged=True,
+                                         base_time=1800016000.0)
+
+            # Project sid_main and sid_tail through real RowProjector!
+            if mode == 'inline':
+                _run_inline_project(bd_h.store, sid_main)
+                _run_inline_project(bd_h.store, sid_tail)
+            else:
+                # Project sid_tail inline first so host.sqlite3 keeps a legacy copy that file mode must delete first!
+                _run_inline_project(bd_h.store, sid_tail)
+                run_projector(bd_h, events_from=0)
+
+            # Pre-retire the 40 gen=2 streams in sid_main's working_store (leaving R_old, R_sbf, R_late unretired).
+            with bd_h.store.batch():
+                ws_m = bd_h.store._working_store_row(sid_main)
+                ws_m.setdefault('continuations', {})['stream'] = {
+                    'through': 0,
+                    'origins': sorted(retired_origins_main),
+                }
+                bd_h.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                      (sid_main, json.dumps(ws_m, ensure_ascii=False, separators=(',', ':'))))
+
+            # Populate 90 prior row_sets (000-..089-) BEFORE sid_main so discovery requires multiple bounded slices
+            # and repeated empty eligible pages before ever reaching sid_main or sid_tail:
+            # - 30 skipped row_sets (unreadable, source_complete=False, tombstoned, 0-row complete)
+            # - 40 retired row_sets (2 retired assistant rows each = 80 retired rows)
+            # - 20 ineligible row_sets (2 unfinished partial assistant rows each = 40 ineligible rows)
+            target_db = (sqlite3.connect(str(bd_h.root / 'rows.sqlite3'), isolation_level=None)
+                         if mode == 'file' else bd_h.store.db)
+            try:
+                with bd_h.store.batch():
+                    for idx_s in range(90):
+                        psid = f'000-prior-{idx_s:03d}'
+                        if idx_s < 10:
+                            # Unreadable set
+                            st_p = SqliteRows.empty('unreadable')
+                            st_p['built_through'] = 100
+                            target_db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
+                                              (psid, json.dumps(st_p)))
+                        elif idx_s < 20:
+                            # source_complete=False set
+                            st_p = SqliteRows.empty('complete')
+                            st_p['built_through'] = 100
+                            st_p['source_complete'] = False
+                            target_db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
+                                              (psid, json.dumps(st_p)))
+                        elif idx_s < 30:
+                            # Empty complete set (0 assistant rows)
+                            st_p = SqliteRows.empty('complete')
+                            st_p['built_through'] = 100
+                            target_db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
+                                              (psid, json.dumps(st_p)))
+                        elif idx_s < 70:
+                            # Complete set with 2 already-retired assistant rows
+                            st_p = SqliteRows.empty('complete')
+                            st_p['built_through'] = 500
+                            target_db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
+                                              (psid, json.dumps(st_p)))
+                            ret_seqs = []
+                            for r_i in range(2):
+                                seq_n = 10 + r_i * 5
+                                ret_seqs.append(seq_n)
+                                orig = f'{bd_h.store.identity}:{seq_n}'
+                                rbody = {
+                                    'origin': orig, 'generation': 1, 'scope': 'main', 'seq': r_i, 'ordinal': r_i,
+                                    'kind': 'assistant', 'status': 'stored', 'stream_stopped': True,
+                                    'stream_stop_cursor': f'{bd_h.store.identity}:{seq_n + 1}',
+                                    'closed_through': seq_n + 1,
+                                    'stream_types': {'0': 'text'},
+                                    'final_blocks': {'0': {'type': 'text', 'frame': f'{bd_h.store.identity}:{seq_n + 1}'}},
+                                    'calls': [], 'text_parts': [], '_text_part_count': 0, 'thinking': {}, 'text_bytes': {},
+                                }
+                                target_db.execute(
+                                    'INSERT INTO rows(sid,scope,seq,ordinal,origin,generation,kind,uuid,changed,body_changed,body) '
+                                    'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                                    (psid, 'main', r_i, r_i, orig, 1, 'assistant', f'u-{psid}-{r_i}',
+                                     seq_n, seq_n, json.dumps(rbody)))
+                            ws_p = bd_h.store._working_store_row(psid)
+                            ws_p.setdefault('continuations', {})['stream'] = {'through': max(ret_seqs), 'origins': []}
+                            bd_h.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                                  (psid, json.dumps(ws_p, ensure_ascii=False, separators=(',', ':'))))
+                        else:
+                            # Complete set with 2 permanently ineligible (partial/unstopped) assistant rows
+                            st_p = SqliteRows.empty('complete')
+                            st_p['built_through'] = 500
+                            target_db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
+                                              (psid, json.dumps(st_p)))
+                            for r_i in range(2):
+                                seq_n = 10 + r_i * 5
+                                orig = f'{bd_h.store.identity}:{seq_n}'
+                                rbody = {
+                                    'origin': orig, 'generation': 1, 'scope': 'main', 'seq': r_i, 'ordinal': r_i,
+                                    'kind': 'assistant', 'status': 'partial', 'stream_stopped': False,
+                                    'stream_types': {'0': 'text'}, 'final_blocks': {},
+                                    'calls': [], 'text_parts': [], '_text_part_count': 0, 'thinking': {}, 'text_bytes': {},
+                                }
+                                target_db.execute(
+                                    'INSERT INTO rows(sid,scope,seq,ordinal,origin,generation,kind,uuid,changed,body_changed,body) '
+                                    'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                                    (psid, 'main', r_i, r_i, orig, 1, 'assistant', f'u-{psid}-{r_i}',
+                                     seq_n, seq_n, json.dumps(rbody)))
+            finally:
+                if mode == 'file':
+                    target_db.close()
+
+            # --- Walk 1: drive real Host.maintain_working_store(limit=25) across all bounded passes ---
+            # Keep one live _Projector instance across passes in file mode (matching real Projector process
+            # behavior, including its in-memory floor_scan accumulator across multi-page sids).
+            file_proj = None
+            per_pass_sql = []
+            per_pass_pages = []
+            tail_events_order = []
+
+            if mode == 'file':
+                file_proj = projector._Projector(bd_h.root, {'events_from': 0})
+                file_proj.open()
+                bd_h.projector.state = 'serving'
+
+                async def bounded_file_candidates(after=None, limit=250, timeout=10.0):
+                    sql_log = []
+                    file_proj.db.set_trace_callback(sql_log.append)
+                    try:
+                        page = file_proj.working_store_candidates(after=after, limit=limit)
+                    finally:
+                        file_proj.db.set_trace_callback(None)
+                    raw_pkt = json.dumps({**page, 'token': 't-bd'}, separators=(',', ':'),
+                                         ensure_ascii=True).encode('ascii')
+                    assert len(raw_pkt) <= projector.LINK_PACKET_BUDGET
+                    per_pass_sql.append(sql_log)
+                    per_pass_pages.append(page)
+                    return page
+
+                monkeypatch.setattr(bd_h.projector, 'working_store_candidates', bounded_file_candidates)
+                orig_del_leg = bd_h._delete_legacy_set_slice
+                orig_retire = bd_h.store.retire_stream_batch
+
+                def spy_del_leg(sid_arg, limit=500):
+                    if sid_arg == sid_tail:
+                        tail_events_order.append('legacy_delete')
+                    return orig_del_leg(sid_arg, limit=limit)
+
+                def spy_retire(cand, **kw):
+                    if cand.get('sid') == sid_tail:
+                        tail_events_order.append('source_retire')
+                    return orig_retire(cand, **kw)
+
+                monkeypatch.setattr(bd_h, '_delete_legacy_set_slice', spy_del_leg)
+                monkeypatch.setattr(bd_h.store, 'retire_stream_batch', spy_retire)
+            else:
+                orig_inline_cands = bd_h._inline_working_store_candidates
+
+                def traced_inline_cands(after=None, limit=250, *, deadline=None):
+                    sql_log = []
+                    bd_h.store.db.set_trace_callback(sql_log.append)
+                    try:
+                        res = orig_inline_cands(after=after, limit=limit, deadline=deadline)
+                    finally:
+                        bd_h.store.db.set_trace_callback(None)
+                    per_pass_sql.append(sql_log)
+                    per_pass_pages.append({
+                        'candidates': res[0], 'legacy_ready': [], 'next': res[2], 'has_more': res[3],
+                    })
+                    return res
+
+                monkeypatch.setattr(bd_h, '_inline_working_store_candidates', traced_inline_cands)
+
+            try:
+                old_delta_seqs = [int(c.rsplit(':', 1)[1]) for c in r_old['text_deltas'] + r_old['input_deltas']]
+                sbf_delta_seqs = [int(c.rsplit(':', 1)[1]) for c in r_sbf['text_deltas'] + r_sbf['input_deltas']]
+                old_origin_seq = int(r_old['start'].rsplit(':', 1)[1])
+                sbf_origin_seq = int(r_sbf['start'].rsplit(':', 1)[1])
+                late_origin_seq = int(r_late['start'].rsplit(':', 1)[1])
+                tail_origin_seq = int(r_tail['start'].rsplit(':', 1)[1])
+
+                empty_advancing_pages = 0
+                prev_after = None
+                passes = 0
+                for _ in range(40):
+                    passes += 1
+                    mres = asyncio.run(bd_h.maintain_working_store(limit=page_limit))
+                    assert mres['status'] == 'ok', mres
+                    _assert_bounded_sql(per_pass_sql[-1], page_limit, f'{mode}-walk1-pass{passes}')
+                    last_page = per_pass_pages[-1]
+                    if (not last_page['candidates'] and not last_page['legacy_ready']
+                            and last_page['has_more']):
+                        empty_advancing_pages += 1
+                        assert bd_h._ws_after is not None
+                        if prev_after is not None:
+                            assert tuple(bd_h._ws_after) > tuple(prev_after), (prev_after, bd_h._ws_after)
+                    prev_after = bd_h._ws_after
+                    if bd_h._ws_after is None:
+                        break
+                assert bd_h._ws_after is None, f'{mode}: bounded traversal did not finish in 40 passes'
+                assert passes >= 7, f'{mode}: expected >=7 bounded passes across 92 row_sets + 160+ rows, got {passes}'
+                assert empty_advancing_pages >= 4, f'{mode}: expected >=4 empty advancing pages, got {empty_advancing_pages}'
+
+                # Later eligible streams R_late and R_tail MUST be reached and retired!
+                ws_main_1 = bd_h.store._working_store_row(sid_main)
+                ws_tail_1 = bd_h.store._working_store_row(sid_tail)
+                assert _stream_retired(ws_main_1, late_origin_seq), f'{mode}: R_late not retired'
+                assert _stream_retired(ws_tail_1, tail_origin_seq), f'{mode}: R_tail not retired'
+                for stop_cur in (r_late['stop_tool'], r_tail['stop_tool']):
+                    sseq = int(stop_cur.rsplit(':', 1)[1])
+                    det = json.loads(bd_h.store.db.execute('SELECT detail FROM events WHERE seq=?', (sseq,)).fetchone()[0])
+                    assert det.get('working_store') == {'schema': 1, 'deltas_collected': True}
+                if mode == 'file':
+                    assert bd_h.store.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid_tail,)).fetchone() is None
+                    assert tail_events_order[0] == 'legacy_delete' and 'source_retire' in tail_events_order
+
+                # Old active R_old and stopped-before-final R_sbf MUST stay unretired, intact, and BELOW floor!
+                assert not _stream_retired(ws_main_1, old_origin_seq), f'{mode}: R_old prematurely retired!'
+                assert not _stream_retired(ws_main_1, sbf_origin_seq), f'{mode}: R_sbf prematurely retired!'
+                st_cont_1 = (ws_main_1.get('continuations') or {}).get('stream') or {}
+                assert int(st_cont_1.get('through', 0) or 0) < min(old_origin_seq, sbf_origin_seq), (
+                    f'{mode}: retirement floor swallowed active/unfinalized origin: {st_cont_1}')
+                for seq_keep in old_delta_seqs + sbf_delta_seqs:
+                    assert bd_h.store.db.execute('SELECT 1 FROM events WHERE seq=?', (seq_keep,)).fetchone() is not None
+
+                # Permanently ineligible prior rows were NOT marked retired merely to advance a watermark!
+                for idx_s in range(70, 90):
+                    ws_inel = bd_h.store._working_store_row(f'000-prior-{idx_s:03d}')
+                    assert not _stream_retired(ws_inel, 10) and not _stream_retired(ws_inel, 15)
+
+                # --- Cooperative 20 ms deadline DURING discovery proof ---
+                if mode == 'inline':
+                    ticks = [0]
+                    orig_m = bd_h.monotonic
+
+                    def fast_expire():
+                        ticks[0] += 1
+                        # First call sets deadline=0.020; next 3 calls stay <0.020; 5th call expires!
+                        return 0.0 if ticks[0] <= 4 else 10.0
+
+                    monkeypatch.setattr(bd_h, 'monotonic', fast_expire)
+                    try:
+                        c_dl, _, n_dl, hm_dl, _ = bd_h._inline_working_store_candidates(after=None, limit=250)
+                    finally:
+                        monkeypatch.setattr(bd_h, 'monotonic', orig_m)
+                    assert hm_dl is True and n_dl is not None and n_dl[0] < '000-prior-010', (
+                        f'inline discovery did not respect 20 ms deadline mid-scan: next={n_dl}')
+                else:
+                    ticks = [0]
+
+                    def fast_expire_proj():
+                        ticks[0] += 1
+                        return 0.0 if ticks[0] <= 4 else 10.0
+
+                    p_dl = file_proj.working_store_candidates(after=None, limit=250, now=fast_expire_proj)
+                    assert p_dl['has_more'] is True and p_dl['next'] is not None and p_dl['next'][0] < '000-prior-010', (
+                        f'file discovery did not respect 20 ms deadline mid-scan: next={p_dl["next"]}')
+
+                # --- Now finalize R_old BEFORE Walk 2, then finalize R_sbf MID-WALK after _ws_after passes it! ---
+                _finalize_open_stream(bd_h.store, sid_main, 1, r_old, need_message_stop=True, base_time=1800020000.0)
+                if mode == 'inline':
+                    _run_inline_project(bd_h.store, sid_main)
+                else:
+                    file_proj.close()
+                    file_proj = None
+                    run_projector(bd_h, events_from=0)
+                    file_proj = projector._Projector(bd_h.root, {'events_from': 0})
+                    file_proj.open()
+
+                # Walk 2: bounded passes traverse all 90+ prior row_sets and multi-page sid_main; once _ws_after
+                # steps into sid_main past R_sbf's initial position, finalize R_sbf mid-walk WITHOUT resetting
+                # _ws_after and prove BOTH R_old and R_sbf are discovered and retired without skipping either!
+                bd_h._ws_after = None
+                sbf_finalized_mid_walk = False
+                for w2 in range(40):
+                    mres2 = asyncio.run(bd_h.maintain_working_store(limit=page_limit))
+                    assert mres2['status'] == 'ok', mres2
+                    _assert_bounded_sql(per_pass_sql[-1], page_limit, f'{mode}-walk2-pass{w2 + 1}')
+                    if (not sbf_finalized_mid_walk and bd_h._ws_after is not None
+                            and bd_h._ws_after[0] == sid_main
+                            and bd_h._ws_after[1] < (1 << 63) - 1):
+                        # _ws_after is mid-sid_main (past R_sbf's original early changed): finalize R_sbf now!
+                        _finalize_open_stream(bd_h.store, sid_main, 1, r_sbf,
+                                              need_message_stop=False, base_time=1800021000.0)
+                        if mode == 'inline':
+                            _run_inline_project(bd_h.store, sid_main)
+                        else:
+                            file_proj.close()
+                            file_proj = None
+                            run_projector(bd_h, events_from=0)
+                            file_proj = projector._Projector(bd_h.root, {'events_from': 0})
+                            file_proj.open()
+                        sbf_finalized_mid_walk = True
+                    if bd_h._ws_after is None:
+                        break
+                assert sbf_finalized_mid_walk, f'{mode}: Walk 2 never paused mid-sid_main as expected'
+                assert bd_h._ws_after is None
+                ws_main_2 = bd_h.store._working_store_row(sid_main)
+                assert _stream_retired(ws_main_2, old_origin_seq), f'{mode}: later-finalized R_old was skipped!'
+                assert _stream_retired(ws_main_2, sbf_origin_seq), f'{mode}: mid-walk finalized R_sbf was skipped!'
+                for seq_gone in old_delta_seqs + sbf_delta_seqs:
+                    assert bd_h.store.db.execute('SELECT 1 FROM events WHERE seq=?', (seq_gone,)).fetchone() is None
+                for stop_cur in (r_old['stop_tool'], r_sbf['stop_tool']):
+                    sseq = int(stop_cur.rsplit(':', 1)[1])
+                    det = json.loads(bd_h.store.db.execute('SELECT detail FROM events WHERE seq=?', (sseq,)).fetchone()[0])
+                    assert det.get('working_store') == {'schema': 1, 'deltas_collected': True}
+
+                # Walk 3: now that sid_main has ZERO active/unfinalized origins left, a full multi-page bounded
+                # walk compacts all 43 retired origins into stream.through cleanly!
+                for w3 in range(40):
+                    mres3 = asyncio.run(bd_h.maintain_working_store(limit=page_limit))
+                    assert mres3['status'] == 'ok', mres3
+                    _assert_bounded_sql(per_pass_sql[-1], page_limit, f'{mode}-walk3-pass{w3 + 1}')
+                    if bd_h._ws_after is None:
+                        break
+                assert bd_h._ws_after is None
+                ws_main_3 = bd_h.store._working_store_row(sid_main)
+                st_cont_3 = (ws_main_3.get('continuations') or {}).get('stream') or {}
+                assert int(st_cont_3.get('through', 0) or 0) >= late_origin_seq, (
+                    f'{mode}: multi-page stream_floors did not compact after all origins finalized: {st_cont_3}')
+                assert st_cont_3.get('origins') == [], f'{mode}: uncompacted origins remain: {st_cont_3}'
+            finally:
+                if file_proj is not None:
+                    file_proj.close()
+        finally:
+            close_host(bd_h)
 
 
 # --------------------------------------------------------------------------------------------- Test 4

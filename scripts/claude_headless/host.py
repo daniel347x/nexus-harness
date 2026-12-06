@@ -1,6 +1,7 @@
 """One native owner/writer; durable supervision, never an execution/silence deadline."""
 import asyncio
 import base64
+from bisect import bisect_left
 from collections import deque
 from contextlib import contextmanager
 import copy
@@ -30,8 +31,10 @@ from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
                      SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, coded, error_object, failure_envelope)
 from .store import (FORGET_TABLES, JUNK_TABLES, LEGACY_CHILD_TABLES, Store,
-                    _compact_stream_retired, _parse_parts_cursor, _stream_limited, _stream_retired,
-                    private_dir, private_file)
+                    _CANDIDATE_END_OF_SID, _CANDIDATE_SET_BATCH, _compact_stream_retired,
+                    _floor_compactable, _is_end_of_sid_key, _origin_seq, _parse_candidate_after,
+                    _parse_parts_cursor, _retired_lookup, _row_pins_floor, _seed_min_pending,
+                    _stream_limited, private_dir, private_file)
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
 from .supervision import (Supervisor, activity_event, clear_stale_native_markers, quota_halt_active, usage_lockout,
@@ -2672,6 +2675,8 @@ class Host:
         self.forget_max_transaction_ms = 0
         self.rows_backfill_status = 'idle'
         self._ws_after = None
+        self._ws_floor_scan = None
+        self._ws_inline_pre_first = None
         self._ws_parts_cursor = None
         self._ws_parts_cursor_loaded = False
         self._ws_parts_persisted = None
@@ -3089,113 +3094,234 @@ class Host:
                 self.store._save_global_working_store(g)
         return done, removed
 
-    def _inline_working_store_candidates(self, after=None, limit=ROW_PAGE_EVENTS):
-        """Scan host.sqlite3's own row_sets/rows in (sid, changed, ordinal, origin) order for inline maintenance."""
+    def _inline_working_store_candidates(self, after=None, limit=ROW_PAGE_EVENTS, *, deadline=None):
+        """Scan host.sqlite3's own row_sets/rows in bounded (sid, changed, ordinal, origin) slices for inline maintenance."""
         limit = min(max(int(limit), 1), ROW_PAGE_EVENTS)
-        after_key = tuple(after) if after is not None else None
+        inspect_budget = limit
+        after_key = _parse_candidate_after(after)
+        if deadline is None:
+            deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
+        prev_floor_scan = self._ws_floor_scan
+        self._ws_floor_scan = None
+        self._ws_inline_pre_first = None
         identity = self.store.identity
         store_epoch = self.store._store_epoch()
-        candidates, candidate_keys, last_key, has_more = [], [], list(after_key) if after_key else None, False
+        candidates, candidate_keys = [], []
+        last_key = list(after_key) if after_key is not None else None
+        pre_first_key = None
+        has_more = False
+        stopped = False
+        inspected = 0
         stream_floors = {}
-        start_sid = after_key[0] if after_key else ''
-        for sid, sbody in self.store.db.execute(
-                "SELECT sid, body FROM row_sets WHERE sid!='' AND sid>=? ORDER BY sid", (start_sid,)).fetchall():
-            if self._forget_active_for(sid):
-                continue
-            try:
-                state = json.loads(sbody)
-            except ValueError:
-                continue
-            if not isinstance(state, dict) or state.get('legacy_deleting') or state.get('status') == 'unreadable':
-                continue
-            state = dict(state)
-            state.setdefault('source_complete', SqliteRows.source_complete_for(self.store.db, sid, state))
-            if state['source_complete'] is not True:
-                continue
-            ws = self.store._working_store_row(sid)
-            full_sid_scan = (after_key is None or sid > after_key[0])
-            min_pending = None
-            if full_sid_scan:
-                for scopes in (state.get('generations') or {}).values():
-                    if isinstance(scopes, dict):
-                        for sinfo in scopes.values():
-                            open_orig = sinfo.get('open_origin') if isinstance(sinfo, dict) else None
-                            if isinstance(open_orig, str) and ':' in open_orig:
-                                tail = open_orig.rsplit(':', 1)[1]
-                                if tail.isdigit():
-                                    oseq = int(tail)
-                                    min_pending = oseq if min_pending is None else min(min_pending, oseq)
-                for lim_orig in (ws.get('limitations') or {}):
-                    if isinstance(lim_orig, str) and ':' in lim_orig:
-                        tail = lim_orig.rsplit(':', 1)[1]
-                        if tail.isdigit():
-                            lseq = int(tail)
-                            min_pending = lseq if min_pending is None else min(min_pending, lseq)
-            if after_key is not None and sid == after_key[0]:
-                rows_q = self.store.db.execute(
-                    "SELECT changed, ordinal, origin, body FROM rows "
-                    "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
-                    'ORDER BY changed, ordinal, origin',
-                    (sid, after_key[1], after_key[2], after_key[3])).fetchall()
-            else:
-                rows_q = self.store.db.execute(
-                    "SELECT changed, ordinal, origin, body FROM rows "
-                    "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin",
-                    (sid,)).fetchall()
-            for changed, ordinal, origin, rbody in rows_q:
-                origin_tail = str(origin).rsplit(':', 1)[-1] if ':' in str(origin) else ''
-                origin_seq = int(origin_tail) if origin_tail.isdigit() else None
-                if origin_seq is not None and _stream_retired(ws, origin_seq):
-                    continue
-                try:
-                    raw_row = json.loads(rbody)
-                except ValueError:
-                    continue
-                plan = retirement_plan(raw_row, state,
-                                       {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
-                if plan is None:
-                    continue
-                if origin_seq is None:
-                    origin_seq = int(str(origin).rsplit(':', 1)[1])
-                if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
-                    continue
-                has_diag = False
+        diag_cache = {}
+
+        def has_scope_diagnostic(sid, scope, lo_seq, hi_seq):
+            dkey = (sid, scope)
+            seqs = diag_cache.get(dkey)
+            if seqs is None:
+                parsed = []
+                unparseable = False
                 for (dbody,) in self.store.db.execute(
-                        'SELECT body FROM row_diagnostics WHERE sid=? AND scope=?', (sid, plan['scope'])):
+                        'SELECT body FROM row_diagnostics WHERE sid=? AND scope=?', (sid, scope)):
                     try:
                         cur = json.loads(dbody).get('cursor')
-                        if isinstance(cur, str) and ':' in cur and origin_seq <= int(cur.rsplit(':', 1)[1]) <= plan['scan_bound']:
-                            has_diag = True
-                            break
+                        if isinstance(cur, str) and ':' in cur:
+                            parsed.append(int(cur.rsplit(':', 1)[1]))
                     except (ValueError, TypeError):
-                        has_diag = True
+                        unparseable = True
                         break
-                if has_diag:
-                    continue
-                if full_sid_scan:
-                    min_pending = origin_seq if min_pending is None else min(min_pending, origin_seq)
-                if len(candidates) >= limit:
+                seqs = True if unparseable else tuple(sorted(parsed))
+                diag_cache[dkey] = seqs
+            if seqs is True:
+                return True
+            if not seqs:
+                return False
+            pos = bisect_left(seqs, lo_seq)
+            return pos < len(seqs) and seqs[pos] <= hi_seq
+
+        def fetch_sets(cursor, inclusive, count):
+            op_sql = '>=' if inclusive else '>'
+            fetched = self.store.db.execute(
+                f"SELECT sid, body FROM row_sets WHERE sid!='' AND sid{op_sql}? ORDER BY sid LIMIT ?",
+                (cursor, count + 1)).fetchall()
+            return fetched[:count], len(fetched) > count
+
+        def note_skipped(key_list):
+            nonlocal last_key, pre_first_key
+            last_key = key_list
+            if not candidates:
+                pre_first_key = key_list
+
+        if after_key is None:
+            set_cursor, set_inclusive = '', True
+        elif _is_end_of_sid_key(after_key):
+            set_cursor, set_inclusive = after_key[0], False
+        else:
+            set_cursor, set_inclusive = after_key[0], True
+
+        while not stopped:
+            remaining = inspect_budget - inspected
+            if remaining <= 0 or len(candidates) >= limit:
+                has_more = True
+                stopped = True
+                break
+            batch_want = min(remaining, _CANDIDATE_SET_BATCH)
+            set_rows, more_sets_after_batch = fetch_sets(set_cursor, set_inclusive, batch_want)
+            if not set_rows:
+                break
+            for idx_set, (sid, sbody) in enumerate(set_rows):
+                more_sets_after_this = (idx_set + 1 < len(set_rows)) or more_sets_after_batch
+                if len(candidates) >= limit or inspected >= inspect_budget:
                     has_more = True
-                    return candidates, candidate_keys, last_key, has_more, stream_floors
-                candidates.append(plan)
-                candidate_keys.append([int(changed), int(ordinal)])
-                last_key = [sid, int(changed), int(ordinal), str(origin)]
-            if full_sid_scan:
-                st_cont = (ws.get('continuations') or {}).get('stream')
-                if isinstance(st_cont, dict):
-                    r_origins = [x for x in (st_cont.get('origins') or ()) if type(x) is int]
-                    r_through = int(st_cont.get('through', 0) or 0)
-                    if len(r_origins) >= 32:
-                        compactable = [x for x in r_origins if min_pending is None or x < min_pending]
-                        if compactable and max(compactable) > r_through:
-                            stream_floors[sid] = max(compactable)
+                    stopped = True
+                    break
+                if inspected > 0 and self.monotonic() >= deadline:
+                    has_more = True
+                    stopped = True
+                    break
+                if self._forget_active_for(sid):
+                    inspected += 1
+                    if more_sets_after_this:
+                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
+                    continue
+                try:
+                    state = json.loads(sbody)
+                except ValueError:
+                    inspected += 1
+                    if more_sets_after_this:
+                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
+                    continue
+                if not isinstance(state, dict) or state.get('legacy_deleting') or state.get('status') == 'unreadable':
+                    inspected += 1
+                    if more_sets_after_this:
+                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
+                    continue
+                state = dict(state)
+                state.setdefault('source_complete', SqliteRows.source_complete_for(self.store.db, sid, state))
+                if state['source_complete'] is not True:
+                    inspected += 1
+                    if more_sets_after_this:
+                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
+                    continue
+                ws = self.store._working_store_row(sid)
+                retired_through, retired_origins = _retired_lookup(ws)
+                open_origins, min_pending = _seed_min_pending(state, ws)
+                row_epoch = str(state.get('epoch') or '')
+                if after_key is None or sid > after_key[0] or (sid == after_key[0] and after_key[1] < 0):
+                    tracking_floor = True
+                elif (prev_floor_scan is not None
+                      and prev_floor_scan[0] == sid
+                      and prev_floor_scan[1] == row_epoch
+                      and prev_floor_scan[2] == after_key):
+                    tracking_floor = True
+                    if prev_floor_scan[3] is not None:
+                        min_pending = prev_floor_scan[3] if min_pending is None else min(min_pending, prev_floor_scan[3])
+                else:
+                    tracking_floor = False
+                row_budget = inspect_budget - inspected
+                if row_budget <= 0:
+                    has_more = True
+                    stopped = True
+                    break
+                if after_key is not None and sid == after_key[0]:
+                    rows_raw = self.store.db.execute(
+                        "SELECT changed, ordinal, origin, body FROM rows "
+                        "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
+                        'ORDER BY changed, ordinal, origin LIMIT ?',
+                        (sid, after_key[1], after_key[2], after_key[3], row_budget + 1)).fetchall()
+                else:
+                    rows_raw = self.store.db.execute(
+                        "SELECT changed, ordinal, origin, body FROM rows "
+                        "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin LIMIT ?",
+                        (sid, row_budget + 1)).fetchall()
+                more_rows_in_sid = len(rows_raw) > row_budget
+                rows_slice = rows_raw[:row_budget]
+                if not rows_slice:
+                    inspected += 1
+                    if tracking_floor and state.get('status') == 'complete':
+                        floor = _floor_compactable(ws, min_pending)
+                        if floor is not None:
+                            stream_floors[sid] = floor
+                    if more_sets_after_this:
+                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
+                    continue
+                for changed, ordinal, origin, rbody in rows_slice:
+                    if len(candidates) >= limit or inspected >= inspect_budget:
+                        has_more = True
+                        stopped = True
+                        break
+                    if inspected > 0 and self.monotonic() >= deadline:
+                        has_more = True
+                        stopped = True
+                        break
+                    item_key = [sid, int(changed), int(ordinal), str(origin)]
+                    inspected += 1
+                    origin_seq = _origin_seq(str(origin))
+                    if (origin_seq is not None and origin_seq > 0
+                            and (origin_seq <= retired_through or origin_seq in retired_origins)):
+                        note_skipped(item_key)
+                        continue
+                    try:
+                        raw_row = json.loads(rbody)
+                    except ValueError:
+                        if tracking_floor:
+                            pin = origin_seq if origin_seq is not None else 0
+                            min_pending = pin if min_pending is None else min(min_pending, pin)
+                        note_skipped(item_key)
+                        continue
+                    if tracking_floor and _row_pins_floor(raw_row, origin, open_origins):
+                        pin = origin_seq if origin_seq is not None else 0
+                        min_pending = pin if min_pending is None else min(min_pending, pin)
+                    plan = retirement_plan(raw_row, state,
+                                           {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
+                    if plan is None:
+                        note_skipped(item_key)
+                        continue
+                    if origin_seq is None:
+                        origin_seq = _origin_seq(str(origin))
+                    if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
+                        note_skipped(item_key)
+                        continue
+                    if has_scope_diagnostic(sid, plan['scope'], origin_seq, plan['scan_bound']):
+                        note_skipped(item_key)
+                        continue
+                    if not candidates:
+                        self._ws_inline_pre_first = pre_first_key
+                    candidates.append(plan)
+                    candidate_keys.append([int(changed), int(ordinal)])
+                    last_key = item_key
+                if stopped:
+                    if (tracking_floor and last_key is not None
+                            and last_key[0] == sid
+                            and last_key[1] < _CANDIDATE_END_OF_SID):
+                        self._ws_floor_scan = (sid, row_epoch, tuple(last_key), min_pending)
+                    break
+                if more_rows_in_sid:
+                    has_more = True
+                    stopped = True
+                    if (tracking_floor and last_key is not None
+                            and last_key[0] == sid
+                            and last_key[1] < _CANDIDATE_END_OF_SID):
+                        self._ws_floor_scan = (sid, row_epoch, tuple(last_key), min_pending)
+                    break
+                if tracking_floor and state.get('status') == 'complete':
+                    floor = _floor_compactable(ws, min_pending)
+                    if floor is not None:
+                        stream_floors[sid] = floor
+                if more_sets_after_this:
+                    note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
+            if not stopped:
+                if not more_sets_after_batch:
+                    break
+                set_cursor = set_rows[-1][0]
+                set_inclusive = False
         return candidates, candidate_keys, (last_key if has_more else None), has_more, stream_floors
 
     # @beacon[
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the existing event loop (250-event/20 ms slice budget, deferred durability under group sync, yielding to live I/O): fetches unretired candidates/legacy proofs from Projector link in file mode or own backend inline, processes items in exact selection order without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
+    #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -3240,6 +3366,7 @@ class Host:
                 if self.projector.state != 'serving':
                     return {**summary, 'status': 'deferred', 'reason': 'projector_not_serving'}
                 page = await self.projector.working_store_candidates(after=self._ws_after, limit=limit)
+                deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
                 if page.get('errors'):
                     summary['errors'].extend(page['errors'])
                     with self.store.batch(defer_sync=True):
@@ -3326,9 +3453,11 @@ class Host:
                     self._ws_after = advance_to
             else:
                 candidates, cand_keys, next_key, has_more, stream_floors = self._inline_working_store_candidates(
-                    after=self._ws_after, limit=limit)
+                    after=self._ws_after, limit=limit, deadline=deadline)
                 apply_stream_floors(stream_floors)
-                advance_to = self._ws_after
+                advance_to = (self._ws_inline_pre_first
+                              if (candidates and self._ws_inline_pre_first is not None)
+                              else self._ws_after)
                 blocked = False
                 for cand, ck in zip(candidates, cand_keys):
                     item_key = [str(cand['sid']), int(ck[0]), int(ck[1]), str(cand['origin'])]

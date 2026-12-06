@@ -291,6 +291,106 @@ def _parse_parts_cursor(raw):
     return None
 
 
+_CANDIDATE_END_OF_SID = (1 << 63) - 1
+_CANDIDATE_SET_BATCH = 64
+
+
+def _parse_candidate_after(after):
+    """Validate and normalize a [sid, changed, ordinal, origin] candidate-discovery key (or None)."""
+    if after is None:
+        return None
+    if (not isinstance(after, (list, tuple)) or len(after) != 4
+            or not isinstance(after[0], str) or type(after[1]) is not int
+            or type(after[2]) is not int or not isinstance(after[3], str)):
+        raise ValueError('after must be [sid, changed, ordinal, origin]')
+    return (after[0], after[1], after[2], after[3])
+
+
+def _is_end_of_sid_key(after_key):
+    """True when after_key marks completion of after_key[0] so discovery resumes strictly at sid > after_key[0]."""
+    return (after_key is not None
+            and after_key[1] >= _CANDIDATE_END_OF_SID
+            and after_key[2] >= _CANDIDATE_END_OF_SID
+            and after_key[3] == '')
+
+
+def _origin_seq(origin):
+    """Extract the positive integer event seq from a 'store:seq' cursor string, or None."""
+    if not isinstance(origin, str) or ':' not in origin:
+        return None
+    tail = origin.rsplit(':', 1)[1]
+    return int(tail) if tail.isdigit() else None
+
+
+def _retired_lookup(ws):
+    """Build (through, origins_frozenset) once per sid for O(1) retired-stream membership checks."""
+    if not isinstance(ws, dict):
+        return 0, frozenset()
+    cont = (ws.get('continuations') or {}).get('stream')
+    if not isinstance(cont, dict):
+        return 0, frozenset()
+    through = cont.get('through')
+    through_int = through if type(through) is int and through > 0 else 0
+    origins = cont.get('origins')
+    if isinstance(origins, list) and origins:
+        return through_int, frozenset(x for x in origins if type(x) is int and x > through_int)
+    return through_int, frozenset()
+
+
+def _seed_min_pending(state, ws):
+    """Extract (open_origins, min_pending_seq) from row-set open origins and working_store active/limited origins."""
+    open_origins = set()
+    min_pending = None
+    for scopes in (state.get('generations') or {}).values():
+        if isinstance(scopes, dict):
+            for sinfo in scopes.values():
+                open_orig = sinfo.get('open_origin') if isinstance(sinfo, dict) else None
+                if isinstance(open_orig, str) and open_orig:
+                    open_origins.add(open_orig)
+                    oseq = _origin_seq(open_orig)
+                    if oseq is not None:
+                        min_pending = oseq if min_pending is None else min(min_pending, oseq)
+    if isinstance(ws, dict):
+        prog = ws.get('in_progress')
+        if isinstance(prog, dict):
+            pseq = _origin_seq(prog.get('origin'))
+            if pseq is not None:
+                min_pending = pseq if min_pending is None else min(min_pending, pseq)
+        for lim_orig in (ws.get('limitations') or {}):
+            lseq = _origin_seq(lim_orig)
+            if lseq is not None:
+                min_pending = lseq if min_pending is None else min(min_pending, lseq)
+    return open_origins, min_pending
+
+
+def _row_pins_floor(raw_row, origin, open_origins):
+    """True when an unretired assistant row may still need retirement and must constrain the stream floor."""
+    if not isinstance(raw_row, dict):
+        return True
+    if (not raw_row.get('stream_types')
+            and raw_row.get('status') != 'partial'
+            and str(origin) not in open_origins):
+        return False
+    return True
+
+
+def _floor_compactable(ws, min_pending):
+    """Return a new retired stream floor > current through when >=32 origins lie strictly below min_pending, else None."""
+    if not isinstance(ws, dict):
+        return None
+    st_cont = (ws.get('continuations') or {}).get('stream')
+    if not isinstance(st_cont, dict):
+        return None
+    r_origins = [x for x in (st_cont.get('origins') or ()) if type(x) is int]
+    if len(r_origins) < 32:
+        return None
+    r_through = int(st_cont.get('through', 0) or 0)
+    compactable = [x for x in r_origins if min_pending is None or x < min_pending]
+    if compactable and max(compactable) > r_through:
+        return max(compactable)
+    return None
+
+
 def _task_run_key(task, run):
     """An index key, not the proof: preserve Python equality of JSON numbers (True == 1 == 1.0)."""
     def normalize(value):

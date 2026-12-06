@@ -27,6 +27,7 @@ Entry points, and nothing else is imported from this module: :func:`attach`, :fu
 ([ap:BQKQDF] 85), :func:`answer`, :func:`ready`, :func:`open_read`, :func:`main`.
 """
 import asyncio
+from bisect import bisect_left
 from collections import deque
 import hashlib
 import json
@@ -44,7 +45,9 @@ from urllib.parse import quote
 from . import catalog
 from . import reader as _reader  # line B's seams (item 69): child, watch_file, StatementBudget
 from .rows import ROW_PAGE_EVENTS, SqliteRows, backfill_rows_page, retirement_plan
-from .store import Store, _parse_parts_cursor, _stream_limited, _stream_retired
+from .store import (Store, _CANDIDATE_END_OF_SID, _CANDIDATE_SET_BATCH, _floor_compactable,
+                    _is_end_of_sid_key, _origin_seq, _parse_candidate_after, _parse_parts_cursor,
+                    _retired_lookup, _row_pins_floor, _seed_min_pending, _stream_limited)
 
 MODES = ('inline', 'file')
 META_KEY = 'rows_projection'                  # the next start's mode: written by rows_switch only
@@ -60,6 +63,7 @@ SCHEMA = '1'
 LEGACY_DEBT_VERSION = '2'
 LINK_PACKET_BUDGET = 61440
 CANDIDATE_MAX_ITEMS = 250
+CANDIDATE_SLICE_SECONDS = 0.020
 CANDIDATE_WAIT = 10.0
 PASS_EVENTS = 2000            # events read per pass
 PASS_SECONDS = 0.050          # a pass's whole budget, its commit included
@@ -1027,6 +1031,7 @@ class _Projector:
         self.parts_dirty = False
         self.parts_deleted = 0
         self.parts_rewritten = 0
+        self.floor_scan = None    # (sid, row_epoch, expected_after_tuple, min_pending) across multi-page sid discovery
 
     # the rows file ------------------------------------------------------------------------------------------------
     # @beacon[
@@ -1090,6 +1095,7 @@ class _Projector:
         proof = self.only is not None  # the read-only proof's file has no history of its own to walk or rebuild
         self.parts_cursor = None if proof else _parse_parts_cursor(meta.get('parts_cursor'))
         self.parts_dirty = (not proof) and (self.parts_cursor is None)
+        self.floor_scan = None
         self.queued, self.shim.sessions = {}, {}
         # A copy a stopped Projector left half done starts again from nothing (seed clears its leftovers first).
         self.seeding = {sid: None for sid in json.loads(meta.get('seeding') or '[]')}
@@ -1669,18 +1675,18 @@ class _Projector:
     #   id=opc@projector._Projector.working_store_candidates,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Build one 61,440-byte-bounded compact ASCII JSON page of unretired closed-stream retirement candidates (with parallel selection keys) and legacy_ready replacement proofs in deterministic (sid, changed, ordinal, origin) order over rows.sqlite3: skips streams already completed or limited for the same epoch/bound in store.working_store, enforces <=250 combined entries, skips single oversize items with candidate_oversize and refuses unbounded keys with candidate_key_unavailable without advancing next.,
+    #   comment=Build one 61,440-byte-bounded compact ASCII JSON page of unretired closed-stream retirement candidates (with parallel selection keys) and legacy_ready replacement proofs in deterministic (sid, changed, ordinal, origin) order over rows.sqlite3: bounds both inspected row_sets/rows and cooperative slice time (<=250 entries / 20 ms default), advances a resumable last-examined key through skipped/retired/ineligible rows so empty pages progress safely, tracks multi-page retirement floor safety without skipping unfinished or later-finalized origins, skips single oversize items with candidate_oversize and refuses unbounded keys with candidate_key_unavailable without advancing next.,
     # ]
-    def working_store_candidates(self, after=None, limit=CANDIDATE_MAX_ITEMS, *, token=None):
+    def working_store_candidates(self, after=None, limit=CANDIDATE_MAX_ITEMS, *,
+                                 token=None, deadline=None, now=time.monotonic):
         """Return one bounded page of committed retirement plans and legacy_ready proofs from rows.sqlite3."""
         limit = min(max(int(limit), 1), CANDIDATE_MAX_ITEMS)
-        after_key = None
-        if after is not None:
-            if (not isinstance(after, (list, tuple)) or len(after) != 4
-                    or not isinstance(after[0], str) or type(after[1]) is not int
-                    or type(after[2]) is not int or not isinstance(after[3], str)):
-                raise ValueError('after must be [sid, changed, ordinal, origin]')
-            after_key = (after[0], after[1], after[2], after[3])
+        inspect_budget = limit
+        after_key = _parse_candidate_after(after)
+        if deadline is None:
+            deadline = now() + CANDIDATE_SLICE_SECONDS
+        prev_floor_scan = self.floor_scan
+        self.floor_scan = None
         identity = self.store.identity
         store_epoch = _store_epoch(self.db, 'store')
         envelope = {
@@ -1698,74 +1704,114 @@ class _Projector:
         # Reserve a small token margin when token is None so callers attaching a short string token stay <= budget.
         budget = LINK_PACKET_BUDGET - (32 if token is None else 0)
 
-        def encoded_size(env):
-            return len(json.dumps(env, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
+        def json_bytes(obj):
+            return len(json.dumps(obj, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
 
+        cur_bytes = json_bytes(envelope)
+        cur_next_bytes = json_bytes(envelope['next'])
         total_items = 0
+        inspected = 0
         has_more = False
-        stopped_for_budget = False
+        stopped = False
+        advanced = False
+        key_unavailable = False
+
+        def record_key_unavailable(item_list):
+            nonlocal cur_bytes, has_more, stopped, key_unavailable
+            key_hash = hashlib.sha256(
+                json.dumps(item_list, separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+            envelope['errors'].append({'code': 'candidate_key_unavailable', 'key_sha256': key_hash})
+            cur_bytes = json_bytes(envelope)
+            has_more = False
+            key_unavailable = True
+            stopped = True
+
+        def advance_examined(item_key):
+            nonlocal cur_bytes, cur_next_bytes, has_more, stopped, advanced
+            item_list = list(item_key)
+            new_next_bytes = json_bytes(item_list)
+            delta = new_next_bytes - cur_next_bytes
+            if cur_bytes + delta <= budget:
+                envelope['next'] = item_list
+                cur_bytes += delta
+                cur_next_bytes = new_next_bytes
+                advanced = True
+                return True
+            if total_items > 0 or advanced:
+                has_more = True
+                stopped = True
+                return False
+            record_key_unavailable(item_list)
+            return False
 
         def try_add(bucket, item, item_key, cand_key=None):
-            nonlocal total_items, has_more, stopped_for_budget
+            nonlocal cur_bytes, cur_next_bytes, total_items, has_more, stopped, advanced
             if total_items >= limit:
                 has_more = True
-                stopped_for_budget = True
+                stopped = True
                 return False
-            prospective = {
-                **envelope,
-                bucket: [*envelope[bucket], item],
-                'next': list(item_key),
-                'has_more': True,
-            }
+            item_list = list(item_key)
+            new_next_bytes = json_bytes(item_list)
+            item_bytes = json_bytes(item)
+            delta = item_bytes + (1 if envelope[bucket] else 0) + (new_next_bytes - cur_next_bytes)
             if cand_key is not None:
-                prospective['candidate_keys'] = [*envelope['candidate_keys'], cand_key]
-            size = encoded_size(prospective)
-            if size <= budget:
+                delta += json_bytes(cand_key) + (1 if envelope['candidate_keys'] else 0)
+            if cur_bytes + delta <= budget:
                 envelope[bucket].append(item)
                 if cand_key is not None:
                     envelope['candidate_keys'].append(cand_key)
-                envelope['next'] = list(item_key)
+                envelope['next'] = item_list
+                cur_bytes += delta
+                cur_next_bytes = new_next_bytes
                 total_items += 1
+                advanced = True
                 return True
-            if total_items > 0:
+            if total_items > 0 or advanced:
                 has_more = True
-                stopped_for_budget = True
+                stopped = True
                 return False
             # Single item exceeds packet budget on an empty page.
-            item_bytes = len(json.dumps(item, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
             oversize = {'code': 'candidate_oversize', 'sid': item_key[0][:128],
                         'origin': item_key[3][:256], 'bytes': item_bytes}
-            prospective_err = {
-                **envelope,
-                'errors': [*envelope['errors'], oversize],
-                'next': list(item_key),
-                'has_more': True,
-            }
-            if encoded_size(prospective_err) <= budget:
+            err_delta = (json_bytes(oversize) + (1 if envelope['errors'] else 0)
+                         + (new_next_bytes - cur_next_bytes))
+            if cur_bytes + err_delta <= budget:
                 envelope['errors'].append(oversize)
-                envelope['next'] = list(item_key)
+                envelope['next'] = item_list
+                cur_bytes += err_delta
+                cur_next_bytes = new_next_bytes
                 total_items += 1
+                advanced = True
                 return True
             # Even the key itself cannot fit safely: fixed-size hash error, do NOT advance next.
-            key_hash = hashlib.sha256(
-                json.dumps(list(item_key), separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
-            envelope['errors'].append({'code': 'candidate_key_unavailable', 'key_sha256': key_hash})
-            has_more = False
-            stopped_for_budget = True
+            record_key_unavailable(item_list)
             return False
 
+        diag_cache = {}
+
         def has_scope_diagnostic(sid, scope, lo_seq, hi_seq):
-            for (dbody,) in self.db.execute(
-                    'SELECT body FROM main.row_diagnostics WHERE sid=? AND scope=?', (sid, scope)):
-                try:
-                    cur = json.loads(dbody).get('cursor')
-                    if isinstance(cur, str) and ':' in cur:
-                        dseq = int(cur.rsplit(':', 1)[1])
-                        if lo_seq <= dseq <= hi_seq:
-                            return True
-                except (ValueError, TypeError):
-                    return True
-            return False
+            dkey = (sid, scope)
+            seqs = diag_cache.get(dkey)
+            if seqs is None:
+                parsed = []
+                unparseable = False
+                for (dbody,) in self.db.execute(
+                        'SELECT body FROM main.row_diagnostics WHERE sid=? AND scope=?', (sid, scope)):
+                    try:
+                        cur = json.loads(dbody).get('cursor')
+                        if isinstance(cur, str) and ':' in cur:
+                            parsed.append(int(cur.rsplit(':', 1)[1]))
+                    except (ValueError, TypeError):
+                        unparseable = True
+                        break
+                seqs = True if unparseable else tuple(sorted(parsed))
+                diag_cache[dkey] = seqs
+            if seqs is True:
+                return True
+            if not seqs:
+                return False
+            pos = bisect_left(seqs, lo_seq)
+            return pos < len(seqs) and seqs[pos] <= hi_seq
 
         def load_ws(sid):
             try:
@@ -1780,101 +1826,202 @@ class _Projector:
             except ValueError:
                 return None
 
-        start_sid = after_key[0] if after_key is not None else ''
-        set_rows = self.db.execute(
-            "SELECT sid, body FROM main.row_sets WHERE sid!='' AND sid>=? ORDER BY sid",
-            (start_sid,)).fetchall()
-        for sid, sbody in set_rows:
-            if stopped_for_budget:
+        def maybe_add_floor(sid, ws, min_pending):
+            nonlocal cur_bytes
+            floor = _floor_compactable(ws, min_pending)
+            if floor is None:
+                return
+            floors = dict(envelope.get('stream_floors') or {})
+            floors[sid] = floor
+            prospective_bytes = json_bytes({**envelope, 'stream_floors': floors, 'has_more': False})
+            if prospective_bytes <= budget:
+                envelope['stream_floors'] = floors
+                cur_bytes = prospective_bytes
+
+        def fetch_sets(cursor, inclusive, count):
+            op_sql = '>=' if inclusive else '>'
+            fetched = self.db.execute(
+                f"SELECT sid, body FROM main.row_sets WHERE sid!='' AND sid{op_sql}? ORDER BY sid LIMIT ?",
+                (cursor, count + 1)).fetchall()
+            return fetched[:count], len(fetched) > count
+
+        if after_key is None:
+            set_cursor, set_inclusive = '', True
+        elif _is_end_of_sid_key(after_key):
+            set_cursor, set_inclusive = after_key[0], False
+        else:
+            set_cursor, set_inclusive = after_key[0], True
+
+        while not stopped:
+            remaining = inspect_budget - inspected
+            if remaining <= 0 or total_items >= limit:
+                has_more = True
+                stopped = True
                 break
-            if sid in self.seeding or sid in self.deleting or self.tombstone(sid):
-                continue
-            try:
-                file_state = json.loads(sbody)
-            except ValueError:
-                continue
-            if not isinstance(file_state, dict):
-                continue
-            file_state = dict(file_state)
-            file_state.setdefault('source_complete', SqliteRows.source_complete_for(self.db, sid, file_state))
-            legacy_key = (sid, -1, -1, '')
-            if after_key is None or legacy_key > after_key:
-                proof = legacy_collectible(self.db, sid)
-                if proof is not None:
-                    if not try_add('legacy_ready', proof, legacy_key):
-                        break
-            if file_state.get('status') == 'unreadable' or file_state.get('source_complete') is not True:
-                continue
-            ws = load_ws(sid)
-            full_sid_scan = (after_key is None or sid > after_key[0])
-            min_pending = None
-            if full_sid_scan:
-                for scopes in (file_state.get('generations') or {}).values():
-                    if isinstance(scopes, dict):
-                        for sinfo in scopes.values():
-                            open_orig = sinfo.get('open_origin') if isinstance(sinfo, dict) else None
-                            if isinstance(open_orig, str) and ':' in open_orig:
-                                tail = open_orig.rsplit(':', 1)[1]
-                                if tail.isdigit():
-                                    oseq = int(tail)
-                                    min_pending = oseq if min_pending is None else min(min_pending, oseq)
-                if isinstance(ws, dict):
-                    for lim_orig in (ws.get('limitations') or {}):
-                        if isinstance(lim_orig, str) and ':' in lim_orig:
-                            tail = lim_orig.rsplit(':', 1)[1]
-                            if tail.isdigit():
-                                lseq = int(tail)
-                                min_pending = lseq if min_pending is None else min(min_pending, lseq)
-            if after_key is not None and sid == after_key[0]:
-                rows_q = self.db.execute(
-                    "SELECT changed, ordinal, origin, body FROM main.rows "
-                    "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
-                    'ORDER BY changed, ordinal, origin',
-                    (sid, after_key[1], after_key[2], after_key[3])).fetchall()
-            else:
-                rows_q = self.db.execute(
-                    "SELECT changed, ordinal, origin, body FROM main.rows "
-                    "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin",
-                    (sid,)).fetchall()
-            for changed, ordinal, origin, rbody in rows_q:
-                if stopped_for_budget:
+            batch_want = min(remaining, _CANDIDATE_SET_BATCH)
+            set_rows, more_sets_after_batch = fetch_sets(set_cursor, set_inclusive, batch_want)
+            if not set_rows:
+                break
+            for idx_set, (sid, sbody) in enumerate(set_rows):
+                more_sets_after_this = (idx_set + 1 < len(set_rows)) or more_sets_after_batch
+                if total_items >= limit or inspected >= inspect_budget:
+                    has_more = True
+                    stopped = True
                     break
-                origin_tail = str(origin).rsplit(':', 1)[-1] if ':' in str(origin) else ''
-                origin_seq = int(origin_tail) if origin_tail.isdigit() else None
-                if origin_seq is not None and _stream_retired(ws, origin_seq):
+                if inspected > 0 and now() >= deadline:
+                    has_more = True
+                    stopped = True
+                    break
+                if sid in self.seeding or sid in self.deleting or self.tombstone(sid):
+                    inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
                     continue
                 try:
-                    raw_row = json.loads(rbody)
+                    file_state = json.loads(sbody)
                 except ValueError:
+                    inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
                     continue
-                plan = retirement_plan(raw_row, file_state,
-                                       {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
-                if plan is None:
+                if not isinstance(file_state, dict):
+                    inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
                     continue
-                if origin_seq is None:
-                    origin_seq = int(str(origin).rsplit(':', 1)[1])
-                if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
+                file_state = dict(file_state)
+                file_state.setdefault('source_complete', SqliteRows.source_complete_for(self.db, sid, file_state))
+                legacy_key = (sid, -1, -1, '')
+                legacy_emitted = False
+                if after_key is None or legacy_key > after_key:
+                    proof = legacy_collectible(self.db, sid)
+                    if proof is not None:
+                        if not try_add('legacy_ready', proof, legacy_key):
+                            break
+                        inspected += 1
+                        legacy_emitted = True
+                        if total_items >= limit or inspected >= inspect_budget or now() >= deadline:
+                            has_more = True
+                            stopped = True
+                            break
+                if file_state.get('status') == 'unreadable' or file_state.get('source_complete') is not True:
+                    if not legacy_emitted:
+                        inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
                     continue
-                if has_scope_diagnostic(sid, plan['scope'], origin_seq, plan['scan_bound']):
-                    continue
-                if full_sid_scan:
-                    min_pending = origin_seq if min_pending is None else min(min_pending, origin_seq)
-                item_key = (sid, int(changed), int(ordinal), str(origin))
-                if not try_add('candidates', plan, item_key, [int(changed), int(ordinal)]):
+                ws = load_ws(sid)
+                retired_through, retired_origins = _retired_lookup(ws)
+                open_origins, min_pending = _seed_min_pending(file_state, ws)
+                row_epoch = str(file_state.get('epoch') or '')
+                if after_key is None or sid > after_key[0] or (sid == after_key[0] and after_key[1] < 0):
+                    tracking_floor = True
+                elif (prev_floor_scan is not None
+                      and prev_floor_scan[0] == sid
+                      and prev_floor_scan[1] == row_epoch
+                      and prev_floor_scan[2] == after_key):
+                    tracking_floor = True
+                    if prev_floor_scan[3] is not None:
+                        min_pending = prev_floor_scan[3] if min_pending is None else min(min_pending, prev_floor_scan[3])
+                else:
+                    tracking_floor = False
+                row_budget = inspect_budget - inspected
+                if row_budget <= 0:
+                    has_more = True
+                    stopped = True
                     break
-            if full_sid_scan and not stopped_for_budget and isinstance(ws, dict):
-                st_cont = (ws.get('continuations') or {}).get('stream')
-                if isinstance(st_cont, dict):
-                    r_origins = [x for x in (st_cont.get('origins') or ()) if type(x) is int]
-                    r_through = int(st_cont.get('through', 0) or 0)
-                    if len(r_origins) >= 32:
-                        compactable = [x for x in r_origins if min_pending is None or x < min_pending]
-                        if compactable and max(compactable) > r_through:
-                            floors = dict(envelope.get('stream_floors') or {})
-                            floors[sid] = max(compactable)
-                            prospective = {**envelope, 'stream_floors': floors, 'has_more': True}
-                            if encoded_size(prospective) <= budget:
-                                envelope['stream_floors'] = floors
+                if after_key is not None and sid == after_key[0]:
+                    rows_raw = self.db.execute(
+                        "SELECT changed, ordinal, origin, body FROM main.rows "
+                        "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
+                        'ORDER BY changed, ordinal, origin LIMIT ?',
+                        (sid, after_key[1], after_key[2], after_key[3], row_budget + 1)).fetchall()
+                else:
+                    rows_raw = self.db.execute(
+                        "SELECT changed, ordinal, origin, body FROM main.rows "
+                        "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin LIMIT ?",
+                        (sid, row_budget + 1)).fetchall()
+                more_rows_in_sid = len(rows_raw) > row_budget
+                rows_slice = rows_raw[:row_budget]
+                if not rows_slice:
+                    if not legacy_emitted:
+                        inspected += 1
+                    if tracking_floor and file_state.get('status') == 'complete':
+                        maybe_add_floor(sid, ws, min_pending)
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
+                    continue
+                for changed, ordinal, origin, rbody in rows_slice:
+                    if total_items >= limit or inspected >= inspect_budget:
+                        has_more = True
+                        stopped = True
+                        break
+                    if inspected > 0 and now() >= deadline:
+                        has_more = True
+                        stopped = True
+                        break
+                    item_key = (sid, int(changed), int(ordinal), str(origin))
+                    inspected += 1
+                    origin_seq = _origin_seq(str(origin))
+                    if (origin_seq is not None and origin_seq > 0
+                            and (origin_seq <= retired_through or origin_seq in retired_origins)):
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    try:
+                        raw_row = json.loads(rbody)
+                    except ValueError:
+                        if tracking_floor:
+                            pin = origin_seq if origin_seq is not None else 0
+                            min_pending = pin if min_pending is None else min(min_pending, pin)
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if tracking_floor and _row_pins_floor(raw_row, origin, open_origins):
+                        pin = origin_seq if origin_seq is not None else 0
+                        min_pending = pin if min_pending is None else min(min_pending, pin)
+                    plan = retirement_plan(raw_row, file_state,
+                                           {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
+                    if plan is None:
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if origin_seq is None:
+                        origin_seq = _origin_seq(str(origin))
+                    if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if has_scope_diagnostic(sid, plan['scope'], origin_seq, plan['scan_bound']):
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if not try_add('candidates', plan, item_key, [int(changed), int(ordinal)]):
+                        break
+                if stopped:
+                    if (tracking_floor and not key_unavailable
+                            and envelope['next'] is not None
+                            and envelope['next'][0] == sid
+                            and envelope['next'][1] < _CANDIDATE_END_OF_SID):
+                        self.floor_scan = (sid, row_epoch, tuple(envelope['next']), min_pending)
+                    break
+                if more_rows_in_sid:
+                    has_more = True
+                    stopped = True
+                    if (tracking_floor and envelope['next'] is not None
+                            and envelope['next'][0] == sid
+                            and envelope['next'][1] < _CANDIDATE_END_OF_SID):
+                        self.floor_scan = (sid, row_epoch, tuple(envelope['next']), min_pending)
+                    break
+                if tracking_floor and file_state.get('status') == 'complete':
+                    maybe_add_floor(sid, ws, min_pending)
+                if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                    break
+            if not stopped:
+                if not more_sets_after_batch:
+                    break
+                set_cursor = set_rows[-1][0]
+                set_inclusive = False
 
         envelope['has_more'] = has_more
         if not has_more and not envelope['errors']:
