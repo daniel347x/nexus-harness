@@ -146,9 +146,10 @@ test('refresh status: independent pending read preserves held content and settle
 test('refresh status: full downstream delay and residence age cannot renew the same sample',async()=>{
   const clock=activityClock(),p=page({refreshClock:clock});await flush();
   await p.api.openHandle('[ap:HELD01]');
+  const priorReads=p.log.status.length;
   p.setReply(()=> 'defer');p.setStatus(()=> 'defer');void p.api.openHandle('[ap:WAIT01]');await flush();
   clock.advance(20000);await flush();
-  assert.equal(p.log.status.length,1,'one GET stays in flight');
+  assert.equal(p.log.status.length,priorReads+1,'one GET stays in flight');
   p.statusPending[0](activity());await flush();
   assert.match(p.el('g-refresh-status').textContent,/last reported.*2026-12-06T09:00:00Z/);
   assert.doesNotMatch(p.el('g-refresh-status').textContent,/in progress/);
@@ -423,7 +424,7 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
   // The phone's ★ Starred and Running tabs joined Programs and View in the pane polls (dce2f10, the later strip),
   // and the away boundary runs with them (51a7085): these views never start a conversation poll.
-  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ await pollReceipts\(\); pollControls\(\); observeAway\(\); return; \}/);
+  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ pollControls\(\); observeAway\(\); return; \}/);
   // The desktop: the header's 📄 View is the sixth (last) pane toggle, a button (no link, no new tab), starting hidden; OpenCode
   // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
   // history as the desktop's.

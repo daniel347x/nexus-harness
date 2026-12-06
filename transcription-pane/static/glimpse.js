@@ -1719,7 +1719,7 @@ const glimpseView = (() => {
     return readCatalog();
   }
   return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
-    renderHandle, openHandle, openFromPage, resume, returnPoint, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
+    renderHandle, openHandle, openFromPage, resume, returnPoint, restorePoint, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
     nodeHandle, findWriter, closeWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND,
     openDesk, closeDesk, deskOpen, desk: () => desk};
 })();
