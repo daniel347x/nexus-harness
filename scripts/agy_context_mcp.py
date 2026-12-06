@@ -21,6 +21,12 @@ DESCRIPTION = (
     'Unknown source or continuity is unavailable, never zero or another generation count.')
 
 
+# @beacon[
+#   id=opc-neon-host@handle,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=Dispatch the bound no-argument context tool over shared MCP framing; each model request opens one host context call, while initialization and tool listing stay local and no periodic poll or model-selected session identity is added.,
+# ]
 def handle(message, bound, socket, *, call=None):
     """Reuse the existing framing and host Client; no model-supplied identity selection."""
     if not isinstance(message, dict) or 'id' not in message:

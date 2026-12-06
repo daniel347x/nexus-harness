@@ -128,9 +128,9 @@ def _latest_planner_invocation(store, sid: str, generation: int) -> dict | None:
 
 # @beacon[
 #   id=opc@snapshot_fork_provenance,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Snapshot parent delivery at the exact native fork cut: a pending frontier does not revoke delivery proved inside its intact committed prefix and epoch; retain that qualified provenance without re-injection while unknown compacted in-flight and lost-continuity results remain child-local required evidence. Never copy parent pending flags or batches.,
+#   comment=Separate delivery proved inside the parent's intact committed fork prefix and epoch from unresolved child-local required evidence; a pending frontier does not erase proved history, and parent pending flags or batches are never copied.,
 # ]
 def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -> tuple[dict, list[dict]]:
     """Separate historical delivery inside the fork prefix from pending current residency.
@@ -284,9 +284,9 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
 
 # @beacon[
 #   id=opc@reconcile_history_on_attach,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Verify actual committed native history before attaching generation N+1 on same-conversation resume/load under §3.5.5: preserve prior sources/manifests/receipts, mark unsettled prior receipts uncertain without replay, verify transcript prefix continuity from disk, seed generation N+1 rows tagged as replayed_history, and keep uncertain/partial/compacted deliveries visible.,
+#   comment=Verify retained native prefix continuity on resume or load, preserve prior sources and unsettled inputs without replay, and seed the new generation with marked historical rows while uncertain delivery remains visible.,
 # ]
 def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: int, *, mode: str) -> dict:
     """Read and verify actual native history before same-id resume/load admits any new turn."""
@@ -490,6 +490,12 @@ class LifecycleTranscript(Transcript):
                     f"{boundary['child_start_step']}")
         return first_step, None
 
+    # @beacon[
+    #   id=opc-neon-host@LifecycleTranscript.observe,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Establish a fork child's proved nonzero first-step boundary before ordinary transcript observation and retain its first invocation evidence; non-fork observations still use the same strict prefix owner.,
+    # ]
     def observe(self, payload, *, arrival=None):
         is_fork = bool(self.record.get('forked_from'))
         source = self.source()

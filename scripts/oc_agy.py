@@ -150,7 +150,7 @@ class McpPreloadFailed(SeatError):
 
 # @beacon[
 #   id=oc-agy@deliver,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
 #   comment=Submit one recorded input UUID through the existing host ABI with optional only_if_idle SendBusy gating and per-input result_boundary; after a possible write query that exact receipt and never repeat Send.,
 # ]
@@ -513,9 +513,9 @@ def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
 
 # @beacon[
 #   id=oc-agy@socket_occupied,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Fail-closed Antigravity writer-exclusion predicate over stored facts (used by Runtime.card, Meta._agy_state, oc_preflight, oc_launch, oc_optimizer, oc_freeze, oc_seat): gone releases only on matching checked process_absent and unheld lock_held; owned releases only when own_turn==idle, no active_response/pending_inputs, tasks coverage==complete and items==[], wake_pending==False, and fully_idle==True.,
+#   comment=Project socket writer exclusion separately from phase: gone releases only with matching checked frontend absence and unheld lock, while owned releases only with positively empty turn, inputs, tasks and wake facts; readers never probe processes themselves.,
 # ]
 def socket_occupied(record: dict) -> bool:
     """Project socket occupancy, not lifecycle: attention can coexist with a live writer.
@@ -647,9 +647,9 @@ def read_result_attribution(note: str, heading_line: int) -> dict[str, str] | No
 
 # @beacon[
 #   id=oc-agy@collection,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=One-shot Antigravity socket collection gate shared by oc_agy.wait and Switchboard _native: qualifies native done with complete required delivery plus a landed Result/PARTIAL attributed to this execution_id and input_uuid via read_result_attribution; refuses result_required=false with EXIT_ERROR.,
+#   comment=Collect a done one-shot turn only with required delivery and a socket Result or PARTIAL attributed to this execution and input; result_required=false uses turn replies instead, and returning a collected Result never closes the native frontend.,
 # ]
 def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple[int, str]:
     """Native done additionally needs this input's attributed Result; result_required=false sessions are refused explicitly."""
@@ -707,9 +707,9 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 
 # @beacon[
 #   id=oc-agy@wait,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Antigravity blocking wait loop polling Runtime.state via _turn_end (relies directly on antigravity.phase keeping live work in running/waiting), runs collection on done, and prints bounded wait_summary (sibling wait_turn handles socketless forks via turn_reply).,
+#   comment=Poll live Runtime.state every 5 seconds by default, preserve running and waiting, and collect the attributed socket Result on done; compact presentation does not reduce host reconciliation cost or close the session, and wait_turn handles socketless replies.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:

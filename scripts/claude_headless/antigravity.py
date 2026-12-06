@@ -280,9 +280,9 @@ def has_background_work(record):
 
 # @beacon[
 #   id=opc@agy_idle_blocker,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Sole pure Antigravity send-admission and bounded-close idle gate shared by Native.idle_blocker and oc_steer.agy_gate: admits steers while own_turn is idle and background tasks run (waiting), blocking on not_ready, own_turn, active_response, pending_inputs, wake_pending, or native_retry_active (include_tasks=True adds background work for close).,
+#   comment=Pure Send admission shared with steer and ask: an idle own turn may accept input while background work runs; readiness, active input, wake and retry facts block it, and include_tasks adds background work for close.,
 # ]
 def idle_blocker(record, *, include_tasks=False, process_exited=False):
     """Shared pure idle gate for only_if_idle send, oc_steer.agy_gate, and bounded close."""
@@ -359,9 +359,9 @@ def _phase_with_flags(record, delivery):
 
 # @beacon[
 #   id=opc@agy_phase,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Sole six-value Antigravity lifecycle oracle (via _phase_with_flags): checks ownership/durability, terminal_error/model_mismatch, and owner==gone settlement first, then owned live work (own_turn==running, reconciled tasks.items, wake_pending, fully_idle==False, active_response, clean starting) AHEAD of mid-turn compaction delivery_attention, protocol_unknown_reason, and unverified choices.,
+#   comment=Project six lifecycle phases from ownership, durability, native turn, tasks, wakes and delivery; terminal errors and gone-owner settlement come first, then owned live work before delivery or protocol qualifications. Done need not mean process exit.,
 # ]
 def phase(record, delivery):
     """One native oracle: a gone owner's stored turn is history, never live work."""
@@ -415,9 +415,9 @@ def work_status(record, report):
 
 # @beacon[
 #   id=opc@agy_owner_evidence,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=At native exit or reconstruction check the recorded process witness and the existing owner lock without creating a missing file; retain positive absence separately from an owner label for pure socket occupancy projection.,
+#   comment=At exit or reconstruction check the exact frontend process witness and existing owner lock; retain positive absence separately from the owner label, without claiming that every descendant process is gone.,
 # ]
 def owner_evidence(record):
     """Lifecycle observation only; feed and CLI projections never probe a process or lock."""
@@ -475,6 +475,12 @@ def _redacted(frame):
     return safe
 
 
+# @beacon[
+#   id=opc-neon-host@build_launch,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=Build the official per-session ACP frontend command with private generation environment, Workflowy HTTP MCP and the copied context MCP command; retain native authentication and request compaction without claiming effective threshold readback.,
+# ]
 def build_launch(record, binding):
     """Official binary, existing authentication and a private per-launch native diagnostic log."""
     from .launch import _PARENT_SESSION_ENV_NAMES, _resolve_bearer, resolve_workflowy_endpoint
@@ -623,6 +629,12 @@ class Native:
         if self.host.syncer is not None:
             await self.host.syncer.durable()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.setup,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Spawn one witnessed frontend and its observer tasks, open the requested native conversation through ACP and verify applied choices; close a positively logged MCP preload failure before input, without claiming a certified tool catalog.,
+    # ]
     async def setup(self):
         """Bind the native session, close a logged preload failure, then verify choices before any prompt."""
         try:
@@ -1038,6 +1050,12 @@ class Native:
         if cleared:
             self.record['tasks_cleared'] = cleared
 
+    # @beacon[
+    #   id=opc-neon-host@Native.project,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Project correlated ACP responses and typed session updates in frame order; bind native identity before later updates, retain usage and tool facts, and keep loaded history separate from new spend or delivery.,
+    # ]
     def project(self, frame, cursor):
         """Bind session/new in frame order; ACP updates never establish native identity or acknowledge input."""
         identity = frame.get('id')
@@ -1134,6 +1152,12 @@ class Native:
         if kind:
             self.save()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.exited,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Wait for the frontend and both output drains, record exit and checked owner evidence, and fail unresolved RPC waiters without replay; retain session history and the registered observer object rather than reaping it.,
+    # ]
     async def exited(self):
         code = await self.process.wait()
         # Exit and full output retention are separate facts. No next owner can
@@ -1166,9 +1190,9 @@ class Native:
 
     # @beacon[
     #   id=opc@agy_reconcile_background_tasks,
-    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Reconciles committed transcript background_settlement starts, SYSTEM_MESSAGE task_completion rows, manage_task observations, and Stop(fullyIdle=True) into record.tasks and record.wake_pending after hook handlers and on live state() reads so background tasks and pending wakes stay deterministic without manage_task(list).,
+    #   comment=Reconcile transcript task starts and completions with manage_task observations and the Stop frontier; infer pending wakes from step ordering while preserving unknown task coverage and explicit native text fallbacks.,
     # ]
     def reconcile_background_tasks(self, *, save=True):
         """Reconcile committed transcript async starts/completions and manage_task items into record.tasks & wake_pending."""
@@ -1299,6 +1323,12 @@ class Native:
             if save:
                 self.save()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.reconcile_receipts,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Match each generation receipt within its own turn using native identity or payload evidence, with a flagged exact-text wrapper fallback; preserve completed receipts, update pending inputs and save the execution even without new progress.,
+    # ]
     def reconcile_receipts(self):
         """Reconcile input receipts strictly inside each receipt's own turn; consumed identity and completed receipts are immutable."""
         rows = self.transcript.rows()
@@ -1344,7 +1374,7 @@ class Native:
 
     # @beacon[
     #   id=opc-manager@Native.send,
-    #   slice_labels=opc-manager,opc-claude-seats,
+    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
     #   comment=Admit one exact native input durably before scheduling ACP; duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
     # ]
@@ -1450,6 +1480,12 @@ class Native:
                 self.record['terminal_error'] = terminal_error(type(error).__name__ + ': ' + str(error))
         self.save()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.prompt_response,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Correlate an ACP prompt reply to its exact input, retain end_turn separately from consumption and Stop coverage, then reconcile delivery and receipts; a positive response alone neither proves full settlement nor closes the frontend.,
+    # ]
     def prompt_response(self, identity, frame, cursor):
         """Commit a correlated prompt response, including after the awaiting observer left."""
         receipt = next((row for row in self.store.agy_records('receipt', self.sid)
@@ -1491,6 +1527,12 @@ class Native:
                     protocol_unknown_reason='native prompt response has no current Stop hook witness')
         self.reconcile_receipts()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.close,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Explicitly close the native conversation, close local input and terminate the exact channel frontend whose O_RDWR FIFO cannot receive local EOF; await exit and drains without deleting retained evidence or acting as an idle reaper.,
+    # ]
     async def close(self):
         """Explicit internal lifecycle close for the owned frontend, never a semantic retry.
 
@@ -1542,6 +1584,12 @@ class Runtime:
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
                 session.ready.set()
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.stop,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; channel frontends keep their native work for warm attachment, so host departure is not process collection.,
+    # ]
     async def stop(self):
         # Observer departure is not authority to interrupt useful native work.
         tasks = [*self.setup_tasks.values()]
@@ -1591,6 +1639,12 @@ class Runtime:
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.reconstruct,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment.,
+    # ]
     def reconstruct(self, record):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
         sid = record['host_uuid']
@@ -1697,9 +1751,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_state,
-    #   slice_labels=opc-seat-lifecycle,opc-manager,
+    #   slice_labels=opc-seat-lifecycle,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Live Antigravity host state read (used by oc_agy.wait, info, and _turn_end): observes transcript_full.jsonl, reconciles delivery, receipts, and background tasks/wakes, projects phase and delivery_attention via work_status, and attaches work, delivery, context, and usage fields.,
+    #   comment=Live state read for wait, info and App callers: observe the transcript, reconcile delivery, receipts and background work, then compute context and phase; history scans and ordinary durable writes run on the host core loop even without new native progress.,
     # ]
     def state(self, execution_id):
         sid = host_id(execution_id)
@@ -1748,9 +1802,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_card,
-    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Stored-only native card with explicit host UUID and role for Meta and the shared Manager bridge; no transcript observation or receipt reconciliation. Projects phase and delivery_attention from hook-reconciled tasks and wakes through work_status, and writer-exclusion occupancy through socket_occupied; busy covers starting/running while waiting stays distinct.,
+    #   comment=Project stored identity, phase, delivery and writer occupancy for feed cards without native file access, context or reconciliation; the delivery report still scans retained results, and busy excludes waiting and attention rather than proving socket release.,
     # ]
     def card(self, record, version, updated_at):
         """Stored host identity and role with native work facts, never state()'s observation path."""
@@ -1781,9 +1835,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_changes,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Project one indexed native change page into stored AgyCards while preserving the store identity and complete-through version; no context computation, transcript access or lifecycle mutation.,
+    #   comment=Read an indexed changed-execution page and project stored cards with a complete-through version; card delivery reports add result-history work, but this path never observes native files or mutates lifecycle.,
     # ]
     def changes(self, since=0, limit=200):
         """One indexed changed-card page, complete through its returned version."""
@@ -1793,9 +1847,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_select,
-    #   slice_labels=opc-claude-seats,opc-manager,
+    #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Project stored native executions selected by role, exact program parent or execution identity and Catalog-normalized socket; cards retain freshness without transcript reads, an implicit age window or a row cap.,
+    #   comment=Select executions by indexed stored role or launch identity and normalized socket, then compute stored cards; no transcript read, reconciliation, age window or implicit cap, but every selected card reads its result history.,
     # ]
     def select(self, by, value):
         """Every execution selected by stored role or launch identity; no age window or implicit cap."""
@@ -1804,9 +1858,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_inputs,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Read stored native input receipts in accepted time and message UUID order, strictly after seen through newest; missing or reversed boundaries return incomplete rather than fabricate a complete input interval. Never reconcile receipts or expose input text.,
+    #   comment=Load and sort all execution receipts before selecting the accepted-input interval after seen through newest; missing or reversed boundaries remain incomplete, and this stored-only read neither reconciles nor returns input text.,
     # ]
     def inputs(self, execution_id, seen=None, newest=None):
         """Stored accepted order; absent interval boundaries are explicitly incomplete."""
@@ -1830,9 +1884,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc-manager@Runtime.launch,
-    #   slice_labels=opc-manager,
+    #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Registers a worker or explicit Manager with immutable launch facts and a private workspace, then starts the existing ACP owner; default-worker hashes stay unchanged, Managers require no socket Result, and context targets remain advisory.,
+    #   comment=Persist immutable worker or Manager launch facts, private workspace, generation lock and adapter snapshots before scheduling native setup; registration is not setup completion, Managers need no socket Result, and context targets remain advisory.,
     # ]
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
                      program, socket, parent, labels, context_target=None, role='worker'):
@@ -1935,6 +1989,12 @@ class Runtime:
                     'tool_call_id', 'generation', 'native_session_id', 'original_args', 'rewritten_args')}}
         return record
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.hook,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Retain and deduplicate a generation-bound native hook, observe transcript evidence, handle tool delivery or invocation and Stop work facts, then durably retain its response; callback emission is acknowledged separately and is not native acceptance.,
+    # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         record = self.bound(execution_id, generation, binding)
         sid = record['host_uuid']
@@ -2126,9 +2186,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc-manager@Runtime.events,
-    #   slice_labels=opc-manager,opc-claude-seats,
+    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Page immutable committed native conversation rows without observation or wake; first source identity survives resume, distinct identical-text steps stay distinct, and only explicit user input or planner prose is conversation text while tools and system data remain metadata.,
+    #   comment=Read and sort the execution's full stored native history before paging immutable conversation rows; preserve first source identity across resume, keep tools and system data as metadata with empty calls, and never observe, reconcile or wake native work.,
     # ]
     def events(self, execution_id, offset=0, limit=100):
         """Read one stored conversation page; no App refs, native observation or mutable enrichment.
@@ -2198,9 +2258,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_turn_reply,
-    #   slice_labels=opc-claude-seats,opc-manager,
+    #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Read-only assistant reply readback for a completed turn from committed Store PLANNER_RESPONSE rows only (never reads ~/.gemini, never mutates receipts or replays prompts); bounded strictly to the requested turn so old turns stay readable after newer turns run.,
+    #   comment=Read a completed turn's assistant text from committed planner rows within receipt boundaries; decode and sort execution receipt and native histories without filesystem observation, receipt mutation or prompt replay.,
     # ]
     def turn_reply(self, execution_id, message_uuid=None):
         """Return one completed turn's assistant text from committed Store PLANNER_RESPONSE rows only."""
@@ -2268,9 +2328,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_close,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Bounded operator-facing close around Native.close: only_if_idle-guarded by default (raising typed SendBusy before any write), requiring explicit operator authority to force close without idle gating; awaits exit under a finite timeout and reports closed=true only when owner is gone with checked process absence and unheld owner lock.,
+    #   comment=Bound explicit Native.close by a timeout and the existing idle or operator-authority admission; report closed only after frontend absence and unheld owner lock, remove the attached observer when gone, and retain stored history and files.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
                     authority=None, timeout=30.0):
@@ -2393,7 +2453,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_fork,
-    #   slice_labels=opc-claude-seats,opc-manager,
+    #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
     #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
     # ]
@@ -2504,9 +2564,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_attach,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Attach a new frontend generation (N+1) to an ended Antigravity execution via ACP session/resume or session/load under §3.5.5: enforces single-owner absence, reuses workspace cwd to avoid duplicate hooks, mints a fresh binding, verifies actual transcript history before opening, preserves prior sources/manifests/receipts and uncertain deliveries, and reasserts choices with applied readback.,
+    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -2615,9 +2675,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc-manager@Runtime.dispatch,
-    #   slice_labels=opc-manager,
+    #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=The existing native funnel routes Manager reads, lifecycle, Send and receipts to their single owners; fork_call returns exact current-invocation evidence through the private generation and shell binding, while events remains stored-only.,
+    #   comment=Run every native verb on the host core loop: stored feed and conversation reads stay read-only, state and context may reconcile and sync, and list calls state for each selected execution; lifecycle operations await the existing ACP owner.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
