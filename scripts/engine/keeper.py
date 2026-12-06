@@ -24,7 +24,12 @@ simply run again:
    their socket's sessions; the digest rides every engine message to a Conductor (the Door's hook, installed here).
 3. **Seats** (``Seats.step``): recovery of a standing seat proved dead (once a minute, after the first readiness at
    boot: OpenCode, the Claude host and a Workflowy tab answer), every declared duty on the role's holder now (wake,
-   nudge, the inbox's batch), the watch's coverage notice.
+   nudge, the inbox's batch), the watch's coverage notice. The recovery look runs outside the pass ([ap:RKOXZ0]):
+   one detached ``oc.sh standing ensure`` child on this store (the same ``recover.step_result``, its records, its
+   tenure compare-and-swap and its 30-minute window), never a second while one is alive (its process witness,
+   kept beside the store so a restarted keeper reads it too); the pass says the child's pid when it starts it and its
+   exit and lines when it has ended. A store in memory, or a recovery world handed to this keeper (tests), keeps the
+   look in the pass: a child can be given neither.
 4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
    reads it: a pass older than five minutes makes every role read ``unknown``. Every error of a pass (a step that
@@ -56,13 +61,15 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import subprocess
 import time
 
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
 from .meta import Meta
 from .seats import Seats, health, policy
-from .store import Store
+from .store import FILE_NAME, STORE_DIR_ENV, Store
 from .switchboard import Switchboard, actions, commitments, return_actions, watches
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
@@ -83,6 +90,8 @@ RECOVERY_EVERY = 60.0     # recovery's liveness look, per pass at most this ofte
 READY_EVERY = 30.0        # before the first readiness, it is asked at most this often
 HOUSEKEEPING_EVERY = 3600.0
 READ = object()           # Keeper(boot_at=READ): this machine's boot time (None: no reboot re-wake, for tests)
+LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "oc.sh")   # the recovery look's child
+RECOVERY_LOOK = "recovery-look"   # its process witness (.json) and its output (.log), beside the store
 
 
 def boot_time() -> float | None:
@@ -107,7 +116,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery runs once a minute after boot readiness; housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat, an error for an outage, a step line for a readiness watch cut, a slow resume); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery looks once a minute after boot readiness, in one detached oc.sh standing ensure child on a disk store (never a second while it lives; the pass names its pid and exit), so a recovery's seat start never holds the pass; Switchboard starts inside the pass are detached too (actions.start_seat); housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat, an error for an outage, a step line for a readiness watch cut, a slow resume); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -139,6 +148,7 @@ class Keeper:
         self.ready, self.waiting = False, None
         self.next_ready = self.next_recovery = self.next_housekeeping = 0.0
         self.pass_started_at, self.step_now = None, None   # what a capture of this keeper reads (capture_context)
+        self.recovery = self._look_witness()   # a recovery look an earlier keeper left running is read, never doubled
 
     # ------------------------------------------------------------------ the interface
 
@@ -169,7 +179,11 @@ class Keeper:
             recover = self._is_ready(now) and now >= self.next_recovery
             if recover:
                 self.next_recovery = now + RECOVERY_EVERY
-            self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at, recover_=recover,
+            detached = self._detached_recovery()   # the look in its own child: the pass never waits on its start
+            if detached and (recover or self.recovery is not None):
+                self._step(report, "recovery", lambda: self._recovery_look(now, due=recover))
+            self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at,
+                                                                recover_=recover and not detached,
                                                                 world=self.world.get("seats")))
             if not self.ready and self.waiting:
                 report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
@@ -276,6 +290,71 @@ class Keeper:
             why = f"{type(error).__name__}: {error}"
         self.ready, self.waiting = why is None, why
         return self.ready
+
+    def _detached_recovery(self) -> bool:
+        """Whether the recovery look runs in its own child: a store on disk under its own name (the child opens the
+        same file through OC_ENGINE_DIR) and no recovery world handed to this keeper (a child cannot be given one)."""
+        path = self.store.path
+        return (path is not None and Path(path).name == FILE_NAME
+                and "recover" not in (self.world.get("seats") or {}))
+
+    def _look_paths(self) -> tuple[Path, Path]:
+        folder = Path(self.store.path).parent
+        return folder / f"{RECOVERY_LOOK}.json", folder / f"{RECOVERY_LOOK}.log"
+
+    def _look_witness(self) -> dict | None:
+        """The recovery look's process witness, as the keeper that spawned it wrote it beside the store."""
+        if not self._detached_recovery():
+            return None
+        try:
+            return json.loads(self._look_paths()[0].read_text())
+        except (OSError, ValueError):
+            return None
+
+    # @beacon[
+    #   id=engine@recovery_look,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The keeper's minute recovery look outside its pass ([ap:RKOXZ0]): one detached oc.sh standing ensure child on this store (OC_ENGINE_DIR: the same recover.step_result, seats_recoveries, tenure compare-and-swap and 30-minute window, under its own PassDeadline), its process witness kept beside the store; while it is alive no second look starts, a due look says so; once it has ended the pass names its pid, exit and lines, then a due look starts the next. The pass never waits on a recovery's start.,
+    # ]
+    def _recovery_look(self, now: float, *, due: bool) -> list[str]:
+        """The recovery look in its own child (when ``due``), never a second while one is alive; an ended one is said
+        once, with its exit and its last lines, and forgotten."""
+        said = []
+        look = self.recovery
+        if look is not None:
+            proc = look.get("proc")
+            code = proc.poll() if proc is not None else None
+            running = code is None if proc is not None else return_actions.claimant_alive(look) is not False
+            if running:
+                if due:
+                    said.append(f"recovery look pid {look.get('pid')} still running (since "
+                                f"{time.strftime('%H:%M:%S', time.gmtime(look.get('at') or 0))} UTC): no second look")
+                return said
+            try:
+                lines = [x for x in Path(look["log"]).read_text(errors="replace").splitlines() if x.strip()][-3:]
+            except (OSError, KeyError, TypeError):
+                lines = []
+            said.append(f"recovery look pid {look.get('pid')} ended: exit "
+                        + (str(code) if code is not None else "unknown (it began before this keeper)")
+                        + (": " + " · ".join(" ".join(x.split())[:200] for x in lines) if lines else ""))
+            self.recovery = None
+            self._look_paths()[0].unlink(missing_ok=True)
+        if due:
+            witness, log = self._look_paths()
+            launcher = self.world.get("recovery_launcher") or LAUNCHER
+            with log.open("wb", buffering=0) as out:
+                proc = subprocess.Popen(["bash", launcher, "standing", "ensure"], stdout=out, stderr=out,
+                                        stdin=subprocess.DEVNULL, start_new_session=True,
+                                        env={**os.environ, STORE_DIR_ENV: str(witness.parent)})
+            look = {**(return_actions._witness(proc.pid) or {"pid": proc.pid, "start": None}), "at": now,
+                    "log": str(log)}
+            part = witness.with_name(witness.name + ".tmp")
+            part.write_text(json.dumps(look))
+            os.replace(part, witness)
+            self.recovery = {**look, "proc": proc}
+            said.append(f"recovery look started: pid {proc.pid} (oc.sh standing ensure; its lines: {log})")
+        return said
 
     def _housekeeping(self, now: float) -> dict:
         """Keep Meta's per-part errors on the heartbeat while the other hourly work continues."""
