@@ -81,7 +81,7 @@ wait or delivery of this particular page.
 
 The NEXUS wire and activation reference is `docs/REFRESH-ACTIVITY.md` in that
 repository. The producer/broker source checkpoint for this build is
-`96eafb74782ef7805c619801b2d392d45aa40ba9`; source identity is not activation.
+`f7d292f32be3f631b070b716cab2ee07cbc88d1e`; source identity is not activation.
 
 ## One presenter and lifecycle
 
