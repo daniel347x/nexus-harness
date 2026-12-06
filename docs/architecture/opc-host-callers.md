@@ -121,11 +121,11 @@ browser page, archive child or keeper has its own budget and cursor.
 | Typed boom wait, `oc_socket_wait.boom_wait` | Local run receipt, with socket fallback if it disappears | Every 5 s | Observes publication, not session idleness |
 | Keeper Meta feed, `Meta.step` | Claude changes and inventory, OpenCode sessions and messages, Neon changes/select/inputs, NEXUS journal | Keeper targets a 5 s pass; backend pages and changed-session input reads multiply requests | Continues when no model turn is active; unavailable feeds remain unknown |
 | Fresh Meta views, `Meta.session` / `_busy_now` / `_fresh_program` | Stored cards or backend lifecycle reads, depending on question and backend | Single fresh Neon session selects its card twice; fresh batch selects once per id; fresh program selects all backends plus missing linked records | Caller driven; fresh does not uniformly mean live transcript observation |
-| Standing recovery and health | `oc_standing.read_session` through `seat_turn.turn_end` | Held-role recovery once per minute after boot readiness; each explicit health display reads each holder; App standing view uses a 20 s visible clock with 15 s server reuse | Continues for idle holders; keeper coverage reads do not independently check host liveness |
-| Outstanding inbox batch, `seats.batch` | Exact receipt plus Neon state until complete, then receipt plus turn reply | Each eligible keeper pass per outstanding batch; up to 0.4 Neon requests/s per batch under fast passes | Continues while waiting for an answer even with no other active work |
+| Standing recovery and health | `oc_standing.read_session` through `seat_turn.turn_end`; `oc_seat_posture.pick_standing` | Held-role recovery once per minute after boot readiness; each explicit health display reads each holder; `hand-over --to agy-…` reads `read_session` once (requiring live owned); `pick_standing` probes `oc_agy.supports_only_if_idle` once per non-live standing role pick (live `inbox`/`allocator` roles refuse native aliases without probing); App standing view uses a 20 s visible clock with 15 s server reuse | Continues for idle holders; keeper coverage reads do not independently check host liveness |
+| Outstanding inbox batch, `seats.batch` | Exact receipt plus Neon state until complete, then receipt plus turn reply; busy standing-role relays retry through the Door | Each eligible keeper pass per outstanding batch (up to 0.4 Neon requests/s per batch under fast passes); `_settle` retries busy standing-role relays every 30 s (`relay_retry_at`) | Continues while waiting for an answer or a busy standing-role relay even with no other active work |
 | Unresolved Door intent, `Keeper._settle` / `Door.settle` | Exact receipt; absent trace additionally asks lifecycle | Each pass after the 60 s settlement threshold, per unresolved message | Up to 0.4 Neon requests/s per unresolved intent, not per seat |
-| Door delivery, `AgyAdapter.send` | Receipt, live state admission, send or same-execution resume | Due wake, nudge, batch or alert; unsent busy duty/batch retries normally wait 30 s | No request without something due; retained retry work can persist while holders rest |
-| Switchboard watches and return lanes | Mainly Meta index/events; detached return children use fresh lifecycle snapshots | Ordinary watches do not unconditionally read each native session; hang/context checks run on their own five-minute eligibility | No native Neon stall reader; the context watchdog currently lacks an `agy-` route and falls through to OpenCode |
+| Door delivery, `AgyAdapter.send` | Receipt, live state admission, send or same-execution resume | Due wake, nudge, batch, alert or direct Antigravity inbox arrival (`oc_steer.run_inbox`); unsent busy duty, batch, standing-role relay (`seats.batch._settle`) and inbox-arrival (`seats.clock.retry_arrivals` via `clock.nudge`) retries wait 30 s | No request without something due; retained retry work (including queued `arrival_retry` items) can persist while holders rest |
+| Switchboard watches and return lanes | Mainly Meta index/events; detached return children use fresh lifecycle snapshots; detached fork-lane children (`conductor_forks.ForkLane.step_action`) read Claude base `state` and fork `turn_end` | Ordinary watches do not unconditionally read each native session; hang/context checks run on their own five-minute eligibility; `reconcile_warmth` runs after `arm` and at route-child end, never in the keeper pass | No native Neon stall reader; the context watchdog currently lacks an `agy-` route and falls through to OpenCode |
 | History, `Sources` / `archive` / `reduce_antigravity` | Claude catalog questions, OpenCode API, Neon changes then stored events/inputs/receipts | Capture timer at minutes 10, 25, 40 and 55; delayed daily sweep and explicit/seal archive children; session and page fan-out | Scheduled capture runs without the App and includes open conversations |
 | Engine external check, `oc_engine` | Host health, OpenCode info and other component health | System timer every minute; not the keeper's 5 s pass | Continues without active sessions; health is separate from native session state |
 | Neon native hooks, `agy_hooks.main` | `antigravity _hook` and, unless duplicate response owner, `_hook_emitted` | Native hook events; ordinarily two host calls per invocation, no polling interval | No model activity means no event traffic, except late native callbacks |
@@ -175,14 +175,16 @@ flowchart TD
     VN["Fresh Neon sessions: one select per requested id"]
     R["Held-role recovery: each holder once per minute"]
     I["Unresolved intent older than 60 s: receipt and conditional state"]
-    B["Sent outstanding batch: receipt and state or turn reply"]
+    B["Sent outstanding batch: receipt and state or turn reply; 30 s relay retry"]
+    A["Clock nudge: 30 s retry_arrivals for busy inbox holders"]
     W["Switchboard ordinary watches: index and durable events"]
-    CHILD["Claimed return event: detached child with fresh lifecycle snapshot"]
+    CHILD["Claimed return / fork-lane event: detached child with fresh lifecycle reads"]
     CHECK["External minute check: host health and live Claude inventory"]
     K --> F --> D
     K --> R
     K --> I
     K --> B
+    K --> A
     K --> W --> CHILD
     V --> V1
     V --> VN
