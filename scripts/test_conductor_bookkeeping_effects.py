@@ -65,15 +65,34 @@ class EffectRuntime(ReadRuntime):
                 self.applied[(family, verb)] += 1
                 self.receipts[invocation_id] = copy.deepcopy(reply)
                 return reply
-            search, replacement = params.get("note_search"), params.get("note_replace")
-            assert search is not None and "note" not in params and not params.get("replace_all")
-            count = old.count(search)
-            if count == 1:
-                self.notes[target] = name, old.replace(search, replacement, 1)
-            reply = {"success": True, "edits_applied": int(count == 1),
-                     "edit_results": [{"matched": count == 1, "index": old.find(search)}]}
-            if self.bad_ack:
-                reply.update(self.bad_ack)
+            if params.get("note_edits") is not None:
+                # The daemon's batch form: every entry validates against the note as the
+                # earlier entries leave it, one write applies only when all matched.
+                assert "note" not in params and params.get("note_search") is None
+                note, results, applied = old, [], 0
+                for item in params["note_edits"]:
+                    search = item["search"]
+                    count = note.count(search)
+                    results.append({"matched": count == 1, "index": note.find(search)})
+                    if count == 1:
+                        note = note.replace(search, item.get("replace") or "", 1)
+                        applied += 1
+                if params["note_edits"] and applied == len(params["note_edits"]):
+                    self.notes[target] = name, note
+                reply = {"success": True, "edits_applied": applied if applied == len(params["note_edits"]) else 0,
+                         "edit_results": results}
+                if self.bad_ack:
+                    reply.update(self.bad_ack)
+            else:
+                search, replacement = params.get("note_search"), params.get("note_replace")
+                assert search is not None and "note" not in params and not params.get("replace_all")
+                count = old.count(search)
+                if count == 1:
+                    self.notes[target] = name, old.replace(search, replacement, 1)
+                reply = {"success": True, "edits_applied": int(count == 1),
+                         "edit_results": [{"matched": count == 1, "index": old.find(search)}]}
+                if self.bad_ack:
+                    reply.update(self.bad_ack)
         elif (family, verb) == ("node", "freeze"):
             for target in params["handles"]:
                 self.frozen.add(target)

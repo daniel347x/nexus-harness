@@ -124,6 +124,14 @@ default assignment. Replace every handle, native id, agent, job and ruling with
 the program's actual authored values. It shows a quick self-mode socket; a full
 self-mode socket instead keeps its complete `dispatch` at the top, once.
 
+Its seven `### …` labels under `## For the next seat` are grammar, not
+illustration: `oc.sh step` checks a quick assignment, and an existing quick
+socket it adopts, for `Task`, `Purpose`, `Materials`, `Known`, `Readings`,
+`May change` and `Bring back` as literal headings (any level, exact text) and
+refuses the step without them. What goes under each stays free, a line or a
+page; explanations and extra subheadings go beneath the heading, never into its
+text, so `### Purpose and definition of done` is refused.
+
 <!-- return-example:start -->
 ````markdown
 session_role: IMPLEMENTER
@@ -242,11 +250,16 @@ left out, because the socket never cites that page. The source receipt stays
 beneath the submitted page. The script is not a prose sanitizer.
 
 The required input core is derived in Toolkit order, with pins and read depth
-preserved. History barriers and accepted frontiers remain [ap:IABDLR]'s.
-Preflight checks mechanically decidable DISPATCH SCHEMA lines 0–15, including a
-`prompt_for` as its target dispatch, and names the failing check. Blindness,
-authority, conditional prose duties and the assignment itself stay the
-Conductor's judgment. There is no new attestation checklist.
+preserved. History barriers and accepted frontiers remain [ap:IABDLR]'s, and in
+a full program preflight classifies history for every start, refusing it as
+check 4 exactly as a full dispatch: a quick job is classified with its prompt's
+column-0 `session_role:` line as its role (its reading set stays in its prose),
+a `next.mode: none` relay resume with none, while a quick program's job carries
+`derived: null` with its reason. Preflight checks mechanically decidable
+DISPATCH SCHEMA lines 0–15, including a `prompt_for` as its target dispatch, and
+names the failing check. Blindness, authority, conditional prose duties and the
+assignment itself stay the Conductor's judgment. There is no new attestation
+checklist.
 
 ### Starts and effect order
 
@@ -299,6 +312,9 @@ rewrite an old frozen log. Preserve older history pointers, current schema keys,
 unresolved rows and unknown fields not explicitly retired. Each targeted state
 search/replace must acknowledge one matched, applied edit and the intended
 readback; version, updated and the full-state title follow acknowledged updates.
+A step's state phase sends its field edits as one batched `note_edits` write,
+where each edit still acknowledges its own matched, applied result and the
+readback proves every field together.
 
 Full programs use the sole canonical ConductorState pointer; quick programs use
 their existing `quick_state` window. The quick adapter preserves primary/support
@@ -308,7 +324,7 @@ first scripted update, and does not add full fixtures, audits or consolidations.
 ## The small hand-over file
 
 The file is UTF-8 YAML, one `handoff_request` mapping. It is not a root-note dump,
-reading set or manually chosen successor. Supply the facts only this session
+reading set or manually chosen successor session. Supply the facts only this session
 knows; the command derives the state and measurements.
 
 This is an invented form illustration, not a record, starting point or default
@@ -322,6 +338,7 @@ handoff_request:
   id: "handoff-003"
   session_number: 3
   occasion: handoff
+  successor: {model: "anthropic/claude-opus-5-5", variant: xhigh}
   reason: "Context target reached."
   stopped_at: "[ap:LAST] · The fixture return was recorded."
   next_step: "Collect the existing follow-up, then read its Result."
@@ -353,7 +370,11 @@ successor. Other occasions report an already-decided stop, not certification or
 creation of a Program Seal. `report.observed_state` is `in_progress`, `blocked`
 or `work_complete`. Terminal stops also require `card.result` and `card.owed`;
 a done stop requires exactly one of `card.report` and `card.no_report`.
-Context hand-over writes only the supplied Progress.
+Context hand-over writes only the supplied Progress. The optional `successor`
+mapping (`model`, `variant` or both; `handoff` only) passes the allocator's
+Conductor seat to the self-resume dry run and launch as `--model`/`--variant` and
+is recorded in the preview, run receipt and baton; without it the successor
+inherits its predecessor's model and level.
 
 Optional lists:
 
