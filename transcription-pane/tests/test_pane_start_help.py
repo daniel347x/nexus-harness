@@ -15,6 +15,11 @@ import urllib.request
 
 import pytest
 
+SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from test_published_source_fixture import write_bound_snapshot_manifest  # noqa: E402
+
 
 HELP_TOKENS = ("-h", "--h", "--he", "--hel", "--help")
 SERVER = """
@@ -41,6 +46,7 @@ def build_pane(tmp_path):
     scripts = pane.parent / "scripts"
     scripts.mkdir()
     script = pane / "start.sh"
+    write_bound_snapshot_manifest(pane.parent)
     shutil.copy2(Path(__file__).resolve().parents[1] / "start.sh", script)
     for path, helper in (
         (pane / "tools" / "pane_quiet.py", "gate"),

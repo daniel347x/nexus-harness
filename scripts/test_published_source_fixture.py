@@ -7,12 +7,75 @@ root under ``tmp_path`` — never touching ``/var/lib/opencode-companion/runtime
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 
 WORKTREE_REPO = Path(__file__).resolve().parent.parent
+
+
+def write_bound_snapshot_manifest(
+    root: Path,
+    *,
+    commit: str | None = None,
+    tree: str | None = None,
+    checkout: Path | None = None,
+    repository: str = "opencode-companion",
+) -> dict[str, object]:
+    """Write a valid .published-source.json manifest so a staged test tree runs as a bound snapshot."""
+    resolved_root = root.resolve()
+    resolved_checkout = (checkout or root).resolve()
+    manifest: dict[str, object] = {
+        "schema": 1,
+        "repository": repository,
+        "remote": "origin",
+        "branch": "main",
+        "commit": commit or hashlib.sha256(str(resolved_root).encode("utf-8")).hexdigest()[:40],
+        "tree": tree or hashlib.sha256(b"tree:" + str(resolved_root).encode("utf-8")).hexdigest()[:40],
+        "root": str(resolved_root),
+        "checkout": str(resolved_checkout),
+    }
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    (resolved_root / ".published-source.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def stage_bound_worktree_view(
+    dest: Path,
+    *,
+    checkout: Path = WORKTREE_REPO,
+    real_dirs: tuple[str, ...] = ("scripts", "proxy", "transcription-pane"),
+) -> Path:
+    """Create a lightweight bound-snapshot view of a checkout using real wrapper dirs and symlinks.
+
+    Wrapper directories (`scripts/`, `proxy/`, `transcription-pane/`) are real directories so POSIX
+    `dirname "$0"` and `$HERE/../.published-source.json` resolve to `dest` rather than the unbound
+    checkout, while every file inside resolves directly to the worktree's exact bytes.
+    """
+    resolved_checkout = checkout.resolve()
+    if (dest / ".published-source.json").is_file():
+        return dest
+    dest.mkdir(parents=True, exist_ok=True)
+    real_set = set(real_dirs)
+    for entry in sorted(resolved_checkout.iterdir(), key=lambda p: p.name):
+        if entry.name in (".git", ".published-source.json"):
+            continue
+        target = dest / entry.name
+        if entry.name in real_set and entry.is_dir():
+            target.mkdir(exist_ok=True)
+            for child in sorted(entry.iterdir(), key=lambda p: p.name):
+                link = target / child.name
+                if not link.exists() and not link.is_symlink():
+                    link.symlink_to(child)
+        elif not target.exists() and not target.is_symlink():
+            target.symlink_to(entry)
+    write_bound_snapshot_manifest(dest, checkout=resolved_checkout)
+    return dest
 
 
 def _git(cwd: Path, *args: str) -> str:

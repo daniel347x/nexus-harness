@@ -42,6 +42,10 @@ def token(key=KEYS[0], kid='kid-1', **claims):
 
 
 class CloudflareDoorTests(unittest.TestCase):
+    COMPANION_COMMIT = 'a' * 40
+    NEXUS_COMMIT = 'b' * 40
+    STATIC_ASSET = f'/src/companion/{COMPANION_COMMIT}/m.css'
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -82,6 +86,14 @@ class CloudflareDoorTests(unittest.TestCase):
         mock.start()
         self.addCleanup(mock.stop)
         self.httpd = start(server.Handler)
+        self.httpd.companion_source = {
+            'schema': 1, 'repository': 'opencode-companion',
+            'commit': self.COMPANION_COMMIT, 'root': str(Path(__file__).resolve().parents[2]),
+        }
+        self.httpd.nexus_source = {
+            'schema': 1, 'repository': 'workflowy-nexus-mcp-tools',
+            'commit': self.NEXUS_COMMIT, 'root': self.temp.name,
+        }
         self.port = self.httpd.server_port
 
     def enable(self, config=None, *, diagnostics=0):
@@ -120,7 +132,7 @@ class CloudflareDoorTests(unittest.TestCase):
         ctype = response.getheader('Content-Type', '')
         return response.status, json.loads(payload) if 'application/json' in ctype else payload
 
-    ROUTES = ('/m', '/m.css', '/api/tool-selection')  # a guarded page, a generic static file, a guarded API
+    ROUTES = ('/m', STATIC_ASSET, '/api/tool-selection')  # a guarded page, a generic static file, a guarded API
 
     def assert_admitted(self, headers, routes=ROUTES):
         for route in routes:
@@ -146,7 +158,7 @@ class CloudflareDoorTests(unittest.TestCase):
     def test_tailscale_door_unchanged_beside_cloudflare_and_cloudflare_headers_grant_it_nothing(self):
         self.enable()
         self.assert_admitted(self.ts(), ('/m', '/api/tool-selection'))
-        self.assertEqual(self.request('/m.css', self.ts())[0], 200)
+        self.assertEqual(self.request(self.STATIC_ASSET, self.ts())[0], 200)
         self.assert_refused(self.ts(extra=[('Cf-Access-Jwt-Assertion', token())]))
         self.assert_refused(self.ts(extra=[('Cf-Ray', 'fixture-ray')]))
         self.assert_refused([(n, v) for n, v in self.ts() if n != 'Tailscale-User-Login'] +
@@ -207,7 +219,7 @@ class CloudflareDoorTests(unittest.TestCase):
         for site in ('cross-site', 'same-site'):
             with self.subTest(site=site):
                 self.assert_admitted(self.cf(origin=None, site=site, extra=navigation), ('/m', '/m.html', '/'))
-                self.assert_refused(self.cf(origin=None, site=site, extra=navigation), ('/m.css', '/api/tool-selection'))
+                self.assert_refused(self.cf(origin=None, site=site, extra=navigation), (self.STATIC_ASSET, '/api/tool-selection'))
                 self.assert_refused(self.cf('', origin=None, site=site, extra=navigation), ('/m',))
                 self.assert_refused(self.cf(origin=None, site=site, extra=[('Sec-Fetch-Mode', 'navigate'),
                                                                           ('Sec-Fetch-Dest', 'iframe')]), ('/m',))
@@ -267,13 +279,25 @@ class CloudflareDoorTests(unittest.TestCase):
 
     def test_main_warms_the_keys_off_the_request_path(self):
         policy, _ = self.enable()
+
+        class FakeNexusSnapshot:
+            def to_dict(inner_self):
+                return dict(self.httpd.nexus_source)
+
+        class FakeSourceStore:
+            def select_published(inner_self, repo, *, refresh=False):
+                assert repo == 'workflowy-nexus-mcp-tools' and refresh is False
+                return FakeNexusSnapshot()
+
         with patch.object(server, 'ThreadingHTTPServer') as server_factory, \
                 patch.object(server, 'load_remote_policy', return_value=policy), \
+                patch.object(server.published_source, 'identity_from_file', return_value=dict(self.httpd.companion_source)), \
+                patch.object(server.published_source, 'SourceStore', return_value=FakeSourceStore()), \
                 patch.object(server, 'HistorySweep'), patch.object(server, 'SealQueue'), \
                 patch.object(server, 'SealScan'), patch.object(server, '_seal_queue', None), \
                 patch.object(server, '_seal_scan', None), patch.object(policy.cloudflare.verifier, 'warm') as warm:
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(server.main(), 0)
+                self.assertEqual(server.main([]), 0)
         server_factory.assert_called_once_with(('127.0.0.1', 9911), server.Handler)
         for _ in range(50):
             if warm.called:

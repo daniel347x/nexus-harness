@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from test_published_source_fixture import write_bound_snapshot_manifest
 from test_service_env import stage_host_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,11 +39,16 @@ RECEIPT_DIR = os.environ.get("OC_TEST_PROXY_RECEIPTS")
 
 FIXTURE_PROXY = r'''#!/usr/bin/env python3
 """Private fixture: one legacy proxy incarnation (test-only)."""
-import ctypes, os, signal, socket, sys, threading, time
+import ctypes, json, os, select, signal, socket, sys, threading, time
 from pathlib import Path
 
 STATE = Path(os.environ["LEGACY_FIXTURE_DIR"])
 args = sys.argv[1:]
+_manifest_path = Path(__file__).resolve().parents[1] / ".published-source.json"
+try:
+    _bound_commit = json.loads(_manifest_path.read_text(encoding="utf-8")).get("commit", "")
+except Exception:
+    _bound_commit = ""
 
 
 def value(flag):
@@ -91,8 +97,25 @@ if hold:
 ready = os.environ.get("OC_PROXY_READY_FILE")
 if ready:
     Path(ready).write_text(str(os.getpid()), encoding="ascii")
-while not stop.wait(.05):
-    pass
+while not stop.is_set():
+    try:
+        readable, _, _ = select.select([listener], [], [], 0.05)
+    except InterruptedError:
+        continue
+    if readable:
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(1.0)
+                conn.recv(4096)
+                payload = json.dumps({"pid": os.getpid(), "source": {"commit": _bound_commit}}).encode("utf-8")
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + payload
+                )
+        except OSError:
+            pass
 '''
 
 REAL_WRAPPER = '''import os
@@ -187,11 +210,14 @@ class BaseRig:
         self.home = root / "home"
         self.tmp = root / "tmp"
         self.native = root / "native"
-        self.code = root / "code"
+        # Bound snapshot layout: proxy/ beside .published-source.json and scripts/, matching test_proxy_handoff.py.
+        self.code = root / "proxy"
         self.fixture_dir = root / "fixture"
         for directory in (self.home, self.tmp, self.native, self.code, self.fixture_dir):
             directory.mkdir(parents=True)
         stage_host_launcher(root / "scripts")
+        shutil.copyfile(ROOT / "scripts" / "published_source.py", root / "scripts" / "published_source.py")
+        self.manifest = write_bound_snapshot_manifest(root)
         shutil.copyfile(shell_source or SHELL_SOURCE, self.code / "oc_payload_proxy.sh")
         self.port = free_port()
         self.children: list[subprocess.Popen] = []

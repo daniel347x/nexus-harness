@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -17,6 +18,9 @@ import pytest
 
 
 REPO = Path(__file__).resolve().parents[2]
+if str(REPO / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO / "scripts"))
+from test_published_source_fixture import write_bound_snapshot_manifest  # noqa: E402
 SPEC = importlib.util.spec_from_file_location("pane_service_env", REPO / "scripts/service_env.py")
 SERVICE_ENV = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SERVICE_ENV)
@@ -92,6 +96,7 @@ class PaneFixture:
         (self.pane / "tools").mkdir(parents=True)
         self.scripts.mkdir()
         self.script = self.pane / "start.sh"
+        self.manifest = write_bound_snapshot_manifest(self.pane.parent)
         shutil.copy2(REPO / "transcription-pane/start.sh", self.script)
         shutil.copy2(REPO / "scripts/service_env.py", self.scripts / "service_env.py")
         assert self.script.read_bytes() == (REPO / "transcription-pane/start.sh").read_bytes()
@@ -272,13 +277,14 @@ def test_clean_server_keeps_pid_environment_and_lifecycle(service_pane, args):
         assert pid != old
         assert re.fullmatch(
             re.escape(f"stopped (pid {old})\n" + started_line)
-            + r"restarted at \d{2}:\d{2}:\d{2}: open pane tabs resync by themselves; reload the page only for browser-side changes\n",
+            + rf"restarted at \d{{2}}:\d{{2}}:\d{{2}} \(companion {re.escape(str(pane.manifest['commit'])[:8])}, nexus \): open pane tabs resync by themselves; reload the page only for browser-side changes\n",
             launched.stdout,
         )
         calls = pane.calls()
         gates = [row for row in calls if row["helper"] == "gate"]
         assert [(row["argv"], row["server_pid"]) for row in gates] == [
-            (["--max", "7"], old), (["--ready"], pid),
+            (["--max", "7"], old),
+            (["--ready", "--expect-companion", str(pane.manifest["commit"])], pid),
         ]
         old_exit = next(index for index, row in enumerate(calls) if row["helper"] == "server exit" and row["pid"] == old)
         new_start = next(index for index, row in enumerate(calls) if row["helper"] == "server" and row["pid"] == pid)

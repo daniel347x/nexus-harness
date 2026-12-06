@@ -237,15 +237,16 @@ DEVICE_SUITES += ('composer-phone',)
 
 
 def nexus_md_root():
-    """Test-only: the NEXUS checkout whose workflowy-glimpse-cache/ the pane serves at /nexus-md/ (server.py's B2 route).
+    """Test-only: the NEXUS checkout whose workflowy-glimpse-cache/ the fixture server serves at /nexus-md/.
 
-    NEXUS_MD_CHECKOUT overrides; otherwise the pane's own startup setting (pane-glimpse.json), else NEXUS main.
+    NEXUS_MD_CHECKOUT overrides; otherwise the sibling workflowy-nexus-mcp-tools checkout (or NEXUS main).
     """
     checkout = os.environ.get('NEXUS_MD_CHECKOUT')
     if not checkout:
-        try:
-            checkout = json.loads((Path.home() / '.config/opencode-companion/pane-glimpse.json').read_text())['nexus_checkout']
-        except FileNotFoundError:
+        sibling = Path(__file__).resolve().parents[3] / 'workflowy-nexus-mcp-tools'
+        if (sibling / 'workflowy-glimpse-cache' / 'glimpse-md-render.js').is_file():
+            checkout = str(sibling)
+        else:
             checkout = '/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools'
     return (Path(checkout) / 'workflowy-glimpse-cache').resolve()
 

@@ -697,6 +697,37 @@ def test_history_worker_initialization_carries_no_bytecode_writes_into_spawn(mon
 
 
 def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_cleanup(copies):
+    import oc_backend  # noqa: F401
+    from claude_headless import client as _ch_client, errors as _ch_errors  # noqa: F401
+    from test_published_source_fixture import WORKTREE_REPO, build_published_source_harness
+
+    resolved_repo = WORKTREE_REPO.resolve()
+    extra_files: dict[str, str | bytes] = {
+        'scripts/oc.sh': (resolved_repo / 'scripts' / 'oc.sh').read_bytes(),
+        'scripts/_oc_wsl_env.sh': (resolved_repo / 'scripts' / '_oc_wsl_env.sh').read_bytes(),
+    }
+    for rel_extra in ('scripts/diagnostic_log.py', 'scripts/sqlite_errors.py'):
+        extra_path = resolved_repo / rel_extra
+        if extra_path.is_file():
+            extra_files[rel_extra] = extra_path.read_bytes()
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, '__file__', None)
+        if not mod_file:
+            continue
+        path = Path(mod_file).resolve()
+        if resolved_repo not in path.parents or not path.is_file():
+            continue
+        rel = path.relative_to(resolved_repo).as_posix()
+        if rel in ('scripts/published_source.py', 'scripts/source_entry.sh'):
+            continue
+        if path.name.startswith('test_') or path.name == 'conftest.py':
+            continue
+        extra_files[rel] = path.read_bytes()
+    harness = build_published_source_harness(
+        copies.tmp / 'published-source',
+        extra_companion_files=extra_files,
+    )
+
     home = copies.tmp / 'spawn-home'
     home.mkdir()
     db = home / '.local/share/opencode/opencode.db'
@@ -705,22 +736,56 @@ def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_clea
     con.executescript('CREATE TABLE session_v2 (id,title,agent,parent_id,time_created,time_updated);'
                       'CREATE TABLE session_message (id,session_id,type,seq,time_created,data);')
     con.close()
-    hooks = copies.tmp / 'spawn-hooks'
-    hooks.mkdir()
-    (hooks / 'sitecustomize.py').write_text(
-        "import atexit, json, multiprocessing, os, sys\nfrom pathlib import Path\n"
-        "if sys.argv[0].endswith('oc_search.py'):\n"
-        "    atexit.register(lambda: Path(os.environ['OC_U5_TEST_DRAIN']).write_text("
-        "json.dumps({'active_workers': len(multiprocessing.active_children())})))\n"
-        "    def entry(frame, event, arg):\n"
-        "        if event == 'call' and frame.f_code.co_name == 'main' and frame.f_code.co_filename.endswith('oc_search.py'):\n"
-        "            frame.f_globals['_HISTORY_PIPELINE_MIN'] = 0\n"
-        "            sys.settrace(None)\n"
-        "            return None\n"
-        "        frame.f_trace_lines = False\n"
-        "        return entry\n"
-        "    sys.settrace(entry)\n")
-    env = {**os.environ, 'HOME': str(home), 'PYTHONPATH': str(hooks),
+
+    poison = copies.tmp / 'poison-pythonpath'
+    poison.mkdir()
+    poison_marker = poison / 'ran.txt'
+    (poison / 'sitecustomize.py').write_text(
+        f"from pathlib import Path\nPath({str(poison_marker)!r}).write_text('poisoned', encoding='utf-8')\n",
+        encoding='utf-8',
+    )
+    witness_py = copies.tmp / 'witness-python'
+    witness_py.write_text(
+        f"#!{sys.executable}\n"
+        "import atexit, json, multiprocessing, os, sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def main():\n"
+        "    argv = sys.argv[1:]\n"
+        "    if argv[:2] == ['-X', 'utf8']:\n"
+        "        argv = argv[2:]\n"
+        "    script = Path(argv[0]).resolve()\n"
+        "    sys.argv = [str(script), *argv[1:]]\n"
+        "    sys.path.insert(0, str(script.parent))\n"
+        "    import oc_search\n"
+        "    oc_search._HISTORY_PIPELINE_MIN = 0\n"
+        "    spawned_pids = set()\n"
+        "    real_executor = oc_search._history_executor\n"
+        "    def observed_executor():\n"
+        "        pool = real_executor()\n"
+        "        real_shutdown = pool.shutdown\n"
+        "        def shutdown(*args, **kwargs):\n"
+        "            spawned_pids.update((pool._processes or {}).keys())\n"
+        "            return real_shutdown(*args, **kwargs)\n"
+        "        pool.shutdown = shutdown\n"
+        "        return pool\n"
+        "    oc_search._history_executor = observed_executor\n"
+        "    drain_path = Path(os.environ['OC_U5_TEST_DRAIN'])\n"
+        "    atexit.register(lambda: drain_path.write_text(json.dumps({\n"
+        "        'active_workers': len(multiprocessing.active_children()),\n"
+        "        'spawned_pids': sorted(spawned_pids),\n"
+        "        'script_path': str(script),\n"
+        "        'pythonpath': os.environ.get('PYTHONPATH'),\n"
+        "    }), encoding='utf-8'))\n"
+        "    raise SystemExit(oc_search.main())\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n",
+        encoding='utf-8',
+    )
+    witness_py.chmod(0o700)
+
+    env = {**os.environ, 'HOME': str(home), 'PYTHONPATH': str(poison), 'OC_PY': str(witness_py),
            'OC_TELEMETRY_DIR': str(home / 'telemetry'), 'OC_STREAM_NATIVE_ROOT': str(home / 'native'),
            'OC_CLAUDE_HOST_SOCKET': str(home / 'absent.sock'), 'OC_SCRATCH': str(home / 'scratch'),
            'WORKFLOWY_NEXUS_CONFIG': str(home / 'nexus-config.json'),
@@ -728,11 +793,12 @@ def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_clea
            'XDG_CACHE_HOME': str(home / 'cache'), 'XDG_DATA_HOME': str(home / 'data'),
            'XDG_RUNTIME_DIR': str(home / 'runtime'), 'TMPDIR': str(home), 'TMP': str(home), 'TEMP': str(home)}
     (home / 'nexus-config.json').write_text('{}\n')
+    isolated_runtime = harness.runtime_root.resolve()
     for name in ('healthy', 'corrupt'):
         if name == 'corrupt':
             copies.con.execute('UPDATE sessions SET body_sha256=? WHERE key=?', ('wrong hash', OC))
         drain = home / (name + '-drain.json')
-        result = subprocess.run(['bash', str(Path(__file__).with_name('oc.sh')), 'search', '--grep', 'uniquely',
+        result = subprocess.run(['bash', str(harness.primary / 'scripts' / 'oc.sh'), 'search', '--grep', 'uniquely',
                                  '--max-hits', '1'], env={**env, 'OC_U5_TEST_DRAIN': str(drain)},
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
         assert result.returncode == 0, result.stdout
@@ -742,7 +808,12 @@ def test_history_pipeline_real_cli_spawn_preserves_labels_errors_and_worker_clea
                 '0 live, 1 History, 0 full original') in result.stdout
         if name == 'corrupt':
             assert OC in result.stdout and 'body-corrupt' in result.stdout and 'not searched.' in result.stdout
-        assert json.loads(drain.read_text()) == {'active_workers': 0}
+        witness = json.loads(drain.read_text(encoding='utf-8'))
+        assert witness['active_workers'] == 0, witness
+        assert witness['spawned_pids'], f'expected real spawn worker PIDs, got {witness}'
+        assert all(not Path(f'/proc/{pid}').exists() for pid in witness['spawned_pids']), witness
+        assert Path(witness['script_path']).is_relative_to(isolated_runtime), witness
+        assert witness['pythonpath'] is None and not poison_marker.exists(), witness
 
 
 def test_exact_history_peek_hydrates_only_its_selected_metadata(copies, monkeypatch):
@@ -806,9 +877,13 @@ def test_live_opencode_search_keeps_one_read_snapshot_through_admission_and_bodi
     ('peek', ['--unknown', '--sid', EID], True)])
 def test_reader_launcher_fast_path_preserves_args_cwd_exit_and_program_setup(tmp_path, name, args, setup):
     """Run exact launcher bytes on synthetic siblings/interpreters, never a host or real Python script."""
-    root, caller = tmp_path / 'launcher', tmp_path / 'caller'
-    root.mkdir()
+    from test_published_source_fixture import write_bound_snapshot_manifest
+
+    snap, caller = tmp_path / 'snap', tmp_path / 'caller'
+    root = snap / 'scripts'
+    root.mkdir(parents=True)
     caller.mkdir()
+    write_bound_snapshot_manifest(snap)
     launcher = root / 'oc.sh'
     launcher.write_bytes(Path(peek.__file__).with_name('oc.sh').read_bytes())
     (root / ('oc_' + name + '.py')).write_text('synthetic script placeholder\n')

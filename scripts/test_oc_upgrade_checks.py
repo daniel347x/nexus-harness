@@ -193,12 +193,15 @@ def fake_home(tmp_path: Path, *, current: str = "2.0.24", target: str = "2.0.24"
 
 
 def run_upgrade(home: Path, *args: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    from test_published_source_fixture import stage_bound_worktree_view
+
+    bound_repo = stage_bound_worktree_view(home.parent / "bound-repo", checkout=REPO)
     env = dict(os.environ)
     env["HOME"] = str(home)
     env["PATH"] = f"{home}/bin:" + env["PATH"]
     env.pop("PYTHONPATH", None)
-    return subprocess.run(["bash", str(UPGRADE), *args], capture_output=True, text=True, timeout=timeout,
-                          env=env, cwd=str(REPO))
+    return subprocess.run(["bash", str(bound_repo / "scripts" / "oc_upgrade.sh"), *args], capture_output=True, text=True, timeout=timeout,
+                          env=env, cwd=str(bound_repo))
 
 
 # ───────────────────────────── the positive contract ─────────────────────────────
@@ -741,11 +744,13 @@ def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
 def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_path, rollback, local):
     """A refused connection permits both shell routes: scratch HOME/binary, real Manager check, stub restart.
     With --binary the given file (reporting the wanted version) replaces the binary and the installer is never run."""
+    from test_published_source_fixture import write_bound_snapshot_manifest
     from test_service_env import stage_host_launcher
 
     home = fake_home(tmp_path, current='2.0.24', target='2.0.25')
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
+    write_bound_snapshot_manifest(repo)
     shutil.copy2(UPGRADE, repo / 'scripts/oc_upgrade.sh')
     shutil.copy2(REPO / 'scripts/service_env.py', repo / 'scripts/service_env.py')  # the smoke call's clean environment
     log = tmp_path / 'commands.log'

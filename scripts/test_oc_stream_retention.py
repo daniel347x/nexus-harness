@@ -226,7 +226,11 @@ def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     order = tmp_path / "order"
-    (bin_dir / "python3").write_text('#!/bin/sh\nprintf "collect\\n" >> "$U2_ORDER"\nexec "$U2_PY" "$@"\n')
+    (bin_dir / "python3").write_text(
+        '#!/bin/sh\n'
+        'case "$*" in *stream_observation.py*) printf "collect\\n" >> "$U2_ORDER" ;; esac\n'
+        'exec "$U2_PY" "$@"\n'
+    )
     (bin_dir / "ss").write_text('#!/bin/sh\nexit 0\n')
     for file in bin_dir.iterdir():
         file.chmod(0o755)
@@ -236,15 +240,25 @@ def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet
            "OC_STREAM_NATIVE_ROOT": str(store.native_root), "OC_PROXY_URL": "http://127.0.0.1:1",
            "OC_PROXY_PORT": "29991",
            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "U2_ORDER": str(order), "U2_PY": sys.executable}
-    # Inject the clock and process launch; execute the actual lifecycle/retention owner.
+    # Inject the clock and process launch; execute the actual lifecycle/retention owner in a bound layout.
     # No real listener/proxy, PID signal or live-port census can occur here.
-    code = tmp_path / "code"
-    code.mkdir()
+    from test_published_source_fixture import write_bound_snapshot_manifest
+
+    snap = tmp_path / "snap"
+    code = snap / "proxy"
+    code.mkdir(parents=True)
+    write_bound_snapshot_manifest(snap)
     for name in ("stream_observation.py", "raw_argument_recorder.py"):
         (code / name).write_bytes((root / "proxy" / name).read_bytes())
     source = (root / "proxy/oc_payload_proxy.sh").read_text()
     source, count = re.subn(r"(?ms)^launch\(\) \{.*?^\}", lambda _: 'launch() {\n  printf "start\\n" >> "$U2_ORDER"\n  NEW=$$\n  return 0\n}', source)
     assert count == 1
+    source, verify_count = re.subn(
+        r"(?ms)^verify_restart_source\(\) \{.*?^\}",
+        lambda _: 'verify_restart_source() {\n  printf "%s\\n" "${2:-}"\n  return 0\n}',
+        source,
+    )
+    assert verify_count == 1
     shell = code / "oc_payload_proxy.sh"
     shell.write_text(source)
     status = subprocess.run(["/bin/bash", str(shell), "status"], env=env, capture_output=True, text=True, timeout=5)
