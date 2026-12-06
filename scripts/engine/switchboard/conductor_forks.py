@@ -22,7 +22,8 @@ What a caller learns:
   the same chain for an async caller.
 - ``proof(action_id, attempt, candidate)`` — the short store transaction binding one attempt's reserved candidate
   (an identical repeat adopts; a different candidate is an input conflict). The doors keep reading the arm through
-  P2's read-only ``conductor_fork_return.resolve_return_action``; the arm lives in the return watch's body.
+  P2's read-only ``conductor_fork_return.resolve_return_action``; automatic arms live in the return watch's body, and
+  a manual action's automatic retry arm lives on its ``sb_actions`` row (since its lane-2 watch closed at delivery).
 - ``head`` / ``waiting_behind`` — program serialization: the program's oldest unfinished handling action is the only
   one with a running child; U2's settler leaves the others pending (``return_actions.settle``'s narrow fork case).
 
@@ -203,6 +204,23 @@ def fork_calls(session) -> list[str] | None:
     return [r[0] for r in rows] or None
 
 
+def has_deliveries(store: Store, program, base) -> bool:
+    """Whether U2's lane 2 delivered any episode of ``program`` into ``base`` (any input_id); lets OpenCode skip its
+    session-history read on ordinary non-return calls when no episode was ever delivered to this base."""
+    if not base:
+        return False
+    lanes, core = _lanes(), _core(program)
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (lanes.RETURN_WATCH_RULE,)):
+        w = watches.view(r)
+        if _core(w.get("program")) != core:
+            continue
+        for ep in lanes._episode_records(w).values():
+            value = (ep.get("observation") or {}).get("value") or {}
+            if ep.get("return_id") and value.get("base_session") == base and value.get("input_id"):
+                return True
+    return False
+
+
 def delivered_to(store: Store, program, base, input_id) -> list[dict]:
     """The episodes U2's lane 2 delivered into ``base``'s input ``input_id`` (each episode's Door receipt, kept on its
     observation as ``base_session`` and ``input_id``), oldest return first: ``[{watch, return_id}]``."""
@@ -377,7 +395,7 @@ class ForkLane:
     #   id=engine-sb@ForkLane.transfer_manual,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The engine half of an adopted manual self-call (contract 1AJIEE §6.3, W2): the episodes the current wake delivered are transferred into the program's one serial handling action (entry manual, the captured manual proof, the adoption record and the lane-2 delivery receipt kept), joining an existing action for the same set; U2's claim is repointed to it. Reached through manual_entry from oc_seat.start_conductor_fork; attempt 1 is launched by that door's own call (manual_launched), a retry by the return door.,
+    #   comment=The engine half of an adopted manual self-call (contract 1AJIEE §6.3, W2): the episodes the current wake delivered are transferred into the program's one serial handling action (entry manual, the captured manual proof, the adoption record and the lane-2 delivery receipt kept), joining an existing action for the same set; U2's claim is repointed to it. Reached through manual_entry from Claude, Antigravity and OpenCode manual fork --self doors; attempt 1 is launched by that door's own call (manual_launched), a definite failed attempt 1 retries once through the return door.,
     # ]
     def transfer_manual(self, program, returns: list, *, proof: dict, delivery: dict, tenure: dict | None = None,
                         adoption: dict | None = None) -> dict:
@@ -541,14 +559,18 @@ class ForkLane:
             base = ev.get("base") or {}
             facts = self._base_facts(base.get("id"))
             variant, level_why = facts.get("variant"), "inherits the existing fork level"
-            try:
-                from conductor_fork_policy import select_fork_level
-                context = {**(ev.get("context") or {}), "current": (ev.get("context") or {}).get("current") or {}}
-                level = select_fork_level(context, {"model": facts.get("model"), "variant": facts.get("variant"),
-                                                    "variants": facts.get("variants") or []})
-                variant, level_why = level.get("variant"), level.get("reason")
-            except Exception as error:  # noqa: BLE001 — no supported ladder: the door's own default level
-                variant, level_why = None, f"{type(error).__name__}: {error}"[:200]
+            manual_variant = (ev.get("manual_proof") or {}).get("variant") if ev.get("entry") == "manual" else None
+            if isinstance(manual_variant, str) and manual_variant.strip():
+                variant, level_why = manual_variant.strip(), "the Conductor's chosen manual variant"
+            else:
+                try:
+                    from conductor_fork_policy import select_fork_level
+                    context = {**(ev.get("context") or {}), "current": (ev.get("context") or {}).get("current") or {}}
+                    level = select_fork_level(context, {"model": facts.get("model"), "variant": facts.get("variant"),
+                                                        "variants": facts.get("variants") or []})
+                    variant, level_why = level.get("variant"), level.get("reason")
+                except Exception as error:  # noqa: BLE001 — no supported ladder: the door's own default level
+                    variant, level_why = None, f"{type(error).__name__}: {error}"[:200]
             nonce = secrets.token_hex(16)
             entry = {"attempt": attempt, "candidate": f"fork-{row['id']}-{attempt}-{uuid.uuid4().hex[:12]}",
                      "nonce": nonce, "nonce_hash": _sha(nonce), "variant": variant, "level": level_why,
@@ -572,6 +594,16 @@ class ForkLane:
                 settings = oc_claude.current_settings(state)
                 return {"generation": state.get("generation"), "model": settings.get("model"),
                         "variant": settings.get("effort"), "variants": _variants(settings.get("model"))}
+            if str(session or "").startswith("agy-"):
+                import oc_agy
+                import oc_backend
+                host = oc_agy.connect(wait=False)
+                state = oc_agy.state(host, oc_agy.exact_id(session) or str(session)) or {}
+                model = state.get("model")
+                variants = [e["effort"] for _, e in oc_backend._antigravity_entries()
+                            if e.get("model") == model and e.get("effort")]
+                return {"generation": state.get("generation"), "model": model,
+                        "variant": state.get("effort"), "variants": variants or None}
             from oc_client import oc_recent_messages
             messages = oc_recent_messages(session, n=1) or []
             return {"message": (messages[-1] or {}).get("id") if messages else None}
@@ -579,8 +611,12 @@ class ForkLane:
             return {"unavailable": f"{type(error).__name__}: {error}"[:200]}
 
     def _write_arm(self, row, entry, *, phase) -> None:
-        """The arm the doors read (P2's resolver): the return watch body's ``return_fork``, one per program."""
+        """The arm the doors read (P2's resolver): the return watch body's ``return_fork`` on automatic actions, or
+        the action's own evidence on a manual action's automatic retry (attempt >= 2: its lane-2 watch was closed at
+        delivery, and manual attempt 1 launches through the manual door, never P2's return door)."""
         ev = (_row(self.store, row["id"]) or row)["evidence"]
+        if ev.get("entry") == "manual" and entry["attempt"] == 1:
+            return
         base, facts = ev.get("base") or {}, entry.get("base_facts") or {}
         returns = ev.get("returns") or []
         if not returns:
@@ -591,11 +627,19 @@ class ForkLane:
                "returns": [r["return_id"] for r in returns], "attempt": entry["attempt"],
                "candidate": entry["candidate"], "native_id": None, "variant": entry.get("variant"),
                "nonce_hash": entry.get("nonce_hash"), "packet": self._attempt_packet(ev, entry["attempt"])}
+        if ev.get("entry") == "manual":
+            _merge(self.store, row["id"], return_fork=arm)
+            return
         with self.store.write("sb"):
             watches.update(self.store, returns[0]["watch"], return_fork=arm)
 
     def _set_arm_phase(self, row, phase) -> None:
         ev = (_row(self.store, row["id"]) or row)["evidence"]
+        if ev.get("entry") == "manual":
+            arm = ev.get("return_fork")
+            if isinstance(arm, dict) and arm.get("action") == str(row["id"]):
+                _merge(self.store, row["id"], return_fork={**arm, "phase": phase})
+            return
         returns = ev.get("returns") or []
         if not returns:
             return
