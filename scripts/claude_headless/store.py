@@ -207,6 +207,90 @@ def _default_global_working_store():
     }
 
 
+def _stream_retired(ws, origin_seq):
+    """True when origin_seq is already recorded as completed in ws['continuations']['stream']."""
+    if not isinstance(ws, dict) or type(origin_seq) is not int or origin_seq <= 0:
+        return False
+    cont = (ws.get('continuations') or {}).get('stream')
+    if not isinstance(cont, dict):
+        return False
+    through = cont.get('through')
+    if type(through) is int and origin_seq <= through:
+        return True
+    origins = cont.get('origins')
+    return isinstance(origins, list) and origin_seq in origins
+
+
+def _mark_stream_retired(ws, origin_seq):
+    """Record a completed stream origin_seq in ws['continuations']['stream']; returns True if changed."""
+    if type(origin_seq) is not int or origin_seq <= 0:
+        return False
+    conts = ws.setdefault('continuations', {'stream': None, 'parts': None, 'legacy': None})
+    st = conts.get('stream')
+    if not isinstance(st, dict):
+        st = {'through': 0, 'origins': []}
+        conts['stream'] = st
+    through = int(st.get('through', 0) or 0)
+    if origin_seq <= through:
+        return False
+    origins = [int(x) for x in (st.get('origins') or ()) if type(x) is int and x > through]
+    if origin_seq in origins:
+        st['through'] = through
+        st['origins'] = sorted(set(origins))
+        return False
+    origins.append(origin_seq)
+    st['through'] = through
+    st['origins'] = sorted(set(origins))
+    return True
+
+
+def _compact_stream_retired(ws, floor):
+    """Fold retired origin_seqs <= floor into the contiguous 'through' watermark; returns True if changed."""
+    if type(floor) is not int or floor <= 0 or not isinstance(ws, dict):
+        return False
+    conts = ws.get('continuations')
+    if not isinstance(conts, dict) or not isinstance(conts.get('stream'), dict):
+        return False
+    st = conts['stream']
+    old_through = int(st.get('through', 0) or 0)
+    new_through = max(old_through, floor)
+    old_origins = st.get('origins') or []
+    new_origins = sorted({int(x) for x in old_origins if type(x) is int and x > new_through})
+    if new_through == old_through and len(new_origins) == len(old_origins):
+        return False
+    st['through'] = new_through
+    st['origins'] = new_origins
+    return True
+
+
+def _stream_limited(ws, origin, row_epoch, scan_bound):
+    """True when origin already recorded an unavailable limitation for the same row_epoch and scan_bound."""
+    if not isinstance(ws, dict):
+        return False
+    lim = (ws.get('limitations') or {}).get(origin)
+    if not isinstance(lim, dict):
+        return False
+    return (lim.get('row_epoch') == str(row_epoch or '')
+            and lim.get('scan_bound') == int(scan_bound))
+
+
+def _parse_parts_cursor(raw):
+    """Decode persisted [sid, origin, after_part] cursor (JSON string or list/tuple) or None."""
+    if raw is None or raw == '':
+        return None
+    val = raw
+    if isinstance(raw, str):
+        try:
+            val = json.loads(raw)
+        except ValueError:
+            return None
+    if (isinstance(val, (list, tuple)) and len(val) == 3
+            and isinstance(val[0], str) and isinstance(val[1], str)
+            and (val[2] is None or type(val[2]) is int)):
+        return (val[0], val[1], val[2])
+    return None
+
+
 def _task_run_key(task, run):
     """An index key, not the proof: preserve Python equality of JSON numbers (True == 1 == 1.0)."""
     def normalize(value):
@@ -681,9 +765,10 @@ class Store:
                 rev = int(tomb.get('revision', 0))
                 complete = {'rows': False, 'activity': False, 'inputs': False,
                             'incidents': False, 'raw_events': False}
-                gap = seq < through if through > 0 else False
-                return gap, {'schema': 1, 'revision': rev, 'through': through,
-                             'reason': 'conversation_forgotten', 'complete': complete}
+                # Any forgotten session (including pre-upgrade tombstones with through=0 and tail cursors)
+                # signals gap=True so frozen replay_complete evaluates complete[domain] (all False).
+                return True, {'schema': 1, 'revision': rev, 'through': through,
+                              'reason': 'conversation_forgotten', 'complete': complete}
             try:
                 row = self.db.execute('SELECT body FROM working_store WHERE sid=?', (sid,)).fetchone()
             except sqlite3.OperationalError:
@@ -704,9 +789,8 @@ class Store:
             if reason == 'conversation_forgotten':
                 complete = {'rows': False, 'activity': False, 'inputs': False,
                             'incidents': False, 'raw_events': False}
-                gap = seq < through if through > 0 else False
-                return gap, {'schema': 1, 'revision': rev, 'through': through,
-                             'reason': 'conversation_forgotten', 'complete': complete}
+                return True, {'schema': 1, 'revision': rev, 'through': through,
+                              'reason': 'conversation_forgotten', 'complete': complete}
             if through > 0:
                 complete = {'rows': True, 'activity': True, 'inputs': True,
                             'incidents': True, 'raw_events': False}
@@ -1750,9 +1834,9 @@ class Store:
     #   id=opc@Store.retire_stream_batch,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=One bounded atomic Store.batch retiring content-block deltas and coalescing same-generation/scope system/thinking_tokens runs inside a proved closed stream: uses detail.source_index directly on tagged ingress without reopening raw files, classifies untagged historical stream events transiently in memory with zero detail UPDATE on doomed deltas, marks only retained content_block_stop events whose input deltas left, advances local and global revisions together, and never lowers stream_ends or task coverage.,
+    #   comment=One bounded atomic Store.batch (deferred under group sync) retiring content-block deltas and coalescing same-generation/scope system/thinking_tokens runs inside a proved closed stream: skips already-retired streams without reopening raw, protects another stream's in_progress on the same sid, distinguishes early stop callbacks from exhausted queries, refuses deletions on any unavailable/unclassifiable/out-of-closure slice with zero detail UPDATE on doomed deltas, marks only retained content_block_stop events whose input deltas left, advances local and global revisions together on mutations, and never lowers stream_ends or task coverage.,
     # ]
-    def retire_stream_batch(self, candidate, *, after=None, limit=250, stop=None):
+    def retire_stream_batch(self, candidate, *, after=None, limit=250, stop=None, defer_sync=True):
         """Retire finalized content deltas and coalesce thinking_tokens runs in one bounded Store.batch."""
         from .rows import BLOCK_INDEX_LIMIT, stream_header
         started = time.monotonic()
@@ -1760,6 +1844,7 @@ class Store:
             raise ValueError('invalid retirement candidate')
         if candidate.get('store') != self.identity or str(candidate.get('store_epoch', '0')) != self._store_epoch():
             return {'status': 'skipped', 'next': after, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
                     'revision': self.source_revision(candidate.get('sid')), 'reason': 'store_mismatch',
                     'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
         sid = candidate['sid']
@@ -1774,20 +1859,39 @@ class Store:
         scan_bound = int(candidate['scan_bound'])
         if self.depth:
             raise RuntimeError('retire_stream_batch requires its own Store.batch')
+        if (origin_seq <= 0 or origin_seq > scan_bound or final_through > scan_bound
+                or (closed_through is not None and closed_through < final_through)):
+            return {'status': 'skipped', 'next': after, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': self.source_revision(sid), 'reason': 'invalid_bounds',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
         if self._tombstone_working_store(sid) is not None:
             return {'status': 'skipped', 'next': None, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
                     'revision': self.source_revision(sid), 'reason': 'archived',
                     'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
         if self.rows_in_file():
             has_legacy = self.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone()
             if has_legacy is not None:
                 return {'status': 'deferred', 'next': after, 'events_removed': 0,
+                        'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
                         'revision': self.source_revision(sid), 'reason': 'legacy_present',
                         'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
 
         limit = min(max(int(limit), 1), 250)
         ws = self._working_store_row(sid)
         prog = ws.get('in_progress')
+        if isinstance(prog, dict) and prog.get('origin') and prog.get('origin') != origin:
+            return {'status': 'deferred', 'next': after, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': int(ws.get('revision', 0)), 'reason': 'other_stream_in_progress',
+                    'in_progress_origin': prog.get('origin'),
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+        if not (isinstance(prog, dict) and prog.get('origin') == origin) and _stream_retired(ws, origin_seq):
+            return {'status': 'complete', 'next': None, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': int(ws.get('revision', 0)), 'reason': 'already_retired',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
         if isinstance(prog, dict) and prog.get('origin') == origin:
             last_seq = int(after) if after is not None else int(prog.get('last_seq', origin_seq - 1))
             discovered_end = prog.get('discovered_end')
@@ -1803,12 +1907,18 @@ class Store:
 
         effective_end = discovered_end if discovered_end is not None else scan_bound
         if last_seq >= effective_end:
-            if isinstance(prog, dict) and prog.get('origin') == origin:
-                with self.batch():
-                    ws['in_progress'] = None
+            retired_changed = _mark_stream_retired(ws, origin_seq)
+            if (isinstance(prog, dict) and prog.get('origin') == origin) or retired_changed:
+                with self.batch(defer_sync=defer_sync):
+                    ws = self._working_store_row(sid)
+                    if isinstance(ws.get('in_progress'), dict) and ws['in_progress'].get('origin') == origin:
+                        ws['in_progress'] = None
+                    _mark_stream_retired(ws, origin_seq)
+                    ws.setdefault('limitations', {}).pop(origin, None)
                     self.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
                                     (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
             return {'status': 'complete', 'next': None, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
                     'revision': int(ws.get('revision', 0)), 'reason': 'already_complete',
                     'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
 
@@ -1826,6 +1936,7 @@ class Store:
         reason = None
         unavailable_info = None
         hit_next_start = False
+        stopped_early = False
 
         with ExitStack() as opened:
             raw_streams = {}
@@ -1857,6 +1968,7 @@ class Store:
 
             for idx_row, ev_row in enumerate(rows):
                 if idx_row > 0 and stop is not None and stop(ev_row):
+                    stopped_early = True
                     break
                 seq = ev_row['seq']
                 if discovered_end is not None and seq > discovered_end:
@@ -1892,6 +2004,11 @@ class Store:
                             stream_type = hdr.get('stream_type')
                             block = hdr.get('block')
                             delta_type = hdr.get('delta_type')
+                        if ev_scope is None or stream_type is None:
+                            status = 'unavailable'
+                            reason = 'unclassifiable:stream_event'
+                            unavailable_info = {'origin': origin, 'seq': seq, 'reason': reason}
+                            break
                         if ev_scope != target_scope:
                             last_thinking_seq = None
                             examined_seq = seq
@@ -1909,6 +2026,12 @@ class Store:
                                 break
                             last_thinking_seq = None
                         elif stream_type == 'content_block_delta':
+                            if discovered_end is None and seq > final_through:
+                                # No finalized block delta can legitimately occur after final_through without a stop.
+                                status = 'unavailable'
+                                reason = 'unexpected_delta_after_final'
+                                unavailable_info = {'origin': origin, 'seq': seq, 'reason': reason}
+                                break
                             if (delta_type in ('text_delta', 'thinking_delta', 'signature_delta', 'input_json_delta')
                                     and type(block) is int and 0 <= block < BLOCK_INDEX_LIMIT):
                                 to_delete.append(seq)
@@ -1942,10 +2065,13 @@ class Store:
                             ev_scope = ('agent:' + parent if parent else 'main') if (
                                 parent is None or isinstance(parent, str)) else None
                         if ev_row['generation'] == target_gen and ev_scope == target_scope:
-                            if last_thinking_seq is not None:
-                                to_delete.append(last_thinking_seq)
-                                thinking_coalesced += 1
-                            last_thinking_seq = seq
+                            if discovered_end is None and seq > final_through:
+                                last_thinking_seq = None
+                            else:
+                                if last_thinking_seq is not None:
+                                    to_delete.append(last_thinking_seq)
+                                    thinking_coalesced += 1
+                                last_thinking_seq = seq
                         else:
                             last_thinking_seq = None
                     else:
@@ -1957,7 +2083,7 @@ class Store:
                     status = 'complete'
                     break
 
-        if status == 'in_progress' and not hit_next_start:
+        if status == 'in_progress' and not hit_next_start and not stopped_early:
             if len(rows) < limit or examined_seq >= effective_end:
                 if discovered_end is None:
                     status = 'unavailable'
@@ -1967,15 +2093,15 @@ class Store:
                     status = 'complete'
 
         mutated = bool(to_delete or stops_to_mark)
-        # If an unverified old row had no discovered_end and failed before proving stop, never delete speculative rows.
-        if closed_through is None and discovered_end is None and status == 'unavailable':
+        # Never commit partial deletions or stop markers from a slice that hit an unavailable/unverified boundary.
+        if status == 'unavailable':
             to_delete.clear()
             stops_to_mark.clear()
             deltas_removed = 0
             thinking_coalesced = 0
             mutated = False
 
-        with self.batch():
+        with self.batch(defer_sync=defer_sync):
             if to_delete:
                 self.db.executemany('DELETE FROM events WHERE seq=?', [(s,) for s in to_delete])
             if stops_to_mark:
@@ -2003,12 +2129,19 @@ class Store:
                 gc_['thinking_coalesced'] = int(gc_.get('thinking_coalesced', 0)) + thinking_coalesced
                 gc_['stops_marked'] = int(gc_.get('stops_marked', 0)) + len(stops_to_mark)
                 self._save_global_working_store(g)
+            retired_changed = False
             if status == 'complete':
                 ws['in_progress'] = None
                 ws.setdefault('limitations', {}).pop(origin, None)
+                retired_changed = _mark_stream_retired(ws, origin_seq)
             elif status == 'unavailable':
                 ws['in_progress'] = None
-                ws.setdefault('limitations', {})[origin] = unavailable_info or {'origin': origin, 'reason': reason}
+                lim_info = dict(unavailable_info or {'origin': origin, 'reason': reason})
+                lim_info['row_epoch'] = str(candidate.get('row_epoch') or '')
+                lim_info['scan_bound'] = scan_bound
+                if input_delta_blocks:
+                    lim_info['pending_input_delta_blocks'] = sorted(input_delta_blocks)
+                ws.setdefault('limitations', {})[origin] = lim_info
             else:
                 ws['in_progress'] = {
                     'origin': origin,
@@ -2017,7 +2150,7 @@ class Store:
                     'last_thinking_seq': last_thinking_seq,
                     'input_delta_blocks': sorted(input_delta_blocks),
                 }
-            if mutated or status != 'complete' or prog is not None:
+            if mutated or status != 'complete' or prog is not None or retired_changed:
                 self.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
                                 (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
 
@@ -2107,8 +2240,8 @@ class Store:
             'storage': storage,
         }
 
-    def reclaim_pages(self, pages=64):
-        """Bounded PRAGMA incremental_vacuum(pages) as an ordinary tracked commit; reports logical/WAL/main bytes separately."""
+    def reclaim_pages(self, pages=64, *, defer_sync=True):
+        """Bounded PRAGMA incremental_vacuum(pages) as an ordinary tracked commit (deferred under group sync); reports logical/WAL/main bytes separately."""
         if self.depth or self.db.in_transaction:
             raise RuntimeError('reclaim_pages requires no open transaction or Store.batch')
         pages = max(1, int(pages))
@@ -2121,7 +2254,7 @@ class Store:
             self.db.execute(f'PRAGMA incremental_vacuum({pages})').fetchall()
             self.commit_seq += 1
             if self.sync_hook is not None:
-                self.sync_hook(self.defer > 0)
+                self.sync_hook(defer_sync or self.defer > 0)
         page_count_after = self.db.execute('PRAGMA page_count').fetchone()[0]
         freelist_after = self.db.execute('PRAGMA freelist_count').fetchone()[0]
         reclaimed = max(0, page_count_before - page_count_after)

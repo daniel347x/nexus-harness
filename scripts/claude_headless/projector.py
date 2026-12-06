@@ -44,7 +44,7 @@ from urllib.parse import quote
 from . import catalog
 from . import reader as _reader  # line B's seams (item 69): child, watch_file, StatementBudget
 from .rows import ROW_PAGE_EVENTS, SqliteRows, backfill_rows_page, retirement_plan
-from .store import Store
+from .store import Store, _parse_parts_cursor, _stream_limited, _stream_retired
 
 MODES = ('inline', 'file')
 META_KEY = 'rows_projection'                  # the next start's mode: written by rows_switch only
@@ -1023,7 +1023,7 @@ class _Projector:
         self.data_version = None
         self.legacy_debt_version = LEGACY_DEBT_VERSION
         self.compaction_generation = '0'
-        self.parts_cursor = None  # (sid, origin) bounded row_parts collection cursor in file mode
+        self.parts_cursor = None  # (sid, origin, after_part|None) bounded row_parts cursor persisted in rows_meta
         self.parts_dirty = False
         self.parts_deleted = 0
         self.parts_rewritten = 0
@@ -1087,13 +1087,13 @@ class _Projector:
             self.legacy_seen = 0
         self.legacy_debt_version = LEGACY_DEBT_VERSION
         self.compaction_generation = store_cg
-        self.parts_cursor = None
-        self.parts_dirty = not (self.only is not None)
+        proof = self.only is not None  # the read-only proof's file has no history of its own to walk or rebuild
+        self.parts_cursor = None if proof else _parse_parts_cursor(meta.get('parts_cursor'))
+        self.parts_dirty = (not proof) and (self.parts_cursor is None)
         self.queued, self.shim.sessions = {}, {}
         # A copy a stopped Projector left half done starts again from nothing (seed clears its leftovers first).
         self.seeding = {sid: None for sid in json.loads(meta.get('seeding') or '[]')}
         self.states, self.foreign = {}, None
-        proof = self.only is not None  # the read-only proof's file has no history of its own to walk or rebuild
         self.walk = None if proof else ''
         self.rebuild = None if proof else json.loads(meta.get('rebuild') or '""')  # a file made before W2: once
         self.legacy_pending = not proof
@@ -1234,7 +1234,7 @@ class _Projector:
             ('schema', SCHEMA), ('store', identity), ('events_through', str(self.events_from)),
             ('legacy_seen', '0'), ('seeding', '[]'), ('store_epoch', epoch), ('high_water', str(self.events_from)),
             ('mark', ''), ('rebuild', '""'), ('legacy_debt_version', LEGACY_DEBT_VERSION),
-            ('compaction_generation', store_cg)])
+            ('compaction_generation', store_cg), ('parts_cursor', '')])
         db.commit()
         db.close()  # the last connection: its write-ahead log is checkpointed into the file and removed
         os.rename(temp, self.path)
@@ -1271,7 +1271,7 @@ class _Projector:
     #   id=opc@projector._Projector.run_pass,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=One bounded rows-file transaction: forget sets first, consume new event pages, continue queued conversations live first, then advance legacy and rebuild walks. Shared row interpretation isolates per-session failures; watermarks, in-memory consequences and forget confirmations become authoritative only after commit.,
+    #   comment=One bounded rows-file transaction: forget sets first, consume new event pages, continue queued conversations live first, advance legacy/rebuild walks, and collect obsolete file row_parts using a persisted within-origin cursor. Shared row interpretation isolates per-session failures; watermarks, in-memory consequences and forget confirmations become authoritative only after commit.,
     # ]
     def run_pass(self, now=time.monotonic):
         from .host import Host
@@ -1362,12 +1362,15 @@ class _Projector:
                 found = self.db.execute('SELECT seq, sid, generation, time, kind FROM store.events WHERE seq<=? '
                                         'ORDER BY seq DESC LIMIT 1', (self.high,)).fetchone()
                 self.mark = json.dumps(list(found)) if found is not None else ''
+            parts_meta = (json.dumps(list(self.parts_cursor), separators=(',', ':'))
+                          if self.parts_cursor is not None else '')
             self.db.executemany('INSERT OR REPLACE INTO main.rows_meta VALUES (?,?)', [
                 ('events_through', str(self.events_through)), ('legacy_seen', str(self.legacy_seen)),
                 ('seeding', json.dumps(sorted(self.seeding))), ('high_water', str(self.high)),
                 ('mark', self.mark), ('rebuild', json.dumps(self.rebuild)),
                 ('legacy_debt_version', self.legacy_debt_version),
-                ('compaction_generation', self.compaction_generation)])
+                ('compaction_generation', self.compaction_generation),
+                ('parts_cursor', parts_meta)])
             worked = now()
         committed, finished = time.time(), now()
         # The pass's own work, and beside it its commit (with any checkpoint the commit runs), as ruling 75 reports a
@@ -1397,7 +1400,7 @@ class _Projector:
         self.max_pass_ms = max(self.max_pass_ms, (now() - started) * 1000)
         return done_forgets, bool(events) or bool(self.queued) or bool(self.seeding) or bool(self.deleting) \
             or self.walk is not None or self.rebuild is not None or self.legacy_pending \
-            or self.parts_cursor is not None or bool(first)
+            or self.parts_cursor is not None or self.parts_dirty or bool(first)
 
     def _take(self, Host, sid, deadline, stop):
         """The first-event path for one conversation: seeded when the rows file lacks its set (``seeding`` while the
@@ -1580,14 +1583,26 @@ class _Projector:
                 self._isolated(sid, lambda: self.seed(sid, deadline, now) and self.append(Host, sid, stop))
 
     def _collect_file_parts(self, deadline, now):
-        """Bounded file-mode row_parts collection inside the existing pass budget."""
+        """Bounded file-mode row_parts collection inside the existing pass budget, persisting within-origin cursors."""
         if not self.parts_dirty and self.parts_cursor is None:
             return
         if self.parts_cursor is None:
-            self.parts_cursor = ('', '')
+            self.parts_cursor = ('', '', None)
             self.parts_dirty = False
         while now() < deadline and self.parts_cursor is not None:
-            sid_c, orig_c = self.parts_cursor
+            sid_c, orig_c, part_after = self.parts_cursor
+            if part_after is not None:
+                if sid_c in self.seeding or sid_c in self.deleting or self.tombstone(sid_c):
+                    self.parts_cursor = (sid_c, orig_c, None)
+                    continue
+                res = SqliteRows(self.store, sid_c).collect_parts(orig_c, after=part_after, limit=250)
+                self.parts_deleted += res['deleted']
+                self.parts_rewritten += res['rewritten']
+                if res['done']:
+                    self.parts_cursor = (sid_c, orig_c, None)
+                else:
+                    self.parts_cursor = (sid_c, orig_c, int(res['next']))
+                continue
             found = self.db.execute(
                 "SELECT DISTINCT sid, origin FROM main.row_parts "
                 "WHERE sid!='' AND (sid, origin) > (?, ?) ORDER BY sid, origin LIMIT 16",
@@ -1599,15 +1614,16 @@ class _Projector:
                 if now() >= deadline:
                     return
                 if p_sid in self.seeding or p_sid in self.deleting or self.tombstone(p_sid):
-                    self.parts_cursor = (p_sid, p_origin)
+                    self.parts_cursor = (p_sid, p_origin, None)
                     continue
-                res = SqliteRows(self.store, p_sid).collect_parts(p_origin, limit=250)
+                res = SqliteRows(self.store, p_sid).collect_parts(p_origin, after=-1, limit=250)
                 self.parts_deleted += res['deleted']
                 self.parts_rewritten += res['rewritten']
                 if res['done']:
-                    self.parts_cursor = (p_sid, p_origin)
+                    self.parts_cursor = (p_sid, p_origin, None)
                 else:
-                    return  # continue this origin next pass
+                    self.parts_cursor = (p_sid, p_origin, int(res['next']))
+                    break
 
     def reclaim_pages(self, pages=64):
         """Bounded PRAGMA incremental_vacuum(pages) on rows.sqlite3 outside a pass transaction."""
@@ -1653,7 +1669,7 @@ class _Projector:
     #   id=opc@projector._Projector.working_store_candidates,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Build one 61,440-byte-bounded compact ASCII JSON page of committed closed-stream retirement candidates and legacy_ready replacement proofs in deterministic (sid, changed, ordinal, origin) order over rows.sqlite3; enforces <=250 combined entries, skips single oversize items with candidate_oversize and refuses unbounded keys with candidate_key_unavailable without advancing next.,
+    #   comment=Build one 61,440-byte-bounded compact ASCII JSON page of unretired closed-stream retirement candidates (with parallel selection keys) and legacy_ready replacement proofs in deterministic (sid, changed, ordinal, origin) order over rows.sqlite3: skips streams already completed or limited for the same epoch/bound in store.working_store, enforces <=250 combined entries, skips single oversize items with candidate_oversize and refuses unbounded keys with candidate_key_unavailable without advancing next.,
     # ]
     def working_store_candidates(self, after=None, limit=CANDIDATE_MAX_ITEMS, *, token=None):
         """Return one bounded page of committed retirement plans and legacy_ready proofs from rows.sqlite3."""
@@ -1673,11 +1689,14 @@ class _Projector:
             'store': identity,
             'store_epoch': store_epoch,
             'candidates': [],
+            'candidate_keys': [],
             'legacy_ready': [],
             'errors': [],
             'next': list(after_key) if after_key is not None else None,
             'has_more': False,
         }
+        # Reserve a small token margin when token is None so callers attaching a short string token stay <= budget.
+        budget = LINK_PACKET_BUDGET - (32 if token is None else 0)
 
         def encoded_size(env):
             return len(json.dumps(env, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
@@ -1686,7 +1705,7 @@ class _Projector:
         has_more = False
         stopped_for_budget = False
 
-        def try_add(bucket, item, item_key):
+        def try_add(bucket, item, item_key, cand_key=None):
             nonlocal total_items, has_more, stopped_for_budget
             if total_items >= limit:
                 has_more = True
@@ -1698,9 +1717,13 @@ class _Projector:
                 'next': list(item_key),
                 'has_more': True,
             }
+            if cand_key is not None:
+                prospective['candidate_keys'] = [*envelope['candidate_keys'], cand_key]
             size = encoded_size(prospective)
-            if size <= LINK_PACKET_BUDGET:
+            if size <= budget:
                 envelope[bucket].append(item)
+                if cand_key is not None:
+                    envelope['candidate_keys'].append(cand_key)
                 envelope['next'] = list(item_key)
                 total_items += 1
                 return True
@@ -1718,7 +1741,7 @@ class _Projector:
                 'next': list(item_key),
                 'has_more': True,
             }
-            if encoded_size(prospective_err) <= LINK_PACKET_BUDGET:
+            if encoded_size(prospective_err) <= budget:
                 envelope['errors'].append(oversize)
                 envelope['next'] = list(item_key)
                 total_items += 1
@@ -1743,6 +1766,19 @@ class _Projector:
                 except (ValueError, TypeError):
                     return True
             return False
+
+        def load_ws(sid):
+            try:
+                wrow = self.db.execute('SELECT body FROM store.working_store WHERE sid=?', (sid,)).fetchone()
+            except sqlite3.OperationalError:
+                return None
+            if wrow is None:
+                return None
+            try:
+                parsed = json.loads(wrow[0])
+                return parsed if isinstance(parsed, dict) else None
+            except ValueError:
+                return None
 
         start_sid = after_key[0] if after_key is not None else ''
         set_rows = self.db.execute(
@@ -1769,6 +1805,26 @@ class _Projector:
                         break
             if file_state.get('status') == 'unreadable' or file_state.get('source_complete') is not True:
                 continue
+            ws = load_ws(sid)
+            full_sid_scan = (after_key is None or sid > after_key[0])
+            min_pending = None
+            if full_sid_scan:
+                for scopes in (file_state.get('generations') or {}).values():
+                    if isinstance(scopes, dict):
+                        for sinfo in scopes.values():
+                            open_orig = sinfo.get('open_origin') if isinstance(sinfo, dict) else None
+                            if isinstance(open_orig, str) and ':' in open_orig:
+                                tail = open_orig.rsplit(':', 1)[1]
+                                if tail.isdigit():
+                                    oseq = int(tail)
+                                    min_pending = oseq if min_pending is None else min(min_pending, oseq)
+                if isinstance(ws, dict):
+                    for lim_orig in (ws.get('limitations') or {}):
+                        if isinstance(lim_orig, str) and ':' in lim_orig:
+                            tail = lim_orig.rsplit(':', 1)[1]
+                            if tail.isdigit():
+                                lseq = int(tail)
+                                min_pending = lseq if min_pending is None else min(min_pending, lseq)
             if after_key is not None and sid == after_key[0]:
                 rows_q = self.db.execute(
                     "SELECT changed, ordinal, origin, body FROM main.rows "
@@ -1783,6 +1839,10 @@ class _Projector:
             for changed, ordinal, origin, rbody in rows_q:
                 if stopped_for_budget:
                     break
+                origin_tail = str(origin).rsplit(':', 1)[-1] if ':' in str(origin) else ''
+                origin_seq = int(origin_tail) if origin_tail.isdigit() else None
+                if origin_seq is not None and _stream_retired(ws, origin_seq):
+                    continue
                 try:
                     raw_row = json.loads(rbody)
                 except ValueError:
@@ -1791,12 +1851,30 @@ class _Projector:
                                        {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
                 if plan is None:
                     continue
-                origin_seq = int(origin.rsplit(':', 1)[1])
+                if origin_seq is None:
+                    origin_seq = int(str(origin).rsplit(':', 1)[1])
+                if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
+                    continue
                 if has_scope_diagnostic(sid, plan['scope'], origin_seq, plan['scan_bound']):
                     continue
+                if full_sid_scan:
+                    min_pending = origin_seq if min_pending is None else min(min_pending, origin_seq)
                 item_key = (sid, int(changed), int(ordinal), str(origin))
-                if not try_add('candidates', plan, item_key):
+                if not try_add('candidates', plan, item_key, [int(changed), int(ordinal)]):
                     break
+            if full_sid_scan and not stopped_for_budget and isinstance(ws, dict):
+                st_cont = (ws.get('continuations') or {}).get('stream')
+                if isinstance(st_cont, dict):
+                    r_origins = [x for x in (st_cont.get('origins') or ()) if type(x) is int]
+                    r_through = int(st_cont.get('through', 0) or 0)
+                    if len(r_origins) >= 32:
+                        compactable = [x for x in r_origins if min_pending is None or x < min_pending]
+                        if compactable and max(compactable) > r_through:
+                            floors = dict(envelope.get('stream_floors') or {})
+                            floors[sid] = max(compactable)
+                            prospective = {**envelope, 'stream_floors': floors, 'has_more': True}
+                            if encoded_size(prospective) <= budget:
+                                envelope['stream_floors'] = floors
 
         envelope['has_more'] = has_more
         if not has_more and not envelope['errors']:

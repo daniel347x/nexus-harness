@@ -1736,7 +1736,7 @@ class _Conn:
     process's ``began`` and ``ended``)."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
                  'expired', 'timer', 'given', 'at', 'looked', 'kind', 'took', 'flushed', 'received', 'gave', 'began',
-                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via')
+                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via', 'subscribe_rev')
 
     def __init__(self, sock, text, method, given=None, at=None):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
@@ -1750,6 +1750,7 @@ class _Conn:
         self.took = self.flushed = self.received = self.gave = self.began = self.ended = None
         self.answered = self.written = self.size = self.peer = None
         self.was_held, self.via = False, 'core'
+        self.subscribe_rev = None
 
     def packet(self):
         """A fresh copy of the request's packet each run (dispatch consumes its params)."""
@@ -1785,7 +1786,7 @@ class _Job:
         packet = self.conn.packet()
         method = packet.get('method')
         if method == 'subscribe':
-            return _subscribe(reads, packet)
+            return _subscribe(reads, packet, initial_rev=getattr(self.conn, 'subscribe_rev', None))
         if method in HOLD_METHODS and catalog_waits() is not None:
             return _since(reads, packet, self.conn)
         return 'reply', reply_bytes(reads.answer(packet, self.conn.context()))
@@ -1824,15 +1825,18 @@ def _unchanged(method, result, since):
     return {'ok': True, 'result': {'changed': False, 'version': version}}
 
 
-def _subscribe(reads, packet):
-    """``subscribe`` is ``replay`` that waits for an event or own-sid revision advance: immediate on events or gap."""
+def _subscribe(reads, packet, initial_rev=None):
+    """``subscribe`` is ``replay`` that waits for an event or own-sid revision/forget change."""
     params = packet.get('params', {})
     sid = params.get('execution_id') if isinstance(params, dict) else None
     response = reads.answer({**packet, 'method': 'replay'})
-    if not response['ok'] or response['result']['events'] or response['result'].get('gap'):
+    if not response['ok']:
         return 'reply', reply_bytes(response)
-    after = int(str(response['result']['cursor']).rpartition(':')[2])
-    rev = int(((response['result'].get('retention') or {}).get('revision')) or 0)
+    result = response['result']
+    rev = int(((result.get('retention') or {}).get('revision')) or 0)
+    if result['events'] or result.get('gap') or (initial_rev is not None and rev != initial_rev):
+        return 'reply', reply_bytes(response)
+    after = int(str(result['cursor']).rpartition(':')[2])
     return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after, rev)
 
 
@@ -1849,7 +1853,7 @@ class _Wake:
         waits = catalog_waits()
 
         def ready():
-            heads, revs, asked, found = {}, {}, {}, []
+            heads, revs, tombs, asked, found = {}, {}, {}, {}, []
             for key, hold in self.entries:
                 if hold[0] == 'subscribe':
                     _, sid, after, rev = hold
@@ -1860,7 +1864,9 @@ class _Wake:
                         heads[sid] = reads.db.execute(sql, args).fetchone()[0]
                     if sid not in revs:
                         revs[sid] = reads.store.source_revision(sid)
-                    if heads[sid] > after or revs[sid] != rev:
+                    if sid not in tombs:
+                        tombs[sid] = sid is not None and reads.store._tombstone_working_store(sid) is not None
+                    if heads[sid] > after or revs[sid] != rev or tombs[sid]:
                         found.append(key)
                 elif waits is not None:
                     _, method, params, since, _ = hold
@@ -2033,7 +2039,8 @@ class _Reader:
             else:
                 looked = job.conn.looked
                 data, fds = _pack({'op': 'job', 'id': job.id, 'context': job.conn.context(),
-                                   'expired': job.conn.expired}, job.conn.text)
+                                   'expired': job.conn.expired, 'subscribe_rev': job.conn.subscribe_rev},
+                                  job.conn.text)
             if fds:
                 socket.send_fds(worker.sock, [data], fds, socket.MSG_DONTWAIT)
             else:
@@ -2274,6 +2281,8 @@ class _Reader:
                 self._put(self.query_jobs, _Job(conn))
             return
         conn.hold, conn.phase = hold, 'held'
+        if hold[0] == 'subscribe' and conn.subscribe_rev is None:
+            conn.subscribe_rev = hold[3]
         if hold[0] == 'since':
             if conn.deadline is None:
                 conn.deadline = conn.arrived + hold[4]
@@ -2590,10 +2599,11 @@ class _Request:
     """A request as a worker process gets it from the front: the hand-off's text, the context for this look (the
     core's Catalog context, its clocks advanced for a held request's later looks: the front computes it), and whether
     its wait has run out. :class:`_Job` runs it exactly as it would the front's own connection."""
-    __slots__ = ('text', 'given', 'expired')
+    __slots__ = ('text', 'given', 'expired', 'subscribe_rev')
 
-    def __init__(self, text, given, expired):
+    def __init__(self, text, given, expired, subscribe_rev=None):
         self.text, self.given, self.expired = text, given if isinstance(given, dict) else None, bool(expired)
+        self.subscribe_rev = subscribe_rev
 
     def packet(self):
         return json.loads(self.text)['packet']
@@ -2711,8 +2721,8 @@ class _WorkerProcess:
             if header.get('op') == 'wake':
                 kind, value = _Wake(header.get('entries') or []).run(self.reads)
             elif header.get('op') == 'job':
-                kind, value = _Job(_Request(bytes(payload), header.get('context'), header.get('expired'))).run(
-                    self.reads)
+                kind, value = _Job(_Request(bytes(payload), header.get('context'), header.get('expired'),
+                                            header.get('subscribe_rev'))).run(self.reads)
             else:
                 kind, value = 'close', None
         except BaseException:

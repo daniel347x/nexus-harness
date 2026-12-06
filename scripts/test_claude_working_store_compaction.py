@@ -175,8 +175,78 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
     assert rec_res['compaction']['state'] == 'interrupted'
     assert rec_res['compaction']['compaction_generation'] == 1
 
-    # Also test run() exception-recovery path bypasses compact_store when starter raises after compaction.
+    # Also test run() exception-recovery path bypasses compact_store (both after completed compaction and after started).
     monkeypatch.setattr(restart.RestartLifecycle, 'compact_store', orig_compact)
+
+    # (a) Exception before start_attempt AFTER forward compact_store completed -> run() calls continue_service(recovering=True)
+    #     which MUST bypass compact_store and restore service cleanly.
+    h_exc1 = _make_guarded_harness(tmp_path, monkeypatch, 'run-exc-after-compact')
+    exc1_continue = []
+    exc1_compact = []
+    exc1_obs_calls = [0]
+    orig_continue = restart.RestartLifecycle.continue_service
+    orig_observe = restart.RestartLifecycle.observe_or_start
+
+    def spy_continue1(self, *, recovering=False):
+        exc1_continue.append(recovering)
+        return orig_continue(self, recovering=recovering)
+
+    def spy_compact1(self):
+        assert not exc1_continue[-1], 'compact_store must never run during recovering=True'
+        exc1_compact.append(self.operation_id)
+        return orig_compact(self)
+
+    def fail_once_observe(self, direction):
+        exc1_obs_calls[0] += 1
+        if exc1_obs_calls[0] == 1:
+            raise RuntimeError('transient failure before start_attempt')
+        return orig_observe(self, direction)
+
+    monkeypatch.setattr(restart.RestartLifecycle, 'continue_service', spy_continue1)
+    monkeypatch.setattr(restart.RestartLifecycle, 'compact_store', spy_compact1)
+    monkeypatch.setattr(restart.RestartLifecycle, 'observe_or_start', fail_once_observe)
+    try:
+        with pytest.raises(restart.RestartError) as exc1:
+            _invoke_guarded(h_exc1, compact_store=True)
+        assert exc1_continue == [False, True]
+        assert exc1_compact == [h_exc1.operation_id]
+        assert exc1.value.report['service']['state'] == 'ready'
+        assert exc1.value.report['compaction']['state'] == 'completed'
+    finally:
+        monkeypatch.setattr(restart.RestartLifecycle, 'continue_service', orig_continue)
+        monkeypatch.setattr(restart.RestartLifecycle, 'compact_store', orig_compact)
+        monkeypatch.setattr(restart.RestartLifecycle, 'observe_or_start', orig_observe)
+
+    # (b) Exception raised inside compact_store AFTER committing started -> run() exception recovery enters
+    #     continue_service(recovering=True), bypasses compact_store, marks interrupted, and restores service.
+    h_exc2 = _make_guarded_harness(tmp_path, monkeypatch, 'run-exc-mid-compact')
+    exc2_continue = []
+    exc2_compact = []
+
+    def spy_continue2(self, *, recovering=False):
+        exc2_continue.append(recovering)
+        return orig_continue(self, recovering=recovering)
+
+    def raise_exc_mid_compact(self):
+        assert not exc2_continue[-1], 'compact_store must never run during recovering=True'
+        exc2_compact.append(self.operation_id)
+        with self.owner.store.batch():
+            self.owner.store.db.execute("INSERT OR REPLACE INTO meta VALUES ('working_store_compaction_generation', '1')")
+        self.patch(fields={'compaction': {'state': 'started', 'started_at': 1.0, 'compaction_generation': 1}})
+        raise restart.RestartError('simulated exception mid compact_store')
+
+    monkeypatch.setattr(restart.RestartLifecycle, 'continue_service', spy_continue2)
+    monkeypatch.setattr(restart.RestartLifecycle, 'compact_store', raise_exc_mid_compact)
+    try:
+        with pytest.raises(restart.RestartError) as exc2:
+            _invoke_guarded(h_exc2, compact_store=True)
+        assert exc2_continue == [False, True]
+        assert exc2_compact == [h_exc2.operation_id]
+        assert exc2.value.report['service']['state'] == 'ready'
+        assert exc2.value.report['compaction']['state'] == 'interrupted'
+    finally:
+        monkeypatch.setattr(restart.RestartLifecycle, 'continue_service', orig_continue)
+        monkeypatch.setattr(restart.RestartLifecycle, 'compact_store', orig_compact)
 
     # 4. BUSY, ENOSPC, and cancellation inside compact_store are reported separately without stranding service.
     for fault_kind in ('busy', 'enospc', 'cancelled'):
@@ -306,6 +376,7 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
                 reader.execute('SELECT COUNT(*) FROM events').fetchone()
 
                 commit_before = st.commit_seq
+                core_syncs_before = host.syncer.core_sync_count
                 reclaimed_total = 0
                 last_rep = None
                 for _ in range(8):
@@ -315,8 +386,10 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
                     if rep['freelist_after'] == 0:
                         break
                 assert reclaimed_total > 0
-                # Reclaim ran as tracked commits advancing commit_seq (Syncer durability/checkpoint owner).
+                # Reclaim ran as deferred tracked commits (ZERO inline core fsyncs, advancing commit_seq under Syncer).
                 assert st.commit_seq > commit_before
+                assert host.syncer.core_sync_count == core_syncs_before, (
+                    f'reclaim_pages in group mode must defer to Syncer, not fsync inline: {host.syncer.core_sites}')
                 assert last_rep['auto_vacuum'] == 2
                 assert last_rep['page_count_after'] < last_rep['page_count_before'] or reclaimed_total > 0
                 assert last_rep['checkpoint_pending'] is True
@@ -329,14 +402,30 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
                 reader.rollback()
                 reader.close()
 
-            # Release read snapshot -> Syncer checkpoint owner runs PASSIVE checkpoint and shrinks main file tail.
-            ck2 = sqlite3.connect(str(db_file), isolation_level=None)
-            try:
-                ck2.execute('PRAGMA wal_checkpoint(PASSIVE)')
-            finally:
-                ck2.close()
-            # Trigger Syncer's checkpoint cycle + one post-release status check.
+            # Release read snapshot -> real Syncer _checkpoints thread runs PASSIVE checkpoint and shrinks main file tail!
+            cp_before = host.syncer.checkpoints
+            monkeypatch.setattr(syncer, 'CHECKPOINT_SECONDS', 0.05)
+            host.syncer.last_checkpoint = 0.0
+            for _ in range(100):
+                if host.syncer.checkpoints > cp_before and db_file.stat().st_size < main_grown:
+                    break
+                await asyncio.sleep(0.05)
+            assert host.syncer.checkpoints > cp_before, 'real Syncer _checkpoints thread must run PASSIVE checkpoint'
+            assert db_file.stat().st_size < main_grown, 'Syncer PASSIVE checkpoint must shrink main DB after reader release'
+
+            # Also verify Syncer's real _finish_log tail-checkpoint path runs after a deferred reclaim commit.
+            with st.batch(defer_sync=True):
+                for i in range(40):
+                    st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'W' * 4096})
+            await host.syncer.durable()
+            with st.batch(defer_sync=True):
+                st.db.execute('DELETE FROM events WHERE sid=? AND seq > 110', (sid,))
+            await host.syncer.durable()
+            tail_before = host.syncer.tail_checkpoints
+            monkeypatch.setattr(syncer, 'RESTART_FRAMES', 1)
+            host.syncer.tail_quiet_until = 0.0
             post = st.reclaim_pages(64)
+            assert host.syncer.tail_checkpoints > tail_before, 'real Syncer _finish_log tail path must run on reclaim commit'
             assert post['main_bytes'] < main_grown
             assert post['freelist_after'] == 0
         finally:

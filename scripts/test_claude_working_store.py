@@ -388,10 +388,206 @@ def test_closed_stream_collection_and_untagged_history_safety(tmp_path, monkeypa
         assert json.loads(hist_host.store.db.execute(
             'SELECT detail FROM events WHERE seq=?', (stop_tool_seq,)).fetchone()[0])['working_store'] == {
                 'schema': 1, 'deltas_collected': True}
+
+        # Repeat passes after completion must NOT re-open historical raw files (both direct & maintain_working_store).
+        raw_after = []
+        orig_path3 = hist_host.store.path
+        monkeypatch.setattr(hist_host.store, 'path', lambda *a, **kw: (raw_after.append(a), orig_path3(*a, **kw))[1])
+        r_again = hist_host.store.retire_stream_batch(plan, limit=250)
+        assert r_again['status'] == 'complete' and r_again['events_removed'] == 0 and r_again['reason'] == 'already_retired'
+        for _ in range(3):
+            m_idle = asyncio.run(hist_host.maintain_working_store(limit=250))
+            assert m_idle['status'] == 'ok' and m_idle['events_removed'] == 0
+        assert raw_after == [], f'completed historical stream must not reopen raw files: {raw_after}'
     finally:
         close_host(hist_host)
 
-    # 4. Group mode durability fence: maintain_working_store awaits syncer.durable() before retiring events.
+    # 3b. Outcome 2a/2b/2c: short fetched page with early stop(), two closed streams on one sid (no in_progress clobber),
+    #     and deadline midway through a candidate page / deferred legacy deletion (never advance past unprocessed entries).
+    edge_root = tmp_path / 'retire-edges'
+    edge_host = host_in(edge_root, 'inline')
+    try:
+        sid_e = str(uuid.uuid4())
+        edge_host.store.put('sessions', sid_e, {'native_uuid': sid_e, 'execution_id': 'cc-' + sid_e,
+                                                'generation': 1, 'state': 'ready', 'owner': 'host'})
+        # (a) Short fetched page (< limit=250) interrupted mid-stream by stop() callback on BOTH closed_through!=None
+        #     and untagged closed_through=None: must preserve in_progress, input_delta_blocks, and last_thinking_seq!
+        for idx_case, (tagged_flag, strip_closed) in enumerate(((True, False), (False, True))):
+            c_short = _emit_closed_stream(edge_host.store, sid_e, 1, f'msg-short-{idx_case}', 18,
+                                          tagged=tagged_flag, base_time=1800000100.0 + idx_case * 10)
+            _run_inline_project(edge_host.store, sid_e)
+            rbody = json.loads(edge_host.store.db.execute(
+                'SELECT body FROM rows WHERE sid=? AND origin=?', (sid_e, c_short['start'])).fetchone()[0])
+            if strip_closed:
+                rbody.pop('stream_stop_cursor', None)
+                rbody.pop('closed_through', None)
+                with edge_host.store.batch():
+                    edge_host.store.db.execute('UPDATE rows SET body=? WHERE sid=? AND origin=?',
+                                               (json.dumps(rbody, ensure_ascii=False), sid_e, c_short['start']))
+            plan_s = retirement_plan(rbody, SqliteRows(edge_host.store, sid_e).state(),
+                                     {'store': edge_host.store.identity, 'store_epoch': '0', 'sid': sid_e})
+            assert plan_s is not None
+            stop_tool_seq_s = int(c_short['stop_tool'].rsplit(':', 1)[1])
+            # Break RIGHT BEFORE stop_tool_seq_s (after input_json_deltas were deleted!) on a short page (< 250).
+            rs1 = edge_host.store.retire_stream_batch(
+                plan_s, limit=250, stop=lambda ev_row, target=stop_tool_seq_s: ev_row['seq'] >= target)
+            assert rs1['status'] == 'in_progress' and rs1['next'] is not None
+            prog_s = edge_host.store._working_store_row(sid_e)['in_progress']
+            assert prog_s is not None and prog_s['origin'] == c_short['start']
+            assert 2 in prog_s['input_delta_blocks']
+            # Resume to completion: stop_tool_seq_s MUST receive deltas_collected=True!
+            rs2 = edge_host.store.retire_stream_batch(plan_s, limit=250)
+            assert rs2['status'] == 'complete'
+            assert edge_host.store._working_store_row(sid_e)['in_progress'] is None
+            stop_detail = json.loads(edge_host.store.db.execute(
+                'SELECT detail FROM events WHERE seq=?', (stop_tool_seq_s,)).fetchone()[0])
+            assert stop_detail.get('working_store') == {'schema': 1, 'deltas_collected': True}
+
+        # (b) Two closed streams on ONE sid (large A + small B): direct call on B defers without clobbering A's
+        #     in_progress, and Host.maintain_working_store with a mid-page deadline finishes A then B without losing
+        #     either stream's deltas_collected marker or skipping B.
+        sid_two = str(uuid.uuid4())
+        edge_host.store.put('sessions', sid_two, {'native_uuid': sid_two, 'execution_id': 'cc-' + sid_two,
+                                                  'generation': 1, 'state': 'ready', 'owner': 'host'})
+        c_big = _emit_closed_stream(edge_host.store, sid_two, 1, 'msg-two-a', 320, tagged=True, base_time=1800000200.0)
+        c_sml = _emit_closed_stream(edge_host.store, sid_two, 1, 'msg-two-b', 18, tagged=True, base_time=1800000300.0)
+        c_trd = _emit_closed_stream(edge_host.store, sid_two, 1, 'msg-two-c', 18, tagged=True, base_time=1800000400.0)
+        _run_inline_project(edge_host.store, sid_two)
+        st_two = SqliteRows(edge_host.store, sid_two).state()
+        plan_big = retirement_plan(
+            json.loads(edge_host.store.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?',
+                                                  (sid_two, c_big['start'])).fetchone()[0]),
+            st_two, {'store': edge_host.store.identity, 'store_epoch': '0', 'sid': sid_two})
+        plan_sml = retirement_plan(
+            json.loads(edge_host.store.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?',
+                                                  (sid_two, c_sml['start'])).fetchone()[0]),
+            st_two, {'store': edge_host.store.identity, 'store_epoch': '0', 'sid': sid_two})
+        # Direct Store guard: start A past block 2's first input_json_delta, then try B directly -> deferred!
+        stop_big_seq = int(c_big['stop_tool'].rsplit(':', 1)[1])
+        r_a1 = edge_host.store.retire_stream_batch(
+            plan_big, limit=250, stop=lambda ev, target=stop_big_seq: ev['seq'] >= target)
+        assert r_a1['status'] == 'in_progress'
+        prog_before_b = dict(edge_host.store._working_store_row(sid_two)['in_progress'])
+        assert prog_before_b['origin'] == c_big['start']
+        r_b_def = edge_host.store.retire_stream_batch(plan_sml, limit=250)
+        assert r_b_def['status'] == 'deferred' and r_b_def['reason'] == 'other_stream_in_progress'
+        assert edge_host.store._working_store_row(sid_two)['in_progress'] == prog_before_b
+
+        # Now run maintain_working_store with a controlled clock that expires midway through the 3-candidate page:
+        # Pass 1 cuts after 1 retire_stream_batch call on A (still in_progress -> _ws_after stays None, before A).
+        # Pass 2 finishes A and cuts right before B starts (_ws_after == key(A), NEVER skipping B/C!).
+        # Pass 3 (normal clock) finishes B and C cleanly, with deltas_collected preserved on all 3 streams!
+        retire_calls = []
+        orig_retire = edge_host.store.retire_stream_batch
+        orig_mono = edge_host.monotonic
+
+        def spy_retire(cand, **kw):
+            res = orig_retire(cand, **kw)
+            retire_calls.append((cand['origin'], res['status']))
+            return res
+
+        monkeypatch.setattr(edge_host.store, 'retire_stream_batch', spy_retire)
+        # Pass 1: expire after 1 retire_stream_batch call (A finishes slice 2 or stays in_progress).
+        # First make sure A has >250 events remaining? Wait: A had 320 deltas + ~20 events, r_a1 stopped at stop_tool_seq
+        # (past delta 320!), so A has <20 events left and finishes in 1 call -> then deadline expires BEFORE B starts!
+        monkeypatch.setattr(edge_host, 'monotonic', lambda: 10.0 if len(retire_calls) >= 1 else 0.0)
+        m1 = asyncio.run(edge_host.maintain_working_store(limit=250))
+        assert m1['status'] == 'ok'
+        assert len(retire_calls) == 1 and retire_calls[0] == (c_big['start'], 'complete')
+        # Page was cut by deadline right after A completed: _ws_after MUST equal A's key (NOT None and NOT skipping B/C)!
+        assert edge_host._ws_after is not None and edge_host._ws_after[0] == sid_two and edge_host._ws_after[3] == c_big['start']
+        # Restore normal clock: next pass starts at B (skipping A via _ws_after) and finishes BOTH B and C!
+        monkeypatch.setattr(edge_host, 'monotonic', orig_mono)
+        m2 = asyncio.run(edge_host.maintain_working_store(limit=250))
+        assert m2['status'] == 'ok' and m2['events_removed'] > 0
+        assert edge_host._ws_after is None
+        monkeypatch.setattr(edge_host.store, 'retire_stream_batch', orig_retire)
+        cands_final, _, _, _, _ = edge_host._inline_working_store_candidates(after=None, limit=250)
+        assert cands_final == []
+        for cur_map in (c_big, c_sml, c_trd):
+            st_seq = int(cur_map['stop_tool'].rsplit(':', 1)[1])
+            det = json.loads(edge_host.store.db.execute('SELECT detail FROM events WHERE seq=?', (st_seq,)).fetchone()[0])
+            assert det.get('working_store') == {'schema': 1, 'deltas_collected': True}
+    finally:
+        close_host(edge_host)
+
+    # 3c. Outcome 3: missing/short/unclassifiable/out-of-closure historical raw must NOT delete events lacking proof
+    #     and must not stall other sids; repeat passes must not hammer broken raw.
+    unavail_root = tmp_path / 'hist-unavail'
+    uh = host_in(unavail_root, 'inline')
+    try:
+        sid_ok = str(uuid.uuid4())
+        uh.store.put('sessions', sid_ok, {'native_uuid': sid_ok, 'execution_id': 'cc-' + sid_ok,
+                                          'generation': 1, 'state': 'exited', 'owner': 'gone'})
+        _emit_closed_stream(uh.store, sid_ok, 1, 'msg-ok', 12, tagged=True)
+        _run_inline_project(uh.store, sid_ok)
+
+        for fault_mode in ('missing_raw', 'short_raw', 'corrupt_raw', 'unexpected_delta_after_final'):
+            sid_bad = str(uuid.uuid4())
+            uh.store.put('sessions', sid_bad, {'native_uuid': sid_bad, 'execution_id': 'cc-' + sid_bad,
+                                               'generation': 1, 'state': 'exited', 'owner': 'gone'})
+            cb = _emit_closed_stream(uh.store, sid_bad, 1, f'msg-{fault_mode}', 12, tagged=False)
+            _run_inline_project(uh.store, sid_bad)
+            rbody = json.loads(uh.store.db.execute(
+                'SELECT body FROM rows WHERE sid=? AND origin=?', (sid_bad, cb['start'])).fetchone()[0])
+            rbody.pop('stream_stop_cursor', None)
+            rbody.pop('closed_through', None)
+            with uh.store.batch():
+                uh.store.db.execute('UPDATE rows SET body=? WHERE sid=? AND origin=?',
+                                    (json.dumps(rbody, ensure_ascii=False), sid_bad, cb['start']))
+            stdout_p = uh.store.path(sid_bad, 1, 'stdout')
+            if fault_mode == 'missing_raw':
+                stdout_p.unlink()
+            elif fault_mode == 'short_raw':
+                stdout_p.write_bytes(stdout_p.read_bytes()[:120])
+            elif fault_mode == 'corrupt_raw':
+                raw_b = bytearray(stdout_p.read_bytes())
+                # Corrupt the exact start of a later stream_event record so earlier deltas are read before invalid JSON.
+                ev_off, ev_len = uh.store.db.execute(
+                    "SELECT offset, length FROM events WHERE sid=? AND json_extract(detail,'$.type')='stream_event' "
+                    'ORDER BY seq DESC LIMIT 1', (sid_bad,)).fetchone()
+                corrupt_bytes = b'NOT-JSON!!'[:ev_len]
+                raw_b[ev_off:ev_off + len(corrupt_bytes)] = corrupt_bytes
+                stdout_p.write_bytes(bytes(raw_b))
+            elif fault_mode == 'unexpected_delta_after_final':
+                # Strip message_stop and insert a stray delta after final_through (no closure proof past final!).
+                mstop_seq = int(cb['message_stop'].rsplit(':', 1)[1])
+                with uh.store.batch():
+                    uh.store.db.execute('DELETE FROM events WHERE seq=?', (mstop_seq,))
+                _write_frame(uh.store, sid_bad, 1, {'type': 'stream_event', 'event': {
+                    'type': 'content_block_delta', 'index': 0,
+                    'delta': {'type': 'text_delta', 'text': 'stray'}}}, tagged=False)
+                # Raise built_through so scan_bound covers the stray delta past final_through.
+                st_b = SqliteRows(uh.store, sid_bad).state()
+                st_b['built_through'] = uh.store.event_head()
+                with uh.store.batch():
+                    uh.store.db.execute('UPDATE row_sets SET body=? WHERE sid=?',
+                                        (json.dumps(st_b, ensure_ascii=False), sid_bad))
+            cnt_before = uh.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid_bad,)).fetchone()[0]
+            plan_b = retirement_plan(rbody, SqliteRows(uh.store, sid_bad).state(),
+                                     {'store': uh.store.identity, 'store_epoch': '0', 'sid': sid_bad})
+            assert plan_b is not None
+            rb = uh.store.retire_stream_batch(plan_b, limit=250)
+            assert rb['status'] == 'unavailable' and rb['events_removed'] == 0
+            cnt_after = uh.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid_bad,)).fetchone()[0]
+            assert cnt_after == cnt_before, (fault_mode, cnt_before, cnt_after)
+            assert cb['start'] in uh.store.working_store_status(sid_bad)['limitations']
+
+        # Healthy sibling sid_ok still collects cleanly and repeat maintenance does not reopen broken raw!
+        m_ok = _drain_inline_maintenance(uh, sid_ok)
+        assert m_ok['events_removed'] > 0
+        raw_reopens = []
+        orig_u_path = uh.store.path
+        monkeypatch.setattr(uh.store, 'path', lambda *a, **kw: (raw_reopens.append(a), orig_u_path(*a, **kw))[1])
+        m_repeat = asyncio.run(uh.maintain_working_store(limit=250))
+        assert m_repeat['status'] == 'ok' and m_repeat['events_removed'] == 0
+        assert raw_reopens == []
+    finally:
+        close_host(uh)
+
+    # 4. Group mode durability fence & file-mode selection-order / deferred-legacy advancement:
+    #    maintain_working_store awaits syncer.durable(), uses deferred durability (zero core inline fsyncs),
+    #    does not advance past unfinished legacy deletion or deadline-cut candidates, and skips retired streams.
     async def group_fence():
         g_root = tmp_path / 'group-fence'
         prev_s = syncer.start_override('group')
@@ -416,6 +612,7 @@ def test_closed_stream_collection_and_untagged_history_safety(tmp_path, monkeypa
                 page = proj.working_store_candidates(after=None, limit=250)
             finally:
                 proj.close()
+            assert len(page['candidates']) == 1 and len(page['candidate_keys']) == 1
             fenced_calls = []
             orig_durable = ghost.syncer.durable
 
@@ -430,8 +627,66 @@ def test_closed_stream_collection_and_untagged_history_safety(tmp_path, monkeypa
                 return page
 
             monkeypatch.setattr(ghost.projector, 'working_store_candidates', fake_candidates)
+            core_syncs_before = ghost.syncer.core_sync_count
             mres = await ghost.maintain_working_store(limit=250)
             assert mres['events_removed'] > 0 and fenced_calls, 'group maintenance must fence through Syncer.durable'
+            assert ghost.syncer.core_sync_count == core_syncs_before, (
+                f'group maintenance must use deferred durability, not inline core fsync: {ghost.syncer.core_sites}')
+            # After completion, real Projector working_store_candidates omits the already-retired stream.
+            proj2 = projector._Projector(ghost.root, {'events_from': 0})
+            proj2.open()
+            try:
+                page_after = proj2.working_store_candidates(after=None, limit=250)
+                assert page_after['candidates'] == []
+            finally:
+                proj2.close()
+
+            # Deferred legacy deletion (done=False) and mid-page deadline in file mode MUST NOT advance _ws_after past
+            # unprocessed entries!
+            sid_leg1, sid_leg2 = '00000001-' + str(uuid.uuid4())[9:], '00000002-' + str(uuid.uuid4())[9:]
+            for s in (sid_leg1, sid_leg2):
+                ghost.store.put('sessions', s, {'native_uuid': s, 'execution_id': 'cc-' + s,
+                                                'generation': 1, 'state': 'exited', 'owner': 'gone'})
+            _emit_closed_stream(ghost.store, sid_leg1, 1, 'msg-lg1', 6, tagged=True)
+            _emit_closed_stream(ghost.store, sid_leg2, 1, 'msg-lg2', 6, tagged=True)
+            # Create legacy row_sets for sid_leg1 (with >1 child row so a limit=1 slice returns done=False).
+            _run_inline_project(ghost.store, sid_leg1)
+            await ghost.syncer.durable()
+            run_projector(ghost, events_from=0)
+            proj3 = projector._Projector(ghost.root, {'events_from': 0})
+            proj3.open()
+            try:
+                page_leg = proj3.working_store_candidates(after=None, limit=250)
+            finally:
+                proj3.close()
+            assert any(p['sid'] == sid_leg1 for p in page_leg['legacy_ready'])
+            assert any(c['sid'] == sid_leg1 for c in page_leg['candidates'])
+            assert any(c['sid'] == sid_leg2 for c in page_leg['candidates'])
+
+            orig_del_leg = ghost._delete_legacy_set_slice
+            # Force slice 1 of legacy deletion to return done=False (partial slice).
+            monkeypatch.setattr(ghost, '_delete_legacy_set_slice',
+                                lambda s, limit=500: orig_del_leg(s, limit=1))
+
+            async def live_page(*a, **kw):
+                pr = projector._Projector(ghost.root, {'events_from': 0})
+                pr.open()
+                try:
+                    return pr.working_store_candidates(after=kw.get('after'), limit=kw.get('limit', 250))
+                finally:
+                    pr.close()
+
+            monkeypatch.setattr(ghost.projector, 'working_store_candidates', live_page)
+            ghost._ws_after = None
+            await ghost.maintain_working_store(limit=250)
+            # Legacy for sid_leg1 did NOT finish -> _ws_after must stay None (before sid_leg1 legacy & candidate)!
+            assert ghost._ws_after is None
+            assert ghost.store.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid_leg1,)).fetchone() is not None
+            # Restore normal legacy slice limit: next pass finishes sid_leg1 legacy AND retires sid_leg1!
+            monkeypatch.setattr(ghost, '_delete_legacy_set_slice', orig_del_leg)
+            await ghost.maintain_working_store(limit=250)
+            assert ghost.store.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid_leg1,)).fetchone() is None
+            assert (await live_page(after=None, limit=250))['candidates'] == []
         finally:
             await ghost.syncer.stop()
             close_host(ghost)
@@ -468,7 +723,7 @@ def test_activity_endpoint_and_multiblock_rebuild_with_backup(tmp_path):
                 facade._observe_activity(idx, ev, fields, text)
             if not page['has_more']:
                 break
-            cursor = page['next_cursor']
+            cursor = page['cursor']
         return idx.activity, idx.permission_requests
 
     root = tmp_path / 'activity'
@@ -735,6 +990,196 @@ def test_parts_legacy_retirement_and_link_packet_bounds(tmp_path, monkeypatch):
         assert res2['done'] is True and res2['deleted'] == 0 and res2['rewritten'] == 0
     finally:
         st2.db.close()
+
+    # 1b. Outcome 1: > 250 active/interrupted parts + later origin + mixed entry past index 250 in BOTH
+    #     file mode (_Projector._collect_file_parts) and inline mode (Host.maintain_working_store).
+    #     Proves persisted within-origin after cursor, exact active entries/counts, zero starvation, and zero spin.
+    for pmode in ('file', 'inline'):
+        pm_root = tmp_path / f'parts-gt250-{pmode}'
+        pm_h = host_in(pm_root, pmode)
+        try:
+            sid_p1, sid_p2 = '00000001-' + str(uuid.uuid4())[9:], '00000002-' + str(uuid.uuid4())[9:]
+            for s in (sid_p1, sid_p2):
+                pm_h.store.put('sessions', s, {'native_uuid': s, 'execution_id': 'cc-' + s,
+                                               'generation': 1, 'state': 'ready', 'owner': 'host'})
+            # sid_p1: active/interrupted stream with 310 text_delta parts (> 250!) on block 1 + finalized block 0.
+            stdout_p1 = pm_h.store.path(sid_p1, 1, 'stdout')
+            private_dir(stdout_p1.parent)
+            off1 = [0]
+            with stdout_p1.open('ab') as fh1, pm_h.store.batch():
+                c_p1 = _write_frame(pm_h.store, sid_p1, 1, {'type': 'stream_event', 'event': {
+                    'type': 'message_start', 'message': {'id': 'msg-active-310', 'role': 'assistant'}}},
+                    file_handle=fh1, offset_box=off1)
+                _write_frame(pm_h.store, sid_p1, 1, {'type': 'stream_event', 'event': {
+                    'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': ''}}},
+                    file_handle=fh1, offset_box=off1)
+                _write_frame(pm_h.store, sid_p1, 1, {'type': 'stream_event', 'event': {
+                    'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'obs'}}},
+                    file_handle=fh1, offset_box=off1)
+                _write_frame(pm_h.store, sid_p1, 1, {'type': 'assistant', 'uuid': 'u-fin0', 'session_id': sid_p1,
+                    'message': {'id': 'msg-active-310', 'role': 'assistant',
+                                'content': [{'type': 'thinking', 'thinking': 'final'}]}},
+                    file_handle=fh1, offset_box=off1)
+                _write_frame(pm_h.store, sid_p1, 1, {'type': 'stream_event', 'event': {
+                    'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}}},
+                    file_handle=fh1, offset_box=off1)
+                for i in range(310):
+                    _write_frame(pm_h.store, sid_p1, 1, {'type': 'stream_event', 'event': {
+                        'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'text_delta', 'text': f'x{i} '}}},
+                        file_handle=fh1, offset_box=off1)
+                fh1.flush()
+            # sid_p2 (later origin!): finalized stream whose row_parts are all obsolete.
+            c_p2 = _emit_closed_stream(pm_h.store, sid_p2, 1, 'msg-later-obs', 12, tagged=True)['start']
+
+            if pmode == 'file':
+                run_projector(pm_h, events_from=0)
+                # Inject a mixed active+obsolete part entry PAST index 250 on sid_p1, plus ensure sid_p2 has obsolete parts.
+                rdb_p = sqlite3.connect(str(pm_h.root / 'rows.sqlite3'), isolation_level=None)
+                try:
+                    p_rows = rdb_p.execute(
+                        'SELECT part, body FROM row_parts WHERE sid=? AND origin=? ORDER BY part',
+                        (sid_p1, c_p1)).fetchall()
+                    assert len(p_rows) >= 300
+                    late_part, late_body = p_rows[275]
+                    rdb_p.execute('UPDATE row_parts SET body=? WHERE sid=? AND origin=? AND part=?',
+                                  (json.dumps([['thinking', 0, 'late-obsolete'], *json.loads(late_body)]),
+                                   sid_p1, c_p1, late_part))
+                    rdb_p.execute('INSERT OR REPLACE INTO row_parts VALUES (?,?,?,?)',
+                                  (sid_p2, c_p2, 999999, json.dumps([['thinking', 0, 'later-origin-obsolete']])))
+                    before_p1 = SqliteRows.decode(
+                        rdb_p.execute('SELECT body FROM rows WHERE sid=? AND origin=?', (sid_p1, c_p1)).fetchone()[0],
+                        SimpleNamespace(db=rdb_p), sid_p1)
+                finally:
+                    rdb_p.close()
+
+                # Pass 1 with stepping clock that stops right after 1 collect_parts slice (limit=250).
+                after_calls = []
+                orig_cp = SqliteRows.collect_parts
+
+                def spy_cp(self_r, orig, *, after=-1, limit=250):
+                    after_calls.append((self_r.sid, orig, after))
+                    return orig_cp(self_r, orig, after=after, limit=limit)
+
+                monkeypatch.setattr(SqliteRows, 'collect_parts', spy_cp)
+                proj_p = projector._Projector(pm_h.root, {'events_from': 0})
+                proj_p.open()
+                try:
+                    proj_p.parts_dirty = True
+                    t_box = [0.0]
+
+                    def one_slice_now():
+                        # Allow entering _collect_file_parts, then expire after first collect_parts call.
+                        if len(after_calls) >= 1:
+                            t_box[0] = 10.0
+                        return t_box[0]
+
+                    _, more1 = proj_p.run_pass(now=one_slice_now)
+                    assert more1 is True and proj_p.parts_cursor is not None
+                    assert proj_p.parts_cursor[0] == sid_p1 and proj_p.parts_cursor[1] == c_p1
+                    persisted_after = proj_p.parts_cursor[2]
+                    assert type(persisted_after) is int and persisted_after > 0
+                    meta_pc = json.loads(proj_p.db.execute(
+                        "SELECT value FROM main.rows_meta WHERE key='parts_cursor'").fetchone()[0])
+                    assert meta_pc == [sid_p1, c_p1, persisted_after]
+                finally:
+                    proj_p.close()
+
+                # Reopen _Projector: MUST resume from persisted_after, rewrite mixed entry >250, clean sid_p2, and go idle!
+                proj_p2 = projector._Projector(pm_h.root, {'events_from': 0})
+                proj_p2.open()
+                try:
+                    assert proj_p2.parts_cursor == (sid_p1, c_p1, persisted_after)
+                    more_final = True
+                    for _ in range(10):
+                        _, more_final = proj_p2.run_pass()
+                        if not more_final:
+                            break
+                    assert more_final is False, 'Projector must reach idle (more=False), never zero-timeout spin!'
+                    assert proj_p2.parts_cursor is None and proj_p2.parts_dirty is False
+                    # Repeat pass stays idle with zero spin.
+                    _, more_repeat = proj_p2.run_pass()
+                    assert more_repeat is False
+                    assert (sid_p1, c_p1, persisted_after) in after_calls
+                    assert proj_p2.db.execute('SELECT COUNT(*) FROM main.row_parts WHERE sid=?', (sid_p2,)).fetchone()[0] == 0
+                    after_p1 = SqliteRows.decode(
+                        proj_p2.db.execute('SELECT body FROM main.rows WHERE sid=? AND origin=?', (sid_p1, c_p1)).fetchone()[0],
+                        SimpleNamespace(db=proj_p2.db), sid_p1)
+                    assert after_p1 == before_p1 and len(after_p1['text_parts']) == 310
+                finally:
+                    proj_p2.close()
+                monkeypatch.setattr(SqliteRows, 'collect_parts', orig_cp)
+            else:
+                _run_inline_project(pm_h.store, sid_p1)
+                _run_inline_project(pm_h.store, sid_p2)
+                # Inject mixed entry past index 250 on sid_p1, and obsolete entry on sid_p2.
+                p_rows = pm_h.store.db.execute(
+                    'SELECT part, body FROM row_parts WHERE sid=? AND origin=? ORDER BY part',
+                    (sid_p1, c_p1)).fetchall()
+                assert len(p_rows) >= 300
+                late_part, late_body = p_rows[275]
+                with pm_h.store.batch():
+                    pm_h.store.db.execute('UPDATE row_parts SET body=? WHERE sid=? AND origin=? AND part=?',
+                                          (json.dumps([['thinking', 0, 'late-obsolete'], *json.loads(late_body)]),
+                                           sid_p1, c_p1, late_part))
+                    pm_h.store.db.execute('INSERT OR REPLACE INTO row_parts VALUES (?,?,?,?)',
+                                          (sid_p2, c_p2, 999999, json.dumps([['thinking', 0, 'later-origin-obsolete']])))
+                before_p1 = SqliteRows.decode(
+                    pm_h.store.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?', (sid_p1, c_p1)).fetchone()[0],
+                    pm_h.store, sid_p1)
+                # Drain stream retirement on sid_p2 first so parts pass isolates inline row_parts persistence cleanly.
+                _drain_inline_maintenance(pm_h, sid_p2)
+                with pm_h.store.batch():
+                    pm_h.store.db.execute('INSERT OR REPLACE INTO row_parts VALUES (?,?,?,?)',
+                                          (sid_p2, c_p2, 999999, json.dumps([['thinking', 0, 'later-origin-obsolete']])))
+                    pm_h.store.db.execute('UPDATE row_parts SET body=? WHERE sid=? AND origin=? AND part=?',
+                                          (json.dumps([['thinking', 0, 'late-obsolete'], *json.loads(late_body)]),
+                                           sid_p1, c_p1, late_part))
+                pm_h._ws_parts_cursor = None
+                pm_h._ws_parts_persisted = None
+
+                after_calls = []
+                orig_cp = SqliteRows.collect_parts
+
+                def spy_cp_in(self_r, orig, *, after=-1, limit=250):
+                    after_calls.append((self_r.sid, orig, after))
+                    return orig_cp(self_r, orig, after=after, limit=limit)
+
+                monkeypatch.setattr(SqliteRows, 'collect_parts', spy_cp_in)
+                # Expire deadline right after 1 inline collect_parts slice (limit=250).
+                monkeypatch.setattr(pm_h, 'monotonic', lambda: 10.0 if len(after_calls) >= 1 else 0.0)
+                asyncio.run(pm_h.maintain_working_store(limit=250))
+                assert pm_h._ws_parts_cursor is not None
+                persisted_in_after = pm_h._ws_parts_cursor[2]
+                assert type(persisted_in_after) is int and persisted_in_after > 0
+                assert pm_h.store._global_working_store().get('parts_cursor') == [sid_p1, c_p1, persisted_in_after]
+                assert pm_h.store._working_store_row(sid_p1)['continuations']['parts'] == {
+                    'origin': c_p1, 'after': persisted_in_after}
+                close_host(pm_h)
+                pm_h = None
+
+                # Reopen fresh inline Host: MUST resume from persisted_in_after, rewrite mixed >250, clean sid_p2!
+                pm_h2 = host_in(pm_root, 'inline')
+                try:
+                    m_res = asyncio.run(pm_h2.maintain_working_store(limit=250))
+                    assert m_res['status'] == 'ok' and m_res['parts_rewritten'] >= 1 and m_res['parts_removed'] >= 1
+                    assert (sid_p1, c_p1, persisted_in_after) in after_calls
+                    assert pm_h2._ws_parts_cursor is None
+                    assert pm_h2.store._global_working_store().get('parts_cursor') is None
+                    assert pm_h2.store._working_store_row(sid_p1)['continuations']['parts'] is None
+                    assert pm_h2.store.db.execute('SELECT COUNT(*) FROM row_parts WHERE sid=?', (sid_p2,)).fetchone()[0] == 0
+                    # Repeated pass is clean no-op preserving exact active entries & counts!
+                    m_rep = asyncio.run(pm_h2.maintain_working_store(limit=250))
+                    assert m_rep['status'] == 'ok' and m_rep['parts_removed'] == 0 and m_rep['parts_rewritten'] == 0
+                    after_p1 = SqliteRows.decode(
+                        pm_h2.store.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?', (sid_p1, c_p1)).fetchone()[0],
+                        pm_h2.store, sid_p1)
+                    assert after_p1 == before_p1 and len(after_p1['text_parts']) == 310
+                finally:
+                    monkeypatch.setattr(SqliteRows, 'collect_parts', orig_cp)
+                    close_host(pm_h2)
+        finally:
+            if pm_h is not None:
+                close_host(pm_h)
 
     # 2. Complete idle legacy-only sid seeding via revised _Projector.legacy_debt + legacy_debt_version reset,
     #    commit hold, interrupted legacy deletion (half-set never served), rows-file loss, and inline return.
@@ -1098,33 +1543,108 @@ def test_cursors_local_revisions_completeness_and_raw_errors(tmp_path, monkeypat
         assert replay_complete({'gap': True, 'retention': {'schema': 99, 'complete': {'rows': True}}}, 'rows') is False
         assert replay_complete({'gap': True}, 'rows') is False
 
-        # 3. Held Reader _Wake subscribe wakes ONLY on own-sid revision advance or own events,
-        #    never spuriously on other sids' allocation heads!
+        # 3. Held Reader subscribe wakes ONLY on own-sid revision/forget advance (never on other sids' allocation
+        #    heads) AND the actual re-ask after _Wake replies immediately (even at tail cursor with gap=False)
+        #    instead of re-holding with a new baseline!
         reads = reader._Reads(host.root, {})
         try:
             after_b = st.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid_b,)).fetchone()[0]
             rev_b0 = st.source_revision(sid_b)
-            kind_sub, hold_b = reader._subscribe(reads, {'method': 'subscribe', 'params': {
-                'execution_id': 'cc-' + sid_b, 'cursor': f'{st.identity}:{after_b}'}})
+            sub_pkt_b = {'method': 'subscribe', 'params': {
+                'execution_id': 'cc-' + sid_b, 'cursor': f'{st.identity}:{after_b}'}}
+            sub_text_b = json.dumps({'packet': sub_pkt_b}).encode('utf-8')
+            kind_sub, hold_b = reader._Job(reader._Request(sub_text_b, None, False)).run(reads)
             assert kind_sub == 'hold' and hold_b == ('subscribe', sid_b, after_b, rev_b0)
+            # Exercise real _Reader._hold -> _Wake.run -> _Reader._woke -> _Job.run (+ _Request subscribe_rev)!
+            async def run_hold_wake_reask(pkt_bytes, hold_val, *, expect_reply, after_mutation):
+                import collections
+                s_a, s_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                s_a.setblocking(False)
+                front = object.__new__(reader._Reader)
+                front.loop = asyncio.get_running_loop()
+                front.closing = False
+                front.held = {}
+                front.counts = collections.Counter()
+                front.status_dirty = False
+                front.watching = True  # avoid spawning background watcher callback
+                front.data_version = None
+                front.pending = 0
+                front.query_jobs = collections.deque()
+                front.bulk_jobs = collections.deque()
+                front.workers = {}
+                try:
+                    conn = reader._Conn(s_a, pkt_bytes, 'subscribe')
+                    front._hold(conn, hold_val)
+                    assert conn.subscribe_rev == hold_val[3]
+                    after_mutation()
+                    op_w, woke_keys = reader._Wake([(conn.key, conn.hold)]).run(reads)
+                    assert op_w == 'woke'
+                    if not expect_reply:
+                        assert woke_keys == []
+                        re_k, _ = reader._Job(reader._Request(pkt_bytes, None, False, conn.subscribe_rev)).run(reads)
+                        assert re_k == 'hold'
+                        return None
+                    assert woke_keys == [conn.key]
+                    front._woke(woke_keys)
+                    assert len(front.query_jobs) == 1
+                    woken_job = front.query_jobs.popleft()
+                    # Exercise both direct _Job(conn).run(reads) and serialized _Request(..., subscribe_rev) path!
+                    re_k1, re_raw1 = woken_job.run(reads)
+                    re_k2, re_raw2 = reader._Job(
+                        reader._Request(pkt_bytes, None, False, woken_job.conn.subscribe_rev)).run(reads)
+                    assert re_k1 == 'reply' and re_k2 == 'reply'
+                    return json.loads(re_raw1[8:].decode('utf-8')), json.loads(re_raw2[8:].decode('utf-8'))
+                finally:
+                    front._unhold(conn)
+                    s_a.close()
+                    s_b.close()
 
-            # Advance global allocation head via sid_a (new event + sid_a revision bump): sid_b MUST NOT wake!
-            st.event(sid_a, 1, 'fixture', {'unrelated': True})
-            op1, woke1 = reader._Wake([('sub-b', hold_b)]).run(reads)
-            assert op1 == 'woke' and woke1 == []
+            # Advance global allocation head via sid_a (new event): sid_b MUST NOT wake and still holds!
+            asyncio.run(run_hold_wake_reask(
+                sub_text_b, hold_b, expect_reply=False,
+                after_mutation=lambda: st.event(sid_a, 1, 'fixture', {'unrelated': True})))
 
-            # Now retire sid_b (NO new retained events for sid_b, only sid_b's own source_revision advances!):
-            # held Reader subscribe on sid_b MUST wake!
+            # Retire sid_b (NO new retained events for sid_b, tail cursor > retired_through so gap=False!):
+            # held Reader subscribe on sid_b MUST wake AND the actual re-ask MUST reply (not re-hold!).
             plan_b = retirement_plan(
                 json.loads(st.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?',
                                          (sid_b, cur_b['start'])).fetchone()[0]),
                 SqliteRows(st, sid_b).state(),
                 {'store': st.identity, 'store_epoch': '0', 'sid': sid_b})
-            st.retire_stream_batch(plan_b, limit=250)
+            re_env_rev, re_env_rev2 = asyncio.run(run_hold_wake_reask(
+                sub_text_b, hold_b, expect_reply=True,
+                after_mutation=lambda: st.retire_stream_batch(plan_b, limit=250)))
             newest_b2 = st.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid_b,)).fetchone()[0]
             assert newest_b2 <= after_b and st.source_revision(sid_b) > rev_b0
-            op2, woke2 = reader._Wake([('sub-b', hold_b)]).run(reads)
-            assert op2 == 'woke' and woke2 == ['sub-b']
+            for env_r in (re_env_rev, re_env_rev2):
+                assert env_r['ok'] is True
+                assert env_r['result']['events'] == []
+                assert env_r['result']['gap'] is False
+                assert env_r['result']['retention']['revision'] > rev_b0
+
+            # Park a second subscriber at sid_b's tail cursor after compaction, then run whole forget on sid_b:
+            # _Wake wakes it AND the actual re-ask replies with conversation_forgotten + gap=True + replay_complete=False!
+            kind_sub2, hold_b2 = reader._Job(reader._Request(sub_text_b, None, False)).run(reads)
+            assert kind_sub2 == 'hold'
+
+            def forget_sid_b():
+                rec_b = st.get('sessions', sid_b)
+                rec_b['archived'] = {'at': 1800009998.0, 'key': 'claude:cc-' + sid_b, 'by': 'forget'}
+                with st.batch():
+                    st.record_forget_tombstone(sid_b, rec_b)
+                    st.put('sessions', sid_b, rec_b)
+                for tbl in FORGET_TABLES:
+                    st.forget_batch(tbl, sid_b)
+
+            re_env_f, re_env_f2 = asyncio.run(run_hold_wake_reask(
+                sub_text_b, hold_b2, expect_reply=True, after_mutation=forget_sid_b))
+            for env_f in (re_env_f, re_env_f2):
+                assert env_f['ok'] is True
+                f_res_b = env_f['result']
+                assert f_res_b['gap'] is True
+                assert f_res_b['retention']['reason'] == 'conversation_forgotten'
+                for dom in ('rows', 'activity', 'inputs', 'incidents', 'raw_events'):
+                    assert replay_complete(f_res_b, dom) is False
         finally:
             reads.db.close()
 
@@ -1199,9 +1719,32 @@ def test_cursors_local_revisions_completeness_and_raw_errors(tmp_path, monkeypat
             st.forget_batch(tbl, sid_a)
         assert st.db.execute('SELECT 1 FROM working_store WHERE sid=?', (sid_a,)).fetchone() is None
         f_page = st.replay(cursor=None, sid=sid_a, limit=10)
+        assert f_page['gap'] is True
         assert f_page['retention']['reason'] == 'conversation_forgotten'
         assert all(v is False for v in f_page['retention']['complete'].values())
-        assert replay_complete(f_page, 'rows') is False and replay_complete(f_page, 'inputs') is False
+        for dom in ('rows', 'activity', 'inputs', 'incidents'):
+            assert replay_complete(f_page, dom) is False
+        # Tail cursor on forgotten session must ALSO fail replay_complete (gap=True, not masked by seq >= through!).
+        tail_through = f_page['retention']['through']
+        f_tail = st.replay(cursor=f'{st.identity}:{tail_through}', sid=sid_a, limit=10)
+        assert f_tail['gap'] is True
+        for dom in ('rows', 'activity', 'inputs', 'incidents'):
+            assert replay_complete(f_tail, dom) is False
+
+        # Pre-upgrade forgotten tombstone (no working_store metadata -> through=0) MUST NOT pass replay_complete!
+        sid_pre = str(uuid.uuid4())
+        st.put('sessions', sid_pre, {
+            'native_uuid': sid_pre, 'execution_id': 'cc-' + sid_pre, 'generation': 1,
+            'state': 'exited', 'owner': 'gone',
+            'archived': {'at': 1790000000.0, 'key': 'claude:cc-' + sid_pre, 'by': 'forget'},
+        })
+        for cur_arg in (None, f'{st.identity}:{st.event_head()}'):
+            pre_page = st.replay(cursor=cur_arg, sid=sid_pre, limit=10)
+            assert pre_page['gap'] is True
+            assert pre_page['retention']['through'] == 0
+            assert pre_page['retention']['reason'] == 'conversation_forgotten'
+            for dom in ('rows', 'activity', 'inputs', 'incidents', 'raw_events'):
+                assert replay_complete(pre_page, dom) is False
     finally:
         close_host(host)
 

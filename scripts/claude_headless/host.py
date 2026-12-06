@@ -29,7 +29,9 @@ from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
                      SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, coded, error_object, failure_envelope)
-from .store import FORGET_TABLES, JUNK_TABLES, LEGACY_CHILD_TABLES, Store, private_dir, private_file
+from .store import (FORGET_TABLES, JUNK_TABLES, LEGACY_CHILD_TABLES, Store,
+                    _compact_stream_retired, _parse_parts_cursor, _stream_limited, _stream_retired,
+                    private_dir, private_file)
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
 from .supervision import (Supervisor, activity_event, clear_stale_native_markers, quota_halt_active, usage_lockout,
@@ -2671,6 +2673,8 @@ class Host:
         self.rows_backfill_status = 'idle'
         self._ws_after = None
         self._ws_parts_cursor = None
+        self._ws_parts_cursor_loaded = False
+        self._ws_parts_persisted = None
         self._ws_running = False
         # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
         self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
@@ -3049,7 +3053,7 @@ class Host:
             return True, 0
         removed = 0
         done = False
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             try:
                 state = json.loads(row[0])
             except ValueError:
@@ -3091,7 +3095,8 @@ class Host:
         after_key = tuple(after) if after is not None else None
         identity = self.store.identity
         store_epoch = self.store._store_epoch()
-        candidates, last_key, has_more = [], list(after_key) if after_key else None, False
+        candidates, candidate_keys, last_key, has_more = [], [], list(after_key) if after_key else None, False
+        stream_floors = {}
         start_sid = after_key[0] if after_key else ''
         for sid, sbody in self.store.db.execute(
                 "SELECT sid, body FROM row_sets WHERE sid!='' AND sid>=? ORDER BY sid", (start_sid,)).fetchall():
@@ -3107,6 +3112,25 @@ class Host:
             state.setdefault('source_complete', SqliteRows.source_complete_for(self.store.db, sid, state))
             if state['source_complete'] is not True:
                 continue
+            ws = self.store._working_store_row(sid)
+            full_sid_scan = (after_key is None or sid > after_key[0])
+            min_pending = None
+            if full_sid_scan:
+                for scopes in (state.get('generations') or {}).values():
+                    if isinstance(scopes, dict):
+                        for sinfo in scopes.values():
+                            open_orig = sinfo.get('open_origin') if isinstance(sinfo, dict) else None
+                            if isinstance(open_orig, str) and ':' in open_orig:
+                                tail = open_orig.rsplit(':', 1)[1]
+                                if tail.isdigit():
+                                    oseq = int(tail)
+                                    min_pending = oseq if min_pending is None else min(min_pending, oseq)
+                for lim_orig in (ws.get('limitations') or {}):
+                    if isinstance(lim_orig, str) and ':' in lim_orig:
+                        tail = lim_orig.rsplit(':', 1)[1]
+                        if tail.isdigit():
+                            lseq = int(tail)
+                            min_pending = lseq if min_pending is None else min(min_pending, lseq)
             if after_key is not None and sid == after_key[0]:
                 rows_q = self.store.db.execute(
                     "SELECT changed, ordinal, origin, body FROM rows "
@@ -3119,6 +3143,10 @@ class Host:
                     "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin",
                     (sid,)).fetchall()
             for changed, ordinal, origin, rbody in rows_q:
+                origin_tail = str(origin).rsplit(':', 1)[-1] if ':' in str(origin) else ''
+                origin_seq = int(origin_tail) if origin_tail.isdigit() else None
+                if origin_seq is not None and _stream_retired(ws, origin_seq):
+                    continue
                 try:
                     raw_row = json.loads(rbody)
                 except ValueError:
@@ -3127,7 +3155,10 @@ class Host:
                                        {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
                 if plan is None:
                     continue
-                origin_seq = int(origin.rsplit(':', 1)[1])
+                if origin_seq is None:
+                    origin_seq = int(str(origin).rsplit(':', 1)[1])
+                if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
+                    continue
                 has_diag = False
                 for (dbody,) in self.store.db.execute(
                         'SELECT body FROM row_diagnostics WHERE sid=? AND scope=?', (sid, plan['scope'])):
@@ -3141,18 +3172,30 @@ class Host:
                         break
                 if has_diag:
                     continue
+                if full_sid_scan:
+                    min_pending = origin_seq if min_pending is None else min(min_pending, origin_seq)
                 if len(candidates) >= limit:
                     has_more = True
-                    return candidates, last_key, has_more
+                    return candidates, candidate_keys, last_key, has_more, stream_floors
                 candidates.append(plan)
+                candidate_keys.append([int(changed), int(ordinal)])
                 last_key = [sid, int(changed), int(ordinal), str(origin)]
-        return candidates, (last_key if has_more else None), has_more
+            if full_sid_scan:
+                st_cont = (ws.get('continuations') or {}).get('stream')
+                if isinstance(st_cont, dict):
+                    r_origins = [x for x in (st_cont.get('origins') or ()) if type(x) is int]
+                    r_through = int(st_cont.get('through', 0) or 0)
+                    if len(r_origins) >= 32:
+                        compactable = [x for x in r_origins if min_pending is None or x < min_pending]
+                        if compactable and max(compactable) > r_through:
+                            stream_floors[sid] = max(compactable)
+        return candidates, candidate_keys, (last_key if has_more else None), has_more, stream_floors
 
     # @beacon[
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the existing event loop (250-event/20 ms slice budget, yielding to live I/O): fetches committed candidates/legacy proofs from Projector link in file mode or own backend inline, deletes superseded legacy tables (row_sets last) before retiring closed-stream content deltas via Store.retire_stream_batch, collects inline obsolete row_parts, honors forget precedence and executes bounded incremental page reclamation.,
+    #   comment=Bounded core working-store maintenance on the existing event loop (250-event/20 ms slice budget, deferred durability under group sync, yielding to live I/O): fetches unretired candidates/legacy proofs from Projector link in file mode or own backend inline, processes items in exact selection order without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -3162,6 +3205,36 @@ class Host:
         deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
         summary = {'events_removed': 0, 'legacy_deleted': 0, 'parts_removed': 0, 'parts_rewritten': 0,
                    'reclaimed_pages': 0, 'errors': []}
+
+        def apply_stream_floors(floors):
+            if not floors:
+                return
+            with self.store.batch(defer_sync=True):
+                for fsid, floor in floors.items():
+                    if self._forget_active_for(fsid):
+                        continue
+                    ws = self.store._working_store_row(fsid)
+                    if _compact_stream_retired(ws, floor):
+                        self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                              (fsid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+
+        def run_inline_parts_slice(p_sid, p_origin, after_part):
+            with self.store.batch(defer_sync=True):
+                pres = SqliteRows(self.store, p_sid).collect_parts(p_origin, after=after_part, limit=limit)
+                if pres['deleted'] or pres['rewritten']:
+                    ws = self.store._working_store_row(p_sid)
+                    c = ws.setdefault('counters', {})
+                    c['parts_removed'] = int(c.get('parts_removed', 0)) + pres['deleted']
+                    c['parts_rewritten'] = int(c.get('parts_rewritten', 0)) + pres['rewritten']
+                    self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                          (p_sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+                    g = self.store._global_working_store()
+                    gc_ = g.setdefault('counters', {})
+                    gc_['parts_removed'] = int(gc_.get('parts_removed', 0)) + pres['deleted']
+                    gc_['parts_rewritten'] = int(gc_.get('parts_rewritten', 0)) + pres['rewritten']
+                    self.store._save_global_working_store(g)
+            return pres
+
         try:
             if self.projector is not None:
                 if self.projector.state != 'serving':
@@ -3169,94 +3242,201 @@ class Host:
                 page = await self.projector.working_store_candidates(after=self._ws_after, limit=limit)
                 if page.get('errors'):
                     summary['errors'].extend(page['errors'])
-                    with self.store.batch():
+                    with self.store.batch(defer_sync=True):
                         g = self.store._global_working_store()
                         lims = g.setdefault('limitations', {})
                         for err in page['errors']:
                             lims[err.get('code', 'link_error')] = err
                         self.store._save_global_working_store(g)
+                apply_stream_floors(page.get('stream_floors'))
+                legacy_items = list(page.get('legacy_ready') or ())
+                cand_items = list(page.get('candidates') or ())
+                cand_keys = page.get('candidate_keys')
+                have_keys = isinstance(cand_keys, list) and len(cand_keys) == len(cand_items)
+                work_items = []
+                if have_keys:
+                    for proof in legacy_items:
+                        psid = str(proof.get('sid') or '')
+                        work_items.append(('legacy', [psid, -1, -1, ''], proof))
+                    for cand, ck in zip(cand_items, cand_keys):
+                        work_items.append(('candidate', [str(cand.get('sid') or ''), int(ck[0]), int(ck[1]),
+                                                         str(cand.get('origin') or '')], cand))
+                    work_items.sort(key=lambda item: (item[1][0], item[1][1], item[1][2], item[1][3]))
+                else:
+                    for proof in legacy_items:
+                        work_items.append(('legacy', None, proof))
+                    for cand in cand_items:
+                        work_items.append(('candidate', None, cand))
                 fenced = False
-                for proof in page.get('legacy_ready') or ():
+                advance_to = self._ws_after
+                blocked = False
+                for kind, item_key, payload in work_items:
                     if self.stopping or self.monotonic() >= deadline:
+                        blocked = True
                         break
-                    sid = proof.get('sid')
+                    sid = payload.get('sid')
                     if not sid or self._forget_active_for(sid):
+                        if not blocked and item_key is not None:
+                            advance_to = item_key
                         continue
-                    if not fenced and self.syncer is not None:
-                        await self.syncer.durable()
-                        fenced = True
-                    done, _ = self._delete_legacy_set_slice(sid, limit=500)
-                    if done:
-                        summary['legacy_deleted'] += 1
-                    await asyncio.sleep(0)
-                for cand in page.get('candidates') or ():
-                    if self.stopping or self.monotonic() >= deadline:
-                        break
-                    sid = cand.get('sid')
-                    if not sid or self._forget_active_for(sid):
+                    if kind == 'legacy':
+                        if not fenced and self.syncer is not None:
+                            await self.syncer.durable()
+                            fenced = True
+                        with self.store.deferred():
+                            done, _ = self._delete_legacy_set_slice(sid, limit=500)
+                        if done:
+                            summary['legacy_deleted'] += 1
+                            if not blocked and item_key is not None:
+                                advance_to = item_key
+                        else:
+                            blocked = True
+                        await asyncio.sleep(0)
                         continue
                     if self.store.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is not None:
-                        continue  # Wait until sid's obsolete legacy copy is deleted.
+                        blocked = True  # Wait until sid's obsolete legacy copy is deleted.
+                        continue
                     if not fenced and self.syncer is not None:
                         await self.syncer.durable()
                         fenced = True
-                    res = self.store.retire_stream_batch(
-                        cand, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
-                    summary['events_removed'] += res.get('events_removed', 0)
-                    if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
-                        self.changed.set()
+                    st_res = 'in_progress'
+                    while not self.stopping and self.monotonic() < deadline:
+                        with self.store.deferred():
+                            res = self.store.retire_stream_batch(
+                                payload, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
+                        summary['events_removed'] += res.get('events_removed', 0)
+                        if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
+                            self.changed.set()
+                        st_res = res.get('status')
+                        if st_res == 'in_progress':
+                            await asyncio.sleep(0)
+                            continue
+                        break
+                    if st_res in ('complete', 'unavailable', 'skipped'):
+                        if not blocked and item_key is not None:
+                            advance_to = item_key
+                    else:
+                        blocked = True
+                        if st_res == 'in_progress':
+                            break
                     await asyncio.sleep(0)
-                self._ws_after = page.get('next') if page.get('has_more') else None
+                if not blocked:
+                    self._ws_after = page.get('next') if page.get('has_more') else None
+                else:
+                    self._ws_after = advance_to
             else:
-                candidates, next_key, _ = self._inline_working_store_candidates(after=self._ws_after, limit=limit)
-                for cand in candidates:
+                candidates, cand_keys, next_key, has_more, stream_floors = self._inline_working_store_candidates(
+                    after=self._ws_after, limit=limit)
+                apply_stream_floors(stream_floors)
+                advance_to = self._ws_after
+                blocked = False
+                for cand, ck in zip(candidates, cand_keys):
+                    item_key = [str(cand['sid']), int(ck[0]), int(ck[1]), str(cand['origin'])]
                     if self.stopping or self.monotonic() >= deadline:
+                        blocked = True
                         break
                     if self._forget_active_for(cand['sid']):
+                        if not blocked:
+                            advance_to = item_key
                         continue
-                    res = self.store.retire_stream_batch(
-                        cand, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
-                    summary['events_removed'] += res.get('events_removed', 0)
-                    if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
-                        self.changed.set()
+                    st_res = 'in_progress'
+                    while not self.stopping and self.monotonic() < deadline:
+                        with self.store.deferred():
+                            res = self.store.retire_stream_batch(
+                                cand, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
+                        summary['events_removed'] += res.get('events_removed', 0)
+                        if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
+                            self.changed.set()
+                        st_res = res.get('status')
+                        if st_res == 'in_progress':
+                            await asyncio.sleep(0)
+                            continue
+                        break
+                    if st_res in ('complete', 'unavailable', 'skipped'):
+                        if not blocked:
+                            advance_to = item_key
+                    else:
+                        blocked = True
+                        if st_res == 'in_progress':
+                            break
                     await asyncio.sleep(0)
-                self._ws_after = next_key
-                # Bounded inline row_parts collection.
-                pcur = self._ws_parts_cursor or ('', '')
-                found_parts = self.store.db.execute(
-                    "SELECT DISTINCT sid, origin FROM row_parts WHERE sid!='' AND (sid, origin) > (?, ?) "
-                    'ORDER BY sid, origin LIMIT 16', pcur).fetchall()
-                if not found_parts:
-                    self._ws_parts_cursor = None
+                if not blocked:
+                    self._ws_after = next_key if has_more else None
                 else:
+                    self._ws_after = advance_to
+                # Bounded inline row_parts collection with persisted within-origin after cursor.
+                if not self._ws_parts_cursor_loaded:
+                    loaded_pc = _parse_parts_cursor(self.store._global_working_store().get('parts_cursor'))
+                    self._ws_parts_cursor = loaded_pc
+                    self._ws_parts_persisted = loaded_pc
+                    self._ws_parts_cursor_loaded = True
+                prev_mid_sid = (self._ws_parts_cursor[0]
+                                if self._ws_parts_cursor is not None and self._ws_parts_cursor[2] is not None
+                                else None)
+                while not self.stopping and self.monotonic() < deadline:
+                    if self._ws_parts_cursor is not None and self._ws_parts_cursor[2] is not None:
+                        p_sid, p_origin, part_after = self._ws_parts_cursor
+                        if not p_sid or self._forget_active_for(p_sid):
+                            self._ws_parts_cursor = (p_sid, p_origin, None)
+                            continue
+                        pres = run_inline_parts_slice(p_sid, p_origin, part_after)
+                        summary['parts_removed'] += pres['deleted']
+                        summary['parts_rewritten'] += pres['rewritten']
+                        if pres['done']:
+                            self._ws_parts_cursor = (p_sid, p_origin, None)
+                        else:
+                            self._ws_parts_cursor = (p_sid, p_origin, int(pres['next']))
+                        await asyncio.sleep(0)
+                        continue
+                    sid_c, orig_c = ((self._ws_parts_cursor[0], self._ws_parts_cursor[1])
+                                     if self._ws_parts_cursor is not None else ('', ''))
+                    found_parts = self.store.db.execute(
+                        "SELECT DISTINCT sid, origin FROM row_parts WHERE sid!='' AND (sid, origin) > (?, ?) "
+                        'ORDER BY sid, origin LIMIT 16', (sid_c, orig_c)).fetchall()
+                    if not found_parts:
+                        self._ws_parts_cursor = None
+                        break
                     for p_sid, p_origin in found_parts:
                         if self.stopping or self.monotonic() >= deadline:
                             break
-                        if p_sid and not self._forget_active_for(p_sid):
-                            with self.store.batch():
-                                pres = SqliteRows(self.store, p_sid).collect_parts(p_origin, limit=limit)
-                            summary['parts_removed'] += pres['deleted']
-                            summary['parts_rewritten'] += pres['rewritten']
-                            if pres['deleted'] or pres['rewritten']:
-                                with self.store.batch():
-                                    ws = self.store._working_store_row(p_sid)
-                                    c = ws.setdefault('counters', {})
-                                    c['parts_removed'] = int(c.get('parts_removed', 0)) + pres['deleted']
-                                    c['parts_rewritten'] = int(c.get('parts_rewritten', 0)) + pres['rewritten']
-                                    self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
-                                                          (p_sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
-                                    g = self.store._global_working_store()
-                                    gc_ = g.setdefault('counters', {})
-                                    gc_['parts_removed'] = int(gc_.get('parts_removed', 0)) + pres['deleted']
-                                    gc_['parts_rewritten'] = int(gc_.get('parts_rewritten', 0)) + pres['rewritten']
-                                    self.store._save_global_working_store(g)
-                            if not pres['done']:
-                                break
-                        self._ws_parts_cursor = (p_sid, p_origin)
-                        await asyncio.sleep(0)
+                        if not p_sid or self._forget_active_for(p_sid):
+                            self._ws_parts_cursor = (p_sid, p_origin, None)
+                            continue
+                        pres = run_inline_parts_slice(p_sid, p_origin, -1)
+                        summary['parts_removed'] += pres['deleted']
+                        summary['parts_rewritten'] += pres['rewritten']
+                        if pres['done']:
+                            self._ws_parts_cursor = (p_sid, p_origin, None)
+                            await asyncio.sleep(0)
+                        else:
+                            self._ws_parts_cursor = (p_sid, p_origin, int(pres['next']))
+                            await asyncio.sleep(0)
+                            break
+                if self._ws_parts_cursor != self._ws_parts_persisted:
+                    with self.store.batch(defer_sync=True):
+                        g = self.store._global_working_store()
+                        g['parts_cursor'] = list(self._ws_parts_cursor) if self._ws_parts_cursor is not None else None
+                        self.store._save_global_working_store(g)
+                        cur_mid_sid = (self._ws_parts_cursor[0]
+                                       if self._ws_parts_cursor is not None and self._ws_parts_cursor[2] is not None
+                                       else None)
+                        if prev_mid_sid and prev_mid_sid != cur_mid_sid and not self._forget_active_for(prev_mid_sid):
+                            ws_prev = self.store._working_store_row(prev_mid_sid)
+                            if (ws_prev.get('continuations') or {}).get('parts') is not None:
+                                ws_prev.setdefault('continuations', {})['parts'] = None
+                                self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                                      (prev_mid_sid, json.dumps(ws_prev, ensure_ascii=False, separators=(',', ':'))))
+                        if cur_mid_sid and not self._forget_active_for(cur_mid_sid):
+                            ws_cur = self.store._working_store_row(cur_mid_sid)
+                            ws_cur.setdefault('continuations', {})['parts'] = {
+                                'origin': self._ws_parts_cursor[1], 'after': self._ws_parts_cursor[2]}
+                            self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                                  (cur_mid_sid, json.dumps(ws_cur, ensure_ascii=False, separators=(',', ':'))))
+                    self._ws_parts_persisted = self._ws_parts_cursor
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
                 if self.store.db.execute('PRAGMA freelist_count').fetchone()[0] > 0:
-                    rec = self.store.reclaim_pages(64)
+                    with self.store.deferred():
+                        rec = self.store.reclaim_pages(64)
                     summary['reclaimed_pages'] = rec.get('reclaimed_pages', 0)
             return {**summary, 'status': 'ok'}
         except Exception as error:
