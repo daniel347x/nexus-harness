@@ -153,31 +153,84 @@ def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, *
 
 
 # @beacon[
+#   id=engine-seats@retry_arrivals,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Retry inbox arrivals whose initial idle-only send hit a busy holder (arrival_retry on state=='new' items): sends through the Door to the role's holder NOW at RETRY_AFTER (30 s) intervals under role:arrive:N@holder.session, clears arrival_retry once delivered/pending/uncertain, and skips items already disposed of.,
+# ]
+def retry_arrivals(seats, role: str, *, now: float) -> str | None:
+    """Retry any ``new`` queue item queued behind a busy-holder refusal, targeting the role's current holder."""
+    holder = seats.holder(role)
+    if holder is None:
+        return None
+    from . import queue
+    doc = queue.read(seats.store, role)
+    due_items = [
+        item for item in sorted((doc.get("items") or {}).values(), key=lambda i: int(i.get("n") or 0))
+        if item.get("state") == "new" and isinstance(item.get("arrival_retry"), dict)
+        and now >= float(item["arrival_retry"].get("retry_at") or 0)
+    ]
+    if not due_items:
+        return None
+    notes: list[str] = []
+    for item in due_items:
+        n = int(item["n"])
+        retry = item["arrival_retry"]
+        body = retry.get("body")
+        label = retry.get("label")
+        if not isinstance(body, str) or not body.strip() or not label:
+            with queue.edit(seats.store, role) as d:
+                cur = (d.get("items") or {}).get(str(n))
+                if cur:
+                    cur.pop("arrival_retry", None)
+            continue
+        key = f"{role}:arrive:{n}@{holder.session}"
+        receipt = seats.door.send(holder.session, body, key=key, label=label, when="idle")
+        with queue.edit(seats.store, role) as d:
+            cur = (d.get("items") or {}).get(str(n))
+            if not cur or cur.get("state") != "new" or not isinstance(cur.get("arrival_retry"), dict):
+                continue
+            if receipt.state == "refused":
+                cur["arrival_retry"]["retry_at"] = now + RETRY_AFTER
+                cur["arrival_retry"]["reason"] = receipt.detail
+                notes.append(f"{role}:arrive 📥{n} for {holder.title} waits: {receipt.detail[:120]}")
+            else:
+                cur.pop("arrival_retry", None)
+                cur["session"] = holder.session
+                if receipt.message_id:
+                    cur["message_id"] = receipt.message_id
+                notes.append(f"{role}:arrive 📥{n} → {holder.title} ({receipt.state})")
+    return "; ".join(notes) or None
+
+
+# @beacon[
 #   id=engine-seats@nudge,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's step for a nudge duty (§12.1, §13.3): while the role's queue holds items still new past after (the inbox's undisposed, 20 minutes), its holder NOW is told which (📥N and since when), once per after that the oldest has waited, so an item a retiring holder never saw reaches its successor; past twice that the batch carries it as not seen by the inbox.,
+#   comment=The keeper's step for a nudge duty (§12.1, §13.3): first retries any new queue item waiting on a busy-holder arrival retry (retry_arrivals, every RETRY_AFTER 30 s), then while the role's queue holds items still new past after (the inbox's undisposed, 20 minutes), its holder NOW is told which (📥N and since when), once per after that the oldest has waited, so an item a retiring holder never saw reaches its successor; past twice that the batch carries it as not seen by the inbox.,
 # ]
 def nudge(seats, role: str, duty_, *, now: float, **_) -> str | None:
     """One pass of a ``nudge`` duty → what it sent, or None."""
     holder = seats.holder(role)
     if holder is None:
         return None
+    retried = retry_arrivals(seats, role, now=now)
     from . import queue
     stale = queue.unseen(queue.read(seats.store, role), older_than=duty_.after, now=now)
     if not stale:
-        return None
+        return retried
     first = stale[0]
     waited = int((now - float(first["at"])) // duty_.after)
     key = f"{role}:{duty_.name}:{first['n']}:{waited}@{holder.session}"
     detail = (duty(seats.store, role, duty_.name) or {}).get("detail") or {}
     if detail.get("sent") == key or now < float(detail.get("retry_at") or 0):
-        return None
+        return retried
     shown = ", ".join(f"📥{i['n']}" for i in stale[:8]) + (f" and {len(stale) - 8} more" if len(stale) > 8 else "")
     text = (f"{len(stale)} item{'' if len(stale) == 1 else 's'} in the {role}'s queue wait{'s' if len(stale) == 1 else ''}"
             f" for your disposition, the oldest since {_hhmm(first['at'])} UTC: {shown}. Give each one its "
             "disposition now.")
-    return _send(seats, role, duty_.name, holder, key, text, now=now, woken=False)
+    nudged = _send(seats, role, duty_.name, holder, key, text, now=now, woken=False)
+    return "; ".join(filter(None, (retried, nudged))) or None
 
 
 def _send(seats, role, name, holder, key, text, *, now, woken: bool, again: int = 0) -> str:

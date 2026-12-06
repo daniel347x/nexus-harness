@@ -1452,8 +1452,12 @@ engine check.
 - `oc.sh standing hand-over ROLE [--carry FILE] [--agent quick-…] [--page P] [--to SESSION]`: ends the tenure and
   opens the next: the first rung on the role's ladder [ap:UM3CSW] outside `hot` and `wall` (else the first `hot`;
   all at `wall`: said, and the first taken; unreadable: the declared fallback, Grok 4.7 high for the inbox, Opus 5.5
-  max for the allocator), a page in the role's Dock from its launch template with the next number filled in, the
-  start, then one stand-down line to the predecessor. `--to` adopts an existing session (a hand-launched holder).
+  max for the allocator; native Neon aliases are gated on the host's advertised `antigravity_send_only_if_idle`
+  capability and remain refused on live roles until the Manager's ladder line), a page in the role's Dock from its
+  launch template with the next number filled in, the start (`oc.sh seat quick --standing-role ROLE`: on Antigravity,
+  `role: worker`, `labels.standing_role`, `labels.result_required: "false"`, and no one-shot Result boundary), then one
+  stand-down line to the predecessor. `--to` adopts an existing session (a hand-launched holder; `agy-…` requires an
+  exact live owned execution checked through `read_session(..., resumable=False)`).
 - `oc.sh standing stop ROLE`: stands the role down (no successor; programs' messages reach the primary).
 - `oc.sh standing health [ROLE] [--json]`: one reading per role (covering · starting · overdue · stopped · unknown):
   the same reading `oc.sh managers` and the App's Standing agents list show. Every role reads `unknown` while the
@@ -1484,9 +1488,12 @@ engine check.
 **The engine's keeper** (`oc.sh engine`, `scripts/engine/keeper.py`, the system unit `oc-engine.service`) runs one
 pass every five seconds: it settles a send whose outcome a crash left unknown, looks at every watched program (the
 Switchboard's step, *The inbox agent*, Watches), wakes each due duty on the role's holder now, sends and collects the
-inbox's batch, re-nudges an item left undisposed, tells the primary when the watch's
+inbox's batch (retrying busy standing-role relays and busy inbox arrivals every 30 s rather than failing or dropping
+them), re-nudges an item left undisposed, tells the primary when the watch's
 coverage changes, and **recovers** a standing seat proved dead: a holder its backend calls gone (OpenCode 404, the host's
-gone or archived with nothing to resume) or whose family is at its wall is handed over (ending `recovered`), at most
+gone or archived with nothing to resume; Antigravity standing holders follow Claude's same-execution resume rule when
+proved gone on an active tenure, stay owned across warm restarts, and hand over cleanly after explicit `stop` + bounded
+`close` + `hand-over`) or whose family is at its wall is handed over (ending `recovered`), at most
 once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
 a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
 decides nothing. Each call a pass makes into the Workflowy daemon gets at most 25 s (`WORKFLOWY_DEADLINE`, its retries

@@ -348,7 +348,7 @@ def main(argv=None) -> int:
     held.add_argument("--json", action="store_true")
     hand = verbs.add_parser("hand-over", help="end the role's tenure and open the next")
     hand.add_argument("role")
-    hand.add_argument("--to", help="adopt this exact session (cc-… or ses_…) instead of starting one")
+    hand.add_argument("--to", help="adopt this exact session (cc-…, agy-… or ses_…) instead of starting one")
     hand.add_argument("--page", help="the new holder's page (default: a new page from the role's template)")
     hand.add_argument("--agent", help="the seat to start (default: the role's ladder)")
     hand.add_argument("--carry", help="a short note for the successor, under 'From your predecessor' (a file, or - "
@@ -410,8 +410,9 @@ def main(argv=None) -> int:
             if args.verb in ("done", "ack"):
                 session = caller_session()
                 if not session:
-                    print(f"oc.sh standing {args.verb}: this shell names no conversation (CC_CONTEXT_EXECUTION_ID or "
-                          "OPENCODE_SESSION_ID): run it from the holder's own session", file=sys.stderr)
+                    print(f"oc.sh standing {args.verb}: this shell names no conversation (CC_CONTEXT_EXECUTION_ID, "
+                          "AGY_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID): run it from the holder's own session",
+                          file=sys.stderr)
                     return 2
                 try:
                     if args.verb == "ack":
@@ -465,6 +466,17 @@ def main(argv=None) -> int:
                 except (OSError, UnicodeError, SystemExit) as error:
                     print(f"oc.sh standing hand-over --carry: {error}", file=sys.stderr)
                     return 2
+            if args.to and str(args.to).startswith("agy-"):
+                import oc_agy
+                exact = oc_agy.exact_id(args.to)
+                if not exact:
+                    raise ValueError(f"{args.to!r} is not an exact Antigravity execution id (agy-<uuid>); "
+                                     "nothing changed")
+                seen = read_session(exact, resumable=False)
+                if seen.alive is not True:
+                    raise ValueError(f"cannot adopt {exact}: {seen.reason} "
+                                     "(an Antigravity session must be live and owned to be adopted); nothing changed")
+                args.to = exact
             done = s.hand_over(args.role, to=args.to, page=args.page, agent=args.agent, carry=carry, title=args.title,
                                expect=current.number if current else 0,
                                ending="adopted" if s.roles.role(args.role).how != "held" else "handover")

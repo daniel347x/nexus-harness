@@ -284,9 +284,9 @@ def test_standing_skips_unlaunchable_rungs_and_uses_the_quick_wrappers_provider(
 def test_standing_skips_native_fresh_only_alias_even_if_a_page_lists_it(standing_agents):
     ladders = {"allocator_agent": {"preferred": ["neon-xhigh", "sol62-high"]}}
     pick = sp.pick_standing("allocator_agent", ladders, {"chatgpt": "cold"}, sp.call_families(),
-                             agents=standing_agents)
+                            agents=standing_agents)
     assert pick.agent == "quick-sol62-high"
-    assert "neon-xhigh (native quick alias has no standing adoption)" in pick.detail
+    assert "neon-xhigh (native quick alias refused on live role until the Manager's ladder line)" in pick.detail
 
 
 @pytest.mark.parametrize("reading,ladder_read,warning", [

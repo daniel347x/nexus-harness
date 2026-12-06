@@ -803,13 +803,15 @@ def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
 
 
 def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | None:
+    if now < float(batch.get("relay_retry_at") or 0):
+        return None   # a standing role relay met a busy holder a moment ago: retry after RETRY_AFTER
     numbers = batch["items"]
     doc = queue.read(seats.store, role)
     items = {n: doc["items"].get(str(n)) or {} for n in numbers}
     lines = batch.get("lines") or []
     hold_all = any(line.get("settle") == "hold" and line.get("item") is None for line in lines)
     via = batch.get("sender") or "Inbox"
-    sent, failed, noted, answered = [], [], [], set()
+    sent, failed, noted, answered, busy_waits = [], [], [], set(), []
     done = dict(batch.get("relays") or {})
     for line in lines:
         if line.get("settle"):
@@ -825,6 +827,9 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
             continue
         entry = _relay_one(seats, batch, line, items.get(n) or {}, key=f"batch:{batch['id']}:{key}", via=via,
                            relay=relay)
+        if entry.get("sent") == "busy":
+            busy_waits.append((line["target"], entry.get("output") or "busy"))
+            continue
         entry.update(item=n, at=now)
         log("relayed", batch=batch["id"], **entry)
         with queue.edit(seats.store, role) as d:
@@ -832,6 +837,12 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
         (sent if entry["rc"] == 0 else failed).append(entry)
         if entry["rc"] == 0 and n:
             answered.add(n)
+    if busy_waits:
+        with queue.edit(seats.store, role) as d:
+            d["batches"][batch["id"]]["relay_retry_at"] = now + RETRY_AFTER
+        if not batch.get("relay_retry_at"):
+            log("relay-waits", batch=batch["id"], target=busy_waits[0][0], why=busy_waits[0][1][:300])
+        return f"{batch['id']} relay waits: {busy_waits[0][0]} · {busy_waits[0][1][:120]}"
     left = []
     with queue.edit(seats.store, role) as d:
         for n in numbers:
@@ -845,6 +856,7 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
             else:
                 item["asked"] = int(item.get("asked") or 0) + (0 if hold_all else 1)
                 left.append(n)
+        d["batches"][batch["id"]].pop("relay_retry_at", None)
         d["batches"][batch["id"]].update(state="answered", answered_at=now, left=left)
         if left and not d.get("window"):
             every = policy.window()
@@ -890,6 +902,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
         except Unheld as why:
             return {**entry, "rc": 1, "output": str(why)}
         ok = got.state in ("delivered", "pending")
+        if got.state == "refused" and "busy" in (got.receipt.detail or "").lower():
+            return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect,
+                    "sent": "busy", "output": got.receipt.detail}
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}

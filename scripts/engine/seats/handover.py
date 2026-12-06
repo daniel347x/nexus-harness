@@ -172,7 +172,7 @@ class RealStarter:
         from oc_receipt import read_receipt
         oc_sh = Path(__file__).resolve().parents[2] / "oc.sh"
         command = ["bash", str(oc_sh), "seat", "quick", "--agent", agent, "--socket", page, "--row", role.row,
-                   "--title", title, "--target", str(role.target), "--no-wait", "--json"]
+                   "--title", title, "--target", str(role.target), "--standing-role", role.name, "--no-wait", "--json"]
         env = None if explicit else {**os.environ, "OC_SEAT_POSTURE": "off"}   # the ladder already read the posture
         done = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False, env=env)
         receipt = read_receipt(done.stdout)
