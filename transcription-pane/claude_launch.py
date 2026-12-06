@@ -41,6 +41,12 @@ DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'xhigh'
 # host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
 # launches from the pane without a code change.
 MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5')
+AGY_DEFAULT_MODEL, AGY_DEFAULT_EFFORT = 'gemini-4-neon', 'xhigh'
+# Suggestions for the Antigravity (Neon) New Manager form only, never a gate: the host's ACP
+# configOptions check decides live on launch.
+AGY_MODELS = ('gemini-4-neon',)
+AGY_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+BACKENDS = ('claude', 'antigravity')
 # One launch runs the host's native auth/version preflight before it answers. This bounds only
 # this observer's wait; the host's launch is never cancelled by it.
 LAUNCH_OBSERVER_SECONDS = 120.0
@@ -310,13 +316,39 @@ def _launcher():
     return claude_manager_headless
 
 
-def _validated_choices(model, effort):
+def _validated_choices(model, effort, backend='claude'):
+    if backend not in BACKENDS:
+        raise ReaderError(400, 'schema', 'backend must be claude or antigravity')
+    if backend == 'antigravity':
+        clean_model = model.strip() if isinstance(model, str) else ''
+        clean_effort = effort.strip() if isinstance(effort, str) else ''
+        if (not clean_model or len(clean_model) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in clean_model)
+                or not clean_effort or len(clean_effort) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in clean_effort)):
+            raise ReaderError(400, 'schema', 'nonempty printable Antigravity model and thinking level are required')
+        return clean_model, clean_effort
     _launcher()
     from claude_headless.launch import _validated_effort, _validated_model
     try:
         return _validated_model(model), _validated_effort(effort)
     except ValueError as error:
         raise ReaderError(400, 'schema', str(error)) from error
+
+
+def _run_agy_launch(client, args):
+    """Compose the Antigravity Manager doctrine and request one host antigravity launch; sends nothing."""
+    launcher = _launcher()
+    from claude_headless.client import required_call
+    from claude_headless.manager import compose_agy_manager_prompt
+    prompt = compose_agy_manager_prompt(strict=bool(getattr(args, 'strict', False)))
+    labels = dict(launcher.launch_labels(prompt, getattr(args, 'manager_session', None)) or {})
+    labels['result_required'] = 'false'
+    record = required_call(
+        client, 'antigravity', operation='launch', host_uuid=args.uuid,
+        model=args.model, effort=args.effort, system_prompt=prompt['text'],
+        doctrine_source=prompt['doctrine_source'], agent='manager',
+        program=None, socket=None, parent=None, labels=labels, role='Manager',
+    )
+    return {'status': 'launch_requested', 'sent': False, 'warnings': prompt['warnings'], 'record': record}
 
 
 def _transport_down(error):
@@ -370,19 +402,19 @@ def _reach_host(client, start_host, clock, sleep):
 #   id=opc-pane@launch_manager,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=New Manager: names the browser-allocated UUID (recording any typed manager_session in SessionNames and host launch labels), then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then the operator launcher's exact run_launch (compose, publish, one host launch with role Manager). A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
+#   comment=New Manager for Claude or Antigravity (Neon): names the browser-allocated UUID (recording any typed manager_session in SessionNames and host launch labels), then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then runs the Claude operator launcher or Antigravity Manager launch with role Manager and result_required=false. A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
-                   manager_session=None, clock=time.monotonic, sleep=time.sleep):
-    """One fresh named Manager launch through the host's own launch path; nothing is sent.
+                   manager_session=None, backend='claude', clock=time.monotonic, sleep=time.sleep):
+    """One fresh named Manager launch through the host's own launch path (Claude or Antigravity); nothing is sent.
 
-    ``client.call(method, **params)`` reaches the host (``health``/``launch``/``state``);
+    ``client.call(method, **params)`` reaches the host (``health``/``launch``/``state``/``antigravity``);
     ``client.host_owned()`` and ``client.wait_host()``, when present, say a host is coming and
     wait a lap for it; ``start_host()`` starts a stopped host nobody owns (its own lock refuses
-    a second host); ``run_launch`` defaults to ``claude_manager_headless.run_launch``;
-    ``manager_session`` is the optional typed number (e.g. ``'364'`` or ``'364-a'``) stamped into
-    both ``SessionNames`` and the host's immutable ``labels.manager_session``. Returns a small
-    JSON-safe summary.
+    a second host); ``run_launch`` defaults to ``claude_manager_headless.run_launch`` for Claude
+    or ``_run_agy_launch`` for Antigravity; ``manager_session`` is the optional typed number
+    (e.g. ``'364'`` or ``'364-a'``) stamped into both ``SessionNames`` and the host's immutable
+    ``labels.manager_session``. Returns a small JSON-safe summary.
     """
     if not isinstance(native_uuid, str) or not native_uuid:
         raise ReaderError(400, 'schema', 'a canonical native UUID is required')
@@ -400,7 +432,7 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
         stamped_session = valid_manager_session(manager_session)
         if stamped_session is None:
             raise ReaderError(400, 'schema', 'managerSession must be a Manager-Session number (e.g. 364 or 364-a)')
-    model, effort = _validated_choices(model, effort)
+    model, effort = _validated_choices(model, effort, backend=backend)
     joined, host_started = False, False
     while True:
         # A join holds no lock, so one launch waiting out a gap never refuses another; a
@@ -418,7 +450,7 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
             if reached is not None:
                 host_started = host_started or reached
                 result = _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep,
-                                         manager_session=stamped_session)
+                                         manager_session=stamped_session, backend=backend)
             if result is not None:
                 return result
         finally:
@@ -432,47 +464,65 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
 #   id=opc-pane@_request_launch,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=One staged Manager UUID through the existing operator launcher (passing any typed manager_session for host launch labels); joins only confirmed no-effect connect/transition refusals, reads a registered UUID instead of relaunching, and leaves possible-write losses query-only.,
+#   comment=One staged Manager UUID through the existing Claude operator launcher or Antigravity Manager launch (passing any typed manager_session for host launch labels); joins only confirmed no-effect connect/transition refusals, reads a registered UUID instead of relaunching, and leaves possible-write losses query-only.,
 # ]
 def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep,
-                    manager_session=None):
+                    manager_session=None, backend='claude'):
     """One launch request and its summary, or None when it certainly never launched: rejoin."""
     from claude_headless.client import HostNotSent
-    launcher = None if run_launch is not None else _launcher()
-    runner = run_launch or launcher.run_launch
-    args = argparse.Namespace(uuid=native_uuid, cwd=None, model=model, effort=effort, agent=None,
+    is_agy = backend == 'antigravity'
+    prefix = 'agy-' if is_agy else 'cc-'
+    execution = prefix + native_uuid
+    if is_agy:
+        runner = run_launch or _run_agy_launch
+    else:
+        launcher = None if run_launch is not None else _launcher()
+        runner = run_launch or launcher.run_launch
+    args = argparse.Namespace(uuid=native_uuid, cwd=None, model=model, effort=effort,
+                              agent='manager' if is_agy else None,
                               program=None, socket_handle=None, parent=None, workflowy_url=None,
-                              manager_session=manager_session, strict=False)
+                              manager_session=manager_session, strict=False,
+                              **({'backend': 'antigravity'} if is_agy else {}))
     already = False
     try:
         result = runner(client, args)
         record = result.get('record') if isinstance(result, dict) else None
         warnings = result.get('warnings') if isinstance(result, dict) else []
     except ReaderError as error:
-        from claude_headless.errors import EXECUTION_EXISTS, TRANSITION_IN_PROGRESS, error_code
+        from claude_headless.errors import EXECUTION_EXISTS, TRANSITION_IN_PROGRESS, UNKNOWN_METHOD, error_code
         code = error_code(error)
         if code == TRANSITION_IN_PROGRESS:
             sleep(HOST_TRANSITION_PAUSE_SECONDS)  # the live host's launch gate, shut for a recorded transition
             return None
+        if is_agy and code == UNKNOWN_METHOD:
+            raise ReaderError(409, 'refused', 'this host does not support Antigravity Manager launches yet '
+                              '(restart the host to enable it); nothing was launched') from error
         if code != EXECUTION_EXISTS:
             raise
         # The same browser request reached the host before (lost reply or double click):
         # answer with that first launch, never a second conversation.
-        record, warnings, already = client.call('state', execution_id='cc-' + native_uuid), [], True
-    except ValueError as error:  # composition drift: refused before any host launch
-        raise ReaderError(409, 'refused', f'the Manager prompt could not be composed: {error}; nothing was launched') from error
+        record = (client.call('antigravity', operation='state', execution_id=execution) if is_agy
+                  else client.call('state', execution_id=execution))
+        warnings, already = [], True
+    except ValueError as error:  # composition drift or host refusal before any launch
+        raise ReaderError(409, 'refused', f'the Manager launch was refused: {error}; nothing was launched') from error
     except HostNotSent:
         return None
     except OSError as error:
         # The request may already be with the host: never relaunch, just watch for the row.
         raise ReaderError(502, 'reply-lost', 'the host did not answer in time; the launch may still be '
                           'starting and is selected automatically when it appears') from error
-    if not isinstance(record, dict) or record.get('native_uuid') != native_uuid or record.get('role') != 'Manager':
+    record_uuid = record.get('host_uuid') if is_agy and isinstance(record, dict) else (
+        record.get('native_uuid') if isinstance(record, dict) else None)
+    if (not isinstance(record, dict) or record_uuid != native_uuid or record.get('role') != 'Manager'
+            or (is_agy and record.get('execution_id') != execution)):
         raise ReaderError(502, 'reply-mismatch', 'the host answered a different session; re-read the session list')
-    summary = {'executionId': 'cc-' + native_uuid, 'uuid': native_uuid, 'name': clean,
+    summary = {'executionId': execution, 'uuid': native_uuid, 'name': clean,
                'generation': record.get('generation'), 'state': record.get('state'),
                'model': model, 'effort': effort, 'hostStarted': host_started, 'alreadyLaunched': already,
                'warnings': [str(w)[:400] for w in (warnings or [])][:20], 'sent': False}
+    if is_agy:
+        summary['backend'] = 'antigravity'
     if manager_session is not None:
         summary['managerSession'] = manager_session
     return summary
@@ -482,14 +532,14 @@ def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_
 #   id=opc-pane@PaneLaunchClient,
 #   slice_labels=opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Fixed local Manager-launch transport and read-only owner evidence: joins pending lifecycle records or live locks on the same root/socket, with injected scratch paths and no competing start or native cancellation.,
+#   comment=Fixed local Manager-launch transport (Claude and Antigravity) and read-only owner evidence: joins pending lifecycle records or live locks on the same root/socket, with injected scratch paths and no competing start or native cancellation.,
 # ]
 class PaneLaunchClient:
-    """The pane's launch transport: health/launch/state only, over the read client's framing.
+    """The pane's launch transport: health/launch/state/antigravity only, over the read client's framing.
 
     The observer budget covers the host's native preflight; disconnecting never cancels it.
     ``socket_path`` and ``state_root`` default to the live host's own."""
-    METHODS = frozenset(('health', 'launch', 'state'))
+    METHODS = frozenset(('health', 'launch', 'state', 'antigravity'))
 
     def __init__(self, budget=LAUNCH_OBSERVER_SECONDS, *, socket_path=None, state_root=None):
         from claude_live import PaneHostClient
@@ -523,8 +573,9 @@ class PaneLaunchClient:
 
     def call(self, method, **params):
         if method not in self.METHODS:
-            raise ValueError('pane launch client: health/launch/state only')
-        deadline = time.monotonic() + (self.budget if method == 'launch' else 12)
+            raise ValueError('pane launch client: health/launch/state/antigravity only')
+        is_launch = method == 'launch' or (method == 'antigravity' and params.get('operation') == 'launch')
+        deadline = time.monotonic() + (self.budget if is_launch else 12)
         return self.transport.call(method, reader_deadline=deadline, **params)
 
 

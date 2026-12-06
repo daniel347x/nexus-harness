@@ -24,7 +24,7 @@
   // most GLANCE_POLL_MAX open glances, one read at a time); never as part of the list's own reads.
   const GLANCE_POLL_MS = 5000, GLANCE_POLL_MAX = 8, CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   // A 📦 History session key (history_archive.SESSION_KEY): a Claude session or subagent, or an OpenCode ses_ id.
-  const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
+  const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|antigravity:agy-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|opencode:ses_[A-Za-z0-9]{8,64})$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
   // Sealing from the app: the finished seal entries this browser has already seen (never twice, across reloads), newest
   // kept; no seal ever toasts (the row's 🔒 is the feedback); trims start 7 days after a seal.
@@ -280,6 +280,8 @@
     // thing that can make it a Send/control target; otherwise it is view-only. A name or inventory row
     // never grants that by itself.
     function isOpenCode(row) { return row?.backend==='opencode'; }
+    function isAntigravity(row) { return !!row && (row.backend==='antigravity' || (typeof row.executionId==='string' && row.executionId.startsWith('agy-')) || (typeof row.key==='string' && row.key.startsWith('antigravity:'))); }
+    function hostBackend(row) { return isAntigravity(row) ? 'antigravity' : 'claude'; }
     // A 📦 History row (/api/history/*): an ended conversation as archived; no live evidence ever applies to it.
     function archived(row) { return row?.storeRef==='history'; }
     // A row or session that claims to be a genuine root Manager: the server's program rows mark one with
@@ -334,15 +336,15 @@
     }
     // Lifecycle and authority are Claude host facts: an OpenCode conversation has none of them, also
     // through the selected-state fallbacks (state.liveState / targetInfo) a Claude view left behind.
-    function writable(row) { return !isOpenCode(row) && row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && row.capabilities?.controls===true; }
-    function ended(row) { return !isOpenCode(row) && (row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped','collected'].includes(state.liveState?.state) && row===state.session); }
+    function writable(row) { return !isOpenCode(row) && row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && (isAntigravity(row) || row.capabilities?.controls===true); }
+    function ended(row) { return !isOpenCode(row) && (row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','setup failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','setup failed','stopped','collected'].includes(state.liveState?.state) && row===state.session); }
     // A collected conversation sleeps, not ended: nothing is lost and the next Send
     // reconnects it. Proved-ended registered Managers keep the same reconnect Send path.
     // A trimmed one (a host tombstone, row.trimmed: History's trim forgot it) neither sleeps nor reconnects: its
     // conversation is in 📦 History only.
     function sleeping(row) { return !isOpenCode(row) && row?.trimmed!==true && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
     function reconnectable(row) { return !isOpenCode(row) && row?.source==='host' && row.trimmed!==true && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
-    function successor(row) { return isOpenCode(row) ? null : row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
+    function successor(row) { return isOpenCode(row) ? null : row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && isAntigravity(r)===isAntigravity(row) && (isAntigravity(row) || r.cwd===row?.cwd) && r.executionId!==row.executionId); }
     // This Manager's own page said its host answered but its Manager list did not in time (targetInfo.successorUnknown,
     // [ap:BQKQDF] 116(a)): only with no successor named, and never as "no live Manager".
     function endedText(row) { const live=successor(row),info=state.targetInfo;const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':
@@ -591,8 +593,9 @@
       return line;
     }
     function backendChip(backend) {
-      const chip=element('span',backend==='opencode'?'OpenCode':'Claude Code','backend-chip');chip.dataset.backend=backend;
+      const chip=element('span',backend==='opencode'?'OpenCode':backend==='antigravity'?'Neon':'Claude Code','backend-chip');chip.dataset.backend=backend;
       chip.title=backend==='opencode'?(sidebarOnly?'An OpenCode session: tap for a glance; its Read conversation › opens the whole conversation in Chat':'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance'):
+        backend==='antigravity'?(sidebarOnly?'A Neon (Antigravity) session: Read › opens its conversation in Chat (read-only)':'A Neon (Antigravity) session: click to open its conversation here'):
         sidebarOnly?'A Claude Code session: Read › opens its conversation in Chat (read-only)':'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
@@ -966,6 +969,7 @@
       if(isOpenCode(row) && /^ses_[A-Za-z0-9]+$/.test(row.id || ''))return 'session:opencode:'+row.id;
       const uuid=role(row)==='subagent'?row.parentUuid:row.uuid;
       if(!CLAUDE_UUID.test(uuid || ''))return null;
+      if(isAntigravity(row))return 'session:antigravity:agy-'+uuid;
       if(role(row)==='subagent')return /^[A-Za-z0-9_-]+$/.test(row.agentId || '')?'session:claude:cc-'+uuid+'/agent-'+row.agentId:null;
       return 'session:claude:cc-'+uuid;
     }
@@ -2021,10 +2025,10 @@
       if(forReply) {
         const registered=r=>isManagerRow(r) && (isOpenCode(r) || role(r)==='manager' && !!r.targetRef);
         const here=[listed,state.session].find(r=>registered(r) && same(r));
-        const choice=r=>({session:isOpenCode(r)?'opencode:'+r.id:'claude:'+r.executionId,names:managerNames(r),row:r});
+        const choice=r=>({session:isOpenCode(r)?'opencode:'+r.id:(isAntigravity(r)?'antigravity:':'claude:')+r.executionId,names:managerNames(r),row:r});
         return here && registered(row) ? {here:choice(here),current:choice(row)} : null;
       }
-      return {id:isOpenCode(row)?row.id:row.executionId,backend:isOpenCode(row)?'opencode':'claude',names:managerNames(row),
+      return {id:isOpenCode(row)?row.id:row.executionId,backend:isOpenCode(row)?'opencode':hostBackend(row),names:managerNames(row),
         sendable:isOpenCode(row) || row.source==='host' && (!ended(row) || reconnectable(row)),targetNames:listed?managerNames(listed):null};
     }
     // The banner's tap: that same Manager, if it still is the current one, through its row's own path.
@@ -2082,7 +2086,7 @@
         const wanted=new Set(rows.map(identityOf));
         for(const button of [...menu.children])if(!button.dataset.identity || !wanted.has(button.dataset.identity))button.remove();
         rows.forEach((r,i)=>{
-          const backend=isOpenCode(r)?'OpenCode':'Claude',shared=rows.filter(x=>sessionName(x)===sessionName(r)).length>1,label=sessionName(r)+'|'+(shared?backend:'');
+          const backend=isOpenCode(r)?'OpenCode':isAntigravity(r)?'Neon':'Claude',shared=rows.filter(x=>sessionName(x)===sessionName(r)).length>1,label=sessionName(r)+'|'+(shared?backend:'');
           let button=byIdentity.get(identityOf(r));
           if(!button){button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');button.dataset.identity=identityOf(r);}
           if(button.dataset.label!==label){
@@ -2499,7 +2503,7 @@
     }
     function claudeOpen(row,title) {
       const sub=role(row)==='subagent';
-      return {backend:'claude',sessionRef:row.sessionRef,scopeRef:(row.scopes.find(s=>s.label==='main') || row.scopes[0]).scopeRef,
+      return {backend:hostBackend(row),sessionRef:row.sessionRef,scopeRef:(row.scopes.find(s=>s.label==='main') || row.scopes[0]).scopeRef,
         executionId:typeof row.executionId==='string'?row.executionId:null,uuid:row.uuid || null,source:row.source || null,
         parentUuid:sub?row.parentUuid || null:null,agentId:sub && typeof row.agentId==='string'?row.agentId:null,title,label:ROLE_BADGE[realRole(row)] || 'Session',
         program:sessionProgram(row),role:typeof row.role==='string'?row.role:null,displayRole:realRole(row),roleSource:typeof row.roleSource==='string'?row.roleSource:null};  // recorded role and program for the phone's read eligibility and a star set in that view; the label is display only
@@ -2936,7 +2940,7 @@
       return {projection:archived(session)?'history':isOpenCode(session)?'opencode':session?.source==='host'?'host':'native',
         sessionKey:conversationKey(session),scope:chosen?.label || 'main',leaf};
     }
-    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':'claude',history:archived(s),...(s?(s.descriptor || describe(s,bindingIdentity(s))):{})}; }
+    function descriptorOf(s) { return {backend:isOpenCode(s)?'opencode':hostBackend(s),history:archived(s),...(s?(s.descriptor || describe(s,bindingIdentity(s))):{})}; }
     // @beacon[
     //   id=opc-pane@callTurn,
     //   slice_labels=opc-pane,
@@ -3082,7 +3086,9 @@
             opening=browse(row,scope,null,{readOnly,intent:viewIntent});
           } else {
             const projection=history?'history':d.source==='host'?'host':'native';
+            const isAgy=d.backend==='antigravity' || (typeof d.executionId==='string' && d.executionId.startsWith('agy-')) || (typeof d.identity==='string' && d.identity.startsWith('host:agy-'));
             const sessionKey=history?(typeof d.key==='string'?d.key:d.identity.slice(8)):
+              isAgy?'antigravity:agy-'+d.uuid:
               'claude:cc-'+(d.agentId?d.parentUuid:d.uuid)+(d.agentId?'/agent-'+d.agentId:'');
             const identity={projection,sessionKey,scope:d.scopeLabel || 'main',leaf:null};
             exact=true;
@@ -3207,7 +3213,7 @@
       const title=entry?.label?.title || null;
       const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
       const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
-        isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:'claude',address:[session.sessionRef,scope?.scopeRef]};
+        isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:hostBackend(session),address:[session.sessionRef,scope?.scopeRef]};
       const out=await selection.showItem({
         resident:()=>state.session && model.lookupItem(key)?{session:state.session,scope:state.scope,seq:model.lookupItem(key).seq}:null,
         locate:async intent=>{
@@ -3234,9 +3240,11 @@
           const live=where.live;
           if(current() && live?.backend==='opencode')
             if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
-          if(current() && live?.backend==='claude') {
-            const target={projection:live.executionId?'host':'native',
-              sessionKey:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),scope:'main',facts:{program:savedProgram}};
+          if(current() && (live?.backend==='claude' || live?.backend==='antigravity')) {
+            const isAgy=live.backend==='antigravity';
+            const target={projection:isAgy || live.executionId?'host':'native',
+              sessionKey:isAgy?'antigravity:agy-'+live.uuid:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),
+              scope:'main',facts:{program:savedProgram,...(isAgy?{backend:'antigravity'}:{})}};
             try {
               const r=await selection.resolveExact(target,{intent});
               if(!current())return null;
@@ -4092,7 +4100,7 @@
             if(!oc && (!ref(r.sessionRef) || !ref(scope?.scopeRef)))throw new Error('no conversation handle');
             const q=oc?new URLSearchParams({id:r.id}):new URLSearchParams({sessionRef:r.sessionRef,scopeRef:scope.scopeRef});
             if(fileEpoch)q.set('fileEpoch',fileEpoch);q.set('fromSeq',String(fromSeq));if(lean)q.set('lean','1');
-            const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':'claude');return data;},
+            const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':hostBackend(r));return data;},
             validPage:(data,epoch)=>Array.isArray(data?.events) && (!epoch || data.fileEpoch===epoch) && (oc || data.sessionRef===entry.row.sessionRef && data.scopeRef===scopeOf()?.scopeRef),
             changed:()=>inventory()}});
         rowsRounds.set(key,entry);
@@ -5060,8 +5068,9 @@
         if(save && !state.archive && !archived(row) && value!==(automatic?'':current)) {
           notice('Renaming …');
           try {
+            const reqBackend=hostBackend(row);
             const data=await json('/api/claude/rename',{method:'POST',headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({schemaVersion:1,backend:'claude',uuid:row.uuid,name:value})});envelope(data);
+              body:JSON.stringify({schemaVersion:1,backend:reqBackend,uuid:row.uuid,name:value})});envelope(data,reqBackend);
             for(const r of [...state.inventory,state.session,state.childParent])if(r && r.uuid===row.uuid && role(r)!=='subagent'){
               if(data.name){r.sessionLabel=data.name;r.nameSource='chosen';}else if(r.nameSource==='chosen'){delete r.sessionLabel;delete r.nameSource;}}
             notice(data.name?'Renamed: '+data.name+' (display name only)':'Name cleared: the automatic name returns with the next list refresh');
@@ -5192,7 +5201,7 @@
         state.incidentOverflow ||= seen.size>100;state.incidents=[...seen.values()].slice(-100);state.incidentsKnown=true;
       }
       const row=state.session || {},info=state.targetInfo || row,host=row.source==='host';
-      $('history-source').textContent=`Claude · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
+      $('history-source').textContent=`${isAntigravity(row)?'Neon (Antigravity)':'Claude'} · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
       $('history-capabilities').textContent=(ended(row)?endedText(row)+' Archived, fully witnessed prose can still be used for Refine.'+(reconnectable(row)?' Send reconnects the conversation.':''):writable(info)?
         (parentEditor?'Live Manager · selecting this row targets Send/Refine in the editor. ':'Live Manager · open the integrated pane to select it for Send. '):host && role(row)==='manager'?
         'Connecting · readiness is checked automatically; your draft stays in the editor. ':'History / context only · no live input authority. ')+
@@ -5489,7 +5498,7 @@
       // The deliberate choice reaches the editor in this same click task, before either backend's validation
       // await: the editor retires the older Manager for new Sends now and records this choice (E1, E6).
       const intended=isOpenCode(target.session)?{backend:'opencode',sessionId:target.session.id}:
-        ref(target.session.targetRef)?{backend:'claude',targetRef:target.session.targetRef}:null;
+        ref(target.session.targetRef)?{backend:hostBackend(target.session),targetRef:target.session.targetRef}:null;
       if(intended && Number.isSafeInteger(selectionRevision)) {
         clearTimeout(state.targetAction?.timer);state.targetAction=null; // an earlier choice's action never posts after this press
         targetIntent(selectionRevision,intended);
@@ -5555,6 +5564,13 @@
       if(target.projection==='history')return historySession({archived:{key:target.sessionKey},key:target.sessionKey,
         id:target.sessionKey.startsWith('opencode:')?target.sessionKey.slice(9):null,
         sessionRef:binding.sessionRef,scopes,title,role,program,descriptor});
+      if(target.sessionKey.startsWith('antigravity:agy-')) {
+        const uuid=target.sessionKey.slice('antigravity:agy-'.length);
+        return {...(target.facts || {}),backend:'antigravity',sessionRef:binding.sessionRef,scopes,
+          source:'host',executionId:binding.executionId ?? target.facts?.executionId ?? ('agy-'+uuid),
+          generation:binding.generation ?? null,uuid,parentUuid:null,agentId:null,role,
+          roleSource:descriptor.roleFacts.provenance,title,program,descriptor,targetRef:null};
+      }
       const key=target.sessionKey.slice('claude:cc-'.length),at=key.indexOf('/agent-');
       const parentUuid=at<0?null:key.slice(0,at),agentId=at<0?null:key.slice(at+7),uuid=at<0?key:null;
       return {...(target.facts || {}),sessionRef:binding.sessionRef,scopes,
@@ -5574,7 +5590,7 @@
       // A glance away from the default group remembers that visible group too, not just an explicit Manager click.
       if(!state.topManager)state.topManager=selectedManager();
       const viewOnly=state.viewOnly===identityOf(session);
-      if(isOpenCode(session) || archived(session)) {
+      if(isOpenCode(session) || archived(session) || isAntigravity(session) || session?.capabilities?.subagents===false) {
         // An OpenCode or archived conversation watches no native subagents: the Claude parent and its in-flight child reads go.
         if(state.childParent){state.childParent=null;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
           state.parentLive=null;state.parentLiveAt=0;renderChildren();}
@@ -5998,7 +6014,7 @@
     // cursor or a position (never scope/leaf/target).
     function viewBinding() {
       const hist=archived(state.session),oc=isOpenCode(state.session),identity=bindingIdentity(state.session,state.scope,state.leaf);
-      return {backend:hist?'history':oc?'opencode':'claude',source:hist?'history':oc?'opencode':undefined,
+      return {backend:hist?'history':oc?'opencode':hostBackend(state.session),source:hist?'history':oc?'opencode':undefined,
         projection:identity.projection,
         sessionKey:identity.sessionKey,scope:identity.scope,
         key:state.session.key,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,leafRef:state.leaf};
@@ -6214,7 +6230,7 @@
         tasks:()=>{const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;return tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[];},
         epoch:()=>state.session && state.scope?state.epoch || null:null,
         outlineEnd:()=>archived(state.session) || state.next?Infinity:(roundsOwner?.bounds()?.lowest ?? Infinity),
-        readPage:async({fromSeq,lean})=>{const s=state.session,data=await json(address({fromSeq})+(lean?'&lean=1':''));envelope(data,archived(s)?'history':isOpenCode(s)?'opencode':'claude');return data;},
+        readPage:async({fromSeq,lean})=>{const s=state.session,data=await json(address({fromSeq})+(lean?'&lean=1':''));envelope(data,archived(s)?'history':isOpenCode(s)?'opencode':hostBackend(s));return data;},
         validPage:(data,epoch)=>!!state.session && data.sessionRef===state.session.sessionRef && data.scopeRef===state.scope?.scopeRef && data.fileEpoch===epoch && Array.isArray(data.events),
         keepReading:()=>!!state.roundsShown,
         changed:grew=>{latestBadge();if(grew)aimRounds();else if(state.roundsShown)paintRoundsPanel();},
@@ -6499,7 +6515,7 @@
     // the same file epoch): rounds above the loaded window come from the lean outline, which cuts long text.
     async function wholeText(item) {
       const session=state.session,scope=state.scope,epoch=state.epoch;
-      const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':'claude');
+      const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':hostBackend(session));
       const event=data.sessionRef===session.sessionRef && data.scopeRef===scope?.scopeRef && Array.isArray(data.events)?
         data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
       if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
@@ -6620,8 +6636,8 @@
       const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
       const label=(badge && !/^(History|Unknown host role)$/.test(badge)?badge:null) || (session?.label!=='Session'?session?.label:null) ||
         (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'agent');
-      const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:'claude',targetRef:state.target}:null;
-      return {doc,backend:oc?'opencode':'claude',conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':'claude'),
+      const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:hostBackend(session),targetRef:state.target}:null;
+      return {doc,backend:oc?'opencode':hostBackend(session),conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':hostBackend(session)),
         message:event.uuid,part,text,time:event.time,
         speaker:event.kind==='user'?'the user':thinking?'the assistant ('+label+'), thinking to itself before it answered':'the assistant ('+label+')',
         title:[session?sessionName(session):'',event.kind==='user'?'You':thinking?label+' · thinking':label,fullTime(event.time)].filter(Boolean).join(' · '),
@@ -7646,7 +7662,7 @@
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
       $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
-      $('history-target').onclick=()=>{const t=selectionTarget(),intended=isOpenCode(state.session)?(t?{backend:'opencode',sessionId:t.sessionId}:null):(ref(t)?{backend:'claude',targetRef:t}:null);if(intended){selection.begin('manager');targetIntent(selection.snapshot().selectionRevision,intended);}useTarget();};
+      $('history-target').onclick=()=>{const t=selectionTarget(),intended=isOpenCode(state.session)?(t?{backend:'opencode',sessionId:t.sessionId}:null):(ref(t)?{backend:hostBackend(state.session),targetRef:t}:null);if(intended){selection.begin('manager');targetIntent(selection.snapshot().selectionRevision,intended);}useTarget();};
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();

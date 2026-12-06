@@ -195,6 +195,7 @@ class ClaudeList:
         self.manager_selection = set()
         self.published_one_rows = frozenset()
         self.host_store, self.host_version, self.process = None, None, None
+        self.agy_store, self.agy_version = None, None
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
         self.dirty, self.one_rows, self.lookups = set(), {}, {}
@@ -322,8 +323,21 @@ class ClaudeList:
             days = LIST_WINDOW_DAYS
         return record.get('role') == 'Manager' and host_in_window(record, self.clock() - days * 86400)
 
+    def _agy_enabled(self):
+        ops = self.health.get('antigravity_operations')
+        return (self.health.get('antigravity_manager') == 1
+                or (isinstance(ops, list) and 'select' in ops and 'changes' in ops))
+
+    def _agy_select_one(self, execution):
+        if not self._agy_enabled():
+            return []
+        answer = self._read('antigravity', operation='select', by='execution_id', value=execution)
+        rows = answer.get('rows') if isinstance(answer, dict) else ()
+        return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
+
     def _hold(self, records, touched):
-        for value in records:
+        for raw in records:
+            value = normalize_agy_record(raw)
             execution = value.get('execution_id') if isinstance(value, dict) else None
             if not isinstance(execution, str):
                 continue
@@ -371,6 +385,19 @@ class ClaudeList:
         manager_rows = self._read('list', summary=True, role='Manager')
         self.manager_selection = {r.get('execution_id') for r in manager_rows if r.get('role') == 'Manager'}
         self._hold(manager_rows, touched)
+        if self._agy_enabled():
+            try:
+                agy_probe = self._read('antigravity', operation='changes', since=HELD_PROBE_SINCE, limit=1)
+                agy_store, agy_version = agy_probe.get('store'), agy_probe.get('version')
+                if type(agy_version) is int and agy_store is not None:
+                    self.agy_store, self.agy_version = agy_store, agy_version
+                agy_selected = self._read('antigravity', operation='select', by='role', value='Manager')
+                agy_rows = [normalize_agy_record(r) for r in (agy_selected.get('rows') or ())
+                            if isinstance(r, dict) and r.get('role') == 'Manager']
+                self.manager_selection.update(r.get('execution_id') for r in agy_rows if r.get('execution_id'))
+                self._hold(agy_rows, touched)
+            except ReaderError:
+                pass  # a host without Antigravity Manager support keeps the Claude list healthy
         self.loaded.add('Manager')
         # Publish the small view before any window read, at startup and on refill.
         managers = frozenset(k for k in self.manager_ids if self._manager(self.rows[k]))
@@ -382,7 +409,11 @@ class ClaudeList:
             self._load_view(view, touched)
         if self.one_rows:
             wanted = set(self.one_rows)
-            exact = self._read('list', summary=True, execution_ids=sorted(wanted))
+            cc_wanted = sorted(k for k in wanted if not is_agy_execution(k))
+            agy_wanted = sorted(k for k in wanted if is_agy_execution(k))
+            exact = list(self._read('list', summary=True, execution_ids=cc_wanted)) if cc_wanted else []
+            for execution in agy_wanted:
+                exact.extend(self._agy_select_one(execution))
             found = {r.get('execution_id') for r in exact}
             for missing in wanted - found:
                 self.one_rows.pop(missing, None)
@@ -444,7 +475,9 @@ class ClaudeList:
             return self.members
         self.inputs = inputs
         pinned_ids = {key[len('session:claude:'):].split('/agent-', 1)[0] for key in pins
-                      if key.startswith('session:claude:')}
+                      if key.startswith('session:claude:')} | {
+                      key[len('session:antigravity:'):] for key in pins
+                      if key.startswith('session:antigravity:')}
         window_views = views & {'week', 'month'}
         candidates = {view: {k for k, row in self.rows.items() if host_in_window(row, now - (
             settings.view_wide_window_days if view == 'month' else settings.view_window_days) * 86400)}
@@ -467,7 +500,7 @@ class ClaudeList:
                 wanted_cores[view].update(unit[len('program:'):] for unit in selected[view]
                                           if unit.startswith('program:'))
                 wanted_ids[view].update(r['parent_key'].split(':', 1)[1] for r in evidence
-                    if (r.get('parent_key') or '').startswith('claude:') and
+                    if (r.get('parent_key') or '').startswith(('claude:', 'antigravity:')) and
                     assignments[view].get(r['key']) in selected[view])
             cores = set().union(*wanted_cores.values()) if wanted_cores else set()
             ids = set().union(*wanted_ids.values()) if wanted_ids else set()
@@ -481,14 +514,20 @@ class ClaudeList:
                 if not pending:
                     break
                 continue
+            cc_missing = sorted(k for k in missing_ids if not is_agy_execution(k))
+            agy_missing = sorted(k for k in missing_ids if is_agy_execution(k))
             params = {}
             if missing_cores:
                 params['programs'] = sorted(missing_cores)
                 self.programs.update(missing_cores)
+            if cc_missing:
+                params['execution_ids'] = cc_missing
             if missing_ids:
-                params['execution_ids'] = sorted(missing_ids)
                 requested_ids.update(missing_ids)
-            self._hold(self._read('list', summary=True, **params), touched)
+            if params:
+                self._hold(self._read('list', summary=True, **params), touched)
+            for execution in agy_missing:
+                self._hold(self._agy_select_one(execution), touched)
         self.ids = requested_ids
         members = {}
         for view in views:
@@ -687,6 +726,28 @@ class ClaudeList:
                         self.host_version = since = version
                         if not answer.get('has_more'):
                             break
+                    if not refill and self._agy_enabled():
+                        if self.agy_version is None:
+                            refill = True
+                        else:
+                            agy_since = self.agy_version
+                            while True:
+                                agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
+                                agy_version = agy_answer.get('version')
+                                if (agy_answer.get('store') != self.agy_store
+                                        or type(agy_version) is not int or agy_version < agy_since):
+                                    reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
+                                        type(agy_version) is int and agy_version < agy_since)
+                                    refill = True
+                                    break
+                                agy_rows = [normalize_agy_record(r) for r in (agy_answer.get('rows') or ())
+                                            if isinstance(r, dict) and (r.get('role') == 'Manager'
+                                                                        or r.get('execution_id') in self.rows
+                                                                        or r.get('execution_id') in self.one_rows)]
+                                self._hold(agy_rows, touched)
+                                self.agy_version = agy_since = agy_version
+                                if not agy_answer.get('has_more'):
+                                    break
                 elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
                     refill = True
                 if refill:
@@ -698,7 +759,8 @@ class ClaudeList:
                         self._load_view(view, touched)
                         force = True
                 for execution in lookups:
-                    rows = self._read('list', summary=True, execution_ids=[execution])
+                    rows = (self._agy_select_one(execution) if is_agy_execution(execution)
+                            else self._read('list', summary=True, execution_ids=[execution]))
                     lookups[execution].found = any(r.get('execution_id') == execution for r in rows)
                     self._hold(rows, touched)
                     self.one_rows[execution] = now
@@ -915,11 +977,78 @@ def canonical_uuid(value):
         return False
 
 
+def is_agy_execution(execution):
+    """True for an exact canonical Antigravity host execution id (`agy-<UUID>`)."""
+    return isinstance(execution, str) and execution.startswith('agy-') and canonical_uuid(execution[4:])
+
+
+def execution_uuid(execution):
+    """Canonical host UUID from `cc-<UUID>` or `agy-<UUID>`, else None."""
+    if not isinstance(execution, str):
+        return None
+    if execution.startswith('cc-') and canonical_uuid(execution[3:]):
+        return execution[3:]
+    if execution.startswith('agy-') and canonical_uuid(execution[4:]):
+        return execution[4:]
+    return None
+
+
+def execution_backend(execution, record=None):
+    """Actual backend (`antigravity` or `claude`) for one host execution/record."""
+    if is_agy_execution(execution):
+        return 'antigravity'
+    if isinstance(record, dict) and record.get('backend') == 'antigravity':
+        return 'antigravity'
+    return 'claude'
+
+
+def normalize_agy_record(record):
+    """Project an Antigravity host card/state into the shared host record shape without losing native fields."""
+    if not isinstance(record, dict):
+        return record
+    execution = record.get('execution_id')
+    if record.get('backend') != 'antigravity' and not is_agy_execution(execution):
+        return record
+    out = dict(record)
+    out['backend'] = 'antigravity'
+    host_uid = out.get('host_uuid') or out.get('native_uuid') or execution_uuid(execution)
+    if host_uid:
+        out['host_uuid'] = host_uid
+        out['native_uuid'] = host_uid
+    if 'first_launched_at' not in out and out.get('created') is not None:
+        out['first_launched_at'] = out['created']
+    if 'last_activity_at' not in out:
+        recency = out.get('recency') or out.get('last_input_at') or out.get('updated_at') or out.get('first_launched_at')
+        if recency is not None:
+            out['last_activity_at'] = recency
+    if 'pending_message_uuids' not in out and isinstance(out.get('pending_inputs'), list):
+        out['pending_message_uuids'] = list(out['pending_inputs'])
+    work = out.get('work') if isinstance(out.get('work'), dict) else {}
+    for key in ('own_turn', 'wake_pending', 'fully_idle', 'active_response'):
+        if key not in out and key in work:
+            out[key] = work[key]
+    choices = out.get('choices') if isinstance(out.get('choices'), dict) else {}
+    if choices.get('verified') is True:
+        out.setdefault('controls_effective', True)
+        if choices.get('model'):
+            out.setdefault('actual_model', choices['model'])
+        if choices.get('effort'):
+            out.setdefault('actual_effort', choices['effort'])
+    return out
+
+
+def _agy_url_epoch(raw_epoch):
+    """Deterministic URL/validator-safe fileEpoch derived from Host's `agy-rows/1:...` epoch."""
+    if not isinstance(raw_epoch, str) or not raw_epoch:
+        return 'agy1_empty'
+    return 'agy1_' + hashlib.sha256(raw_epoch.encode('utf-8')).hexdigest()[:32]
+
+
 # @beacon[
 #   id=opc-pane@host_row_fields,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=Pure host-summary display fields shared by live inventory and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
+#   comment=Pure host-summary display fields shared by live inventory (Claude and Antigravity) and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
 # ]
 def host_row_fields(record, placed=None) -> dict:
     """Project record-derived sidebar fields and the generation's actual public login from a host summary.
@@ -928,11 +1057,16 @@ def host_row_fields(record, placed=None) -> dict:
     name attachments supply sessionLabel; this pure projection never reads files.
     ``placed``: Meta's answer for the lineage's program, Conductor number and parent (``ClaudeFacade._lineage``).
     """
+    record = normalize_agy_record(record)
     execution = record.get('execution_id')
-    fields = {'uuid': record.get('native_uuid', execution[3:] if isinstance(execution, str) else None),
+    uid = record.get('native_uuid') or record.get('host_uuid') or execution_uuid(execution) or (
+        execution[3:] if isinstance(execution, str) and execution.startswith('cc-') else None)
+    fields = {'uuid': uid,
               'title': ClaudeFacade._label(record), 'cwd': record.get('cwd'),
               'role': record.get('role', 'unknown'), 'executionId': execution,
               'generation': record.get('generation')}
+    if execution_backend(execution, record) == 'antigravity':
+        fields['backend'] = 'antigravity'
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
     account = record.get('account')
     if isinstance(account, dict):
@@ -946,7 +1080,7 @@ def host_row_fields(record, placed=None) -> dict:
         fields['lineage'] = lineage
     if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
         fields['socket'] = record['socket']
-    if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
+    if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}(?:-[a-z])?', labels['manager_session']):
         fields['managerSession'] = labels['manager_session']
     from engine.meta.rules import fork_boundary_epoch
     fork_at = fork_boundary_epoch(record)
@@ -954,7 +1088,7 @@ def host_row_fields(record, placed=None) -> dict:
         fields['forkAt'] = fork_at
     if isinstance(record.get('label'), str) and record['label'].strip():
         fields['sessionLabel'] = fields['title']
-    elif (fields['title'] == record.get('native_uuid') and isinstance(labels.get('title'), str)
+    elif (fields['title'] == uid and isinstance(labels.get('title'), str)
             and labels['title'].strip() and len(labels['title'].encode()) <= 4096):
         fields['title'] = labels['title'].strip()
     if not isinstance(fields['cwd'], str) or len(fields['cwd'].encode()) > 4096:
@@ -966,13 +1100,13 @@ def host_row_fields(record, placed=None) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only local host IPC with a per-call observer deadline and a fresh socket. ReaderUnavailable is a host gap, never an empty answer. The single App list follower reads changes and program activity through this transport; required controls keep their own connect wait and an observer disconnect never changes native work.,
+#   comment=Read-only local host IPC (Claude and Antigravity) with a per-call observer deadline and a fresh socket. ReaderUnavailable is a host gap, never an empty answer. The single App list follower reads changes and program activity through this transport; required controls keep their own connect wait and an observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
     METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
                          'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                         'changes'))
+                         'changes', 'antigravity'))
 
     def __init__(self, socket_path=None):
         self.socket_path = socket_path
@@ -1046,7 +1180,7 @@ class PaneHostClient:
 #   comment=Local send/begin-control transport: a failed connect is HostNotSent and may wait; once connected, caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
 # ]
 class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings', 'resolve_incident'))
+    METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings', 'resolve_incident', 'antigravity'))
 
 
 class HostGap(ReaderError):
@@ -1498,6 +1632,14 @@ class ClaudeFacade:
 
     @classmethod
     def _capabilities(cls, record=None):
+        if record and execution_backend(record.get('execution_id'), record) == 'antigravity':
+            ready_manager = bool(record.get('role') == 'Manager' and record.get('ready') is True
+                                 and record.get('owner') == 'owned' and record.get('state') == 'ready')
+            # Antigravity (Neon) decouples nativeInput and reconnect from runtime controls:
+            # controls stay false without revoking idle Send or explicit reconnect.
+            return {'history': True, 'live': True, 'context': True, 'inspect': False,
+                    'nativeInput': ready_manager, 'controls': False, 'subagents': False,
+                    'reconnect': bool(ready_manager or cls._reconnectable(record))}
         manager = bool(record and record.get('role') == 'Manager' and record.get('initialized') is True
                        and record.get('owner') in ('host', 'owned')
                        and record.get('state') == 'ready')
@@ -1514,8 +1656,11 @@ class ClaudeFacade:
         # summaries keep bounded background tool inputs/start times, never expose prompts or
         # turn a dict registry into a detail-limit stub.
         # Never requested settings as applied; unknown value shapes keep their handling.
-        keys = ('state', 'primary_turn_open', 'pending_message_uuids', 'background_tasks',
-                'owner', 'initialized', 'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
+        record = normalize_agy_record(record)
+        keys = ('backend', 'state', 'primary_turn_open', 'pending_message_uuids', 'background_tasks',
+                'owner', 'initialized', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
+                'fully_idle', 'wake_pending', 'active_response', 'terminal_error', 'reasons', 'choices',
+                'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',
                 'protocol_attention', 'infrastructure_error', 'incident_unpersisted',
                 'setting_control_pending', 'settings_mismatch', 'controls_effective',
@@ -1571,6 +1716,18 @@ class ClaudeFacade:
         states = ('idle', 'thinking', 'writing', 'tool', 'retrying', 'permission', 'unknown')
         activity = {'state': 'unknown', 'thinkingTokens': None, 'tool': None,
                     'attempt': None, 'lastEventAt': None}
+        if execution_backend(record.get('execution_id'), record) == 'antigravity':
+            if record.get('owner') == 'owned' and record.get('state') == 'ready':
+                if (record.get('own_turn') == 'running' or record.get('active_response')
+                        or record.get('phase') == 'running'):
+                    activity['state'] = 'writing'
+                elif (record.get('own_turn') == 'idle' and not record.get('pending_message_uuids')
+                        and not record.get('pending_inputs') and not record.get('wake_pending')):
+                    activity['state'] = 'idle'
+            stamp = record.get('last_activity_at') or record.get('recency') or record.get('updated_at')
+            if type(stamp) in (int, float) and math.isfinite(stamp):
+                activity['lastEventAt'] = stamp
+            return activity
         observed = record.get('activity')
         if not isinstance(observed, dict) and idx and idx.status == 'complete':
             observed = idx.activity.get(record.get('generation'))
@@ -1807,7 +1964,7 @@ class ClaudeFacade:
         from engine.meta.rules import session_of, started_by  # Meta's Claude adapter and its "who started it" rule
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
         placed = placed if isinstance(placed, dict) else {}
-        ident = r'(?:cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
+        ident = r'(?:(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
         program = record.get('program') if isinstance(record.get('program'), str) else ''
         meta_core = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', placed['program'].strip()) \
             if isinstance(placed.get('program'), str) else None
@@ -1875,7 +2032,11 @@ class ClaudeFacade:
 
     def _inventory_record(self, record, successor=None, fields=None):
         """Snapshot the shared display fields plus the facade's existing live augmentation."""
-        summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd', 'createdAt') if k in record}
+        record = normalize_agy_record(record)
+        summary = {k: record[k] for k in (
+            'execution_id', 'native_uuid', 'host_uuid', 'backend', 'generation', 'role', 'cwd',
+            'createdAt', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
+            'wake_pending', 'fully_idle', 'choices', 'context') if k in record}
         summary.update(host_row_fields(record) if fields is None else fields)
         summary.update(self._live_state(record))
         summary['lifecycle'] = self._lifecycle(record)
@@ -1947,23 +2108,51 @@ class ClaudeFacade:
     def _universe_rows(self, records):
         """Only normalize evidence; the existing ended/busy and program rules remain owners."""
         rows = []
-        for record in records:
-            key = session_key(record.get('execution_id'))
+        for raw in records:
+            record = normalize_agy_record(raw)
+            eid = record.get('execution_id')
+            key = item_keys.antigravity_session(eid) if is_agy_execution(eid) else session_key(eid)
             if key is None:
                 continue
             labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+            parent = record.get('parent') or labels.get('parent_seat')
+            parent_key = item_keys.antigravity_session(parent) if is_agy_execution(parent) else session_key(parent)
+            is_busy = bool(record.get('busy')) if is_agy_execution(eid) else seat_busy(record)
             rows.append({'key': key, 'program': list_program(record),
-                         'parent_key': session_key(record.get('parent') or labels.get('parent_seat')),
+                         'parent_key': parent_key,
                          'manager': record.get('role') == 'Manager',
                          'last_at': (list_recency(record) or 0) * 1000,
-                         'live': not self._ended(record) or seat_busy(record)})
+                         'live': not self._ended(record) or is_busy})
         return rows
+
+    def live_address(self, uuid_value, agent=None, backend='claude'):
+        """(sessionRef, scopeRef) for a live conversation: Antigravity via host select, Claude via native transcript."""
+        if backend == 'antigravity':
+            if agent is not None or not canonical_uuid(uuid_value):
+                return None
+            execution = 'agy-' + uuid_value
+            snap = getattr(self.claude_list, 'snapshot', None)
+            record = snap.records.get(execution) if snap is not None else None
+            if record is None:
+                try:
+                    answer = self._inventory_call('antigravity', operation='select', by='execution_id', value=execution)
+                    rows = answer.get('rows') if isinstance(answer, dict) else ()
+                    record = next((normalize_agy_record(r) for r in (rows or ())
+                                   if isinstance(r, dict) and r.get('execution_id') == execution), None)
+                except ReaderError:
+                    return None
+            if not isinstance(record, dict) or type(record.get('generation')) is not int:
+                return None
+            generation = record['generation']
+            return [self._ref('session', (execution, generation)),
+                    self._ref('scope', (execution, generation, 'main'))]
+        return self.history.live_address(uuid_value, agent)
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Answer Claude lists from the single follower's immutable snapshot and change log; no host list read row build or history lock occurs here. Exact one-row lookups use the follower's indexed read; the explicit native-history continuation retains its independent provenance and history lane.,
+    #   comment=Answer Claude and Antigravity host lists from the single follower's immutable snapshot and change log; no host list read row build or history lock occurs here. Exact one-row lookups support both cc- and agy- executions; the explicit native-history continuation retains its independent provenance and history lane.,
     # ]
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week',
                  since=None, executionId=None, uuid=None):
@@ -1980,10 +2169,15 @@ class ClaudeFacade:
             raise ReaderError(400, 'schema', 'since is not a full-list cursor parameter')
         if executionId is not None and uuid is not None:
             raise ReaderError(400, 'schema', 'one row needs executionId or uuid, not both')
-        execution = executionId if executionId is not None else 'cc-' + uuid if uuid is not None else None
-        if execution is not None and (not isinstance(execution, str) or not execution.startswith('cc-') or
-                                      not canonical_uuid(execution[3:])):
-            raise ReaderError(400, 'schema', 'one row needs an exact Claude execution or UUID')
+        execution = executionId
+        if uuid is not None:
+            if not canonical_uuid(uuid):
+                raise ReaderError(400, 'schema', 'one row needs an exact host execution or UUID')
+            snap = self.claude_list.snapshot
+            execution = ('agy-' + uuid if snap is not None and snap.rows.get('agy-' + uuid) is not None
+                         and snap.rows.get('cc-' + uuid) is None else 'cc-' + uuid)
+        elif execution is not None and execution_uuid(execution) is None:
+            raise ReaderError(400, 'schema', 'one row needs an exact host execution or UUID')
         if cursor and self._has_live(cursor):
             return self._native_sessions(cursor, storeRef, workspace, view)
         if storeRef not in (None, self.store_ref) and execution is None:
@@ -1999,6 +2193,12 @@ class ClaudeFacade:
             return self._native_sessions(native_cursor, storeRef, workspace, view)
         selected = 'Manager' if role == 'Manager' else 'live' if live else view
         reply = self.claude_list.answer(selected, since=since, cursor=cursor, workspace=workspace, execution=execution)
+        if (uuid is not None and execution == 'cc-' + uuid and not reply.get('sessions')
+                and self.claude_list._agy_enabled()):
+            agy_reply = self.claude_list.answer(selected, since=since, cursor=cursor, workspace=workspace,
+                                                execution='agy-' + uuid)
+            if agy_reply.get('sessions'):
+                reply = agy_reply
         if (not reply['hasMore'] and not reply['delta'] and since is None and execution is None and
                 role is None and not live and storeRef is None):
             snapshot = self._operation.list_snapshot
@@ -2023,19 +2223,22 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._list_row,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Build one host display row for the follower from the existing projection and App memory: stable session target and scope refs, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build.,
+    #   comment=Build one host display row (Claude or Antigravity) for the follower from the existing projection and App memory: stable session target and scope refs, actual backend on Antigravity rows, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build.,
     # ]
     def _list_row(self, record, successor, placed):
         """Build today's host row once, on the follower, including its stable observation refs."""
-        record = dict(record)
+        record = normalize_agy_record(record)
         record['createdAt'] = next((float(record[k]) for k in (
             'first_launched_at', 'context_generation_started_at', 'last_activity_at')
             if type(record.get(k)) in (int, float) and math.isfinite(record[k]) and record[k] > 0), 0.0)
         summary = self._inventory_record(record, successor, host_row_fields(record, placed))
         execution, generation = record.get('execution_id'), record.get('generation')
-        if not isinstance(execution, str) or not execution.startswith('cc-') or type(generation) is not int:
+        if (not isinstance(execution, str)
+                or not (execution.startswith('cc-') or execution.startswith('agy-'))
+                or type(generation) is not int):
             raise ValueError('host summary has no execution or generation')
-        idx = self._cached_index(execution)
+        is_agy = is_agy_execution(execution)
+        idx = None if is_agy else self._cached_index(execution)
         row = {'storeRef': self.store_ref,
             'sessionRef': self._ref('session', (execution, generation)),
             'targetRef': self._ref('archive' if self._ended(summary) else 'target', (execution, generation)),
@@ -2051,6 +2254,8 @@ class ClaudeFacade:
             'lifecycle': summary.get('lifecycle', self._lifecycle(summary)),
             'historySeam': {'policy': 'independent-provenance',
                 'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
+        if is_agy:
+            row['backend'] = 'antigravity'
         for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor', 'forkAt'):
             if key in summary:
                 row[key] = summary[key]
@@ -2151,6 +2356,9 @@ class ClaudeFacade:
             if not self._has_live(sessionRef):
                 return self.history.subagents(sessionRef, cursor)
             execution, generation = self._get_live(sessionRef, 'session')
+            if is_agy_execution(execution):
+                return envelope(backend='antigravity', sessions=[], diagnostics=[],
+                                hasMore=False, nextCursor=None, status='complete')
             record = self._state(execution, generation)
             sid, path = self.history.transcript_path(record.get('native_uuid'), record.get('cwd'))
             if sid is None:
@@ -2350,14 +2558,17 @@ class ClaudeFacade:
             idx.permission_requests = {k: v for k, v in idx.permission_requests.items() if k[0] != generation}
 
     def _state(self, execution, generation):
-        state = self._call('state', execution_id=execution)
-        if not state or state.get('execution_id') != execution:
+        if is_agy_execution(execution):
+            state = normalize_agy_record(self._call('antigravity', operation='state', execution_id=execution))
+        else:
+            state = self._call('state', execution_id=execution)
+        if not isinstance(state, dict) or state.get('execution_id') != execution:
             raise ReaderError(409, 'stale', 'registered host identity unavailable')
         if state.get('generation') != generation:
             raise ReaderError(409, 'stale-generation', 'host generation changed; reselect')
         return state
 
-    ENDED_STATES = frozenset(('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected'))
+    ENDED_STATES = frozenset(('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected', 'setup failed'))
 
     @classmethod
     def _ended(cls, state):
@@ -2397,6 +2608,17 @@ class ClaudeFacade:
                     'conversation with ＋ New Manager.']
         if isinstance(record.get('reconnectBlockers'), list):
             return list(record['reconnectBlockers'])  # an inventory summary carries the full record's verdict
+        if execution_backend(record.get('execution_id'), record) == 'antigravity':
+            execution = record.get('execution_id')
+            host_uid = record.get('host_uuid') or record.get('native_uuid')
+            if not (isinstance(execution, str) and isinstance(host_uid, str)
+                    and execution == 'agy-' + host_uid and canonical_uuid(host_uid)):
+                return ['its host identity is incomplete.']
+            if record.get('owner') != 'gone':
+                return ['native ownership is not proved gone; reconnect withheld.']
+            if not isinstance(record.get('native_session_id'), str) or not record['native_session_id'].strip():
+                return ['this Neon Manager has no recorded native conversation ID to resume.']
+            return []
         execution, uuid_value = record.get('execution_id'), record.get('native_uuid')
         if not (isinstance(execution, str) and isinstance(uuid_value, str)
                 and execution == 'cc-' + uuid_value and canonical_uuid(uuid_value)):
@@ -2420,10 +2642,10 @@ class ClaudeFacade:
             value = record.get(key)
             if isinstance(value, str) and value.strip() and len(value.encode()) <= 4096:
                 return value.strip()
-        uuid = record.get('native_uuid')
-        if not isinstance(uuid, str) or not uuid:
-            uuid = execution[3:] if isinstance(execution, str) and execution.startswith('cc-') else execution
-        return uuid if isinstance(uuid, str) and uuid else 'unknown'
+        uid = record.get('native_uuid') or record.get('host_uuid')
+        if not isinstance(uid, str) or not uid:
+            uid = execution_uuid(execution) or execution
+        return uid if isinstance(uid, str) and uid else 'unknown'
 
     @classmethod
     def _lifecycle(cls, record):
@@ -2453,6 +2675,14 @@ class ClaudeFacade:
     # ]
     def _row_context(self, record):
         """{tokens, window, at} from the record's own last completed model call, else None."""
+        if execution_backend(record.get('execution_id'), record) == 'antigravity':
+            ctx = record.get('context')
+            if isinstance(ctx, dict) and ctx.get('ok') is True and type(ctx.get('occupancy')) is int:
+                window = ctx.get('reported_window')
+                return {'tokens': ctx['occupancy'],
+                        'window': window if type(window) is int and window > 0 else None,
+                        'at': timestamp_seconds(ctx.get('source_timestamp')) or ctx.get('as_of')}
+            return None
         call = record.get('last_completed_model_call')
         if not isinstance(call, dict) or call.get('generation') != record.get('generation'):
             return None
@@ -2499,7 +2729,9 @@ class ClaudeFacade:
         active, ancestors = set(), set()
         for r in records:
             tasks = r.get('background_tasks')
-            if not self._ended(r) and (r.get('primary_turn_open') is True or
+            agy_active = (execution_backend(r.get('execution_id'), r) == 'antigravity'
+                          and (r.get('own_turn') == 'running' or r.get('busy') is True or r.get('phase') == 'running'))
+            if not self._ended(r) and (agy_active or r.get('primary_turn_open') is True or
                     r.get('pending_message_uuids') or isinstance(tasks, dict) and tasks and not tasks.get('status')):
                 active.add(r.get('execution_id'))
         for execution in active:
@@ -2544,9 +2776,12 @@ class ClaudeFacade:
             if record.get('role') != 'Manager' or not self._ended(record):
                 continue
             best = None
+            record_backend = execution_backend(record.get('execution_id'), record)
             for candidate in managers:
-                if (candidate.get('native_uuid') == record.get('native_uuid') or
-                        candidate.get('cwd') != record.get('cwd')):
+                if (candidate.get('native_uuid') == record.get('native_uuid')
+                        or execution_backend(candidate.get('execution_id'), candidate) != record_backend):
+                    continue
+                if record_backend != 'antigravity' and candidate.get('cwd') != record.get('cwd'):
                     continue
                 if best is None or self._record_recency(candidate) > self._record_recency(best):
                     best = candidate
@@ -2565,6 +2800,8 @@ class ClaudeFacade:
                              'targetRef': self._ref('target', (execution, generation)),
                               'scopes': [{'label': 'main',
                                           'scopeRef': self._ref('scope', (execution, generation, 'main'))}]}
+                if record_backend == 'antigravity':
+                    successor['backend'] = 'antigravity'
                 self.claude_list.pin(successor)
             found[record.get('execution_id')] = successor
         return found
@@ -3177,6 +3414,36 @@ class ClaudeFacade:
         `context_windows`, else the CLI's own modelUsage value from the raw stream's result
         tail. The figure arrives with the first page, independent of the durable-feed index.
         """
+        if execution_backend(state.get('execution_id'), state) == 'antigravity':
+            ctx = state.get('context') if isinstance(state.get('context'), dict) else None
+            window = ctx.get('reported_window') if isinstance(ctx, dict) else None
+            window_tokens = window if type(window) is int and window > 0 else None
+            if isinstance(ctx, dict) and ctx.get('ok') is True and type(ctx.get('occupancy')) is int:
+                measured_at = timestamp_seconds(ctx.get('source_timestamp'))
+                if measured_at is None and type(ctx.get('as_of')) in (int, float):
+                    measured_at = float(ctx['as_of'])
+                inv = ctx.get('invocation') if isinstance(ctx.get('invocation'), dict) else {}
+                out = {
+                    'state': 'measured',
+                    'occupancy_tokens': ctx['occupancy'],
+                    'window_tokens': window_tokens,
+                    'measured_at': measured_at,
+                    'model': inv.get('model') or state.get('model'),
+                    'source': 'antigravity native invocation',
+                }
+                if isinstance(ctx.get('planning_reference'), dict):
+                    out['planning_reference'] = ctx['planning_reference']
+                if isinstance(ctx.get('advisory'), dict):
+                    out['advisory'] = ctx['advisory']
+                return out
+            return {
+                'state': 'unknown',
+                'occupancy_tokens': None,
+                'window_tokens': window_tokens,
+                'reason': (ctx.get('reason') if isinstance(ctx, dict) and isinstance(ctx.get('reason'), str)
+                           else 'no completed native invocation yet'),
+                'source': 'antigravity native invocation',
+            }
         record = {key: state.get(key) for key in ("execution_id", "generation", "role", "context_target")}
         record["native_uuid"] = state.get("native_uuid")
         windows = state.get("context_windows") if isinstance(state.get("context_windows"), dict) else None
@@ -3219,6 +3486,27 @@ class ClaudeFacade:
                                        fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
         with self.history_lock:
+            if targetRef:
+                if any((sessionRef, scopeRef)):
+                    raise ReaderError(400, 'schema', 'mixed addressing forms')
+                probe_kind, (probe_exec, probe_gen) = self._get_target(targetRef)
+                if is_agy_execution(probe_exec):
+                    return self._agy_events(
+                        execution=probe_exec, generation=probe_gen, scope='main',
+                        targetRef=targetRef, archived=(probe_kind == 'archive'),
+                        leafRef=leafRef, fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
+                    )
+            else:
+                probe_exec, probe_gen = self._get_live(sessionRef, 'session')
+                ex, gen, scope = self._get_live(scopeRef, 'scope')
+                if (ex, gen) != (probe_exec, probe_gen):
+                    raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
+                if is_agy_execution(probe_exec):
+                    return self._agy_events(
+                        execution=probe_exec, generation=probe_gen, scope=scope,
+                        targetRef=None, archived=False,
+                        leafRef=leafRef, fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
+                    )
             stale_epoch = False
             if targetRef:
                 # A host targetRef is the session's authority — exact execution, generation
@@ -3647,6 +3935,173 @@ class ClaudeFacade:
         # Host summaries are projected atomically with the page. Native server seam remains.
         return result.get('source') == 'host'
 
+    def _agy_event(self, execution, epoch, row):
+        """Project one stored Host Antigravity conversation row into the shared App event record."""
+        raw_kind = row.get('kind')
+        if raw_kind == 'meta':
+            kind = 'metadata'
+        elif isinstance(raw_kind, str) and raw_kind:
+            kind = raw_kind
+        else:
+            kind = 'unknown'
+        is_meta = kind == 'metadata' or raw_kind == 'meta' or row.get('isMeta') is True
+        text = row.get('text') if isinstance(row.get('text'), str) else ''
+        text_bytes = row.get('textBytes') if type(row.get('textBytes')) is int else len(text.encode('utf-8'))
+        origin_kind = row.get('native_type') if isinstance(row.get('native_type'), str) and row.get('native_type') else None
+        event = {
+            'recordRef': self._ref('record', (execution, epoch, row['uuid'])),
+            'seq': row['seq'],
+            'uuid': row['uuid'],
+            'kind': kind,
+            'scope': 'main',
+            'status': 'stored',
+            'text': text,
+            'textBytes': text_bytes,
+            'time': row.get('time'),
+            'generation': row.get('generation'),
+            'model': row.get('model'),
+            'partial': False,
+            'isMeta': is_meta,
+            'calls': [],
+            'orphanResults': [],
+            'thinking': [],
+            'source': 'host',
+            'backend': 'antigravity',
+            'provenance': 'host-agy-stored',
+        }
+        if origin_kind:
+            event['originKind'] = origin_kind
+        if isinstance(row.get('native_source'), str) and row['native_source']:
+            event['nativeSource'] = row['native_source']
+        if isinstance(row.get('native_status'), str) and row['native_status']:
+            event['nativeStatus'] = row['native_status']
+        if type(row.get('step_index')) is int:
+            event['stepIndex'] = row['step_index']
+        item_keys.stamp_row(event, item_keys.antigravity_session(execution), row['uuid'])
+        event.update(conversation_rows.make_row_record(event))
+        return event
+
+    def _agy_events(self, *, execution, generation, scope, targetRef, archived, leafRef, fileEpoch, cursor, fromSeq):
+        """Render one stored Antigravity conversation page through the single facade; never wakes or resumes."""
+        if scope != 'main':
+            raise ReaderError(400, 'schema', 'Antigravity conversations expose only the main scope')
+        state = (self._authority_state(execution, generation, archived)
+                 if targetRef else self._state(execution, generation))
+        mode, start = 'forward', 0
+        cursor_epoch = None
+        if cursor:
+            value = self._get_live(cursor, 'events')
+            ex, ep, sc, gen, start, mode, _old_rev = value[:7]
+            if (ex, sc, gen) != (execution, scope, generation):
+                raise ReaderError(409, 'stale-epoch', 'host cursor identity changed')
+            cursor_epoch = ep
+        leaf_epoch, leaf_boundary = None, None
+        if leafRef:
+            ex, ep, sc, count, _rev = self._get_live(leafRef, 'leaf')
+            if (ex, sc) != (execution, scope):
+                raise ReaderError(409, 'stale-epoch', 'host leaf identity changed')
+            leaf_epoch, leaf_boundary = ep, count
+        tail_open = fromSeq is None and not cursor and not leafRef
+        if tail_open:
+            page = self._call('antigravity', operation='events', execution_id=execution, offset=0, limit=PAGE_EVENTS)
+            if not isinstance(page, dict):
+                raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable')
+            total = int(page.get('total') or 0)
+            if total > PAGE_EVENTS:
+                start = max(0, total - PAGE_EVENTS)
+                page = self._call('antigravity', operation='events', execution_id=execution,
+                                  offset=start, limit=PAGE_EVENTS)
+                if not isinstance(page, dict):
+                    raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable')
+            else:
+                start = 0
+        else:
+            req_offset = start if cursor else (fromSeq or 0)
+            page = self._call('antigravity', operation='events', execution_id=execution,
+                              offset=req_offset, limit=PAGE_EVENTS)
+            if not isinstance(page, dict):
+                raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable')
+            total = int(page.get('total') or 0)
+            start = min(req_offset, total)
+        epoch = _agy_url_epoch(page.get('epoch'))
+        if fileEpoch is not None and fileEpoch != epoch:
+            raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+        if cursor_epoch is not None and cursor_epoch != epoch:
+            raise ReaderError(409, 'stale-epoch', 'host cursor epoch changed')
+        if leaf_epoch is not None and (leaf_epoch != epoch or leaf_boundary > total):
+            raise ReaderError(409, 'stale-epoch', 'host frozen path identity changed; reselect')
+        limit_total = leaf_boundary if (leaf_boundary is not None and mode != 'delta') else total
+        raw_rows = [r for r in (page.get('rows') or ()) if isinstance(r, dict) and type(r.get('seq')) is int
+                    and r['seq'] < limit_total]
+        events, used, end = [], 0, start
+        ordered_rows = reversed(raw_rows) if tail_open else raw_rows
+        for raw in ordered_rows:
+            row = self._agy_event(execution, epoch, raw)
+            size = len(json.dumps(row, ensure_ascii=False).encode())
+            if size > PAGE_LIMIT - 64 * 1024:
+                row = self._limit_event(row, size)
+                size = len(json.dumps(row).encode())
+            if events and (len(events) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024):
+                break
+            events.append(row)
+            used += size
+            end = row['seq'] + 1
+        if tail_open:
+            events.reverse()
+            end = limit_total
+        more = end < limit_total
+        pinned_revision = leaf_boundary if (targetRef and leaf_boundary is not None and mode != 'delta') else total
+        leaf = self._ref('leaf', (execution, epoch, scope, limit_total, pinned_revision))
+        target = targetRef if targetRef else self._ref('archive' if self._ended(state) else 'target', (execution, generation))
+        result = envelope(
+            backend='antigravity',
+            sessionRef=self._ref('session', (execution, generation)),
+            scopeRef=self._ref('scope', (execution, generation, scope)),
+            leafRef=leaf,
+            fileEpoch=epoch,
+            targetRef=target,
+            events=events,
+            branches=[],
+            traces=[],
+            diagnostics=[],
+            incidents=[],
+            liveState=self._live_state(state),
+            source='host',
+            role=state.get('role', 'unknown'),
+            executionId=execution,
+            generation=generation,
+            indexRevision=total,
+            snapshotRevision=pinned_revision,
+            status='complete',
+            indexLimit=None,
+            hasMore=more,
+            rowSource='host',
+            rowsUnreadable=False,
+            rowsAhead=more,
+            nextCursor=self._ref('events', (execution, epoch, scope, generation, end, 'forward', total, 0, 0)) if more else None,
+            deltaCursor=self._ref('events', (execution, epoch, scope, generation, end, 'delta', total, 0, 0)),
+            change='append' if mode == 'delta' else 'snapshot',
+            eventUpdates=[],
+            summaryUpdates=[],
+            indexingContinuation=None,
+        )
+        result['subagentActivity'] = []
+        result['subagents'] = []
+        result['contextReadout'] = self._host_context_readout(state, generation)
+        result['sourceProgress'] = {'indexedBytes': 0, 'indexedRecords': total,
+                                    'sourceBytes': None, 'status': 'complete', 'kind': 'host-agy-stored'}
+        if target:
+            leaf_uuid = canonical_leaf(events)
+            fields = self._target_fields(target, execution, generation, state, archived if targetRef else self._ended(state))
+            result['targetInfo'] = envelope(**{
+                **fields,
+                'backend': 'antigravity',
+                'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': leaf,
+                'fileEpoch': epoch, 'leafUuid': leaf_uuid, 'status': 'complete',
+                'contextIdentity': self._ref('context', (execution, generation, epoch, limit_total, pinned_revision)),
+            })
+        return item_keys.stamp_refs(result, 'antigravity', [result['sessionRef'], result['scopeRef']])
+
     @reader_operation(lane=None)
     def target_info(self, result, state=None):
         ref = result['targetRef']
@@ -3661,6 +4116,17 @@ class ClaudeFacade:
             # Handler's authority recheck consumes this page's frozen row witness. Re-reading
             # the row set here would read the cold page twice and mix two envelope watermarks.
             return {**captured, 'liveState': self._live_state(state), 'capabilities': self._capabilities(state)}
+        if is_agy_execution(execution):
+            fields = self._target_fields(ref, execution, generation, state, archived)
+            epoch = result.get('fileEpoch')
+            total = result.get('indexRevision') if type(result.get('indexRevision')) is int else 0
+            return envelope(**{
+                **fields,
+                'backend': 'antigravity',
+                'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result.get('leafRef'),
+                'fileEpoch': epoch, 'leafUuid': canonical_leaf(result.get('events') or []), 'status': 'complete',
+                'contextIdentity': self._ref('context', (execution, generation, epoch, total, total)),
+            })
         stored = result.get('rowSource') == 'host' and self._rows_available(execution)
         idx = self._row_set(execution) if stored else None
         fields = self._target_fields(ref, execution, generation, state, archived)
@@ -3687,13 +4153,16 @@ class ClaudeFacade:
 
         An archived target names its live successor; ``successorUnknown: true`` is added only when the host could not
         say ([ap:BQKQDF] 116(a), _successor_for), so the browser never reads that as "no live Manager"."""
+        state = normalize_agy_record(state)
         cwd = state.get('cwd')
         cwd = cwd if isinstance(cwd, str) and len(cwd.encode()) <= 4096 else 'unknown'
         successor, known = self._successor_for(state) if archived else (None, True)
-        return dict(targetRef=ref, storeRef=self.store_ref,
+        uid = execution_uuid(execution) or (execution[3:] if isinstance(execution, str) else None)
+        backend = execution_backend(execution, state)
+        fields = dict(targetRef=ref, storeRef=self.store_ref,
             sessionRef=self._ref('session', (execution, generation)),
             scopeRef=self._ref('scope', (execution, generation, 'main')), scope='main',
-            uuid=execution[3:], title=self._label(state, execution), cwd=cwd,
+            uuid=uid, title=self._label(state, execution), cwd=cwd,
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
             capabilities=self._capabilities(state), bindingRef=None,
@@ -3702,12 +4171,15 @@ class ClaudeFacade:
             reconnectBlocked=((self._reconnect_blockers(state) or [None])[0]
                               if state.get('role') == 'Manager' and self._ended(state) else None),
             **({} if known else {'successorUnknown': True}))
+        if backend == 'antigravity':
+            fields['backend'] = 'antigravity'
+        return fields
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.target_authority,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Control-lane selection authority from exact host state, independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef mints the freshly proved kind, and Refine's separate history pin stays untouched.,
+    #   comment=Control-lane selection authority from exact host state (Claude or Antigravity), independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef mints the freshly proved kind, and Refine's separate history pin stays untouched.,
     # ]
     @control_operation
     def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
@@ -3740,21 +4212,23 @@ class ClaudeFacade:
                 state = self._state(execution, generation)
                 archived = self._ended(state)
                 targetRef = self._ref('archive' if archived else 'target', (execution, generation))
-            info = envelope(**self._target_fields(targetRef, execution, generation, state, archived),
-                            leafRef=None, fileEpoch=None, leafUuid=None, contextIdentity=None, status='authority')
-            return envelope(targetRef=targetRef, sessionRef=info['sessionRef'], scopeRef=info['scopeRef'],
+            backend = execution_backend(execution, state)
+            info = envelope(**{**self._target_fields(targetRef, execution, generation, state, archived),
+                               'backend': backend,
+                               'leafRef': None, 'fileEpoch': None, 'leafUuid': None,
+                               'contextIdentity': None, 'status': 'authority'})
+            return envelope(backend=backend, targetRef=targetRef, sessionRef=info['sessionRef'], scopeRef=info['scopeRef'],
                             status='authority', source='host', role=info['role'], executionId=execution,
                             generation=generation, liveState=info['liveState'], targetInfo=info)
 
-    def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False):
+    def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False, action=None):
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
                 any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
         if recovery and not self._has_live(targetRef):
             # A pane restart invalidates opaque view refs, not the independent host's receipts.
             # Read-only reconciliation may use exact registry identity; it never adopts a writer.
-            if (not isinstance(executionId, str) or not executionId.startswith('cc-') or
-                    not canonical_uuid(executionId[3:])):
+            if execution_uuid(executionId) is None:
                 raise ReaderError(409, 'target-mismatch', 'exact registered execution required')
             execution, gen, archived = executionId, generation, False
         elif self._has_live(targetRef):
@@ -3764,9 +4238,15 @@ class ClaudeFacade:
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
         if execution != executionId or type(generation) is not int or generation < 1:
             raise ReaderError(409, 'target-mismatch', 'exact registered execution and generation required')
-        state = self._call('state', execution_id=execution)
-        if (state.get('execution_id') != execution or state.get('native_uuid') != execution[3:]
-                or not canonical_uuid(execution[3:]) or state.get('role') != 'Manager'):
+        uid = execution_uuid(execution)
+        is_agy = is_agy_execution(execution)
+        if uid is None:
+            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
+        state = (normalize_agy_record(self._call('antigravity', operation='state', execution_id=execution))
+                 if is_agy else self._call('state', execution_id=execution))
+        state_uid = (state.get('host_uuid') or state.get('native_uuid')) if isinstance(state, dict) else None
+        if (not isinstance(state, dict) or state.get('execution_id') != execution
+                or state_uid != uid or state.get('role') != 'Manager'):
             raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
         current = state.get('generation')
         if (type(current) is not int or (not recovery and (gen != generation or current != generation))
@@ -3779,14 +4259,19 @@ class ClaudeFacade:
         capabilities = self._capabilities(state)
         if not recovery and not archived:
             # Live authority, not a captured leaf: the exact session must still be owned
-            # and unexited, and mutations additionally need the current Manager capability.
+            # and unexited, and mutations need the matching independent capability.
             if self._ended(state):
                 raise ReaderError(409, 'exit', self._ended_message(state))
-            if mutation and not (capabilities['nativeInput'] and capabilities['controls']):
-                raise ReaderError(409, 'authority', 'Manager native input authority is unavailable; reselect')
-        return state, envelope(targetRef=targetRef, source='host', role='Manager',
+            if mutation:
+                if action == 'control':
+                    if not capabilities['controls']:
+                        raise ReaderError(409, 'refused', 'native runtime controls are unavailable for this Manager; Send remains independent')
+                elif not capabilities['nativeInput']:
+                    raise ReaderError(409, 'authority', 'Manager native input authority is unavailable; reselect')
+        backend = 'antigravity' if is_agy else 'claude'
+        return state, envelope(backend=backend, targetRef=targetRef, source='host', role='Manager',
             executionId=execution, generation=generation, currentGeneration=current,
-            uuid=state['native_uuid'], capabilities=capabilities,
+            uuid=uid, capabilities=capabilities,
             authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state))
 
     def _command(self, method, **params):
@@ -3853,15 +4338,20 @@ class ClaudeFacade:
     def _manager_operation(self, action, targetRef, executionId, generation, **fields):
         """Keep identity, receipt reconciliation and one intent together on the control lane.
 
-        A Send's receipt carries the host's answer as three flags: ``accepted`` (durable and not withheld),
-        ``withheld`` (the host wrote nothing to the agent and never sends it later) and ``uncertain`` (it may have
-        reached the agent; never when withheld). The browsers show each as it is; none is ever resent."""
+        A Send's receipt carries the host's answer as distinct facts: ``accepted``, ``withheld``,
+        and ``uncertain`` (and for Antigravity, ``consumed``, ``responded``, ``completed``,
+        with ``acknowledged`` proved only by exact native user-input consumption, never an
+        assistant row). The browsers show each as it is; none is ever resent."""
         recovery = action in ('receipt', 'control-receipt')
         state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
-                                               mutation=action in ('send', 'control'))
+                                               mutation=action in ('send', 'control'), action=action)
+        is_agy = is_agy_execution(executionId)
         if action == 'state':
-            return {**result, 'liveState': self._live_state(state), 'openIncidents': self._open_incidents(state)}
+            return {**result, 'liveState': self._live_state(state),
+                    'openIncidents': [] if is_agy else self._open_incidents(state)}
         if action == 'resolve-incident':
+            if is_agy:
+                raise ReaderError(409, 'refused', 'incident disposition is not supported for Neon Managers')
             # Dan's disposition of one open incident (an escalation addressed to him) through the
             # host's own resolve verb: recorded on the incident, never a Send or a native control.
             incident, disposition = fields['incidentId'], fields['disposition']
@@ -3879,29 +4369,46 @@ class ClaudeFacade:
             mid = fields['messageUuid']
             if not canonical_uuid(mid) or not isinstance(fields['original'], str) or not isinstance(fields['submitted'], str) or not fields['submitted']:
                 raise ReaderError(400, 'schema', 'canonical message UUID and exact original/nonempty submitted text required')
-            value = self._call('receipt', execution_id=executionId, message_uuid=mid)
-            if value is not None:
-                if value.get('original') != fields['original'] or value.get('submitted') != fields['submitted']:
-                    raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
+            if is_agy:
+                if fields.get('steer') is True:
+                    raise ReaderError(409, 'refused', 'Neon Managers accept idle Send only; mid-turn steering is not supported, so your words stay in the draft')
+                value = self._call('antigravity', operation='receipt', execution_id=executionId, message_uuid=mid)
+                if value is not None:
+                    if value.get('original') != fields['original'] or value.get('submitted') != fields['submitted']:
+                        raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
+                else:
+                    self.validate_target(targetRef)
+                    value = self._command('antigravity', operation='send', execution_id=executionId,
+                                          generation=generation, message_uuid=mid,
+                                          original=fields['original'], submitted=fields['submitted'],
+                                          only_if_idle=True)
             else:
-                self.validate_target(targetRef)
-                # A steer goes to the busy Manager now: Claude Code queues it and hands it to the
-                # model at its next tool step. Same receipt journal, never a resend.
-                method = 'steer' if fields.get('steer') is True else 'send'
-                try:
-                    value = self._command(method, execution_id=executionId, generation=generation,
-                        mid=mid, original=fields['original'], submitted=fields['submitted'])
-                except ReaderError as error:
-                    if method == 'steer' and error_code(error) == UNKNOWN_METHOD:
-                        raise ReaderError(409, 'refused', 'this Claude host predates Send while the Manager '
-                            'is busy (its guarded restart enables it); nothing was sent') from error
-                    raise
+                value = self._call('receipt', execution_id=executionId, message_uuid=mid)
+                if value is not None:
+                    if value.get('original') != fields['original'] or value.get('submitted') != fields['submitted']:
+                        raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
+                else:
+                    self.validate_target(targetRef)
+                    # A steer goes to the busy Manager now: Claude Code queues it and hands it to the
+                    # model at its next tool step. Same receipt journal, never a resend.
+                    method = 'steer' if fields.get('steer') is True else 'send'
+                    try:
+                        value = self._command(method, execution_id=executionId, generation=generation,
+                            mid=mid, original=fields['original'], submitted=fields['submitted'])
+                    except ReaderError as error:
+                        if method == 'steer' and error_code(error) == UNKNOWN_METHOD:
+                            raise ReaderError(409, 'refused', 'this Claude host predates Send while the Manager '
+                                'is busy (its guarded restart enables it); nothing was sent') from error
+                        raise
         elif action == 'receipt':
             mid = fields['messageUuid']
             if not canonical_uuid(mid):
                 raise ReaderError(400, 'schema', 'canonical message UUID required')
-            value = self._call('receipt', execution_id=executionId, message_uuid=mid)
+            value = (self._call('antigravity', operation='receipt', execution_id=executionId, message_uuid=mid)
+                     if is_agy else self._call('receipt', execution_id=executionId, message_uuid=mid))
         elif action == 'control':
+            if is_agy:
+                raise ReaderError(409, 'refused', 'native runtime controls are not supported for Neon Managers; idle Send remains available')
             rid = fields['requestId']
             if not canonical_uuid(rid):
                 raise ReaderError(400, 'schema', 'canonical request UUID required')
@@ -3920,6 +4427,8 @@ class ClaudeFacade:
             value = self._command('begin_control', execution_id=executionId, generation=generation,
                 request_id=rid, operation=operation, authority='explicit pane Manager control', **params)
         elif action == 'control-receipt':
+            if is_agy:
+                raise ReaderError(409, 'refused', 'native runtime controls are not supported for Neon Managers')
             rid = fields['requestId']
             if not canonical_uuid(rid):
                 raise ReaderError(400, 'schema', 'canonical request UUID required')
@@ -3932,13 +4441,34 @@ class ClaudeFacade:
                 'receipt does not match exact execution/generation; query only, never resend')
         if action in ('send', 'receipt'):
             if value is not None:
-                # Item 108: a withheld input never reached the agent (the host wrote nothing to it and never sends
-                # it later), so it is neither accepted nor uncertain; an uncertain one may have reached it.
-                withheld = value.get('status') == 'withheld' or value.get('withheld') is True
-                value = {**value, 'accepted': value.get('durable') is True and not withheld, 'withheld': withheld,
-                         'uncertain': not withheld and (value.get('status') == 'uncertain' or
-                         (not value.get('completed') and bool(state.get('infrastructure_error') or
-                          state.get('state') == 'ownership_unknown')))}
+                if is_agy:
+                    withheld = value.get('status') == 'not admitted' or value.get('withheld') is True
+                    consumed = value.get('consumed') is True
+                    completed = value.get('completed') is True
+                    consumption_unknown = (bool(value.get('consumption_unknown'))
+                                           or value.get('status') == 'consumption_unknown')
+                    # Distinct facts: durable admission is accepted, never consumption;
+                    # only exact native USER_INPUT consumption acknowledges input (never an assistant row).
+                    uncertain = not withheld and (
+                        consumption_unknown or value.get('status') == 'uncertain'
+                        or (not consumed and not completed and (
+                            state.get('owner') != 'owned' or value.get('responded') is True))
+                    )
+                    value = {
+                        **value,
+                        'accepted': value.get('durable') is True and value.get('accepted') is True and not withheld,
+                        'withheld': withheld,
+                        'uncertain': uncertain,
+                        'acknowledged': bool(consumed and not uncertain and not withheld),
+                    }
+                else:
+                    # Item 108: a withheld input never reached the agent (the host wrote nothing to it and never sends
+                    # it later), so it is neither accepted nor uncertain; an uncertain one may have reached it.
+                    withheld = value.get('status') == 'withheld' or value.get('withheld') is True
+                    value = {**value, 'accepted': value.get('durable') is True and not withheld, 'withheld': withheld,
+                             'uncertain': not withheld and (value.get('status') == 'uncertain' or
+                             (not value.get('completed') and bool(state.get('infrastructure_error') or
+                              state.get('state') == 'ownership_unknown')))}
             return {**result, 'status': 'accepted' if action == 'send' else 'receipt', 'receipt': value}
         return {**result, 'controlReceipt': value}
 
@@ -3946,7 +4476,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.reconnect,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One control intent reconnects an ended registered Manager by exact execution and expected old generation; a host gap is waited out first, outside lane and budget; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
+    #   comment=One control intent reconnects an ended registered Manager (Claude reconnect or Antigravity resume) by exact execution and expected old generation; a host gap is waited out first, outside lane and budget; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
     # ]
     def reconnect(self, targetRef, executionId, generation):
         """Reconnect with only this operation's extended observer budget, after any host gap.
@@ -3972,31 +4502,51 @@ class ClaudeFacade:
         kind, (execution, expected) = self._get_target(targetRef)
         if execution != executionId or type(generation) is not int or generation < 1 or expected != generation:
             raise ReaderError(409, 'target-mismatch', 'exact registered execution and expected generation required')
+        uid = execution_uuid(execution)
+        is_agy = is_agy_execution(execution)
+        if uid is None:
+            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions reconnect')
         # One reconnect may run the host's launch preflight before it answers: lengthen
         # only this reader's observation window, never a host deadline.
         deadline = getattr(self, '_deadline', None)
         if deadline is not None:
             self._deadline = deadline = max(deadline, time.monotonic() + RECONNECT_OBSERVER_BUDGET)
-        state = self._call('state', execution_id=execution)
-        if (state.get('execution_id') != execution or state.get('native_uuid') != execution[3:]
-                or not canonical_uuid(execution[3:]) or state.get('role') != 'Manager'):
+        state = (normalize_agy_record(self._call('antigravity', operation='state', execution_id=execution))
+                 if is_agy else self._call('state', execution_id=execution))
+        state_uid = (state.get('host_uuid') or state.get('native_uuid')) if isinstance(state, dict) else None
+        if (not isinstance(state, dict) or state.get('execution_id') != execution
+                or state_uid != uid or state.get('role') != 'Manager'):
             raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions reconnect')
         current = state.get('generation')
         if type(current) is not int or current < generation:
             raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
         if self._ended(state):
+            if is_agy and current != generation:
+                raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
             blocked = self._reconnect_blockers(state)
             if blocked:
-                unproved = state.get('state') == 'ownership_unknown' or state.get('owner') in ('unknown', 'draining')
+                unproved = (state.get('state') == 'ownership_unknown'
+                            or state.get('owner') in ('unknown', 'draining')
+                            or (is_agy and state.get('owner') != 'gone'))
                 raise ReaderError(409, 'ownership' if unproved else 'refused', blocked[0])
         elif not self._ownership_settled(state):
             raise ReaderError(409, 'ownership', 'ownership is not proved settled; reconnect withheld')
         try:
-            # The pane's ORIGINAL expected generation is what the host decides on: a live
-            # newer owner may be reused for it, while a stale generation whose transport is
-            # ended refuses rather than resuming a conversation the pane no longer knows.
-            record = self._client_call(self.command_client, 'reconnect', deadline=deadline,
-                                       execution_id=execution, generation=generation)
+            if is_agy:
+                # Reuse an already-live generation idempotently; resume only when ended and proved gone.
+                if not self._ended(state):
+                    record = state
+                else:
+                    record = normalize_agy_record(
+                        self._client_call(self.command_client, 'antigravity', deadline=deadline,
+                                          operation='resume', execution_id=execution)
+                    )
+            else:
+                # The pane's ORIGINAL expected generation is what the host decides on: a live
+                # newer owner may be reused for it, while a stale generation whose transport is
+                # ended refuses rather than resuming a conversation the pane no longer knows.
+                record = self._client_call(self.command_client, 'reconnect', deadline=deadline,
+                                           execution_id=execution, generation=generation)
         except ReaderError:
             raise
         except HostNotSent as error:
@@ -4007,17 +4557,22 @@ class ClaudeFacade:
             # A lost reconnect reply is not an uncertain Send: reconnect is idempotent.
             raise ReaderError(502, 'reply-lost',
                 'host reconnect reply unavailable; reconnect is idempotent — re-read state or Send again') from error
+        record_uid = (record.get('host_uuid') or record.get('native_uuid')) if isinstance(record, dict) else None
         if (not isinstance(record, dict) or record.get('execution_id') != execution
-                or record.get('native_uuid') != execution[3:] or record.get('role') != 'Manager'):
+                or record_uid != uid or record.get('role') != 'Manager'):
             raise ReaderError(502, 'reply-mismatch', 'host reconnect answered a different session; re-read state')
         current = record.get('generation')
         if type(current) is not int or current < generation:
             raise ReaderError(502, 'reply-mismatch', 'host reconnect answered an impossible generation; re-read state')
-        return envelope(targetRef=self._ref('archive' if self._ended(record) else 'target', (execution, current)),
+        backend = 'antigravity' if is_agy else 'claude'
+        extra = ({'sessionRef': self._ref('session', (execution, current)),
+                  'scopeRef': self._ref('scope', (execution, current, 'main'))} if is_agy else {})
+        return envelope(backend=backend,
+            targetRef=self._ref('archive' if self._ended(record) else 'target', (execution, current)),
             executionId=execution, previousGeneration=generation, generation=current,
-            uuid=record['native_uuid'], role='Manager', state=record.get('state', 'unknown'),
+            uuid=uid, role='Manager', state=record.get('state', 'unknown'),
             liveState=self._live_state(record), lifecycle=self._lifecycle(record),
-            capabilities=self._capabilities(record))
+            capabilities=self._capabilities(record), **extra)
 
     @classmethod
     def _ownership_settled(cls, record):
@@ -4036,6 +4591,17 @@ class ClaudeFacade:
             kind, (execution, generation) = self._get_target(targetRef)
             archived = kind == 'archive'
             state = self._authority_state(execution, generation, archived)
+            if is_agy_execution(execution):
+                page = self._call('antigravity', operation='events', execution_id=execution, offset=0, limit=1)
+                if not isinstance(page, dict):
+                    raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable')
+                epoch = _agy_url_epoch(page.get('epoch'))
+                total = int(page.get('total') or 0)
+                return envelope(backend='antigravity', targetRef=targetRef, fileEpoch=epoch, indexRevision=total,
+                                executionId=execution, generation=generation, status='valid',
+                                authority=self._authority(archived), archived=archived,
+                                lifecycle=self._lifecycle(state),
+                                capabilities=self._capabilities(state))
             # This is session authority, not a path read: use the observed epoch without
             # probing rows (or draining history) on a Send/control validation path.
             idx = self._cached_index(execution) or self._index_live(execution)
@@ -4045,11 +4611,75 @@ class ClaudeFacade:
                             lifecycle=self._lifecycle(state),
                             capabilities=self._capabilities(state))
 
+    def _agy_context(self, targetRef, targetRevision, execution, generation, archived, mode, budgetBytes, before):
+        """Exact-generation Antigravity Refine context from stored Host events; admits only genuine prose."""
+        self._authority_state(execution, generation, archived)
+        raw_rows, offset, epoch, total = [], 0, None, 0
+        while True:
+            page = self._call('antigravity', operation='events', execution_id=execution, offset=offset, limit=200)
+            if not isinstance(page, dict):
+                raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable')
+            page_epoch = _agy_url_epoch(page.get('epoch'))
+            if epoch is None:
+                epoch = page_epoch
+                total = int(page.get('total') or 0)
+            elif page_epoch != epoch:
+                raise ReaderError(409, 'stale-epoch', 'host epoch changed during context read; retry')
+            batch = [r for r in (page.get('rows') or ()) if isinstance(r, dict)]
+            raw_rows.extend(batch)
+            if not page.get('has_more') or not batch:
+                break
+            offset = page.get('next_offset') if type(page.get('next_offset')) is int else (offset + len(batch))
+        self._authority_state(execution, generation, archived)
+        boundary = len(raw_rows)
+        history, exclusions = HistoryBlocks(mode, budgetBytes), []
+        found = before is None
+        for raw in reversed(raw_rows):
+            if not found:
+                found = raw.get('uuid') == before
+                continue
+            event = self._agy_event(execution, epoch, raw)
+            if event['textBytes'] > BODY_LIMIT:
+                exclusions.append({'uuid': event['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
+                continue
+            admitted = conversation_rows.context_prose(event)
+            if admitted is None:
+                if event['kind'] in ('user', 'assistant') and not event['isMeta'] and not event['text'].strip():
+                    continue
+                exclusions.append({'uuid': event['uuid'], 'kind': 'filtered',
+                                   'reason': 'meta/tool/unknown'})
+                continue
+            label, prose = admitted
+            status = history.add(event['uuid'], label, prose)
+            if status != 'fits':
+                if status == 'truncated':
+                    history.users += event['kind'] == 'user'
+                break
+            history.users += event['kind'] == 'user'
+        if not found:
+            raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
+        result, boundaries = history.finish()
+        frozen = (execution, epoch, 'main', boundary, boundary)
+        leaf = self._ref('leaf', frozen)
+        return envelope(
+            backend='antigravity',
+            targetRef=targetRef, targetRevision=targetRevision, storeRef=self.store_ref,
+            sessionRef=self._ref('session', (execution, generation)),
+            scopeRef=self._ref('scope', (execution, generation, 'main')),
+            leafRef=leaf, fileEpoch=epoch, leafUuid=canonical_leaf(raw_rows),
+            indexRevision=total, executionId=execution, generation=generation, source='host',
+            rowSource='host', authority=self._authority(archived), archived=archived,
+            contextIdentity=self._ref('context', (execution, generation, epoch, boundary, boundary)),
+            text=result, bytes=len(result.encode()), turns=len(boundaries), users=history.users,
+            historyMode=mode, historyBoundaries=boundaries,
+            readAt=int(time.time() * 1000), exclusions=exclusions[:100], status='stored',
+        )
+
     # @beacon[
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. An unsettled native body stays unread and reaches that rule as partial, preserving the shared body batches. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; each exclusion carries a typed kind (replay_diagnostic, body_limit, filtered) beside its human reason; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
+    #   comment=History-lane exact-generation Refine (Claude and Antigravity) admits through conversation_rows.context_prose using projected row facts: genuine user/assistant prose only, never metadata, tool observations or unknown native records. Replay diagnostics and BODY_LIMIT stay first; each exclusion carries a typed kind (replay_diagnostic, body_limit, filtered) beside its human reason; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
@@ -4063,6 +4693,9 @@ class ClaudeFacade:
         with self.history_lock:
             kind, (execution, generation) = self._get_target(targetRef)
             archived = kind == 'archive'
+            if is_agy_execution(execution):
+                return self._agy_context(targetRef, targetRevision, execution, generation, archived,
+                                         mode, budgetBytes, before)
             self._authority_state(execution, generation, archived)
             stored = self._rows_available(execution)
             idx = self._row_set(execution) if stored else self._index_live(execution)

@@ -20,7 +20,7 @@
       // These are the same page owners phoneRefine already uses. They are ports,
       // not replacement context readers or a second target/selection mechanism.
       const history = omit ? null : await host.context(target, settings, context);
-      const native = target && (target.backend === 'claude' || target.source === 'host');
+      const native = target && (target.backend === 'claude' || target.backend === 'antigravity' || target.source === 'host');
       if (!omit && native) await host.validatePin(target, history, context);
       const doubt = refine.doubtedWords(context.job.passage, context.doubted);
       const parts = host.parts(settings);
@@ -29,7 +29,8 @@
         thinking: settings.thinking, outputTokens: settings.outputTokens, system: payload.system,
         user: payload.user, anthropicUser: payload.anthropicUser, routerCache: true,
         cacheKey: omit ? 'no-context' : target?.backend === 'opencode'
-          ? 'opencode:' + target.sessionId : 'claude:' + (target?.executionId || target?.uuid), signal: context.signal });
+          ? 'opencode:' + target.sessionId
+          : (target?.backend === 'antigravity' ? 'antigravity:' : 'claude:') + (target?.executionId || target?.uuid), signal: context.signal });
       if (context.signal?.aborted) throw new Error('Refine cancelled');
       if (!omit && native) await host.validatePin(target, history, context);
       host.completed?.(result, settings, 'refine');

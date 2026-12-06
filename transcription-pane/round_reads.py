@@ -110,7 +110,7 @@ class RoundReads:
     @staticmethod
     def check_session(session):
         if not isinstance(session, str) or not item_keys.SESSION.fullmatch(session):
-            raise ValueError('a canonical session key (claude:cc-… or opencode:ses_…) is required')
+            raise ValueError('a canonical session key (claude:cc-…, antigravity:agy-…, or opencode:ses_…) is required')
 
     def path(self, session):
         return self.folder / shard_name(session)

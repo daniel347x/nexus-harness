@@ -145,7 +145,9 @@
   function claudeVerdict(data, target, targetRevision, mode, budgetBytes) {
     if (!data || typeof data !== 'object') return 'identity';
     if (data.schemaVersion === 1 && data.historyMode !== undefined && data.historyMode !== mode) return 'mode';
-    if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.status !== 'stored') return 'identity';
+    const expectedBackend = target?.backend === 'antigravity' || (typeof target?.executionId === 'string' && target.executionId.startsWith('agy-'))
+      ? 'antigravity' : 'claude';
+    if (data.schemaVersion !== 1 || data.backend !== expectedBackend || data.status !== 'stored') return 'identity';
     if (data.targetRevision !== targetRevision) return 'identity';
     if (typeof data.text !== 'string' || data.bytes !== utf8Bytes(data.text)) return 'identity';
     if (mode === 'budgeted' && !(data.bytes <= budgetBytes)) return 'identity';
@@ -258,7 +260,7 @@
       const source = captured(identity);
       const selected = capturedChoice(choice);
       if (selected.mode === 'none') return noneSlice(source);
-      if (source && source.backend === 'claude') {
+      if (source && (source.backend === 'claude' || source.backend === 'antigravity')) {
         const target = source.target || {}, mode = selected.mode;
         const url = contextUrl('/api/claude/context', [
           'targetRef=' + encodeURIComponent(target.targetRef),
@@ -385,6 +387,7 @@
         const info = data?.targetInfo;
         if (!info || typeof info !== 'object') throw new Error('Claude frozen context witness missing; text kept');
         if (!['source', 'executionId', 'generation', 'uuid', 'role'].every(key => info[key] === target[key]) ||
+            (typeof target.backend === 'string' && typeof info.backend === 'string' && info.backend !== target.backend) ||
             info.scope !== (target.scope || 'main') ||
             !['leafRef', 'fileEpoch', 'contextIdentity'].every(key => info[key] === witness[key])) {
           throw Object.assign(new Error('Claude frozen context changed; text kept'), { stale: true });

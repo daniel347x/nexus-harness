@@ -4,8 +4,9 @@
  */
 (function(root) {
   'use strict';
-  const backend = t => t?.backend === 'opencode' || t?.source === 'opencode' ? 'opencode' : 'claude';
-  const identity = t => ({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation});
+  const backend = t => t?.backend === 'opencode' || t?.source === 'opencode' ? 'opencode' :
+    t?.backend === 'antigravity' || (typeof t?.executionId === 'string' && t.executionId.startsWith('agy-')) ? 'antigravity' : 'claude';
+  const identity = t => ({schemaVersion:1,backend:backend(t) === 'antigravity' ? 'antigravity' : 'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation});
   const query = (t, extra={}) => { const {schemaVersion,backend,...fields}=identity(t); return new URLSearchParams({...fields,...extra}); };
   // The six exact receipt fields and safe queued-steer rule are phoneApplyReceipt's
   // existing rules, re-homed without its removed delivered-but-uncleared record.
@@ -15,9 +16,10 @@
     if (r.execution_id !== op.target.executionId || r.generation !== op.target.generation || r.message_uuid !== op.messageUuid ||
         r.original !== op.original || r.submitted !== op.submitted || r.durable !== true)
       throw new Error('Exact receipt mismatch; never clear or resend');
-    const queued=op.steer && r.queued === true && r.uncertain !== true && r.status !== 'uncertain' && r.cancelled !== true;
+    const isAgy=backend(op.target) === 'antigravity';
+    const queued=!isAgy && op.steer && r.queued === true && r.uncertain !== true && r.status !== 'uncertain' && r.cancelled !== true;
     const acknowledged=r.acknowledged === true || !!queued;
-    if (!acknowledged && (r.cancelled || r.withheld || r.uncertain || r.status === 'uncertain' || r.completed))
+    if (!acknowledged && (r.cancelled || r.withheld || r.uncertain || r.status === 'uncertain' || r.status === 'consumption_unknown' || r.completed))
       throw new Error('The host did not acknowledge delivery; words and the send id stay.');
     return {acknowledged,queued:!!queued};
   }
@@ -25,7 +27,7 @@
   //   id=opc-pane@createComposerDelivery,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Phone delivery for one captured pill and retained send id. Claude uses messageUuid and the existing readiness and exact ACK rules; OpenCode preserves initial validation and any known creation witness then uses the same operationId native-id owner and exact receipt matcher. Pending evidence only polls the same id; failure keeps words in the core. No browser Send journal or selector is created.,
+  //   comment=Phone delivery for one captured pill and retained send id. Claude and Antigravity (Neon) share messageUuid, readiness and exact ACK rules (Antigravity stays idle-Send only, never mid-turn steer); OpenCode preserves initial validation and any known creation witness then uses the same operationId native-id owner and exact receipt matcher. Pending evidence only polls the same id; failure keeps words in the core. No browser Send journal or selector is created.,
   // ]
   function create(host, {opencode=root.opcOpenCodeManager} = {}) {
     const pause = host.delay || (ms => new Promise(resolve=>setTimeout(resolve,ms)));
@@ -33,7 +35,8 @@
       const target=await host.claudeReady(context.to,context);
       if (target.executionId !== context.to.executionId || target.uuid !== context.to.uuid)
         throw new Error('Readiness resolved a different Manager; words stay.');
-      const op={target,messageUuid:context.sendId,original:context.text,submitted:context.text.trim(),steer:!!host.busy(target.liveState)};
+      const isAgy=backend(target) === 'antigravity';
+      const op={target,messageUuid:context.sendId,original:context.text,submitted:context.text.trim(),steer:!isAgy && !!host.busy(target.liveState)};
       const body={...identity(target),messageUuid:op.messageUuid,original:op.original,submitted:op.submitted,...(op.steer ? {steer:true} : {})};
       let data=await host.claudeRequest('/api/claude/send',body,context);
       for (;;) {
