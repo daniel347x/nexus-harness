@@ -538,3 +538,28 @@ def test_background_task_and_settlement_typed_fields_beat_text_fallback(tmp_path
             store2.db.close()
     finally:
         store.db.close()
+
+
+def test_p22_system_message_task_completion_persisted_on_native_entries(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        native = '00000000-0000-4000-8000-000000000001'
+        record = record_at(tmp_path, native=native)
+        observer = Transcript(store, record)
+        rows = background_rows()
+        payload = source_at(tmp_path, record, rows)
+        assert observer.observe(payload)['ok']
+        comp_entry = next(e for e in store.agy_records('native', record['host_uuid'])
+                          if e['normalized']['step_index'] == 20)
+        assert comp_entry['task_completion'] == {
+            'task_id': native + '/task-17',
+            'outcome': 'finished',
+            'step_index': 20,
+            'cursor': comp_entry['normalized']['cursor'],
+        }
+        # Non-completion rows have no task_completion field
+        start_entry = next(e for e in store.agy_records('native', record['host_uuid'])
+                           if e['normalized']['step_index'] == 17)
+        assert 'task_completion' not in start_entry
+    finally:
+        store.db.close()

@@ -378,32 +378,36 @@ def test_a_terminal_error_rings_failed_only_when_structured_and_not_interrupted(
 
 def test_attention_while_the_native_writer_may_be_live_warns_and_never_reads_idle():
     env = ran(Agy())
-    env.host.put(AGY, phase="attention", occupied=True, own_turn="running", terminal_error=None,
+    env.host.put(AGY, phase="attention", occupied=True, own_turn="idle", terminal_error=None,
                  reasons=["required result r1 compacted"])
     env.step(T0 + 5)
     ring = env.rings[-1]
     assert ring["kind"] == "attention" and ring["reasons"][:2] == ["required result r1 compacted", LIVE]
-    assert env.state() == "busy"                         # its writer may still run: never idle, never ended
+    assert env.state() == "attention"                    # P22: Bug-2 occupied mask deleted; stopped faulted owned -> attention
     facts = inbox.ring_facts({"target": AGY, "key": AGY}, 4, "", kind="attention", reasons_=ring["reasons"])
     assert LIVE in facts["summary"] and facts["summary"].startswith("agy-ce8ae5de")
 
 
 def test_a_gone_owner_after_a_warm_restart_is_attention_named_never_rested():
-    """§3.5 warm host restart: the gone-owner phase (Q1) is attention; a host restart up to the window before it names
-    the closed pipe, and the stop is never rested (death.stop_cause never rests a native stop); the session reads
-    ended. Unproved absence (occupied) keeps the live-writer warning."""
+    """§3.5 warm host restart + P22 _agy_state: gone+done+!occupied -> ended; gone+attention+!occupied -> attention;
+    gone+occupied -> busy (unproved absence keeps live-writer warning); never rested by a restart."""
     env = ran(Agy(restarts=[{"cause": "a Claude host restart", "at": T0 + 2, "sessions": None}]))
     env.host.put(AGY, phase="attention", owner="gone", occupied=False,
                  reasons=["native frontend exited without settled completion"])
     env.step(T0 + 5)
     ring = env.rings[-1]
     assert ring["kind"] == "attention" and any("closed its native pipe" in r for r in ring["reasons"])
-    assert env.state() == "ended" and LIVE not in ring["reasons"]
+    assert env.state() == "attention" and LIVE not in ring["reasons"]
     gone = ran(Agy(), AGY2)
     gone.host.put(AGY2, phase="attention", owner="gone", occupied=True, reasons=["no process witness"])
     gone.step(T0 + 5)
     assert gone.rings[-1]["kind"] == "attention" and LIVE in gone.rings[-1]["reasons"]
-    assert gone.state(AGY2) == "ended"
+    assert gone.state(AGY2) == "busy"
+    settled_gone = ran(Agy(), OTHER)
+    settled_gone.host.put(OTHER, owner="gone", **SETTLED)
+    settled_gone.socket(note(("## Result", marker(OTHER))))
+    settled_gone.step(T0 + 5)
+    assert settled_gone.state(OTHER) == "ended"
 
 
 def test_an_execution_absent_on_a_reachable_host_rings_gone_and_closes():

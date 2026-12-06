@@ -1307,3 +1307,81 @@ def test_u03_oc_meta_program_prints_the_paused_line(monkeypatch, capsys):
     g["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert calm.step(T0 + 200)["errors"] == []
     assert calm.program(P).pause is None and "paus" not in oc_meta.show_program(calm.program(P)).lower()
+
+
+def test_p22_meta_session_fresh_and_busy_now_parity_across_three_backends(monkeypatch, capsys):
+    """P22 §8 & §10.2 #5: Meta.session(sid, fresh=True) reads via feed.phase without mutating SQLite,
+    oc.sh meta session --fresh wires through, and Meta._busy_now refreshes agy- row['phase'], OpenCode
+    shells() (failing closed to silent) + owned_watches, and Claude is_waiting + owned_watches."""
+    import json
+    import oc_meta
+    from engine.meta import feeds as F
+    from claude_headless.catalog import rules as cc_rules
+
+    # Claude catalog rules.is_waiting & card_of['waiting']
+    assert cc_rules.RULES_VERSION == 3
+    rec_wake = {"execution_id": C1, "native_uuid": C1[3:], "owner": "host", "state": "ready",
+                "native_session_state": "idle", "native_wake_pending": True, "last_input_uuid": "u1"}
+    assert cc_rules.is_waiting(rec_wake) is True
+    assert cc_rules.card_of(rec_wake)["waiting"] is True
+    rec_idle = {**rec_wake, "native_wake_pending": False}
+    assert cc_rules.is_waiting(rec_idle) is False and cc_rules.card_of(rec_idle)["waiting"] is False
+
+    agy_id = "agy-11111111-2222-4333-8444-555555555555"
+    mem_agy = F.MemoryAntigravity()
+    mem_agy.put(agy_id, program=P, phase="gone", owner="gone", occupied=False,
+                labels={"title": "Neon worker"}, created=T0, recency=T0)
+    feeds = {
+        "claude": MemoryClaude([card(C1, title=f"{P}-001 · Demo", busy=False, waiting=False)]),
+        "opencode": MemoryOpenCode([{"id": "ses_oc1", "title": "OC", "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                                     "metadata": {"program": P, "kind": "seat"}}]),
+        "antigravity": F.HostAntigravity(mem_agy),
+        "journal": MemoryJournal(),
+        "records": MemoryRecords(),
+    }
+    feeds["records"].roots[P] = {"name": f"{P} Demo #prog", "note": QUICK_NOTE, "id": "root-uuid",
+                                 "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
+                                 "children": []}
+    store = Store.memory()
+    meta = Meta(store, None, feeds=feeds, clock=lambda: T0)
+    assert meta.step(T0)["errors"] == []
+
+    # SQLite index now holds stale phase="gone" for agy_id, idle for C1 and ses_oc1
+    assert meta.session(agy_id).state.value == "ended"
+    assert meta.session(C1).state.value == "idle"
+    assert meta.session("ses_oc1").state.value == "idle"
+
+    # Mutate live backend state WITHOUT stepping the index:
+    mem_agy.put(agy_id, program=P, phase="waiting", owner="owned", own_turn="idle", fully_idle=False,
+                occupied=True, delivery_attention=True, labels={"title": "Neon worker"}, created=T0, recency=T0 + 5)
+    feeds["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=False, waiting=True))
+    feeds["opencode"].running_shells = {"ses_oc1": [{"id": "sh_1", "status": "running"}]}
+
+    # 1. Meta.session(sid, fresh=True) reads fresh phase via feed.phase without mutating SQLite
+    before_sessions = store.read("SELECT * FROM meta_sessions ORDER BY id")
+    before_events = store.events()
+    assert meta.session(agy_id, fresh=True).state.value == "waiting"
+    assert meta.session(C1, fresh=True).state.value == "waiting"
+    assert meta.session("ses_oc1", fresh=True).state.value == "waiting"
+    assert store.read("SELECT * FROM meta_sessions ORDER BY id") == before_sessions
+    assert store.events() == before_events                                  # zero SQLite mutation
+
+    # oc.sh meta session --fresh CLI passes fresh=True
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **kw: meta)
+    assert oc_meta.main(["session", agy_id, "--fresh", "--json"]) == 0
+    cli_doc = json.loads(capsys.readouterr().out)
+    assert cli_doc["state"]["value"] == "waiting"
+
+    # 2. Meta.sessions(..., fresh=True) -> _busy_now updates agy- row['phase'], OC shells(), Claude is_waiting
+    batch = meta.sessions([agy_id, C1, "ses_oc1"], fresh=True)
+    assert batch[agy_id].state.value == "waiting"            # stale row['phase'] == 'gone' did NOT override fresh card
+    assert batch[C1].state.value == "waiting"                # Claude card waiting=True preserved
+    assert batch["ses_oc1"].state.value == "waiting"         # OpenCode shells() picked up
+
+    # 3. OpenCode shells() error fails closed to silent (UNKNOWN, never idle)
+    def shells_down():
+        raise ConnectionError("shell endpoint unreachable")
+    feeds["opencode"].shells = shells_down
+    failed = meta.sessions(["ses_oc1", C1], fresh=True)
+    assert failed["ses_oc1"].state.value == "UNKNOWN" and is_silent(failed["ses_oc1"].coverage["opencode"])
+    assert failed[C1].state.value == "waiting"

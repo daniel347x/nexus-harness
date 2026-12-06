@@ -705,7 +705,8 @@ def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float 
                 try:
                     receipt = oc_agy.deliver(host, eid, record["generation"], message, mid, stamp=stamp,
                                              only_if_idle=True)
-                    base = "waiting in background" if oc_steer._agy_waiting_in_background(record) else "idle"
+                    from claude_headless import antigravity
+                    base = "waiting in background" if antigravity.has_background_work(record) else "idle"
                     return receipt["message_uuid"], waited(base, clock() - t0, laps), record, notes
                 except SeatError as e:
                     from claude_headless.errors import BUSY_CODES

@@ -1,60 +1,68 @@
 #!/usr/bin/env python3
-"""seat_turn.py — how a seat's turn ended: one question, one answer, for both backends (R10 [ap:AFOLBN], a binding
-reading of spec [ap:VXED27] §6 and §20).
+"""seat_turn.py — one deep cross-backend lifecycle module for Claude, OpenCode, and Antigravity/Neon (P22 [ap:GKMXW8]).
 
     turn_end(session_id, *, host=None, record=None, receipt=None) -> TurnEnd
+    read_state(handle, *, host=None) -> tuple[str, str, TurnEnd]
+    state_dict(session_id, backend, turn) -> dict
+    format_state_line(session_id, backend, turn) -> str
 
-``TurnEnd`` (frozen): ``phase`` · ``error`` · ``reasons`` · ``evidence``.
+``TurnEnd`` (frozen): ``phase`` · ``error`` · ``reasons`` · ``evidence`` · ``owner`` · ``resumable`` ·
+``delivery_attention`` · ``live`` (property).
 
-- ``phase``: ``starting`` (Claude: launching, or its first message still being sent) · ``running`` · ``waiting`` (its
-  turn ended idle on background work of its own, which resumes it: an OpenCode background shell, a Claude background
-  task) · ``recovering`` (Claude: the host sends one ``continue``) · ``done`` · ``attention`` · ``gone`` (the backend
-  says the session no longer exists: OpenCode 404, a Claude record unknown to the host or archived) · ``unknown`` (the
-  backend could not be read: it decides nothing, never ``done``).
-- ``error``: None, or ``{"category", "text"}`` when the turn ended on an error its backend recorded, never matched on
-  words: OpenCode's error on the newest assistant message or on the server's idle marker (or the marker's outcome
-  ``failed``), the category ``interrupted`` when the marker says the turn was interrupted, else ``failed``; Claude's
-  result flagged ``is_error`` / ``terminal_error``, the category the host's classifier recorded (``interrupted`` for
-  an authorized interrupt). An error always reads ``attention``: an error is never a clean end.
-- ``reasons``: lines in plain words (an error's own line among them).
-- ``evidence``: what a caller needs for its own record: OpenCode ``messages`` and ``idle`` (the closing marker);
-  Claude ``record``, ``receipt``, ``recovery`` and ``result`` (the newest result: a background-task wake-up's when it
-  is the newest of all, else the newest input's).
-- ``word``: the phase as ``oc.sh wait``, ``status`` and the listings print it; they never had a word for waiting, so a
-  session waiting on its own background work reads ``running`` there.
+- ``phase``: ``starting`` · ``running`` · ``waiting`` (own turn ended idle on background work/shells/wakes/watches) ·
+  ``recovering`` (Claude: host sending one ``continue``) · ``done`` · ``attention`` · ``gone`` · ``unknown``.
+- ``live``: ``True`` for ``LIVE_PHASES`` (``starting``, ``running``, ``waiting``, ``recovering``), ``False`` for
+  settled phases (``done``, ``attention``, ``gone``), ``None`` for ``unknown``.
+- ``owner``: typed host owner (``host`` · ``draining`` · ``owned`` · ``gone`` · ``unknown``) or ``None`` for OpenCode /
+  absent / unreachable records.
+- ``resumable``: ``True`` iff the process exited (``owner == "gone"``) yet a follow-up transparently resumes it.
+- ``delivery_attention``: ``True`` iff ``phase in LIVE_PHASES`` and Antigravity has a current-turn required delivery in
+  ``("incomplete", "unknown", "compacted")``.
+- ``error``: ``None`` or ``{"category": str, "text": str}`` uniformly across all three backends and ``seat-state/1``.
+- ``reasons``: lines in plain words.
+- ``evidence``: backend-specific evidence held for callers so nothing is read twice (OpenCode ``session``, ``messages``,
+  ``idle``; Claude ``record``, ``receipt``, ``recovery``, ``result``, ``busy_kinds``; Antigravity ``record``, ``receipt``).
 
-Two adapters stand behind the call, each where its backend's readers live and private to it: OpenCode's in
-``oc_seat`` (``oc_seat._turn_end``: ``wait_phase``, the error reader ``_turn_error``), Claude's in ``oc_claude``
-(``oc_claude._turn_end``: the record's phase ``_seat_phase``, ``_last_result``, ``_wake_result``, ``_turn_error``).
-The call dispatches by the id's backend (``cc-`` or a bare canonical UUID is Claude's, anything else OpenCode's). It
-never raises for a backend that cannot be read: that is ``unknown``.
-Explicit ``agy-`` host ids dispatch first to Antigravity's host phase projection. Its native conversation UUID is
-not another accepted host-id spelling. Job collection adds the socket Result and required delivery checks in the
-ordinary seat adapter; neither changes the native phase.
-
-What a caller already holds is passed, so nothing is read twice (Claude's only: an OpenCode turn end is one read of
-its server, ``wait_phase``):
-- ``record``: the session's host record as the caller read it (the host's ``state``, or a list row). It is judged as
-  given; with ``host`` too, its pending recovery, its newest input's receipt (or, while busy, its pending inputs' receipts)
-  are read through that host. With no ``host``, nothing more is read: a list row's answer (its receipt unread, so an
-  error only the receipt holds is not seen).
-- ``receipt``: an input's receipt: the turn on THAT input, judged from the receipt alone, nothing read (a question's
-  own turn: ``oc_ask``). A background-task wake-up after it is another turn.
-- ``host``: the Claude host to read through (``oc_backend.HostConnection``, or anything with its ``call(method,
-  **params)``, e.g. Meta's one connection per pass). With nothing given, a new connection's one fast attempt.
+Three private adapters stand behind ``turn_end``: ``oc_agy._turn_end`` (Antigravity/Neon), ``oc_claude._turn_end``
+(Claude Code: ``_seat_phase_typed``, ``_read_turn``, ``_last_result``, ``_wake_result``, ``_turn_error``), and
+``oc_seat._turn_end`` (OpenCode: ``wait_phase``, ``_turn_error``). ``turn_end`` never raises for an unreachable backend
+(returns ``TurnEnd("unknown", ...)``).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 PHASES = ("starting", "running", "waiting", "recovering", "done", "attention", "gone", "unknown")
+LIVE_PHASES = frozenset({"starting", "running", "waiting", "recovering"})
+BLOCKING_PHASES = frozenset({"starting", "running", "waiting", "recovering", "unknown"})
+
+PHASE_ICONS = {
+    "starting": "🛫",
+    "running": "⚙️",
+    "waiting": "⏳",
+    "recovering": "⏸️",
+    "done": "✅",
+    "attention": "⚠️",
+    "gone": "🪦",
+    "unknown": "❓",
+}
+
+
+class HandleError(ValueError):
+    """Typed handle validation/ambiguity error (never matched on English prose)."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code       # "invalid_handle" | "ambiguous_handle"
+        self.message = message
 
 
 # @beacon[
 #   id=seat-turn@TurnEnd,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Frozen cross-backend turn-end result (phase, error, reasons, evidence); its .word property silently collapses waiting into running for legacy status and wait callers.,
+#   comment=Frozen cross-backend lifecycle verdict (phase, live, owner, resumable, delivery_attention, error, reasons, evidence) plus read_state, state_dict, and format_state_line; word waiting-erasure property deleted.,
 # ]
 @dataclass(frozen=True)
 class TurnEnd:
@@ -63,18 +71,22 @@ class TurnEnd:
     error: dict | None = field(default=None, hash=False)
     reasons: tuple[str, ...] = ()
     evidence: dict = field(default_factory=dict, hash=False, compare=False)
+    owner: str | None = None
+    resumable: bool = False
+    delivery_attention: bool = False
 
     @property
-    def word(self) -> str:
-        """The phase as ``oc.sh wait``, ``status`` and the listings print it (running for waiting)."""
-        return "running" if self.phase == "waiting" else self.phase
+    def live(self) -> bool | None:
+        if self.phase == "unknown":
+            return None
+        return self.phase in LIVE_PHASES
 
 
 # @beacon[
 #   id=seat-turn@turn_end,
 #   slice_labels=opc-engine,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Shared internal cross-backend lifecycle dispatcher: routes agy- to oc_agy._turn_end, cc- to oc_claude._turn_end, and everything else to oc_seat._turn_end. Never raises (unreadable backends return unknown); no Conductor CLI exposes it directly today.,
+#   comment=Shared cross-backend lifecycle oracle backing oc.sh seat state, seat info, oc_standing.read_session, Meta.session(fresh=True), Meta feeds, Switchboard return_lanes, and preflight: routes agy- to oc_agy._turn_end, cc- to oc_claude._turn_end, else oc_seat._turn_end; never raises (unreadable backends return unknown).,
 # ]
 def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None) -> TurnEnd:
     """How ``session_id``'s newest turn ended (see the module's docstring for the shape and what may be passed)."""
@@ -90,3 +102,101 @@ def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt:
                         "OpenCode turn end is read from its server")
     import oc_seat
     return oc_seat._turn_end(session_id)
+
+
+def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
+    """Resolve ``handle`` across all three backends without word-matching prose or OpenCode full-list fetches.
+
+    Returns ``(canonical_id, backend, turn)`` or raises :class:`HandleError` ONLY for malformed/ambiguous handles.
+    """
+    import oc_backend
+    from claude_headless.errors import EXECUTION_NOT_FOUND
+
+    h = str(handle or "").strip().strip("`'\"")
+    if not h or any(ch.isspace() for ch in h):
+        raise HandleError("invalid_handle", f"❌ invalid session handle {handle!r}")
+
+    low = h.lower()
+    if low.startswith("agy-"):
+        import oc_agy
+        if eid := oc_agy.exact_id(h):
+            return eid, "antigravity", turn_end(eid, host=host)
+        flat = low[4:].replace("-", "")
+        if not re.fullmatch(r"[0-9a-f]{8,}", flat):
+            raise HandleError(
+                "invalid_handle",
+                f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters",
+            )
+        try:
+            conn = host or oc_agy.connect(wait=False)
+            eid = oc_agy.resolve_id(h, conn)
+        except oc_backend.SeatError as e:
+            if e.code in ("invalid_handle", "ambiguous_handle"):
+                raise HandleError(e.code, str(e)) from None
+            if e.code == EXECUTION_NOT_FOUND and not e.lost:
+                return h, "antigravity", TurnEnd("gone", reasons=(str(e),))
+            return h, "antigravity", TurnEnd("unknown", reasons=(str(e),))
+        except OSError as e:
+            return h, "antigravity", TurnEnd("unknown", reasons=(str(e),))
+        return eid, "antigravity", turn_end(eid, host=conn)
+
+    if low.startswith("cc-") or oc_backend._CANONICAL.fullmatch(low):
+        body = low[3:] if low.startswith("cc-") else low
+        if oc_backend._CANONICAL.fullmatch(body):
+            eid = "cc-" + body
+            return eid, "claude", turn_end(eid, host=host)
+        flat = body.replace("-", "")
+        if not re.fullmatch(r"[0-9a-f]{8,}", flat):
+            raise HandleError(
+                "invalid_handle",
+                f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it",
+            )
+        try:
+            conn = host or oc_backend.connect(require_seats=False, wait=False)
+            eid = oc_backend.resolve_claude_id(h, conn, wait=False)
+        except oc_backend.SeatError as e:
+            if e.code in ("invalid_handle", "ambiguous_handle"):
+                raise HandleError(e.code, str(e)) from None
+            if e.code == EXECUTION_NOT_FOUND and not e.lost:
+                return h, "claude", TurnEnd("gone", reasons=(str(e),))
+            return h, "claude", TurnEnd("unknown", reasons=(str(e),))
+        except OSError as e:
+            return h, "claude", TurnEnd("unknown", reasons=(str(e),))
+        return eid, "claude", turn_end(eid, host=conn)
+
+    return h, "opencode", turn_end(h)
+
+
+def state_dict(session_id: str, backend: str, turn: TurnEnd) -> dict:
+    """Build the canonical ``seat-state/1`` JSON dict (exact 10 keys)."""
+    err = None
+    if isinstance(turn.error, dict):
+        err = {
+            "category": str(turn.error.get("category") or "unknown"),
+            "text": str(turn.error.get("text") or turn.error.get("message") or ""),
+        }
+    return {
+        "schema": "seat-state/1",
+        "session": session_id,
+        "backend": backend,
+        "phase": turn.phase,
+        "live": turn.live,
+        "owner": turn.owner,
+        "resumable": bool(turn.resumable),
+        "delivery_attention": bool(turn.delivery_attention),
+        "error": err,
+        "reasons": list(turn.reasons),
+    }
+
+
+def format_state_line(session_id: str, backend: str, turn: TurnEnd) -> str:
+    """Canonical Line 1 verdict headline shared by ``oc.sh seat state`` and ``oc.sh seat info``."""
+    icon = PHASE_ICONS.get(turn.phase, "❓")
+    status = "live" if turn.live is True else ("settled" if turn.live is False else "unknown")
+    where = f"{backend} (owner={turn.owner})" if turn.owner else backend
+    parts = [f"{icon} {session_id}", turn.phase, status, where]
+    if turn.resumable:
+        parts.append("resumable")
+    if turn.delivery_attention:
+        parts.append("delivery_attention")
+    return " · ".join(parts)

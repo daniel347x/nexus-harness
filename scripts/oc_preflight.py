@@ -1106,27 +1106,6 @@ def check_agy_host(r: Report) -> None:
 
 
 # @beacon[
-#   id=oc_preflight@_agy_state_busy,
-#   slice_labels=opc-seat-lifecycle,
-#   kind=ast,
-#   comment=Preflight Antigravity liveness composition returning (busy, phase, detail): marks a seat busy whenever phase is in (starting, running, waiting, unknown) OR oc_agy.socket_occupied(rec) is True.,
-# ]
-def _agy_state_busy(rec: dict) -> tuple[bool, str, str]:
-    """Read-only liveness of one Antigravity state record (no collection, no wait_ready) → (busy, phase, detail)."""
-    import oc_agy
-    phase = str(rec.get("phase") or "unknown")
-    reasons = rec.get("reasons") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
-    busy = phase in ("starting", "running", "waiting", "unknown") or oc_agy.socket_occupied(rec)
-    detail = "; ".join(str(x) for x in reasons)[:160]
-    if not detail:
-        detail = (f"phase {phase}, owner {rec.get('owner') or 'unknown'}, own_turn {rec.get('own_turn') or 'unknown'}"
-                  if busy else "idle")
-    return busy, phase, detail
-
-
-# @beacon[
 #   id=oc_preflight@check_claude_host,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
@@ -1213,8 +1192,11 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
                               f"the Antigravity host cannot say ({str(e).lstrip('❌ ').splitlines()[0][:160]})"))
                 continue
             if rec is not None:
-                busy, _, detail = _agy_state_busy(rec)
+                import seat_turn
+                turn = seat_turn.turn_end(sid, record=rec)
+                busy = turn.phase in seat_turn.BLOCKING_PHASES or oc_agy.socket_occupied(rec)
                 if busy:
+                    detail = "; ".join(turn.reasons)[:160] or turn.phase
                     found.append((label + " (Antigravity)", detail))
         elif records is None:
             found.append((label + " (Claude Code)", f"the Claude host cannot say ({problem})"))
@@ -1298,8 +1280,11 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
                 if rec is None:
                     r.bad(f"{label} status", "the Antigravity host cannot say: no record for this session")
                 else:
-                    busy, phase, detail = _agy_state_busy(rec)
-                    (r.bad if busy else r.ok)(f"{label} {phase}", detail)
+                    import seat_turn
+                    turn = seat_turn.turn_end(aid, record=rec)
+                    busy = turn.phase in seat_turn.BLOCKING_PHASES or oc_agy.socket_occupied(rec)
+                    detail = "; ".join(turn.reasons)[:160] or (turn.phase if busy else "idle")
+                    (r.bad if busy else r.ok)(f"{label} {turn.phase}", detail)
             except Exception as e:  # noqa: BLE001
                 r.bad(f"{label} status", f"the Antigravity host cannot say: {str(e).splitlines()[0][:160]}")
         else:

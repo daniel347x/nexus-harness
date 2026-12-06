@@ -45,6 +45,7 @@ def agy_running(eid=AGY_1, phase="running"):
 
 
 def test_other_busy_conductors_checks_antigravity_read_only_without_collection_or_wait_ready(monkeypatch):
+    assert not hasattr(oc_preflight, "_agy_state_busy")
     states = {AGY_1: agy_running(AGY_1, "running"), AGY_2: agy_idle(AGY_2)}
     connect_calls = []
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: connect_calls.append(kw) or object())

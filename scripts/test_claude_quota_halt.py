@@ -97,7 +97,7 @@ def test_lockout_ends_the_turn_halts_and_closes_without_session_recovery(tmp_pat
             assert host.store.path(sid, 1, "stdin").read_bytes() == stdin
             assert host.state(sid)["generation"] == 1
             # `oc.sh seat wait/info/sessions`: attention, one line naming the reset and the way back.
-            phase, reasons = oc_claude._seat_phase(host.state(sid))
+            phase, reasons, _ = oc_claude._seat_phase_typed(host.state(sid))
             assert phase == "attention" and len(reasons) == 1
             assert "HALTED: Max usage limit reached (seven_day" in reasons[0] and "follow-up" in reasons[0]
         finally:
@@ -119,7 +119,7 @@ def test_capacity_429_keeps_its_native_retry(tmp_path):
             assert session.record.get("quota_halt") is None and session.record["native_retry_active"] is True
             assert not [c for c in host.store.records("controls", session.sid) if c.get("subtype") == "interrupt"]
             assert session.process.returncode is None and not incidents(host, "quota_halt")
-            assert oc_claude._seat_phase(host.state(session.sid))[0] == "running"
+            assert oc_claude._seat_phase_typed(host.state(session.sid))[0] == "running"
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -209,7 +209,7 @@ def test_operator_send_after_resume_is_a_new_generation_and_clears_the_halt(tmp_
             assert row["generation"] == 2
             fresh = host.sessions[sid]
             await until(lambda: fresh.record.get("initialized") and not fresh.record.get("setting_control_pending"))
-            assert oc_claude._seat_phase(host.state(sid))[0] == "attention"   # the escalation stays until answered
+            assert oc_claude._seat_phase_typed(host.state(sid))[0] == "attention"   # the escalation stays until answered
             mid = str(uuid.uuid4())
             await fresh.send(mid, "plain", "ORIGINAL")                       # any ordinary input answers it
             await until(lambda: host.store.get("receipts", sid, mid)["acknowledged"])
@@ -382,7 +382,7 @@ def test_seat_wait_on_a_halted_worker_needs_attention(tmp_path, record):
 
 def test_seat_phase_of_a_resumed_generation_is_not_halted():
     record = halted_record() | {"generation": 2, "owner": "host", "state": "ready", "pending_escalations": []}
-    assert oc_claude._seat_phase(record, receipt={"completed": True})[0] == "done"
+    assert oc_claude._seat_phase_typed(record, receipt={"completed": True})[0] == "done"
 
 
 # --------------------------------------------------- shared notice-delivery helpers (inert CLI/fake clock)

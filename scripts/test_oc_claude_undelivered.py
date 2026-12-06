@@ -121,7 +121,7 @@ def test_a_running_turn_and_an_ordinary_pending_input_read_as_before(tmp_path):
 
 
 def test_the_newest_inputs_withheld_is_never_delivered_not_effects_uncertain():
-    P = oc_claude._seat_phase
+    P = lambda *a, **kw: oc_claude._seat_phase_typed(*a, **kw)[:2]
     for receipt in (stuck_receipt("m", "withheld"),
                     stuck_receipt("m", "withheld", released_by_operator={"disposition": "checked"})):
         phase, reasons = P(live(last_input_uuid="m"), receipt=receipt)

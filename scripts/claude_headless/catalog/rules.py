@@ -19,9 +19,9 @@ import json
 import math
 import re
 
-RULES_VERSION = 2
+RULES_VERSION = 3
 """The version of the rules a card is derived with (catalog_meta's ``rules_version``); bump it with any rule change
-(2: ``start_settled`` gives every card its real ``settled``, line E)."""
+(2: ``start_settled`` gives every card its real ``settled``, line E; 3: ``card_of`` carries ``waiting`` via ``is_waiting``)."""
 
 START_SETTLED_VERSION = 1
 """The version of ``start_settled`` alone, the rule behind the card's ``settled`` (line E, [ap:BQKQDF] 99(4)(b),
@@ -142,6 +142,22 @@ def is_busy(record):
     return False
 
 
+def is_waiting(record):
+    """True when a live Claude host record is idle on its own turn yet waiting on background work or a due wake."""
+    if record.get("owner") not in ("host", "draining"):
+        return False
+    if record.get("state") in ("launching", "initializing"):
+        return False
+    if record.get("pending_message_uuids") or record.get("pending_recovery"):
+        return False
+    if record.get("native_session_state") != "idle":
+        return False
+    if record.get("native_retry_active") or record.get("native_queued_turns"):
+        return False
+    return bool(record.get("background_tasks") or record.get("background_unsettled")
+                or record.get("native_wake_pending"))
+
+
 # @beacon[
 #   id=opc@rules.collection_refusal,
 #   slice_labels=opc-basic,
@@ -215,7 +231,8 @@ def card_of(record):
             "socket": record.get("socket"), "parent": record.get("parent"),
             "model": record.get("requested_model"), "effort": record.get("requested_effort"),
             "created": record.get("first_launched_at") or record.get("context_generation_started_at"),
-            "busy": is_busy(record), "state": record.get("state"), "owner": record.get("owner"), "labels": labels,
+            "busy": is_busy(record), "waiting": is_waiting(record), "state": record.get("state"),
+            "owner": record.get("owner"), "labels": labels,
             "archived": archived or False,   # a tombstone: trimmed into 📦 History, never resumable
             "native_uuid": record.get("native_uuid"), "generation": record.get("generation"), "cwd": record.get("cwd"),
             "recency": recency(record), "exit_code": record.get("exit_code"), "close_reason": record.get("close_reason"),

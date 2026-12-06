@@ -102,8 +102,11 @@ def _read_background_task(row, expected_task):
     return None
 
 
-def _read_task_completion(candidate, expected_task):
-    """Typed-first task completion outcome reader with one flagged SYSTEM_MESSAGE fallback for agy 1.5.25."""
+def _read_any_task_completion(candidate, native_session_id=None):
+    """Typed-first task completion reader with one flagged SYSTEM_MESSAGE fallback for agy 1.5.25.
+
+    Returns ``{'task_id': str, 'outcome': 'finished' | 'was canceled'}`` or ``None``.
+    """
     has_typed = False
     task_id = None
     sender = None
@@ -142,20 +145,37 @@ def _read_task_completion(candidate, expected_task):
                                 break
     if has_typed:
         matched_id = task_id if task_id is not None else sender
-        if matched_id != expected_task:
+        if not matched_id or outcome is None:
             return None
-        if sender is not None and sender != expected_task:
+        if task_id is not None and sender is not None and sender != task_id:
             return None
-        return outcome
+        if native_session_id and not matched_id.startswith(native_session_id + '/task-'):
+            return None
+        return {'task_id': matched_id, 'outcome': outcome}
     # Flagged external-runtime fallback: native agy 1.5.25 emits no typed task_id/outcome fields on SYSTEM_MESSAGE rows.
     text = candidate.get('content')
     if not isinstance(text, str) or not text.endswith('\n</SYSTEM_MESSAGE>'):
         return None
-    pattern = (re.escape(_SYSTEM_MESSAGE_HEADER) + r'\[Message\] timestamp=\S+ sender=' + re.escape(expected_task) +
-               r' priority=MESSAGE_PRIORITY_(?:HIGH|LOW) content=Task id "' + re.escape(expected_task) +
-               r'" (?P<outcome>finished|was canceled) with result:\n')
+    if not isinstance(native_session_id, str) or not native_session_id:
+        return None
+    tid_pat = re.escape(native_session_id) + r'/task-\d+'
+    pattern = (re.escape(_SYSTEM_MESSAGE_HEADER) + r'\[Message\] timestamp=\S+ sender=(?P<tid>' + tid_pat +
+               r') priority=MESSAGE_PRIORITY_(?:HIGH|LOW) content=Task id "(?P=tid)" '
+               r'(?P<outcome>finished|was canceled) with result:\n')
     match = re.match(pattern, text)
-    return match['outcome'] if match else None
+    if not match:
+        return None
+    return {'task_id': match['tid'], 'outcome': match['outcome']}
+
+
+def _read_task_completion(candidate, expected_task):
+    """Typed-first task completion outcome reader with one flagged SYSTEM_MESSAGE fallback for agy 1.5.25."""
+    native_id = (expected_task.rsplit('/task-', 1)[0]
+                 if isinstance(expected_task, str) and '/task-' in expected_task else None)
+    matched = _read_any_task_completion(candidate, native_id)
+    if matched is None or matched['task_id'] != expected_task:
+        return None
+    return matched['outcome']
 
 
 def _row_receipt_ids(row):
@@ -241,7 +261,7 @@ class Transcript:
     #   id=opc@agy_background_settlement,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Lookahead parser over transcript_full.jsonl for task-matched native async starts (GENERIC/MODEL/RUNNING): extracts native async starts and matching SYSTEM_MESSAGE task completions into entry.background_settlement to seal transcript offsets without falsely settling work; antigravity.py never wires these findings into record.tasks or wake_pending.,
+    #   comment=Lookahead parser over transcript_full.jsonl for task-matched native async starts (GENERIC/MODEL/RUNNING) alongside build_entry SYSTEM_MESSAGE task_completion extraction; both feed antigravity.Native.reconcile_background_tasks to maintain record.tasks and wake_pending deterministically.,
     # ]
     def background_settlement(self, row, lines, position):
         """Prove immutable async start bytes, not background work settlement.
@@ -356,6 +376,15 @@ class Transcript:
                      'output_tokens': row.get('output_tokens')}
             if settlement is not None:
                 entry['background_settlement'] = settlement
+            if kind == 'SYSTEM_MESSAGE' and origin == 'SYSTEM' and status == 'DONE':
+                matched = _read_any_task_completion(row, native)
+                if matched is not None:
+                    entry['task_completion'] = {
+                        'task_id': matched['task_id'],
+                        'outcome': matched['outcome'],
+                        'step_index': step,
+                        'cursor': cursor,
+                    }
             if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
                 expected = self.record['choices'].get('native_model_id')
                 if expected and row.get('model') != expected:

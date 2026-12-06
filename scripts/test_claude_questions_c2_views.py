@@ -113,7 +113,7 @@ class Questions:
                 "parent": lambda r: r.get("parent") == value, "ids": lambda r: r["execution_id"] in value,
                 "launched_by": lambda r: (r.get("labels") or {}).get("launched_by") == value,
                 "prefix": lambda r: r["native_uuid"].replace("-", "").startswith(value),
-                "fault": lambda r: rules.has_fault(r) and oc_claude._seat_phase(r)[0] == "unknown",
+                "fault": lambda r: rules.has_fault(r) and oc_claude._seat_phase_typed(r)[0] == "unknown",
                 "window": lambda r: not r.get("archived") and (rules.recency(r) or 0) >= time.time() - value}[by]
         rows = sorted(({**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, "summary": True}
                        for r in self.rows if keep(r)), key=lambda r: r["execution_id"])
@@ -649,5 +649,5 @@ def test_fault_rows_reads_the_fault_question_and_keeps_the_interim_until_the_cli
     host = Host(rows)
     assert C.fault_rows(C.observer_call(host)) == [] and [m for m, _ in host.calls] == ["inventory"]
     asked(rows)
-    want = sorted(r["execution_id"] for r in rows if rules.has_fault(r) and oc_claude._seat_phase(r)[0] == "unknown")
+    want = sorted(r["execution_id"] for r in rows if rules.has_fault(r) and oc_claude._seat_phase_typed(r)[0] == "unknown")
     assert want and sorted(r["execution_id"] for r in C.fault_rows(C.observer_call(host))) == want

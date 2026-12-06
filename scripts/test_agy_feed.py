@@ -40,11 +40,14 @@ def delivery(**values):
 
 
 def test_gone_owner_running_history_is_attention_not_running():
+    import seat_turn
     record = execution(owner='gone', own_turn='running', fully_idle=None,
                        final_response=None, active_response='old RPC', pending_inputs=['old input'])
     before = copy.deepcopy(record)
     assert phase(record, delivery()) == 'attention'
     assert record == before
+    turn = seat_turn.turn_end(record['execution_id'], record={**record, 'phase': 'attention'})
+    assert (turn.phase, turn.owner, turn.live) == ('attention', 'gone', False)
 
 
 @pytest.mark.parametrize('change', [
@@ -318,9 +321,9 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
         assert set(card) == {
             'id', 'execution_id', 'backend', 'native_session_id', 'generation', 'version', 'agy_version', 'updated_at',
             'role', 'agent', 'model', 'effort', 'program', 'socket', 'parent', 'labels', 'created', 'recency',
-            'last_input_uuid', 'last_input_at', 'owner', 'durability', 'state', 'phase', 'occupied', 'busy', 'ready',
-            'archived', 'own_turn', 'fully_idle', 'wake_pending', 'tasks', 'pending_inputs', 'delivery',
-            'terminal_error', 'reasons'}
+            'last_input_uuid', 'last_input_at', 'owner', 'durability', 'state', 'phase', 'delivery_attention',
+            'occupied', 'busy', 'ready', 'archived', 'own_turn', 'fully_idle', 'wake_pending', 'tasks',
+            'pending_inputs', 'delivery', 'terminal_error', 'reasons'}
         assert list(feed.store.db.iterdump()) == before
     finally:
         feed.store.db.execute('PRAGMA query_only=OFF')

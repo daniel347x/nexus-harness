@@ -78,19 +78,20 @@ def turn(*, error=None, outcome=None, idle_error=None, assistant=True):
     return out
 
 
-@pytest.mark.parametrize("kw, phase, word", [
-    (dict(messages=turn(), active=[SES]), "running", "running"),
-    (dict(messages=turn(), inbox=[{"id": "q"}]), "running", "running"),
-    (dict(messages=turn()[:-1]), "running", "running"),                       # newest message not the idle marker
-    (dict(messages=turn(), shells=True), "waiting", "running"),                # idle, its own background shell running
-    (dict(messages=turn()), "done", "done"),
-    (dict(messages=turn(), fail=OpenCodeError(404, "", "no such session")), "gone", "gone"),
-    (dict(messages=turn(), fail=ConnectionError("refused")), "unknown", "unknown"),
+@pytest.mark.parametrize("kw, phase, live", [
+    (dict(messages=turn(), active=[SES]), "running", True),
+    (dict(messages=turn(), inbox=[{"id": "q"}]), "running", True),
+    (dict(messages=turn()[:-1]), "running", True),                            # newest message not the idle marker
+    (dict(messages=turn(), shells=True), "waiting", True),                    # idle, its own background shell running
+    (dict(messages=turn()), "done", False),
+    (dict(messages=turn(), fail=OpenCodeError(404, "", "no such session")), "gone", False),
+    (dict(messages=turn(), fail=ConnectionError("refused")), "unknown", None),
 ])
-def test_opencode_phases_through_its_adapter(monkeypatch, kw, phase, word):
+def test_opencode_phases_through_its_adapter(monkeypatch, kw, phase, live):
     server(monkeypatch, **kw)
     got = seat_turn.turn_end(SES)
-    assert (got.phase, got.word, got.error) == (phase, word, None)
+    assert (got.phase, got.live, got.error) == (phase, live, None)
+    assert not hasattr(got, "word")
 
 
 @pytest.mark.parametrize("kw, category, text", [
@@ -149,23 +150,25 @@ def receipt(*results, mid="u2", **kw):
     return {"message_uuid": mid, "completed": True, "status": "completed", "results": [dict(r) for r in results], **kw}
 
 
-@pytest.mark.parametrize("host, phase, word", [
-    (Host(record(state="initializing")), "starting", "starting"),
-    (Host(record(native_session_state="running", pending_message_uuids=["u2"])), "running", "running"),
-    (Host(record(background_tasks={"b1": {}})), "waiting", "running"),
+@pytest.mark.parametrize("host, phase, live", [
+    (Host(record(state="initializing")), "starting", True),
+    (Host(record(native_session_state="running", pending_message_uuids=["u2"])), "running", True),
+    (Host(record(background_tasks={"b1": {}})), "waiting", True),
+    (Host(record(native_wake_pending=True, native_session_state="idle")), "waiting", True),
     (Host(record(pending_recovery="r1"), recoveries=[{"recovery_id": "r1", "status": "scheduled", "reason": "crash"}]),
-     "recovering", "recovering"),
-    (Host(record(), {"u2": receipt(CLEAN)}), "done", "done"),
-    (Host(record(pending_escalations=["i1"]), {"u2": receipt(CLEAN)}), "attention", "attention"),
-    (Host(record(archived={"at": 1}), {"u2": receipt(CLEAN)}), "gone", "gone"),
-    (Host(state_error=RuntimeError("unknown exact execution ID")), "gone", "gone"),
-    (Host(state_error=ConnectionError("no host")), "unknown", "unknown"),
-    (Host(record(owner="unknown", state="ownership_unknown")), "unknown", "unknown"),
-], ids=["starting", "running", "waiting", "recovering", "done", "attention", "archived", "unknown id", "unreachable",
-        "ownership unknown"])
-def test_claude_phases_through_its_adapter(host, phase, word):
+     "recovering", True),
+    (Host(record(), {"u2": receipt(CLEAN)}), "done", False),
+    (Host(record(pending_escalations=["i1"]), {"u2": receipt(CLEAN)}), "attention", False),
+    (Host(record(archived={"at": 1}), {"u2": receipt(CLEAN)}), "gone", False),
+    (Host(state_error=oc_claude.SeatError("unknown exact execution ID", code="execution_not_found")), "gone", False),
+    (Host(state_error=ConnectionError("no host")), "unknown", None),
+    (Host(record(owner="unknown", state="ownership_unknown")), "unknown", None),
+], ids=["starting", "running", "waiting", "wake_pending", "recovering", "done", "attention", "archived", "unknown id",
+        "unreachable", "ownership unknown"])
+def test_claude_phases_through_its_adapter(host, phase, live):
     got = seat_turn.turn_end(EID, host=host)
-    assert (got.phase, got.word, got.error) == (phase, word, None)
+    assert (got.phase, got.live, got.error) == (phase, live, None)
+    assert not hasattr(got, "word")
 
 
 @pytest.mark.parametrize("host, category, reasons", [
@@ -205,10 +208,12 @@ def test_what_a_caller_holds_is_not_read_again():
 
 
 def test_the_shape_is_one_frozen_answer():
-    got = seat_turn.TurnEnd("waiting", None, ("x",))
+    got = seat_turn.TurnEnd("waiting", None, ("x",), owner="owned", delivery_attention=True)
     with pytest.raises(dataclasses.FrozenInstanceError):
         got.phase = "done"
-    assert (got.word, seat_turn.TurnEnd("done").word) == ("running", "done")
+    assert not hasattr(got, "word")
+    assert (got.live, got.owner, got.resumable, got.delivery_attention) == (True, "owned", False, True)
+    assert seat_turn.TurnEnd("done").live is False and seat_turn.TurnEnd("unknown").live is None
     assert set(seat_turn.PHASES) == {"starting", "running", "waiting", "recovering", "done", "attention", "gone",
                                      "unknown"}
 
@@ -267,7 +272,7 @@ def test_the_doorbells_and_the_view_read_a_held_record_as_before():
     r = bell_record(FORK, "worker", forked_from=M, labels={"kind": "fork"}, background_tasks={"b1": {}})
     ss = oc_doorbells.sessions_from([r], [])
     found = oc_doorbells.started_sessions(ss, [M], set(), {FORK}, set())
-    assert "· running" in oc_doorbells.render([M], scopes(bell_record()), [], found, ss, [], 165)   # waiting: running
+    assert "· waiting" in oc_doorbells.render([M], scopes(bell_record()), [], found, ss, [], 165)   # P22: waiting preserved
     rows = [record(execution_id=EID, background_tasks={"b1": {}}), record(execution_id=EID[:-1] + "3", archived={"at": 1}),
             record(execution_id=EID[:-1] + "4", pending_escalations=["i1"])]
     listed = oc_claude_view.inventory(SimpleNamespace(call=lambda method, **p: rows))
@@ -278,14 +283,14 @@ def test_the_doorbells_and_the_view_read_a_held_record_as_before():
 
 # ------------------------------------------------------------------------------- the surface: one call, readers private
 
-READERS = {"_seat_phase", "_last_result", "_wake_result", "_turn_error", "_read_turn", "_turn_end", "_input_turn",
-           "_last_api_error", "_error_words"}
+READERS = {"_seat_phase", "_seat_phase_typed", "_last_result", "_wake_result", "_turn_error", "_read_turn", "_turn_end",
+           "_input_turn", "_last_api_error", "_error_words"}
 ADAPTERS = {"oc_seat.py", "oc_claude.py", "seat_turn.py"}
-NAMED = {("claude_catalog_compare.py", "_seat_phase")}   # the Catalog's fault column against its one rule (reason there)
+NAMED = {("claude_catalog_compare.py", "_seat_phase_typed")}   # the Catalog's fault column against its one rule (reason there)
 
 
 def test_one_public_call_and_the_readers_private_to_their_adapter():
-    for gone in ("seat_phase", "last_result", "wake_result", "turn_error"):
+    for gone in ("seat_phase", "_seat_phase", "last_result", "wake_result", "turn_error"):
         assert not hasattr(oc_claude, gone), gone
     assert not hasattr(oc_seat, "last_api_error")
     assert callable(oc_seat.wait_phase) and callable(oc_seat.outcome_of)   # the cost plan reads these: kept public
@@ -318,3 +323,121 @@ def test_the_live_event_rings_through_a_real_keeper_and_the_one_call(monkeypatch
         assert [p for p, _ in ended] == ["failed"] and verdicts == [("seat.failed", "peer", "batch")]
         assert [(r["kind"], r["event"], r["class"]) for r in rings] == [("failed", "seat.failed", "batch")]
         assert asked and set(asked) == {target}
+
+
+# ------------------------------------------------------------------------------- P22: read_state, seat state CLI, single-read info, fail-closed shells
+
+def test_p22_seat_state_cli_handle_resolution_and_json_contract(monkeypatch, capsys):
+    import json
+    import oc_agy
+    import oc_backend
+    import oc_common
+
+    # Exact missing ses_ -> gone (exit 0) WITHOUT calling oc_sessions() full-list endpoint
+    monkeypatch.setattr(oc_common, "oc_sessions", lambda: pytest.fail("seat state must never list all OpenCode sessions"))
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: pytest.fail("seat state must never list all OpenCode sessions"))
+    server(monkeypatch, [], fail=OpenCodeError(404, "SessionNotFoundError", "gone"))
+    assert oc_seat.main(["state", SES, "--json"]) == 0
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
+    assert len(lines) == 1                                    # single seat-state/1 JSON line; ZERO Contract C receipt
+    data = json.loads(lines[0])
+    assert set(data) == {"schema", "session", "backend", "phase", "live", "owner", "resumable", "delivery_attention",
+                         "error", "reasons"}
+    assert (data["schema"], data["session"], data["backend"], data["phase"], data["live"], data["error"]) == (
+        "seat-state/1", SES, "opencode", "gone", False, None)
+
+    # Unreachable OpenCode -> unknown (exit 5)
+    server(monkeypatch, [], fail=ConnectionError("refused"))
+    assert oc_seat.main(["state", SES, "--json"]) == 5
+    data_unk = json.loads(capsys.readouterr().out.strip())
+    assert (data_unk["phase"], data_unk["live"]) == ("unknown", None)
+
+    # Malformed handles -> HandleError exit 1 with unified {"category", "text"} error
+    for bad, want_backend in (("agy-short", "antigravity"), ("cc-1234", "claude"), ("   ", "opencode")):
+        assert oc_seat.main(["state", bad, "--json"]) == 1
+        err_doc = json.loads(capsys.readouterr().out.strip())
+        assert err_doc["schema"] == "seat-state/1" and err_doc["backend"] == want_backend
+        assert err_doc["error"]["category"] == "invalid_handle" and err_doc["error"]["text"]
+
+    # Ambiguous cc- and agy- prefixes -> exit 1 with {"category": "ambiguous_handle", "text": ...}
+    cc_a, cc_b = "cc-11111111-1111-4111-8111-111111111111", "cc-11111111-2222-4222-8222-222222222222"
+    cc_rows = [{"execution_id": cc_a, "native_uuid": cc_a[3:]},
+               {"execution_id": cc_b, "native_uuid": cc_b[3:]}]
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(
+        health={}, call=lambda m, **p: cc_rows))
+    assert oc_seat.main(["state", "cc-11111111", "--json"]) == 1
+    amb_cc = json.loads(capsys.readouterr().out.strip())
+    assert amb_cc["error"]["category"] == "ambiguous_handle" and cc_a in amb_cc["error"]["text"]
+
+    agy_a, agy_b = "agy-22222222-1111-4111-8111-111111111111", "agy-22222222-2222-4222-8222-222222222222"
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: SimpleNamespace(
+        call=lambda m, **p: [{"execution_id": agy_a}, {"execution_id": agy_b}]))
+    assert oc_seat.main(["state", "agy-22222222", "--json"]) == 1
+    amb_agy = json.loads(capsys.readouterr().out.strip())
+    assert amb_agy["error"]["category"] == "ambiguous_handle" and agy_a in amb_agy["error"]["text"]
+
+
+def test_p22_opencode_fail_closed_shells_0msg_grace_archived_and_do_wait_honesty(monkeypatch):
+    import time
+
+    # own_shells exception -> fail-closed unknown (NEVER done), exit 5 on seat state
+    def fail_shell(path, timeout=60):
+        if path == "/api/session/active":
+            return {}
+        if path.startswith("/api/session/"):
+            return {"id": SES, "location": {"directory": "/work"}, "time": {"created": int(time.time() * 1000)}}
+        if path == "/api/debug/location":
+            return [{"directory": "/work"}]
+        if path.startswith("/api/shell"):
+            raise ConnectionError("shell registry unavailable")
+        raise AssertionError(path)
+
+    monkeypatch.setattr(oc_seat, "oc_get", fail_shell)
+    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: turn())
+    got = seat_turn.turn_end(SES)
+    assert got.phase == "unknown" and "never assuming done" in got.reasons[0]
+
+    # Archived session -> gone
+    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
+        {"id": SES, "time": {"created": 1000, "archived": 2000}} if path.startswith("/api/session/") and path != "/api/session/active" else {}))
+    assert seat_turn.turn_end(SES).phase == "gone"
+
+    # 0-message never-ignited: within UNSENT_GRACE -> starting; past UNSENT_GRACE -> attention
+    now_ms = int(time.time() * 1000)
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
+        {"id": SES, "time": {"created": now_ms - 5000}} if path.startswith("/api/session/") and path != "/api/session/active" else {}))
+    assert seat_turn.turn_end(SES).phase == "starting"
+    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
+        {"id": SES, "time": {"created": now_ms - int((oc_seat.UNSENT_GRACE + 30) * 1000)}}
+        if path.startswith("/api/session/") and path != "/api/session/active" else {}))
+    stale = seat_turn.turn_end(SES)
+    assert stale.phase == "attention" and "no input was ever sent" in stale.reasons[0]
+
+    # do_wait timeout on waiting prints "still waiting" honestly (not "still running")
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
+    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("waiting", turn(), "idle, waiting on shell sh_1", {"id": SES}))
+    code, out = run(oc_seat.do_wait, SES, 0)
+    assert code == 2 and f"still waiting" in out and "still running" not in out
+
+
+def test_p22_cmd_info_single_read_on_claude_and_opencode_running_evidence(monkeypatch, capsys):
+    # Claude cmd_info calls _read_turn exactly once
+    calls = []
+    real_read = oc_claude._read_turn
+    fake_host = Host(record(native_wake_pending=True, native_session_state="idle"), {"u2": receipt(CLEAN)})
+    monkeypatch.setattr(oc_claude, "connect", lambda **kw: fake_host)
+    monkeypatch.setattr(oc_claude, "_quota", lambda *a, **kw: "🔋 Max quota: unknown")
+    monkeypatch.setattr(oc_claude, "context_report", lambda *a, **kw: {"ok": False, "reason": "fixture"})
+    monkeypatch.setattr(oc_claude, "_read_turn", lambda eid, **kw: calls.append(eid) or real_read(eid, host=fake_host))
+    assert oc_seat.main(["info", EID]) == 0
+    out = capsys.readouterr().out
+    assert calls == [EID]
+    assert out.splitlines()[0].startswith(f"⏳ {EID} · waiting · live · claude")
+
+    # OpenCode running populates evidence['session'] without fetching messages in wait_phase
+    server(monkeypatch, turn(), active=[SES])
+    got = seat_turn.turn_end(SES)
+    assert got.phase == "running" and got.evidence["session"]["id"] == SES and got.evidence["messages"] is None

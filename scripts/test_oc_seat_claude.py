@@ -399,7 +399,7 @@ def test_wait_and_info_route_cc_ids_and_name_oc_seat_in_their_hints(host, monkey
     code, out = cli(monkeypatch, "wait", done["execution_id"])
     assert code == 0 and "ALL DONE" in out
     code, out = cli(monkeypatch, "info", done["execution_id"])
-    assert code == 0 and out.startswith(f"ℹ️  {done['execution_id']} · DONE") and "ALL DONE" in out
+    assert code == 0 and out.startswith(f"✅ {done['execution_id']} · done · settled · claude (owner=host)") and "ALL DONE" in out
     code, out = cli(monkeypatch, "wait", eid_of(9))
     assert code == 1                                                           # unknown id: a SeatError, reported
 

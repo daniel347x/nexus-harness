@@ -53,14 +53,20 @@ from claude_headless.catalog.rules import has_fault
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import prose_flag  # noqa: E402  — the one prose flag funnel
+import oc_backend  # noqa: E402
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account, asks_questions, busy_sessions,
                         conductor_fork,
-                        connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
+                        cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_rows, quota_snapshot, question_pages, report, resolve_claude_id, same_socket, seat_busy,
                         start_lock)
 import oc_doorbell  # noqa: E402  (the one wake line; imports nothing of this module at load)
+
+
+def connect(*args, **kwargs):
+    """Thin module-level delegate to oc_backend.connect so patches on either oc_claude or oc_backend take effect."""
+    return oc_backend.connect(*args, **kwargs)
 
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh claude"
 """How messages name a follow-on command; a wrapping script (oc_seat, U1b) may set its own."""
@@ -68,6 +74,7 @@ HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/o
 RULE = "-" * 96
 READY_BUDGET = 3600.0  # how long start/follow-up watch a launch become ready before handing it back (never a kill)
 UNSENT_GRACE = READY_BUDGET + 300.0   # start's own observation budgets (ready + acknowledgement 120 s) plus margin
+BACKGROUND_BUSY_KINDS = frozenset({"background_tasks", "wake_pending", "watches"})
 
 
 # ------------------------------------------------------------------------------------ reading a record
@@ -178,11 +185,12 @@ def undelivered_line(record: dict, receipt: dict) -> str:
 #   id=oc-claude@_seat_phase_typed,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core Claude host-record phase decision tree (unknown on host fault or lost ownership, attention on quota_halt/launch failure/stuck inputs/escalations/unsent past grace, recovering on pending recovery, running on _busy_items or draining, else done) returning (phase, reasons, busy_kinds).,
+#   comment=Core Claude host-record phase decision tree: unknown on host fault or lost ownership, attention on quota_halt/launch failure/stuck inputs/escalations/unsent past grace, recovering on pending recovery, running on _busy_items or draining, else done.,
 # ]
 def _seat_phase_typed(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                       now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str], tuple[str, ...]]:
-    """Same as :func:`_seat_phase`, plus the typed busy kinds when ``phase == 'running'`` from active work markers."""
+    """The record's phase, plain reasons, and typed busy kinds (first half of a turn end; ``_read_turn`` adds waiting
+    and turn-end errors)."""
     owner, state = record.get("owner"), record.get("state")
     if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
         return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
@@ -236,25 +244,6 @@ def _seat_phase_typed(record: dict, *, recovery: dict | None = None, receipt: di
     if owner == "host" and record.get("native_state_required") and record.get("native_session_state") != "idle":
         return "running", [f"waiting for the native idle state ({record.get('native_session_state') or 'unknown'})"], ()
     return "done", [], ()
-
-
-# @beacon[
-#   id=oc-claude@_seat_phase,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=Private to the Claude adapter (_read_turn; callers ask seat_turn.turn_end): one host record (plus its pending recovery, last input's receipt and undelivered pending inputs) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation; a pending input no process will answer (withheld, or uncertain while it is not working) is attention naming the release, never running for ever (item 108). How the turn ended (an error) is _read_turn's, not this record's.,
-# ]
-def _seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
-                now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str]]:
-    """The record's phase, the first half of a turn end (``_read_turn`` adds how the turn ended). `done` needs the
-    newest input's receipt completed, nothing busy, no
-    pending recovery or escalation, and (for a live process that publishes native state) native idle. A live session
-    with no input yet is `starting` for UNSENT_GRACE seconds after launch (its `start` is still sending), then
-    `attention`. `stuck` (:func:`undelivered`) holds the pending inputs no process will answer as they stand: they
-    make the phase `attention`, each named with its release, where the pending set alone would read `running`. A
-    newest input that is `withheld` was never delivered, so it is never worded as effects uncertain."""
-    phase, reasons, _kinds = _seat_phase_typed(record, recovery=recovery, receipt=receipt, now=now, stuck=stuck)
-    return phase, reasons
 
 
 def quota_halt_text(record: dict, halt: dict) -> str:
@@ -349,7 +338,7 @@ def _input_turn(receipt: dict):
 #   id=oc-claude@_read_turn,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Full Claude turn-end oracle for seat_turn, status and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle-with-background-tasks or watches-only to waiting (while leaving native_wake_pending as running), and escalates recorded result errors via _turn_error to attention.,
+#   comment=Full Claude turn-end oracle for seat_turn, status, and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle BACKGROUND_BUSY_KINDS (background_tasks, wake_pending, watches) to waiting, populates owner and resumable, and escalates recorded result errors via _turn_error to attention.,
 # ]
 def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
     """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds
@@ -362,28 +351,32 @@ def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait
         record = host.call("state", execution_id=execution_id, **w)
         if not isinstance(record, dict):
             return TurnEnd("unknown", None, ("the host returned no session record",))
+    owner = record.get("owner")
     if record.get("archived"):
-        return TurnEnd("gone", None, ("its Claude session is archived",), {"record": record})
+        return TurnEnd("gone", None, ("its Claude session is archived",), {"record": record},
+                       owner=owner, resumable=False)
     busy, recovery, receipt, stuck = seat_busy(record), None, None, []
     if host is not None:
         recovery = _recovery(host, execution_id, record, wait=wait)
         stuck = undelivered(host, execution_id, record, wait=wait) if busy else []
         receipt = None if busy else _receipt(host, execution_id, record, wait=wait)
     phase, reasons, busy_kinds = _seat_phase_typed(record, recovery=recovery, receipt=receipt, stuck=stuck)
-    if phase in ("running", "starting") and not record.get("pending_message_uuids") and (
-            (record.get("native_session_state") == "idle"
-             and (record.get("background_tasks") or record.get("background_unsettled")))
-            or (busy_kinds and set(busy_kinds) == {"watches"})):
-        phase = "waiting"   # its turn ended on its own background tasks, or on stage-2 watches it owns: either wakes it
+    if (phase == "running" and not record.get("pending_message_uuids")
+            and busy_kinds and set(busy_kinds) <= BACKGROUND_BUSY_KINDS
+            and (record.get("native_session_state") == "idle" or set(busy_kinds) == {"watches"})):
+        phase = "waiting"   # its turn ended on background tasks, a due wake, or owned watches: each wakes it
     result = _wake_result(record) or _last_result(receipt)
     error = None
     if phase in ("done", "attention"):
         found = _turn_error(result)
         if found:   # the host's own attention reading (a halt, an escalation) stays first
             error, phase, reasons = found[0], "attention", [*reasons, found[1]]
+    resumable = bool(owner == "gone" and record.get("last_input_uuid")
+                     and record.get("state") not in ("launch_failed", "launch_blocked"))
     return TurnEnd(phase, error, tuple(reasons),
                    {"record": record, "receipt": receipt, "recovery": recovery, "result": result,
-                    "busy_kinds": busy_kinds})
+                    "busy_kinds": busy_kinds},
+                   owner=owner, resumable=resumable)
 
 
 # @beacon[
@@ -435,7 +428,7 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude-only JSON status view (oc.sh claude status and backing oc_claude.info): calls _read_turn with fast host reads by default, but projects TurnEnd.word so waiting is collapsed into running.,
+#   comment=Claude JSON status view (oc.sh claude status): calls _read_turn and exposes real turn.phase (preserving waiting) directly without word-property erasure.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
     host, eid = _resolve(execution_id, host, wait=wait)
@@ -443,7 +436,7 @@ def status(execution_id: str, *, host: HostConnection | None = None, wait: bool 
     record, recovery, receipt = (turn.evidence.get(k) for k in ("record", "recovery", "receipt"))
     if record is None:   # the host answered no record: nothing to describe
         raise SeatError(f"❌ Claude host state for {eid}: {'; '.join(turn.reasons)}", EXIT_UNKNOWN)
-    phase, reasons = turn.word, list(turn.reasons)
+    phase, reasons = turn.phase, list(turn.reasons)
     return {"execution_id": eid, "phase": phase, "reasons": reasons, "busy": seat_busy(record),
             "labels": record.get("labels") or {}, "role": record.get("role"), "agent": record.get("agent"),
             "model": record.get("requested_model"), "effort": record.get("requested_effort"),
@@ -1433,7 +1426,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude blocking wait loop polling _read_turn with TurnEnd.word (collapsing waiting into running), mapping phases to exit codes (0 done, 2 running, 4 attention, 5 unknown, 9 handed over) and checking fork final text.,
+#   comment=Claude blocking wait loop polling _read_turn using real turn.phase (preserving waiting in output), mapping phases to exit codes (0 done, 2 running/waiting, 4 attention, 5 unknown, 9 handed over) and checking fork final text.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1460,7 +1453,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             host = host or connect(require_seats=False, wait=False)
             turn = _read_turn(eid, host=host, wait=False)
             record, receipt, recovery = (turn.evidence.get(k) for k in ("record", "receipt", "recovery"))
-            phase, reasons = turn.word, list(turn.reasons)
+            phase, reasons = turn.phase, list(turn.reasons)
         except SeatError as e:
             from claude_headless.errors import EXECUTION_NOT_FOUND
             if e.code == EXECUTION_NOT_FOUND and not e.lost:
@@ -1505,7 +1498,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         key = (phase, reasons[0] if phase in ("recovering", "unknown") else None)
         if key != seen:
             seen = key
-            icon = {"starting": "🛫", "running": "⚙️ ", "recovering": "⏸️ ", "unknown": "❓"}.get(phase, "·")
+            icon = {"starting": "🛫", "running": "⚙️ ", "waiting": "⏳", "recovering": "⏸️ ", "unknown": "❓"}.get(phase, "·")
             out(f"{icon} {eid} {phase}: {'; '.join(reasons)}")
             if phase == "recovering" and host is not None:
                 out("   " + _quota(host, record))
@@ -1554,19 +1547,47 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   kind=ast,
 #   comment=`info cc-…` stays a fast gap observer and reports phase/context, actual account versus new-work default, fork/recovery/result evidence and one generation-owned pipe warning; a live phase gets the one wake line; never relabel a live transport from a newer binary proof.,
 # ]
-def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
+def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None,
+         turn=None, out: Callable = print) -> dict:
     """Describe the conversation's actual process account separately from the future-start default."""
-    host, eid = _resolve(execution_id, host)
-    s = status(eid, host=host)
-    record = s["record"]
-    labels = s["labels"]
-    out(f"ℹ️  {eid} · {s['phase'].upper()} · {labels.get('title') or describe(record)}")
-    out(f"   {describe(record)} · generation {record.get('generation')} · state {record.get('state')} · owner "
-        f"{record.get('owner')}")
+    import seat_turn
+    from claude_headless.errors import EXECUTION_NOT_FOUND
+    if turn is None:
+        try:
+            eid, backend, turn = seat_turn.read_state(execution_id, host=host)
+        except seat_turn.HandleError as e:
+            raise SeatError(e.message, code=e.code) from None
+        out(seat_turn.format_state_line(eid, backend, turn))
+        for reason in turn.reasons:
+            out(f"   - {reason}")
+        record, recovery, receipt = (turn.evidence.get(k) for k in ("record", "recovery", "receipt"))
+        if record is None:
+            if turn.phase == "gone":
+                raise SeatError(f"❌ no Claude session {eid} on the host", code=EXECUTION_NOT_FOUND)
+            raise SeatError(f"❌ Claude host state for {eid}: {'; '.join(turn.reasons)}", EXIT_UNKNOWN)
+    else:
+        eid = execution_id
+        record, recovery, receipt = (turn.evidence.get(k) for k in ("record", "recovery", "receipt"))
+        if record is None:
+            return {"execution_id": eid, "phase": turn.phase, "reasons": list(turn.reasons), "record": None}
+    labels = record.get("labels") or {}
+    phase, reasons = turn.phase, list(turn.reasons)
+    s = {"execution_id": eid, "phase": phase, "reasons": reasons, "busy": seat_busy(record),
+         "labels": labels, "role": record.get("role"), "agent": record.get("agent"),
+         "model": record.get("requested_model"), "effort": record.get("requested_effort"),
+         "program": record.get("program"), "socket": record.get("socket"), "parent": record.get("parent"),
+         "owning_conductor": record.get("owning_conductor"), "generation": record.get("generation"),
+         "state": record.get("state"), "owner": record.get("owner"),
+         "pending_escalations": record.get("pending_escalations") or [], "recovery": recovery,
+         "last_input_uuid": record.get("last_input_uuid"), "last_result": _last_result(receipt),
+         "record": record}
+    out("--- diagnostics ---")
+    out(f"   {labels.get('title') or describe(record)} · generation {record.get('generation')} · state "
+        f"{record.get('state')} · owner {record.get('owner')}")
     out(f"   socket={record.get('socket') or '—'} · program={record.get('program') or '—'} · parent="
         f"{record.get('parent') or '—'} · conductor={record.get('owning_conductor') or '—'} · launched "
         f"{hhmm(record.get('first_launched_at'))} · last input {hhmm(record.get('last_input_at'))}")
-    if s["phase"] in ("starting", "running", "recovering", "unknown"):
+    if phase in seat_turn.BLOCKING_PHASES:
         out(oc_doorbell.seat_wake_line(eid, oc_doorbell.ONLY_LOOKS))
     if fork := fork_cache(record):
         out("   " + fork["line"])
@@ -1577,23 +1598,34 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
     extra = {k: v for k, v in labels.items() if k not in ("title",)}
     if extra:
         out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))
-    for reason in s["reasons"]:
-        out(f"   - {reason}")
     out("   " + settings_line(record))
     if record.get("settings_unverified"):
         out(f"   ⚠️  {record.get('settings_unverified_disclosure') or 'settings unverified'}")
     if labels.get("prompt_drift"):
         out(f"   ⚠️  DOCTRINE DRIFT at launch: these prompt overrides were skipped (their passages kept the OpenCode "
             f"wording): {labels['prompt_drift']}")
-    out("   " + _context_line(context_report(host, eid, record, wait=False)))
+    conn = host
+    if conn is None:
+        try:
+            conn = connect(require_seats=False, wait=False)
+        except SeatError:
+            conn = None
+    if conn is not None:
+        out("   " + _context_line(context_report(conn, eid, record, wait=False)))
+    else:
+        out("   context: UNKNOWN (Claude host unavailable)")
     out("   process login: " + account_text(process_account(record)))
     try:
         out("   default for new work: " + account_text(selected_account()))
     except SeatError:
         out("   default for new work: unavailable")
-    out("   " + _quota(host, record))
-    for line in _escalation_lines(host, eid, record) + _result_lines(s["last_result"], tail, record):
-        out(line)
+    if conn is not None:
+        out("   " + _quota(conn, record))
+        for line in _escalation_lines(conn, eid, record) + _result_lines(s["last_result"], tail, record):
+            out(line)
+    else:
+        for line in _result_lines(s["last_result"], tail, record):
+            out(line)
     return s
 
 

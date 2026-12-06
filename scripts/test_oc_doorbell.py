@@ -183,7 +183,7 @@ def test_wait_phase_reads_running_done_gone_and_unknown(monkeypatch):
     def down(path, timeout=60):
         raise urllib.error.URLError("Connection refused")
     monkeypatch.setattr(oc_seat, "oc_get", down)
-    phase, _, why = oc_seat.wait_phase("ses_idle")
+    phase, _, why, _ = oc_seat.wait_phase("ses_idle")
     assert phase == "unknown" and "unreachable" in why
 
 
@@ -388,22 +388,22 @@ def test_an_idle_session_owning_a_running_background_shell_is_still_running(monk
     theirs = {"id": "sh_2", "status": "running", "command": "sleep 9", "metadata": {"sessionID": "ses_other"}}
     ended = {"id": "sh_3", "status": "completed", "command": "pytest", "metadata": {"sessionID": "ses_I"}}
     calls = shell_world(monkeypatch, shells=[mine, theirs, ended])
-    phase, _, why = oc_seat.wait_phase("ses_I")
-    assert phase == "running" and why == "idle, waiting on its own background shell sh_1 `bash oc_seat.sh wait ses_W --max 3000`"
+    phase, _, why, _ = oc_seat.wait_phase("ses_I")
+    assert phase == "waiting" and why == "idle, waiting on its own background shell sh_1 `bash oc_seat.sh wait ses_W --max 3000`"
     assert "/api/shell?location%5Bdirectory%5D=%2Fwork" in calls
     shell_world(monkeypatch, shells=[theirs, ended])
-    assert oc_seat.wait_phase("ses_I") == ("done", [{"type": "idle"}], "")
+    assert oc_seat.wait_phase("ses_I")[:3] == ("done", [{"type": "idle"}], "")
 
 
-def test_shells_are_read_only_in_a_loaded_folder_and_an_unreadable_list_leaves_the_idle_marker_to_decide(monkeypatch):
+def test_shells_are_read_only_in_a_loaded_folder_and_an_unreadable_list_fails_closed_to_unknown(monkeypatch):
     mine = {"id": "sh_1", "status": "running", "command": "x", "metadata": {"sessionID": "ses_I"}}
     calls = shell_world(monkeypatch, shells=[mine], loaded=("/elsewhere",))
     assert oc_seat.wait_phase("ses_I")[0] == "done" and not any(c.startswith("/api/shell") for c in calls)
     calls = shell_world(monkeypatch, shells=[mine], directory=None)
     assert oc_seat.wait_phase("ses_I")[0] == "done" and "/api/debug/location" not in calls
     shell_world(monkeypatch, shells=[mine], fail="refused")
-    phase, _, why = oc_seat.wait_phase("ses_I")
-    assert phase == "done" and why.startswith("(its background shells could not be read:") and "idle marker" in why
+    phase, _, why, _ = oc_seat.wait_phase("ses_I")
+    assert phase == "unknown" and why.startswith("its background shells could not be read") and "never assuming done" in why
 
 
 def test_do_wait_names_the_shell_once_and_takes_one_settle_lap_before_done(monkeypatch):
@@ -423,7 +423,7 @@ def test_do_wait_names_the_shell_on_a_still_running_return(monkeypatch):
     monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     shell = "idle, waiting on its own background shell sh_1 `pytest -q`"
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], shell))
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("waiting", [], shell, {"id": "ses_S"}))
     code, out = run(oc_seat.do_wait, "ses_S", 0)
     assert code == 2 and out.count(shell) == 2              # once when first seen, once on the ⏳ line
-    assert f"⏳ ses_S still running after 0s ({shell}) — call `{oc_seat.SEAT_HINT} wait ses_S --max 0` again" in out
+    assert f"⏳ ses_S still waiting after 0s ({shell}) — call `{oc_seat.SEAT_HINT} wait ses_S --max 0` again" in out

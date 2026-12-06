@@ -594,10 +594,11 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
             raise
         return "cc-" + body
     if not h.startswith("cc-"):
-        raise SeatError(f"❌ {handle!r} is not a Claude id (cc-…)")
+        raise SeatError(f"❌ {handle!r} is not a Claude id (cc-…)", code="invalid_handle")
     flat = body.replace("-", "")
     if not re.fullmatch(r"[0-9a-f]+", flat) or len(flat) < 8:
-        raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
+        raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it",
+                        code="invalid_handle")
     # A prefix names one session among ALL of them: asked by its first 8 hex (no dash yet in a canonical UUID), then
     # judged by the whole prefix below, so a longer or dashed prefix keeps today's meaning exactly.
     from claude_headless.client import ask_inventory, list_all
@@ -615,7 +616,7 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
         raise SeatError(f"❌ no Claude session on the host matches {handle!r}. Copy the id from the tool output.",
                         code=EXECUTION_NOT_FOUND)
     raise SeatError(f"❌ {handle!r} is ambiguous ({len(hits)} Claude sessions start with it); give more characters:\n"
-                    + "\n".join(f"   cc-{sid}" for sid in hits[:8]))
+                    + "\n".join(f"   cc-{sid}" for sid in hits[:8]), code="ambiguous_handle")
 
 
 # ------------------------------------------------------------------------------------ busy and quota (D5)

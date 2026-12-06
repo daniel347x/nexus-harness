@@ -982,3 +982,51 @@ def test_current_address_successor_and_conductor_gone():
         assert [s for s, _ in adapter.sent] == [OLDER]                       # the send reached the fresh answer
     finally:
         monkey.undo()
+
+
+def test_p22_return_snapshot_dispatches_three_backends_and_preserves_waiting_gone(monkeypatch):
+    """P22 §7.2: return_lanes._snapshot uses rules.backend_of across claude, antigravity, and opencode,
+    populates antigravity identity & last_words, and preserves waiting/gone/owner/delivery_attention."""
+    agy_id = "agy-11111111-2222-4333-8444-555555555555"
+    agy_done = TurnEnd(
+        "done", None, (),
+        {"record": {"execution_id": agy_id, "generation": 2, "last_input_uuid": "in-agy",
+                    "last_rpc_cursor": "cur-agy", "last_words": "Finished cleanly."}},
+        owner="owned", resumable=False, delivery_attention=False,
+    )
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: agy_done)
+    monkeypatch.setattr(return_lanes, "NOTE_READER", lambda h: "")
+    snap = return_lanes._snapshot(None, {"target": agy_id, "socket": None, "return_arms": {}}, now=T0)
+    assert (snap["native"]["phase"], snap["native"]["raw_phase"], snap["native"]["owner"],
+            snap["native"]["delivery_attention"]) == ("ended", "done", "owned", False)
+    assert snap["identity"] == {"kind": "seat", "backend": "antigravity", "input": "in-agy",
+                                "generation": 2, "cursor": "cur-agy"}
+    assert snap["native"]["messages"] == ["Finished cleanly."]
+
+    agy_wait = TurnEnd("waiting", None, ("1 background task",),
+                       {"record": {"execution_id": agy_id, "generation": 2}},
+                       owner="owned", delivery_attention=True)
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: agy_wait)
+    snap_w = return_lanes._snapshot(None, {"target": agy_id, "socket": None, "return_arms": {}}, now=T0)
+    assert (snap_w["native"]["phase"], snap_w["native"]["raw_phase"],
+            snap_w["native"]["delivery_attention"]) == ("waiting", "waiting", True)
+
+    agy_gone = TurnEnd("gone", None, ("absent",), {}, owner=None)
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: agy_gone)
+    snap_g = return_lanes._snapshot(None, {"target": agy_id, "socket": None, "return_arms": {}}, now=T0)
+    assert (snap_g["native"]["phase"], snap_g["native"]["raw_phase"]) == ("gone", "gone")
+
+    # Claude & OpenCode identity dispatch via rules.backend_of
+    cc_id = "cc-11111111-2222-4333-8444-555555555555"
+    cc_done = TurnEnd("done", None, (), {"record": {"last_input_uuid": "in-cc"},
+                                         "result": {"cursor": "cur-cc", "text": "cc done"}}, owner="host")
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: cc_done)
+    snap_cc = return_lanes._snapshot(None, {"target": cc_id, "socket": None, "return_arms": {}}, now=T0)
+    assert snap_cc["identity"] == {"kind": "seat", "backend": "claude", "input": "in-cc", "cursor": "cur-cc"}
+
+    oc_done = TurnEnd("done", None, (), {"idle": {"id": "m2"},
+                                         "messages": [{"id": "m1", "type": "user", "text": "go"},
+                                                      {"id": "m2", "type": "assistant", "text": "ok"}]})
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: oc_done)
+    snap_oc = return_lanes._snapshot(None, {"target": "ses_oc_1", "socket": None, "return_arms": {}}, now=T0)
+    assert snap_oc["identity"] == {"kind": "seat", "backend": "opencode", "idle": "m2", "last_user": "m1"}

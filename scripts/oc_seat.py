@@ -1556,7 +1556,7 @@ def cmd_fork(a) -> int:
             raise SystemExit(f"❌ {a.socket} is the base's own socket: give the fork a new job socket")
         turn = _turn_end(base)   # a pre-pass whose turn ended on an error is not a completed reading: never forked
         if turn.phase != "done":
-            raise SystemExit(f"❌ pre-pass {base} is {turn.word}, not completed: "
+            raise SystemExit(f"❌ pre-pass {base} is {turn.phase}, not completed: "
                              f"{'; '.join(turn.reasons) or 'reading or inbox work has not ended at idle'}. "
                              f"Wait/inspect it with `{SEAT_HINT} wait {base}` before forking")
         native = s.get("model") or {}
@@ -5660,69 +5660,100 @@ def shell_reason(shells: list[dict]) -> str:
     return f"idle, waiting on its own background shell{'s' if len(shells) > 1 else ''} {named}{more}"
 
 
+UNSENT_GRACE = 120.0
+
+
 # @beacon[
 #   id=oc-seat@wait_phase,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode lifecycle probe over /api/session/active, inbox, messages, own_shells and Switchboard owned_watches. Known gaps: an unreadable shell registry falls through to done instead of unknown, 0-message never-ignited sessions read running, and async child sessions are unchecked.,
+#   comment=OpenCode lifecycle probe reading session record first (archived/404 -> gone; always populates evidence.session even on running), /api/session/active, inbox, 0-msg UNSENT_GRACE (-> starting else attention), closing idle marker, own_shells (fail-closed -> unknown on registry error), and Switchboard owned_watches.,
 # ]
-def wait_phase(sid: str) -> tuple[str, list[dict], str]:
-    """One lap of `wait` on an OpenCode session → (phase, messages, reason): `done` (oc_pack.run_ended: not running,
-    inbox empty, the newest message the server's idle marker, and no background shell of its own still running) ·
-    `running` (an idle owner of a running shell too: OpenCode resumes it when the shell ends, as the Claude host's
-    bg-wait; likewise an idle owner of stage-2 Switchboard watches, engine.switchboard.owned_watches, which the
-    Switchboard wakes when a watched session ends, spec VXED27 §18) · `unknown` (the server could not be read: a
-    restart, an outage) · `gone` (the server says the session does not exist: deleted). Unreadable shells leave the idle
-    marker (and the watches) to decide, with a note as the reason."""
+def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
+    """One read of an OpenCode session → ``(phase, messages, reason, session)``.
+
+    ``session`` is always populated on every non-gone/non-unknown turn (including ``running``).
+    ``messages`` is ``None`` when skipped during ``active``/``inbox`` running, else a ``list``.
+    Unreadable background shells fail closed to ``unknown`` (never ``done``).
+    """
     try:
+        session = oc_get(f"/api/session/{sid}", timeout=20)
         active = oc_get("/api/session/active", timeout=20) or {}
-        if sid in (active if isinstance(active, dict) else {}) or oc_inbox(sid):
-            return "running", [], ""
+    except OpenCodeError as e:
+        if e.status == 404:
+            return ("gone", [],
+                    "the OpenCode server no longer has this session (deleted?); nothing more will happen there", None)
+        return "unknown", [], f"the OpenCode server answered {e.status} {e.tag}", None
+    except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a restart or an outage
+        why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
+        return "unknown", [], f"the OpenCode server is unreachable ({why})", None
+    if isinstance(session, dict) and isinstance(session.get("time"), dict) and session["time"].get("archived"):
+        return "gone", [], "its OpenCode session is archived", session
+    if sid in (active if isinstance(active, dict) else {}):
+        return "running", None, "", session
+    try:
+        if oc_inbox(sid):
+            return "running", None, "", session
         msgs = oc_messages(sid)
     except OpenCodeError as e:
         if e.status == 404:
-            return "gone", [], "the OpenCode server no longer has this session (deleted?); nothing more will happen there"
-        return "unknown", [], f"the OpenCode server answered {e.status} {e.tag}"
-    except Exception as e:  # noqa: BLE001  — unreachable, timed out, refused: a restart or an outage
+            return ("gone", [],
+                    "the OpenCode server no longer has this session (deleted?); nothing more will happen there", None)
+        return "unknown", [], f"the OpenCode server answered {e.status} {e.tag}", session
+    except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a restart or an outage
         why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
-        return "unknown", [], f"the OpenCode server is unreachable ({why})"
-    if not (msgs and msg_type(msgs[-1]) == "idle"):
-        return "running", msgs, ""
-    note = ""
+        return "unknown", [], f"the OpenCode server is unreachable ({why})", session
+    if len(msgs) == 0:
+        created_ms = (session.get("time") or {}).get("created") if isinstance(session, dict) else None
+        if (isinstance(created_ms, (int, float)) and not isinstance(created_ms, bool) and created_ms > 0
+                and (time.time() - created_ms / 1000.0) < UNSENT_GRACE):
+            return "starting", msgs, "created; its first message is being sent", session
+        return "attention", msgs, "no input was ever sent to this session", session
+    if msg_type(msgs[-1]) != "idle":
+        return "running", msgs, "", session
     try:
-        shells = own_shells(sid)
-    except Exception as e:  # noqa: BLE001 — never a new UNKNOWN: the idle marker decides, as before shells were read
+        shells = own_shells(sid, session=session)
+    except OpenCodeError as e:
+        if e.status == 404:
+            return "gone", msgs, "the OpenCode server no longer has this session", session
+        why = f"{e.status} {e.tag}".strip()
+        return "unknown", msgs, f"its background shells could not be read ({why}); never assuming done", session
+    except Exception as e:  # noqa: BLE001 — fail closed: never assume done when shells cannot be read
         why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
-        shells, note = [], f"(its background shells could not be read: {why}; done by its idle marker)"
+        return "unknown", msgs, f"its background shells could not be read ({why}); never assuming done", session
     if shells:
-        return "running", msgs, shell_reason(shells)
+        return "waiting", msgs, shell_reason(shells), session
     try:
         from engine.switchboard import owned_watches
         watched = owned_watches(sid)
     except Exception:  # noqa: BLE001 — without the engine nothing is owned
         watched = 0
-    if watched:
-        return "running", msgs, f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it"
-    return "done", msgs, note
+    if watched > 0:
+        return "waiting", msgs, f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it", session
+    return "done", msgs, "", session
 
 
 # @beacon[
 #   id=oc-seat@_turn_end,
 #   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode adapter for seat_turn.turn_end: converts wait_phase running-with-reason (background shells or owned Switchboard watches) into waiting, and maps recorded assistant or idle-marker errors via _turn_error into attention.,
+#   comment=OpenCode adapter for seat_turn.turn_end: maps wait_phase into canonical TurnEnd with waiting on own_shells or owned_watches, attention on _turn_error or never_ignited, and evidence carrying session (always) and messages (when fetched) for cmd_info and oc_standing.,
 # ]
 def _turn_end(sid: str):
-    """``seat_turn.turn_end`` for an OpenCode session (see that module), from one ``wait_phase`` read (the messages it
-    read are the evidence: nothing is read twice). ``running`` with a reason is wait_phase's own-shell rule: the turn
-    ended at the idle marker and a background shell of its own will resume it, so it is ``waiting``."""
+    """``seat_turn.turn_end`` for an OpenCode session, from one ``wait_phase`` read."""
     from seat_turn import TurnEnd
-    phase, msgs, reason = wait_phase(sid)
+    got = wait_phase(sid)
+    if len(got) == 4:
+        phase, msgs, reason, session = got
+    else:
+        phase, msgs, reason = got
+        session = None
     reasons = (reason,) if reason else ()
-    evidence = {"messages": msgs, "idle": msgs[-1] if msgs and msg_type(msgs[-1]) == "idle" else None}
+    idle_marker = msgs[-1] if isinstance(msgs, list) and msgs and msg_type(msgs[-1]) == "idle" else None
+    evidence = {"session": session, "messages": msgs, "idle": idle_marker}
     if phase == "running" and reason:
         return TurnEnd("waiting", None, reasons, evidence)
-    error = _turn_error(msgs) if phase == "done" else None
+    error = _turn_error(msgs) if phase == "done" and isinstance(msgs, list) else None
     if error:
         return TurnEnd("attention", error, (f"its turn ended on an error: {error['text']}", *reasons), evidence)
     return TurnEnd(phase, None, reasons, evidence)
@@ -5733,7 +5764,7 @@ def _turn_end(sid: str):
 #   role=do_wait,
 #   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode blocking wait loop polling _turn_end with numeric exit codes (0/2/4/5/9), proxy retry/relay lines, and own-turn accounting. Holds a wait-only post-shell one-lap settle guard that is absent from non-blocking wait_phase.,
+#   comment=OpenCode blocking wait loop polling _turn_end with numeric exit codes (0/2/4/5/9), honest still-phase timeout lines (still waiting vs still running), proxy retry/relay lines, and explicit blocking-loop-only post-shell settle transition guard.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None) -> int:
@@ -5791,7 +5822,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                     print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
                           f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
                     return oc_backend.EXIT_UNKNOWN
-                print(f"⏳ {sid} still running after {max_s}s" + (f" ({reason})" if reason else "")
+                print(f"⏳ {sid} still {phase} after {max_s}s" + (f" ({reason})" if reason else "")
                       + f" — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
                 return 2
             time.sleep(5)
@@ -6577,68 +6608,97 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 
 
 # @beacon[
+#   id=oc-seat@cmd_state,
+#   slice_labels=opc-basic,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=CLI entry point for oc.sh seat state id [--json]: calls seat_turn.read_state across Claude, OpenCode, and Antigravity and prints one deterministic seat-state/1 JSON object or canonical verdict line (exit 0 known, 5 unknown, 1 HandleError; never emits a Contract C launch receipt).,
+# ]
+def cmd_state(a) -> int:
+    """Read-only, non-blocking lifecycle state for any Claude, OpenCode, or Antigravity seat."""
+    import seat_turn
+    want_json = bool(getattr(a, "json", False))
+    try:
+        canonical_id, backend, turn = seat_turn.read_state(a.sid)
+    except seat_turn.HandleError as e:
+        if want_json:
+            raw = str(a.sid or "").strip()
+            low = raw.lower()
+            backend = ("antigravity" if low.startswith("agy-") else
+                       "claude" if (low.startswith("cc-") or oc_backend._CANONICAL.fullmatch(low)) else
+                       "opencode")
+            err_turn = seat_turn.TurnEnd(
+                "unknown",
+                error={"category": e.code, "text": e.message},
+                reasons=(e.message,),
+            )
+            print(json.dumps(seat_turn.state_dict(raw, backend, err_turn), ensure_ascii=False))
+        else:
+            print(e.message, file=sys.stderr)
+        return oc_backend.EXIT_ERROR
+    if want_json:
+        print(json.dumps(seat_turn.state_dict(canonical_id, backend, turn), ensure_ascii=False))
+    else:
+        print(seat_turn.format_state_line(canonical_id, backend, turn))
+        for reason in turn.reasons:
+            print(f"   - {reason}")
+    return oc_backend.EXIT_UNKNOWN if turn.phase == "unknown" else oc_backend.EXIT_DONE
+
+
+# @beacon[
 #   id=oc-seat@cmd_info,
 #   role=cmd_info,
 #   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh seat info: dispatches agy- to oc_agy.info raw JSON dumps, cc- to oc_claude.info prose, and renders OpenCode BUSY/idle/? prose with own_shells and proxy lines. Produces three incompatible outputs with no unified typed lifecycle verdict.,
+#   comment=CLI entry point for oc.sh seat info: calls seat_turn.read_state once across all three backends, prints format_state_line as Line 1, and passes turn to secondary diagnostic formatters (inline OpenCode status/shell probe deleted; zero double-read).,
 # ]
 def cmd_info(a) -> int:
-    """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
-    [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead).
-    Print the independent proxy lines (oc_relay_marker.info_lines; `--relay` for the exact list) before even the
-    native resolver's inventory can block.
-    A corrected/prefix handle is reread under the resolver's canonical ID, never guessed from a stream."""
-    if oc_backend.is_agy_handle(a.sid):
-        oc_agy.info(a.sid, tail=a.tail)
+    """Print the canonical lifecycle verdict on Line 1 via seat_turn.read_state, then secondary backend diagnostics."""
+    import seat_turn
+    try:
+        canonical_id, backend, turn = seat_turn.read_state(a.sid)
+    except seat_turn.HandleError as e:
+        raise SystemExit(e.message) from None
+    print(seat_turn.format_state_line(canonical_id, backend, turn), flush=True)
+    for reason in turn.reasons:
+        print(f"   - {reason}", flush=True)
+    if backend == "antigravity":
+        oc_agy.info(canonical_id, tail=a.tail, turn=turn)
         return 0
-    if oc_backend.is_claude_handle(a.sid):
+    if backend == "claude":
         with claude_hints():
-            oc_claude.info(a.sid, tail=a.tail)
+            oc_claude.info(canonical_id, tail=a.tail, turn=turn)
         return 0
     from oc_relay_marker import info_lines
     full = bool(getattr(a, "relay", False))
-    rs = proxy_retry_state(a.sid)
-    for line in info_lines(rs, a.sid, full=full):
+    rs = proxy_retry_state(canonical_id)
+    for line in info_lines(rs, canonical_id, full=full):
         print("   " + line, flush=True)
-    sid = resolve_sid(a.sid)
-    if sid != a.sid:
-        rs = proxy_retry_state(sid)
-        for line in info_lines(rs, sid, full=full):
-            print("   " + line, flush=True)
-    code, s = oc_request("GET", f"/api/session/{sid}")
-    if code != 200 or not isinstance(s, dict):
-        raise SystemExit(f"❌ {sid}: GET → {code}")
-    status_ok, status = oc_status()
-    md = s.get("metadata") or {}
-    msgs = oc_messages(sid)
-    # An unreadable busy list is "?", never "idle": a running seat must not look finished.
-    state = "BUSY" if sid in status else "idle" if status_ok else "? (busy list unreadable)"
-    print(f"ℹ️  {sid} · {state} · {s.get('title') or ''}")
-    print(f"   kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · parent={s.get('parentID') or '—'} · "
-          f"model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
-          + ("" if sid in status or not status_ok else f" · last outcome {outcome_of(msgs)}"))
-    shells = None
-    if status_ok and sid not in status:
+    s = (turn.evidence or {}).get("session")
+    if not isinstance(s, dict):
+        return 0
+    msgs = (turn.evidence or {}).get("messages")
+    if msgs is None:
         try:
-            shells = own_shells(sid, s)
-        except Exception:  # noqa: BLE001 — a look: the doorbell (`wait`) says it when the shell list cannot be read
-            shells = None
-        if shells:
-            print(f"   ⚙️  {shell_reason(shells)}: it is resumed when that ends", flush=True)
-    if sid in status or not status_ok or shells:
-        print(oc_doorbell.seat_wake_line(sid, oc_doorbell.ONLY_LOOKS), flush=True)
-    err = _turn_error(msgs)   # the adapter's one error reader: the assistant's error, else the idle marker's own
-    if err:
-        print(f"   ❌ last turn ended on {err['text']}")
+            msgs = oc_messages(canonical_id)
+        except Exception:  # noqa: BLE001 — secondary diagnostics only; verdict already printed
+            msgs = []
+    md = s.get("metadata") or {}
+    print("--- diagnostics ---", flush=True)
+    print(f"   title={s.get('title') or ''} · kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · "
+          f"parent={s.get('parentID') or '—'} · model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
+          + (f" · last outcome {outcome_of(msgs)}" if msgs and msg_type(msgs[-1]) == "idle" else ""), flush=True)
+    if turn.phase in seat_turn.BLOCKING_PHASES:
+        print(oc_doorbell.seat_wake_line(canonical_id, oc_doorbell.ONLY_LOOKS), flush=True)
+    if turn.error:
+        print(f"   ❌ last turn ended on {turn.error['text']}", flush=True)
     account_line = format_fork_cache(fork_cache_account(s, msgs))
     if account_line:
-        print(account_line)
+        print(account_line, flush=True)
     last = next((m for m in reversed(msgs) if msg_type(m) == "assistant"), None)
     text = msg_text(last).strip() if last else ""
     if text:
-        print("-" * 96)
-        print(text[-a.tail:])
+        print("-" * 96, flush=True)
+        print(text[-a.tail:], flush=True)
     return 0
 
 
@@ -7267,6 +7327,10 @@ def parser() -> argparse.ArgumentParser:
     w.add_argument("--tail", type=int, default=None, help="Final-message characters (default 1500; a Manager's "
                     "wait 20000, as a fork bell's); applies to either backend, --fork always uses 20000")
     w.set_defaults(fn=cmd_wait)
+    st = sub.add_parser("state", help="deterministic, non-blocking lifecycle state for any seat (cc-…, ses_…, agy-…)")
+    st.add_argument("sid", help="session id (exact or unique prefix for cc-/agy-; exact id for OpenCode)")
+    st.add_argument("--json", action="store_true", help="emit one compact seat-state/1 JSON object")
+    st.set_defaults(fn=cmd_state)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, relay "
                        "marker, last words); use instead of raw curl on /api/session/…")
     i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500)
@@ -7333,7 +7397,7 @@ def main(argv=None) -> int:
             _SESSION_OVERRIDE = normalize_session_id(a.session)
         except ValueError as e:
             raise SystemExit(str(e))
-    want_json = bool(getattr(a, "json", False))
+    want_json = bool(getattr(a, "json", False)) and a.cmd in ("quick", "dispatch", "fork", "create", "resume")
     rec: dict = {}
     if want_json:
         a._receipt = rec

@@ -860,9 +860,9 @@ def test_a_conductor_owning_watches_reads_running_on_both_runtimes_and_the_manag
     assert oc_seat._turn_end(opencode).phase == "done"
     rows = [owner_sb.watch("ses_helper", owner=f"session:{s}", program=P, now=T0) for s in (claude, opencode)]
     turn = oc_claude._read_turn(claude, record=record)
-    assert (turn.phase, turn.word) == ("waiting", "running") and turn.reasons == ("1 open Switchboard watch(es)",)
-    phase, _, why = oc_seat.wait_phase(opencode)
-    assert phase == "running" and "1 open Switchboard watch(es)" in why and oc_seat._turn_end(opencode).phase == "waiting"
+    assert turn.phase == "waiting" and turn.reasons == ("1 open Switchboard watch(es)",)
+    phase, _, why, _ = oc_seat.wait_phase(opencode)
+    assert phase == "waiting" and "1 open Switchboard watch(es)" in why and oc_seat._turn_end(opencode).phase == "waiting"
     for row in rows:
         W.close_row(live, row["id"])
     assert oc_claude._read_turn(claude, record=record).phase == "done" and oc_seat._turn_end(opencode).phase == "done"

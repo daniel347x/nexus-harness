@@ -170,7 +170,8 @@ def done_receipt(host, eid, text="RESULT TEXT", **result):
 # ------------------------------------------------------------------------------------ the phase
 
 def test_seat_phase_covers_every_state_and_never_calls_unknown_done():
-    P = oc_claude._seat_phase
+    assert not hasattr(oc_claude, "_seat_phase")
+    P = lambda *a, **kw: oc_claude._seat_phase_typed(*a, **kw)[:2]
     done = {"completed": True, "status": "completed"}
     assert P(live(last_input_uuid="m"), receipt=done) == ("done", [])
     assert P(live(last_input_uuid="m", owner="gone", state="exited", native_session_state="running"),
@@ -204,10 +205,23 @@ def test_seat_phase_covers_every_state_and_never_calls_unknown_done():
 def test_quota_recovery_is_explained_with_the_cancel_way_out():
     record = live(last_input_uuid="m", pending_recovery="r",
                   last_rate_limit_info={"rateLimitType": "seven_day", "resetsAt": NOW + 600})
-    phase, reasons = oc_claude._seat_phase(record, recovery={"status": "scheduled", "due_at": NOW + 600,
-                                                            "reason": "terminal_error"})
+    phase, reasons, _ = oc_claude._seat_phase_typed(record, recovery={"status": "scheduled", "due_at": NOW + 600,
+                                                                      "reason": "terminal_error"})
     assert phase == "recovering"
     assert "Max quota exhausted (seven_day)" in reasons[0] and "cancel" in reasons[0]
+
+
+def test_p22_native_wake_pending_is_waiting_across_read_turn_status_and_wait(tmp_path):
+    rec = live(native_session_state="idle", native_wake_pending=True)
+    host = FakeHost(tmp_path, rec)
+    eid = eid_of()
+    done_receipt(host, eid)
+    turn = oc_claude._read_turn(eid, host=host)
+    assert (turn.phase, turn.live, turn.owner) == ("waiting", True, "host")
+    assert oc_claude.status(eid, host=host)["phase"] == "waiting"
+    lines = []
+    assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 2
+    assert lines[0].startswith("⏳") and f"⏳ {eid} still waiting" in lines[-1]
 
 
 # ------------------------------------------------------------------------------------ wait
@@ -966,7 +980,7 @@ def test_status_and_info_views(tmp_path):
     lines = []
     oc_claude.info(eid, host=host, out=lines.append)
     text = "\n".join(lines)
-    assert lines[0].startswith(f"ℹ️  {eid} · DONE · t") and "context: 1,234 / 1,000,000" in text
+    assert lines[0] == f"✅ {eid} · done · settled · claude (owner=host)" and "context: 1,234 / 1,000,000" in text
     assert "conductor=cc-cond" in text and "program=[ap:PROG]" in text and "RESULT TEXT" in text
 
 
@@ -1044,7 +1058,7 @@ def test_real_host_start_wait_follow_up_cancel_resume(tmp_path, monkeypatch, cap
         assert oc_claude.main(["quota"]) == 0
         assert oc_claude.main(["wait", eid, "--max", "5"]) == 0
         out = capsys.readouterr().out
-        assert "DONE" in out and "idle · seat · quick" in out and "Max quota: unknown" in out
+        assert f"✅ {eid} · done · settled · claude (owner=host)" in out and "idle · seat · quick" in out and "Max quota: unknown" in out
         assert oc_claude.main(["cancel", eid, "--note", "end of test"]) == 0
         assert oc_claude.main(["wait", "cc-deadbeef"]) == 1
     finally:

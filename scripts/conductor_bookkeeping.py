@@ -5097,7 +5097,7 @@ def seat_return_evidence(target, *, program):
                 "completion_input_id": record["last_input_uuid"], "completion_cursor": result["cursor"]}
     import oc_seat
     from oc_client import oc_get, msg_type
-    phase, messages, reason = oc_seat.wait_phase(target)
+    phase, messages, reason, *_ = oc_seat.wait_phase(target)
     if phase != "done" or not messages:
         return None
     session = oc_get(f"/api/session/{target}")

@@ -505,9 +505,10 @@ def test_pending_frontier_does_not_hide_a_checkpoint_before_complete_acceptance(
         owner.reconcile(rows, {'ok': False, 'pending': True, 'prefix_ok': True,
                                'reason': 'synthetic later mutable record'})
         assert owner.results()[0]['state'] == 'incomplete'
-        from claude_headless.antigravity import phase
+        from claude_headless.antigravity import _phase_with_flags, phase
         record['own_turn'] = 'running'
-        assert phase(record, owner.report()) == 'attention'
+        assert _phase_with_flags(record, owner.report()) == ('running', True)
+        assert phase({**record, 'own_turn': 'idle'}, owner.report()) == 'attention'
     finally:
         store.db.close()
 

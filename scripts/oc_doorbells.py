@@ -887,7 +887,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
                                 for _ in item.get("inbox_watchers") or []])
         status = "watched · " + watching if watching else "unwatched"
         phase = (item.get("phase") or s.get("doorbell_activity")   # a started (busy) record's turn end, as it reads
-                 or (seat_turn.turn_end(s["id"], record=s["record"]).word if s.get("record") else "running"))
+                 or (seat_turn.turn_end(s["id"], record=s["record"]).phase if s.get("record") else "running"))
         via = item["via"]
         source = scopes.get(via) if isinstance(via, str) else None
         if source and source.get("backend") == "opencode":
