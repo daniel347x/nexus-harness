@@ -1501,7 +1501,8 @@ class Meta:
             try:
                 found = self._port(backend).select("socket", socket)
                 read[backend] = coverage_entry("ok", fresh=True)
-            except _feeds.FeedUnsupported:   # not offered: no source this answer could read (the index's coverage says)
+            except _feeds.FeedUnsupported as why:   # not offered: record explicitly so cold never_read is never left behind
+                read[backend] = coverage_entry("not_offered", why=str(why), fresh=True)
                 continue
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = coverage_entry("silent", why=type(error).__name__, fresh=True)
@@ -1538,7 +1539,8 @@ class Meta:
                     row = _row_of(backend, s)
                     rows[row["id"]] = row
                 read[backend] = coverage_entry("ok", fresh=True)
-            except _feeds.FeedUnsupported:   # not offered: no source this answer could read (the index's coverage says)
+            except _feeds.FeedUnsupported as why:   # not offered: record explicitly so cold never_read is never left behind
+                read[backend] = coverage_entry("not_offered", why=str(why), fresh=True)
                 continue
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = coverage_entry("silent", why=type(error).__name__, fresh=True)
