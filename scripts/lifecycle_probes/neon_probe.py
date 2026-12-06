@@ -422,7 +422,7 @@ class AssertionRun:
                 "/proc/sys/kernel/random/boot_id").read_text().strip(),
             "record": record, "store_counts": counts,
             "processes": [process_detail(table[pid], list(self.folders)) for pid in sorted(selected)],
-            "known_witnesses": dict(self.known), "host_process": detail,
+            "known_witnesses": {str(pid): ticks for pid, ticks in self.known.items()}, "host_process": detail,
             "binding_processes": [table[pid] for pid in sorted(bound)],
             "ancestry_processes": [table[pid] for pid in sorted(ancestry)],
             "binding_census_unreadable_pids": unreadable,
