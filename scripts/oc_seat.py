@@ -1518,7 +1518,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Route native base forks by backend; an OpenCode sb base or completed lead pre-pass copies history into a new session then restamps every relationship and sends its new socket under existing model admission. Keep actual inherited model and level unless explicitly changed; a History-trimmed base reports exit 3 rather than relaunching it.,
+#   comment=Route native base forks by backend; an OpenCode sb base or completed lead pre-pass copies history into a new session then restamps every relationship and sends its new socket under existing model admission. Keep actual inherited model and level unless explicitly changed; a History-trimmed base reports exit 3 rather than relaunching it. --self (a Conductor forking itself) and --return-action (the engine's armed return-fork action) go to their own doors, cmd_fork_self and cmd_fork_return.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -4592,6 +4592,12 @@ def _turn_pause(seconds: float) -> None:
     time.sleep(seconds)
 
 
+# @beacon[
+#   id=oc-seat@_manual_transfer,
+#   slice_labels=opc-claude-seats,opc-engine,
+#   kind=ast,
+#   comment=Where an adopted Conductor's fork --self joins the engine's fork lane (spec 1AJIEE §6.3), shared by the Claude, Antigravity and OpenCode doors: the episodes U2's lane 2 delivered into this base's current wake input (Claude and Antigravity the record's last_input_uuid; OpenCode the user message before the call, read only when has_deliveries says this base ever received one) go, when the program is adopted, to the engine's serial handling action through ForkLane.manual_entry with this call's captured proof (call id, chosen variant, process witness; the context binding never leaves this process). None, today's manual fork, when nothing was delivered, the program is not adopted or the engine cannot be read.,
+# ]
 def _manual_transfer(program: str, me: str, record: dict | None = None, *, call: str, choice: dict, n: int,
                      input_id: str | Callable[[], str | None] | None = None) -> dict | None:
     """Spec [ap:1AJIEE] §6.3's transfer at call time (shared by Claude, Antigravity and OpenCode manual doors):
@@ -4664,7 +4670,7 @@ def _wait_manual_turn(adopted: dict, *, call: str, background: bool):
 
 # @beacon[
 #   id=oc-seat@_start_adopted_manual_fork,
-#   slice_labels=opc-claude-seats,opc-engine,
+#   slice_labels=opc-claude-seats,
 #   kind=ast,
 #   comment=The adopted manual self-call's launch on Claude (spec 1AJIEE §6.3): waits through _wait_manual_turn until the chain arms attempt 1, then forks through the existing manual native branch (its own context binding, the Conductor's chosen variant, fork_point call) with the engine's stored packet as the common page prompt, and records the native id on the action before and after the start (manual_launched). A repeated call joins and launches nothing; an action handed back or settled refuses; still queued at the wait's end exits 2.,
 # ]
@@ -4912,7 +4918,7 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
 #   id=oc-seat@start_return_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --return-action ‹id›` (U3 P2, spec [ap:1AJIEE] §§5.2, 6.3): the engine's armed return-fork action launches one fork of the program's live bound Conductor — the base is idle, its turn completed, so this is no self-call: Claude uses fork_return_proof, Antigravity uses existing idle oc_agy.fork (fork_self_binding=None) with return labels and receipts, OpenCode hands off to oc_manager_fork.start_conductor_return behind the same interface. A fork already carrying the action and attempt is adopted on replay (a different candidate is an input conflict); a lost launch reply retains the id in the door's receipts; a base whose turn is open leaves the action pending (conductor_fork_return.Pending, no attempt spent). Raises SystemExit (Nothing started) or oc_backend.SeatError (5 unknown, 6 quota, 8 no usable host).,
+#   comment=`oc_seat fork --return-action ‹id›` (U3 P2, spec [ap:1AJIEE] §§5.2, 6.3): the engine's armed return-fork action launches one fork of the program's live bound Conductor — the base is idle, its turn completed, so this is no self-call: Claude uses fork_return_proof, Antigravity uses existing idle oc_agy.fork (fork_self_binding=None) with return labels and receipts, OpenCode hands off to oc_manager_fork.start_conductor_return behind the same interface. A fork already carrying the action and attempt is adopted on replay (a different candidate is an input conflict); a lost launch reply retains the id in the door's receipts; a base whose turn is open leaves the action pending (conductor_fork_return.Pending, no attempt spent), and an OpenCode base settled past the arm's boundary raises BoundaryMoved so the engine re-arms the same attempt. Raises SystemExit (Nothing started) or oc_backend.SeatError (5 unknown, 6 quota, 8 no usable host).,
 # ]
 def start_return_conductor_fork(action_id: str, *, runtime=None) -> dict:
     """Launch the engine's armed return-fork action (spec [ap:1AJIEE] §5.2's internal form): resolve the action and
@@ -5273,7 +5279,7 @@ def conductor_fork_exit(run: Callable[[], int]) -> int:
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude or Antigravity (via oc_agy.wait_turn) the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. When the fork is attempt 1 of an adopted manual handling action (read-only in the engine store, _adopted_manual_action) and ends without a page, its 4 says the engine reconciles it, retries once and hands the returns back only by its own notice — never to fork again or take the return (U3F-W1); every other fork keeps today's words. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude or Antigravity (via oc_agy.wait_turn) the HIT/MISS cache line and its final context, on OpenCode do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. When the fork is attempt 1 of an adopted manual handling action (read-only in the engine store, _adopted_manual_action) and ends without a page, its 4 says the engine reconciles it, retries once and hands the returns back only by its own notice — never to fork again or take the return (U3F-W1); every other fork keeps today's words. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
@@ -5293,7 +5299,7 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
                 code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
         elif agy:
             code = oc_agy.wait_turn(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
-        else:   # an OpenCode Conductor fork (U2's door, dark until its release): do_wait's own lines held like the above
+        else:   # an OpenCode Conductor fork: do_wait's own lines held like the above
             import contextlib
             import io
             held = io.StringIO()

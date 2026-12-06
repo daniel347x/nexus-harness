@@ -1280,6 +1280,12 @@ class ForkLane:
             return {"handle": state.get("handle"), "note": state.get("note") or found["root"].get("note")}
         return asyncio.run(go())
 
+    # @beacon[
+    #   id=engine-sb@ForkLane._packet,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The fork's packet, assembled once per action (contract 1AJIEE §§6.4, 6.7–6.8): the return's output note with its sha256, the baton, the pending digest lines (read, never taken), the standing sources changed since the base's recorded inventory, the previous job's For the next seat and the act's one mechanical chunk. Baton, deltas and chunk come from conductor_loads.packet_material against _base_inventory (the ReturnContext's, the base's startup record, else an earlier fork action's; none presumes nothing resident); when that material cannot be assembled, U1's whole baton and the self-fetch backstop with the gap named. → text, witness and the inventory used, kept on the action.,
+    # ]
     def _packet(self, row) -> tuple:
         """The stored packet (§6.4 items 2–6) → (text, packet witness, the base inventory it was assembled against).
         P4's material (baton rule, standing deltas, act chunk) when it can be assembled; otherwise P3's whole baton

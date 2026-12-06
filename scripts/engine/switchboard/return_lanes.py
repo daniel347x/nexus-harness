@@ -3,8 +3,10 @@
 What a caller learns:
 
 - ``ReturnLanes(switchboard)`` — the lanes on one board: ``arm`` (one U1 operation's custody: one return watch per
-  target, one commitment per `then` start, keyed by ``(program, operation, label)``, a repeat of the identical request
-  adopting and any change under the same identity an input conflict), ``event`` (one handling claim per established
+  target — each job, each ``then.waits`` entry, a clock holder when the page starts no worker — each target committing
+  only the starts authored on its own return, page rules' target pages planned and ``after: {at}`` rules stored as
+  schedule items, keyed by ``(program, operation, label)``, a repeat of the identical request adopting and any change
+  under the same identity an input conflict), ``event`` (one handling claim per established
   completion episode, then its own detached ``route_return`` child), ``fire_start`` (a U2 commitment's checks in the
   pass, its start only by its own detached child — never ``_fire``'s synchronous start), ``start_outcome`` (U2's kind
   of the one settlement dispatcher: a completed start opens the next return watch and queues its factual line, never
@@ -33,7 +35,8 @@ What a caller learns:
   as a held digest line for the successor, the Manager alert remaining ``conductor_gone``'s own route.
 - ``reconcile_warmth`` — the armed waits' warmth (§6.9): an adopted program's open deliver-mode return watches held as
   ``watch:ID`` wait claims on its current native Claude Conductor's base (``oc_base_warm.retain_wait`` /
-  ``release_wait``), run after ``arm`` and at the end of a route child — never in the keeper's pass.
+  ``release_wait``), run after ``arm``, at the end of a route child and by the fork lane after its page's execution and
+  settlement — never in the keeper's pass.
 - ``lane3_off`` — the complete off path (§6.10): exactly ``{"route": "conductor", "reason": "The fork lane is off."}``,
   no side effects, before any provider is resolved or imported. ``LANE3_PROVIDER`` — the one code-owned slot, naming
   U3's fork lane (``engine.switchboard.conductor_forks:ForkLane``, U3 P3); ``lane3_provider`` — its resolver, run only
@@ -454,7 +457,7 @@ def lane3_off(context: dict) -> dict:
 #   id=engine-sb@lane3_provider,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The one code-owned slot's resolver (contract YTGG90 §6.10; U3 lock 1AJIEE §5.1): None while LANE3_PROVIDER is None — no provider installed, every such return to lane 2; otherwise one construction of the named "module:Class" path with the board. Runs only in the action child, only at the no-rule boundary, only after explicit off is ruled out; an import or construction failure routes to lane 2 with its reason (the boundary catches it).,
+#   comment=The one code-owned slot's resolver (contract YTGG90 §6.10; U3 lock 1AJIEE §5.1): one construction of the "module:Class" LANE3_PROVIDER names (U3's engine.switchboard.conductor_forks:ForkLane) with the board; an emptied slot (None) means no provider, every such return to lane 2. Runs only in the action child, only at the no-rule boundary, only after explicit off is ruled out; an import or construction failure routes to lane 2 with its reason (the boundary catches it).,
 # ]
 def lane3_provider(switchboard):
     """The lane-3 provider, or None: the slot's ``module:Class``, constructed with the board."""
@@ -533,7 +536,7 @@ def _wait_claims(warmer, core: str) -> dict:
 #   id=engine-sb@return_reconcile_warmth,
 #   slice_labels=opc-engine,opc-claude-seats,
 #   kind=ast,
-#   comment=The one warmth reconciler for an adopted program's armed waits (contract YTGG90 §6.9): its open deliver-mode return watches are retained as wait claims (watch:ID) on the base of its current native Claude Conductor (acting_conductor on the indexed view), through oc_base_warm.retain_wait; claims on any other base, or for a closed watch, are released through release_wait. UNKNOWN moves nothing; no live Conductor releases all; an OpenCode Conductor is not applicable. Called after ReturnLanes.arm and at the end of a route child, never in the keeper's pass; retain_wait never reactivates an owner-released base (an explicit arm is the only re-entry).,
+#   comment=The one warmth reconciler for an adopted program's armed waits (contract YTGG90 §6.9): its open deliver-mode return watches are retained as wait claims (watch:ID) on the base of its current native Claude Conductor (acting_conductor on the indexed view), through oc_base_warm.retain_wait; claims on any other base, or for a closed watch, are released through release_wait. UNKNOWN moves nothing; no live Conductor releases all; an OpenCode or Antigravity Conductor is not applicable. Called (through _warm, never failing its caller) after ReturnLanes.arm, at the end of a route child and by the fork lane after its page's execution and settlement, never in the keeper's pass; retain_wait never reactivates an owner-released base (an explicit arm is the only re-entry).,
 # ]
 def reconcile_warmth(sb, program: str, *, now: float | None = None) -> dict:
     """One program's wait claims made to match its open deliver-mode return watches on its current native Claude
@@ -1978,7 +1981,7 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
 
 # @beacon[
 #   id=engine-sb@return_snapshot,
-#   slice_labels=opc-seat-lifecycle,opc-host-callers,
+#   slice_labels=opc-engine,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
 #   comment=Gather lifecycle, note and gate evidence in the detached return-routing child, not on every empty keeper pass. Read the shared turn adapter and preserve raw phase, ownership and delivery attention while mapping stopped phases to ended; the native messages are the awaited episode's own final assistant reply on every backend (_final_messages). Retain the backend's input, generation or cursor witness for exact completion identity; a current native snapshot alone does not prove the awaited input completed.,
 # ]
@@ -2285,7 +2288,7 @@ def _gate_records(note: str) -> list[dict]:
 #   id=engine-sb@return_route_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run, for the returning target only, the rules whose after names it (first authored match wins; an attention or failed end matches none) or the current-policy boundary with the no-match reason, storing each episode's projection value with its transition and publishing through the one repair entry. A matched start is the only way a return_start commitment fires; its return is recorded as handled by script only when its start was dispatched (suspended or failed, the Conductor's). While the Switchboard is off nothing is started or woken: the line waits for the Conductor's next message. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
+#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run, for the returning target only, the rules whose after names it (first authored match wins; an attention or failed end matches none) or the current-policy boundary with the no-match reason, storing each episode's projection value with its transition and publishing through the one repair entry. The matched action runs in _matched, everything else in _boundary: a matched start is the only way a return_start commitment fires, and while the Switchboard is off nothing is started or woken. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
 # ]
 def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     """Persist the claimed witness and original clock before U1's identity lookup, then match or route.
@@ -2411,6 +2414,12 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     return said
 
 
+# @beacon[
+#   id=engine-sb@return_matched,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Lane 1 (contract YTGG90 §6.2): the first matched rule's exact action, nothing chosen. none queues the factual line (handled by script) and finishes the watch; rearm keeps the watch open, no paid re-arm; wake is lane 2's deliver with the outcome-first notice; page fires its run_page child under the target page's plan stored at arming; start fires its armed commitment through fire_start and settles the source watch, recorded as the script's only when the start was dispatched. While the Switchboard is off a page or wake runs nothing (_switched_off, its line queued); a page that cannot be planned, an unarmed commitment or a kind with no dispatch goes to the boundary with its reason.,
+# ]
 def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: str, arm: dict, got: dict,
              *, now=None) -> str:
     """The matched rule's exact action (contract §6.2): none records and queues; rearm retains the open row; wake is
@@ -2597,6 +2606,12 @@ def _durable_owner(store: Store, w: dict, episode: dict):
     return None
 
 
+# @beacon[
+#   id=engine-sb@return_boundary,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The no-rule boundary (contract YTGG90 §§6.1, 6.10), where a return no authored rule handled is decided: the Switchboard off for the program, _switched_off (no provider, nobody woken, the line queued); else the policy read fresh through U1's lookup (unreadable: lane 2 with the reason), conductor_fork off answered by lane3_off before any import, otherwise the installed provider (U3's ForkLane) routed with the ReturnContext — owned honoured only through owned_return, and then nothing is delivered and the owner settles the return. Everything else is lane 2: one outcome-first notice through deliver, the no-match reason first.,
+# ]
 def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot: dict, *, now=None,
               why: str | None = None) -> str:
     """The no-rule boundary (contract §§6.1, 6.10): the program's policy read fresh here through U1's own lookup;
