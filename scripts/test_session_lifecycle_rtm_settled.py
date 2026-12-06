@@ -31,7 +31,7 @@ ROWS = [
     pytest.param(
         {"wake_pending": True}, {"native_wake_pending": True}, [],
         [{"id": "msg_wake", "type": "synthetic", "payload": {"text": "Background command finished"}}],
-        False, ("waiting", "waiting", "running"), id="task ended and wake not consumed"),
+        False, ("waiting", "waiting", "waiting"), id="task ended and wake not consumed"),
     pytest.param(
         {}, {}, [], [], True, ("done", "done", "done"), id="wake consumed and episode closed"),
     pytest.param(
@@ -104,8 +104,8 @@ def test_three_runtime_settled_table(monkeypatch, neon_facts, claude_facts, shel
     assert (neon_phase, claude_phase, opencode_phase) == phases
     if shells:
         assert any(path.startswith("/api/shell?") for path in reads)
-    # Section 2.2: today's nonempty OpenCode inbox is inferred running, not
-    # the proposed separate waiting word for an unconsumed background wake.
+    # Section 2.2, flipped on purpose by U05 ([ap:DJYJQ4]): a nonempty OpenCode
+    # inbox with no owned execution reads waiting (no longer inferred running).
     if inbox:
-        assert opencode_phase == "running" and not settled
+        assert opencode_phase == "waiting" and not settled
     assert (neon, report, record, shells, inbox) == before

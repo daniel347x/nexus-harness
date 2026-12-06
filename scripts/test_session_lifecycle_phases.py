@@ -7,6 +7,9 @@ Every runtime boundary below is an in-memory double. Nothing connects live.
 Section 2.1 now separates running (an open own turn) from waiting (no open turn,
 but work pending). Idle is a work fact independent of process residence: both
 resident and positively closed idle fixtures still read done in today's code.
+U05 ([ap:DJYJQ4]) flipped the OpenCode archive row on purpose: OpenCode's phase
+is now Program Core's card writer's one decision (section 2.5, item 10 of 2.3),
+and archive is a fact beside it, never absence.
 """
 from copy import deepcopy
 from types import SimpleNamespace
@@ -57,7 +60,7 @@ FACTS = [
         {"own_turn": "running", "fully_idle": False},
         {"native_session_state": "running", "archived": True}, {"active": True, "archived": True},
         {"neon": ("running", "running", True), "claude": ("running", "gone", False),
-         "opencode": ("gone", "gone", False)}, id="archived and active OpenCode session"),
+         "opencode": ("running", "running", True)}, id="archived and active OpenCode session"),
     pytest.param(
         {"owner": "gone"}, {"owner": "gone"}, {"deleted": True},
         {"neon": ("done", "done", False), "claude": ("done", "done", False),
@@ -163,6 +166,6 @@ def test_u1_native_phase_table(monkeypatch, neon, claude, opencode, expected):
     # TurnEnd.live means live work, not whether the shared OpenCode service exists.
     assert (phase, phase, TurnEnd(phase).live) == expected["opencode"]
     if opencode.get("archived"):
-        # Section 2.3, item 10: archive inference currently masks positive active evidence.
+        # Section 2.3, item 10: the archive stays a fact on the session the observation returns; its execution runs.
         assert observed["time"]["archived"] == 2
         assert get("/api/session/active")[OC] == {"type": "running"}

@@ -6350,16 +6350,16 @@ UNSENT_GRACE = 120.0
 #   id=oc-seat@wait_phase,
 #   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Project session existence archive active inventory inbox and typed closing idle marker into a companion phase; archive maps to gone before active is checked and is not native deletion proof. Empty history gets 120 s starting grace; idle shells or owned watches mean waiting, shell-read errors mean unknown, and watch-read errors currently count as zero.,
+#   comment=One fresh observation of an OpenCode session through Program Core's card writer (engine.meta.opencode.observe, E7O4O0 §2.5): this reads the session and the active map, then hands observe its inbox, history, own-location shells and owned-watch reads. Archive is a fact, never gone (404 only); a pending inbox reads waiting; an unreadable inbox, history or shell registry reads unknown; a last execution with no closing idle marker reads unknown. Empty history keeps its 120 s starting grace.,
 # ]
 def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
-    """One read of an OpenCode session → ``(phase, messages, reason, session)``.
+    """One read of an OpenCode session → ``(phase, messages, reason, session)``, decided by Program Core's OpenCode
+    card writer (``engine.meta.opencode.observe``: the one decision, so a waiter's fresh observation and the card agree).
 
-    ``session`` is always populated on every non-gone/non-unknown turn (including ``running``).
-    ``messages`` is ``None`` when skipped during ``active``/``inbox`` running, else a ``list``.
-    Unreadable background shells fail closed to ``unknown`` (never ``done``).
-    Archive maps to ``gone`` before active lookup is interpreted, although native archive
-    does not itself stop an execution. An unreadable watch count currently falls back to zero.
+    ``session`` is populated on every answer but ``gone`` (404) and an unreachable server.
+    ``messages`` is ``None`` while an execution or a pending input decided (no history read), else a ``list``.
+    Archive is a separate fact (the session's ``time.archived``): an archived session that runs reads ``running``.
+    An unreadable inbox, history or shell registry reads ``unknown`` (never idle); an unreadable watch count is zero.
     """
     try:
         session = oc_get(f"/api/session/{sid}", timeout=20)
@@ -6372,50 +6372,24 @@ def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
     except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a restart or an outage
         why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
         return "unknown", [], f"the OpenCode server is unreachable ({why})", None
-    if isinstance(session, dict) and isinstance(session.get("time"), dict) and session["time"].get("archived"):
-        return "gone", [], "its OpenCode session is archived", session
-    if sid in (active if isinstance(active, dict) else {}):
-        return "running", None, "", session
-    try:
-        if oc_inbox(sid):
-            return "running", None, "", session
-        msgs = oc_messages(sid)
-    except OpenCodeError as e:
-        if e.status == 404:
-            return ("gone", [],
-                    "the OpenCode server no longer has this session (deleted?); nothing more will happen there", None)
-        return "unknown", [], f"the OpenCode server answered {e.status} {e.tag}", session
-    except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a restart or an outage
-        why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
-        return "unknown", [], f"the OpenCode server is unreachable ({why})", session
-    if len(msgs) == 0:
-        created_ms = (session.get("time") or {}).get("created") if isinstance(session, dict) else None
-        if (isinstance(created_ms, (int, float)) and not isinstance(created_ms, bool) and created_ms > 0
-                and (time.time() - created_ms / 1000.0) < UNSENT_GRACE):
-            return "starting", msgs, "created; its first message is being sent", session
-        return "attention", msgs, "no input was ever sent to this session", session
-    if msg_type(msgs[-1]) != "idle":
-        return "running", msgs, "", session
-    try:
-        shells = own_shells(sid, session=session)
-    except OpenCodeError as e:
-        if e.status == 404:
-            return "gone", msgs, "the OpenCode server no longer has this session", session
-        why = f"{e.status} {e.tag}".strip()
-        return "unknown", msgs, f"its background shells could not be read ({why}); never assuming done", session
-    except Exception as e:  # noqa: BLE001 — fail closed: never assume done when shells cannot be read
-        why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
-        return "unknown", msgs, f"its background shells could not be read ({why}); never assuming done", session
-    if shells:
-        return "waiting", msgs, shell_reason(shells), session
-    try:
-        from engine.switchboard import owned_watches
-        watched = owned_watches(sid)
-    except Exception:  # noqa: BLE001 — without the engine nothing is owned
-        watched = 0
-    if watched > 0:
-        return "waiting", msgs, f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it", session
-    return "done", msgs, "", session
+    from engine.meta.opencode import observe
+
+    def watched() -> int:
+        try:
+            from engine.switchboard import owned_watches
+            return owned_watches(sid)
+        except Exception:  # noqa: BLE001 — without the engine nothing is owned
+            return 0
+
+    seen = observe(session if isinstance(session, dict) else {}, active=sid in (active if isinstance(active, dict)
+                                                                                 else {}),
+                   inbox=lambda: oc_inbox(sid), messages=lambda: oc_messages(sid),
+                   shells=lambda: own_shells(sid, session=session), watched=watched)
+    if seen.phase == "gone":
+        return "gone", seen.messages or [], seen.reason, None
+    msgs = seen.messages if seen.messages is not None or seen.phase in ("running", "waiting") else []
+    reason = shell_reason(seen.shells) if seen.phase == "waiting" and seen.shells else seen.reason
+    return seen.phase, msgs, reason, session
 
 
 # @beacon[

@@ -267,6 +267,23 @@ class Meta:
                 report["errors"].append(f"{name}: {silent[name]}")
                 return None
 
+        # OpenCode first (E7O4O0 §2.5): its observation makes no call to the Claude host, so it never waits behind one;
+        # its sessions come first in ``changed`` too, so their turn-end and inbox reads precede every Claude host read
+        prior = _num((cursors.get("opencode") or {}).get("cursor"))
+        opencode = feed("opencode", lambda: _feeds.read_opencode(self.feeds["opencode"], prior))
+        if opencode is not None:
+            active = opencode.extra.get("active") or set()
+            for s in opencode.items:
+                if s.get("id"):     # listed: on the updated-sessions page this pass (CF-06 reads an idle one's inbox)
+                    changed[s["id"]] = {**_opencode_row(s, active), "listed": True}
+            for row in index.sessions(self.store, ids=active - set(changed)):   # newly busy, not yet updated
+                if not row.get("busy"):
+                    changed[row["id"]] = {**row, "busy": 1}
+            for row in self._busy_opencode():                                 # left the active set: turned idle
+                if row["id"] not in active and row["id"] not in changed:
+                    changed[row["id"]] = {**row, "busy": 0}
+            moved["opencode"] = (str(opencode.cursor), None)
+            self._backfill(opencode, cursors, active, changed, moved, report)
         claude = feed("claude", lambda: _feeds.read_claude(self.feeds["claude"], _load((cursors.get("claude") or {})
                                                                                        .get("cursor"))))
         if claude is not None:
@@ -276,21 +293,6 @@ class Meta:
             moved["claude"] = (json.dumps(claude.cursor), (claude.cursor or {}).get("store"))
             if claude.reset:
                 report["did"].append("claude: the Catalog's store changed: resynced from 0")
-        prior = _num((cursors.get("opencode") or {}).get("cursor"))
-        opencode = feed("opencode", lambda: _feeds.read_opencode(self.feeds["opencode"], prior))
-        if opencode is not None:
-            active = opencode.extra.get("active") or set()
-            for s in opencode.items:
-                if s.get("id"):
-                    changed[s["id"]] = _opencode_row(s, active)
-            for row in index.sessions(self.store, ids=active - set(changed)):   # newly busy, not yet updated
-                if not row.get("busy"):
-                    changed[row["id"]] = {**row, "busy": 1}
-            for row in self._busy_opencode():                                 # left the active set: turned idle
-                if row["id"] not in active and row["id"] not in changed:
-                    changed[row["id"]] = {**row, "busy": 0}
-            moved["opencode"] = (str(opencode.cursor), None)
-            self._backfill(opencode, cursors, active, changed, moved, report)
         agy = feed("antigravity", lambda: _feeds.read_antigravity(self._port("antigravity"), _load(
             (cursors.get("antigravity") or {}).get("cursor"))))
         if agy is not None:
@@ -646,6 +648,10 @@ class Meta:
             ended = (was_busy or took or waiting or moved or (old or {}).get("phase") == UNREAD) and not row.get("busy")
             if row.get("archived") and not (old or {}).get("archived"):
                 ended = True
+            if not ended and old is not None and backend == "opencode" and row.get("listed") \
+                    and not row.get("busy") and backend not in silent \
+                    and float(row.get("recency") or 0) > float(old.get("recency") or 0):    # updated while idle
+                self._parked(sid, row, now, report)
             if ended and old is not None:
                 if backend in silent:
                     continue
@@ -665,6 +671,28 @@ class Meta:
                 else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
                     row["phase"], row["phase_at"] = UNREAD, now
         return plan
+
+    # @beacon[
+    #   id=engine-meta@_parked,
+    #   slice_labels=opc-program-core,opc-opencode-sessions,
+    #   kind=ast,
+    #   comment=Ledger BTDR9K CF-06 (E7O4O0 §2.5): an OpenCode session whose update time advanced while it was idle, with no new history input and no turn to end, has its inbox read once; a parked input (the Manager App's queued send, resume=False) makes its card read waiting, an empty one changes nothing. An unreadable inbox is a named step error and changes nothing (marking it UNREAD would announce a turn end that never happened when it recovers); its next update reads it again. No event: no turn ended.,
+    # ]
+    def _parked(self, sid: str, row: dict, now: float, report: dict) -> None:
+        """An idle OpenCode session updated since Meta last saw it (CF-06 of the Ledger [ap:BTDR9K]): its inbox read
+        once. An input waiting there (no execution owns it yet: a queued send) reads ``waiting``. An inbox that cannot
+        be read is named among the step's errors and changes nothing: an UNREAD mark would make its recovery announce a
+        turn end that never happened; the fresh observation (``opencode.observe``) still reads it unknown."""
+        reader = getattr(self.feeds["opencode"], "pending", None)
+        if reader is None:         # an adapter with no inbox read (an older test double): nothing is read
+            return
+        try:
+            pending = reader(sid)
+        except Exception as error:  # noqa: BLE001 — named; its next update reads it again
+            report["errors"].append(f"inbox {sid}: {type(error).__name__}: {' '.join(str(error).split())[:120]}")
+            return
+        if pending:
+            row["phase"], row["phase_at"] = "waiting", now
 
     # @beacon[
     #   id=engine-meta@_owners,
@@ -1308,6 +1336,26 @@ class Meta:
                 None, None, _holding(holds.get(sid)), (),
                 {**coverage, "index": coverage_entry("not_indexed", why=NOT_INDEXED)})
         return out
+
+    # @beacon[
+    #   id=engine-meta@Meta.claims,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=E7O4O0 §3.3's claims for many sessions at once, read-only (holds.claims_of over the index rows, Seats' holders read once and each session's owned Switchboard watches): a standing tenure, a retained base, an armed watch; every claim reads admitted False (admission under the Send gate, and its order, are MMKPV7's).,
+    # ]
+    def claims(self, ids) -> dict[str, list[dict]]:
+        """The claims (§3.3 of [ap:E7O4O0]) each of ``ids`` carries that Program Core can read, ``{id: [claim]}`` in
+        the order asked (``holds.claims_of``): the standing role it holds, a retained base (its stamped class) and the
+        open Switchboard watches it owns. None is admitted as a hold here: that is the owner's act, under the Send
+        gate, in the order the host build's specification ([ap:MMKPV7]) sets."""
+        from .holds import claims_of
+        wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
+        holders, rows = self._holds(), {}
+        for at in range(0, len(wanted), BATCH):
+            rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
+        return {sid: claims_of(sid, role=holders.get(sid),
+                               lifetime_class=_lifetime(rows[sid]) if sid in rows else "unknown",
+                               watches=_owned_watches(sid, store=self.store, meta=self)) for sid in wanted}
 
     # @beacon[
     #   id=engine-meta@Meta._busy_now,

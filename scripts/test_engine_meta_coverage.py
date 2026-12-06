@@ -259,7 +259,9 @@ def test_oc_sh_meta_backfill_fills_the_live_stores_history_beside_the_keeper(mon
         index.set_cursor(tx, HISTORY, None)
         index.set_cursor(tx, BACKFILL, None)
     feeds["opencode"].write(opencode(70))       # written since the keeper's cursor: the keeper's, and news
-    before = {k: v for k, v in index.cursors(meta.store).items() if k not in (HISTORY, BACKFILL)}
+    # its own two rows, and the session rows' version sequence every session write advances (§2.6 of [ap:E7O4O0])
+    own = (HISTORY, BACKFILL, index.VERSION)
+    before = {k: v for k, v in index.cursors(meta.store).items() if k not in own}
     events, programs = len(meta.changes().events), index.programs(meta.store)
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
     assert oc_meta.main(["backfill", "--dry-run"]) == 0
@@ -272,7 +274,7 @@ def test_oc_sh_meta_backfill_fills_the_live_stores_history_beside_the_keeper(mon
     assert "Indexed 24 OpenCode session(s) in 8 pass(es): history whole from the beginning" in out
     assert floor(meta) == 0 and drain(meta) is None and len(ids(meta)) == 30 and "ses_0070" not in ids(meta)
     assert len(meta.changes().events) == events and index.programs(meta.store) == programs
-    assert {k: v for k, v in index.cursors(meta.store).items() if k not in (HISTORY, BACKFILL)} == before
+    assert {k: v for k, v in index.cursors(meta.store).items() if k not in own} == before
     meta.step(T0 + 75)                          # the keeper's next pass: the new session, announced
     assert "ses_0070" in ids(meta)
     assert [e.session for e in meta.changes().events if e.kind == "seat.started"] == ["ses_0070"]

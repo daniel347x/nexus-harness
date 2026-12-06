@@ -44,12 +44,19 @@ SCHEMA = (
      "ALTER TABLE meta_legs ADD COLUMN message_uuid TEXT",
      "ALTER TABLE meta_legs ADD COLUMN attributed TEXT",
      "ALTER TABLE meta_legs ADD COLUMN note_revision TEXT",
-     "ALTER TABLE meta_sessions ADD COLUMN assignment TEXT"),
+     "ALTER TABLE meta_sessions ADD COLUMN assignment TEXT",
+     # §2.6: a session row is an OpenCode session's card; each write gives it a version from one store-wide sequence
+     # (meta_cursors' VERSION row), and the index's identity (IDENTITY, new whenever the index is emptied and rebuilt)
+     # tells a consumer holding a version to start again
+     "ALTER TABLE meta_sessions ADD COLUMN version INTEGER",
+     "CREATE INDEX meta_sessions_version ON meta_sessions(version)"),
 )
+VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
+IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
-                   "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment")
+                   "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version")
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                    "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
@@ -148,14 +155,47 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
 
 def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
     """Upsert whole session rows (one statement for the batch); ``replace=False`` adds only rows the index lacks (a
-    writer beside the keeper never overwrites a row it wrote meanwhile). → the rows written."""
+    writer beside the keeper never overwrites a row it wrote meanwhile). Each row written takes the next versions of
+    the store-wide sequence (§2.6 of [ap:E7O4O0]: a card's version), and the index gets its identity on its first
+    write. → the rows written."""
     if not rows:
         return 0
+    row = tx.execute("SELECT cursor FROM meta_cursors WHERE feed=?", (VERSION,)).fetchone()
+    head = int((row["cursor"] if row else None) or 0)
+    rows = [{**r, "version": head + n} for n, r in enumerate(rows, 1)]
+    tx.execute("INSERT INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok') ON CONFLICT(feed) DO UPDATE SET "
+               "cursor=excluded.cursor", (VERSION, str(head + len(rows))))
+    tx.execute("INSERT OR IGNORE INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok')",
+               (IDENTITY, __import__("uuid").uuid4().hex))
     cols = ",".join(SESSION_COLUMNS)
     verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
     return tx.executemany(f"{verb} INTO meta_sessions({cols}) VALUES ({','.join('?' * len(SESSION_COLUMNS))})",
                           [tuple(dump(r.get(c)) if c in _JSON else r.get(c) for c in SESSION_COLUMNS)
                            for r in rows]).rowcount
+
+
+# @beacon[
+#   id=engine-meta-index@session_changes,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=The engine store's feed of session cards (E7O4O0 §2.6): the index identity and the rows written after a version, in version order, at most limit, with the head version; a cursor from another identity (the index was dropped and rebuilt) is a reset that reads from 0. Read-only; never a write.,
+# ]
+def session_changes(store, since: int = 0, *, identity: str | None = None, limit: int = 200) -> dict:
+    """The session rows (OpenCode's cards among them) written after version ``since``, oldest first, at most ``limit``:
+    ``{identity, version, reset, has_more, rows}``. ``identity``: the one the caller's cursor was read under; a different
+    one (the index was emptied and rebuilt) is a reset, read from 0. ``version`` is the last row's while ``has_more``,
+    else the head."""
+    held = cursors(store)
+    now_is = (held.get(IDENTITY) or {}).get("cursor")
+    reset = identity is not None and identity != now_is
+    since = 0 if reset else int(since or 0)
+    rows = [_row(r) for r in _read(store, "SELECT * FROM meta_sessions WHERE version > ? ORDER BY version LIMIT ?",
+                                   (since, int(limit) + 1))]
+    more = len(rows) > limit
+    rows = rows[:limit]
+    head = int((held.get(VERSION) or {}).get("cursor") or 0)
+    return {"identity": now_is, "version": rows[-1]["version"] if more else head, "reset": reset, "has_more": more,
+            "rows": rows}
 
 
 # ------------------------------------------------------------------ programs, legs, tenures

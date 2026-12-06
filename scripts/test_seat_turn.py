@@ -80,8 +80,10 @@ def turn(*, error=None, outcome=None, idle_error=None, assistant=True):
 
 @pytest.mark.parametrize("kw, phase, live", [
     (dict(messages=turn(), active=[SES]), "running", True),
-    (dict(messages=turn(), inbox=[{"id": "q"}]), "running", True),
-    (dict(messages=turn()[:-1]), "running", True),                            # newest message not the idle marker
+    # E7O4O0 §2.2/§2.5 (U05, Program Core's card writer): a pending input that no execution owns is waiting, and an
+    # execution that left the active set with no closing idle marker is an episode whose close is unknown
+    (dict(messages=turn(), inbox=[{"id": "q"}]), "waiting", True),
+    (dict(messages=turn()[:-1]), "unknown", None),                            # newest message not the idle marker
     (dict(messages=turn(), shells=True), "waiting", True),                    # idle, its own background shell running
     (dict(messages=turn()), "done", False),
     (dict(messages=turn(), fail=OpenCodeError(404, "", "no such session")), "gone", False),
@@ -398,10 +400,11 @@ def test_p22_opencode_fail_closed_shells_0msg_grace_archived_and_do_wait_honesty
     got = seat_turn.turn_end(SES)
     assert got.phase == "unknown" and "never assuming done" in got.reasons[0]
 
-    # Archived session -> gone
+    # Archived session -> a fact beside its phase, never gone (E7O4O0 §2.3 item 10, U05): settled here, so done
     monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
         {"id": SES, "time": {"created": 1000, "archived": 2000}} if path.startswith("/api/session/") and path != "/api/session/active" else {}))
-    assert seat_turn.turn_end(SES).phase == "gone"
+    got = seat_turn.turn_end(SES)
+    assert got.phase == "done" and got.evidence["session"]["time"]["archived"] == 2000
 
     # 0-message never-ignited: within UNSENT_GRACE -> starting; past UNSENT_GRACE -> attention
     now_ms = int(time.time() * 1000)

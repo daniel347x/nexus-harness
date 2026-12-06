@@ -243,8 +243,14 @@ class MemoryOpenCode:
         self.running_shells: dict[str, list[dict]] = {}
         self.messages: dict[str, list[dict]] = {}
         self.phases: dict[str, tuple[str, str | None]] = {}
+        self.inboxes: dict[str, list[dict]] = {}     # inputs accepted that no execution owns yet (a queued send)
+        self.inbox_reads: list[str] = []
         self.page_size = page_size
         self.pages_read = 0
+
+    def pending(self, sid: str) -> list[dict]:
+        self.inbox_reads.append(sid)
+        return list(self.inboxes.get(sid) or [])
 
     def write(self, session: dict) -> None:
         self.sessions[session["id"]] = session
@@ -273,7 +279,7 @@ class MemoryOpenCode:
         if sid not in self.sessions:
             return "gone", ["its OpenCode session is gone"]
         default_phase = ("running" if sid in self.busy else
-                         "waiting" if self.running_shells.get(sid) else "done")
+                         "waiting" if self.running_shells.get(sid) or self.inboxes.get(sid) else "done")
         phase, reason = self.phases.get(sid, (default_phase, None))
         return phase, [reason] if reason else []
 
@@ -664,7 +670,7 @@ def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, afte
 #   id=engine-meta@ServerOpenCode,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read OpenCode session pages and the active set for Meta. Keyed selection filters a full session listing; fresh batches share active and shell reads, while per-session phase delegates to the common lifecycle reader. Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
+#   comment=Program Core's one OpenCode reader (E7O4O0 §2.5): session pages and the active set for Meta, an idle listed session's inbox (pending, CF-06). Keyed selection filters a full session listing; fresh batches share active and shell reads, while per-session phase delegates to the common lifecycle reader, whose decision is the card writer's (engine.meta.opencode.observe). Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
 # ]
 class ServerOpenCode:
     """The live OpenCode server: the session list page by page (newest updated first), the active set."""
@@ -687,6 +693,11 @@ class ServerOpenCode:
     def shells(self) -> dict[str, list[dict]]:
         from oc_client import oc_running_shells
         return oc_running_shells()
+
+    def pending(self, sid: str) -> list[dict]:
+        """The session's inbox: inputs accepted that no execution owns yet (CF-06 of [ap:BTDR9K]); raises unread."""
+        from oc_client import oc_inbox
+        return list(oc_inbox(sid) or [])
 
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         from oc_client import oc_recent_messages

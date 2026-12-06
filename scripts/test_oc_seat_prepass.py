@@ -406,7 +406,8 @@ def test_public_messages_paging_idle_and_pending_inbox_are_the_completion_owner(
     monkeypatch.setattr(S, "oc_get", lambda *a, **kw: {})
     inbox = [{"id": "msg_pending"}]
     monkeypatch.setattr(S, "oc_inbox", lambda sid: inbox)
-    assert S.wait_phase(BASE)[0] == "running" and pages == []
+    # a pending input with no owned execution reads waiting (E7O4O0 §2.2, U05): never done, and no history page read
+    assert S.wait_phase(BASE)[0] == "waiting" and pages == []
     inbox.clear()
     phase, msgs, _, _ = S.wait_phase(BASE)
     assert phase == "done" and msgs[-1]["type"] == "idle" and len(pages) == 2

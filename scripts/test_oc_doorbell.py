@@ -173,7 +173,7 @@ def test_wait_phase_reads_running_done_gone_and_unknown(monkeypatch):
     assert oc_seat.wait_phase("ses_busy")[0] == "running"
     assert oc_seat.wait_phase("ses_idle")[0] == "done"
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [{"id": "msg_1"}])
-    assert oc_seat.wait_phase("ses_idle")[0] == "running"
+    assert oc_seat.wait_phase("ses_idle")[0] == "waiting"      # a pending input, no execution yet (E7O4O0 §2.2, U05)
 
     def missing(sid):
         raise OpenCodeError(404, "SessionNotFoundError", "Session not found")
