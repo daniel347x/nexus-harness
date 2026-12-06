@@ -283,11 +283,13 @@ def test_note_recovery_keeps_one_record_and_one_line(board, tmp_path, capsys, mo
     assert len(note_lines(b.store)) == 3
     b.wf.refuse.discard("point.capture")
 
-    # (5) two records claiming one note id: never guessed between, never a third
+    # (5) two records whose headers both claim one note id: never guessed between, never a third
+    claim = (f"```yaml\nconductor_note:\n  schema_version: 1\n  program: '{P}'\n  id: n-dup\n  kind: record\n```\n\n"
+             "two claims")
     for _ in range(2):
         n = len(b.wf.nodes) + 1
         b.wf.nodes[f"uuid-dup-{n}"] = {"uuid": f"uuid-dup-{n}", "ap": f"[ap:DUP{n:03d}]",
-                                       "name": f"🗒️ Note · someone · n-dup", "note": "two claims", "parent": WORKING,
+                                       "name": "🗒️ Note · someone · n-dup", "note": claim, "parent": WORKING,
                                        "frozen": False}
     before = len(b.wf.nodes)
     code, out = cli(["note", "--program", P, "--id", "n-dup", "--file", note_file(tmp_path, note_id="n-dup"),
