@@ -1,8 +1,9 @@
-"""Ordinary seat adapter for fresh Antigravity workers in the existing local host.
+"""Ordinary seat adapter for Antigravity workers and Conductors in the existing local host.
 
-The host owns native execution, readiness, receipts, delivery and phase. This module
-only calls the locked additive ABI and formats it; it never parses native history,
-composes doctrine, starts a service, retries a possible Send or supervises a process.
+The host owns native execution, readiness, receipts, delivery, fork/resume/load
+and phase. This module only calls the locked additive ABI and formats it; it
+never parses native history, composes doctrine, starts a service, retries a
+possible Send or supervises a process.
 """
 from __future__ import annotations
 
@@ -19,9 +20,9 @@ from seat_turn import TurnEnd, PHASES
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
 
 
-def connect(*, wait: bool = True):
+def connect(socket_path=None, *, wait: bool = True):
     """Use the existing host transport; capability, not a binary version, selects this ABI."""
-    host = oc_backend.connect(require_seats=False, wait=wait)
+    host = oc_backend.connect(socket_path, require_seats=False, wait=wait)
     if not supported(host):
         raise SeatError("❌ the running host does not expose the fresh Antigravity worker interface. "
                         "Nothing started; the integration owner activates the host, not this command.", EXIT_NO_HOST)
@@ -43,8 +44,26 @@ def supports_only_if_idle(host) -> bool:
 
 
 def supports_operation(host, operation: str) -> bool:
-    """A named host operation (turn_reply, close, select). Same rule: an absent `health` means "no"."""
+    """A named host operation (turn_reply, close, select, fork, resume, load). Absent `health` means 'no'."""
     return operation in ((getattr(host, "health", None) or {}).get("antigravity_operations") or ())
+
+
+def supports_fork(host) -> bool:
+    """Piece F native ACP fork capability."""
+    health = getattr(host, "health", None) or {}
+    return bool(health.get("antigravity_native_fork")) or supports_operation(host, "fork")
+
+
+def supports_resume(host) -> bool:
+    """Piece F native ACP same-conversation resume capability."""
+    health = getattr(host, "health", None) or {}
+    return bool(health.get("antigravity_native_resume")) or supports_operation(host, "resume")
+
+
+def supports_load(host) -> bool:
+    """Piece F native ACP same-conversation load capability."""
+    health = getattr(host, "health", None) or {}
+    return bool(health.get("antigravity_native_load")) or supports_operation(host, "load")
 
 
 def call(host, operation: str, **params):
@@ -173,6 +192,125 @@ def close(host, eid: str, *, generation: int | None = None, only_if_idle: bool =
     if authority is not None:
         params["authority"] = authority
     return call(host, "close", **params)
+
+
+# @beacon[
+#   id=oc-agy@fork,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Thin typed wrapper over the host's native Antigravity fork operation: checks antigravity_native_fork capability, forwards preallocated child host_uuid and fork parameters over the existing ABI, and verifies a distinct child execution_id without retrying a possible fork.,
+# ]
+def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, effort: str | None = None,
+         system_prompt: str | None = None, doctrine_source: str | None = None, agent: str | None = None,
+         program: str | None = None, socket: str | None = None, parent: str | None = None,
+         labels: dict | None = None, context_target: float | None = None,
+         fork_self_binding: str | None = None) -> dict:
+    """Native ACP session/fork through the host; refuses honestly on an older host without antigravity_native_fork."""
+    if not supports_fork(host):
+        raise SeatError("❌ the running host does not expose native Antigravity fork (antigravity_native_fork). "
+                        "Nothing started; activate the updated host first.", EXIT_NO_HOST)
+    params: dict = {"execution_id": source_eid, "host_uuid": host_uuid}
+    for key, value in (("model", model), ("effort", effort), ("system_prompt", system_prompt),
+                       ("doctrine_source", doctrine_source), ("agent", agent), ("program", program),
+                       ("socket", socket), ("parent", parent), ("labels", labels),
+                       ("context_target", context_target), ("fork_self_binding", fork_self_binding)):
+        if value is not None:
+            params[key] = value
+    record = call(host, "fork", **params)
+    expected = "agy-" + host_uuid
+    if not isinstance(record, dict) or record.get("execution_id") != expected or record.get("execution_id") == source_eid:
+        raise SeatError(f"❓ {expected}: host fork returned an unexpected child identity", EXIT_UNKNOWN)
+    return record
+
+
+# @beacon[
+#   id=oc-agy@resume,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Thin typed wrapper over the host's native Antigravity resume operation (same native conversation, new frontend generation + verified choice readback); checks antigravity_native_resume capability first.,
+# ]
+def resume(host, eid: str, *, model: str | None = None, effort: str | None = None) -> dict:
+    """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume."""
+    if not supports_resume(host):
+        raise SeatError("❌ the running host does not expose native Antigravity resume (antigravity_native_resume). "
+                        "Nothing started; activate the updated host first.", EXIT_NO_HOST)
+    params: dict = {"execution_id": eid}
+    if model is not None:
+        params["model"] = model
+    if effort is not None:
+        params["effort"] = effort
+    record = call(host, "resume", **params)
+    if not isinstance(record, dict) or record.get("execution_id") != eid:
+        raise SeatError(f"❓ {eid}: host resume returned an unmatched identity", EXIT_UNKNOWN)
+    return record
+
+
+# @beacon[
+#   id=oc-agy@load,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Thin typed wrapper over the host's native Antigravity load operation (same native conversation with replay suppressed as history, new frontend generation + verified choice readback); checks antigravity_native_load capability first.,
+# ]
+def load(host, eid: str, *, model: str | None = None, effort: str | None = None) -> dict:
+    """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
+    if not supports_load(host):
+        raise SeatError("❌ the running host does not expose native Antigravity load (antigravity_native_load). "
+                        "Nothing started; activate the updated host first.", EXIT_NO_HOST)
+    params: dict = {"execution_id": eid}
+    if model is not None:
+        params["model"] = model
+    if effort is not None:
+        params["effort"] = effort
+    record = call(host, "load", **params)
+    if not isinstance(record, dict) or record.get("execution_id") != eid:
+        raise SeatError(f"❓ {eid}: host load returned an unmatched identity", EXIT_UNKNOWN)
+    return record
+
+
+def context_of(host, eid: str, record: dict | None = None) -> dict:
+    """Read the host's qualified context report for `eid`'s current generation."""
+    rec = record if isinstance(record, dict) else state(host, eid)
+    if not isinstance(rec, dict) or type(rec.get("generation")) is not int:
+        return {"ok": False, "reason": "host record or generation unavailable"}
+    return call(host, "context", execution_id=eid, generation=rec["generation"])
+
+
+def context_line(ctx: dict) -> str:
+    """One-line context summary for check-only and fork-end reporting."""
+    if not isinstance(ctx, dict) or not ctx.get("ok"):
+        return f"context unknown ({(ctx or {}).get('reason') or 'no reading'})"
+    occ = ctx.get("occupancy")
+    ref = (ctx.get("planning_reference") or {}).get("tokens") or 498303
+    adv = ctx.get("advisory") or {}
+    frac = adv.get("fraction_used")
+    target = adv.get("target_fraction") or 0.90
+    if isinstance(occ, int) and isinstance(frac, (int, float)):
+        return f"context {occ:,} / {ref:,} planning ref ({frac:.0%}; target {target:.0%})"
+    return f"context {occ} (target {target:.0%})"
+
+
+def fork_cache(record: dict) -> dict | None:
+    """Compute HIT/MISS cache summary for a forked Antigravity seat from source_last_invocation and fork_first_call."""
+    prov = record.get("fork_provenance") if isinstance(record, dict) else None
+    first = record.get("fork_first_call") if isinstance(record, dict) else None
+    if not isinstance(prov, dict) or not isinstance(first, dict):
+        return None
+    base = prov.get("source_last_invocation")
+    cache_read = first.get("cache_read_tokens")
+    in_tok = first.get("input_tokens")
+    if not isinstance(cache_read, int) or not isinstance(in_tok, int):
+        return None
+    total = cache_read + in_tok
+    if isinstance(base, dict) and isinstance(base.get("input_tokens"), int) and isinstance(base.get("cache_read_tokens"), int):
+        base_occ = base["input_tokens"] + base["cache_read_tokens"]
+        if base_occ > 0:
+            hit = cache_read >= int(base_occ * 0.95)
+            verdict = "HIT (warm)" if hit else ("PARTIAL" if cache_read > 0 else "MISS")
+            return {"hit": hit, "cache_read": cache_read, "input_tokens": in_tok, "base_occupancy": base_occ,
+                    "line": f"fork cache {verdict}: read {cache_read:,} / base {base_occ:,} tokens (+{in_tok:,} uncached)"}
+    verdict = "HIT" if cache_read > 0 else "MISS"
+    return {"hit": cache_read > 0, "cache_read": cache_read, "input_tokens": in_tok,
+            "line": f"fork cache {verdict}: read {cache_read:,} of {total:,} prompt tokens"}
 
 
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
@@ -619,6 +757,87 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
         sleep(max(0, min(poll, max_s - (clock() - start))))
 
 
+# @beacon[
+#   id=oc-agy@wait_turn,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Wait for a socketless/result_required=false Antigravity execution (such as a Conductor fork) and read its completed assistant account through host turn_reply (never ~/.gemini), refusing incomplete required delivery and preserving live-turn attention waits.,
+# ]
+def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
+              sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
+              result_text=None, message_uuid: str | None = None) -> int:
+    """Wait for a socketless Antigravity turn (Conductor fork) and return its committed turn_reply text."""
+    start, eid = clock(), exact_id(execution_id)
+    while True:
+        if superseded and (line := superseded()):
+            out(line)
+            return oc_backend.EXIT_HANDED_OVER
+        record = None
+        try:
+            host = host or connect(wait=False)
+            eid = eid or resolve_id(execution_id, host)
+            record = state(host, eid)
+            turn = _turn_end(eid, record=record, host=host) if record is not None else TurnEnd("gone")
+        except (SeatError, OSError) as error:
+            if isinstance(error, SeatError) and error.exit_code == EXIT_ERROR:
+                out(_wait_scalar(str(error)))
+                return EXIT_ERROR
+            turn = TurnEnd("unknown", reasons=(str(error),))
+            host = None
+        phase = turn.phase
+        if phase == "gone":
+            out(f"❌ no Antigravity host session {eid or execution_id}")
+            return EXIT_ERROR
+        if phase == "done":
+            delivery = record.get("delivery") if isinstance(record, dict) else None
+            if not isinstance(delivery, dict) or type(delivery.get("required_incomplete")) is not bool:
+                out(f"❓ {eid} UNKNOWN: required delivery coverage is unavailable")
+                return EXIT_UNKNOWN
+            if delivery["required_incomplete"]:
+                out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
+                for line in wait_summary(record, socket_collection="socketless turn; required delivery incomplete"):
+                    out(line)
+                return EXIT_ATTENTION
+            target_mid = message_uuid or record.get("last_input_uuid")
+            try:
+                reply = turn_reply(host, eid, target_mid)
+            except (SeatError, OSError) as error:
+                out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
+                return EXIT_UNKNOWN
+            text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
+            text = text.strip() if isinstance(text, str) else ""
+            if not text:
+                out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
+                for line in wait_summary(record, socket_collection="socketless turn; no committed reply text"):
+                    out(line)
+                return EXIT_ATTENTION
+            out(f"✅ {eid} done")
+            out(text[-tail:])
+            for line in wait_summary(record, socket_collection="socketless turn; committed turn_reply collected"):
+                out(line)
+            if result_text is not None:
+                result_text.append(text)
+            return 0
+        if phase == "attention":
+            if _live_work(record) and max_s > 0:
+                if clock() - start < max_s:
+                    sleep(max(0, min(poll, max_s - (clock() - start))))
+                    continue
+                out(f"⏳ Still running (attention recorded while turn runs): {eid or execution_id}"
+                    f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait --fork {eid or execution_id} --max {max_s:.0f}`.")
+                return EXIT_RUNNING
+            out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
+            for line in wait_summary(record, socket_collection="socketless turn; native attention"):
+                out(line)
+            return EXIT_ATTENTION
+        if clock() - start >= max_s:
+            code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
+            out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
+                f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait --fork {eid or execution_id} --max {max_s:.0f}`.")
+            return code
+        sleep(max(0, min(poll, max_s - (clock() - start))))
+
+
 def info(execution_id: str, *, host=None, out=print, tail=1500) -> dict:
     host = host or connect(wait=False)
     eid = resolve_id(execution_id, host)
@@ -651,8 +870,8 @@ def sessions_on_socket(socket: str, *, host=None) -> list[dict]:
 
 
 def deferred(handle: str, operation: str, *, out=print) -> int:
-    """Retain the original identity and evidence; later public attachment is not a backend fallback."""
-    out(f"Antigravity public {operation} is deferred: this first release supports fresh quick workers. "
+    """Honest refusal when a caller hits an older host lacking the requested Antigravity lifecycle operation."""
+    out(f"Antigravity native {operation} is unavailable on this host. "
         f"The existing id {handle}, socket Result and host evidence are retained. Nothing was replaced, replayed "
         f"or sent to another backend; inspect `{HINT} info {handle}`.")
     return EXIT_ERROR

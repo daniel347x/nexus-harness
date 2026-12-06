@@ -513,11 +513,14 @@ def test_choices_and_first_use_scope(tmp_path):
             assert again['host_uuid'] == session.sid and len(rig.host.antigravity.sessions) == 1
             with pytest.raises(HostError, match='changed launch facts'):
                 await rig.client.acall('antigravity', operation='launch', **{**facts, 'effort': 'high'})
-            for operation in ('resume', 'load', 'fork'):
-                answer = await rig.client.acall('antigravity', operation=operation,
-                                               execution_id=session.record['execution_id'])
-                assert not answer['implemented']
-                assert answer['record']['native_session_id'] == session.record['native_session_id']
+            # Piece F: fork/resume/load are implemented and refuse loudly when preconditions fail
+            # (e.g. missing host_uuid on fork, or live owned execution on resume/load).
+            with pytest.raises(HostError, match='previous owner is'):
+                await rig.client.acall('antigravity', operation='resume',
+                                       execution_id=session.record['execution_id'])
+            with pytest.raises(HostError, match='previous owner is'):
+                await rig.client.acall('antigravity', operation='load',
+                                       execution_id=session.record['execution_id'])
             assert len(rig.host.antigravity.sessions) == 1
         finally:
             await rig.finish()
@@ -663,7 +666,7 @@ def test_no_extra_operating_policy(tmp_path):
             assert session.record['context_target'] == .01
             assert not hasattr(session, 'turn_deadline')
             assert not hasattr(session, 'quota_reserve')
-            assert 'resume' not in health_operations(rig.host)
+            assert {'fork', 'resume', 'load'} <= set(health_operations(rig.host))
         finally:
             await rig.finish()
     asyncio.run(scenario())

@@ -1,9 +1,9 @@
-"""Fresh Antigravity ACP workers attached to the existing Host and Store.
+"""Antigravity ACP workers and Conductors attached to the existing Host and Store.
 
-One native process and one writer perform the whole task. This is not a daemon,
-raw-model loop, Claude-frame projector or replacement effects ledger. Public
-native resume/load/fork remain later work. Observer attachment preserves the
-same live ACP frontend, generation, binding and delivery owner.
+One native process and one writer perform each execution generation. This is not
+a daemon, raw-model loop, Claude-frame projector or replacement effects ledger.
+Fresh launch, native fork, same-conversation resume/load ([ap:YZLENT] §3.5.5)
+and warm observer attachment share the same Host, Store and delivery owner.
 """
 from __future__ import annotations
 
@@ -25,6 +25,13 @@ import uuid
 from . import channels
 from .agy_context import Transcript, context_report
 from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
+from .agy_lifecycle import (
+    LifecycleTranscript,
+    agy_attach_blockers,
+    agy_fork_blockers,
+    reconcile_history_on_attach,
+    snapshot_fork_provenance,
+)
 from .seat_prompt import (
     QUICK_SOURCE,
     QUICK_OVERRIDES,
@@ -169,6 +176,8 @@ def host_id(value):
 
 def _is_current_turn_result(record, result):
     """Per-turn delivery scope matching Delivery.is_current_turn: earlier turns remain visible history."""
+    if result.get('inherited_unresolved'):
+        return True
     current = record.get('last_input_uuid')
     if not current:
         return True
@@ -504,7 +513,7 @@ def mcp_preload_outcome(record):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer and exact turn-bounded immutable receipts on channels or legacy pipes with optional only_if_idle typed SendBusy gating and per-input result boundaries; bind session/new identity in frame order; close a positively logged failed MCP preload before first input (terminating a channels O_RDWR frontend after session/close) with typed never-written facts; commit frames and offsets, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
+#   comment=Own one ACP writer and exact turn-bounded immutable receipts on channels or legacy pipes with optional only_if_idle typed SendBusy gating and per-input result boundaries; bind session/new, session/fork, session/resume and session/load (suppressing load replay from live spend/calls) in frame order with verified choice readback; close a positively logged failed MCP preload before first input (terminating a channels O_RDWR frontend after session/close) with typed never-written facts; commit frames and offsets via LifecycleTranscript, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
 # ]
 class Native:
     """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
@@ -516,12 +525,13 @@ class Native:
         self.tasks, self.pending, self.prompt_tasks = [], {}, {}
         self.ready = asyncio.Event()
         self.changed = asyncio.Event()
-        self.delivery, self.transcript = Delivery(self.store, record), Transcript(self.store, record)
+        self.delivery, self.transcript = Delivery(self.store, record), LifecycleTranscript(self.store, record)
         self.invocations = WorkflowyInvocations()
         self.capability, self.last_hook_reference = {}, None
         self.command_lock = asyncio.Lock()
         self.on_channels = False
         self.adopted = False
+        self._replaying_load = False
         self.catchup = {name: asyncio.Event() for name in ('stdout', 'stderr')}
 
     async def start_io(self):
@@ -607,18 +617,62 @@ class Native:
             if append is not True:
                 raise RuntimeError('native ACP does not advertise the supported system prompt append route')
             servers = config.get('mcp_servers', [])
-            new = await self.rpc('session/new', {
-                'cwd': self.record['cwd'], 'mcpServers': servers,
-                '_meta': {'antigravity': {'eagerMcpServers': [s['name'] for s in servers],
-                                         'systemPrompt': {'append': self.record['system_prompt']}}}},
-                redact=True)
-            native = new.get('sessionId')
-            if not isinstance(native, str) or not native:
-                raise RuntimeError('native new response has no conversation identity')
-            if self.record.get('setup_native_candidate') not in (None, native):
-                raise RuntimeError('SessionStart and session/new returned different native identities')
-            self.record.update(native_session_id=native)
-            self.record['native_tier'] = (new.get('_meta') or {}).get('antigravity', {}).get('tier')
+            origin_op = self.record.get('origin_operation', 'launch')
+            session_caps = initialized.get('agentCapabilities', {}).get('sessionCapabilities') or {}
+            meta_payload = {'antigravity': {
+                'eagerMcpServers': [s['name'] for s in servers],
+                'systemPrompt': {'append': self.record['system_prompt']},
+            }}
+            if origin_op == 'fork':
+                if 'fork' not in session_caps:
+                    raise RuntimeError('native ACP does not advertise session/fork capability')
+                source_native = self.record.get('fork_source_native_session_id')
+                if not isinstance(source_native, str) or not source_native:
+                    raise RuntimeError('fork execution lacks source native conversation identity')
+                opened = await self.rpc('session/fork', {
+                    'sessionId': source_native, 'cwd': self.record['cwd'],
+                    'mcpServers': servers, '_meta': meta_payload}, redact=True)
+                native = opened.get('sessionId')
+                if not isinstance(native, str) or not native or native == source_native:
+                    # Hard failure on shared/missing identity: close child frontend without sending
+                    # session/close on the parent's native_session_id.
+                    self.record['protocol_unknown_reason'] = 'fork returned parent or missing native_session_id'
+                    self.save()
+                    await self.close()
+                    raise RuntimeError('native session/fork did not return a distinct child conversation identity')
+                self.record.update(native_session_id=native)
+                for res in self.store.agy_records('result', self.sid):
+                    if res.get('inherited_unresolved') and res.get('native_session_id') is None:
+                        res['native_session_id'] = native
+                        self.store.agy_put('result', self.sid, res, res['result_id'])
+            elif origin_op in ('resume', 'load'):
+                if origin_op not in session_caps:
+                    raise RuntimeError(f'native ACP does not advertise session/{origin_op} capability')
+                expected_native = self.record.get('native_session_id')
+                if not isinstance(expected_native, str) or not expected_native:
+                    raise RuntimeError(f'{origin_op} execution lacks native conversation identity')
+                if origin_op == 'load':
+                    self._replaying_load = True
+                try:
+                    opened = await self.rpc(f'session/{origin_op}', {
+                        'sessionId': expected_native, 'cwd': self.record['cwd'],
+                        'mcpServers': servers, '_meta': meta_payload}, redact=True)
+                finally:
+                    self._replaying_load = False
+                returned = opened.get('sessionId')
+                if returned is not None and returned != expected_native:
+                    raise RuntimeError(f'native session/{origin_op} returned a different conversation identity')
+                native = expected_native
+            else:
+                opened = await self.rpc('session/new', {
+                    'cwd': self.record['cwd'], 'mcpServers': servers, '_meta': meta_payload}, redact=True)
+                native = opened.get('sessionId')
+                if not isinstance(native, str) or not native:
+                    raise RuntimeError('native new response has no conversation identity')
+                if self.record.get('setup_native_candidate') not in (None, native):
+                    raise RuntimeError('SessionStart and session/new returned different native identities')
+                self.record.update(native_session_id=native)
+            self.record['native_tier'] = (opened.get('_meta') or {}).get('antigravity', {}).get('tier')
             self.save()
             self.record['mcp_preload'] = mcp_preload_outcome(self.record)
             if self.record['mcp_preload']['state'] == 'failed':
@@ -638,7 +692,7 @@ class Native:
                 self.record['state'] = 'setup failed'
                 self.save()
                 return
-            await self.ensure_choices(new)
+            await self.ensure_choices(opened)
             if config.get('workflowy_url'):
                 try:
                     self.capability = await asyncio.to_thread(
@@ -904,6 +958,13 @@ class Native:
                     # RPC waiter resumes. Setup still validates the response
                     # and its agreement with any SessionStart candidate.
                     self.record['native_session_id'] = native
+            elif control.get('method') == 'session/fork':
+                native = (frame.get('result') or {}).get('sessionId')
+                source_native = self.record.get('fork_source_native_session_id')
+                if isinstance(native, str) and native and native != source_native:
+                    self.record['native_session_id'] = native
+            elif control.get('method') == 'session/load':
+                self._replaying_load = False
             if control.get('method') == 'session/prompt':
                 self.prompt_response(identity, frame, cursor)
             future = self.pending.pop(identity, None)
@@ -938,6 +999,11 @@ class Native:
             return
         update = params.get('update') or {}
         kind = update.get('sessionUpdate')
+        if self._replaying_load and frame.get('method') == 'session/update':
+            # Section 3.5.5: replayed session/load history is neither new spend nor new delivery.
+            self.record['load_replay_updates'] = self.record.get('load_replay_updates', 0) + 1
+            self.save()
+            return
         if kind == 'usage_update':
             size = update.get('size')
             if type(size) is int and size > 0:
@@ -1189,7 +1255,7 @@ class Native:
         counts = self.record['hook_coverage']['counts']
         missing = [event for event in ('PreInvocation', 'PostInvocation', 'Stop')
                    if counts.get(event, 0) <= baseline.get(event, 0)]
-        if not counts.get('SessionStart'):
+        if self.record.get('origin_operation', 'launch') == 'launch' and not counts.get('SessionStart'):
             missing.append('SessionStart')
         if missing:
             self.record['hook_coverage'].update(state='incomplete', missing=missing)
@@ -1231,7 +1297,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same checked ACP owner; retract only a retained-stream-disproved identity mismatch during reconstruction; serve stored-only cards, inputs, committed assistant turn replies, bounded close, and recurring-send capability without another lifecycle oracle.,
+#   comment=Launch, fork, resume, load and reattach checked ACP owners under §3.5.5; retract only a retained-stream-disproved identity mismatch during reconstruction; serve stored-only cards, inputs, committed assistant turn replies, bounded close, and truthful native lifecycle capabilities without another lifecycle oracle.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -1277,9 +1343,13 @@ class Runtime:
         return {'antigravity': 1, 'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_send_only_if_idle': 1,
+                'antigravity_native_fork': 1,
+                'antigravity_native_resume': 1,
+                'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs', 'turn_reply', 'close'],
-                'antigravity_native_lifecycle': 'fresh only; public resume, load and fork are not implemented',
+                                          'changes', 'select', 'inputs', 'turn_reply', 'close',
+                                          'fork', 'resume', 'load'],
+                'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
 
@@ -1894,6 +1964,247 @@ class Runtime:
                     call['missing_hook_result_id'] = failure['result_id']
                     self.store.agy_put('call', session.sid, call, call['tool_call_id'])
 
+    def _write_generation_files(self, run: Path, cwd: Path, system_prompt: str) -> list[dict]:
+        """Write immutable per-generation prompt/hook/context snapshots and bind workspace hooks to this generation."""
+        private_file(run / 'system-prompt.txt', system_prompt.encode())
+        private_file(run / 'hook.py', (SCRIPTS / 'claude_headless/agy_hooks.py').read_bytes())
+        private_file(run / 'context_mcp.py', (SCRIPTS / 'agy_context_mcp.py').read_bytes())
+        command = shlex.join([sys.executable, '-B', str(run / 'hook.py')])
+        handler = {'type': 'command', 'command': command, 'timeout': 3600}
+        hooks = {event: [copy.deepcopy(handler)] for event in HOOK_EVENTS if event not in
+                 ('PreToolUse', 'PostToolUse')}
+        hooks.update({event: [{'matcher': '*', 'hooks': [copy.deepcopy(handler)]}]
+                      for event in ('PreToolUse', 'PostToolUse')})
+        agents = private_dir(cwd / '.agents')
+        hooks_path = agents / 'hooks.json'
+        hooks_tmp = agents / f'.hooks.{run.name}.{secrets.token_hex(4)}.tmp'
+        private_file(hooks_tmp, (canonical({'engine-room': hooks}) + '\n').encode())
+        os.replace(hooks_tmp, hooks_path)
+        return [{'path': str(path), 'sha256': sha(path.read_bytes())} for path in
+                (run / 'system-prompt.txt', run / 'hook.py', run / 'context_mcp.py', hooks_path)]
+
+    # @beacon[
+    #   id=opc@agy_fork,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Fork an Antigravity execution natively through ACP session/fork under §3.5.5: enforces fork blockers (and self-binding proof for mid-turn Conductor self-forks), allocates a distinct child execution, workspace, lock, binding and generation 1 with zero copied pending flags, keeps parent delivered results provenance-only, preserves unresolved parent delivery honestly as child-local records, and verifies applied choices on setup.,
+    # ]
+    async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
+                   doctrine_source=None, agent=None, program=None, socket=None, parent=None,
+                   labels=None, context_target=None, fork_self_binding=None):
+        from .errors import FORK_UNAVAILABLE
+        from .host import coded, owner_lock, validate_labels
+        source_sid = host_id(execution_id)
+        if str(uuid.UUID(host_uuid)) != host_uuid:
+            raise ValueError('host_uuid must be a canonical preallocated UUID')
+        if host_uuid == source_sid:
+            raise ValueError('fork host_uuid must be distinct from the source execution')
+        if context_target is not None and (
+                type(context_target) not in (float, int) or not math.isfinite(context_target) or not 0 < context_target <= 1):
+            raise ValueError('context_target must be an advisory fraction of the planning reference in (0, 1]')
+        async with self.host.launch_lock:
+            source_record = self.store.agy_get('execution', source_sid)
+            if source_record is None:
+                raise ValueError('no such source Antigravity execution')
+            source_session = self.sessions.get(source_sid)
+            if source_session and source_session.last_hook_reference:
+                continuity = source_session.transcript.observe(source_session.last_hook_reference)
+                source_session.delivery.reconcile(source_session.transcript.rows(), continuity)
+                source_session.reconcile_receipts()
+                source_record = source_session.record
+            self_call = fork_self_binding is not None
+            if self_call:
+                self.bound(execution_id, source_record['generation'], fork_self_binding)
+            has_completed_turn = bool(source_record.get('final_response')) or any(
+                r.get('completed') for r in self.store.agy_records('receipt', source_sid))
+            blockers = agy_fork_blockers(source_record, self_call=self_call, has_completed_turn=has_completed_turn)
+            if blockers:
+                raise coded(RuntimeError('the base cannot be forked now: ' + '; '.join(blockers)), FORK_UNAVAILABLE)
+            chosen_model = source_record['model'] if model is None else model
+            chosen_effort = source_record['effort'] if effort is None else effort
+            chosen_prompt = source_record['system_prompt'] if system_prompt is None else system_prompt
+            chosen_doctrine = source_record['doctrine_source'] if doctrine_source is None else doctrine_source
+            chosen_agent = source_record['agent'] if agent is None else agent
+            chosen_program = source_record.get('program') if program is None else program
+            chosen_target = source_record.get('context_target') if context_target is None else context_target
+            if not all(isinstance(v, str) and v for v in (chosen_model, chosen_effort, chosen_prompt, chosen_doctrine, chosen_agent)):
+                raise ValueError('explicit native model, effort, whole prompt and doctrine source are required')
+            validated_labels = validate_labels(labels if labels is not None else {})
+            facts = {
+                'origin_operation': 'fork',
+                'forked_from': source_record['execution_id'],
+                'fork_source_native_session_id': source_record['native_session_id'],
+                'model': chosen_model, 'effort': chosen_effort, 'system_prompt': chosen_prompt,
+                'doctrine_source': chosen_doctrine, 'agent': chosen_agent, 'program': chosen_program,
+                'socket': socket, 'parent': parent, 'labels': validated_labels,
+                'context_target': chosen_target, 'self_fork': self_call,
+            }
+            launch_hash = sha(canonical(facts).encode())
+            existing = self.store.agy_get('execution', host_uuid)
+            if existing:
+                if existing.get('launch_sha256') != launch_hash:
+                    raise ValueError('same host UUID has changed fork facts')
+                return self.state(existing['execution_id'])
+            provenance, child_unresolved = snapshot_fork_provenance(self.store, source_record, host_uuid)
+            root = private_dir(self.host.root / 'antigravity')
+            folder = private_dir(root / host_uuid)
+            run = private_dir(folder / 'generation-1')
+            cwd = private_dir(folder / 'workspace')
+            lock_fd = owner_lock(run / 'owner.lock')
+            binding = secrets.token_urlsafe(48)
+            snapshots = self._write_generation_files(run, cwd, chosen_prompt)
+            source_path = Path(chosen_doctrine)
+            source_hash = sha(source_path.read_bytes()) if source_path.is_file() else source_record.get('doctrine_sha256')
+            record = {
+                'model': chosen_model, 'effort': chosen_effort, 'system_prompt': chosen_prompt,
+                'doctrine_source': chosen_doctrine, 'agent': chosen_agent, 'program': chosen_program,
+                'socket': socket, 'parent': parent, 'labels': validated_labels, 'context_target': chosen_target,
+                'backend': 'antigravity', 'host_uuid': host_uuid, 'execution_id': 'agy-' + host_uuid,
+                'native_session_id': None, 'role': 'worker', 'generation': 1,
+                'origin_operation': 'fork',
+                'forked_from': source_record['execution_id'],
+                'fork_source_native_session_id': source_record['native_session_id'],
+                'fork_provenance': provenance,
+                'fork_boundary': {'established': False, 'source_last_step': provenance['source_last_step'],
+                                  'child_start_step': None},
+                'run_dir': str(run), 'cwd': str(cwd), 'host_socket': str(self.host.socket_path),
+                'launch_sha256': launch_hash, 'prompt_sha256': sha(chosen_prompt.encode()),
+                'doctrine_sha256': source_hash, 'context_binding_hash': sha(binding.encode()),
+                'owner': 'owned', 'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
+                'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None, 'fully_idle': None,
+                'pending_inputs': [], 'active_response': None, 'final_response': None,
+                'context_epoch': source_record.get('context_epoch', 0),
+                'first_launched_at': time.time(), 'choices': {'verified': False},
+                'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
+                'snapshots': snapshots,
+            }
+            with self.store.batch():
+                self.store.agy_put('execution', host_uuid, record)
+                for item in child_unresolved:
+                    self.store.agy_put('result', host_uuid, item, item['result_id'])
+                self.store.agy_event(host_uuid, 1, 'native fork registered', {
+                    'forked_from': source_record['execution_id'],
+                    'source_native_session_id': source_record['native_session_id'],
+                    'self_fork': self_call,
+                    'inherited_delivered_count': provenance['inherited_delivered_count'],
+                    'inherited_unresolved_count': provenance['inherited_unresolved_count'],
+                })
+            session = Native(self, record, binding, lock_fd)
+            self.sessions[host_uuid] = session
+            self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
+            return self.state(record['execution_id'])
+
+    # @beacon[
+    #   id=opc@agy_attach,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Attach a new frontend generation (N+1) to an ended Antigravity execution via ACP session/resume or session/load under §3.5.5: enforces single-owner absence, reuses workspace cwd to avoid duplicate hooks, mints a fresh binding, verifies actual transcript history before opening, preserves prior sources/manifests/receipts and uncertain deliveries, and reasserts choices with applied readback.,
+    # ]
+    async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
+        from .host import owner_lock
+        if mode not in ('resume', 'load'):
+            raise ValueError('attach mode must be resume or load')
+        sid = host_id(execution_id)
+        if model is not None and (not isinstance(model, str) or not model):
+            raise ValueError('model must be a nonempty string')
+        if effort is not None and (not isinstance(effort, str) or not effort):
+            raise ValueError('effort must be a nonempty string')
+        async with self.host.launch_lock:
+            record = self.store.agy_get('execution', sid)
+            if record is None:
+                raise ValueError('no such Antigravity execution')
+            live_session = self.sessions.get(sid)
+            evidence = owner_evidence(record)
+            blockers = agy_attach_blockers(record, live_session, evidence)
+            if blockers:
+                raise RuntimeError(f'cannot {mode} {execution_id}: ' + '; '.join(blockers))
+            if live_session is not None:
+                self.sessions.pop(sid, None)
+            prior_gen = record['generation']
+            new_gen = prior_gen + 1
+            history = list(record.get('generation_history') or [])
+            history.append({
+                'generation': prior_gen,
+                'origin_operation': record.get('origin_operation', 'launch'),
+                'ended_at': record.get('exited_at'),
+                'exit_code': record.get('exit_code'),
+                'terminal_error': copy.deepcopy(record.get('terminal_error')),
+                'protocol_unknown_reason': record.get('protocol_unknown_reason'),
+                'last_input_uuid': record.get('last_input_uuid'),
+                'owner_evidence': copy.deepcopy(evidence),
+            })
+            folder = Path(record['run_dir']).parent
+            run = private_dir(folder / f'generation-{new_gen}')
+            cwd = private_dir(Path(record['cwd']))
+            lock_fd = owner_lock(run / 'owner.lock')
+            binding = secrets.token_urlsafe(48)
+            snapshots = self._write_generation_files(run, cwd, record['system_prompt'])
+            chosen_model = record['model'] if model is None else model
+            chosen_effort = record['effort'] if effort is None else effort
+            for stale_key in ('terminal_error', 'start_failure', 'close_timed_out', 'close_requested_at',
+                              'close_authority', 'ownership_reason', 'exit_code', 'exit_code_unknown',
+                              'exited_at', 'owner_evidence', 'protocol_unknown_reason', 'native_model_mismatch',
+                              'setup_native_candidate', 'load_replay_updates'):
+                record.pop(stale_key, None)
+            record.update(
+                generation=new_gen,
+                generation_history=history,
+                origin_operation=mode,
+                attached_via=mode,
+                attached_at=time.time(),
+                model=chosen_model,
+                effort=chosen_effort,
+                run_dir=str(run),
+                cwd=str(cwd),
+                host_socket=str(self.host.socket_path),
+                context_binding_hash=sha(binding.encode()),
+                owner='owned',
+                durability='verified',
+                state='registered',
+                own_turn='starting',
+                setup_complete=False,
+                choices={'verified': False},
+                tasks={'coverage': 'unknown', 'items': []},
+                wake_pending=None,
+                fully_idle=None,
+                pending_inputs=[],
+                active_response=None,
+                final_response=None,
+                hook_coverage={'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
+                snapshots=snapshots,
+            )
+            self.store.agy_put('execution', sid, record)
+            reconciled = reconcile_history_on_attach(self.store, record, prior_gen, new_gen, mode=mode)
+            record['attach_reconciliation'] = {
+                'mode': mode,
+                'prior_generation': prior_gen,
+                'continuity_ok': reconciled['continuity_ok'],
+                'prior_unsettled_inputs': reconciled['prior_unsettled_inputs'],
+                'source_reason': (reconciled['source'] or {}).get('reason'),
+                'attached_prior_last_step': (reconciled['source'] or {}).get('attached_prior_last_step'),
+            }
+            with self.store.batch():
+                self.store.agy_put('execution', sid, record)
+                self.store.agy_event(sid, new_gen, f'native {mode} registered', {
+                    'prior_generation': prior_gen,
+                    'native_session_id': record['native_session_id'],
+                    'continuity_ok': reconciled['continuity_ok'],
+                    'prior_unsettled_inputs': reconciled['prior_unsettled_inputs'],
+                })
+            session = Native(self, record, binding, lock_fd)
+            session.last_hook_reference = record.get('last_hook_reference')
+            self.sessions[sid] = session
+            self.setup_tasks[sid] = asyncio.create_task(session.setup())
+            return self.state(record['execution_id'])
+
+    async def resume(self, *, execution_id, model=None, effort=None):
+        """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume."""
+        return await self._attach(mode='resume', execution_id=execution_id, model=model, effort=effort)
+
+    async def load(self, *, execution_id, model=None, effort=None):
+        """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
+        return await self._attach(mode='load', execution_id=execution_id, model=model, effort=effort)
+
     async def dispatch(self, operation, **params):
         if operation == 'launch':
             return await self.launch(**params)
@@ -1955,7 +2266,10 @@ class Runtime:
             if session:
                 session.delivery.emitted(params['callback_id'], params['response_sha256'], hook['emitted_at'])
             return {'emitted': True, 'native_acceptance': False}
-        if operation in ('resume', 'load', 'fork'):
-            return {'implemented': False, 'reason': 'Public native resume, load and fork are deferred; '
-                    'the existing execution, Result and evidence are retained', 'record': self.state(params['execution_id'])}
+        if operation == 'fork':
+            return await self.fork(**params)
+        if operation == 'resume':
+            return await self.resume(**params)
+        if operation == 'load':
+            return await self.load(**params)
         raise ValueError('unknown Antigravity operation')

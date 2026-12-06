@@ -297,7 +297,7 @@ def test_start_quick_agy_socket_result_false_omits_result_instructions(host):
 def test_backend_resume_capability_fact():
     assert oc_seat.backend_supports_resume("ses_abc123") is True
     assert oc_seat.backend_supports_resume("cc-00000000-1111-2222-3333-444444444444") is True
-    assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is False
+    assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is True
 
 
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):
@@ -477,16 +477,20 @@ def test_prefix_wait_transport_gap_is_unknown_not_missing_or_no_host(host, monke
     assert len(host.writes) == 1
 
 
-def test_deferred_public_operations_keep_old_identity_and_send_nothing(host, capsys):
+def test_older_host_without_lifecycle_capabilities_refuses_fork_and_resume_honestly(host, capsys):
     eid = launch()
+    host.rows[eid]["owner"] = "gone"
+    host.health = {"antigravity_interface": 1, "antigravity_operations": ["launch", "send", "state", "list", "receipt", "context"]}
     calls = list(host.calls)
-    assert oc_seat.main(["resume", eid, "--socket", SOCKET, "--no-wait"]) == 1
-    assert oc_seat.main(["fork", "--base", eid, "--socket", SOCKET, "--no-wait"]) == 1
-    with pytest.raises(SystemExit, match="deferred"):
+    assert oc_seat.main(["resume", eid, "--socket", SOCKET, "--no-wait"]) == oc_backend.EXIT_NO_HOST
+    assert oc_seat.main(["fork", "--base", eid, "--socket", "[ap:CHILD01]", "--no-wait"]) == oc_backend.EXIT_NO_HOST
+    with pytest.raises(SystemExit, match="cannot be forked into OpenCode"):
         oc_seat.refuse_claude_fork(eid)
-    output = capsys.readouterr().out
-    assert "fresh quick workers" in output and eid in output and "retained" in output
-    assert host.calls == calls and len(host.writes) == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "antigravity_native_resume" in output and "antigravity_native_fork" in output
+    assert len(host.writes) == 1
+    assert [op for op, _ in host.calls[len(calls):] if op in ("fork", "resume", "load", "send")] == []
 
 
 def test_capability_and_readiness_are_explicit_without_new_deadline(host, monkeypatch):

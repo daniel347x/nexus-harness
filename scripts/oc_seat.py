@@ -287,7 +287,7 @@ estate · symbol · render · text, in reading order. Rendered: map(s) → SkyVi
 """
 from __future__ import annotations
 
-import argparse, asyncio, hashlib, json, math, os, re, shlex, sys, threading, time, unicodedata
+import argparse, asyncio, hashlib, json, math, os, re, shlex, sys, threading, time, unicodedata, uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -1506,7 +1506,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork through the existing native owner: cc stays on Claude; sb snapshots and completed ses pre-passes (the OpenCode adapter's turn end done: one that ended on an error is not completed) retain their model and reading; a base History trimmed exits 3 (trimmed_refusal). Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata. Its metadata is written through engine.meta.vocab (every relationship key, so fork_session's merge leaves none of the base's: no null list), with --line or its socket's title's line.,
+#   comment=Fork through the existing native owner: cc stays on Claude; agy routes to fork_agy (native ACP session/fork); sb snapshots and completed ses pre-passes (the OpenCode adapter's turn end done: one that ended on an error is not completed) retain their model and reading; a base History trimmed exits 3 (trimmed_refusal). Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata. Its metadata is written through engine.meta.vocab (every relationship key, so fork_session's merge leaves none of the base's: no null list), with --line or its socket's title's line.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1526,7 +1526,7 @@ def cmd_fork(a) -> int:
         a.timeout = 540
     a.row = checked_row(getattr(a, "row", None))
     if oc_backend.is_agy_handle(a.base):
-        return oc_agy.deferred(a.base, "fork")
+        return fork_agy(a)
     if oc_backend.is_claude_handle(a.base):
         return fork_claude(a)
     if getattr(a, "model", None):
@@ -1741,6 +1741,104 @@ def fork_claude(a) -> int:
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
+    if (armed := then_start(a, program, eid)) is not None:
+        return armed
+    if a.no_wait:
+        return no_doorbell(eid)
+    return rang(eid, wait_any(eid, a.timeout))
+
+
+# @beacon[
+#   id=oc-seat@fork_agy,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat fork --base agy-…`: native ACP session/fork of an Antigravity seat through the host under §3.5.5: checks antigravity_native_fork capability, refuses Conductor bases (use fork --self) and base-socket collisions, validates model/effort via agy_launch_choice, persists first input with per-input result_boundary before host contact, waits for verified choice readback, and delivers the fork prompt once.,
+# ]
+def fork_agy(a) -> int:
+    """Fork an Antigravity seat natively through the host's ACP session/fork operation."""
+    host = oc_agy.connect()
+    if not oc_agy.supports_fork(host):
+        raise oc_backend.SeatError("❌ the running host does not expose native Antigravity fork "
+                                   "(antigravity_native_fork). Nothing started; activate the updated host first.",
+                                   oc_backend.EXIT_NO_HOST)
+    base = oc_agy.resolve_id(a.base, host)
+    record = oc_agy.state(host, base)
+    if record is None:
+        raise SystemExit(f"❌ no Antigravity host session {base}")
+    base_labels = record.get("labels") or {}
+    if record.get("role") == "conductor" or base_labels.get("standing_role") == "conductor":
+        raise SystemExit(f"❌ {base} is an Antigravity Conductor session: `fork --base` forks a seat "
+                         "(a worker, lead seat or helper), never a Conductor (a Neon Conductor forks itself "
+                         "from inside its turn with `oc.sh seat fork --self`). Nothing started.")
+    if oc_backend.same_socket(a.socket, record.get("socket")):
+        raise SystemExit(f"❌ {a.socket} is the base's own socket: a fork never writes the base's socket. Give it a "
+                         "socket of its own (a child of the base's socket, for example)")
+    if a.target is not None and not 0 < a.target <= 1:
+        raise SystemExit(f"❌ --target {a.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
+    parent = None
+    if a.parent_seat:
+        if oc_backend.is_agy_handle(a.parent_seat):
+            parent = oc_agy.resolve_id(a.parent_seat, host)
+        elif oc_backend.is_claude_handle(a.parent_seat):
+            parent = claude_parent(a.parent_seat)[0]
+        else:
+            parent = resolve_sid(a.parent_seat)
+    base_model, base_effort = record.get("model"), record.get("effort")
+    explicit_level = a.model and "#" in a.model
+    choice = oc_backend.agy_launch_choice(
+        model=a.model or f"antigravity/{base_model}",
+        variant=a.variant or (None if explicit_level else base_effort),
+    )
+    if choice["model"] != base_model:
+        print(f"⚠️  --model {choice['model']} differs from the base's {base_model}: prompt cache is per model.",
+              flush=True)
+    guard_socket(a.socket, a.force)
+    program, agent = record.get("program"), record.get("agent") or choice["agent"]
+    then_start(a, program)
+    cond = conductor_of(program)
+    facts: dict = {}
+    full_title = f"{title_prefix(program, cond)} ▸ fork · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program), facts=facts)}".strip()
+    line = vocab.clean_line(getattr(a, "line", None)) or facts.get("line")
+    owner = cond or ((base_labels.get("conductor_id"), base_labels.get("conductor_n"))
+                     if base_labels.get("conductor_id") else None)
+    eid = oc_agy.new_execution_id()
+    mid = str(uuid.uuid4())
+    boundary = oc_agy.result_boundary(eid, a.socket, mid)
+    labels, provenance = vocab.antigravity(
+        vocab.Start("fork", launch_stamp_for(launcher="oc_seat.fork", program=program,
+                                             socket=a.socket, row=getattr(a, "row", None), facts=facts),
+                    program=program, socket=a.socket, line=line, parent=parent,
+                    conductor=owner, seat_base=base, manager_session=manager_session()),
+        title=full_title, variant=choice["effort"], model_ref=choice["model_ref"],
+        result_boundary=json.dumps(boundary, ensure_ascii=False, sort_keys=True),
+        **{k: base_labels[k] for k in ("prompt_manifest", "native_context_reference") if k in base_labels},
+    )
+    prompt = (fork_claude_prompt(sid=eid, base=base, base_socket=record.get("socket"),
+                                 socket=a.socket, program=program)
+              + "\n\n" + oc_agy.result_instructions(boundary))
+    stamp = send_stamp_for("launch", leg=1, socket=a.socket, line=line)
+    record_first_input(eid, "antigravity", prompt, stamp, message_id=mid, socket=a.socket, result_boundary=boundary)
+    rec = getattr(a, "_receipt", None)
+    try:
+        oc_agy.fork(host, base, host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
+                    agent=agent, program=provenance.get("program"), socket=provenance.get("socket"),
+                    parent=provenance.get("parent"), labels=labels, context_target=a.target)
+    except oc_backend.SeatError as error:
+        if not error.lost:
+            raise
+        if oc_agy.state(host, eid) is None:
+            raise oc_backend.SeatError(
+                f"❓ {eid}: native fork outcome is unknown after lost reply; inspect `oc.sh seat info {eid}` "
+                "before retrying", oc_backend.EXIT_UNKNOWN, lost=True) from None
+    if rec is not None:
+        rec.update(session=eid, socket=a.socket, agent=agent, root=program, allocation="created", ignited=False)
+    print(f"🍴 FORK {eid} · fork of {base} · {agent or '—'} ({choice['model_ref']} · Antigravity) · "
+          f"socket {a.socket}" + (f" · lead {parent}" if parent else ""), flush=True)
+    ready = oc_agy.wait_ready(host, eid)
+    receipt = oc_agy.deliver(host, eid, ready["generation"], prompt, mid, stamp, result_boundary=boundary)
+    if rec is not None:
+        rec.update(session=eid, socket=a.socket, agent=agent, root=program, allocation="created", ignited=True)
+    print(f"   first message {mid[:8]} · {oc_agy.receipt_state(receipt)}", flush=True)
     if (armed := then_start(a, program, eid)) is not None:
         return armed
     if a.no_wait:
@@ -2846,10 +2944,11 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
 
 
 def refuse_claude_fork(source: str) -> None:
+    """The OpenCode fork route copies an OpenCode conversation; Claude (cc-) and Antigravity (agy-) sessions cannot be forked into OpenCode."""
     if oc_backend.is_agy_handle(source):
-        raise SystemExit("❌ Antigravity public fork is deferred; the first release supports fresh quick workers. "
-                         f"The original id {source}, Result and evidence are retained; nothing was replaced or replayed.")
-    """The fork route copies an OpenCode conversation; a Claude Code one (`cc-…`) cannot be forked into OpenCode."""
+        raise SystemExit(f"❌ {source} is an Antigravity session: an Antigravity conversation cannot be forked into "
+                         f"OpenCode. Use native `oc.sh seat fork --base {source} --socket \"[ap:JOB]\"` (or "
+                         "`oc.sh seat fork --self` from inside an Antigravity Conductor). Nothing started.")
     if oc_backend.is_claude_handle(source):
         raise SystemExit(f"❌ {source} is a Claude Code session: a Claude conversation cannot be forked into OpenCode. "
                          "A Claude Manager forks itself into a quick worker with `oc.sh seat quick --fork-self "
@@ -3977,8 +4076,8 @@ def conductor_fork_prompt(*, sid: str, base: str, n: int, program: str, returns:
     label). `beside`: one `‹id› is handling ‹its returns› since HH:MMZ` per other live fork of this base. `runtime`
     (claude | opencode) spells the text for that runtime's tools through _native; §9.6 names no runtime's tool, so
     both read the same today."""
-    if runtime not in ("claude", "opencode"):
-        raise ValueError(f"runtime {runtime!r}: claude or opencode")
+    if runtime not in ("claude", "opencode", "antigravity"):
+        raise ValueError(f"runtime {runtime!r}: claude, opencode or antigravity")
     state = "`quick_state`" if quick else "ConductorState"
     how = ("⚡ QUICK PROGRAM [ap:XUWU84] says (*For the Conductor* step 5 and *The next worker*)" if quick else
            "📥 When a worker returns [ap:IFLO88] says")
@@ -4012,7 +4111,7 @@ def conductor_fork_prompt(*, sid: str, base: str, n: int, program: str, returns:
         "what follows each return. It says nothing the pages do not hold.")
     if beside:
         text += f"\nBeside you: {'; '.join(beside)}. Read {state} again just before each edit."
-    return _native(text, runtime, tools=False)
+    return text if runtime == "antigravity" else _native(text, runtime, tools=False)
 
 
 def root_is_quick(program: str) -> bool:
@@ -4036,19 +4135,23 @@ class ConductorFork(NamedTuple):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): a Claude Conductor forks itself where it stands, from inside its own turn, on the Manager door's parts (manager_fork_call with conductor_fork_door, check_fork_room, fork_precheck in the start lock, which also reads the beside list there, oc_claude.start with fork_self_binding and the first message composed after the lock). An OpenCode Conductor's call is wired to oc_manager_fork.start_conductor and still dark: refused while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refused in plain words, Nothing started: no native environment, an older host (exit 8), a Manager, worker, helper, base or fork, a Conductor its registry does not bind live, an unproved call, past the room. The fork: role worker, no socket or registry_n, §9.4's labels and title, its base's Conductor target (R6), model, level and current login; prints the start and beside lines.,
+#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): supports Claude Code Conductors and native Antigravity (Neon) Conductors (via AGY_CONTEXT_EXECUTION_ID/AGY_CONTEXT_BINDING and host ACP session/fork under §3.5.5); OpenCode remains dark while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refuses in plain words (Nothing started) on missing env, older host (exit 8), non-Conductor/fork caller, unbound registry row, or past room; prints start and beside lines.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
     """Fork the calling Conductor where it stands, printed as soon as the host has registered the fork. The Conductor
-    is found from this process's environment (CC_CONTEXT_EXECUTION_ID; CC_CONTEXT_BINDING proves the call comes from
-    inside it); it must be its program's live bound Conductor (oc_common.current_conductor). Its program and number
-    come from its own labels (program_core, registry_n), the first message's variant from the root's policy.profile.
-    No socket, no job text, no Workflowy write. Returns ConductorFork. Raises SystemExit, or oc_backend.SeatError (5
-    unknown launch outcome, 6 quota, 8 no usable host); the seat cap (7) never applies to a Conductor fork."""
+    is found from this process's environment (CC_CONTEXT_EXECUTION_ID / AGY_CONTEXT_EXECUTION_ID with its private
+    binding proving the call comes from inside it); it must be its program's live bound Conductor
+    (oc_common.current_conductor). Its program and number come from its own labels (program_core, registry_n), the
+    first message's variant from the root's policy.profile. No socket, no job text, no Workflowy write. Returns
+    ConductorFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 8 no usable host);
+    the seat cap (7) never applies to a Conductor fork."""
     env = os.environ if environ is None else environ
-    if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or
-                                          oc_doorbell.nearest_runtime(env) == "opencode"):
+    nearest = oc_doorbell.nearest_runtime(env)
+    if env.get("AGY_CONTEXT_EXECUTION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or nearest == "antigravity"):
+        return _start_conductor_fork_agy(returns=returns, note=note, variant=variant,
+                                         allow_high_context=allow_high_context, env=env)
+    if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or nearest == "opencode"):
         if not CONDUCTOR_FORK_OPENCODE_RELEASED:    # R3: refused here, nothing in oc_manager_fork is called
             raise SystemExit("❌ fork --self: the Conductor fork is not released on OpenCode yet; read the return "
                              "yourself, as before. Nothing started.")
@@ -4057,8 +4160,8 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
                                environ=env, seat=sys.modules[__name__])
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
-        raise SystemExit("❌ fork --self runs only inside a Claude Code Conductor's own turn (no native calling-session "
-                         "environment). Nothing started.")
+        raise SystemExit("❌ fork --self runs only inside a Claude Code or Antigravity Conductor's own turn "
+                         "(no native calling-session environment). Nothing started.")
     try:
         host = oc_claude.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None)   # the host that owns this conversation
         if not (oc_claude.host_manager_forks(host) and oc_claude.host_conductor_forks(host)):
@@ -4165,6 +4268,131 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
         print("⚠️  this call runs in the foreground: its wait below is bounded by --max; run fork --self in the "
               "background (Bash run_in_background: true, timeout: 3600000) so that its end wakes you", flush=True)
     return ConductorFork(eid, call, background)
+
+
+# @beacon[
+#   id=oc-seat@_start_conductor_fork_agy,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Native Antigravity (Neon) Conductor self-fork: proves live Conductor identity via AGY_CONTEXT_BINDING and registry binding, checks antigravity_native_fork capability and context room, calls host ACP session/fork with result_required='false', waits for verified choice readback, and delivers the §9.6 Conductor fork prompt.,
+# ]
+def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
+                              allow_high_context: bool = False, env: dict) -> ConductorFork:
+    """Native self-fork for an Antigravity (Neon) Conductor running `oc_seat fork --self` inside its own turn."""
+    me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
+    binding = env.get("AGY_CONTEXT_BINDING")
+    if not me or not binding:
+        raise SystemExit("❌ fork --self runs only inside an Antigravity Conductor's own turn "
+                         "(missing AGY_CONTEXT_EXECUTION_ID or AGY_CONTEXT_BINDING). Nothing started.")
+    try:
+        host = oc_agy.connect(env.get("AGY_CONTEXT_HOST_SOCKET") or None)
+        if not oc_agy.supports_fork(host):
+            raise oc_backend.SeatError("❌ this host predates native Antigravity Conductor forks (its health has no "
+                                       "`antigravity_native_fork`): activate the updated host first; read the return "
+                                       "yourself. Nothing started.", oc_backend.EXIT_NO_HOST)
+        record = oc_agy.state(host, me)
+    except oc_backend.SeatError as e:
+        if "Nothing started" in str(e):
+            raise
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
+    if not isinstance(record, dict):
+        raise conductor_fork_refusal(f"{me} is not on the Antigravity host")
+    own = record.get("labels") or {}
+    if own.get("kind") == "fork" or record.get("forked_from"):
+        raise SystemExit(f"❌ fork --self is a Conductor's own: {me} is a fork, and a fork never forks: write the "
+                         "in_flight rows and the next_step; the base runs them. Nothing started.")
+    if record.get("role") != "conductor" and own.get("standing_role") != "conductor":
+        raise SystemExit(f"❌ fork --self is a Conductor's own: {me} is a {record.get('role') or 'worker'} session; "
+                         "a worker starts helpers with `oc.sh seat quick … --parent-seat` and its own id. Nothing started.")
+    core, n = own.get("program_core"), own.get("registry_n")
+    if not (isinstance(core, str) and core and type(n) is int and 1 <= n <= 999):
+        raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
+    program = f"[ap:{core}]"
+    try:
+        bound = asyncio.run(current_conductor(program))
+    except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
+        raise conductor_fork_refusal(f"the registry of {program} could not be read "
+                                     f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
+    if not bound or bound[0] != me:
+        raise conductor_fork_refusal(f"{me} is not the live Conductor {program}'s registry binds ("
+                                     + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else
+                                        "it has no live row") + ")")
+    try:
+        choice = oc_backend.agy_launch_choice(f"antigravity/{record['model']}", variant or record.get("effort"))
+    except oc_backend.SeatError as e:
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
+    ctx = oc_agy.context_of(host, me, record)
+    used = (ctx.get("advisory") or {}).get("fraction_used") if ctx.get("ok") else None
+    check_fork_room(used, allow_high_context=allow_high_context, instead=CONDUCTOR_FORK_ROOM_INSTEAD, who="Conductor")
+    if not isinstance(used, (int, float)):
+        print(f"⚠️  the Conductor's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
+              flush=True)
+    try:
+        quick = root_is_quick(program)
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        raise conductor_fork_refusal(f"the root note of {program} could not be read for its policy.profile "
+                                     f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
+    beside: list[dict] = []
+    try:
+        if oc_agy.supports_operation(host, "select"):
+            prog_rows = (oc_agy.call(host, "select", by="program", value=program) or {}).get("rows") or []
+        else:
+            prog_rows = [r for r in oc_agy.records(host) if r.get("program") == program]
+        for row in prog_rows:
+            rlabels = row.get("labels") or {}
+            if (oc_backend.conductor_fork(rlabels)
+                    and (row.get("forked_from") == me or rlabels.get("conductor_id") == me)
+                    and (row.get("busy") or oc_agy.socket_occupied(row))):
+                beside.append(row)
+    except oc_backend.SeatError as e:
+        print(f"⚠️  this Conductor's live forks could not be listed ({str(e).splitlines()[0][:160]}); forking anyway",
+              flush=True)
+    target = record.get("context_target")
+    if not isinstance(target, (int, float)):
+        target = 0.90
+    eid = oc_agy.new_execution_id()
+    mid = str(uuid.uuid4())
+    labels = {
+        "title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
+        "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call",
+        "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
+        "returns": " ".join(returns), "variant": choice["effort"], "model_ref": choice["model_ref"],
+        "result_required": "false",
+    }
+    labels.update(oc_stamp.claude_labels(launch_stamp_for(
+        launcher="oc_seat.fork_self_conductor", program=program, default="CONDUCTOR.fork")))
+    for k in ("prompt_manifest", "native_context_reference"):
+        if k in own:
+            labels[k] = own[k]
+    prompt = conductor_fork_prompt(
+        sid=eid, base=me, n=n, program=program, returns=returns, note=note, quick=quick,
+        beside=[f"{r.get('execution_id')} is handling {_fork_returns(r)} since {_fork_since(r)}" for r in beside],
+        runtime="antigravity",
+    )
+    started = []
+    try:
+        oc_agy.fork(host, me, host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
+                    agent=record.get("agent") or choice["agent"], program=program, socket=None, parent=me,
+                    labels=labels, context_target=target, fork_self_binding=binding)
+        started.append(eid)
+        print(f"🍴 CONDUCTOR FORK {eid} · fork of {me} (Conductor -{n:03d} of {program}) · "
+              f"{choice['model_ref']} · returns: {', '.join(returns) if returns else 'none'}"
+              + (" · note" if note else ""), flush=True)
+        for r in beside:
+            print(f"⚠️ beside: {r.get('execution_id')} on {_fork_returns(r)}, since {_fork_since(r)}", flush=True)
+        ready = oc_agy.wait_ready(host, eid)
+        receipt = oc_agy.deliver(host, eid, ready["generation"], prompt, mid, send_stamp_for("launch", leg=1))
+    except (SystemExit, oc_backend.SeatError) as e:
+        if not started:
+            exit_code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
+            if exit_code == oc_backend.EXIT_UNKNOWN:
+                print(f"   ⚠️ the launch outcome is unknown: check oc.sh seat info {eid} before calling again.",
+                      flush=True)
+            elif "Nothing started" not in str(e):
+                print("   Nothing started.", flush=True)
+        raise
+    print(f"   first message {mid[:8]} · {oc_agy.receipt_state(receipt)}", flush=True)
+    return ConductorFork(eid, mid, True)
 
 
 # -------------------------------------------------------------------------- the return-triggered door
@@ -4341,7 +4569,16 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
 
 
 def _fork_end_lines(fork: str) -> list[str]:
-    """The cache line (HIT or MISS, oc_claude.fork_cache) and the fork's final context, read once after it ended."""
+    """The cache line (HIT or MISS) and the fork's final context, read once after it ended."""
+    if oc_backend.is_agy_handle(fork):
+        try:
+            host = oc_agy.connect(wait=False)
+            record = oc_agy.state(host, oc_agy.resolve_id(fork, host)) or {}
+            cache = oc_agy.fork_cache(record)
+            ctx = oc_agy.context_of(host, record.get("execution_id") or fork, record)
+        except Exception as e:  # noqa: BLE001 — the account is printed; these two lines are a courtesy
+            return [f"   (its cache and context could not be read: {(str(e) or type(e).__name__).splitlines()[0][:160]})"]
+        return ([f"   {cache['line']}"] if cache else []) + [f"   final {oc_agy.context_line(ctx)}"]
     try:
         host = oc_claude.connect(require_seats=False, wait=False)
         record = host.call("state", execution_id=fork, wait=False) or {}
@@ -4387,7 +4624,7 @@ def conductor_fork_exit(run: Callable[[], int]) -> int:
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude or Antigravity (via oc_agy.wait_turn) the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
@@ -4398,11 +4635,14 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     final: list[str] = []
     lines: list[str] = []
     claude = oc_backend.is_claude_handle(fork)
+    agy = oc_backend.is_agy_handle(fork)
     from engine.switchboard import waiting
     with waiting(fork):   # stage 1's row for this wait too (spec VXED27 §18, [ap:E9JV6R] point 6), best-effort, quiet
         if claude:
             with claude_hints():
                 code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
+        elif agy:
+            code = oc_agy.wait_turn(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
         else:   # an OpenCode Conductor fork (U2's door, dark until its release): do_wait's own lines held like the above
             import contextlib
             import io
@@ -4420,7 +4660,7 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
         print(report, flush=True)
         # On OpenCode do_wait computes no HIT/MISS line for a fork (fork_cache_account is a seat's) and no final
         # context: its idle summary and the first new turn's cache read/write stand in for them.
-        for line in _fork_end_lines(fork) if claude else [
+        for line in _fork_end_lines(fork) if (claude or agy) else [
                 f"   {line.strip()}" for line in lines if line.startswith(f"✅ {fork} idle")
                 or line.startswith("    turn  0:")]:
             print(line, flush=True)
@@ -4442,6 +4682,10 @@ def conductor_fork_of(sid: str, claude: bool) -> bool:
     """Whether session `sid` is a Conductor fork (its labels or metadata: oc_backend.conductor_fork), for `wait --fork`;
     unreadable is False (the Manager fork's bell then answers as today)."""
     try:
+        if oc_backend.is_agy_handle(sid):
+            host = oc_agy.connect(wait=False)
+            record = oc_agy.state(host, oc_agy.resolve_id(sid, host)) or {}
+            return oc_backend.conductor_fork(record.get("labels"))
         if claude:
             record = oc_claude.connect(require_seats=False, wait=False).call(
                 "state", execution_id=oc_claude.exact_id(sid), wait=False) or {}
@@ -4536,19 +4780,34 @@ def cmd_fork_return(a) -> int:
 #   id=oc-seat@cmd_forks,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) among its Claude members at any age, asked not scanned (oc_claude_view.program_members), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions with that metadata (oc_manager_fork.program_forks): id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
+#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) across Claude members (oc_claude_view.program_members), Antigravity members (select by program / records when supported), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions: id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
 # ]
 def cmd_forks(a) -> int:
     """List the Conductor forks of one program, oldest first (contract [ap:CCKOJZ] §9.2's companion read)."""
     core = ap_core(a.root or "")
     if not core:
         raise SystemExit("❌ forks takes a program root, \"[ap:ROOT]\"")
+    program = f"[ap:{core}]"
     from oc_claude_view import observer_call, program_members
     try:
         with claude_hints():
             host = oc_claude.connect(require_seats=False, wait=False)
             rows = [r for r in program_members(observer_call(host), core).values()
                     if oc_backend.conductor_fork(r.get("labels"))]
+            if oc_agy.supported(host):
+                if oc_agy.supports_operation(host, "select"):
+                    agy_raw = (oc_agy.call(host, "select", by="program", value=program) or {}).get("rows") or []
+                else:
+                    agy_raw = [r for r in oc_agy.records(host) if r.get("program") == program]
+                for r in agy_raw:
+                    if not oc_backend.conductor_fork(r.get("labels")):
+                        continue
+                    rows.append({
+                        **r,
+                        "first_launched_at": r.get("first_launched_at") or r.get("created"),
+                        "live": bool(r.get("busy")) if "busy" in r else oc_agy.socket_occupied(r),
+                        "state": r.get("phase") or r.get("state") or "ended",
+                    })
     except Exception as e:  # noqa: BLE001 — a host that does not answer lists nothing, loudly
         raise SystemExit(f"❌ forks: the Claude host does not answer ({(str(e) or type(e).__name__).splitlines()[0][:160]}"
                          f"): the Conductor forks of [ap:{core}] are unknown") from None
@@ -6084,8 +6343,9 @@ def cmd_wait(a) -> int:
     if getattr(a, "doorbell", None) and not forklift:
         raise SystemExit("❌ --doorbell auto|launch|program belongs to a fork's bell (`wait --fork SID "
                          "[--doorbell auto|launch|program]`)")
-    if forklift and not (a.sid and (oc_backend.is_claude_handle(a.sid) or a.sid.startswith("ses_"))):
-        raise SystemExit("❌ --fork takes the fork's own id: `wait --fork ses_…|cc-… "
+    if forklift and not (a.sid and (oc_backend.is_claude_handle(a.sid) or oc_backend.is_agy_handle(a.sid)
+                                    or a.sid.startswith("ses_"))):
+        raise SystemExit("❌ --fork takes the fork's own id: `wait --fork ses_…|cc-…|agy-… "
                          "[--doorbell auto|launch|program] --max 3000`")
     claude = bool(a.sid) and oc_backend.is_claude_handle(a.sid)
     agy = bool(a.sid) and oc_backend.is_agy_handle(a.sid)
@@ -6360,7 +6620,7 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 BACKEND_CAPABILITIES = {
     "opencode": {"resume": True},
     "claude": {"resume": True},
-    "antigravity": {"resume": False},
+    "antigravity": {"resume": True},
 }
 
 
@@ -6383,7 +6643,7 @@ def backend_supports_resume(sid: str | None) -> bool:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resume through the existing follow-up owner with role-aware context native/pre-pass guards and BACK inputs; a session History trimmed exits 3 with trimmed_refusal (--check-only too), never a lookup error; gate an idle Kimi Code seat before any level switch or send, without predecessor exclusion. Preserve resume_scope exact waits and sender stamps. Its follow-up stamp names the line it serves (--line, else its socket's title now).,
+#   comment=Resume through the existing follow-up owner (Claude, Antigravity via cmd_resume_agy with BACKEND_CAPABILITIES.antigravity.resume=True, and OpenCode) with role-aware context native/pre-pass guards and BACK inputs; a session History trimmed exits 3 with trimmed_refusal (--check-only too), never a lookup error; gate an idle Kimi Code seat before any level switch or send, without predecessor exclusion. Preserve resume_scope exact waits and sender stamps. Its follow-up stamp names the line it serves (--line, else its socket's title now).,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,
@@ -6394,7 +6654,7 @@ def cmd_resume(a) -> int:
     """
     a.row = checked_row(getattr(a, "row", None), nothing="Nothing sent.")
     if oc_backend.is_agy_handle(a.sid):
-        return oc_agy.deferred(a.sid, "resume/load")
+        return cmd_resume_agy(a)
     if oc_backend.is_claude_handle(a.sid):
         return cmd_resume_claude(a)
     if getattr(a, "model", None):
@@ -6541,6 +6801,115 @@ def cmd_resume_claude(a) -> int:
         if a.no_wait:
             return no_doorbell(eid)
         return rang(eid, oc_claude.wait(eid, max_s=a.timeout))
+
+
+# @beacon[
+#   id=oc-seat@cmd_resume_agy,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat resume agy-…`: Antigravity follow-up owner under §3.5.5: checks context target (--check-only / --force) and pre-pass guard, delivers idle-only on a live owned generation or reattaches an ended execution via host ACP session/resume (generation N+1 + verified choice readback), attaches per-input result_boundary, exports resume_scope before sending, and waits on the updated execution.,
+# ]
+def cmd_resume_agy(a) -> int:
+    """`resume` for an Antigravity (Neon) seat: idle-only follow-up on a live generation or native ACP session/resume
+    when the previous owner is gone, with context-target checking, verified choice readback and per-input Result attribution."""
+    for flag, value in (("--window", a.window), ("--land-by", a.land_by)):
+        if value is not None:
+            why = "its target is the launch target or planning reference (shown by --check-only); --force sends past it"
+            raise SystemExit(f"❌ {flag} does not apply to an Antigravity seat ({a.sid}): {why}")
+    host = oc_agy.connect()
+    eid = oc_agy.resolve_id(a.sid, host)
+    record = oc_agy.state(host, eid)
+    if record is None:
+        raise SystemExit(f"❌ no Antigravity host session {eid}")
+    base_model, base_effort = record.get("model"), record.get("effort")
+    req_model = getattr(a, "model", None)
+    req_variant = getattr(a, "variant", None)
+    explicit_level = req_model and "#" in req_model
+    choice = oc_backend.agy_launch_choice(
+        model=req_model or f"antigravity/{base_model}",
+        variant=req_variant or (None if explicit_level else base_effort),
+    )
+    ctx = oc_agy.context_of(host, eid, record)
+    print(f"🧮 {eid} · {oc_agy.context_line(ctx)}", flush=True)
+    rec = getattr(a, "_receipt", None)
+    advisory = ctx.get("advisory") or {}
+    used = advisory.get("fraction_used")
+    target = advisory.get("target_fraction") or 0.90
+    if ctx.get("ok") and isinstance(used, (int, float)) and used >= target and not a.force:
+        print("⛔ at or past its target: do NOT resume this seat. Start a fresh seat with the continuation as its task.",
+              flush=True)
+        if rec is not None:
+            rec.update(session=eid, socket=a.socket, agent=record.get("agent"),
+                       root=record.get("program") or (record.get("labels") or {}).get("program"), ignited=False)
+        return 3
+    if a.check_only:
+        if rec is not None:
+            rec.update(session=eid, socket=a.socket, agent=record.get("agent"),
+                       root=record.get("program") or (record.get("labels") or {}).get("program"))
+        return 0
+    labels = record.get("labels") or {}
+    if labels.get("pre_pass") and not getattr(a, "extend", False):
+        raise SystemExit(f"❌ {eid} is a pre-pass: each author job forks it "
+                         f"(`{SEAT_HINT} fork --base {eid} --socket \"[ap:JOB]\"`). "
+                         "To extend its reading on purpose, pass --extend. Nothing sent.")
+    seal_warning(record.get("program") or labels.get("program"))
+    owner = record.get("owner")
+    want_switch = choice["model"] != base_model or choice["effort"] != base_effort
+    if owner == "owned":
+        if (record.get("phase") in ("starting", "running", "waiting")
+                or record.get("own_turn") != "idle" or record.get("pending_inputs")):
+            raise SystemExit(f"❌ {eid} is busy ({record.get('phase') or record.get('own_turn')}): "
+                             "a follow-up goes only to an idle seat (wait for it first). Nothing sent.")
+        if want_switch:
+            if not oc_agy.supports_operation(host, "close") or not oc_agy.supports_resume(host):
+                raise oc_backend.SeatError(
+                    "❌ switching model/effort on a live Antigravity seat requires host close and resume capabilities. "
+                    "Nothing sent.", oc_backend.EXIT_NO_HOST)
+            closed = oc_agy.close(host, eid, generation=record["generation"], only_if_idle=True)
+            if not closed.get("closed"):
+                raise oc_backend.SeatError(
+                    f"❓ {eid}: could not confirm clean close before reattaching with new choices; Nothing sent.",
+                    oc_backend.EXIT_UNKNOWN)
+            oc_agy.resume(host, eid, model=choice["model"], effort=choice["effort"])
+            ready = oc_agy.wait_ready(host, eid)
+            target_gen = ready["generation"]
+        else:
+            target_gen = record["generation"]
+    elif owner == "gone":
+        if not oc_agy.supports_resume(host):
+            raise oc_backend.SeatError(
+                "❌ the running host does not expose native Antigravity resume (antigravity_native_resume). "
+                "Nothing sent; activate the updated host first.", oc_backend.EXIT_NO_HOST)
+        oc_agy.resume(host, eid, model=choice["model"], effort=choice["effort"])
+        ready = oc_agy.wait_ready(host, eid)
+        target_gen = ready["generation"]
+    else:
+        raise SystemExit(f"❌ {eid}: ownership is {owner!r}, not owned or gone; inspect `oc.sh seat info {eid}` "
+                         "before resuming. Nothing sent.")
+    a.resume_scope = {"backend": "antigravity", "sid": eid, "prior_input_uuid": record.get("last_input_uuid")}
+    mid = str(uuid.uuid4())
+    no_result = oc_agy._result_not_required(record)
+    boundary = oc_agy.result_boundary(eid, a.socket, mid) if (a.socket and not no_result) else None
+    message, sender = getattr(a, "message", None), getattr(a, "sender", None)
+    if message is None:
+        text = follow_up_prompt(eid, a.socket)
+        if boundary is not None:
+            text += "\n\n" + oc_agy.result_instructions(boundary)
+    else:
+        text = message
+    stamp = follow_up_stamp(eid, a.socket, getattr(a, "row", None), line=getattr(a, "line", None),
+                            **({"sender": sender} if sender is not None else {}))
+    use_idle = oc_agy.supports_only_if_idle(host)
+    receipt = oc_agy.deliver(host, eid, target_gen, text, mid, stamp,
+                             only_if_idle=use_idle, result_boundary=boundary)
+    if rec is not None:
+        rec.update(session=eid, socket=a.socket, agent=record.get("agent"),
+                   root=record.get("program") or labels.get("program"), ignited=True)
+    print(f"📨 FOLLOW-UP sent to {eid} · generation {target_gen} · socket {a.socket} · "
+          f"{oc_agy.receipt_state(receipt)} · clause {FOLLOW_UP_CLAUSE}", flush=True)
+    if a.no_wait:
+        return no_doorbell(eid)
+    return rang(eid, oc_agy.wait(eid, max_s=a.timeout))
 
 
 # ------------------------------------------------------------------------------------ Claude seats: cancel / resolve

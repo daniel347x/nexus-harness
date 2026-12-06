@@ -1731,8 +1731,7 @@ delivery. Ordinary wait emits one bounded final summary, not per-lap delivery in
 generation, work and collection qualifiers, delivery counts, at most three priority result samples and retained
 run/artifact paths. Full proof arrays stay in the existing host records and explicit `seat info agy-UUID`
 inspection (potentially large; redirect to a file). Result tails and numeric wait outcomes are unchanged.
-Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
-public native resume/load/fork are deferred, with the original record, Result and evidence retained.
+Operator output retains delivery and context qualifications. Native `fork`, `resume` and `load` (`antigravity_native_fork`/`_resume`/`_load`, `agy_lifecycle.py`, contract [ap:YZLENT] §3.5.5) use ACP `session/fork`, `session/resume` and `session/load` with distinct child ownership, new generation bindings, verified choice readback and honest uncertain delivery (`oc_seat` `fork --base`/`--self`, `wait --fork`, `forks`, `resume`).
 
 A gone native owner never reports its historical own turn as running: positive settled completion
 still gives `done`, otherwise `attention` explains the unsettled exit. `own_turn` remains history.
