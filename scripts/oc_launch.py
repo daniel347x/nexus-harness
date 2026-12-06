@@ -471,6 +471,16 @@ def conductor_matches_row(session: dict, *, program: str, n: int, claude: bool =
     return prog_core == core and md.get("conductor_n") == int(n) and conductor_like(md.get("kind"))
 
 
+def dead_before_input(rec: dict) -> bool:
+    """A Claude host record that can never have been a Conductor: its process exited, its owner is gone, no input was
+    ever accepted (no last input id or time) and nothing is pending (no queued message, recovery or wake). Such a start
+    is no reservation's Conductor and no title clash; a record missing any of these facts is not excused."""
+    return (str(rec.get("state") or "") == "exited" and str(rec.get("owner") or "") == "gone"
+            and not rec.get("last_input_uuid") and not rec.get("last_input_at")
+            and not rec.get("pending_message_uuids") and not rec.get("pending_recovery")
+            and not rec.get("native_wake_pending"))
+
+
 # @beacon[
 #   id=oc-launch@earlier_conductor,
 #   slice_labels=opc-claude-seats,
@@ -509,7 +519,12 @@ def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: s
             (f"its level is {rec.get('effort')!r}, not {variant!r}", rec.get("effort") == variant),
             ("no ignition was ever accepted", bool(rec.get("last_input_uuid") or rec.get("last_input_at")))) if not ok]
         return rec, problems
-    mine = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, claude=True)]
+    # A Claude start that died BEFORE any input is not a Conductor this row must settle with either (the Claude half of
+    # the Neon rule above): its process exited, its owner is gone, no input was ever accepted and none is pending, so
+    # nothing of the launch exists to bind or reconcile. Without this, one start lost to a host incident wedged the row
+    # (FEJ9TL -048, 2026-12-06: every relaunch refused as OUT OF SYNC, --force included, until a human edited the host).
+    mine = [r for r in (records or {}).values()
+            if conductor_matches_row(r, program=program, n=n, claude=True) and not dead_before_input(r)]
     if len(mine) != 1:
         return None, ([f"{len(mine)} Claude sessions are labelled as row -{int(n):03d}'s Conductor"] if mine else [])
     rec = mine[0]
@@ -1144,7 +1159,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             import oc_agy
             if oc_agy.supported(host):
                 agy_host, agy_recs, agy_host_problem = agy_records(host, required=False, ids=[], program=program)
-        cc_clash = [r for r in (records or {}).values() if conductor_matches_row(r, program=program, n=n, claude=True)]
+        cc_clash = [r for r in (records or {}).values()   # a start dead before any input is no clash (dead_before_input)
+                    if conductor_matches_row(r, program=program, n=n, claude=True) and not dead_before_input(r)]
         agy_clash = [r for r in (agy_recs or {}).values() if conductor_matches_row(r, program=program, n=n, antigravity=True)]
         # An earlier attempt created and ignited this reservation's Conductor but never bound it: bind it (ADOPT),
         # never a second one. One the re-run cannot bind (another model or level, never ignited …) is OUT OF SYNC.

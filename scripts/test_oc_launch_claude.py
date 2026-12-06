@@ -1306,3 +1306,45 @@ def test_a_new_conductors_ignition_carries_the_landing_held_while_nobody_was_her
     with Store.open() as store:
         assert digest.queued(store, PROG) == []
         assert [r["taken_key"] for r in store.read("SELECT taken_key FROM sb_digest")] == [mid]
+
+
+def dead_start(**kw):
+    """A labelled Conductor start that died before any input (FEJ9TL -048, 2026-12-06): exited, owner gone, no input."""
+    facts = dict(state="exited", owner="gone", last_input_uuid=None, last_input_at=None, pending_message_uuids=[],
+                 pending_recovery=None, exit_code=0)
+    return labelled(**{**facts, **kw})
+
+
+def test_a_claude_start_dead_before_input_never_wedges_the_row_and_the_rerun_seats_a_fresh_conductor(env):
+    """Before this, the dead start matched row 001 by its labels and every re-run, --force included, refused as
+    OUT OF SYNC until a human edited the host. Now it is no earlier Conductor and no title clash: one fresh Conductor
+    is created, ignited and bound to the reserved row; the dead record is left untouched."""
+    quick_root(env)
+    dead = eid_of(5)
+    env.host.records[dead] = dead_start()
+    rec, problems = oc_launch.earlier_conductor(env.host.records, program=PROG, n=1,
+                                                model_id="claude-opus-5-5", variant="high")
+    assert rec is None and problems == []
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    assert "OUT OF SYNC" not in out and "launch" in env.host.methods()
+    fresh = oc_binding.row_session_id(rows_of(env.wf.note)[1])
+    assert fresh.startswith("cc-") and fresh != dead
+    assert env.host.records[dead]["state"] == "exited" and not env.host.records[dead].get("last_input_uuid")
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"owner": "host"}, "no ignition was ever accepted"),                       # its owner could still ignite it
+    ({"state": "ready", "owner": "host"}, "no ignition was ever accepted"),
+    ({"pending_message_uuids": ["msg-9"]}, "no ignition was ever accepted"),     # an input is queued
+    ({"pending_recovery": {"at": 1}}, "no ignition was ever accepted"),          # a recovery may still wake it
+])
+def test_a_claude_start_that_is_not_proved_dead_before_input_still_stays_out_of_sync(env, change, why):
+    """The exclusion is narrow: a never-ignited start whose process or owner may still take input is still a row a
+    human must settle."""
+    quick_root(env)
+    env.host.records[eid_of(5)] = dead_start(**change)
+    note, before = env.wf.note, len(env.host.records)
+    code, out = refused(seeded=True, resume=False, quick=True, variant="high")
+    assert "OUT OF SYNC" in str(code) and why in out
+    assert env.wf.note == note and not env.wf.edits and len(env.host.records) == before
