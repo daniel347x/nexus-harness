@@ -34,6 +34,12 @@ creates one native background shell on the first, and writes verdict.json.
 It deletes every allocated session in finally, including on a failed run, and
 checks GET 404 and zero native rows. It records retained usage, proxy summaries,
 receipts and shell files separately; these are not a conversation archive.
+
+For an interrupted driver whose first session was already collected and deleted,
+run --assert --assert-continue with the same output directory and sockets. This
+reads interrupted-verdict.json and starts only the remaining archive session.
+The original interruption remains a failed verdict; no turn is replayed and no
+unobserved canonical state is invented.
 """
 from __future__ import annotations
 
@@ -498,10 +504,10 @@ def retained_artifacts(probes):
 #   id=opc-lifecycle-probes@assert_opencode_truth,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Measure rev 1.1 L2 on two owned GPT sessions: distinguish two typed idle turns, background-shell waiting and archived active versus adapter gone; always DELETE allocated sessions, verify 404 and zero rows, and write one verdict with retained diagnostic artifacts.,
+#   comment=Measure rev 1.1 L2 on two owned GPT sessions with native idle, shell waiting and archived-active evidence; an explicit interrupted-run continuation reuses the deleted first session's evidence and starts only the archive session, retaining the original failure and cleanup proofs.,
 # ]
 def run_assertions(probe):
-    """Execute the rev 1.1 L2 frontier, asserting today's archive mismatch rather than fixing it."""
+    """Execute L2, or finish its archive stage without replaying an interrupted first session."""
     from copy import copy
 
     verdict = {"measurement": "L2", "contract": "[ap:E7O4O0] rev 1.1, section 8.2",
@@ -573,48 +579,81 @@ def run_assertions(probe):
         probe.service_pid = service["pid"]
         verdict["service_before"] = service
         probe.record("assertion service", service)
-        probe.launch()
-        first = idle(probe, "first turn")
-        sample = probe.observe("first typed idle")
-        check("First turn is done without deleting its session",
-              belief(sample)["phase"] == "done" and sample["native_after"]["session_http"] == 200,
-              {"idle": first, "belief": belief(sample)})
+        if getattr(probe.args, "assert_continue", False):
+            prior_path = probe.out / "interrupted-verdict.json"
+            prior = json.loads(prior_path.read_text(encoding="utf-8"))
+            verdict.update(started_at=prior["started_at"], checks=list(prior["checks"]),
+                           cleanup=list(prior["cleanup"]), error=prior["error"],
+                           continued_from=str(prior_path), interruption=prior["error"],
+                           original_script_sha256=prior["script_sha256"],
+                           continuation_started_at=utc(),
+                           not_measured=["Second-turn canonical state sample"])
+            probe.owned_inputs()
+            check("Continuation uses only the first session's existing allocation",
+                  len(probe.owned_ids) == 1 and probe.owned_ids == prior["sessions"],
+                  {"receipts": probe.owned_ids, "prior_sessions": prior["sessions"]})
+            probe.sid = probe.owned_ids[0]
+            closed.update(row["session"] for row in prior["cleanup"] if row.get("gone"))
+            for row in prior["retained_artifacts"]["files"]:
+                probe.external_paths.add(Path(row["path"]))
+            recovered = prior["recovered_second_turn"]
+            check("Recovered history records two distinct succeeded native turns",
+                  len(recovered) == 2 and recovered[0]["id"] != recovered[1]["id"] and
+                  all(row.get("type") == "idle" and row.get("outcome") == "succeeded" for row in recovered),
+                  recovered)
+            http, _ = probe.request("GET", f"/api/session/{probe.sid}", timeout=15)
+            counts = store_sample(probe.args.data_root / "opencode.db", probe.sid)["target_rows"]
+            check("First session remains absent before the archive continuation",
+                  probe.sid in closed and http == 404 and all(row["rows"] == 0 for row in counts.values()),
+                  {"session": probe.sid, "http": http, "target_rows": counts})
+            check("Continuation observes the original native service process",
+                  service["pid"] == prior["service_before"]["pid"],
+                  {"original": prior["service_before"], "current": service})
+            probe.record("measurement continuation", {"session": probe.sid, "prior_verdict": str(prior_path),
+                                                      "interruption": prior["error"]})
+        else:
+            probe.launch()
+            first = idle(probe, "first turn")
+            sample = probe.observe("first typed idle")
+            check("First turn is done without deleting its session",
+                  belief(sample)["phase"] == "done" and sample["native_after"]["session_http"] == 200,
+                  {"idle": first, "belief": belief(sample)})
 
-        directory = sample["native_after"]["session"]["location"]["directory"]
-        query = "?" + urllib.parse.urlencode({"location[directory]": directory})
-        # This is the native shell registry used by OpenCode's background tool.
-        # It owns only a finite sleep and carries this probe session's exact ID.
-        code, shell = probe.request("POST", "/api/shell" + query,
-                                    {"command": "sleep 120", "cwd": directory,
-                                     "metadata": {"sessionID": probe.sid}}, timeout=20)
-        probe.record("background shell created", {"http": code, "shell": shell})
-        check("Native background shell was created", code == 200 and shell.get("status") == "running", shell)
-        probe.shell_ids.add(shell["id"])
-        probe.external_paths.add(Path(shell["file"]))
-        sample = probe.observe("idle with owned background shell")
-        check("Owned background shell keeps the idle seat waiting",
-              belief(sample)["phase"] == "waiting" and
-              all(sample[key]["active"] is None and any(
-                  item["id"] == shell["id"] for item in sample[key]["own_running_shells"])
-                  for key in ("native_before", "native_after")),
-              {"belief": belief(sample), "native_before": sample["native_before"],
-               "native_after": sample["native_after"]})
-        code, answer = probe.request("DELETE", f"/api/shell/{shell['id']}" + query, timeout=20)
-        probe.record("background shell closed", {"http": code, "answer": answer, "shell": shell["id"]})
-        check("Owned background shell was closed", code == 204, {"http": code})
+            directory = sample["native_after"]["session"]["location"]["directory"]
+            query = "?" + urllib.parse.urlencode({"location[directory]": directory})
+            # This is the native shell registry used by OpenCode's background tool.
+            # It owns only a finite sleep and carries this probe session's exact ID.
+            code, shell = probe.request("POST", "/api/shell" + query,
+                                        {"command": "sleep 120", "cwd": directory,
+                                         "metadata": {"sessionID": probe.sid}}, timeout=20)
+            probe.record("background shell created", {"http": code, "shell": shell})
+            check("Native background shell was created", code == 200 and shell.get("status") == "running", shell)
+            probe.shell_ids.add(shell["id"])
+            probe.external_paths.add(Path(shell["file"]))
+            sample = probe.observe("idle with owned background shell")
+            check("Owned background shell keeps the idle seat waiting",
+                  belief(sample)["phase"] == "waiting" and
+                  all(sample[key]["active"] is None and any(
+                      item["id"] == shell["id"] for item in sample[key]["own_running_shells"])
+                      for key in ("native_before", "native_after")),
+                  {"belief": belief(sample), "native_before": sample["native_before"],
+                   "native_after": sample["native_after"]})
+            code, answer = probe.request("DELETE", f"/api/shell/{shell['id']}" + query, timeout=20)
+            probe.record("background shell closed", {"http": code, "answer": answer, "shell": shell["id"]})
+            check("Owned background shell was closed", code == 204, {"http": code})
 
-        resumed = probe.command("seat", "resume", probe.sid, "--socket", probe.args.second_socket,
-                                "--no-wait", "--json", timeout=180)
-        save(probe.out / "resume.json", resumed)
-        check("Second input was accepted", resumed["exit"] == 0, resumed)
-        second = idle(probe, "second turn", previous=first["id"])
-        sample = probe.observe("second typed idle")
-        check("Two different native idle messages closed two turns",
-              first["id"] != second["id"] and belief(sample)["phase"] == "done",
-              {"first_idle": first, "second_idle": second, "belief": belief(sample)})
-        # Release the first socket before the second owned launch.
-        close(probe)
-        check("Two-turn session is gone after DELETE", probe.sid in closed, verdict["cleanup"])
+            resumed = probe.command("seat", "resume", probe.sid, "--socket", probe.args.second_socket,
+                                    "--no-wait", "--json", timeout=180)
+            save(probe.out / "resume.json", resumed)
+            check("Second input was accepted", resumed["exit"] == 0, resumed)
+            second = idle(probe, "second turn", previous=first["id"])
+            sample = probe.observe("second typed idle")
+            check("Two different native idle messages closed two turns",
+                  first["id"] != second["id"] and belief(sample)["phase"] == "done",
+                  {"first_idle": first, "second_idle": second, "belief": belief(sample)})
+            # Release the first socket before the second owned launch.
+            close(probe)
+            check("Two-turn session is gone after DELETE", probe.sid in closed, verdict["cleanup"])
 
         args = copy(probe.args)
         args.out = probe.out / "archive"
@@ -660,7 +699,8 @@ def run_assertions(probe):
         except Exception as error:
             verdict["artifact_error"] = {"type": type(error).__name__, "detail": str(error)}
         verdict["finished_at"] = utc()
-        verdict["elapsed_s"] = round(time.monotonic() - probe.started, 3)
+        verdict["elapsed_s"] = round(
+            (datetime.now(timezone.utc) - datetime.fromisoformat(verdict["started_at"])).total_seconds(), 3)
         verdict["status"] = ("passed" if verdict["error"] is None and "artifact_error" not in verdict and
                              len(verdict["sessions"]) == 2 and set(verdict["sessions"]) <= closed else "failed")
         save(probe.out / "verdict.json", verdict)
@@ -682,6 +722,8 @@ def main():
     parser.add_argument("--archive-socket", help="L2 socket: a foreground sleep of 120 seconds, then finish")
     parser.add_argument("--assert", dest="assert_mode", action="store_true",
                         help="Run L2 on two owned sessions and write verdict.json, including cleanup on failure")
+    parser.add_argument("--assert-continue", action="store_true",
+                        help="Finish only the archive stage from interrupted-verdict.json; retain its failure")
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
     parser.add_argument("--turn-timeout", type=int, default=300)
