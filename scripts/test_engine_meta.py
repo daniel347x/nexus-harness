@@ -1231,7 +1231,7 @@ def test_u03_worked_at_counts_a_program_session_started_never_one_that_only_read
         {"id": "ses_boom", "title": f"Boom answer · {P} what is it doing",
          "time": {"created": (PAUSED + 60) * 1000, "updated": (PAUSED + 60) * 1000},
          "metadata": {"program": P, "kind": "seat", "quick": True,
-                      "stamp": {"row": "MGR_TOOL.boom", "launcher": "oc_view.answer"}}},
+                      "stamp_v": 1, "row": "MGR_TOOL.boom", "launcher": "oc_view.answer"}},
         {"id": "ses_mfork", "title": "⚡ quick fork worker · a look at the trial",
          "time": {"created": (PAUSED + 70) * 1000, "updated": (PAUSED + 70) * 1000},
          "metadata": {"program": P, "kind": "fork", "quick": True, "fork_source": "manager",
@@ -1385,3 +1385,162 @@ def test_p22_meta_session_fresh_and_busy_now_parity_across_three_backends(monkey
     failed = meta.sessions(["ses_oc1", C1], fresh=True)
     assert failed["ses_oc1"].state.value == "UNKNOWN" and is_silent(failed["ses_oc1"].coverage["opencode"])
     assert failed[C1].state.value == "waiting"
+
+
+def test_opencode_quick_start_row_reaches_program_core_and_blank_stays_none(tmp_path, monkeypatch, capsys):
+    """OpenCode quick start stamps flat launch-stamp keys (oc_stamp / vocab.opencode); Program Core's _opencode_row
+    and oc.sh meta session read that flat row, while a start without a row or declared role stays role None."""
+    import json
+    import oc_client
+    import oc_meta
+    import oc_seat
+    from engine.meta import _opencode_row
+    from test_oc_seat_first_input import OpenCodeWire, offline_starter
+
+    monkeypatch.setenv("OC_FIRST_INPUT_DIR", str(tmp_path / "first-inputs"))
+    offline_starter(monkeypatch)
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: ("Plain task", "Just do the task.\n", ""))
+    monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Plain task")
+    wire = OpenCodeWire()
+    monkeypatch.setattr(oc_client, "oc_raw", wire)
+
+    sid_row = oc_seat.start_quick(agent="quick-sol61-xhigh", socket="[ap:SOCK01]", program=P, row="ANALYST.wallclock")
+    sid_none = oc_seat.start_quick(agent="quick-sol61-xhigh", socket="[ap:SOCK02]", program=P)
+    s_row = {**wire.sessions[sid_row], "time": {"created": T0 * 1000, "updated": T0 * 1000}}
+    s_none = {**wire.sessions[sid_none], "time": {"created": (T0 + 1) * 1000, "updated": (T0 + 1) * 1000}}
+
+    assert s_row["metadata"]["stamp_v"] == 1 and s_row["metadata"]["row"] == "ANALYST.wallclock"
+    assert "stamp" not in s_row["metadata"]
+    assert s_none["metadata"]["stamp_v"] == 1 and s_none["metadata"]["row"] is None
+
+    assert _opencode_row(s_row, set())["role"] == "ANALYST.wallclock"
+    assert _opencode_row(s_none, set())["role"] is None
+
+    meta, f, _ = build()
+    f["opencode"].write(s_row)
+    f["opencode"].write(s_none)
+    assert meta.step(T0 + 10)["errors"] == []
+    assert meta.session(sid_row).role == "ANALYST.wallclock"
+    assert meta.session(sid_none).role is None
+
+    capsys.readouterr()
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **kw: meta)
+    assert oc_meta.main(["session", sid_row, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["role"] == "ANALYST.wallclock"
+    assert oc_meta.main(["session", sid_none, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["role"] is None
+
+
+def test_opencode_dispatch_boom_and_dropped_nested_stamp_roles(tmp_path, monkeypatch):
+    """_opencode_row reads flat launch-stamp row ahead of seat_role (dispatch row wins over worker/lead, row-less
+    dispatch keeps seat_role, flat MGR_TOOL.boom keeps program_work False), and drops the dead nested metadata.stamp
+    fallback."""
+    import oc_client
+    import oc_seat
+    from engine.meta import _opencode_row
+    from test_oc_seat_first_input import OpenCodeWire, offline_starter
+
+    monkeypatch.setenv("OC_FIRST_INPUT_DIR", str(tmp_path / "first-inputs"))
+    offline_starter(monkeypatch)
+    monkeypatch.setattr(oc_seat, "validate_cast_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: ("Plain task", "Just do the task.\n", ""))
+    monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Plain task")
+    wire = OpenCodeWire()
+    monkeypatch.setattr(oc_client, "oc_raw", wire)
+
+    sid_disp_row = oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:SOCK03]", program=P,
+                                          row="SPEC_AUTHOR.write")
+    sid_disp_lead = oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:SOCK04]", program=P, lead=True)
+    s_disp_row = {**wire.sessions[sid_disp_row], "time": {"created": T0 * 1000, "updated": T0 * 1000}}
+    s_disp_lead = {**wire.sessions[sid_disp_lead], "time": {"created": (T0 + 1) * 1000, "updated": (T0 + 1) * 1000}}
+    s_boom = {"id": "ses_boom_flat", "title": f"Boom answer · {P}",
+              "time": {"created": (T0 + 2) * 1000, "updated": (T0 + 2) * 1000},
+              "metadata": {"program": P, "kind": "seat", "quick": True,
+                           "stamp_v": 1, "row": "MGR_TOOL.boom", "launcher": "oc_view.answer"}}
+    s_nested = {"id": "ses_nested_only", "title": "Legacy nested only",
+                "time": {"created": (T0 + 3) * 1000, "updated": (T0 + 3) * 1000},
+                "metadata": {"program": P, "kind": "seat", "stamp": {"row": "ANALYST.wallclock"}}}
+
+    assert s_disp_row["metadata"]["seat_role"] == "worker" and s_disp_row["metadata"]["row"] == "SPEC_AUTHOR.write"
+    assert _opencode_row(s_disp_row, set())["role"] == "SPEC_AUTHOR.write"
+    assert s_disp_lead["metadata"]["seat_role"] == "lead" and s_disp_lead["metadata"]["row"] is None
+    assert _opencode_row(s_disp_lead, set())["role"] == "lead"
+    assert _opencode_row(s_boom, set())["role"] == "MGR_TOOL.boom"
+    assert _opencode_row(s_nested, set())["role"] is None
+
+    meta, f, _ = build()
+    for s in (s_disp_row, s_disp_lead, s_boom, s_nested):
+        f["opencode"].write(s)
+    assert meta.step(T0 + 10)["errors"] == []
+    assert meta.session(sid_disp_row).role == "SPEC_AUTHOR.write"
+    assert meta.session(sid_disp_lead).role == "lead"
+    assert meta.session("ses_boom_flat").role == "MGR_TOOL.boom"
+    assert meta.session("ses_nested_only").role is None
+    assert not rules.program_work(index.session(meta.store, "ses_boom_flat"), P)
+
+
+def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch):
+    """Claude and Neon (Antigravity) quick starts carry their flat launch-stamp row into Program Core unchanged, and
+    stay role None when started without a row or declared socket role."""
+    import claude_headless.antigravity as agy_mod
+    from claude_headless.catalog import rules as cc_rules
+    from engine.meta import _antigravity_row, _claude_row, feeds as F
+    import oc_backend
+    import oc_claude
+    import oc_seat
+    from test_oc_claude import FakeHost
+    from test_oc_seat_agy import RecordingHost
+    from test_oc_seat_first_input import offline_starter
+
+    monkeypatch.setenv("OC_FIRST_INPUT_DIR", str(tmp_path / "first-inputs"))
+    offline_starter(monkeypatch)
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: ("Plain task", "Just do the task.\n", ""))
+    monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Plain task")
+    monkeypatch.setattr(oc_seat, "quiet_socket_read", lambda socket: ("Plain task", "Just do the task.\n", ""))
+
+    # Claude quick starts
+    fake_claude = FakeHost(tmp_path)
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: fake_claude)
+    cc_row = oc_seat.start_quick(agent="quick-opus55-high", socket="[ap:SOCK05]", program=P, row="ANALYST.wallclock")
+    cc_none = oc_seat.start_quick(agent="quick-opus55-high", socket="[ap:SOCK06]", program=P)
+    cc_card_row = cc_rules.card_of(fake_claude.records[cc_row])
+    cc_card_none = cc_rules.card_of(fake_claude.records[cc_none])
+    assert _claude_row(cc_card_row)["role"] == "ANALYST.wallclock"
+    assert _claude_row(cc_card_none)["role"] is None
+
+    # Neon (Antigravity) quick starts
+    fake_agy = RecordingHost()
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake_agy)
+    monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
+        "text": "Complete doctrine fixture\n", "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
+        "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}], "warnings": [], "drift": []})
+    agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="ANALYST.wallclock")
+    agy_none = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK08]", program=P)
+
+    def _agy_card(rec):
+        return {**rec, "id": rec["execution_id"], "created": T0, "recency": T0, "busy": True, "archived": False}
+
+    agy_card_row = _agy_card(fake_agy.rows[agy_row])
+    agy_card_none = _agy_card(fake_agy.rows[agy_none])
+    assert _antigravity_row(agy_card_row)["role"] == "ANALYST.wallclock"
+    assert _antigravity_row(agy_card_none)["role"] is None
+
+    mem_agy = F.MemoryAntigravity()
+    mem_agy.put(agy_row, **{k: v for k, v in agy_card_row.items() if k != "id"})
+    mem_agy.put(agy_none, **{k: v for k, v in agy_card_none.items() if k != "id"})
+    feeds = {
+        "claude": MemoryClaude([cc_card_row, cc_card_none]),
+        "opencode": MemoryOpenCode(),
+        "antigravity": F.HostAntigravity(mem_agy),
+        "journal": MemoryJournal(),
+        "records": MemoryRecords(),
+    }
+    feeds["records"].roots[P] = {"name": f"{P} ⚡ QUICK · Demo program #prog", "note": QUICK_NOTE, "id": "root-uuid",
+                                 "registry": [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
+                                 "children": []}
+    meta = Meta(Store.memory(), None, feeds=feeds, clock=lambda: T0)
+    assert meta.step(T0 + 10)["errors"] == []
+    assert meta.session(cc_row).role == "ANALYST.wallclock"
+    assert meta.session(cc_none).role is None
+    assert meta.session(agy_row).role == "ANALYST.wallclock"
+    assert meta.session(agy_none).role is None

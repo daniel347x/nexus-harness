@@ -1871,15 +1871,20 @@ def _claude_row(card: dict, *, store: Store | None = None, meta: "Meta | None" =
                       "exit_code": card.get("exit_code"), "close_reason": card.get("close_reason")}}
 
 
+# @beacon[
+#   id=engine-meta@_opencode_row,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=One OpenCode session as Meta's session row: flat launch-stamp row via oc_stamp.read_launch_stamp(md) else typed metadata seat_role (no nested metadata.stamp fallback and no title inference), stamped line via vocab.line_of, leg from the parsed launch stamp, socket, parent, kind, timestamps and active busy flag.,
+# ]
 def _opencode_row(s: dict, active) -> dict:
     md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
     t = s.get("time") or {}
-    stamp = md.get("stamp") if isinstance(md.get("stamp"), dict) else {}
     parsed_stamp = oc_stamp.read_launch_stamp(md) or {}
     leg = parsed_stamp.get("leg") if isinstance(parsed_stamp.get("leg"), int) else None
     return {"id": s.get("id"), "backend": "opencode", "socket": _core(md.get("socket")),
             "parent": s.get("parentID") or md.get("parent_seat"), "launched_by": md.get("launched_by"),
-            "kind": md.get("kind"), "role": stamp.get("row") or md.get("seat_role"),
+            "kind": md.get("kind"), "role": parsed_stamp.get("row") or md.get("seat_role"),
             "line": vocab.line_of(md), "leg": leg, "title": s.get("title"),
             "created": (t.get("created") or 0) / 1000 or None, "last_input": md.get("last_input"),
             "recency": (t.get("updated") or 0) / 1000 or None, "archived": 0,

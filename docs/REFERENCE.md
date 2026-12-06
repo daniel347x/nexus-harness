@@ -290,7 +290,9 @@ dispatch | fork`, `quick --fork-self` and `oc_quick` overrides it (e.g. `--row R
 resume` it stamps the follow-up's own row. An unknown or reader-only code is refused before anything starts, with
 every option. The Manager's launch forms require it: `oc_quick` (recorded as `policy.row`, which the Conductor passes
 to the workers it starts), `quick --fork-self` with or without `--forklift`, and a quick seat with no `--program`,
-`--parent-seat` or `--helper`; elsewhere a missing row keeps its default.
+`--parent-seat` or `--helper`; elsewhere a missing row keeps its default. Program Core reads a session's `role` from
+its flat launch-stamp `row` first, else typed `seat_role`, across OpenCode, Claude and Antigravity (`oc.sh meta session
+‹id›`).
 
 ## The line a seat serves (`--line`)
 
