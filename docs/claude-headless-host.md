@@ -2039,8 +2039,28 @@ receipt-only reconciliation, never another Send. Actual ping reads and writes re
 The existing card/seal projections stop it on program done, halted or sealed; age also stops it.
 This is native Claude fork-base retention, **not** blanket OpenCode warming or Conductor cold-wake
 policy. OpenCode's one-time `oc_pack.warm` and global `warming: false` stay unchanged; provider
-retention differs. The callable `arm`, `release` and `tick_one` are reusable by the return loop.
-Design, economics and measured evidence: [ap:ZZ3DRF].
+retention differs.
+
+**Armed-wait claims.** A program that has adopted the return loop
+([conductor-return-loop.md](conductor-return-loop.md)) also keeps its current native Claude
+Conductor's base eligible while the Switchboard holds its waits. The return loop's one reconciler,
+run after an arming and at the end of a routed return (never in the keeper's pass), records one
+claim per open delivered watch, `watch:ID`, with its program, owner address `conductor:[ap:PROG]`
+and armed time, through `retain_wait` in the same per-base file and lock; `release_wait` drops a
+claim when its watch closes, and claims on any other base are released. The claims are separate
+from fork retention: a wait claim never renews or erases the fork-use horizon, and releasing the
+last claim stops only a base that has no fork-use horizon of its own, never an independently
+retained fork base. A wait-only record has no invented expiry. An owner `release` stays sticky:
+a claim never re-activates it; an explicit `arm` is the only re-entry. Program done, halted or
+sealed, and an ended or archived base, still stop it. An UNKNOWN Conductor reading moves no claim;
+after a hand-over the claims move to the successor at the program's next arming or routed
+return, and the old id is never pinged. OpenCode Conductors are reported
+`not applicable: native Claude sender`. The cadence and sender are unchanged: `tick_one` under the
+same minute timer, the same fixed idle-only input after 50 quiet minutes measured on the base's
+own last completed call, and the same receipts; there is no second sender. Each ping is a real
+call whose reads and writes are recorded like any other, in its local receipt and the usage
+ledger; a failed warmth observation never holds a job or a return. Provider retention is
+measured, never guaranteed. Design, economics and measured evidence: [ap:ZZ3DRF].
 
 **A Claude Manager forks itself (`oc_seat quick --fork-self`).** `quick --fork-self [--forklift]
 [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title T`,
