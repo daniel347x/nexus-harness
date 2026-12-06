@@ -72,9 +72,8 @@ class ReportProjection(unittest.TestCase):
         self.assertNotIn("\x1b", R.crop_ends("a\x1bb"))
 
     def test_socket_prompt_not_clause_or_copied_history_and_fallback_new_text(self):
-        """A worker's socket is Meta's rule (rules.session_socket, [ap:72T3YU]): its stamp's as written (an [ap:]
-        handle, or a node's UUID or 8-hex prefix), whatever its prompt says; for unstamped history only, its own first
-        prompt's (never the clause, never a fork's copied history), marked derived."""
+        """A worker's socket is Meta's typed metadata rule (rules.session_socket, [ap:72T3YU]): its stamp's as written
+        (an [ap:] handle, or a node's UUID or 8-hex prefix), whatever its prompt says; prompt prose is never parsed."""
         from engine.meta.rules import session_socket
 
         def socket(w, messages):
@@ -82,12 +81,11 @@ class ReportProjection(unittest.TestCase):
         w = session("w", created=100)
         messages = [msg("Read [ap:OLD001]", 1, "user"), msg("copied final", 2),
                     msg("Read [ap:6EKDRI], then read [ap:SOCKET] and do your job", 101, "user"), msg("worker final", 102)]
-        self.assertEqual(socket(w, messages), ("[ap:SOCKET]", True))
+        self.assertEqual(socket(w, messages), (None, False))
         self.assertEqual(R.last_worker_text(w, messages), "worker final")
         self.assertEqual(R.last_worker_text(w, messages[:2]), "No assistant text yet.")
-        for text in ("You are a quick worker. Read your socket [ap:SOCKET]", "Read [ap:SOCKET]."):
-            self.assertEqual(socket(w, [msg(text, 101, "user")]), ("[ap:SOCKET]", True))
-        self.assertEqual(socket(w, [msg("Discuss [ap:NOTJOB]", 101, "user")]), (None, False))
+        for text in ("You are a quick worker. Read your socket [ap:SOCKET]", "Read [ap:SOCKET].", "Discuss [ap:NOTJOB]"):
+            self.assertEqual(socket(w, [msg(text, 101, "user")]), (None, False))
         uuid = "7eadb947-178e-464f-8fa8-dd2d9d52ba03"
         for stamp, said in (("[ap:STAMPD]", "[ap:STAMPD]"), (uuid, uuid), ("f844efab", "f844efab")):
             self.assertEqual(socket(session("s", created=100, md={"socket": stamp}), messages), (said, False))

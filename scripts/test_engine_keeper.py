@@ -5,6 +5,11 @@ unreadable (B0125), a pending intent released only when its session is gone, the
 housekeeping, and the unit the installer would write."""
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+import time
+
 import pytest
 
 from engine.door import Door
@@ -244,7 +249,9 @@ def test_the_installer_writes_a_system_unit_that_runs_the_keeper_and_restarts_it
     import oc_engine
     text = oc_engine.unit_text(user="dan", home="/home/dan")
     assert "User=dan" in text and "Environment=HOME=/home/dan" in text and "Restart=always" in text
-    assert f'ExecStart=/bin/bash "{oc_engine.HERE / "oc.sh"}" engine run' in text and "@" not in text
+    canonical = oc_engine.stable_entry("scripts/oc.sh", origin=oc_engine.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" engine run' in text and "@" not in text
+    assert "/var/lib/opencode-companion/runtime" not in text
     assert "WantedBy=multi-user.target" in text
     commands = oc_engine.install_commands()
     assert ["sudo", "-n", "systemctl", "enable", "oc-engine.service"] in commands
@@ -253,6 +260,107 @@ def test_the_installer_writes_a_system_unit_that_runs_the_keeper_and_restarts_it
     assert not any("start" in c or "--now" in c for c in keeper)
     import oc_tripwire
     assert "oc-engine" in oc_tripwire.DEFAULT_TIMERS["system"]               # a tripwire halt freezes it
+
+
+def _snapshot_manifest(tmp_path, *, commit="d" * 40, checkout=None):
+    """A bound snapshot directory (its manifest as materialization writes it) and its canonical checkout."""
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    (snap / "scripts").mkdir(parents=True)
+    checkout = checkout or (tmp_path / "canonical checkout")
+    (checkout / "scripts").mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "e" * 40, "root": str(snap), "checkout": str(checkout),
+    }), encoding="utf-8")
+    return snap, checkout, commit
+
+
+def test_unit_text_from_a_snapshot_names_the_canonical_stable_entry(monkeypatch, tmp_path):
+    """A unit rendered inside a published snapshot still launches the canonical checkout's oc.sh, never the snapshot."""
+    import oc_engine
+    snap, checkout, _ = _snapshot_manifest(tmp_path)
+    monkeypatch.setattr(oc_engine, "__file__", str(snap / "scripts" / "oc_engine.py"))
+    text = oc_engine.unit_text(user="dan", home="/home/dan")
+    assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh" engine run' in text
+    assert f"Documentation=file:{checkout}/docs/REFERENCE.md" in text
+    assert str(snap) not in text and "/var/lib/opencode-companion/runtime" not in text
+
+
+def test_the_running_keeper_writes_its_startup_source_into_the_existing_heartbeat_steps(monkeypatch, tmp_path, capsys):
+    """SourceKeeper adds one `source` key to the heartbeat's existing steps JSON — no schema change, no new column."""
+    import oc_engine
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    source = {"schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+              "commit": "a" * 40, "tree": "b" * 40,
+              "root": "/var/lib/opencode-companion/runtime/opencode-companion/" + "a" * 40,
+              "checkout": "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"}
+    monkeypatch.setattr(oc_engine, "identity_from_file", lambda _path: source)
+    from engine import capture
+    monkeypatch.setattr(capture, "arm", lambda **_: {"armed": True, "signal": "SIGUSR2", "spool": "x",
+                                                      "python_view": True, "error": None})
+    monkeypatch.setattr(capture, "arm_words", lambda _armed: "capture armed")
+    seen = {}
+
+    def run(self, *, passes=None, sleep=None, out=None):
+        seen["keeper"] = self
+        self._beat(T0, T0, {"pass": 1, "steps": {"housekeeping": ["closed 2 rows"]}, "errors": {}})
+    monkeypatch.setattr(Keeper, "run", run)
+    assert oc_engine.main(["run", "--passes", "1"]) == 0
+    assert isinstance(seen["keeper"], Keeper)
+    beat = Keeper(Store.open(), boot_at=None).heartbeat()
+    assert beat["steps"]["source"] == source                  # the source rides the existing steps JSON
+    assert beat["steps"]["housekeeping"] == ["closed 2 rows"]
+    assert "source" not in beat                               # the heartbeat table's columns are untouched
+
+
+def _live_engine_process(commit):
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                             f"/var/lib/opencode-companion/runtime/opencode-companion/{commit}/scripts/oc_engine.py"])
+
+
+def test_engine_status_and_restart_report_the_verified_source(monkeypatch, capsys):
+    """status cross-checks the heartbeat against the live MainPID cmdline; restart reports what the new process says."""
+    import oc_engine
+    from engine import store as store_mod
+    commit = "f" * 40
+    live = _live_engine_process(commit)
+    try:
+        beat = {"pass": 7, "started_at": time.time(), "ended_at": time.time(), "pid": live.pid,
+                "steps": {"source": {"schema": 1, "commit": commit}, "seats": ["holder unchanged"]}, "errors": {}}
+
+        class FakeStore:
+            def __enter__(self):
+                return object()
+            def __exit__(self, *_):
+                return False
+
+        monkeypatch.setattr(store_mod.Store, "open", classmethod(lambda cls, path=None: FakeStore()))
+        monkeypatch.setattr(Keeper, "heartbeat", lambda self: json.loads(json.dumps(beat)))
+        monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {
+            "main_pid": live.pid, "installed": True, "enabled": "enabled", "active": "active", "frozen": False})
+        monkeypatch.setattr(oc_engine, "recall", lambda: {})
+        monkeypatch.setattr(oc_engine, "last_daily", lambda: None)
+        assert oc_engine.main(["status", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["source"]["commit"] == commit and payload["source"]["live"] == commit
+        assert payload["source"]["agree"] is True
+        assert payload["heartbeat"]["source"]["commit"] == commit
+        assert "source" not in payload["heartbeat"]["steps"]       # status lifts it out of the steps it prints
+
+        captured = {"outcome": "failed", "failure": "test double", "facts": {"unit": {"main_pid": 1}}}
+        monkeypatch.setattr(oc_engine, "capture_keeper", lambda *a, **k: captured)
+        from engine import capture
+        monkeypatch.setattr(capture, "record", lambda *a, **k: None)
+        monkeypatch.setattr(oc_engine, "identity_from_file", lambda _path: {"commit": commit})
+        monkeypatch.setattr(oc_engine, "heartbeat_source", lambda **_: {"schema": 1, "commit": commit})
+        monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {"main_pid": live.pid})
+        result = oc_engine.restart(run=lambda *a, **k: subprocess.CompletedProcess(["sudo"], 0, "", ""), confirm=1.0)
+        source = result["restart"]["source"]
+        assert (source["confirmed"], source["commit"], source["live"], source["replaced"]) == (True, commit, commit, True)
+        assert f"Source: heartbeat {commit[:8]} · the MainPID's cmdline {commit[:8]}" in oc_engine.restart_words(result)
+    finally:
+        live.terminate()
+        live.wait(timeout=5)
 
 
 def test_meta_looks_first_and_records_what_it_sees_in_the_one_journal():
@@ -585,7 +693,7 @@ def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_sti
     turn("u2", CLAUDE["Conductor's steer"], T0 + 600)        # another program's Conductor reports to it (peer)
     assert len(rings) == 1 and verdicts()[-1] == ("seat.rested", "peer", "log only")
     watch = W.find(s.store, PROG)
-    assert (watch["facts"]["landed"], watch["facts"]["finish"]["marker"]) == ("none", "9:## Result")   # read titles only,
+    assert (watch["facts"]["landed"], watch["facts"]["finish"]["marker"]) == ("Result", "9:## Result")  # reads note, not title "· done"
     assert len(ia.load()["items"]) == 1                       # yet the finish it said is held: nothing reached the inbox
 
     # a real new finish: Leg 2's socket is filed under the root, its worker lands there, the Conductor names it

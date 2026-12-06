@@ -920,12 +920,16 @@ def test_fleet_dry_run_and_halt_start_nothing(fleet_env, state, monkeypatch):
 def test_the_doctrine_opens_the_once_overs_prompt():
     doctrine = O.FLEET_DOCTRINE.read_text(encoding="utf-8")
     assert doctrine.startswith("# The wall-clock once-over across programs") and "report.md" in doctrine
+    assert "casual guesses" in doctrine and "reward-to-risk" in doctrine
+    assert "Dan's own quoted words are the one thing you send to the Desk" not in doctrine
 
 
 def test_install_writes_both_units_then_enables_the_timer(capsys):
     service = O.unit_text("oc-optimizer.service", user="dan", home="/home/dan")
-    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep\n' in service and "User=dan" in service
+    canonical = O.stable_entry("scripts/oc.sh", origin=O.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" optimizer sweep\n' in service and "User=dan" in service
     assert "Environment=HOME=/home/dan" in service and "@" not in service.replace("@beacon", "")
+    assert "/var/lib/opencode-companion/runtime" not in service
     timer = O.unit_text("oc-optimizer.timer")
     assert "OnCalendar=*:07/30" in timer and "WantedBy=timers.target" in timer
     commands = O.install_commands()
@@ -1139,6 +1143,11 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
     assert prompt.startswith("session_role: WALLCLOCK_OPTIMIZER\n")
     for line in (
         "Tower mode",
+        "one combined flight by default",
+        "optional takeoff and landing",
+        "never your choice to split",
+        "committed ground truth first",
+        "pressing the deletion test on the Architecture delta",
         "[ap:3XGMY1]",
         "cleared",
         "not cleared",
@@ -1162,6 +1171,8 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
     assert st["tower_history"][0]["socket"] == "[ap:SOCKET]"
     assert "oc_seat.sh wait cc-12345678-1234-1234-1234-123456789abc --max 3000" in out
     assert "Tower started:" in out
+    assert "Its Result carries its clearance ruling (cleared or not cleared);" in out
+    assert "takeoff/landing clearance ruling" not in out
 
 
 def test_tower_start_dry_run_agent_override_wall_and_running_clock_pass(start_env, state, monkeypatch, capsys):
@@ -1219,6 +1230,8 @@ def test_clock_mode_explicit_and_updated_prompt_wording(start_env, state):
     prompt = start_env["content"]
     assert "accept no rule as fixed" not in prompt
     assert "specific doubts" in prompt and "L1/L2" in prompt
+    assert "program-shape cuts viciously" in prompt and "reward-to-risk" in prompt
+    assert "oc.sh steer --manager --asks --file F" in prompt and "encouraged, never required" in prompt
 
 
 def test_digest_reports_neon_background_test_runs():

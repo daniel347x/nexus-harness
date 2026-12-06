@@ -49,6 +49,15 @@ class ManagerGptAgent(unittest.TestCase):
         self.assertIsInstance(mine['description'], str)
         self.assertEqual(mine.get('permissions'), shared.get('permissions'))
 
+    def test_manager_quick_render_is_pure_and_does_not_write_tracked_file(self):
+        import build_manager_quick_agent as Q
+        before = Q.TARGET.read_bytes() if Q.TARGET.exists() else None
+        rendered = Q.render()
+        self.assertIn('mode: subagent', rendered)
+        self.assertIn('scripts/build_manager_quick_agent.py', rendered)
+        after = Q.TARGET.read_bytes() if Q.TARGET.exists() else None
+        self.assertEqual(before, after)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,13 @@
+[Unit]
+Description=Phone links: static files for Dan's phone (127.0.0.1:8505, behind Tailscale Serve :8505)
+After=network.target
+
+[Service]
+# The entry seam selects published origin/main once and runs the bound snapshot's server with python -I, so a merge in
+# the checkout reaches the phone's pages at the next service restart and never mid-run.
+ExecStart=/bin/bash "@REPO@/scripts/source_entry.sh" --python-isolated scripts/phone_links_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

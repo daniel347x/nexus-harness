@@ -368,9 +368,12 @@ def quick_cli(tmp_path, monkeypatch):
         events.append("worker")
         return "ses_worker"
     def launch(cmd, **_):
+        import oc_receipt
         events.append("conductor")
         commands.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="sid: ses_conductor\n", stderr="")
+        stdout = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session="ses_conductor", allocation="created", ignited=True, bound=True)) + "\n"
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
     monkeypatch.setattr(Q, "check", check)
     monkeypatch.setattr(Q, "create_home", home)
     monkeypatch.setattr(Q, "write_root", write)

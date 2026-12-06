@@ -1966,13 +1966,14 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,opc-manager,
 #   kind=ast,
-#   comment=Route Manager steers through the existing Claude OpenCode or native agy sender with the same policy delivery table labels record homes and exact dispatch hooks; native Managers use idle-only send and same-execution resume, while Desk and Inbox retain their fixed senders and caps.,
+#   comment=Route Manager steers through the existing runtime sender with unchanged policy labels records and dispatch hooks; native Managers always use the existing queue and typed busy retry until idle, including direct primary and at-once notices, with same-execution resume and unchanged Desk and Inbox caps.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
     """One session steering a Manager: shared policy and status note, then its existing runtime send path.
     `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
     `state`: reuse an automated caller's duty directory instead of reading it again.
+    Native Manager routes always wait through the existing --queue owner: ACP has no mid-turn steer.
     --allocator is automation, not the calling Manager: use the existing
     non-Manager target rights without a Manager sender stamp. Keep the actual
     caller for record placement. Manager sessions may message older or closed targets; non-Manager rights stay unchanged.
@@ -2134,6 +2135,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
             return 1
         target = agy_target(conv["id"])
         target["title"] = target["title"] or conv["title"] or short
+        args.queue = True  # The existing idle-only sender must retain direct and at-once notices while busy.
         from oc_doorbell import manager_notice_async
         notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
         return await manager_notice_async(lambda: run_agy(args, target, short, None, text, sender, manager=ctx, who=who),

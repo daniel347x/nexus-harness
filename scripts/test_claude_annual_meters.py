@@ -404,7 +404,8 @@ def test_pane_named_cache_cannot_read_annual_payload_after_monthly_lookup_fails(
     invoked = []
 
     def resolve():
-        raise ValueError("no enrolled native Max login currently holds third")
+        from claude_headless.errors import NATIVE_LOGIN_MISSING, coded
+        raise coded(ValueError("no enrolled native Max login currently holds third"), NATIVE_LOGIN_MISSING)
 
     def run():
         invoked.append("ran")

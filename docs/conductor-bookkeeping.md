@@ -51,7 +51,10 @@ adapter. The receipt retains raw child exits and text. A native wait's `2` or
 `5` is not a successful completion.
 
 Both commands read the complete archive-inclusive cached inventory before
-planning. The inventory includes the program's earlier-record Docks, discovered
+planning. An explicit `note: null` is an empty note in either scry transport,
+including on grouping nodes. Missing note fields, other non-string values and
+truncated trees remain inventory errors.
+The inventory includes the program's earlier-record Docks, discovered
 through the existing links and read archive-inclusively, oldest first; an
 earlier-record Dock that is named but cannot be read is a preflight failure,
 and a discovery source that cannot be read is reported on standard error

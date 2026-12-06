@@ -12,6 +12,9 @@
 # This observation never stops/restarts a host or prevents the remaining recovery steps.
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$HERE/../.published-source.json" ]; then
+  exec /bin/bash "$HERE/source_entry.sh" scripts/start_after_reboot.sh -- "$@"
+fi
 # The proxy and the OpenCode service start without the caller's session identity (an agent's shell may run this).
 CLEAN=(python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py")
 
@@ -22,7 +25,7 @@ up() { curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/"; }
 # This retires this block's implicit connector launch, not the TypingMind bridge or its separately owned settings.
 WIN_HOST="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
 daemon_up() { [ -n "$WIN_HOST" ] && curl -s -o /dev/null --max-time 3 "http://$WIN_HOST:8766/"; }
-NEXUS_START="$HERE/../../workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1"
+NEXUS_START="/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1"
 if daemon_up; then echo "Workflowy daemon: reachable ($WIN_HOST:8766)"
 elif command -v pwsh.exe >/dev/null && command -v wslpath >/dev/null && [ -f "$NEXUS_START" ] &&
      WINDOWS_START="$(wslpath -w "$NEXUS_START")"; then

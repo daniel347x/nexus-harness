@@ -1,8 +1,22 @@
 """Small private launch/ownership receipt; never a selector or session cache."""
 import os
 from pathlib import Path
+import sys
 import time
 from contextlib import contextmanager
+
+_UNSET = object()
+
+
+def _identity_from_file(path):
+    try:
+        import published_source
+    except ModuleNotFoundError:
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import published_source
+    return published_source.identity_from_file(path)
 
 
 @contextmanager
@@ -30,13 +44,15 @@ def start_admission(root, operation_id=None, *, inherited=False):
 
 
 def write_start_receipt(root, socket_path, *, operation_id=None, start_token=None,
-                        phase='initializing', account=None, error=None):
+                        phase='initializing', account=None, error=None, source=_UNSET):
     from .accounts import _write, selector_snapshot
     from .host import witness
+    resolved_source = _identity_from_file(__file__) if source is _UNSET else source
     value = {'schema': 'claude-host-start/1', 'operation_id': operation_id, 'start_token': start_token,
              'state_root': str(root), 'socket_path': str(socket_path), 'host_pid': os.getpid(),
              'process_witness': witness(os.getpid()), 'account': (
                  selector_snapshot()['account'] if account is None else account),
+             'source': resolved_source,
              'phase': phase, 'observed_at': time.time(), 'error': error}
     _write(Path(root) / 'host-start-receipt.json', value)
     return value

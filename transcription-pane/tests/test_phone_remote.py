@@ -43,6 +43,9 @@ class PhoneHost(ManagerHost):
 
 
 class PhoneRemoteTests(unittest.TestCase):
+    COMPANION_COMMIT = 'a' * 40
+    NEXUS_COMMIT = 'b' * 40
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.config = Path(self.temp.name) / 'pane-remote.json'
@@ -50,6 +53,10 @@ class PhoneRemoteTests(unittest.TestCase):
         self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
+        self.httpd.companion_source = {'schema': 1, 'repository': 'opencode-companion',
+                                       'commit': self.COMPANION_COMMIT, 'root': self.temp.name}
+        self.httpd.nexus_source = {'schema': 1, 'repository': 'workflowy-nexus-mcp-tools',
+                                   'commit': self.NEXUS_COMMIT, 'root': self.temp.name}
         self.port = self.httpd.server_address[1]
         self.identity = {'targetRef': self.reader._ref('target', (EX, 1)), 'executionId': EX, 'generation': 1}
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -148,15 +155,18 @@ class PhoneRemoteTests(unittest.TestCase):
                     code, headers, html = self.request(route, self.headers(origin=origin))
                     self.assertEqual(code, 200)
                     self.assertIn(b'id="m-actions"', html)
-                    self.assertIn(b'src="/m.js"', html)
+                    self.assertIn(f'src="/src/companion/{self.COMPANION_COMMIT}/m.js"'.encode(), html)
+                    self.assertIn(f'href="/src/companion/{self.COMPANION_COMMIT}/m.webmanifest"'.encode(), html)
+                    self.assertNotIn(b'src="/m.js"', html)
                     self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(self.request('/m.js', self.headers())[0], 404, 'unversioned companion assets are gone')
+        self.assertEqual(self.request('/m.webmanifest', self.headers())[0], 404, 'unversioned manifests are gone')
         self.assertEqual(self.host.writes, [])
 
     def test_glimpse_routes_files_and_reserved_pages_reuse_same_serve_policy(self):
         from test_glimpse_routes import FakeClient
         client = FakeClient()
         self.httpd.glimpse_client_factory = lambda: client
-        self.httpd.nexus_checkout = Path(self.temp.name)
         assets = Path(self.temp.name) / 'workflowy-glimpse-cache'
         assets.mkdir()
         (assets / 'marked.min.js').write_bytes(b'/*! marked v15.0.12 */')
@@ -166,7 +176,7 @@ class PhoneRemoteTests(unittest.TestCase):
             (pages / name).write_bytes(b'B3 placeholder fixture, not a production page')
         routes = [("/api/glimpse/render", "POST", {"kind": "parcel", "value": {"node": "abcd1234"}}),
                   ("/api/glimpse/catalog", "GET", None), ("/api/glimpse/cache-refresh", "POST", {}),
-                  ("/nexus-md/marked.min.js", "GET", None),
+                  (f"/src/nexus/{self.NEXUS_COMMIT}/marked.min.js", "GET", None),
                   *[("/" + name, "GET", None) for name in server.GLIMPSE_PAGES]]
         with patch.object(server, 'STATIC', pages):
             for route, method, data in routes:
@@ -209,7 +219,8 @@ class PhoneRemoteTests(unittest.TestCase):
         code, headers, page = self.request(route, self.headers(origin=None, site='none'))
         self.assertEqual(code, 200)
         self.assertIn(b'data-view="programs"', page)
-        self.assertIn(b'src="/sessions.js"', page)
+        self.assertIn(f'src="/src/companion/{self.COMPANION_COMMIT}/sessions.js"'.encode(), page)
+        self.assertNotIn(b'src="/sessions.js"', page)
         self.assertNotIn(b'id="history-target"', page)
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
@@ -522,15 +533,19 @@ class PhoneRemoteTests(unittest.TestCase):
         started.pop(0)()
         self.assertEqual(readings.snapshot()['error'], 'usage tool returned an unexpected reading')
 
-    def test_phone_preview_uses_the_same_remote_policy_and_exact_shared_file(self):
-        route = '/tool-preview-core.js'
+    def test_phone_preview_serves_the_exact_commit_asset_with_the_same_remote_policy(self):
+        route = f'/src/companion/{self.COMPANION_COMMIT}/tool-preview-core.js'
         core = Path(__file__).resolve().parents[2] / 'chrome-extension/codenomad-session-watcher/tool-preview-core.js'
+        watcher = Path(self.temp.name) / 'chrome-extension/codenomad-session-watcher'
+        watcher.mkdir(parents=True)
+        (watcher / 'tool-preview-core.js').write_bytes(core.read_bytes())
         self.assertEqual(self.request(route, self.headers())[0], 403)
         self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[2], core.read_bytes())
         self.enable()
         code, headers, script = self.request(route, self.headers(site='same-origin'))
         self.assertEqual(code, 200)
         self.assertEqual(script, core.read_bytes())
+        self.assertEqual(headers['Cache-Control'], 'public, max-age=31536000, immutable')
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         for request_headers in (self.headers(login=None), self.headers(login='wrong'),
                                 self.headers(origin='https://foreign.invalid'), self.headers(site='cross-site'),
@@ -700,14 +715,34 @@ class PhoneRemoteTests(unittest.TestCase):
         policy = self.enable()
         with self.assertRaises(AttributeError):
             policy.login = 'not mutable'
-        with patch.object(server, 'ThreadingHTTPServer') as server_factory:
+        companion_source = {'schema': 1, 'repository': 'opencode-companion',
+                            'commit': self.COMPANION_COMMIT, 'root': self.temp.name}
+        nexus_source = {'schema': 1, 'repository': 'workflowy-nexus-mcp-tools',
+                        'commit': self.NEXUS_COMMIT, 'root': self.temp.name}
+
+        class Store:
+            def select_published(self, repository, refresh=False):
+                self.asked = (repository, refresh)
+                return self
+
+            def to_dict(self):
+                return nexus_source
+
+        store = Store()
+        with patch.object(server, 'ThreadingHTTPServer') as server_factory, \
+                patch.object(server.published_source, 'identity_from_file', return_value=companion_source), \
+                patch.object(server.published_source, 'SourceStore', return_value=store):
             with patch.object(server, 'load_remote_policy', return_value=policy) as load:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(server.main(), 0)
+                    self.assertEqual(server.main([]), 0)
                 load.assert_called_once_with()
             server_factory.assert_called_once_with(('127.0.0.1', 9911), server.Handler)
             self.assertIs(server_factory.return_value.remote_origin_policy, policy)
+            self.assertIs(server_factory.return_value.companion_source, companion_source)
+            self.assertIs(server_factory.return_value.nexus_source, nexus_source)
+            self.assertIs(server_factory.return_value.source_store, store)
             server_factory.return_value.serve_forever.assert_called_once_with()
+        self.assertEqual(store.asked, ('workflowy-nexus-mcp-tools', False))
 
 
 class AccountUsageCacheTests(unittest.TestCase):

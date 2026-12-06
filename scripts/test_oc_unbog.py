@@ -1,6 +1,7 @@
 """oc_unbog: the operator's by-hand way to see and clear what blocks the guarded Claude host restart."""
 import oc_unbog as U
 from claude_headless.client import QUESTIONS, HostError
+from claude_headless.errors import UNKNOWN_METHOD
 
 
 class FakeClient:
@@ -11,7 +12,7 @@ class FakeClient:
 
     def call(self, method, **params):
         if method in QUESTIONS:
-            raise HostError('ValueError: unknown method')
+            raise HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
         self.calls.append((method, params))
         if method == 'list':
             return self.rows

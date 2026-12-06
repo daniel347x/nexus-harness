@@ -21,6 +21,7 @@ import uuid
 
 import oc_backend
 import oc_claude
+from published_source import stable_entry
 
 INTERVAL = 50 * 60
 MAX_AGE = 8 * 60 * 60
@@ -383,7 +384,7 @@ def install(*, root=None, socket_path=None, enabled=True, run=subprocess.run, un
     unit_dir = Path.home() / ".config/systemd/user" if unit_dir is None else Path(unit_dir)
     unit_dir.mkdir(parents=True, exist_ok=True)
     if enabled:
-        launcher = Path(__file__).resolve().with_name("oc.sh")
+        launcher = stable_entry("scripts/oc.sh", origin=__file__)
         service = (
             "[Unit]\nDescription=Keep explicitly retained Claude fork bases warm\n\n[Service]\nType=oneshot\n"
             f"ExecStart=/bin/bash {json.dumps(str(launcher))} base_warm --root {json.dumps(str(root))} tick\n"

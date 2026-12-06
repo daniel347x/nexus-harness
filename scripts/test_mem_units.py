@@ -1,5 +1,6 @@
 """Memory units use fake systemd; nexus-data writes use temporary Git repositories."""
 from argparse import Namespace
+import json
 from pathlib import Path
 import stat
 import subprocess
@@ -58,15 +59,26 @@ def systemd(tmp_path, monkeypatch):
 
 
 def test_render_units_quotes_the_account_and_checkout(systemd, tmp_path, monkeypatch):
-    scripts = tmp_path / 'checkout with space%$"'
+    checkout = tmp_path / 'checkout with space%$"'
+    scripts = checkout / "scripts"
     (scripts / "systemd").mkdir(parents=True)
     for name in units.UNITS:
         (scripts / "systemd" / name).write_bytes((units.HERE / "systemd" / name).read_bytes())
+    # A bound snapshot beside its manifest: _render_units resolves the canonical checkout the way a running
+    # snapshot does, not the scripts folder the module happens to live in.
+    commit = "c" * 40
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    (snap / "scripts").mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "d" * 40, "root": str(snap), "checkout": str(checkout)}), encoding="utf-8")
     monkeypatch.setattr(units, "HERE", scripts)
+    monkeypatch.setattr(units, "__file__", str(snap / "scripts" / "units.py"))
     rendered = units._render_units()
     for name in (units.UNITS[0], units.UNITS[2]):
         assert 'User=dev\nGroup=staff\nEnvironment="HOME=/home/with space%%"\n' in rendered[name]
-        assert 'checkout with space%%$$\\"/oc.sh"' in rendered[name]
+        assert 'checkout with space%%$$\\"/scripts/oc.sh"' in rendered[name]
+        assert str(snap) not in rendered[name]
         assert "@" not in rendered[name]
     assert ' mem ingest\nTimeoutStartSec=840\n' in rendered[units.UNITS[0]]
     assert ' mem claims run --no-wait\nTimeoutStartSec=600\n' in rendered[units.UNITS[2]]

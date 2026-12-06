@@ -497,7 +497,7 @@ def _preload():
 #   id=opc@reader.fork_parent,
 #   slice_labels=opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=Preloads host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that code snapshot rather than reimporting a newer checkout. The child closes inherited descriptors without unlocking the host; query count, failed-fork reporting and in-process no-Reader behavior stay with this owner.,
+#   comment=Preloads bound published-snapshot host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that fixed commit snapshot; descriptor cleanup and no-Reader fallback stay here.,
 # ]
 def fork_parent(*, host_lock_fd=None, mode=None, queries=None):
     """Fork the fork parent now, before ``Host(...)`` opens the store, adopts locks or starts any thread.

@@ -5662,13 +5662,13 @@
     //   id=opc-pane@historySession,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The viewer's 📦 History conversation object (openCodeSession's counterpart) from an archived row of either backend: backend history with its archived key and the row's own handles and one main scope, no target or Manager claim, so address reads /api/history/events and no live route, Inspect, Send, Refine target or context applies; recorded role and a known program stay as facts of their own (read eligibility and new captures), never as a Send claim; an OpenCode row keeps its ses_ id, title and tree role word for its outline and header.,
+    //   comment=Build the read-only History conversation for Claude OpenCode or Neon from its permanent archived key and stored handles; preserve the recorded role and program without a live target or Manager claim, and retain the actual backend label while reads stay on the existing History route.,
     // ]
     function historySession(row) {
-      // Its backend is its archived key's (an OpenCode program row names backend opencode only when it is a Manager).
+      // The archived key names the backend; the host-shaped transport lane also carries Neon.
       const oc=String(row.archived?.key || '').startsWith('opencode:'),node=oc?state.tree?.byId.get(row.id):null;
       const program=/^[A-Z0-9]{6}$/.test(row.program || '')?row.program:/^[A-Z0-9]{6}$/.test(row.lineage?.program || '')?row.lineage.program:null;
-      return {...row,backend:'history',storeRef:'history',key:row.archived.key,archivedBackend:oc?'opencode':'claude',id:oc?row.id:null,
+      return {...row,backend:'history',storeRef:'history',key:row.archived.key,archivedBackend:row.archived.key.split(':')[0],id:oc?row.id:null,
         title:oc?row.title || row.id:row.title,ocRole:oc?(node?.backend==='opencode'?nodeRole(node):row.ocRole || null):null,program,
         targetRef:null,manager:null,managerClaim:null};
     }

@@ -42,8 +42,8 @@ def expected_service_argv(verb, *args, capped):
 
 
 class InstallTests(unittest.TestCase):
-    def test_usage_tap_candidate_probe_overlays_the_same_installed_filename(self):
-        """T19 staging proof, stopping inertly at the existing ss check before any process can start."""
+    def test_usage_tap_candidate_probe_uses_directory_package_and_removes_legacy_companion_copy(self):
+        """T19 staging proof: removes legacy companion copies, keeps foreign plugins, points opencode.json at REPO/plugins."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             repo, installed, staged = root / 'repo', root / 'installed', root / 'probe'
@@ -53,18 +53,23 @@ class InstallTests(unittest.TestCase):
             (repo / 'plugins/openai-usage-tap.ts').write_bytes(candidate)
             (repo / 'config/opencode.json').write_text('{}')
             (installed / 'plugins/openai-usage-tap.ts').write_text('old body-hook implementation')
+            (installed / 'plugins/foreign-keep.ts').write_text('foreign plugin')
+
             def inspect(*args, **kwargs):
-                self.assertEqual((staged / 'config/opencode/plugins/openai-usage-tap.ts').read_bytes(), candidate)
-                self.assertEqual([p.name for p in (staged / 'config/opencode/plugins').iterdir()], ['openai-usage-tap.ts'])
+                staged_cfg = json.loads((staged / 'config/opencode/opencode.json').read_text(encoding='utf-8'))
+                self.assertIn(str((repo / 'plugins').resolve()), staged_cfg.get('plugins', []))
+                self.assertEqual([p.name for p in (staged / 'config/opencode/plugins').iterdir()], ['foreign-keep.ts'])
                 return Mock(stdout='inert-test-stops-before-process-start')
+
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', installed), \
                  patch.object(s.tempfile, 'mkdtemp', return_value=str(staged)), \
+                 patch.object(s, 'rendered_agent_bytes', return_value={}), \
                  patch.object(s, 'opencode_agent_files', return_value=[]), patch.object(s, 'claude_only_agent_files', return_value=[]), \
                  patch.object(s.subprocess, 'run', side_effect=inspect), patch.object(s.subprocess, 'Popen') as popen:
                 self.assertIn('port', s.probe_candidate_config())
                 popen.assert_not_called()
 
-    def test_installs_copy_only_keeps_the_previous_config_and_puts_agents_in_agents(self):
+    def test_installs_directory_package_deletes_legacy_plugins_keeps_foreign_and_writes_no_sidecar(self):
         with tempfile.TemporaryDirectory() as temp:
             repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
             user.mkdir()
@@ -73,22 +78,29 @@ class InstallTests(unittest.TestCase):
             (repo / 'config/opencode.json').write_text('{"new": true}')
             (repo / 'agents/AGENTS.md').write_text('prompt')
             (repo / 'agents/agent/a1.md').write_text('---\nmodel: p/m#high\n---\n')
-            (repo / 'plugins/p1.ts').write_text('export default {}')
+            (repo / 'plugins/index.ts').write_text('export default {}')
             (home / 'plugins').mkdir(parents=True)
             (home / 'opencode.json').write_text('{"old": true}')
             (home / 'plugins/kept.ts').write_text('installed by hand')
+            (home / 'plugins/openai-usage-tap.ts').write_text('legacy companion copy')
             (home / 'AGENTS.md').write_text('old global prompt')
-            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user):
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
+                 patch.object(build_manager_quick_agent, 'render', return_value='---\nmodel: p/q\n---\nquick'), \
+                 patch.object(build_manager_gpt_agent, 'render', return_value='---\nmodel: p/g\n---\ngpt'):
                 self.assertTrue(s.install_files())
                 self.assertFalse(s.install_files())                  # a second run changes nothing
-            self.assertEqual((home / 'opencode.json').read_text(), '{"new": true}')
+            installed_cfg = json.loads((home / 'opencode.json').read_text(encoding='utf-8'))
+            self.assertTrue(installed_cfg['new'])
+            self.assertEqual(installed_cfg['plugins'], [str((repo / 'plugins').resolve())])
             self.assertEqual((home / 'opencode.json.bak-prev-sync').read_text(), '{"old": true}')
             self.assertEqual((user / 'AGENTS.md').read_text(), 'prompt')       # the home folder, not the config
             self.assertFalse((home / 'AGENTS.md').exists())                     # the global copy is removed
             self.assertTrue((home / 'agents/a1.md').is_file())
             self.assertFalse((home / 'agent').exists())
-            self.assertEqual((home / 'plugins/kept.ts').read_text(), 'installed by hand')   # never deleted
-            self.assertTrue((home / 'plugins/p1.ts').is_file())
+            self.assertEqual((home / 'plugins/kept.ts').read_text(), 'installed by hand')   # foreign kept
+            self.assertFalse((home / 'plugins/openai-usage-tap.ts').exists())               # legacy companion removed
+            self.assertFalse((home / 'plugins/index.ts').exists())                          # never copied
+            self.assertFalse((home / 'companion-install.json').exists())                    # zero sidecar manifest
 
     def test_claude_code_only_agent_files_are_never_installed_and_an_installed_copy_is_removed(self):
         """D6: an agent file marked `backend: claude-code` exists only in Claude Code, so OpenCode can never bill the
@@ -105,7 +117,9 @@ class InstallTests(unittest.TestCase):
             (repo / 'agents/agent/n1.md').write_text('---\nmodel: anthropic/m#high\n---\nbackend: claude-code\n')
             (home / 'agents').mkdir(parents=True)
             (home / 'agents/c2.md').write_text('installed before it was marked')
-            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user):
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
+                 patch.object(build_manager_quick_agent, 'render', return_value='---\nmodel: p/q\n---\nquick'), \
+                 patch.object(build_manager_gpt_agent, 'render', return_value='---\nmodel: p/g\n---\ngpt'):
                 self.assertEqual(s.repo_agents(), ['a1', 'n1'])          # a body line is not front matter
                 self.assertEqual([p.name for p in s.claude_only_agent_files()], ['c1.md', 'c2.md'])
                 s.install_files()
@@ -188,7 +202,7 @@ class ForeignPluginTests(unittest.TestCase):
         self.stack.enter_context(patch.object(s, 'probe_candidate_config', side_effect=probe))
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))
         for builder in (build_manager_gpt_agent, build_manager_quick_agent):
-            self.stack.enter_context(patch.object(builder, 'build', return_value=False))
+            self.stack.enter_context(patch.object(builder, 'build', side_effect=AssertionError('never mutate tracked files')))
         with patch.object(sys, 'argv', ['opencode_server.py', '--check']):
             return s.main()
 
@@ -348,10 +362,13 @@ class LifecycleTests(unittest.TestCase):
             (self.repo / directory).mkdir(parents=True)
         self.config.mkdir()
         self.home.mkdir()
-        self.old_config = b'{"model":"p/old"}'
+        self.old_config = json.dumps(
+            {'model': 'p/old', 'plugins': [str((self.repo / 'plugins').resolve())]},
+            indent=2,
+        ).encode('utf-8') + b'\n'
         (self.config / 'opencode.json').write_bytes(self.old_config)
-        (self.repo / 'config/opencode.json').write_bytes(self.old_config)
-        (self.repo / 'plugins/test.ts').write_text('new plugin')
+        (self.repo / 'config/opencode.json').write_text('{"model":"p/old"}')
+        (self.repo / 'plugins/index.ts').write_text('export default {}')
         (self.repo / 'agents/agent/test.md').write_text('---\nmodel: p/m\n---\nnew agent')
         (self.repo / 'agents/AGENTS.md').write_text('new instructions')
         binary = temp / 'opencode'
@@ -359,10 +376,16 @@ class LifecycleTests(unittest.TestCase):
         for name, value in [('REPO', self.repo), ('CONFIG_HOME', self.config), ('HOME', self.home), ('BINARY', binary)]:
             self.stack.enter_context(patch.object(s, name, value))
         for builder in (build_manager_gpt_agent, build_manager_quick_agent):
-            self.stack.enter_context(patch.object(builder, 'build', return_value=False))
+            self.stack.enter_context(patch.object(builder, 'build', side_effect=AssertionError('never mutate tracked files')))
+        self.stack.enter_context(patch.object(build_manager_quick_agent, 'render', return_value='---\nmodel: p/q\n---\nquick'))
+        self.stack.enter_context(patch.object(build_manager_gpt_agent, 'render', return_value='---\nmodel: p/g\n---\ngpt'))
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))  # unit logic never takes the real lifecycle lock
         self.probe = self.stack.enter_context(patch.object(s, 'probe_candidate_config', return_value=None))
         self.reload = self.stack.enter_context(patch.object(s, 'oc_call', return_value=None, create=True))
+        self.verify_rpc = self.stack.enter_context(patch.object(s, 'verify_active_plugin_source', return_value={
+            'schema': 1, 'companion_source': None, 'plugin_dir': str((self.repo / 'plugins').resolve()),
+            'plugins': sorted(s.COMPANION_EXPECTED_PLUGIN_IDS), 'mcp_fetch_wrapper_source': None,
+        }))
         # Unit logic never sweeps the live service; which paths sweep is asserted below.
         self.strands = self.stack.enter_context(patch.object(s, 'sweep_strands'))
         # Activation must never enter any of these restart-only owners, even while sessions run.
@@ -378,45 +401,48 @@ class LifecycleTests(unittest.TestCase):
 
     def test_agent_and_plugin_activation_installs_after_probe_without_reload_or_session_check(self):
         def probe():
-            self.assertFalse((self.config / 'plugins/test.ts').exists())
             self.assertFalse((self.config / 'agents/test.md').exists())
             self.assertFalse((self.home / 'AGENTS.md').exists())
         self.probe.side_effect = probe
         self.assertEqual(self.invoke('--activate'), 0)
         self.probe.assert_called_once_with()
         self.reload.assert_not_called()
+        self.verify_rpc.assert_called_once()
         for owner in self.restart_only.values():
             owner.assert_not_called()
         self.run.assert_not_called()
-        self.assertEqual((self.config / 'plugins/test.ts').read_text(), 'new plugin')
+        self.assertFalse((self.config / 'plugins/index.ts').exists())
         self.assertIn('new agent', (self.config / 'agents/test.md').read_text())
         self.assertEqual((self.home / 'AGENTS.md').read_text(), 'new instructions')
 
-    def test_usage_tap_same_filename_activation_replaces_old_bytes_without_config_reload(self):
-        candidate = (Path(__file__).resolve().parents[1] / 'plugins/openai-usage-tap.ts').read_bytes()
-        (self.repo / 'plugins/openai-usage-tap.ts').write_bytes(candidate)
+    def test_legacy_usage_tap_copy_is_deleted_on_activation_while_foreign_plugin_stays(self):
         (self.config / 'plugins').mkdir()
         target = self.config / 'plugins/openai-usage-tap.ts'
         target.write_text('old response-owning tap')
+        foreign = self.config / 'plugins/foreign-keep.ts'
+        foreign.write_text('foreign')
         self.assertEqual(self.invoke('--activate'), 0)
-        self.assertEqual(target.read_bytes(), candidate)
+        self.assertFalse(target.exists())
+        self.assertEqual(foreign.read_text(), 'foreign')
         self.assertEqual((self.config / 'opencode.json').read_bytes(), self.old_config)
         self.reload.assert_not_called()
         self.run.assert_not_called()
+        self.verify_rpc.assert_called_once()
 
     def test_changed_config_reloads_exactly_once_after_probe_and_install(self):
-        candidate = b'{"model":"p/new"}'
-        (self.repo / 'config/opencode.json').write_bytes(candidate)
+        (self.repo / 'config/opencode.json').write_text('{"model":"p/new"}')
+        expected = s.rendered_opencode_config(self.repo / 'plugins')
         def probe():
             self.assertEqual((self.config / 'opencode.json').read_bytes(), self.old_config)
         def reload(method, path):
             self.probe.assert_called_once_with()
-            self.assertEqual((self.config / 'opencode.json').read_bytes(), candidate)
-            self.assertTrue((self.config / 'plugins/test.ts').is_file())
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), expected)
+            self.assertFalse((self.config / 'plugins/index.ts').exists())
         self.probe.side_effect, self.reload.side_effect = probe, reload
         self.assertEqual(self.invoke('--activate'), 0)
         self.reload.assert_called_once_with('POST', '/api/location/reload')
         self.strands.assert_called_once_with('config reload')
+        self.verify_rpc.assert_called_once()
         self.assertEqual((self.config / 'opencode.json.bak-prev-sync').read_bytes(), self.old_config)
 
     def test_unchanged_config_never_reloads_even_on_repeated_activation(self):
@@ -443,7 +469,7 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Files were installed, but config reload completion was not confirmed'):
             self.invoke('--activate')
         self.reload.assert_called_once_with('POST', '/api/location/reload')
-        self.assertEqual((self.config / 'opencode.json').read_text(), '{}')
+        self.assertEqual((self.config / 'opencode.json').read_bytes(), s.rendered_opencode_config(self.repo / 'plugins'))
 
     def test_check_still_probes_but_never_installs_or_reloads(self):
         self.assertEqual(self.invoke('--check'), 0)

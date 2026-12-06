@@ -458,6 +458,28 @@ def test_units_render_with_no_placeholder_left(env):
     assert "OnCalendar=*-*-* 00/6:20:00" in rendered["wsl-backup-6h.timer"]
     assert "backup run --tier 6h" in rendered["wsl-backup-6h.service"] and "TimeoutStartSec=5400" in rendered["wsl-backup-6h.service"]
     assert "Persistent=true" in rendered["wsl-backup-daily.timer"]
+    canonical = ob.stable_entry("scripts/oc.sh", origin=ob.__file__)
+    for name, text in rendered.items():
+        assert "/var/lib/opencode-companion/runtime" not in text
+        if name.endswith(".service"):
+            assert f'ExecStart=/bin/bash "{canonical}"' in text
+
+
+def test_render_units_from_a_snapshot_names_the_canonical_checkout(env, tmp_path, monkeypatch):
+    commit = "e" * 40
+    checkout = tmp_path / "canonical"
+    (checkout / "scripts").mkdir(parents=True)
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    snap.mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "f" * 40, "root": str(snap), "checkout": str(checkout)}), encoding="utf-8")
+    monkeypatch.setattr(ob, "__file__", str(snap / "scripts" / "oc_backup.py"))
+    rendered = ob.render_units(env.cfg)
+    for name, text in rendered.items():
+        assert str(snap) not in text and "/var/lib/opencode-companion/runtime" not in text
+        if name.endswith(".service"):
+            assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh"' in text
 
 
 def test_the_real_config_loads_and_names_both_roots():

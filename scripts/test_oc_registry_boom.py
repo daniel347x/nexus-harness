@@ -378,7 +378,7 @@ def test_tool_mode_sessions_index_lists_the_same_conductors_after_the_move():
     before = SRC.session_lines([], S._normal_registry({"sessions": all_rows}), usage_db=None)
     after = SRC.session_lines([], S._normal_registry(interface), usage_db=None)
     assert after["lines"] == before["lines"]
-    numbered = [line for line in after["lines"] if " · Conductor (from title) · " in line]
+    numbered = [line for line in after["lines"] if " · Conductor · " in line]
     assert len(numbered) == COUNT
     for number in (1, COUNT):
         line = next(line for line in numbered if line.startswith(f"- ses_{number} ·"))

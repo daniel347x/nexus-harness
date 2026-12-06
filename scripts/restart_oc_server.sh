@@ -16,4 +16,20 @@
 #   --help   the full usage. At most one flag; an unknown or second one is refused before anything runs.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$HERE/../.published-source.json" ]; then
+  _roc_skip=0
+  _roc_refresh=1
+  for _roc_a in "$@"; do
+    case "$_roc_a" in
+      --check|-h|--help) _roc_skip=1; break ;;
+      --check-managers) _roc_refresh=0 ;;
+    esac
+  done
+  if [ "$_roc_skip" -eq 0 ]; then
+    if [ "$_roc_refresh" -eq 1 ]; then
+      exec /bin/bash "$HERE/source_entry.sh" --refresh scripts/restart_oc_server.sh -- "$@"
+    fi
+    exec /bin/bash "$HERE/source_entry.sh" scripts/restart_oc_server.sh -- "$@"
+  fi
+fi
 exec python3 "$HERE/opencode_server.py" "$@"

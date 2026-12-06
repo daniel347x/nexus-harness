@@ -5,18 +5,18 @@
 // machine the comparison is skipped (said so), and the pane copy is still checked on its own.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 
 const pickersSource=fs.readFileSync(path.join(__dirname,'../static/view-pickers.js'),'utf8');
 const ours=(()=>{const ctx={globalThis:null,document:null};ctx.globalThis=ctx;vm.createContext(ctx);vm.runInContext(pickersSource,ctx);return ctx.opcViewPickers;})();
 
 // The checkout: the pane's own test renderer convention (tests/run_browser_checks.py nexus_md_root) — NEXUS_MD_CHECKOUT,
-// else the pane's startup setting (pane-glimpse.json), else NEXUS main beside the main checkout. This repository is often a
+// else NEXUS main beside the main checkout. The pane has no startup setting for a NEXUS checkout any more: its renderer
+// assets are served from the pinned published NEXUS snapshot under /src/nexus/<commit>/. This repository is often a
 // linked worktree (__repos/oc-worktrees/<name>), where NEXUS main is one directory higher than the worktree's parent.
 function nexusCheckout(){
   if(process.env.NEXUS_MD_CHECKOUT)return process.env.NEXUS_MD_CHECKOUT;
   if(process.env.NEXUS_CHECKOUT)return process.env.NEXUS_CHECKOUT; // retained older test-only alias
-  try{const c=JSON.parse(fs.readFileSync(path.join(os.homedir(),'.config/opencode-companion/pane-glimpse.json'),'utf8'));if(c.nexus_checkout)return c.nexus_checkout;}catch(_){/* default */}
   const beside=path.resolve(__dirname,'../../../workflowy-nexus-mcp-tools'),besideWorktree=path.resolve(__dirname,'../../../../workflowy-nexus-mcp-tools');
   return fs.existsSync(path.join(beside,'workflowy-glimpse-cache','glimpse-cache-client.js'))?beside:
     fs.existsSync(path.join(besideWorktree,'workflowy-glimpse-cache','glimpse-cache-client.js'))?besideWorktree:beside;

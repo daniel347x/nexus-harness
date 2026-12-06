@@ -13,9 +13,13 @@
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_manager_interim.sh [claude args…]
 #   e.g. … --model claude-opus-5-5     · … --resume ‹uuid›     · … --continue
 set -euo pipefail
+_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$_HERE/../.published-source.json" ]; then
+  exec /bin/bash "$_HERE/source_entry.sh" scripts/claude_manager_interim.sh -- "$@"
+fi
 
 CLAUDE=/home/daniel347x/.local/bin/claude          # the Linux install, never a Windows shim on PATH
-COMPANION=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
+COMPANION="$(cd -- "$_HERE/.." && pwd)"
 SESSIONS=/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions
 TOKEN_FILE=/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token
 GATEWAY=$(ip route show default | awk '{print $3; exit}')

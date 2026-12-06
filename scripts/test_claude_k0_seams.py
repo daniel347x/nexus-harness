@@ -179,6 +179,7 @@ def test_launch_calls_check_launch_once_inside_the_launch_lock(tmp_path, monkeyp
 
 def fake_host(records):
     """A v1 call adapter over records: the host's own list_view, state and the small reads."""
+    from claude_headless.errors import EXECUTION_NOT_FOUND, UNKNOWN_METHOD
     by_id = {r['execution_id']: r for r in records}
 
     def call(method, **params):
@@ -186,14 +187,14 @@ def fake_host(records):
             return list_view(records, params, now=time.time())
         if method == 'state':
             if params['execution_id'] not in by_id:
-                raise client.HostError('ValueError: unknown exact execution ID')
+                raise client.HostError('ValueError: unknown exact execution ID', code=EXECUTION_NOT_FOUND)
             return {**by_id[params['execution_id']], 'last_synthetic_result': None}
         if method == 'recoveries':
             return [{'recovery_id': 'r1', 'status': 'scheduled'}]
         if method == 'receipt':
             return {'mid': params['message_uuid'], 'status': 'accepted'}
         if method in client.QUESTIONS:
-            raise client.HostError('ValueError: unknown method')  # an old host's exact refusal (ruling 56)
+            raise client.HostError('ValueError: unknown method', code=UNKNOWN_METHOD)  # an old host's exact refusal (ruling 56)
         raise AssertionError(method)
     return call
 
@@ -258,9 +259,11 @@ def test_client_question_helpers_answer_the_old_way():
     (client.ask_seat_facts, ('',), {}),
 ])
 def test_client_question_helpers_refuse_what_the_question_refuses(ask, args, kwargs):
+    from claude_headless.errors import UNKNOWN_METHOD
+
     def old_host(method, **params):  # an old host refuses the question verb itself (ruling 56); no v1 read happens
         if method in client.QUESTIONS:
-            raise client.HostError('ValueError: unknown method')
+            raise client.HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
         pytest.fail('a refusal reads nothing')
     with pytest.raises(QuestionRefused):
         ask(old_host, *args, **kwargs)

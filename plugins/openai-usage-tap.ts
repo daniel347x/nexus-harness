@@ -425,4 +425,10 @@ const OpenAIUsageTapPlugin = {
   },
 }
 
+export function getObserverSource(): { generation: string; plugin_hash: string } | null {
+  const native = globalState[OBSERVER]
+  if (!native || typeof native.generation !== "string" || typeof native.pluginHash !== "string") return null
+  return { generation: native.generation, plugin_hash: native.pluginHash }
+}
+
 export default OpenAIUsageTapPlugin

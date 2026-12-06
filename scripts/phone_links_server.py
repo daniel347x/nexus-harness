@@ -10,10 +10,12 @@ address(ident) is the one place a report's address is composed: the origin of co
 copy in ~/.config/opencode-companion/ when there is one) and this server's port.
 
 Run by the user unit oc-phone-links (`python3 -I`, which leaves this file's folder off the import path: the script
-puts scripts/ first itself).
+puts scripts/ first itself). That unit's tracked template is scripts/systemd/oc-phone-links.service, launched through
+scripts/source_entry.sh; `--install-unit` writes it for this user.
 """
 from __future__ import annotations
 
+import argparse
 import functools
 import http.server
 import json
@@ -28,12 +30,15 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import oc_export  # noqa: E402 — after the path line above (the unit runs python -I)
+from published_source import identity_from_file, stable_entry  # noqa: E402
 
 ROOT = "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/phone-links"
 PORT = 8505
 REMOTE_CONFIG = HERE.parent / "config" / "pane-remote.json"
 LIVE_REMOTE_CONFIG = Path.home() / ".config" / "opencode-companion" / "pane-remote.json"
 REPORT_PATH = re.compile(r"^/r/([^/]+)(/.*)?$")
+UNIT = "oc-phone-links.service"
+TEMPLATE = HERE / "systemd" / UNIT
 
 
 def address(ident: str) -> str:
@@ -126,13 +131,52 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 #   id=phone-links@serve,
 #   slice_labels=opc-export,opc-html-report,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs the resident phone-links server on 127.0.0.1:8505 with checkout modules imported at process start, including oc_export. Report folders are resolved per request and contained in nexus-data; legacy files retain their old root. A later checkout merge does not reload those Python imports.,
+#   comment=Runs the resident phone-links server on 127.0.0.1:8505 from its startup-bound published snapshot launched via source_entry.sh, logging startup source while resolving nexus-data report folders per request.,
 # ]
 def serve(root: str = ROOT, port: int = PORT) -> None:
-    """Serve until killed: the old files from `root`, the reports from nexus-data."""
+    """Serve until killed: the old files from `root`, the reports from nexus-data, the startup source said once."""
+    source = identity_from_file(__file__)
+    print("phone-links: " + (f"bound {str(source.get('commit') or '')[:8]} · {source.get('repository')} "
+                             f"{source.get('branch')}" if source else
+                             "a checkout, not a published snapshot (no bound commit to log)"), flush=True)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Handler, directory=root))
     server.serve_forever()
 
 
-if __name__ == "__main__":
+def render_unit(origin: str | Path = __file__) -> str:
+    """The tracked user unit with its one placeholder filled: the canonical checkout, so every service start re-enters
+    source_entry.sh and binds published origin/main rather than this file's folder in a snapshot."""
+    return TEMPLATE.read_text(encoding="utf-8").replace("@REPO@", str(stable_entry("", origin=origin)))
+
+
+def install_unit(unit_dir: Path | None = None, origin: str | Path = __file__) -> Path:
+    """Write ~/.config/systemd/user/oc-phone-links.service from the tracked template, changed only when its bytes
+    changed; reloading and restarting the unit stay the operator's next step, never this install's."""
+    target = (Path(unit_dir) if unit_dir is not None else Path.home() / ".config" / "systemd" / "user") / UNIT
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = render_unit(origin)
+    current = target.read_text(encoding="utf-8") if target.is_file() else None
+    if current != text:
+        target.write_text(text, encoding="utf-8")
+        print(f"installed {target}")
+    else:
+        print(f"unchanged {target}")
+    print("Next: systemctl --user daemon-reload && systemctl --user restart oc-phone-links "
+          "(then /proc/‹MainPID›/cmdline names the bound snapshot's phone_links_server.py)")
+    return target
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Serve the phone links, or install the user unit that does.")
+    parser.add_argument("--install-unit", action="store_true",
+                        help="write ~/.config/systemd/user/oc-phone-links.service (reload and restart are yours)")
+    args = parser.parse_args(argv)
+    if args.install_unit:
+        install_unit()
+        return 0
     serve()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

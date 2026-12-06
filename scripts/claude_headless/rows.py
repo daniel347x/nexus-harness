@@ -706,7 +706,7 @@ def project_through(store, sid, projector, frames=None, *, limit=None, stop=None
 #   id=opc@RowProjector,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Interpret native events into scoped rows shared by inline projection, file projection and App replay. Stream deltas create raw witnesses for live text, thinking and tool input; witnessed final blocks replace active partial lists without collecting old row_parts.,
+#   comment=Interpret native events into scoped rows shared by inline projection, file projection and App replay. Active stream_event lifecycle authorizes multi-block final assistant joins (rebuilding without stream_event splits single-block final frames into separate rows, changing seq, ordinal, origin, row_keys and anchors); stream deltas create raw witnesses and final blocks replace active partial lists without collecting old row_parts.,
 # ]
 class RowProjector:
     def __init__(self, backend):

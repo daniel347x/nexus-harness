@@ -40,7 +40,7 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list,roots=viewRootsFake(),viewEmbed=null,boom=null}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,nexusCommit,list,roots=viewRootsFake(),viewEmbed=null,boom=null}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;el('g-roots-panel').hidden=true;
   const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[]},pending=[];
@@ -64,7 +64,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/files/list'){const body=JSON.parse(options.body);log.list.push(body);if(!list)throw new Error('unexpected listing');const r=await list(body);return respond(r.status,r.body);}
     // Recent roots: the in-memory stand-in for view_roots.py (or a reply the test gives, e.g. a pane server from before it).
     if(url==='/api/view/roots'){const body=options.body?JSON.parse(options.body):null;const r=typeof roots==='function'?await roots(options.method||'GET',body):roots.handle(options.method||'GET',body);return respond(r.status,r.body);}
-    if(String(url).startsWith('/nexus-md/'))return respond(404,{schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render.js in checkout /x; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane'});
+    if(String(url).startsWith('/src/nexus/'))return respond(404,{schemaVersion:1,status:'request',error:'NEXUS commit '+(String(url).split('/')[3]||'?')+' is not materialized'});
     throw new Error('unexpected request '+url);
   };
   const GlimpseMd=Object.freeze({
@@ -78,7 +78,8 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
       rows.forEach((row,i)=>{if(opts.sortBy!=='none'&&i%3===0){const sep=new El(null);sep.daysep=true;container.children.push(sep);}
         const el=new El(null);el.rowIndex=i;el.click=()=>{opts.onClick(i,{type:'click'});container.focus();};row._rowEl=el;container.children.push(el);});}}:{})});
   const document={getElementById:el,createElement:tag=>new El(null,tag),createDocumentFragment:()=>Object.assign(new El(null),{fragment:true}),
-    body:new El('body'),execCommand:()=>false,documentElement:{clientHeight:800,dataset:viewEmbed?{viewEmbed}:{}}};
+    body:new El('body'),execCommand:()=>false,documentElement:{clientHeight:800,dataset:viewEmbed?{viewEmbed}:{}},
+    querySelector:sel=>sel==='meta[name="opc-nexus-commit"]'&&nexusCommit?{content:nexusCommit}:null};
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
@@ -261,12 +262,16 @@ test('a catalog failure is a line, not a blocker; a pasted node still renders',a
   assert.equal(partial.rows('dock').length,1);
 });
 
-test('a missing shared renderer is named with the setting and the pane\'s diagnostic; nothing substitutes for it',async()=>{
-  const p=page({shared:false,assetFailures:['/nexus-md/glimpse-md-render.js']});await flush();await flush();
+test('a missing shared renderer is named at its commit URL with the pane\'s diagnostic; nothing substitutes for it',async()=>{
+  const commit='7'.repeat(40),failedUrl='/src/nexus/'+commit+'/glimpse-md-render.js';
+  const p=page({shared:false,nexusCommit:commit,assetFailures:[failedUrl]});await flush();await flush();
   assert.equal(p.el('g-assets').hidden,false);
-  assert.match(p.el('g-assets').textContent,/did not all load: \/nexus-md\/glimpse-md-render\.js\./);
-  assert.match(p.el('g-assets').textContent,/pane-glimpse\.json/);
-  assert.match(p.el('g-assets').textContent,/Missing NEXUS asset glimpse-md-render\.js in checkout \/x/);
+  const text=p.el('g-assets').textContent;
+  assert.ok(text.includes('did not all load: '+failedUrl+'.'),text);
+  assert.doesNotMatch(text,/pane-glimpse\.json|nexus_checkout/,'the deleted startup setting is never named');
+  assert.match(text,/restart the pane/);
+  assert.ok(p.log.fetches.some(([url,method])=>url===failedUrl&&method==='GET'),'the failed URL is asked why');
+  assert.ok(text.includes(failedUrl+': NEXUS commit '+commit+' is not materialized'),text);
   p.el('g-handle').value='3f3754e2';p.el('g-handle-form').fire('submit');await flush();
   assert.match(p.el('g-doc').textContent,/^Cannot paint: the shared renderer did not load/);
   assert.equal(p.log.marked,0);

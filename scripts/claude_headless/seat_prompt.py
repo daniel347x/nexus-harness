@@ -36,18 +36,31 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 from pathlib import Path
 
 from .context import RUNTIME
 from .quick_agent import SOURCE as QUICK_SOURCE
 
+
+def _stable_entry(relative_path: str) -> str:
+    try:
+        import published_source
+    except ModuleNotFoundError:
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import published_source
+    return str(published_source.stable_entry(relative_path, origin=__file__))
+
+
 REPO = Path(__file__).resolve().parents[2]
 AGENT_DIR = REPO / 'agents' / 'agent'
 CAST_SOURCE = REPO / 'agents' / 'AGENTS.md'
-OC_SCRIPTS = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts'
-OC_SEAT = f'{OC_SCRIPTS}/oc_seat.sh'
-"""The command a seat runs for helpers and waits (the doctrine's own path: the merged main checkout)."""
-OC_SELF_RESUME = f'{OC_SCRIPTS}/oc_self_resume.sh'
+OC_SCRIPTS = _stable_entry('scripts')
+OC_SEAT = _stable_entry('scripts/oc_seat.sh')
+"""The command a seat runs for helpers and waits (the doctrine's own path: the canonical stable entry)."""
+OC_SELF_RESUME = _stable_entry('scripts/oc_self_resume.sh')
 CONDUCTOR_AGENT = 'conductor'
 
 _FRONTMATTER = re.compile(r'\A---\r?\n.*?\r?\n---\r?\n', re.DOTALL)
@@ -671,7 +684,7 @@ def drift_label(composed: dict) -> str | None:
 #   id=seat-prompt@compose_quick_worker_prompt,
 #   slice_labels=opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=Reads the repository agent body and sibling quick-worker/AGENTS.md for a fresh Claude quick worker or helper, then composes the native runtime and context binding. Records source hashes; doctrine drift warns and skips that override. Existing native launch snapshots are not rewritten.,
+#   comment=Composes fresh Claude quick-worker prompts from the bound snapshot's agent body, live quick-worker/AGENTS.md (hash recorded) and canonical stable_entry launcher paths; never rewrites existing native launch snapshots.,
 # ]
 def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for one quick worker or helper.

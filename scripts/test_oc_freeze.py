@@ -247,15 +247,21 @@ def test_release_json_main_redirects_client_noise_and_reports_connection_failure
 
 
 def test_oc_sh_routes_the_six_names_to_oc_freeze(tmp_path):
+    from test_published_source_fixture import write_bound_snapshot_manifest
+
     here = Path(F.__file__).resolve().parent
-    (tmp_path / "oc.sh").write_text((here / "oc.sh").read_text(encoding="utf-8"), encoding="utf-8")
-    (tmp_path / "_oc_wsl_env.sh").write_text("PY=python3\n", encoding="utf-8")
-    (tmp_path / "oc_freeze.py").write_text("import sys, json\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    snap = tmp_path / "snap"
+    scripts = snap / "scripts"
+    scripts.mkdir(parents=True)
+    write_bound_snapshot_manifest(snap)
+    (scripts / "oc.sh").write_text((here / "oc.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    (scripts / "_oc_wsl_env.sh").write_text("PY=python3\n", encoding="utf-8")
+    (scripts / "oc_freeze.py").write_text("import sys, json\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
     for name in ("freeze", "unfreeze", "frozen", "pin", "unpin", "release"):
-        done = subprocess.run(["bash", str(tmp_path / "oc.sh"), name, "[ap:X]", "--reason", "r"],
+        done = subprocess.run(["bash", str(scripts / "oc.sh"), name, "[ap:X]", "--reason", "r"],
                               capture_output=True, text=True, timeout=30, env={**os.environ, "OC_PY": "python3"})
         assert json.loads(done.stdout) == [name, "[ap:X]", "--reason", "r"], done.stderr
-    listing = subprocess.run(["bash", str(tmp_path / "oc.sh")], capture_output=True, text=True, timeout=30)
+    listing = subprocess.run(["bash", str(scripts / "oc.sh")], capture_output=True, text=True, timeout=30)
     assert "freeze also answers as: unfreeze, frozen, pin, unpin, release" in listing.stdout
 
 

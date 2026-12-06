@@ -134,7 +134,8 @@ def test_finite_setup_overrun_cannot_begin_another_observer_send(clock, seam):
         async def send(family, args):
             client.sent.append(args)
             clock.now += 10
-            return I.error_result({"code": "forbidden_parameter", "message": "_nexus refused"})
+            return I.error_result({"code": "forbidden_parameter", "message": "_nexus refused",
+                                   "extra": {"parameters": ["_nexus"]}})
         client._send_tool = send
     with bounded(clock, 2), pytest.raises(I.ObservationBudgetExpired):
         asyncio.run(I.call_with_recovery(client, "node", "read"))
@@ -212,7 +213,8 @@ def test_session_rejection_and_later_refusal_keep_nonread_uncertainty_sticky(clo
 def test_stale_recovery_never_becomes_unkeyed_on_incapable_or_refusing_peer(clock, ending):
     client = Client([ConnectionResetError('accepted write answer lost'),
                      rpc_exception(-32600, 'Session not found'),
-                     I.error_result({'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"})])
+                     I.error_result({'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'",
+                                     'extra': {'parameters': ['_nexus']}})])
 
     async def reopen(generation=None):
         client.reopens += 1

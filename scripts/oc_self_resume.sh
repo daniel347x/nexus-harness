@@ -14,7 +14,10 @@
 # a successor can already exist after creation, ignition or binding (including an unfinished predecessor archival), so
 # reconcile it through oc_launch's existing recovery path before printing the paste line for the human ([ap:Q7LJJB]).
 set -euo pipefail
-HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
+  exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_self_resume.sh -- "$@"
+fi
 [ $# -ge 1 ] || { echo "usage: oc_self_resume.sh \"[ap:PROG]\" [--dry-run] [oc_launch flags]" >&2; exit 2; }
 
 # --- interpreter with fastmcp
@@ -50,5 +53,14 @@ if [ -z "${WORKFLOWY_BROKER_TOKEN:-}" ] && [ -z "${WORKFLOWY_BROKER_TOKEN_FILE:-
   export WORKFLOWY_BROKER_TOKEN_FILE="$TOK"
 fi
 
-cd "$HERE/.."
-exec "$PY" -X utf8 scripts/oc_launch.py "$1" --self-resume "${@:2}"
+if [ -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
+  _OC_CHECKOUT="$("$PY" - "$_BOUND_SCRIPTS/../.published-source.json" <<'EOF'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["checkout"])
+EOF
+)"
+  cd "$_OC_CHECKOUT"
+else
+  cd "$_BOUND_SCRIPTS/.."
+fi
+exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_launch.py" "$1" --self-resume "${@:2}"

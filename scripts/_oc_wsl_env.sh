@@ -39,4 +39,13 @@ if [ -z "${WORKFLOWY_BROKER_TOKEN:-}" ] && [ -z "${WORKFLOWY_BROKER_TOKEN_FILE:-
   export WORKFLOWY_BROKER_TOKEN_FILE="$TOK"
 fi
 
-cd "$_HERE/.."
+if [ -f "$_HERE/../.published-source.json" ]; then
+  _OC_CHECKOUT="$("$PY" - "$_HERE/../.published-source.json" <<'EOF'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["checkout"])
+EOF
+)"
+  cd "$_OC_CHECKOUT"
+else
+  cd "$_HERE/.."
+fi

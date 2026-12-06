@@ -57,6 +57,8 @@ from zoneinfo import ZoneInfo
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from published_source import stable_entry  # noqa: E402 — after the path line above
+
 REPO = Path(__file__).resolve().parent.parent
 STATE = Path(os.environ.get("OC_STRANDS_STATE") or Path.home() / ".local/state/opencode-companion/strands")
 UNIT_DIR = Path.home() / ".config/systemd/user"
@@ -427,7 +429,8 @@ def install() -> int:
     (UNIT_DIR / f"{UNIT}.service").write_text(
         "[Unit]\nDescription=Wake OpenCode sessions whose background shells a restart or reload ended "
         "(opencode-companion)\n\n"
-        f"[Service]\nType=oneshot\nExecStart=/bin/bash {REPO / 'scripts/oc.sh'} strands --wake --quiet\n"
+        f"[Service]\nType=oneshot\nExecStart=/bin/bash {stable_entry('scripts/oc.sh', origin=__file__)} strands "
+        "--wake --quiet\n"
         "TimeoutStartSec=300\n", encoding="utf-8")
     (UNIT_DIR / f"{UNIT}.timer").write_text(
         "[Unit]\nDescription=OpenCode strand sweep every 2 minutes\n\n"

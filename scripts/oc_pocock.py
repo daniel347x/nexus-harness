@@ -41,12 +41,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from published_source import stable_entry  # noqa: E402 — after the path line above
 from claude_headless.seat_prompt import apply_overrides  # noqa: E402  the agent files' exact-anchor matcher
 
 REPO = Path(__file__).resolve().parents[1]
 UPSTREAM = Path('/mnt/e/__daniel347x/__Dan_Root/__repos/mattpocock-skills')
 UPSTREAM_URL = 'https://github.com/mattpocock/skills'
 OUT = REPO / 'agents' / 'pocock'
+CANONICAL = object()   # adopt's "aim at the canonical development checkout" default (None still means "commit nothing")
 MANIFEST = 'manifest.json'
 LICENSE = 'LICENSE'
 OUR_TEXTS = ('[ap:JMH50D]', '[ap:GHP6FU]')
@@ -517,13 +519,17 @@ def message_lines(look: dict | None) -> list[str]:
 #   id=oc-pocock@adopt,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Fetches and fast-forwards the separate upstream skills clone, rebuilds adopted files and commits them in companion. Publishes origin main only when that checkout is on main and push is enabled. It does not integrate companion branches or update another checkout.,
+#   comment=Executes from the bound published snapshot while targeting the canonical development checkout via stable_entry for agents/pocock writes, commits and origin main pushes; never modifies a runtime snapshot.,
 # ]
-def adopt(upstream: Path = UPSTREAM, out: Path = OUT, files: dict = FILES, commit_repo: Path | None = REPO,
-          push: bool = True) -> tuple[int, list[str]]:
+def adopt(upstream: Path = UPSTREAM, out: Path | None = None, files: dict = FILES,
+          commit_repo: Path | None | object = CANONICAL, push: bool = True) -> tuple[int, list[str]]:
     """(exit code, report lines). Fetch; on a miss adopt nothing (exit 1); with nothing we copy changed, adopt nothing
     (exit 0); otherwise move the clone forward, rebuild agents/pocock/ and commit it (and FILES, when edited for the
-    repair) as one commit, then push."""
+    repair) as one commit, then push. The defaults aim at the canonical development checkout (stable_entry), never at
+    the runtime snapshot this runs from; commit_repo=None still means "build the files, commit nothing"."""
+    out = stable_entry('agents/pocock', origin=__file__) if out is None else Path(out)
+    commit_repo = (stable_entry('', origin=__file__) if commit_repo is CANONICAL
+                   else None if commit_repo is None else Path(commit_repo))
     newest, why = fetch(upstream)
     if newest is None:
         return 4, [f'not adopted: {why}']

@@ -142,17 +142,17 @@ def world(monkeypatch, tmp_path):
 
 
 def populated(world):
-    # Conductors carry their launch stamp's program, as every live one does (Meta's members read it: M3)
-    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]"),
-                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 60 * HOUR, program="[ap:AAAAAA]"),
+    # Conductors carry their launch stamp's program and conductor_n, as every live one does (Meta's members read it: M3/L5)
+    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor"),
+                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 60 * HOUR, program="[ap:AAAAAA]", conductor_n=2, kind="conductor"),
                       session("ses_worker", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR, parent="ses_current", program="[ap:AAAAAA]"),
-                      session("ses_beta", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 2 * HOUR, program="[ap:BBBBBB]"),
+                      session("ses_beta", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 2 * HOUR, program="[ap:BBBBBB]", conductor_n=7, kind="conductor"),
                       session("ses_job", "Manager-Session-300 ▸ ⚡ quick fork worker · Job", NOW - HOUR - 1000, quick=True, kind="seat", manager_session="300"),
                       session("ses_fork", "Manager-Session-300 ▸ ⚡ quick fork worker · Fork", NOW - 3 * HOUR, quick=True, kind="seat", manager_session="300"),
                       session("ses_fork_helper", "Fork helper", NOW - 4 * HOUR, parent="ses_fork", kind="helper"),
                       session("ses_stray", "Unclassified fixture session", NOW - 4 * HOUR)]
     world.sessions += [session(f"ses_finished{i}", f"[ap:F{i:05d}]-001 · PROGRAM · Finished {i}", NOW - (i + 1) * HOUR,
-                               program=f"[ap:F{i:05d}]") for i in range(12)]
+                               program=f"[ap:F{i:05d}]", conductor_n=1, kind="conductor") for i in range(12)]
     world.cards = {"AAAAAA": card("halted", ["Dan: choose Alpha"], "Alpha"),
                    "BBBBBB": card("halted", ["Dan: choose Beta"], "Beta")}
     world.cards.update({f"F{i:05d}": card("done", title=f"Finished {i}") for i in range(12)})
@@ -216,8 +216,8 @@ def test_program_detail_and_text_are_read_free_projections_of_one_snapshot(world
 
 def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
     """An exact old-owner fixture covers text body order, card stamps, messages, tool and command hints."""
-    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 5 * HOUR),
-                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR)]
+    world.sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 5 * HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor"),
+                      session("ses_current", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=2, kind="conductor")]
     world.cards = {"AAAAAA": card("halted", ["Dan: choose"], "Alpha")}
     created = world.sessions[1]["time"]["created"]
     world.histories = {"ses_old": [assistant(created - 1000, "The handoff.")],
@@ -304,7 +304,7 @@ def test_backend_status_failure_preserves_observed_claude_busy(world):
 
 def test_missing_status_is_not_reported_as_idle(world, capsys):
     """Behavioral old-byte cut through production text routing, not a missing-API or parse failure."""
-    world.sessions = [session("ses_halted", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)]
+    world.sessions = [session("ses_halted", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor")]
     world.cards = {"AAAAAA": card("halted")}
     world.status_ok = False
     code = asyncio.run(N.run_now(args(json=False, summary=False)))
@@ -346,7 +346,7 @@ def test_no_usable_observation_is_error_not_successful_empty_list(world, monkeyp
 
 
 def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
-    world.sessions = [session("ses_fixture", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)]
+    world.sessions = [session("ses_fixture", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor")]
     world.cards = {"AAAAAA": card()}
     world.status_ok = False
     wire = N.snapshot_wire(build())
@@ -358,7 +358,7 @@ def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
 def test_idle_opencode_own_shell_is_bg_wait_in_compact_json_and_verbose_not_stuck(world, monkeypatch, hours_old):
     """Even a Conductor older than the window joins from its own shell, without rereading it for any projection."""
     import oc_client
-    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - hours_old * HOUR)]
+    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - hours_old * HOUR, program="[ap:AAAAAA]", conductor_n=189, kind="conductor")]
     world.cards = {"AAAAAA": card("running")}
     reads = []
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: reads.append("shells") or {"ses_wait": [{"id": "sh_wait"}]})
@@ -374,10 +374,10 @@ def test_idle_opencode_own_shell_is_bg_wait_in_compact_json_and_verbose_not_stuc
 
 
 def test_opencode_own_shell_never_overwrites_busy_or_changes_claude_background_wait(world):
-    world.sessions = [session("ses_busy", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR)]
+    world.sessions = [session("ses_busy", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor")]
     world.status = {"ses_busy": "busy"}
     world.shells = {"ses_busy": [{"id": "sh_busy"}]}
-    world.claude = [session("cc-wait", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR)]
+    world.claude = [session("cc-wait", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - HOUR, program="[ap:BBBBBB]", conductor_n=1, kind="conductor")]
     world.claude_status = {"cc-wait": "bg-wait"}
     world.cards = {"AAAAAA": card(), "BBBBBB": card()}
     wire = N.snapshot_wire(build())
@@ -388,7 +388,7 @@ def test_opencode_own_shell_never_overwrites_busy_or_changes_claude_background_w
 
 def test_unreadable_shell_registry_is_unknown_coverage_not_idle_live_or_stuck(world, monkeypatch):
     import oc_client
-    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - HOUR)]
+    world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=189, kind="conductor")]
     world.cards = {"AAAAAA": card("running")}
 
     def unavailable():
@@ -796,7 +796,7 @@ def test_help_advertises_the_summary_default(capsys):
     assert S.DEFAULT_MODEL in output.out and not output.err
     assert "--hint-file PATH" in output.out and "UTF-8" in output.out and "stdin" in output.out
     words = " ".join(output.out.split()).replace("quick- ", "quick-").replace("claude- ", "claude-")  # argparse wraps at -
-    assert "--research-agent" in output.out and "quick-grok47sub-high" in words and "quick-grok47sub-xhigh" in words
+    assert "--research-agent" in output.out and "boom_gatherers" in words and "quick-grok47sub-xhigh" in words
     assert not re.search(r"--research(?!-agent)", output.out)  # [ap:GMOCN3] §12: --research is gone
     assert "--tools [SIZE]" in output.out and "small (60K), medium (150K), large (250K, the default)" in words
     for flag in ("--answer-agent AGENT", "--helper-agent AGENT", "--combiner-model MODEL[:EFFORT]",
@@ -1579,10 +1579,10 @@ def test_kinds_are_the_cards_else_metas_never_a_title_stamp_or_root_heading_with
     nothing; a job's kind (forklift, quick worker) is its own."""
     world.roots = {"CACHED": {"kind": "full"}, "POLICY": {"kind": "quick"}}
     world.cards = {"POLICY": card(title="Promoted program")}
-    world.sessions = [session("ses_stamp", "[ap:STAMPS]-001 · Renamed", NOW - HOUR, quick_program=True),
-                      session("ses_title", "[ap:LEGACY]-001 · ⚡ Old quick program", NOW - HOUR),
-                      session("ses_cache", "[ap:CACHED]-001 · ⚡ Promoted", NOW - HOUR, quick_program=True),
-                      session("ses_policy", "[ap:POLICY]-002 · ⚡ Old name", NOW - HOUR, quick_program=True)]
+    world.sessions = [session("ses_stamp", "[ap:STAMPS]-001 · Renamed", NOW - HOUR, program="[ap:STAMPS]", conductor_n=1, kind="conductor", quick_program=True),
+                      session("ses_title", "[ap:LEGACY]-001 · ⚡ Old quick program", NOW - HOUR, program="[ap:LEGACY]", conductor_n=1, kind="conductor"),
+                      session("ses_cache", "[ap:CACHED]-001 · ⚡ Promoted", NOW - HOUR, program="[ap:CACHED]", conductor_n=1, kind="conductor", quick_program=True),
+                      session("ses_policy", "[ap:POLICY]-002 · ⚡ Old name", NOW - HOUR, program="[ap:POLICY]", conductor_n=2, kind="conductor", quick_program=True)]
     # A fork is a forklift when it launched (a Conductor's launched_by names it, [ap:NO3P6I] §2.2), never by its title:
     # the plain-titled fork launched a quick program; the hinted one launched nothing.
     world.claude = [

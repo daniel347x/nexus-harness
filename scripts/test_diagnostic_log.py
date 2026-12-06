@@ -12,6 +12,7 @@ import time
 from unittest.mock import patch
 
 import diagnostic_log as D
+from test_published_source_fixture import write_bound_snapshot_manifest
 from test_service_env import stage_host_launcher
 
 
@@ -122,6 +123,7 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     tools = pane / "tools"
     tools.mkdir(parents=True)
     stage_host_launcher(scripts)
+    manifest = write_bound_snapshot_manifest(pane.parent)
     shutil.copy2(repo / "scripts" / "service_env.py", scripts / "service_env.py")
     shutil.copy2(repo / "transcription-pane" / "start.sh", pane / "start.sh")
     logger = Path(D.__file__).read_text().replace("    log = DiagnosticLog(args[-1])", """    if not trim_only:
@@ -182,7 +184,11 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert restarted.returncode == 0, (restarted.stdout, restarted.stderr)
         assert adopt_server() != first
         assert "restarted at" in restarted.stdout
-        assert Path(env["QUIET_CALLS"]).read_text().splitlines() == ["--max 0", "", "--ready"]
+        assert Path(env["QUIET_CALLS"]).read_text().splitlines() == [
+            "--max 0",
+            "",
+            f"--ready --expect-companion {manifest['commit']}",
+        ]
         assert call("stop").returncode == 0
         assert not pidfile.exists()
         assert len(set(Path(env["COLLECTOR_PIDS"]).read_text().splitlines())) == 2

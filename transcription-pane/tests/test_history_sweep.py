@@ -208,8 +208,10 @@ class HistorySweepTests(unittest.TestCase):
         self.assertIs(server.HistorySweep, HistorySweep, "server imports the one class")
 
         class FakeHTTP:
+            instance = None
+
             def __init__(self, address, handler):
-                pass
+                type(self).instance = self
 
             def serve_forever(self):
                 raise KeyboardInterrupt
@@ -225,16 +227,37 @@ class HistorySweepTests(unittest.TestCase):
                 return True
 
         previous_queue, previous_scan = server._seal_queue, server._seal_scan
+        companion_source = {"schema": 1, "repository": "opencode-companion", "commit": "a" * 40,
+                            "root": str(self.root), "checkout": str(self.root)}
+        store_calls = []
+
+        test_root = self.root
+
+        class FakeSource:
+            def to_dict(self):
+                return {"schema": 1, "repository": "workflowy-nexus-mcp-tools", "commit": "b" * 40,
+                        "root": str(test_root), "checkout": str(test_root)}
+
+        class FakeStore:
+            def select_published(self, repository, refresh=False):
+                store_calls.append((repository, refresh))
+                return FakeSource()
+
         with patch.object(server, "ThreadingHTTPServer", FakeHTTP), \
-                patch.object(server, "load_glimpse_settings", lambda: None), \
+                patch.object(server.published_source, "identity_from_file", return_value=companion_source), \
+                patch.object(server.published_source, "SourceStore", return_value=FakeStore()), \
                 patch.object(server, "load_remote_policy", lambda: {"origins": []}), \
                 patch.object(server, "SealQueue"), \
                 patch.object(server, "SealScan"), \
                 patch.object(server, "_seal_queue", None), \
                 patch.object(server, "_seal_scan", None), \
                 patch.object(server, "HistorySweep", FakeSweep):
-            self.assertEqual(server.main(), 0)
+            self.assertEqual(server.main([]), 0)
         self.assertEqual((FakeSweep.created, FakeSweep.starts), (1, 1), "main() starts the sweep once")
+        self.assertEqual(store_calls, [("workflowy-nexus-mcp-tools", False)], "one local origin/main NEXUS selection")
+        self.assertIs(FakeHTTP.instance.companion_source, companion_source)
+        self.assertEqual(FakeHTTP.instance.nexus_source["commit"], "b" * 40)
+        self.assertIsInstance(FakeHTTP.instance.source_store, FakeStore)
         self.assertIs(server._seal_queue, previous_queue, "lifecycle fixture restores the queue instance")
         self.assertIs(server._seal_scan, previous_scan, "lifecycle fixture restores the scan instance")
 

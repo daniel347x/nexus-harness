@@ -1761,6 +1761,13 @@ be read or lacks §3.3's tables is 503 `unavailable`. No live route ever reads i
 `schemaVersion: 1, backend: "history"`; times are epoch seconds (the archive stores milliseconds). Each parameter at
 most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `bad-request`.
 
+Neon conversations use `antigravity:agy-<host UUID>` and the existing host-shaped
+`claude` response lane, not a second viewer or a third list protocol. Their rows
+retain `backend: "antigravity"`, native message UUIDs and the same permanent item
+keys as live Neon. Programs, sessions, glance and events remain archive-only.
+Neon is explicitly exempt from live pruning until full originals and native
+restore are implemented; this does not limit archived viewing.
+
 - **`programs?before=&limit=`** (`limit` 1–100, default 24): `{units, claude, opencode, hasMore, nextBefore, total,
   archive: {lastSweepAt}}`. Units newest first by `last_at`, ties by unit key descending, whole: every drawn member of
   each unit is in `claude` or `opencode`. A unit holding only parked warm forks is skipped and the page still fills.

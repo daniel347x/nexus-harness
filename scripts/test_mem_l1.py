@@ -207,7 +207,7 @@ def test_live_reducer_host_role_and_transient_only(tmp_path):
         def call(self, method, **kwargs):
             assert method == "state" and kwargs["wait"] is False
             return {"role": "Manager"}
-    docs = l1.live_turns(db, sessions=[session], host=Host(), projects=tmp_path,
+    docs = l1.live_turns(db, sessions=[session], host=Host(), projects=tmp_path, agy=False,
                          reducer=lambda p: SimpleNamespace(turns=[
                              {"seq": 0, "id": "fresh", "role": "user", "text": "These fresh words are mine."}]))
     assert len(docs) == 1 and docs[0]["live"] and db.live_info["on"]
@@ -215,6 +215,6 @@ def test_live_reducer_host_role_and_transient_only(tmp_path):
     class Unavailable:
         def call(self, *a, **kw):
             raise RuntimeError("host unavailable")
-    assert l1.live_turns(db, sessions=[session], host=Unavailable(), projects=tmp_path) == []
+    assert l1.live_turns(db, sessions=[session], host=Unavailable(), projects=tmp_path, agy=False) == []
     assert not db.live_info["on"] and "host unavailable" in db.live_info["reason"]
     db.close()

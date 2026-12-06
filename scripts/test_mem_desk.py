@@ -458,6 +458,7 @@ def test_desk_target_worker_and_counter_seed(tmp_path, cfg):
     item = {"ref": "B1.1", "text": "A question.", "reply": 'oc.sh steer "[ap:31RYU5]" --sid cc-worker'}
     argv = oc_desk.steer_argv(item, "Desk-014", "returned", tmp_path / "message.txt")
     assert "--sid" in argv and "--force" in argv and "--asks" in argv
+    assert "--queue" in argv
     real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
     rel = "memory/rulings/2026/12/02/DR-20261202-005--none--seed.md"
     real.commit({rel: b"written: {desk: Desk-023}\n"}, "Seed.")
@@ -942,11 +943,13 @@ def test_rule_sends_decided_to_the_program_and_a_pass_up_to_the_primary_at_once(
     sent = rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Merge and restart.")
     assert sent[0][0] == "[ap:31RYU5]" and sent[0][sent[0].index("--under") + 1] == oc_desk.DESK_PERMISSION
     assert "--rules" in sent[0] and "--record" in sent[0]
+    assert "--queue" in sent[0]
     assert "Decided by the Desk, acting as the Manager" in Path(sent[0][sent[0].index("--file") + 1]).read_text()
     sent = rule(cfg, db, directory, run, draft, "to-manager", recommend="Show Dan first: he asked to hear of "
                 "restarts today.")
     assert sent[0][:4] == ["--manager", "primary", "--desk", "001"] and "--asks" in sent[0]
     assert "--record" not in sent[0]
+    assert "--queue" in sent[0]
     passed = [r for _, r in oc_desk.read_rulings(cfg) if r["outcome"] == "to-manager"][0]
     assert passed["sent"]["to"] == "primary" and passed["sent"]["label"] == "Desk-001 asks"
     assert oc_desk.read_run(cfg, run["run"])[1]["items"][0]["sent"] == "delivered"
@@ -976,6 +979,43 @@ def test_finish_tells_the_manager_what_dan_should_see_and_cards_list_pass_ups(tm
     def never(argv):
         raise AssertionError("a pass-up already reached the primary: no second notice")
     assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller(), steer_fn=never) == 0
+
+
+@pytest.mark.parametrize("first", ["refused", "exception"])
+def test_finish_retries_failed_notice_but_never_a_confirmed_notice(tmp_path, cfg, db, draft, first):
+    directory, run, _ = launch(tmp_path, cfg)
+    rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Kept the program running.", show_dan=True)
+    attempts = []
+
+    def send(argv):
+        assert "--queue" in argv and argv[:2] == ["--manager", "primary"]
+        attempts.append(Path(argv[-1]).read_text())
+        if len(attempts) == 1:
+            if first == "exception":
+                raise OSError("The host could not be reached before sending.")
+            return 1, "NOT SENT: the Manager is mid-turn."
+        return 0, "delivered"
+
+    finish = args("finish", "--run", run["run"])
+    assert oc_desk.cmd_finish(finish, cfg, caller_details=caller(), steer_fn=send) == 1
+    assert oc_desk.read_run(cfg, run["run"])[1]["card_notice"]["state"] == "failed"
+    assert oc_desk.cmd_finish(finish, cfg, caller_details=caller(), steer_fn=send) == 0
+    assert oc_desk.read_run(cfg, run["run"])[1]["card_notice"]["state"] == "delivered"
+    assert oc_desk.cmd_finish(finish, cfg, caller_details=caller(), steer_fn=send) == 0
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+
+
+def test_finish_keeps_an_uncertain_native_send_query_only(tmp_path, cfg, db, draft):
+    directory, run, _ = launch(tmp_path, cfg)
+    rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Kept the program running.", show_dan=True)
+    saved = oc_desk.read_run(cfg, run["run"])[1]
+    saved["card_notice"] = {"state": "failed", "output": "NOT confirmed. Inspect the exact receipt; do not send twice."}
+    oc_desk.write_json(directory / "run.json", saved)
+    sent = []
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller(),
+                              steer_fn=lambda argv: sent.append(argv)) == 1
+    assert not sent
+    assert oc_desk.read_run(cfg, run["run"])[1]["card_notice"]["state"] == "uncertain"
 
 
 def test_run_first_message_carries_the_conversation_and_saves_what_the_desk_saw(tmp_path, cfg, capsys):

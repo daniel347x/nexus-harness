@@ -1308,7 +1308,7 @@ class NativeSession:
     #   id=opc@NativeSession.frame,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Journal one stdout frame's metadata and raw byte location before projecting native state and call clocks. Raw bytes remain in the generation folder; stream events also feed durable display rows. Unknown or incomplete frames invalidate zero-effect annual replay proof.,
+    #   comment=Ingest one stdout frame: parse, journal small native_frame metadata and raw byte coordinates into events while raw JSON stays in stdout.bin, update activity timestamps (excluding host-provoked replies), then project native state and call clocks; stream events also feed durable rows.,
     # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -1363,9 +1363,9 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.project,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-rows,
     #   kind=ast,
-    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Tracks whether an annual auth turn had any model or tool activity so only a proved zero-effect synthetic failure can be re-delivered. Synthetic diagnostics are not model or usage witnesses.,
+    #   comment=Project native-frame operating state (distinct from row projection): isolates Agent scopes, consumes stream_event boundaries for usage/completed_call, early tool tracking, settlement resets and context_revision, dispatches control_request to permission, tracks same-key Workflowy outcomes and annual-auth turn activity; ignores system/thinking_tokens and never treats synthetic diagnostics as model/usage witnesses.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1882,9 +1882,9 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.permission,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-rows,
     #   kind=ast,
-#   comment=Answers lexical permissions and merges an exact cached decision's original Workflowy association before enqueue without resetting live state; fresh calls use the sole capability-probed injector. A call the PreToolUse hook never answered is still judged for a root search and, if Bash, by the delete guard (folder unknown).,
+    #   comment=Answer lexical permissions (routing hook_callback to the same permissions table), emit a permission_request incident carrying request_raw, and persist permissions.body with request_raw, input_raw, response_raw and Workflowy updated_input_raw for cross-generation duplicate replay; merges cached Workflowy associations without resetting live state and applies root-search/delete-guard fallback when PreToolUse never answered.,
     # ]
     def permission(self, event, text, cursor, *, workflowy_capability=None):
         """Replay exact decisions only after associating their original invocation with this observer."""
@@ -2536,9 +2536,9 @@ class NativeSession:
 class Host:
     # @beacon[
     #   id=opc@Host.__init__,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Open the exclusive Store and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader rows sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
+    #   comment=Open the exclusive Store, capture immutable startup published-source identity for health and start receipts, and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader, rows, sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2547,9 +2547,11 @@ class Host:
                  login_observer=None, agy_launch_builder=None):
         import math
         from .accounts import observe_login
+        from .host_start import _identity_from_file
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
             raise ValueError('collection threshold must be finite nonnegative; cadence positive')
+        self.source = _identity_from_file(__file__)
         self.monotonic = monotonic
         self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
         self.reconnect_locks = {}
@@ -2722,7 +2724,7 @@ class Host:
         try:
             self.start_receipt = write_start_receipt(self.root, self.socket_path,
                 operation_id=self.start_operation, start_token=self.start_token, phase=phase,
-                account=(self.start_receipt or {}).get('account'))
+                account=(self.start_receipt or {}).get('account'), source=self.source)
             if phase == 'bound':
                 self.startup['bound_at'] = self.start_receipt['observed_at']
             self.start_receipt_error = None
@@ -5005,7 +5007,7 @@ class Host:
         if method == 'health':
             from .collection import NATIVE_PROOF
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
-                    'state_root': str(self.root), 'socket_path': str(self.socket_path),
+                    'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',

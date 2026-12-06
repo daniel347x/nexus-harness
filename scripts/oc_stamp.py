@@ -205,6 +205,7 @@ AUDIT_CONTAINERS = (
     (re.compile(r"^audit\b", re.I), "AUDIT_IMPL"),
 )
 AUDIT_ROLES: dict[str, tuple[str | None, str]] = {
+    "general auditor": (None, "single"),
     "findings auditor": (None, "findings"),
     "adjudicator": (None, "adjudicator"),
     "focused auditor": ("AUDIT_REMED", "focused"),

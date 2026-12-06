@@ -66,6 +66,19 @@ DEFAULT_TIMEOUT = 120.0
 DEFAULT_POLL_SECONDS = 0.25
 START_TIMEOUT_SECONDS = 60.0
 CANCELLED_EXIT = 4
+_UNSET = object()
+
+
+def _published_source_mod():
+    try:
+        import published_source
+        return published_source
+    except ModuleNotFoundError:
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import published_source
+        return published_source
 
 
 # @beacon[
@@ -377,7 +390,7 @@ def poll_until(predicate, *, timeout, clock, sleep, interval, error, message):
 #   id=opc@start_host_fresh,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Starts the sibling checkout's claude_host.py with the current Python and retained root, socket and operation token. Parses start_requested rather than readiness; neither selects a Git revision nor updates the checkout.,
+#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness.,
 # ]
 def start_host_fresh(socket_path=None, state_root=None, *, operation_id=None, start_token=None,
                      python=None, host_script=None,
@@ -423,6 +436,11 @@ def _posix_witness(pid):
     return witness(pid)
 
 
+_REAL_START_HOST_FRESH = start_host_fresh
+_REAL_SIGTERM = _sigterm
+_REAL_POSIX_WITNESS = _posix_witness
+
+
 # @beacon[
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,opc-claude-restart,
@@ -433,7 +451,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
                     notify_manager=None, control=None, operation_id=None, manager_policy=None,
-                    recover=False, mode='guarded') -> dict:
+                    recover=False, mode='guarded', target_source=_UNSET, source_store=None) -> dict:
     if mode == 'warm' and (close_idle or account is not None or notify_manager or
                            (manager_policy or {}).get('policy', 'none') != 'none'):
         raise ValueError('--warm cannot be combined with guarded process-moving options')
@@ -480,7 +498,8 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     close_idle=close_idle, account=account, notify_manager=notify_manager,
                     manager_policy=manager_policy, control=control, timeout=timeout,
                     witness_fn=witness_fn or _posix_witness, clock=clock, sleep=sleep,
-                    interval=interval, kill_fn=kill_fn or _sigterm, starter=starter, inspection=inspection, mode=mode)
+                    interval=interval, kill_fn=kill_fn or _sigterm, starter=starter, inspection=inspection, mode=mode,
+                    target_source=target_source, source_store=source_store)
                 return lifecycle.run(existing, recover=recover)
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
@@ -502,7 +521,7 @@ def native_identity(record):
 #   id=opc@RestartLifecycle,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Canonical warm/guarded driver retains mode and exact actions across stop/start gaps; warm stops only the exact host and shares successor observation without native-absence checks or Manager input; guarded settlement/restoration stays unchanged; admitting an account switch always authorizes the one outcome notice to the current Manager.,
+#   comment=Canonical warm/guarded driver retains mode, target_source commit and exact actions across stop/start gaps; recovery materializes the recorded target commit rather than retargeting to newer main, keeping settlement, adoption, restoration and account-switch notice semantics intact.,
 # ]
 class RestartLifecycle:
     """One physical lifecycle driver; _guarded_restart remains the guarded native-stop owner.
@@ -513,7 +532,7 @@ class RestartLifecycle:
     """
     def __init__(self, owner, client, *, operation_id, root, close_idle, account, notify_manager,
                  manager_policy, control, timeout, witness_fn, clock, sleep, interval, kill_fn, starter,
-                 inspection=None, mode='guarded'):
+                 inspection=None, mode='guarded', target_source=_UNSET, source_store=None):
         self.owner, self.client, self.operation_id = owner, client, operation_id
         self.root, self.close_idle, self.label = Path(root), close_idle, account
         self.notify_manager, self.control = notify_manager, control
@@ -521,6 +540,10 @@ class RestartLifecycle:
         self.policy = manager_policy or {'policy': 'none'}
         self.timeout, self.witness, self.clock, self.sleep = timeout, witness_fn, clock, sleep
         self.interval, self.kill, self.starter = interval, kill_fn, starter
+        self.target_source = (
+            _published_source_mod().identity_from_file(__file__) if target_source is _UNSET else target_source
+        )
+        self.source_store = source_store
         self.record = None
         self.report = {'socket_path': socket_path_of(client), 'close_idle': close_idle, 'phases': {},
                        'operation_id': operation_id}
@@ -663,6 +686,17 @@ class RestartLifecycle:
                 plan = None
         else:
             plan = None
+        live_run = (
+            self.starter is None
+            and start_host_fresh is _REAL_START_HOST_FRESH
+            and self.witness is _REAL_POSIX_WITNESS
+            and self.kill is _REAL_SIGTERM
+        )
+        if live_run and not (isinstance(self.target_source, dict) and self.target_source.get('commit')):
+            raise RestartRefused(
+                'live Claude host restart requires a bound published snapshot (.published-source.json); '
+                'refusing unbound checkout fallback'
+            )
         recipe = {'old_selector': old, 'destination': destination,
             'target_epoch': old['account']['epoch'] + 1,
             'old_host': {k: initial.get(k) for k in ('host_pid', 'process_witness', 'state_root', 'socket_path')},
@@ -670,6 +704,8 @@ class RestartLifecycle:
             'start_tokens': {key: str(uuid.uuid4()) for key in ('normal', 'restore_old', 'continue_destination')},
             'fresh_manager_uuid': str(uuid.uuid4()) if self.policy['policy'] == 'fresh' else None,
             'episode_id': 'observer-switch:' + self.operation_id}
+        if self.target_source is not None:
+            recipe['target_source'] = deepcopy(self.target_source)
         # Episode link and immutable recipe commit together, before any effect. Optional
         # publication/quota/Workflowy/usage calls are not admission prerequisites.
         try:
@@ -985,10 +1021,20 @@ class RestartLifecycle:
                         self.patch(fields={'service': evidence, 'physical_active': False,
                             'phase': 'service_ready', 'requested_transition': 'failed' if direction == 'restore_old' else 'succeeded'}, essential=False)
                     return
+                target_source = recipe.get('target_source')
+                actual_source = health.get('source') if isinstance(health.get('source'), dict) else None
+                actual_commit = actual_source.get('commit') if actual_source else None
+                if isinstance(target_source, dict) and target_source.get('commit') and actual_commit != target_source['commit']:
+                    err_msg = (
+                        f"endpoint source mismatch: expected published commit {target_source['commit']}, "
+                        f"got {actual_commit or 'none'}"
+                    )
+                else:
+                    err_msg = 'endpoint namespace/witness/selection/start binding is unconfirmed'
                 self.patch(fields={'service': {'state': 'unconfirmed', 'host_pid': health.get('host_pid'),
                     'process_witness': health.get('process_witness'),
-                    'error': 'endpoint namespace/witness/selection/start binding is unconfirmed'}}, essential=False)
-                raise RestartError('alive endpoint has unconfirmed/wrong namespace, witness or selection; not replaced')
+                    'error': err_msg}}, essential=False)
+                raise RestartError(err_msg)
             free = lock_free(self.root / 'host.lock')
             witness = candidate.get('process_witness')
             alive = bool(witness and self.witness(candidate.get('host_pid')) == witness)
@@ -1006,8 +1052,25 @@ class RestartLifecycle:
                     token = str(uuid.uuid5(uuid.NAMESPACE_URL, recipe['start_tokens'][direction] + ':' + str(attempt)))
                 self.patch(fields={'phase': 'start_intended', 'start_token': token,
                                    'start_attempt': attempt}, essential=False)
-                call = self.starter or (lambda: start_host_fresh(socket_path_of(self.client), self.root,
-                    operation_id=self.operation_id, start_token=token))
+                if self.starter is not None:
+                    call = self.starter
+                else:
+                    target_source = recipe.get('target_source')
+                    def _start_bound_host(ts=target_source, tok=token):
+                        host_script = None
+                        if isinstance(ts, dict) and ts.get('commit'):
+                            store = self.source_store or _published_source_mod().SourceStore()
+                            repo_name = ts.get('repository') or 'opencode-companion'
+                            materialized = store.materialize(repo_name, ts['commit'])
+                            host_script = Path(materialized.root) / 'scripts' / 'claude_host.py'
+                        return start_host_fresh(
+                            socket_path_of(self.client),
+                            self.root,
+                            operation_id=self.operation_id,
+                            start_token=tok,
+                            host_script=host_script,
+                        )
+                    call = _start_bound_host
                 launched = True
                 try:
                     answer = self.effect('start_host', {'token': token, 'account': self.transition['start_account']},

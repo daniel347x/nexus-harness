@@ -1233,7 +1233,7 @@ class Meta:
                         if sid in rows:
                             if sid in active:
                                 now[sid] = {"busy": 1}
-                            elif shells.get(sid) or _owned_watches(sid) > 0:
+                            elif shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0:
                                 now[sid] = {"busy": 0, "phase": "waiting"}
                             elif rows[sid].get("phase") == "waiting":
                                 p, _ = feed.phase(sid)
@@ -1251,7 +1251,7 @@ class Meta:
                         found = feed.session(sid)
                         if found:
                             orow = _opencode_row(found, active)
-                            if not orow["busy"] and (shells.get(sid) or _owned_watches(sid) > 0):
+                            if not orow["busy"] and (shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0):
                                 orow["phase"] = "waiting"
                             now[sid] = {**orow, "place": UNKNOWN}
                         else:
@@ -1260,9 +1260,9 @@ class Meta:
                     for sid in mine:
                         card = self.feeds["claude"].session(sid)
                         if sid not in rows:
-                            now[sid] = {**_claude_row(card), "place": UNKNOWN} if card else _gone(sid, backend)
+                            now[sid] = {**_claude_row(card, store=self.store, meta=self), "place": UNKNOWN} if card else _gone(sid, backend)
                         elif card:
-                            waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(sid) > 0)
+                            waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(sid, store=self.store, meta=self) > 0)
                             patch = {"busy": 0 if waiting else (1 if card.get("busy") else 0),
                                      "archived": 1 if card.get("archived") else 0}
                             if waiting:
@@ -1775,22 +1775,57 @@ class _Plan:
 
 # ---------------------------------------------------------------------- rows from the feeds
 
-def _owned_watches(sid: str | None) -> int:
-    """engine.switchboard.owned_watches for one session (0 when unavailable)."""
+def _owned_watches(sid: str | None, *, store: Store | None = None, meta: "Meta | None" = None) -> int:
+    """How many open stage-2 Switchboard watches ``sid`` owns (read-only over sb_* tables; 0 when unavailable).
+
+    Reads the engine store directly so engine.meta never imports engine.switchboard (spec VXED27 §9 guard).
+    """
+    if not sid:
+        return 0
     try:
-        from engine.switchboard import owned_watches
-        return owned_watches(sid)
-    except Exception:  # noqa: BLE001
+        own = store is None
+        if own:
+            from ..store import default_path
+            if not default_path().exists():
+                return 0
+            store = Store.reader()
+        try:
+            rows = store.read("SELECT id, owner, program, rule FROM sb_watches WHERE state IN ('open','rang') AND "
+                              "mode='deliver' AND (owner=? OR owner LIKE 'conductor:%')", (f"session:{sid}",))
+            if not rows:
+                return 0
+            switch = {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
+            armed = {r["watch"] for r in store.read("SELECT watch FROM sb_commitments WHERE state='armed'")}
+            conductors: dict = {}
+            n = 0
+            for r in rows:
+                core = _core(r["program"])
+                off, opted = switch.get(core or "", (0, 0))
+                if not opted or off or (switch.get("*") or (0, 0))[0]:
+                    continue
+                if r["rule"] not in (None, "doorbell", "return") and r["id"] not in armed:
+                    continue
+                if r["owner"].startswith("conductor:"):
+                    if core not in conductors:
+                        conductors[core] = ((meta or Meta(store)).program(f"[ap:{core}]").conductor or {}).get("session")
+                    if conductors[core] != sid:
+                        continue
+                n += 1
+            return n
+        finally:
+            if own:
+                store.close()
+    except Exception:  # noqa: BLE001 — unreadable or no sb_* tables: never hides a stop
         return 0
 
 
-def _claude_row(card: dict) -> dict:
+def _claude_row(card: dict, *, store: Store | None = None, meta: "Meta | None" = None) -> dict:
     s = rules.card_session(card)
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     md = s.get("metadata") or {}
     stamp = oc_stamp.read_launch_stamp(labels) or {}
     leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
-    waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(card.get("id")) > 0)
+    waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(card.get("id"), store=store, meta=meta) > 0)
     return {"id": card.get("id"), "backend": "claude", "socket": _core(card.get("socket") or md.get("socket")),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),

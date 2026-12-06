@@ -197,13 +197,13 @@ def test_a_handed_off_caller_gets_its_whole_reply_and_a_later_packet_is_refused(
             first = read_reply(conn)
             assert first.startswith(b'{"ok":true,"result":{"events":[]')
             conn.sendall(framed({'method': 'health', 'params': {}}))  # a core verb on the Reader's connection
-            assert read_reply(conn) == b'{"ok":false,"error":"ValueError","message":"one request per connection"}'
+            assert read_reply(conn) == b'{"ok":false,"error":"ValueError","message":"one request per connection","code":"operation_failed"}'
             assert conn.recv(1) == b''  # and the Reader closes it
         with socket.socket(socket.AF_UNIX) as conn:  # two packets sent at once: refused, nothing forwarded
             conn.settimeout(10)
             conn.connect(str(sock))
             conn.sendall(framed({'method': 'replay', 'params': {}}) + framed({'method': 'replay', 'params': {}}))
-            assert read_reply(conn) == b'{"ok":false,"error":"ValueError","message":"one request per connection"}'
+            assert read_reply(conn) == b'{"ok":false,"error":"ValueError","message":"one request per connection","code":"operation_failed"}'
         after = health(sock)['reader']
         assert after['handed_off'] == handed + 1 and after['refused']['one_request'] == 1
         assert until(lambda: health(sock)['reader']['later_refused'] == 1, timeout=5)

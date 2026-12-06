@@ -8,6 +8,8 @@ import pwd
 import subprocess
 import tempfile
 
+from published_source import stable_entry
+
 HERE = Path(__file__).resolve().parents[1]
 UNIT_DIR = Path("/etc/systemd/system")
 TIMERS = ("oc-mem-ingest.timer", "oc-mem-claims.timer")
@@ -24,7 +26,7 @@ def _render_units():
     home = "HOME=" + account.pw_dir.replace("%", "%%")
     if any(c.isspace() or c in "\"'\\" for c in home):
         home = _quote(home)
-    launcher = _quote(str(HERE / "oc.sh").replace("%", "%%").replace("$", "$$"))
+    launcher = _quote(str(stable_entry("scripts/oc.sh", origin=__file__)).replace("%", "%%").replace("$", "$$"))
     return {
         name: (HERE / "systemd" / name).read_text(encoding="utf-8")
         .replace("Group=@USER@", f"Group={group}").replace("@USER@", account.pw_name)
@@ -69,7 +71,7 @@ def _sudo(*command):
 #   id=memory-units@install,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Renders the two memory unit pairs for the installing user and this checkout; installs changed files through sudo -n and reloads systemd without enabling. A dry run prints every rendered unit and what would change.,
+#   comment=Renders the two memory unit pairs for the installing user and the canonical checkout; installs changed files through sudo -n and reloads systemd without enabling. A dry run prints every rendered unit and what would change.,
 # ]
 def install(args, cfg):
     """Install changed system units and reload, never enable; dry runs only read."""

@@ -250,19 +250,18 @@ def inventory_row(record, order=0, dock_tags=()):
 #   id=oc-archive-cut@inventory_from_scry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validates an uncapped complete scry body then projects raw root and ordered descendants through the shared row interface; rejects truncation missing notes duplicate IDs and count mismatches without using preview text. In a file terrain (a complete export) a null note is a node that never had a note and reads as empty; the in-band route keeps null as unread.,
+#   comment=Validates an uncapped complete scry body then projects raw root and ordered descendants through the shared row interface; an explicit null note is empty in both transports while missing or invalid notes truncation duplicate IDs and count mismatches remain errors without using preview text.,
 # ]
 def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
     """Pure tab-free scry adapter; incomplete records never reach the planner.
 
     Root timestamps/completion/priority remain None; descendant fields are
     retained and sibling order comes from children, never preview_tree.
-    A file terrain is the daemon's complete export, where a node created
-    without a note carries `note: null`: that is an empty note, not an unread one.
+    Both transports carry `note: null` for a node created without a note:
+    that is empty, not unread. Missing note fields remain incomplete evidence.
     """
-    original_ids, null_note_is_empty = None, False
+    original_ids = None
     if isinstance(reply,dict) and reply.get("mode") == "file":
-        null_note_is_empty = True
         if not isinstance(terrain,dict):
             raise InventoryIncomplete("inventory_incomplete: missing scry terrain")
         original_ids = terrain.get("original_ids_seen")
@@ -290,7 +289,7 @@ def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
             issues.append(f"duplicate_id: {identifier}")
             continue
         seen.add(identifier)
-        if null_note_is_empty and raw.get("note") is None:
+        if "note" in raw and raw["note"] is None:
             raw = {**raw, "note": ""}
         if not isinstance(raw.get("note"), str):
             issues.append(f"{identifier}: note_not_read ({type(raw.get('note')).__name__})")

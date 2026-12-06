@@ -37,7 +37,8 @@ class FakeClient:
     def request(self, method, **params):
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):   # the question verbs, as an older host answers them (items 55-56)
             from claude_headless.client import HostError
-            raise HostError("ValueError: unknown method")
+            from claude_headless.errors import UNKNOWN_METHOD
+            raise HostError("ValueError: unknown method", code=UNKNOWN_METHOD)
         self.calls.append((method, params))
         if method == "list":
             return [{"role": role, "native_uuid": str(i), "execution_id": f"cc-{i}", "generation": 1,

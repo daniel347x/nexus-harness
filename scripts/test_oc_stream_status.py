@@ -118,14 +118,14 @@ def test_busy_healthy_tool_phase_is_not_a_relay_ending_or_an_early_return(monkey
 
 def test_info_prints_shared_fact_before_native_session_or_history_can_block(monkeypatch, capsys):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-    monkeypatch.setattr(seat, "resolve_sid", lambda sid: sid)
     monkeypatch.setattr(seat, "proxy_retry_state", lambda _: payload(stream()))
-    def native(*a, **k):
+    def native_get(path, timeout=60):
+        if path == "/api/session/active":
+            return {"ses_test": "busy"}
         entered.set()
         assert release.wait(5)
-        return 200, {"id": "ses_test", "metadata": {}, "time": {"created": 100}}
-    monkeypatch.setattr(seat, "oc_request", native)
-    monkeypatch.setattr(seat, "oc_status", lambda: (True, {"ses_test": "busy"}))
+        return {"id": "ses_test", "metadata": {}, "time": {"created": 100}}
+    monkeypatch.setattr(seat, "oc_get", native_get)
     monkeypatch.setattr(seat, "oc_messages", lambda _: [])
     def run():
         seat.cmd_info(SimpleNamespace(sid="ses_test", tail=10, relay=True)); finished.set()
@@ -141,24 +141,22 @@ def test_info_prints_shared_fact_before_native_session_or_history_can_block(monk
 
 
 def test_info_prints_before_native_resolver_inventory_and_rereads_only_a_corrected_handle(monkeypatch, capsys):
+    import seat_turn
     calls = []
     def proxy(sid):
         calls.append(sid)
         return payload(stream())
-    def resolver(sid):
-        # This is the first native read on the real resolver path, not a mocked-away dependency.
+    def native_get(path, timeout=60):
+        # First native read on the real read_state -> wait_phase path: proxy lines are already printed.
         assert status.format_stream(stream()) in capsys.readouterr().out
-        return sid
+        raise seat.OpenCodeError(404, "NotFound", "session not found")
     monkeypatch.setattr(seat, "proxy_retry_state", proxy)
-    monkeypatch.setattr(seat, "resolve_sid", resolver)
-    monkeypatch.setattr(seat, "oc_request", lambda *a, **k: (404, {}))
-    with pytest.raises(SystemExit):
-        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=1, relay=True))
+    monkeypatch.setattr(seat, "oc_get", native_get)
+    assert seat.cmd_info(SimpleNamespace(sid="ses_test", tail=1, relay=True)) == 0
     assert calls == ["ses_test"]
-    monkeypatch.setattr(seat, "resolve_sid", lambda _: "ses_test")
-    with pytest.raises(SystemExit):
-        seat.cmd_info(SimpleNamespace(sid="ses_prefix", tail=1, relay=True))
-    assert calls[-2:] == ["ses_prefix", "ses_test"]
+    monkeypatch.setattr(seat_turn, "read_state", lambda h: ("ses_test", "opencode", seat_turn.TurnEnd("gone")))
+    assert seat.cmd_info(SimpleNamespace(sid="ses_alias", tail=1, relay=True)) == 0
+    assert calls[-2:] == ["ses_alias", "ses_test"]
 
 
 def test_boom_running_and_shared_recent_rows_carry_one_marker_without_histories(monkeypatch):
@@ -206,14 +204,14 @@ def test_relay_status_and_info_do_not_wait_for_parser_or_native_enrichment_barri
         relay.wfile = io.BytesIO(); relay.path = "/_proxy/status?session=ses_memory"
         relay._status_endpoint()
         return json.loads(relay.wfile.getvalue())
-    def native(*a, **k):
+    def native_get(path, timeout=60):
+        if path == "/api/session/active":
+            return {"ses_memory": "busy"}
         native_entered.set()
         assert release_native.wait(5)
-        return 200, {"id":"ses_memory", "metadata":{}, "time":{"created":100}}
+        return {"id": "ses_memory", "metadata": {}, "time": {"created": 100}}
     monkeypatch.setattr(seat, "proxy_retry_state", read_proxy)
-    monkeypatch.setattr(seat, "resolve_sid", lambda sid: sid)
-    monkeypatch.setattr(seat, "oc_request", native)
-    monkeypatch.setattr(seat, "oc_status", lambda: (True, {"ses_memory":"busy"}))
+    monkeypatch.setattr(seat, "oc_get", native_get)
     monkeypatch.setattr(seat, "oc_messages", lambda _: [])
     def info():
         seat.cmd_info(SimpleNamespace(sid="ses_memory", tail=1, relay=True)); info_returned.set()

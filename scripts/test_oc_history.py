@@ -168,6 +168,9 @@ class FakeSources(h.Sources):
     def opencode_sessions(self):
         return copy.deepcopy(self.infos)
 
+    def antigravity_list(self, role=None):
+        return []
+
     def opencode_session(self, sid):
         self.info_reads.append(sid)
         info = next((r for r in self.infos if r['id'] == sid), None)
@@ -1286,7 +1289,7 @@ def test_native_fork_copy_is_retained_but_live_facts_exclude_it(tmp_path):
             assistant('own', [{'type': 'text', 'text': 'own answer'}], effort='high', timestamp='2026-10-02T00:01:00Z')]
     rows[2]['message']['model'] = 'base-model'
     path = jsonl(tmp_path / (UUID + '.jsonl'), rows)
-    result = h.reduce_claude(path, native_uuid=UUID)
+    result = h.reduce_claude(path, native_uuid=UUID, fork_at=h.stamp_ms('2026-10-02T00:00:00Z') / 1000)
     assert result.fork and [t['text'] for t in result.turns] == ['copied base', 'copied answer', prompt, 'own answer']
     assert result.facts['models'] == ['claude-fixture'] and result.facts['levels'] == ['high']
     assert result.facts['firstAt'] == h.stamp_ms('2026-10-02T00:00:00Z') / 1000
@@ -2104,8 +2107,9 @@ def test_history_source_observer_never_inherits_a_required_wait(tmp_path):
         def call(self, method, *, wait=None, **params):
             if method == 'inventory':   # the question first; an older host refuses it ([ap:BQKQDF] 55-56)
                 from claude_headless.client import HostError
+                from claude_headless.errors import UNKNOWN_METHOD
                 assert wait is False and params == {'by': 'program', 'value': 'ABC123', 'fields': 'summary'}
-                raise HostError('ValueError: unknown method')
+                raise HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
             assert method == 'list' and wait is False
             assert params == {'summary': True, 'programs': ['ABC123'], 'paged': True, 'cursor': None}
             return []

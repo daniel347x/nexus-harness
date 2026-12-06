@@ -231,3 +231,66 @@ def test_desk_notice_reaches_native_manager_with_the_existing_fixed_sender_and_r
                                              "A Desk finding.", "primary", state=directory))
     assert result == 0 and host.sent[0]["submitted"].startswith("Desk-241 writes:")
     assert delivered[0]["message_id"] == host.sent[0]["message_uuid"]
+
+
+@pytest.mark.parametrize("sender,at_once", [({}, False), ({"desk": 241}, False),
+                                            ({"tripwire": True}, True), ({"archive_notice": True}, False)])
+@pytest.mark.parametrize("busy_at_send", [False, True])
+def test_native_manager_direct_notices_wait_without_explicit_queue(monkeypatch, sender, at_once, busy_at_send):
+    """Direct primary and table-at-once routes reuse the one queue for initial busy and admission races."""
+    host = ManagerHost(manager_record(own_turn="running" if not busy_at_send else "idle"))
+    if busy_at_send:
+        host.send_errors.append(make_seat_busy("own_turn"))
+    directory = state(convs={EID: conv(EID, "260", backend="antigravity")}, ok={"antigravity": True})
+    directory["caller"] = {"kind": "session", "conversation": "ses_notice", "manager": False,
+                           "label": "session ses_notice", "reply": None}
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(oc_steer, "manager_record_home",
+                        lambda *a: asyncio.sleep(0, result=("[ap:HOME99]", "fixture")))
+    monkeypatch.setattr(oc_steer, "record_delivered", lambda *a, **k: asyncio.sleep(0, result=0))
+    if at_once:
+        monkeypatch.setattr(oc_steer, "delivery_class",
+                            lambda *a: (("tripwire",), SimpleNamespace(cls="at once", why="urgent notice")))
+    waited = []
+
+    def queue(host_arg, eid, **kwargs):
+        assert not host.sent and host_arg is host and eid == EID
+        waited.append(kwargs)
+        host.records[EID]["own_turn"] = "idle"
+        return "open", "idle", host.records[EID]
+
+    monkeypatch.setattr(oc_steer, "agy_queue", queue)
+    a = args(**sender)
+    result = asyncio.run(oc_steer.run_manager(a, "A retained automated notice.", "" if at_once else "primary",
+                                             state=directory))
+    assert result == 0 and a.queue is True and len(waited) == len(host.sent) == 1
+    assert waited[0]["manager"] is True and host.sent[0]["only_if_idle"] is True
+    assert "A retained automated notice." in host.sent[0]["submitted"]
+
+
+def test_native_manager_queue_deadline_is_explicitly_unsent(monkeypatch, capsys):
+    host = ManagerHost(manager_record(own_turn="running"))
+    directory = state(convs={EID: conv(EID, "260", backend="antigravity")}, ok={"antigravity": True})
+    directory["caller"] = {"kind": "session", "conversation": "ses_notice", "manager": False,
+                           "label": "session ses_notice", "reply": None}
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(oc_steer, "manager_record_home",
+                        lambda *a: asyncio.sleep(0, result=("[ap:HOME99]", "fixture")))
+    monkeypatch.setattr(oc_steer, "agy_queue", lambda *a, **k: None)
+    result = asyncio.run(oc_steer.run_manager(args(desk=241), "A retained notice.", "primary", state=directory))
+    assert result == 2 and not host.sent
+    assert "Nothing sent" in capsys.readouterr().out
+
+
+def test_tripwire_manager_notice_allows_the_native_queue_wait(monkeypatch):
+    import oc_tripwire
+    seen = []
+
+    def run(_cfg, argv, **kwargs):
+        seen.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout="delivered", stderr="")
+
+    monkeypatch.setattr(oc_tripwire, "run_as_user", run)
+    result = oc_tripwire.steer_manager(SimpleNamespace(repo="/proof/companion"), "/proof/message.txt")
+    assert result["exit"] == 0
+    assert seen[0][1]["timeout"] > oc_steer.CLAUDE_QUEUE_MAX

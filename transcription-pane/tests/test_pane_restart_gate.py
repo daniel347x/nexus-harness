@@ -1,6 +1,7 @@
-"""The restart gate and the incidents panel, offline: PaneActivity, GET /api/pane-quiet,
-POST /api/pane-activity, POST /api/claude/resolve-incident, the state read's openIncidents and
-settings-unverified observations, and tools/pane_quiet.py.
+"""The restart gate and the incidents panel, offline: PaneActivity, GET /api/pane-quiet (with both
+published-source readbacks), POST /api/pane-activity, POST /api/claude/resolve-incident, the state
+read's openIncidents and settings-unverified observations, tools/pane_quiet.py (the quiet wait and
+--ready's expected commits), and start.sh's half of the gate (which commits it binds and verifies).
 
 Real `server.Handler` on an ephemeral loopback port with an inert host; no production socket,
 process, network or restart.
@@ -139,6 +140,9 @@ class PaneActivityTests(unittest.TestCase):
 class HttpFixture(unittest.TestCase):
     """Real Handler on an ephemeral loopback port, inert Manager host, fresh activity per test."""
 
+    COMPANION_COMMIT = "a" * 40
+    NEXUS_COMMIT = "b" * 40
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.host = self.make_host()
@@ -147,6 +151,10 @@ class HttpFixture(unittest.TestCase):
         self.activity.start()
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
+        self.httpd.companion_source = {"schema": 1, "repository": "opencode-companion",
+                                       "commit": self.COMPANION_COMMIT, "root": self.temp.name}
+        self.httpd.nexus_source = {"schema": 1, "repository": "workflowy-nexus-mcp-tools",
+                                   "commit": self.NEXUS_COMMIT, "root": self.temp.name}
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.httpd.server_address[1]
@@ -163,6 +171,9 @@ class HttpFixture(unittest.TestCase):
 
     def make_host(self):
         return ManagerHost()
+
+    def sources(self):
+        return {'companion_source': self.httpd.companion_source, 'nexus_source': self.httpd.nexus_source}
 
     def request(self, route, method='GET', data=None, headers=None, raw=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
@@ -185,16 +196,16 @@ class HttpFixture(unittest.TestCase):
 
 class PaneQuietWireTests(HttpFixture):
     def test_quiet_when_nothing_runs(self):
-        self.assertEqual(self.quiet(), {'quiet': True, 'busy': []})
+        self.assertEqual(self.quiet(), {'quiet': True, 'busy': [], **self.sources()})
 
     def test_page_lease_makes_it_busy_and_release_quiet_again(self):
         code, body = self.request('/api/pane-activity', 'POST', lease(kind='refine'))
         self.assertEqual(code, 200, body)
         self.assertEqual(body, {'quiet': False, 'busy': ['refine in progress in the pane']})
-        self.assertEqual(self.quiet(), {'quiet': False, 'busy': ['refine in progress in the pane']})
+        self.assertEqual(self.quiet(), {'quiet': False, 'busy': ['refine in progress in the pane'], **self.sources()})
         code, body = self.request('/api/pane-activity', 'POST', lease(kind='refine', active=False))
         self.assertEqual(code, 200, body)
-        self.assertEqual(self.quiet(), {'quiet': True, 'busy': []})
+        self.assertEqual(self.quiet(), {'quiet': True, 'busy': [], **self.sources()})
 
     def test_lease_schema_refusal_is_400(self):
         for body in (lease(kind='restart'), lease(active='yes'), lease(extra=True), lease(id_='bad')):
@@ -247,17 +258,21 @@ class PaneQuietWireTests(HttpFixture):
         worker.start()
         try:
             self.assertTrue(entered.wait(10))
-            self.assertEqual(self.quiet(), {'quiet': False, 'busy': ['/api/claude/send request in flight']})
+            self.assertEqual(self.quiet(), {'quiet': False, 'busy': ['/api/claude/send request in flight'], **self.sources()})
         finally:
             release.set()
             worker.join(15)
         self.assertEqual(result['reply'][0], 200, result['reply'])
-        self.assertEqual(self.quiet(), {'quiet': True, 'busy': []})
+        self.assertEqual(self.quiet(), {'quiet': True, 'busy': [], **self.sources()})
 
     def test_refused_mutation_still_ends_its_count(self):
         # A mutation the route refuses (wrong schema) counted and then uncounted itself.
         self.assertEqual(self.request('/api/claude/send', 'POST', {'schemaVersion': 1})[0], 400)
-        self.assertEqual(self.quiet(), {'quiet': True, 'busy': []})
+        self.assertEqual(self.quiet(), {'quiet': True, 'busy': [], **self.sources()})
+
+    def test_ready_verifies_both_stamped_commits_over_the_real_wire(self):
+        with patch.object(pane_quiet, 'PANE', f'http://127.0.0.1:{self.port}'):
+            self.assertEqual(pane_quiet.ready(self.COMPANION_COMMIT, self.NEXUS_COMMIT), 0)
 
 
 class IncidentHost(ManagerHost):
@@ -582,6 +597,113 @@ class PaneQuietToolTests(unittest.TestCase):
         self.assertEqual(len(checks), 2)
         self.assertEqual(out.getvalue().count('the Claude host is not answering'), 1)   # each note once
         self.assertIn('quiet after', out.getvalue())
+
+
+class Reply:
+    """The subset of an http.client response pane_quiet.ready reads, with a chosen status."""
+
+    def __init__(self, status, payload):
+        self.status = status
+        self._payload = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class PaneQuietReadyTests(unittest.TestCase):
+    """--ready: a page answer alone without expectations, the two stamped commits with them."""
+
+    C = "c" * 40
+    N = "d" * 40
+
+    def test_ready_without_expected_sources_accepts_the_quiet_route(self):
+        opened = []
+
+        def urlopen(url, timeout=None):
+            opened.append(url)
+            return Reply(200, {'quiet': True, 'busy': []})
+        with patch.object(pane_quiet.urllib.request, 'urlopen', urlopen):
+            self.assertEqual(pane_quiet.ready(), 0)
+        self.assertEqual(opened, [pane_quiet.PANE + '/api/pane-quiet'])
+
+    def test_ready_polls_until_both_stamped_commits_match(self):
+        payloads = [
+            {'quiet': True, 'busy': [],
+             'companion_source': {'commit': self.C}, 'nexus_source': {'commit': 'e' * 40}},
+            {'quiet': True, 'busy': [],
+             'companion_source': {'commit': self.C}, 'nexus_source': {'commit': self.N}},
+        ]
+        opened = []
+
+        def urlopen(url, timeout=None):
+            opened.append(url)
+            return Reply(200, payloads.pop(0))
+        clock = iter(range(100))
+        with patch.object(pane_quiet.urllib.request, 'urlopen', urlopen), \
+                patch.object(pane_quiet.time, 'monotonic', lambda: next(clock)), \
+                patch.object(pane_quiet.time, 'sleep', lambda seconds: None):
+            self.assertEqual(pane_quiet.ready(self.C, self.N), 0)
+        self.assertEqual(len(opened), 2, 'the first reply had the wrong NEXUS commit')
+        self.assertTrue(all(url == pane_quiet.PANE + '/api/pane-quiet' for url in opened))
+
+    def test_ready_names_the_expected_and_observed_commits_on_mismatch(self):
+        wrong = {'quiet': True, 'busy': [],
+                 'companion_source': {'commit': 'e' * 40}, 'nexus_source': {'commit': 'f' * 40}}
+        opened = []
+
+        def urlopen(url, timeout=None):
+            opened.append(url)
+            return Reply(200, wrong)
+        clock = iter(range(100))
+        error = io.StringIO()
+        with patch.object(pane_quiet.urllib.request, 'urlopen', urlopen), \
+                patch.object(pane_quiet.time, 'monotonic', lambda: next(clock)), \
+                patch.object(pane_quiet.time, 'sleep', lambda seconds: None), \
+                contextlib.redirect_stderr(error):
+            self.assertEqual(pane_quiet.ready(self.C, self.N), 1)
+        self.assertIn('source readback mismatch', error.getvalue())
+        self.assertIn('expected companion=' + self.C, error.getvalue())
+        self.assertIn('nexus=' + self.N, error.getvalue())
+        self.assertIn('observed companion=' + 'e' * 40, error.getvalue())
+        self.assertTrue(opened)
+        self.assertTrue(all(url.endswith('/api/pane-quiet') for url in opened))
+
+    def test_ready_with_expectations_never_falls_back_to_the_page(self):
+        opened = []
+
+        def urlopen(url, timeout=None):
+            opened.append(url)
+            raise urllib.error.URLError('refused')
+        clock = iter(range(100))
+        with patch.object(pane_quiet.urllib.request, 'urlopen', urlopen), \
+                patch.object(pane_quiet.time, 'monotonic', lambda: next(clock)), \
+                patch.object(pane_quiet.time, 'sleep', lambda seconds: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pane_quiet.ready(self.C), 1)
+        self.assertTrue(opened)
+        self.assertTrue(all(url.endswith('/api/pane-quiet') for url in opened),
+                        'an expectation reads the source report, never the page as a proxy for it')
+
+
+class StartScriptWiringTests(unittest.TestCase):
+    """The drift alarm for start.sh's half of the gate: which commits it binds and verifies."""
+
+    def test_restart_binds_both_repositories_and_verifies_their_commits(self):
+        script = (Path(__file__).resolve().parents[1] / 'start.sh').read_text(encoding='utf-8')
+        self.assertIn('--refresh --refresh-repo workflowy-nexus-mcp-tools transcription-pane/start.sh -- "$@"', script)
+        self.assertIn('NEXUS_COMMIT="${OPC_TARGET_NEXUS_COMMIT:-}"', script)
+        self.assertIn('server_cmd+=(--nexus-commit "$NEXUS_COMMIT")', script)
+        self.assertIn('python3 "$HERE/tools/pane_quiet.py" "$@" || exit $?', script)
+        self.assertIn('ready_args=(--ready)', script)
+        self.assertIn('ready_args+=(--expect-companion "$COMPANION_COMMIT")', script)
+        self.assertIn('ready_args+=(--expect-nexus "$NEXUS_COMMIT")', script)
+        self.assertIn('companion ${COMPANION_COMMIT:0:8}, nexus ${NEXUS_COMMIT:0:8}', script)
 
 
 if __name__ == '__main__':

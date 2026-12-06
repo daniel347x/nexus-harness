@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -120,10 +121,20 @@ def boot_fixture(tmp_path, legacy, scenario='dark', unavailable=None, pane_remot
     text = source.read_text()
     clock_line = 'host_now() { printf \'%s\\n\' "$SECONDS"; }'
     assert clock_line in text
-    script.write_text(text.replace(clock_line, 'host_now() { host-clock; }'))
+    canonical_nexus = 'NEXUS_START="/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1"'
+    assert canonical_nexus in text
     start = root / 'workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1'
     start.parent.mkdir(parents=True)
     start.write_text('INERT NOT POWERSHELL; MUST NEVER BE EXECUTED')
+    text = text.replace(clock_line, 'host_now() { host-clock; }')
+    text = text.replace(canonical_nexus, f'NEXUS_START={shlex.quote(str(start))}')
+    script.write_text(text)
+    (root / 'opencode-companion/.published-source.json').write_text(json.dumps({
+        'schema': 1, 'repository': 'opencode-companion', 'remote': 'origin', 'branch': 'main',
+        'commit': '1' * 40, 'tree': '2' * 40,
+        'root': str((root / 'opencode-companion').resolve()),
+        'checkout': str((root / 'opencode-companion').resolve()),
+    }))
     home, bin_dir = tmp_path / 'home', tmp_path / 'bin'
     home.mkdir(); bin_dir.mkdir()
     leaf = home / '.config/opencode-companion/windows_mcp_connector_command'
@@ -261,3 +272,42 @@ def test_healthy_host_is_not_started_again(tmp_path):
     assert not any(name == 'bash' and Path(args[0]).name == 'claude_host.sh' and args[1:] == ['start']
                    for name, args in wire)
     assert not any(name == 'python3' and args[0] == '-' for name, args in wire)
+
+
+def test_start_after_reboot_uses_canonical_nexus_start(tmp_path):
+    """Real unedited start_after_reboot.sh targets the fixed canonical NEXUS Start script, not ../../ relative to snapshot."""
+    source = Path(__file__).with_name('start_after_reboot.sh')
+    raw = source.read_text(encoding='utf-8')
+    canonical = '/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1'
+    assert f'NEXUS_START="{canonical}"' in raw
+    assert '$HERE/../../workflowy-nexus-mcp-tools' not in raw
+    assert 'source_entry.sh' in raw
+    # Run the real unedited script from a snapshot-like directory where ../../workflowy-nexus-mcp-tools does not exist.
+    snap = tmp_path / 'runtime' / 'opencode-companion' / ('a' * 40)
+    (snap / 'scripts').mkdir(parents=True)
+    script = snap / 'scripts' / 'start_after_reboot.sh'
+    script.write_text(raw.replace('host_now() { printf \'%s\\n\' "$SECONDS"; }', 'host_now() { host-clock; }'), encoding='utf-8')
+    (snap / '.published-source.json').write_text(json.dumps({
+        'schema': 1, 'repository': 'opencode-companion', 'remote': 'origin', 'branch': 'main',
+        'commit': 'a' * 40, 'tree': 'b' * 40, 'root': str(snap.resolve()), 'checkout': str(tmp_path / 'primary'),
+    }), encoding='utf-8')
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'stub'
+    stub.write_text(STUB.replace('PYTHON', sys.executable + ' -S', 1))
+    stub.chmod(0o700)
+    for name in ('dirname', 'ip', 'awk', 'curl', 'seq', 'sleep', 'rm', 'bash', 'grep', 'wslpath',
+                 'pwsh.exe', 'cmd.exe', 'powershell.exe', 'head', 'python3', 'mkdir', 'install',
+                 'timeout', 'host-clock'):
+        (bin_dir / name).symlink_to(stub)
+    env = {**os.environ, 'PATH': str(bin_dir), 'STUB_ROOT': str(tmp_path), 'SCENARIO': 'dark',
+           'PYTHONDONTWRITEBYTECODE': '1'}
+    run = subprocess.run(['/bin/bash', str(script)], cwd=tmp_path, env=env,
+                         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    assert run.returncode == 0, run.stderr
+    wire = [json.loads(line) for line in (tmp_path / 'argv.jsonl').read_text().splitlines()]
+    if Path(canonical).is_file():
+        expected = 'Z:' + str(Path(canonical).resolve()).replace('/', '\\')
+        assert [args for name, args in wire if name == 'pwsh.exe'] == [['-NoProfile', '-File', expected]]
+    else:
+        assert 'selected Start unavailable' in run.stdout

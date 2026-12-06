@@ -358,3 +358,81 @@ def test_disposable_small_oom_and_independent_watch(tmp_path, monkeypatch, drop_
             assert stderr.count("the kernel killed a process from this command") == 1
             assert "the Manager's route accepted the notice" in stderr
             print(stderr.strip())
+
+
+def test_memory_cap_install_uses_commits_dir_and_relative_symlinks_no_sidecar(tmp_path, monkeypatch, capsys):
+    """The shim and every shell alias are commit-addressed relative symlinks; no sidecar, no unversioned copy, and
+    both the running watcher's cmdline commit and the installed link's commit are read for status."""
+    import shutil
+
+    commit, runtime_commit = "1" * 40, "2" * 40
+    install_root = tmp_path / "usr/local/lib/oc-memory-cap"
+    units_dir = tmp_path / "units"
+    config = cap.Profile(tmp_path / "state", "engine-room-tools")
+    monkeypatch.setattr(watcher.cap, "INSTALL_DIR", install_root)
+    monkeypatch.setattr(watcher.cap, "profile", lambda: config)
+    monkeypatch.setattr(watcher, "UNITS", units_dir)
+    monkeypatch.setattr(watcher.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+
+    def fake_sudo(*args):
+        command = args[0]
+        if command == "/usr/bin/install":
+            if "-d" in args:
+                for path in args[4:]:
+                    Path(path).mkdir(parents=True, exist_ok=True)
+                return
+            mode = args[args.index("-m") + 1]
+            source, target = Path(args[-2]), Path(args[-1])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            target.chmod(int(mode, 8))
+        elif command == "/usr/bin/ln":
+            target, staging = args[-2], args[-1]
+            Path(staging).unlink(missing_ok=True)
+            os.symlink(target, staging)
+        elif command == "/usr/bin/mv":
+            os.replace(Path(args[-2]), Path(args[-1]))
+        elif command == "/usr/bin/systemctl":
+            return
+        else:
+            raise AssertionError(args)
+
+    monkeypatch.setattr(watcher, "sudo", fake_sudo)
+    install_root.mkdir(parents=True)
+    legacy = install_root / "memory_cap_exec.py"
+    legacy.write_text("# a legacy unversioned copy\n", encoding="utf-8")
+
+    watcher.install(source={"commit": commit})
+    shim = install_root / "commits" / commit / "memory_cap_exec.py"
+    assert shim.is_file()
+    for name in (*cap.ALIASES, "memory_cap_exec.py"):
+        link = install_root / name
+        assert link.is_symlink() and os.readlink(link) == f"commits/{commit}/memory_cap_exec.py"
+    assert not list(install_root.rglob("source.json"))
+    unit = (units_dir / "oc-memory-cap-watch.service").read_text(encoding="utf-8")
+    assert f'ExecStart=/bin/bash "{watcher.launcher()}" memory_cap --watch' in unit
+    assert "/var/lib/opencode-companion/runtime" not in unit
+
+    # --status: the watcher's own /proc cmdline commit and the installed link's commit, read separately.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                              f"/var/lib/opencode-companion/runtime/opencode-companion/{runtime_commit}/scripts/oc_memory_cap.py"])
+
+    def status_run(argv, **kw):
+        if argv[:2] == ["/usr/bin/systemctl", "is-active"]:
+            return subprocess.CompletedProcess(argv, 0, "active\n", "")
+        if argv[:2] == ["/usr/bin/systemctl", "show"]:
+            return subprocess.CompletedProcess(argv, 0, f"{child.pid}\n", "")
+        raise AssertionError(argv)
+
+    try:
+        monkeypatch.setattr(watcher.cap, "INSTALL_DIR", Path("/usr/local/lib/oc-memory-cap"))
+        monkeypatch.setattr(watcher.os, "readlink", lambda path: f"commits/{commit}/memory_cap_exec.py")
+        monkeypatch.setattr(watcher.subprocess, "run", status_run)
+        watcher.status(config)
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+    shown = capsys.readouterr().out
+    assert f"watcher {runtime_commit[:8]} (its /proc cmdline)" in shown
+    assert f"shim {commit[:8]} (commits/{commit}/memory_cap_exec.py)" in shown

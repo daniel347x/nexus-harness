@@ -202,6 +202,7 @@ def test_async_reader_has_the_same_paging_and_old_host_fallback():
 @pytest.mark.parametrize('asynchronous', [False, True])
 def test_successor_stale_list_cursor_discards_prefix_and_reenumerates_same_selection_once(asynchronous):
     from claude_headless.client import HostError, alist_all, list_all
+    from claude_headless.errors import INVALID_LIST_CURSOR
     calls, successor = [], [False]
     old = [record(1, label='old prefix'), record(2)]
     new = [record(1, label='new prefix'), record(2), record(3)]
@@ -209,7 +210,7 @@ def test_successor_stale_list_cursor_discards_prefix_and_reenumerates_same_selec
         calls.append((method, params.copy()))
         if params.get('cursor') and not successor[0]:
             successor[0] = True
-            raise HostError('ValueError: invalid or stale list cursor')
+            raise HostError('ValueError: invalid or stale list cursor', code=INVALID_LIST_CURSOR)
         return list_view(new if successor[0] else old, params,
                          now=100, cursor_scope='successor' if successor[0] else 'old')
     selection = {'socket': '[ap:SOCKET]', 'summary': True, 'limit': 1}
@@ -232,10 +233,11 @@ def test_successor_stale_list_cursor_discards_prefix_and_reenumerates_same_selec
 
 def test_repeated_stale_list_cursor_stops_after_one_read_only_restart():
     from claude_headless.client import HostError, list_all
+    from claude_headless.errors import INVALID_LIST_CURSOR
     starts = []
     def call(method, **params):
         if params['cursor'] is not None:
-            raise HostError('ValueError: invalid or stale list cursor')
+            raise HostError('ValueError: invalid or stale list cursor', code=INVALID_LIST_CURSOR)
         starts.append(params)
         return {'records': [record(1)], 'has_more': True, 'cursor': 'host-generated'}
     with pytest.raises(HostError, match='stale list cursor'):

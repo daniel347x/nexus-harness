@@ -53,6 +53,18 @@
 
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ ! -f "$REPO/.published-source.json" ]; then
+  _ocu_refresh=1
+  for _ocu_a in "$@"; do
+    case "$_ocu_a" in
+      --check|-h|--help) _ocu_refresh=0; break ;;
+    esac
+  done
+  if [ "$_ocu_refresh" -eq 1 ]; then
+    exec /bin/bash "$REPO/scripts/source_entry.sh" --refresh scripts/oc_upgrade.sh -- "$@"
+  fi
+  exec /bin/bash "$REPO/scripts/source_entry.sh" scripts/oc_upgrade.sh -- "$@"
+fi
 BIN="$HOME/.opencode/bin/opencode"
 SRC_ROOT="$HOME/diagnostics/opencode-src"
 STATE="$HOME/.local/state/opencode-upgrade"

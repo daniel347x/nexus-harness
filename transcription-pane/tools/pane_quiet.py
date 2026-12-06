@@ -114,16 +114,39 @@ def wait(limit):
         time.sleep(2)
 
 
-def ready():
+def ready(expect_companion=None, expect_nexus=None):
     deadline = time.monotonic() + 15
+    need_source = bool(expect_companion or expect_nexus)
+    last_observed = None
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(PANE + "/", timeout=3) as response:
+            with urllib.request.urlopen(PANE + "/api/pane-quiet", timeout=3) as response:
                 if response.status == 200:
-                    return 0
+                    payload = json.loads(response.read())
+                    if not need_source:
+                        return 0
+                    comp = (payload.get("companion_source") or {}).get("commit") if isinstance(payload.get("companion_source"), dict) else None
+                    nex = (payload.get("nexus_source") or {}).get("commit") if isinstance(payload.get("nexus_source"), dict) else None
+                    last_observed = (comp, nex)
+                    if (not expect_companion or comp == expect_companion) and (not expect_nexus or nex == expect_nexus):
+                        return 0
         except (OSError, ValueError):
-            pass
+            if not need_source:
+                try:
+                    with urllib.request.urlopen(PANE + "/", timeout=3) as response:
+                        if response.status == 200:
+                            return 0
+                except (OSError, ValueError):
+                    pass
         time.sleep(0.5)
+    if need_source:
+        obs_c, obs_n = last_observed or (None, None)
+        print(
+            f"pane restart: source readback mismatch: expected companion={expect_companion or '*'} "
+            f"nexus={expect_nexus or '*'}, observed companion={obs_c} nexus={obs_n}",
+            file=sys.stderr,
+            flush=True,
+        )
     return 1
 
 
@@ -131,8 +154,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--max", type=float, default=None, help="give up after this many seconds (default: wait)")
     parser.add_argument("--ready", action="store_true", help="wait until the pane page answers")
+    parser.add_argument("--expect-companion", default=None, help="require this 40-hex companion commit on /api/pane-quiet")
+    parser.add_argument("--expect-nexus", default=None, help="require this 40-hex NEXUS commit on /api/pane-quiet")
     args = parser.parse_args(argv)
-    return ready() if args.ready else wait(args.max)
+    return ready(args.expect_companion, args.expect_nexus) if args.ready else wait(args.max)
 
 
 if __name__ == "__main__":

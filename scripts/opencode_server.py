@@ -92,9 +92,167 @@ PROBE_FAILURES = ('message="configuration normalization diagnostic"', 'message="
 PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import published_source  # noqa: E402
 from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
 from service_env import clean_env  # noqa: E402  — the service's and the proxy's environment, minus session identity
 from memory_cap_host import host_argv  # noqa: E402
+
+COMPANION_LEGACY_PLUGIN_FILES = frozenset({
+    'anthropic-cache-role.ts',
+    'billing-identity.ts',
+    'command-memory-cap.ts',
+    'context-status.ts',
+    'delete-guard.ts',
+    'mcp-fetch-timeout.ts',
+    'openai-usage-tap.ts',
+    'readable-prose.ts',
+    'relay-leg-guard.ts',
+    'runon-safeguard.ts',
+    'tool-output-stub.ts',
+})
+COMPANION_EXPECTED_PLUGIN_IDS = frozenset({
+    'opencode-companion.anthropic-cache-role',
+    'opencode-companion.billing-identity',
+    'opencode-companion.command-memory-cap',
+    'opencode-companion.context-status',
+    'opencode-companion.delete-guard',
+    'opencode-companion.mcp-fetch-timeout',
+    'opencode-companion.openai-usage-tap',
+    'opencode-companion.readable-prose',
+    'opencode-companion.relay-leg-guard',
+    'opencode-companion.runon-safeguard',
+    'opencode-companion.tool-output-guard',
+})
+_COMPANION_RUNTIME_PLUGIN_RE = re.compile(r'/opencode-companion/[0-9a-f]{40}/plugins/?$')
+
+
+def http_post(base: str, path: str, password: str, payload: dict | None = None, timeout: float = 5):
+    """POST JSON to one /api route of a throwaway server with Basic auth and unwrap RPC/API envelopes."""
+    auth = base64.b64encode(f'opencode:{password}'.encode()).decode()
+    raw = json.dumps({} if payload is None else payload).encode('utf-8')
+    req = urllib.request.Request(
+        base + path,
+        data=raw,
+        method='POST',
+        headers={
+            'Authorization': f'Basic {auth}',
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode('utf-8', errors='replace').strip()[:2000]
+        raise RuntimeError(f'{path} -> HTTP {e.code}: {body or e.reason}') from e
+    if isinstance(data, dict) and 'output' in data:
+        return data['output']
+    return data['data'] if isinstance(data, dict) and 'data' in data else data
+
+
+def rendered_agent_bytes() -> dict[str, bytes]:
+    """Render OpenCode agent files purely in memory without mutating any tracked checkout file."""
+    import build_manager_gpt_agent
+    import build_manager_quick_agent
+
+    agents: dict[str, bytes] = {}
+    for p in opencode_agent_files():
+        agents[p.name] = p.read_bytes()
+    if 'manager-quick.md' in agents or (REPO / 'agents/agent/manager-quick.md').is_file():
+        agents['manager-quick.md'] = build_manager_quick_agent.render().encode('utf-8')
+    if 'manager-gpt.md' in agents or (REPO / 'agents/agent/manager-gpt.md').is_file():
+        agents['manager-gpt.md'] = build_manager_gpt_agent.render().encode('utf-8')
+    return agents
+
+
+def _is_companion_plugin_entry(entry: object, plugin_dir: Path, canonical_plugins: Path) -> bool:
+    if not isinstance(entry, str):
+        return False
+    stripped = entry.rstrip('/')
+    if _COMPANION_RUNTIME_PLUGIN_RE.search(stripped):
+        return True
+    try:
+        resolved = Path(stripped).resolve()
+    except OSError:
+        return False
+    return resolved in {plugin_dir.resolve(), (REPO / 'plugins').resolve(), canonical_plugins.resolve()}
+
+
+def rendered_opencode_config(plugin_dir: Path) -> bytes:
+    """Render opencode.json referencing the candidate/bound plugins/ directory package."""
+    cfg = repo_config()
+    canonical_plugins = published_source.stable_entry('plugins', origin=__file__)
+    existing_plugins = cfg.get('plugins') if isinstance(cfg.get('plugins'), list) else []
+    kept = [entry for entry in existing_plugins if not _is_companion_plugin_entry(entry, plugin_dir, canonical_plugins)]
+    kept.append(str(plugin_dir.resolve()))
+    cfg['plugins'] = kept
+    return (json.dumps(cfg, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
+def fetch_plugin_source_rpc(*, base: str | None = None, password: str | None = None, timeout: float = 5.0) -> dict:
+    """Query POST /api/rpc/opencode-companion.source/status on a throwaway probe or live OpenCode server."""
+    if base is not None and password is not None:
+        result = http_post(base, '/api/rpc/opencode-companion.source/status', password, {'input': {}}, timeout=timeout)
+    else:
+        raw = oc_call('POST', '/api/rpc/opencode-companion.source/status', {'input': {}}, timeout=int(max(1, round(timeout))))
+        result = raw['output'] if isinstance(raw, dict) and 'output' in raw else raw
+    if not isinstance(result, dict):
+        raise RuntimeError(f'opencode-companion.source/status returned non-object payload: {result!r}')
+    return result
+
+
+def verify_active_plugin_source(
+    *,
+    expected_commit: str | None = None,
+    expected_plugin_dir: Path | None = None,
+    base: str | None = None,
+    password: str | None = None,
+    wait_seconds: float = 15.0,
+    poll_interval: float = 0.5,
+    require_unbound: bool = False,
+) -> dict:
+    """Verify the active OpenCode plugin bundle reports all 11 plugins, expected plugin_dir, and expected commit."""
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    last_error = 'opencode-companion.source/status RPC did not answer'
+    while True:
+        try:
+            status = fetch_plugin_source_rpc(base=base, password=password, timeout=5.0)
+            problems: list[str] = []
+            if status.get('schema') != 1:
+                problems.append(f"unexpected RPC schema {status.get('schema')!r}")
+            loaded_plugins = status.get('plugins')
+            if not isinstance(loaded_plugins, list):
+                problems.append('RPC payload missing plugins list')
+            else:
+                missing_ids = sorted(COMPANION_EXPECTED_PLUGIN_IDS - set(loaded_plugins))
+                if missing_ids:
+                    problems.append(f"missing active companion plugin(s): {', '.join(missing_ids)}")
+            if expected_plugin_dir is not None:
+                actual_dir = status.get('plugin_dir')
+                if not isinstance(actual_dir, str) or not actual_dir:
+                    problems.append('RPC payload missing plugin_dir')
+                elif Path(actual_dir).resolve() != Path(expected_plugin_dir).resolve():
+                    problems.append(
+                        f"plugin_dir mismatch: expected {Path(expected_plugin_dir).resolve()}, got {actual_dir}"
+                    )
+            actual_source = status.get('companion_source')
+            if expected_commit is not None:
+                actual_commit = actual_source.get('commit') if isinstance(actual_source, dict) else None
+                if actual_commit != expected_commit:
+                    problems.append(
+                        f"companion_source.commit mismatch: expected {expected_commit}, got {actual_commit or 'none'}"
+                    )
+            elif require_unbound and actual_source is not None:
+                problems.append(f"expected unbound companion_source=None for --check, got {actual_source!r}")
+            if not problems:
+                return status
+            last_error = '; '.join(problems)
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'Active OpenCode plugin source verification failed: {last_error}')
+        time.sleep(poll_interval)
 
 
 def http_get(base: str, path: str, password: str, timeout: float = 5):
@@ -205,8 +363,8 @@ def _logfmt_fields(line: str) -> dict[str, str]:
 
 
 def repo_plugin_names() -> set[str]:
-    """The plugin filenames this repo installs. Anything else in ~/.config/opencode/plugins/ is not ours."""
-    return {p.name for p in (REPO / 'plugins').glob('*.ts')}
+    """The plugin filenames/IDs owned by this repo. Anything else in ~/.config/opencode/plugins/ is foreign."""
+    return set(COMPANION_LEGACY_PLUGIN_FILES) | {'index.ts', 'source-context.ts', 'opencode-companion.bundle'}
 
 
 def _foreign_plugin_file(line: str, installed: Path, ours: set[str]) -> Path | None:
@@ -288,19 +446,10 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 #   id=oc-server@probe_candidate_config,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Probe the installed files overlaid with this checkout's config, plugins and agents on a throwaway server with private homes and password. Reject config diagnostics, failed plugins or missing agents before install; this validates the candidate, not its Git revision.,
+#   comment=Probes staged config pointing at the candidate plugins/ directory package and in-memory rendered agents on a throwaway server, verifying /api/agent, zero diagnostics and active opencode-companion.source/status RPC identity without mutating tracked files.,
 # ]
 def probe_candidate_config() -> str | None:
-    """None if OpenCode accepts the candidate files about to be installed, else what went wrong.
-
-    The staged tree mirrors the install below (copy-only overlay): the installed opencode.json, agents/ and plugins/,
-    then the repo's config/opencode.json, plugins/*.ts and agents/agent/*.md on top. (agents/AGENTS.md is not
-    config: it installs to ~/AGENTS.md, a plain instruction file OpenCode does not validate.)
-    A foreground `opencode serve` with its own config, data and state homes and its own password never reads or writes
-    the service's settings, registration or database. It must answer /api/agent with every repo agent, and its warnings
-    (--print-logs) must hold no configuration diagnostic and no failed plugin. A foreign-plugin-only failure is moved
-    aside by main, which probes again; this function itself only reports. ~5 s.
-    """
+    """None if OpenCode accepts the candidate directory plugin package and in-memory rendered agents, else diagnostic."""
     root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
     cfg = root / 'config' / 'opencode'
     cfg.mkdir(parents=True)
@@ -310,15 +459,17 @@ def probe_candidate_config() -> str | None:
         for sub in ('agents', 'plugins'):
             if (CONFIG_HOME / sub).is_dir():
                 shutil.copytree(CONFIG_HOME / sub, cfg / sub)
-        overlay = [(REPO / 'config/opencode.json', cfg / 'opencode.json')]
-        overlay += [(p, cfg / 'plugins' / p.name) for p in sorted((REPO / 'plugins').glob('*.ts'))]
-        overlay += [(p, cfg / 'agents' / p.name) for p in opencode_agent_files()]
+        # Remove only owned legacy companion plugin copies; keep foreign plugins so move_aside_foreign_plugins works.
+        if (cfg / 'plugins').is_dir():
+            for name in COMPANION_LEGACY_PLUGIN_FILES:
+                (cfg / 'plugins' / name).unlink(missing_ok=True)
+        (cfg / 'opencode.json').write_bytes(rendered_opencode_config(REPO / 'plugins'))
+        agents_dir = cfg / 'agents'
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        for name, content in rendered_agent_bytes().items():
+            (agents_dir / name).write_bytes(content)
         for p in claude_only_agent_files():              # never staged, as never installed (D6)
-            (cfg / 'agents' / p.name).unlink(missing_ok=True)
-        for s, d in overlay:
-            if s.is_file():
-                d.parent.mkdir(parents=True, exist_ok=True)
-                d.write_bytes(s.read_bytes())
+            (agents_dir / p.name).unlink(missing_ok=True)
         if subprocess.run(['ss', '-H', '-ltn', f'sport = :{PROBE_PORT}'], capture_output=True, text=True, timeout=5).stdout.strip():
             return f'the config-check port {PROBE_PORT} is busy; free it and rerun'
         used, limit = inotify_instances()
@@ -373,6 +524,19 @@ def probe_candidate_config() -> str | None:
                         for m in [[a for a in repo_agents() if a not in loaded]] if m]
             time.sleep(1.5)                         # let the boot-time warnings reach the log
             problems += probe_failures((root / 'probe.log').read_text(errors='replace'), cfg)
+            if not problems:
+                bound_ident = published_source.identity_from_file(__file__)
+                try:
+                    verify_active_plugin_source(
+                        expected_commit=bound_ident['commit'] if bound_ident else None,
+                        expected_plugin_dir=(REPO / 'plugins').resolve(),
+                        base=base,
+                        password=password,
+                        wait_seconds=10.0,
+                        require_unbound=(bound_ident is None),
+                    )
+                except RuntimeError as exc:
+                    problems.append(str(exc))
             return '\n  '.join(problems) if problems else None
         finally:
             try:
@@ -594,19 +758,25 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
     return True
 
 
+def write_if_changed(data: bytes, dst: Path) -> bool:
+    if dst.is_file() and dst.read_bytes() == data:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(data)
+    return True
+
+
 # @beacon[
 #   id=oc-server@install_files,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Copies this checkout's config, plugins, OpenCode agents and home instructions into the installed locations after the probe. Keeps the previous config and removes only named global instructions and Claude-only agents. Returns config-byte change, not a loaded-code or commit identity; activation reloads only for that config change.,
+#   comment=Installs rendered opencode.json (referencing the bound commit's plugins/ directory), in-memory rendered manager agents and ~/AGENTS.md; deletes the eleven legacy copied companion plugins while leaving foreign plugins untouched and writing no sidecar manifest.,
 # ]
 def install_files() -> bool:
-    """The repo's files into ~/.config/opencode, and the worker instructions into ~/AGENTS.md. Copy-only: never
-    deletes an installed file, except a global ~/.config/opencode/AGENTS.md, which would reach every session, and an
-    installed copy of a Claude-Code-only agent file (claude_code_only), which OpenCode must never run.
-    Returns whether opencode.json changed (byte comparison), not whether any other installed file changed."""
+    """Install rendered opencode.json (pointing at REPO/plugins), in-memory rendered agents, and ~/AGENTS.md.
+    Deletes the 11 legacy copied companion plugins while preserving foreign plugins; writes no sidecar manifest."""
     dest = CONFIG_HOME / 'opencode.json'
-    data = (REPO / 'config/opencode.json').read_bytes()
+    data = rendered_opencode_config(REPO / 'plugins')
     config_changed = not dest.is_file() or dest.read_bytes() != data
     if not config_changed:
         print('Installed opencode.json: already current.', flush=True)
@@ -623,10 +793,23 @@ def install_files() -> bool:
     if stale.is_file():
         stale.unlink()
         print('Removed the global ~/.config/opencode/AGENTS.md (it would reach every session, the Manager\'s included).', flush=True)
-    for label, files, sub in (('plugins', sorted(REPO.glob('plugins/*.ts')), 'plugins'),
-                              ('agents', opencode_agent_files(), 'agents')):
-        changed = [p.name for p in files if copy_if_changed(p, CONFIG_HOME / sub / p.name)]
-        print(f"Installed {label}: {', '.join(changed) if changed else 'already current'}.", flush=True)
+    plugins_dir = CONFIG_HOME / 'plugins'
+    removed_legacy: list[str] = []
+    if plugins_dir.is_dir():
+        for name in sorted(COMPANION_LEGACY_PLUGIN_FILES):
+            legacy = plugins_dir / name
+            if legacy.is_file() or legacy.is_symlink():
+                legacy.unlink()
+                removed_legacy.append(name)
+    if removed_legacy:
+        print(f"Removed legacy copied companion plugin(s) from ~/.config/opencode/plugins/: {', '.join(removed_legacy)}.", flush=True)
+    else:
+        print('Legacy copied companion plugins: none present.', flush=True)
+    changed_agents = [
+        name for name, content in sorted(rendered_agent_bytes().items())
+        if write_if_changed(content, CONFIG_HOME / 'agents' / name)
+    ]
+    print(f"Installed agents: {', '.join(changed_agents) if changed_agents else 'already current'}.", flush=True)
     claude_only = claude_only_agent_files()
     if claude_only:
         removed = []
@@ -708,7 +891,7 @@ def sweep_strands(what: str) -> None:
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Replaces the separately installed OpenCode binary in handoff order: guarded proxy restart, ticket, exact host stop, settings and service start. Warm leaves the proxy running. The spawn leaves the tools slice and strips caller identity; neither path updates Git or reloads other companion processes.,
+#   comment=Replaces the separately installed OpenCode binary in handoff order: bound-snapshot proxy restart (guarded only), PTY handoff ticket, exact stop, service settings and start outside the tools slice with stripped caller identity.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int, set[str] | None]:
     """Stop the service (when one runs) and start it again; wait for the new server process. With a PTY handoff the
@@ -776,7 +959,7 @@ def _receipt_mod():
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs the shared probe and installer from REPO derived from this file, never from origin/main. Activate copies and reloads changed config only; warm replaces OpenCode while workers run, and guarded requires fleet idle. Keeps the existing foreign-plugin retry, Manager checks, PTY handoff, readiness and strand sweep; optional JSON reports the typed command outcome.,
+#   comment=Runs OpenCode probe, install, reload or replacement from the bound published snapshot refreshed at entry (--check stays an isolated invoking-checkout candidate check with zero tracked writes) and verifies active plugin source via RPC.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
@@ -800,15 +983,8 @@ def main(argv: list[str] | None = None) -> int:
     # Activation lets the existing probe diagnose even malformed JSON before anything is installed.
     # The restart path still reads the config first for its daemon/proxy checks.
     cfg = {} if activate else repo_config()
-    # manager-quick.md is generated from quick-worker/AGENTS.md (its one source) before the config check reads the agents.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import build_manager_quick_agent
-    if build_manager_quick_agent.build():
-        print('Regenerated agents/agent/manager-quick.md from quick-worker/AGENTS.md (commit it).', flush=True)
-    # manager-gpt.md (the GPT Manager) is generated from manager.md plus the GPT overlay in agents/manager-gpt/.
-    import build_manager_gpt_agent
-    if build_manager_gpt_agent.build():
-        print('Regenerated agents/agent/manager-gpt.md from manager.md + agents/manager-gpt/ (commit it).', flush=True)
+    bound_source = published_source.identity_from_file(__file__)
+    expected_commit = bound_source['commit'] if bound_source else None
     gate = None if check_only or activate else workflowy_gate(cfg)
     problem = probe_candidate_config()
     moved: list[Path] = []
@@ -829,7 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError('OpenCode would REJECT the candidate config, so nothing was '
                            f'installed and the running service is untouched.{note} Fix it in the repo and rerun.\n  {problem}')
     print(f'Config check: the candidate config loads cleanly with all {len(repo_agents())} repo agents '
-          '(throwaway server, own homes).', flush=True)
+          '(throwaway server, own homes, directory plugin RPC verified).', flush=True)
     if check_only:
         if want_json:
             _receipt_mod().emit_receipt('dry_run')
@@ -847,6 +1023,25 @@ def main(argv: list[str] | None = None) -> int:
             sweep_strands('config reload')
         else:
             print('No reload: opencode.json is unchanged.', flush=True)
+        rpc_status = verify_active_plugin_source(
+            expected_commit=expected_commit,
+            expected_plugin_dir=(REPO / 'plugins').resolve(),
+            wait_seconds=15.0,
+        )
+        active_commit = (rpc_status.get('companion_source') or {}).get('commit')
+        print(
+            f"Active companion plugin RPC: commit={active_commit[:8] if active_commit else 'unbound'} "
+            f"plugins={len(rpc_status.get('plugins') or [])} dir={rpc_status.get('plugin_dir')}.",
+            flush=True,
+        )
+        fetch_src = rpc_status.get('mcp_fetch_wrapper_source')
+        fetch_commit = fetch_src.get('commit') if isinstance(fetch_src, dict) else fetch_src
+        if expected_commit and fetch_commit != expected_commit:
+            print(
+                f"Note: mcp-fetch-timeout's process-wide fetch wrapper stays on {fetch_commit!r} "
+                f"(target {expected_commit[:8]}) until a warm or guarded OpenCode service replacement.",
+                flush=True,
+            )
         print('Plugins and agent files hot-load automatically; agent updates reach running sessions at their next turn. '
               '~/AGENTS.md reaches new sessions; existing sessions keep instructions they already read.', flush=True)
         print('No OpenCode restart; proxy untouched. Still requires a real OpenCode restart: binary upgrades, service '
@@ -871,6 +1066,17 @@ def main(argv: list[str] | None = None) -> int:
     pid, handed = replace_service(old_pid, warm=warm, cfg=cfg)
     info = oc_info()
     print(f'OpenCode service: UP (pid {pid}, version {info.get("version")}).', flush=True)
+    rpc_status = verify_active_plugin_source(
+        expected_commit=expected_commit,
+        expected_plugin_dir=(REPO / 'plugins').resolve(),
+        wait_seconds=15.0,
+    )
+    active_commit = (rpc_status.get('companion_source') or {}).get('commit')
+    print(
+        f"Active companion plugin RPC: commit={active_commit[:8] if active_commit else 'unbound'} "
+        f"plugins={len(rpc_status.get('plugins') or [])} dir={rpc_status.get('plugin_dir')}.",
+        flush=True,
+    )
     print('Checking MCP servers (a fresh uv install may take time) ...', flush=True)
     deadline = time.monotonic() + 120
     states: dict = {}

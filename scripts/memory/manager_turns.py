@@ -4,8 +4,10 @@ One read-only reader for every caller that needs the Manager's conversations as 
 (``desk_feed``), ``oc.sh desk conversation``, and any later index of the Manager's own words.
 
 conversations() -> ([Conversation], info): every Manager conversation, newest activity first. History's archive
-    (role manager; the memory's own seats excluded, as level 1 excludes them) and, for a Claude Manager whose live
-    transcript is newer than History's copy (or not in History yet), that transcript through History's own reducer.
+    (role manager; the memory's own seats excluded, as level 1 excludes them) and every live Manager source: a
+    Claude transcript newer than History's copy (or not in History yet) through History's own reducer, and a Neon
+    (Antigravity) Manager execution through the same ``oc_history.Sources`` read-only interface (one shared reader:
+    AntigravityLive). Each live source fails on its own, recorded under info["claude"] / info["agy"].
 entries(conversation, turns) -> [Entry]: text only. Dan's turns by level 1's classifier (his own or relayed words,
     reply wrappers unwrapped); the Manager's text replies (consecutive replies joined), never a tool call; every other
     user-role message (an inbox batch, a program's or the Desk's message, a task notification) as a marker naming
@@ -37,17 +39,20 @@ NY = ZoneInfo("America/New_York")
 DEFAULTS = {"recent_chars": 60000, "recent_sessions": 2, "per_turn": 4000,
             "program_chars": 12000, "program_sessions": 8, "programs_chars": 48000}
 NEW_SESSION_HOURS = 2   # a Manager transcript newer than this and unknown to History is checked with the host
+ANTIGRAVITY = "antigravity:"   # oc_pins.py's permanent live key: antigravity:agy-‹host UUID›
 
 
 @dataclass
 class Conversation:
-    key: str                  # History's key: claude:cc-… or opencode:ses_…
-    id: str                   # cc-… or ses_…
+    key: str                  # History's key: claude:cc-…, opencode:ses_… or antigravity:agy-…
+    id: str                   # cc-…, ses_… or agy-…
     name: str                 # Manager-Session-NNN when known, else the id
     last_at: int              # newest activity, epoch ms
     source: str = "history"   # history | live
-    path: str | None = None   # the live transcript, when source is live
+    path: str | None = None   # the live Claude transcript, when source is live
     archived_at: int = 0
+    backend: str = "claude"   # claude | opencode | antigravity
+    record: dict | None = None   # an Antigravity live execution record, reduced through oc_history.Sources
 
 
 @dataclass
@@ -81,29 +86,87 @@ def _folder(root: Path, cwd: str) -> Path:
 
 
 # @beacon[
+#   id=opc-memory@antigravity_live,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=The one live Neon (Antigravity) Manager source shared by the Desk conversation feed and memory's live search: committed executions through oc_history.Sources (typed Managers only, memory seats excluded) reduced by History's one native reducer, so live and archived turns carry the same key, message id and clock.,
+# ]
+class AntigravityLive:
+    """Live Neon (Antigravity) Manager conversations through History's one read-only committed-Store interface.
+
+    ``sources`` is an ``oc_history.Sources`` (or a fixture with its three Antigravity methods: ``antigravity_list``,
+    ``antigravity_session`` and ``antigravity_reduce``); None builds the default one lazily, so importing this module
+    never needs History. Conversations keep the session row's exact ``key``/``id``, so a live turn's ref is the same
+    ref History later archives, and each turn's own clock is preserved by the shared reducer.
+    """
+
+    def __init__(self, sources=None):
+        self._sources = sources
+
+    @property
+    def sources(self):
+        if self._sources is None:
+            from oc_history import Sources
+            self._sources = Sources()
+        return self._sources
+
+    def conversations(self) -> list[Conversation]:
+        """Typed Managers only; a Desk, proxy or claim-writer seat is never Dan's Manager feed."""
+        sources = self.sources
+        build = getattr(sources, "antigravity_session", None)
+        if build is None:
+            from oc_history import antigravity_session as build
+        found = []
+        for record in sources.antigravity_list(role="Manager") or ():
+            row = build(record)
+            key, sid = str(row.get("key") or ""), str(row.get("id") or "")
+            if not key or not sid or str(row.get("role", "")).lower() != "manager":
+                continue
+            if l1_history.excluded_source(row):
+                continue
+            found.append(Conversation(key=key, id=sid,
+                                      name=row.get("chosen_name") or row.get("title") or sid,
+                                      last_at=int(row.get("last_at") or row.get("created_at") or 0),
+                                      source="live", backend="antigravity", record=record))
+        return found
+
+    def turns(self, conversation: Conversation) -> list[dict]:
+        return list(self.sources.antigravity_reduce(conversation.record).turns)
+
+
+def antigravity_live(agy=None):
+    """The live Antigravity source: the one shared reader, or an injected fixture with conversations()/turns()."""
+    return AntigravityLive() if agy is None or agy is True else agy
+
+
+# @beacon[
 #   id=opc-memory@manager_conversations,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Lists Manager conversations with memory seats excluded; feeds prefer newer live transcripts through History's reducer while archive-only incremental ingest selects the same conversations without a second reader.,
+#   comment=Lists Manager conversations with memory seats excluded; feeds prefer newer live Claude transcripts through History's reducer and live Neon Manager executions through the shared AntigravityLive source, each live read failing on its own, while archive-only incremental ingest selects the same conversations without a second reader.,
 # ]
 def conversations(*, now_ms: int | None = None, archive_path=None, rows: list[dict] | None = None, host=None,
-                  projects=None, live: bool = True, after: int = 0) -> tuple[list[Conversation], dict]:
-    """→ (conversations newest first, {"live": "on"|"off", "reason"?}). Read-only; the seams are for tests."""
+                  projects=None, live: bool = True, after: int = 0, agy=None) -> tuple[list[Conversation], dict]:
+    """→ (conversations newest first, {"live": "on"|"off", "reason"?, "agy"?, "claude"?}). Read-only; the seams are
+    for tests. ``agy`` is the live Neon source (None: the shared oc_history reader; False: not read; an object:
+    conversations()/turns())."""
     now_ms = now_ms or int(time.time() * 1000)
     rows = l1_history.history_rows(bodies=False, archive_path=archive_path, after=after) if rows is None else rows
     found: dict[str, Conversation] = {}
     folders = set()
     for row in rows:
+        key = str(row.get("key") or "")
+        backend = str(row.get("backend") or ("antigravity" if key.startswith(ANTIGRAVITY) else "claude"))
         found[row["id"]] = Conversation(
-            key=row["key"], id=row["id"], name=row.get("chosen_name") or row.get("title") or row["id"],
+            key=key, id=row["id"], name=row.get("chosen_name") or row.get("title") or row["id"],
             last_at=int(row.get("last_at") or row.get("archived_at") or 0),
-            archived_at=int(row.get("archived_at") or 0))
+            archived_at=int(row.get("archived_at") or 0), backend=backend)
         if str(row["id"]).startswith("cc-") and _cwd(row):
             folders.add(_cwd(row))
     if not live:
         return sorted(found.values(), key=lambda c: (c.last_at, c.id), reverse=True), {
             "live": "off", "reason": "archive-only read"}
-    info = {"live": "on"}
+    claude_error = None
     try:
         if projects is None:
             from oc_claude_view import PROJECTS as projects
@@ -132,7 +195,33 @@ def conversations(*, now_ms: int | None = None, archive_path=None, rows: list[di
                                           name=record.get("chosen_name") or record.get("title") or eid,
                                           last_at=mtime, source="live", path=str(path))
     except Exception as error:   # the live read is best effort: History's copy (15 minutes behind at most) remains
-        info = {"live": "off", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+        claude_error = f"{type(error).__name__}: {str(error)[:160]}"
+    neon = None
+    if agy is not False:
+        try:
+            live = antigravity_live(agy).conversations()   # one complete read before any merge
+            for conv in live:
+                known = found.get(conv.id)
+                if known is not None:
+                    if conv.last_at > known.last_at:   # History's copy is behind the live Neon session
+                        known.source, known.record, known.last_at = "live", conv.record, conv.last_at
+                    known.backend = conv.backend
+                    continue
+                found[conv.id] = conv
+            neon = {"live": "on"}
+        except Exception as error:   # one live source's failure never hides another's
+            neon = {"live": "off", "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+        if claude_error is None or neon["live"] == "on":
+            info = {"live": "on"}
+        else:
+            info = {"live": "off", "reason": claude_error}
+        info["agy"] = neon
+        if claude_error is not None and neon["live"] == "on":
+            info["claude"] = {"live": "off", "reason": claude_error}
+    elif claude_error is not None:
+        info = {"live": "off", "reason": claude_error}
+    else:
+        info = {"live": "on"}
     return sorted(found.values(), key=lambda c: (c.last_at, c.id), reverse=True), info
 
 
@@ -152,12 +241,17 @@ def history_turns(key: str, *, archive_path=None) -> list[dict]:
     return json.loads(zlib.decompress(body) if "zlib" in (codec or "zlib") else body)
 
 
-def turns(conversation: Conversation, *, archive_path=None, reducer: Callable | None = None) -> list[dict]:
-    """The conversation's turns: its live transcript when that is newer than History's copy, else History's body."""
-    if conversation.source == "live" and conversation.path:
-        if reducer is None:
-            from oc_history import reduce_claude as reducer
-        return reducer(conversation.path).turns
+def turns(conversation: Conversation, *, archive_path=None, reducer: Callable | None = None,
+          agy=None) -> list[dict]:
+    """The conversation's turns: a live Neon execution through the shared source, its live Claude transcript when
+    that is newer than History's copy, else History's body."""
+    if conversation.source == "live":
+        if conversation.backend == "antigravity":
+            return antigravity_live(agy).turns(conversation)
+        if conversation.path:
+            if reducer is None:
+                from oc_history import reduce_claude as reducer
+            return reducer(conversation.path).turns
     return history_turns(conversation.key, archive_path=archive_path)
 
 
@@ -257,13 +351,13 @@ def block(entry: Entry, per_turn: int) -> str:
 class Reader:
     """Read each conversation's entries once per selection (one reader per feed)."""
 
-    def __init__(self, archive_path=None, reducer=None, read=None):
-        self.archive_path, self.reducer, self.read, self.cache = archive_path, reducer, read, {}
+    def __init__(self, archive_path=None, reducer=None, read=None, agy=None):
+        self.archive_path, self.reducer, self.read, self.agy, self.cache = archive_path, reducer, read, agy, {}
 
     def __call__(self, conversation: Conversation) -> list[Entry]:
         if conversation.id not in self.cache:
             reduced = (self.read(conversation) if self.read else
-                       turns(conversation, archive_path=self.archive_path, reducer=self.reducer))
+                       turns(conversation, archive_path=self.archive_path, reducer=self.reducer, agy=self.agy))
             self.cache[conversation.id] = entries(conversation, reduced)
         return self.cache[conversation.id]
 
@@ -368,15 +462,16 @@ def core_of(program) -> str | None:
 #   id=opc-memory@manager_select,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=One selection for the Desk's run input and oc.sh desk conversation: Dan's newest stretch of conversation with the Manager (within the recent budget across at most the recent sessions) and, per program named, the recent Manager turns naming its AP-ID core with their neighbours, skipping turns already shown and sharing one budget across programs. A program whose turns cannot be read carries its error; it never stops the others.,
+#   comment=Select the Desk's recent conversation and per-program neighbouring turns through the shared Claude and Neon live readers or archived History, preserving the existing session and character budgets and exact references. Native discovery and turn reduction use the same Antigravity source; a failed program read never stops the others.,
 # ]
 def select(programs=(), *, include_recent=True, cfg: dict | None = None, now_ms=None, archive_path=None, rows=None,
-           host=None, projects=None, reducer=None, read=None, **overrides) -> dict:
+           host=None, projects=None, reducer=None, read=None, agy=None, **overrides) -> dict:
     """→ {budget, info, newest, recent: [(conversation, entries, whole?)], programs: [{core, windows, above, error,
-    skipped}]}. Raises only when the conversations themselves cannot be listed (History unreadable)."""
+    skipped}]}. The same Antigravity source supplies discovery and turns. Raises only when History cannot be listed."""
     budget = settings(cfg, **overrides)
-    convs, info = conversations(now_ms=now_ms, archive_path=archive_path, rows=rows, host=host, projects=projects)
-    reader = Reader(archive_path=archive_path, reducer=reducer, read=read)
+    convs, info = conversations(now_ms=now_ms, archive_path=archive_path, rows=rows, host=host, projects=projects,
+                                agy=agy)
+    reader = Reader(archive_path=archive_path, reducer=reducer, read=read, agy=agy)
     picked = recent(convs, reader, chars=budget["recent_chars"], sessions=budget["recent_sessions"],
                     per_turn=budget["per_turn"]) if include_recent else []
     shown = {(e.sid, e.seq) for _, found, _ in picked for e in found}

@@ -17,7 +17,10 @@
 # 5 timeout (the job is still running detached — poll system.job.status; do NOT launch again).
 # Give the bash tool ~12 minutes so the script's own 10-minute cap fires first.
 set -euo pipefail
-HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
+  exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_map_refresh.sh -- "$@"
+fi
 [ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER-or-FILE uuid>\" --mode folder|file [--no-probe] [--expect-symbol NAME] [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
 
 # --- interpreter with fastmcp
@@ -53,5 +56,14 @@ if [ -z "${WORKFLOWY_BROKER_TOKEN:-}" ] && [ -z "${WORKFLOWY_BROKER_TOKEN_FILE:-
   export WORKFLOWY_BROKER_TOKEN_FILE="$TOK"
 fi
 
-cd "$HERE/.."
-exec "$PY" -X utf8 scripts/oc_map_refresh.py "$@"
+if [ -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
+  _OC_CHECKOUT="$("$PY" - "$_BOUND_SCRIPTS/../.published-source.json" <<'EOF'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["checkout"])
+EOF
+)"
+  cd "$_OC_CHECKOUT"
+else
+  cd "$_BOUND_SCRIPTS/.."
+fi
+exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_map_refresh.py" "$@"

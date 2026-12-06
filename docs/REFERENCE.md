@@ -1014,8 +1014,9 @@ folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
 and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
 The printed start and structured `report.start` both go through `seat quick` with row `RESEARCH.explain`.
-Opus xhigh remains the default. At launch, the program's allocator `prose worker` seat default takes precedence;
-closed or walled families step down on the existing `prose_writers` ladder, with company-facing exclusions.
+Opus xhigh remains the default. At launch, the program's allocator `prose worker` seat can replace that built-in
+choice; a different explicit `--agent` takes precedence over the overlay. Closed or walled families still step down
+on the existing `prose_writers` ladder, with company-facing exclusions.
 The selected Claude login is checked separately from its family: report support uses subscription room, never
 paid extra usage reserved for Managers. Updates through `--reuse` follow the same launch path. Nothing running is moved.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
@@ -2195,7 +2196,7 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1, Opus 5.5 or Neon at xhigh, by room) that a
 program's Conductor starts in two modes: **clock mode** (default, every two to six hours to find any way the program
 could finish sooner; rewrites `🏎️ Wall-clock hot list`) and **Tower mode** (`--mode tower`, clearing non-trivial
-specifications on mapped source at takeoff and landing; reports in its socket without touching the hot list or clock
+specifications on mapped source in one combined flight by default, or optional takeoff and landing; reports in its socket without touching the hot list or clock
 cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code:
 `scripts/oc_optimizer.py`.
 
@@ -2206,7 +2207,7 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
   `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait. With `--mode tower`, picks from
   the same frontier ladder (exit 3 when no rung is open) without blocking on a running clock pass, builds no telemetry
   digest, writes `⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · ‹agent›` (#prog-recon) with a Tower
-  takeoff/landing prompt, records only `tower_history` in the program state file (leaving clock-mode `last_start`,
+  clearance prompt (one combined flight by default, or optional takeoff/landing), records only `tower_history` in the program state file (leaving clock-mode `last_start`,
   `last_done`, `skip`, `reminders`, hot list and `done` untouched), and prints the background wait.
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--json]`: the pass state, one

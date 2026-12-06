@@ -54,7 +54,7 @@ READ_TIMEOUT = 2.0                     # seconds a read waits on the archiver's 
 SAFE_INTEGER = 2**53 - 1
 REF = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
 _UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-_KEY = rf'(?:claude:cc-{_UUID}(?:/agent-[A-Za-z0-9_-]{{1,256}})?|opencode:ses_[A-Za-z0-9]{{8,64}})'
+_KEY = rf'(?:claude:cc-{_UUID}(?:/agent-[A-Za-z0-9_-]{{1,256}})?|antigravity:agy-{_UUID}|opencode:ses_[A-Za-z0-9]{{8,64}})'
 SESSION_KEY = re.compile(_KEY + r'\Z')
 UNIT_KEY = re.compile(rf'(?:program:[A-Z0-9]{{6}}|session:{_KEY})\Z')
 SUBAGENT_ID = re.compile(rf'cc-({_UUID})/agent-([A-Za-z0-9_-]{{1,256}})\Z')
@@ -352,10 +352,10 @@ def _call(ref, index, tool) -> dict:
 #   id=opc-history@_event,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One archived turn as a schema-1 conversation row: a task notification is a task row and an OpenCode notice (origin synthetic, V3) the live notice row (kind synthetic, OpenCode · synthetic text, meta, never starred); every other turn keeps its role, a mid-turn message (queued/steer/relay) a user row with that originKind. A stored end-of-turn marker (V3 `end`) rides along as turnEnd, never a receipt row, so no viewer or rounds list changes; tools are preview-only calls. conversation_rows.make_row_record merges the row's semantic facts (rowId, semanticKind, prose availability/hasProse) and forwards a stored native turn id as its alias — never an invented id.,
+#   comment=Project an archived Claude OpenCode or Neon turn into the shared read-only conversation row; synthetic notices retain their backend label, exact native ids remain aliases and item-star keys, and tools remain preview-only calls. No live source or Send authority is created.,
 # ]
-def _event(identity, seq, turn) -> dict:
-    """One turn as a schema-1 conversation row (§3.8): read-only, its tools as preview-only calls."""
+def _event(identity, seq, turn, backend='opencode') -> dict:
+    """One read-only archived turn; automation labels name its actual backend."""
     ref = f'h_{identity}_{seq}'
     role = turn.get('role') if isinstance(turn.get('role'), str) else 'unknown'
     origin = turn.get('origin') if isinstance(turn.get('origin'), str) else None
@@ -363,7 +363,7 @@ def _event(identity, seq, turn) -> dict:
     tools = turn.get('tools') if isinstance(turn.get('tools'), list) else []
     notice = origin == 'synthetic'
     if notice:
-        text = 'OpenCode · synthetic\n' + text   # as the live OpenCode row (opencode_conversation.message_rows)
+        text = ('Neon · automation\n' if backend == 'antigravity' else 'OpenCode · synthetic\n') + text
     row = {'recordRef': ref, 'uuid': ref, 'seq': seq,
            'kind': 'task' if origin == 'task-notification' else 'synthetic' if notice else role,
            'scope': 'main', 'status': 'stored', 'text': text, 'textBytes': text_bytes(text), 'partial': False,
@@ -411,7 +411,7 @@ class _Rows:
                 and SESSION_ID.fullmatch(i['parentID']) and i['parentID'] not in self.by_id}
 
     def row(self, m):
-        """('claude' | 'opencode', row); ('opencode', None) for a parked warm fork, which History never draws."""
+        """A stored backend and its sidebar row; parked OpenCode warm forks remain undrawn."""
         handles = refs(m['key'], m['body_sha256'])
         fixed = {'storeRef': 'history', 'sessionRef': handles['sessionRef'], 'targetRef': None,
                  'fileEpoch': handles['fileEpoch'], 'scopes': [{'label': 'main', 'scopeRef': handles['scopeRef']}],
@@ -431,10 +431,11 @@ class _Rows:
             row = self._claude(m, fixed)
         row['archived'] = {'key': m['key'], 'archivedAt': _seconds(m['archived_at']), 'prunedAt': _seconds(m['pruned_at'])}
         row['telemetry'] = _stored_object(m['telemetry_json'])
-        return m['backend'], row
+        return ('claude' if m['backend'] == 'antigravity' else m['backend']), row
 
     @staticmethod
     def _claude(m, fixed):
+        """The existing host-shaped lane for both Claude and Neon, or an unmanaged Claude transcript."""
         source = _json_value(m['source_json'])
         source = source if isinstance(source, dict) else {}
         created = _seconds(m['created_at'])
@@ -448,6 +449,8 @@ class _Rows:
                    'source': 'host', 'role': fields['role'], 'executionId': fields['executionId'],
                    'generation': fields['generation'], 'createdAt': created, 'state': source.get('state', 'unknown'),
                    'liveState': None, 'capabilities': fixed['capabilities'], 'lifecycle': 'ended'}
+            if m['backend'] == 'antigravity':
+                row['backend'] = 'antigravity'
             for name in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket'):
                 if name in fields:
                     row[name] = fields[name]
@@ -684,10 +687,10 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.programs,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/programs: one page of whole units newest first by (last_at DESC, unit_key DESC) through §3.3's index, a keyset nextBefore; every drawn member of each unit in claude/opencode, units holding only parked warm forks skipped while the page still fills; stored columns only, no body; each unit's telemetry is null ([ap:NF5UM1]) and each member row's stored telemetry passes through undecoded (encode_answer); total counts the units and sessions tables.,
+    #   comment=Page whole archived units and their Claude OpenCode and Antigravity members from stored columns only, newest first with keyset continuation; native-only units remain visible, warm-only units are skipped, and stored telemetry passes through without body reads or native observation.,
     # ]
     def programs(self, after=None, limit=PAGE_UNITS) -> dict:
-        """A page of units after the keyset position `after` = (last_at, unit_key)."""
+        """Page whole units across all three backends after (last_at, unit_key), with no live reads."""
         with self._read() as db:
             if db is None:
                 return _answer('empty', units=[], claude=[], opencode=[], hasMore=False, nextBefore=None,
@@ -715,7 +718,7 @@ class HistoryArchive:
                         backend, row = rows.row(m)
                         if row is not None:
                             drawn[backend].append(row)
-                    if drawn['claude'] or drawn['opencode']:
+                    if any(drawn.values()):
                         units.append(_unit(u))
                         claude += drawn['claude']
                         opencode += drawn['opencode']
@@ -752,9 +755,10 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.sessions,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/sessions?unit= or ?keys=: one whole unit's rows, or up to 80 sessions' rows (built with their units as context so attribution matches the page), plus missing for keys (or the unit) the archive lacks; parked warm forks have no row and are not missing; never a body.,
+    #   comment=Read one whole archived unit or exact Claude OpenCode and Neon session keys with their unit context; optional native rows share the existing host sidebar shape, missing keys stay explicit and no conversation body or live source is read.,
     # ]
     def sessions(self, unit=None, keys=None) -> dict:
+        """Read stored rows for one unit or exact permanent keys, including Antigravity host keys."""
         with self._read() as db:
             if db is None:
                 return _answer('empty', claude=[], opencode=[], missing=[])
@@ -810,7 +814,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.events,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/events?key=[&fileEpoch=][&fromSeq=|&cursor=]: a schema-1 conversation page shaped like /api/opencode/events. Identical in-flight calls share one archive read; a departed queued viewer is skipped after the lock, before the open. One row per turn, dense seq, ≤ 100 rows and 8 MiB (413, never cropped); no parameter = the newest page; a fileEpoch other than the body's is 409 stale-epoch.,
+    #   comment=Read one archived Claude OpenCode or Neon conversation page through the shared row projection with actual backend labels and exact native aliases; identical reads share one archive operation and departed viewers are skipped. Existing cursor epoch page-size and response-size semantics stay unchanged.,
     # ]
     def events(self, key, fileEpoch=None, fromSeq=None, cursor=None) -> dict:
         handles = refs(key, '')
@@ -841,7 +845,7 @@ class HistoryArchive:
         used = len(encoded(widest))
         start = max(0, total - PAGE_ROWS) if position is None else min(position, total)
         window = turns.window(start, min(total, start + PAGE_ROWS))
-        rows = [_event(identity, start + i, turn) for i, turn in enumerate(window)]
+        rows = [_event(identity, start + i, turn, member['backend']) for i, turn in enumerate(window)]
         for row, turn in zip(rows, window):
             # ☆ keys only from archived native ids (a turn's and each tool's `id`); a turn archived without them has none.
             tools = turn.get('tools') if isinstance(turn.get('tools'), list) else []

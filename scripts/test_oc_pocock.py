@@ -144,3 +144,36 @@ def test_the_committed_files_are_a_fresh_build_at_the_pin():
     result = p.build(p.reader(p.UPSTREAM, manifest['commit']), manifest['commit'])
     assert result['problems'] == [], result['problems']
     assert p.differences(p.OUT, result) == [], 'rebuild with `oc.sh pocock` and commit agents/pocock/'
+
+
+def test_pocock_adopt_commits_to_canonical_checkout_from_snapshot(his, tmp_path, monkeypatch):
+    """Running inside a bound snapshot, adopt() still writes, commits (and would push) only the canonical checkout."""
+    origin, clone, _ = his
+    canonical = tmp_path / "canonical"
+    (canonical / "agents" / "pocock").mkdir(parents=True)
+    (canonical / "scripts").mkdir()
+    (canonical / "scripts" / "oc_pocock.py").write_text("# canonical copy, replaced by the adoption commit\n",
+                                                        encoding="utf-8")
+    _git(canonical, "init", "-q", "-b", "main")
+    _git(canonical, "config", "user.name", "t")
+    _git(canonical, "config", "user.email", "t@example.invalid")
+    _git(canonical, "add", "-A")
+    _git(canonical, "commit", "-q", "-m", "base")
+    base = p.resolve(canonical, "HEAD")
+
+    commit = "a" * 40
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    (snap / "scripts").mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "b" * 40, "root": str(snap), "checkout": str(canonical)}), encoding="utf-8")
+    before = {path.relative_to(snap): path.read_bytes() for path in snap.rglob("*") if path.is_file()}
+    monkeypatch.setattr(p, "__file__", str(snap / "scripts" / "oc_pocock.py"))
+
+    code, lines = p.adopt(clone, out=None, files=FILES, commit_repo=p.CANONICAL, push=False)
+    assert code == 0 and lines[0].startswith("adopted his")
+    assert (canonical / "agents" / "pocock" / "X.md").is_file()
+    assert (canonical / "agents" / "pocock" / p.MANIFEST).is_file()
+    assert p.resolve(canonical, "HEAD") != base and any(line.startswith("committed:") for line in lines)
+    assert not (snap / "agents").exists()
+    assert {path.relative_to(snap): path.read_bytes() for path in snap.rglob("*") if path.is_file()} == before

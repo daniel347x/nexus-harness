@@ -28,8 +28,11 @@ from datetime import datetime, timezone
 import sqlite3
 
 
+from published_source import stable_entry
+
+
 ROOT = Path(__file__).resolve().parent.parent
-LAUNCHER = ROOT / "scripts" / "oc.sh"
+LAUNCHER = stable_entry("scripts/oc.sh", origin=__file__)
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 SPEND_OVERLAP_SECONDS = 2 * 3600
 

@@ -5,8 +5,11 @@ only ones a test starts itself, frozen within a scope of the test's own process 
 """
 import asyncio
 import argparse
+import ast
+import hashlib
 import json
 import os
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -319,14 +322,15 @@ def a_library_setting(tmp_path, monkeypatch):
 def test_install_dest_writes_both_sides_config(tmp_path, monkeypatch):
     user = os.environ.get('USER') or 'daniel347x'
     library = a_library_setting(tmp_path, monkeypatch)
-    assert tw.install('halt', str(tmp_path / 'root'), user, '/repo') == 0
+    commit = 'a' * 40
+    assert tw.install('halt', str(tmp_path / 'root'), user, '/repo', source={'commit': commit}) == 0
     cfg = tw.load_config(str(tmp_path / 'root' / 'etc/oc-tripwire/sentinels.toml'))
     proposed = tw.proposed(tw.pwd.getpwnam(user).pw_dir, library)[1]
     assert cfg.mode == 'halt' and cfg.windows_folders == [os.path.normpath(f) for f in proposed]
     assert all(f.endswith('/.git') for f in cfg.windows_folders[7:]) and not any('.git' in f for f in cfg.windows_folders[:7])
     text = open(cfg.path).read()
     tw.write_atomic(cfg.path, text.split('# The E: side')[0])           # a Leg 1 config: no windows block yet
-    assert tw.install('halt', str(tmp_path / 'root'), user, '/repo') == 0
+    assert tw.install('halt', str(tmp_path / 'root'), user, '/repo', source={'commit': commit}) == 0
     assert tw.load_config(cfg.path).windows_folders == cfg.windows_folders  # added once
     assert open(cfg.path).read().count('windows_folders') == 1
     unit = open(tmp_path / 'root' / 'etc/systemd/system/oc-tripwire.service').read()
@@ -345,7 +349,7 @@ def test_a_fresh_install_proposes_a_sentinel_for_each_engine_folder_by_relative_
     assert windows_folders[4:6] == ['/mnt/x/Lib', '/mnt/x/Lib/engine']   # the Library itself, by the same setting
     assert not any('{' in f for f in folders + windows_folders)
     user = os.environ.get('USER') or 'daniel347x'
-    assert tw.install('observe', str(tmp_path / 'root'), user, '/repo') == 0
+    assert tw.install('observe', str(tmp_path / 'root'), user, '/repo', source={'commit': 'b' * 40}) == 0
     cfg = tw.load_config(str(tmp_path / 'root' / 'etc/oc-tripwire/sentinels.toml'))
     home = tw.pwd.getpwnam(user).pw_dir
     assert os.path.join(home, '.local/state/opencode-companion/engine') in cfg.folders
@@ -384,3 +388,75 @@ def test_a_halt_pauses_the_timers_that_start_agent_work(tmp_path):
     assert 'oc-base-warm' in tw.DEFAULT_TIMERS['user']
     cfg = make_cfg(tmp_path)
     assert 'oc-mem-claims' in cfg.timers_system and 'oc-base-warm' in cfg.timers_user
+
+
+def _published_imports(node):
+    return [n for n in ast.walk(node)
+            if (isinstance(n, ast.ImportFrom) and n.module == 'published_source')
+            or (isinstance(n, ast.Import) and any(a.name == 'published_source' for a in n.names))]
+
+
+def test_tripwire_staged_commit_install_removes_unversioned_no_sidecar_and_watch_has_no_store_import(
+        tmp_path, monkeypatch, capsys):
+    """The installed root watcher is a commit-addressed, sidecar-free, store-free copy; status names the running commit
+    from /proc and hashes the Windows script on disk instead of inventing a process-memory claim."""
+    user = os.environ.get('USER') or 'daniel347x'
+    a_library_setting(tmp_path, monkeypatch)
+    commit = 'c' * 40
+    root = tmp_path / 'root'
+    legacy = root / 'usr/local/lib/oc-tripwire/oc_tripwire.py'
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('# the legacy unversioned copy\n', encoding='utf-8')
+
+    assert tw.install('halt', str(root), user, '/repo', source={'commit': commit}) == 0
+    installed = root / 'usr/local/lib/oc-tripwire/commits' / commit / 'oc_tripwire.py'
+    assert installed.read_bytes() == Path(os.path.abspath(tw.__file__)).read_bytes()
+    assert not legacy.exists()                                             # zero unversioned executable copies
+    assert not list((root / 'usr/local/lib/oc-tripwire').rglob('source.json'))
+    unit = (root / 'etc/systemd/system/oc-tripwire.service').read_text(encoding='utf-8')
+    assert (f'ExecStart=/usr/bin/python3 -I /usr/local/lib/oc-tripwire/commits/{commit}/oc_tripwire.py '
+            '--config /etc/oc-tripwire/sentinels.toml watch') in unit
+    config = (root / 'etc/oc-tripwire/sentinels.toml').read_text(encoding='utf-8')
+    assert f'trip_script = "/usr/local/lib/oc-tripwire/commits/{commit}/oc_tripwire.py"' in config
+
+    # No sha256[:16] fallback: outside a published snapshot (or with anything but a 40-hex commit) install refuses.
+    for bad in (None, {'commit': 'sha256:0123456789abcdef'}):
+        with pytest.raises(SystemExit, match='published origin/main commit'):
+            tw.install('halt', str(root), user, '/repo', source=bad)
+
+    # The installed watch path never imports the runtime store: only the lazy status/install legs may.
+    source = Path(os.path.abspath(tw.__file__)).read_text(encoding='utf-8')
+    tree = ast.parse(source)
+    assert not [n for node in tree.body
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                for n in _published_imports(node)]   # nothing at module top
+    importers = {node.name for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _published_imports(node)}
+    assert importers == {'status', 'install'}                              # watch() and every pass stay self-contained
+
+    # status(): the live MainPID's cmdline names the commit; the .ps1 is hashed on disk, never claimed from memory.
+    windows = tmp_path / 'win'
+    windows.mkdir()
+    ps1 = windows / tw.WINDOWS_SCRIPT
+    ps1.write_bytes(b'Write-Host "tick"\n')
+    cfg = make_cfg(tmp_path, folders=[], windows_folders=[], windows_dir=str(windows))
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)',
+                              f'/usr/local/lib/oc-tripwire/commits/{commit}/oc_tripwire.py',
+                              '--config', '/etc/oc-tripwire/sentinels.toml', 'watch'])
+    try:
+        def fake_run(argv, **kwargs):
+            if argv[:2] == ['systemctl', 'is-active']:
+                return subprocess.CompletedProcess(argv, 0, 'active\n', '')
+            if argv[:2] == ['systemctl', 'show']:
+                return subprocess.CompletedProcess(argv, 0, str(child.pid), '')
+            raise AssertionError(argv)
+        monkeypatch.setattr(tw.subprocess, 'run', fake_run)
+        assert tw.status(cfg) == 1
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+    shown = capsys.readouterr().out
+    assert (f'Linux watcher source: /usr/local/lib/oc-tripwire/commits/{commit}/oc_tripwire.py · '
+            'sha256 UNREADABLE') in shown
+    assert 'cmdline names no commit-addressed install' not in shown
+    assert f'Windows watcher file: {ps1} · sha256 {hashlib.sha256(ps1.read_bytes()).hexdigest()}' in shown

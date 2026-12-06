@@ -289,7 +289,9 @@
           if (others.length) await Promise.all(others);
           m.stream = await media().getUserMedia(AUDIO);
           if (recording !== r) { closeMic(m); globalThis.opcReadAloud?.applyAudioRoute?.(); return; }
-          await resumed; await m.ctx.audioWorklet.addModule(options.workletUrl || '/dictation-worklet.js');
+          const companionCommit = typeof document !== 'undefined' ? document.querySelector?.('meta[name="opc-companion-commit"]')?.content?.trim() : '';
+          const defaultWorkletUrl = /^[0-9a-f]{40}$/.test(companionCommit || '') ? `/src/companion/${companionCommit}/dictation-worklet.js` : '/dictation-worklet.js';
+          await resumed; await m.ctx.audioWorklet.addModule(options.workletUrl || defaultWorkletUrl);
           m.source = m.ctx.createMediaStreamSource(m.stream);
           m.node = new Worklet(m.ctx, 'opc-dictation-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: RATE } });
           m.mute = m.ctx.createGain(); m.mute.gain.value = 0;

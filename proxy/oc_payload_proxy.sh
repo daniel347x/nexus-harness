@@ -9,9 +9,34 @@
 # visibility; a failed replacement after a real stop is reported as DOWN, never as untouched.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Unbound-checkout prelude: production proxy code always runs from the bound published snapshot. A checkout or
+# worktree invocation re-enters through the source seam, refreshing origin/main only for restart.
+if [ ! -f "$HERE/../.published-source.json" ]; then
+  if [ "${1:-status}" = "restart" ]; then
+    exec /bin/bash "$HERE/../scripts/source_entry.sh" --refresh proxy/oc_payload_proxy.sh -- "$@"
+  fi
+  exec /bin/bash "$HERE/../scripts/source_entry.sh" proxy/oc_payload_proxy.sh -- "$@"
+fi
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/opencode-payload-proxy"
 PIDF="$STATE/proxy.pid"; DRAINF="$STATE/proxy.draining.pid"; LOGF="$STATE/proxy.log"; PORT="${OC_PROXY_PORT:-4097}"
 mkdir -p "$STATE"
+
+# The canonical checkout this snapshot belongs to and this snapshot's own commit: a bound proxy may own the
+# canonical checkout's process (the first upgrade) or any materialized runtime-store snapshot's, whatever commit
+# that predecessor started on.
+_manifest_value() {  # field name -> this snapshot's .published-source.json value, "" when unbound
+  local manifest="$HERE/../.published-source.json" value=""
+  if [ -f "$manifest" ]; then
+    value="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get(sys.argv[2]) or "")' "$manifest" "$1" 2>/dev/null || true)"
+  fi
+  printf '%s' "$value"
+}
+CANONICAL_CHECKOUT="$(_manifest_value checkout)"
+BOUND_COMMIT="$(_manifest_value commit)"
+[[ "$BOUND_COMMIT" =~ ^[0-9a-f]{40}$ ]] || BOUND_COMMIT=""
+[ -n "$CANONICAL_CHECKOUT" ] || CANONICAL_CHECKOUT="$(cd -- "$HERE/.." && pwd)"
+CANONICAL_PROXY="$CANONICAL_CHECKOUT/proxy/oc_payload_proxy.py"
+_RUNTIME_PROXY_RE='^/var/lib/opencode-companion/runtime/opencode-companion/[0-9a-f]{40}/proxy/oc_payload_proxy\.py$'
 
 alive() {
   [[ "${1:-}" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null &&
@@ -23,7 +48,8 @@ owned() {
   local i
   mapfile -d '' -t args < "/proc/$1/cmdline" 2>/dev/null || return 1
   for ((i=0; i<${#args[@]}-2; i++)); do
-    if [[ "${args[i]}" == "$HERE/oc_payload_proxy.py" && "${args[i+1]}" == --port && "${args[i+2]}" == "$PORT" ]]; then
+    if [[ "${args[i]}" == "$CANONICAL_PROXY" || "${args[i]}" =~ $_RUNTIME_PROXY_RE ]] &&
+       [[ "${args[i+1]}" == --port && "${args[i+2]}" == "$PORT" ]]; then
       return 0
     fi
   done
@@ -41,6 +67,45 @@ port_holder() {
   printf '%s\n' "${pids% }"
 }
 tracked() { cat "$PIDF" "$DRAINF" 2>/dev/null | sort -un || true; }
+# Honest activation readback: GET /_proxy/status must answer as the exact new pid and, inside a bound snapshot,
+# report that snapshot's own commit. Draining predecessors keep their own startup source and are reported apart.
+verify_restart_source() {  # pid, expected commit ("" when unbound) -> observed commit on stdout
+  python3 - "$PORT" "$1" "${2:-}" <<'PY'
+import json, sys, time, urllib.request
+
+port, want_pid, want_commit = sys.argv[1], sys.argv[2], sys.argv[3]
+problem = "no answer from GET /_proxy/status"
+for _ in range(40):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/_proxy/status", timeout=5) as response:
+            data = json.load(response)
+        break
+    except Exception as exc:  # the endpoint may still be coming up; report the last failure verbatim
+        problem = f"GET /_proxy/status failed: {exc}"
+        time.sleep(0.1)
+else:
+    print(f"FAILED source readback on :{port}: {problem}", file=sys.stderr)
+    raise SystemExit(1)
+pid = data.get("pid")
+source = data.get("source") if isinstance(data.get("source"), dict) else {}
+commit = source.get("commit")
+if str(pid) != want_pid:
+    print(f"FAILED source readback on :{port}: answered by pid {pid!r}, expected {want_pid}", file=sys.stderr)
+    raise SystemExit(1)
+if want_commit and commit != want_commit:
+    print(f"FAILED source readback on :{port}: pid {want_pid} reports source.commit {commit!r}, expected {want_commit}",
+          file=sys.stderr)
+    raise SystemExit(1)
+print(commit or "")
+PY
+}
+draining_pids() {  # tracked predecessors still finishing admitted calls, apart from the accepting successor
+  local p out=""
+  while read -r p; do
+    owned "$p" && out+="$p "
+  done < <(cat "$DRAINF" 2>/dev/null || true)
+  printf '%s' "${out% }"
+}
 # Incarnation release is read from the exact task group and the listener it
 # shared, never from the cmdline: after the leader exits, its stat entry is a
 # zombie and its cmdline is empty while its other tasks still hold the fd table.
@@ -193,7 +258,15 @@ case "${1:-status}" in
       exit "$rc"
     fi
     printf '%s\n' "$NEW" > "$PIDF"
-    echo "$path: running (pid $NEW) on http://127.0.0.1:$PORT  log: $LOGF" ;;
+    echo "$path: running (pid $NEW) on http://127.0.0.1:$PORT  log: $LOGF"
+    if [[ "$mode" == restart ]]; then
+      observed="$(verify_restart_source "$NEW" "$BOUND_COMMIT")" || {
+        echo "FAILED source readback on :$PORT for pid $NEW; see $LOGF" >&2
+        exit 1
+      }
+      draining="$(draining_pids)"
+      echo "successor source ${observed:-unbound} (pid $NEW); draining ${draining:-none}; predecessors keep their startup source"
+    fi ;;
   stop)
     stop_all
     held="$(port_holder)"

@@ -160,24 +160,22 @@ systemd without enabling anything. **Dan's word turns it on:** `oc.sh export tim
 `oc-phone-links.service` is a separate **user** unit, not part of `oc.sh export timer --install`
 or `start_after_reboot.sh`. It serves HTML reports at `/r/‹AP›/` from nexus-data and the older
 phone links from `oc-scratch/opencode-companion/phone-links/`, on loopback port 8505.
-There is no dedicated installer or repository unit template. For the stock checkout, create
-`~/.config/systemd/user/oc-phone-links.service` with the installed unit's contents:
 
-```ini
-[Unit]
-Description=Phone links: static files for Dan's phone (127.0.0.1:8505, behind Tailscale Serve :8505)
-After=network.target
+The unit template is tracked at `scripts/systemd/oc-phone-links.service`. Install it for the
+current user (it creates the directory and writes `~/.config/systemd/user/oc-phone-links.service`):
 
-[Service]
-ExecStart=/usr/bin/python3 -I /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/phone_links_server.py
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
+```bash
+python3 -I scripts/phone_links_server.py --install-unit
 ```
 
-Create the parent directory first if absent. In WSL, as the App user:
+Its `ExecStart` is
+`/bin/bash "<canonical checkout>/scripts/source_entry.sh" --python-isolated scripts/phone_links_server.py`:
+every service start re-enters `source_entry.sh`, binds published `origin/main` from the canonical
+checkout, and runs the bound snapshot's server, so a merge in the checkout reaches the phone's pages
+at the next service restart and never mid-run. The template's `@REPO@` placeholder is filled through
+`published_source.stable_entry`; a rendered snapshot never names its own folder.
+
+In WSL, as the App user:
 
 ```bash
 systemctl --user daemon-reload

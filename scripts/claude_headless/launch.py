@@ -1008,7 +1008,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Builds a native launch with repository settings and role tools on a fresh process, but preserves stored prompt, settings and fork/resume snapshots. The separately installed CLI and context-helper path are fixed in the launch. Captured login and annual credentials enter only the final environment; the installed shell memory adapter binds to the destination UUID.,
+#   comment=Builds a native launch using bound snapshot settings, role policy and context helper, recording companion_source and quick-worker doctrine SHA-256 on fresh launches while preserving stored warm/fork/resume snapshots unchanged.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1028,6 +1028,7 @@ def build_launch(
     annual_credential=None,
     verified_monthly: bool = False,
     write=None,
+    quick_worker_agents_sha256: str | None = None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -1270,7 +1271,19 @@ def build_launch(
         "removed_env_names": removed_env_names,
         "collector_envelope": collector_envelope(profile, policy, argv, child_env),
     }
-    if source is not None:
+    if source is None:
+        from .host_start import _identity_from_file
+        safe['companion_source'] = _identity_from_file(__file__)
+        qw_sha = quick_worker_agents_sha256
+        if qw_sha is None and agents_bytes is not None and isinstance(agents_provenance, dict):
+            qw_sha = agents_provenance.get('source_sha256')
+        if qw_sha:
+            safe['quick_worker_agents_sha256'] = qw_sha
+    else:
+        if 'companion_source' in saved_launch:
+            safe['companion_source'] = saved_launch['companion_source']
+        if 'quick_worker_agents_sha256' in saved_launch:
+            safe['quick_worker_agents_sha256'] = saved_launch['quick_worker_agents_sha256']
         safe['workflowy_url_previous'] = previous_url
         safe['workflowy_url_changed'] = endpoint != previous_url
         if profile_warnings:

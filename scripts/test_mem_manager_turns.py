@@ -154,14 +154,14 @@ def test_conversations_prefer_a_newer_live_transcript_and_admit_a_new_manager(tm
     transcript(projects, fork, NOW - 30000)
     transcript(projects, stale, NOW - 30 * HOUR)
     host = Host({fresh: "Manager", fork: "worker"})
-    convs, info = mt.conversations(now_ms=NOW, archive_path=path, host=host, projects=projects)
+    convs, info = mt.conversations(now_ms=NOW, archive_path=path, host=host, projects=projects, agy=False)
     assert info == {"live": "on"}
     assert [c.id for c in convs] == [fresh, two["id"], one["id"]]
     assert convs[0].source == "live" and convs[0].name == "Manager-Session-353"
     assert convs[1].source == "live" and convs[2].source == "history"
     assert sorted(host.calls) == sorted([fresh, fork])                 # the stale unknown file is never asked about
     failing = Host({}, fail=True)
-    convs, info = mt.conversations(now_ms=NOW, archive_path=path, host=failing, projects=projects)
+    convs, info = mt.conversations(now_ms=NOW, archive_path=path, host=failing, projects=projects, agy=False)
     assert info["live"] == "off" and "host down" in info["reason"]
     assert one["id"] in [c.id for c in convs]                          # History's rows remain
 
@@ -174,14 +174,14 @@ def test_select_reads_live_or_history_and_renders_the_feed(tmp_path):
     reduced = conversation_turns("live ") + [turn(9, "user", "Hold every restart today, please.", ident="u-9")]
     reducer = lambda p: SimpleNamespace(turns=reduced) if str(p) == str(live) else pytest.fail("wrong path")
     text = mt.desk_feed(["[ap:KAGHVA]", "[ap:KAGHVA]", "role:allocator", None], now_ms=NOW, archive_path=path,
-                        host=Host({}), projects=projects, reducer=reducer)
+                        host=Host({}), projects=projects, reducer=reducer, agy=False)
     assert text.startswith("## Dan's recent conversation with the Manager")
     assert "Hold every restart today, please." in text and "live Merged" in text      # the live transcript
     assert "one Merged" in text                                                      # the older one, from History
     assert text.count("## The Manager's recent turns about [ap:KAGHVA]") == 1
     assert "already shown above" in text
     selection = mt.select(["[ap:31RYU5]"], include_recent=False, now_ms=NOW, archive_path=path, host=Host({}),
-                          projects=projects, reducer=reducer, program_sessions=1)
+                          projects=projects, reducer=reducer, program_sessions=1, agy=False)
     rendered = mt.render(selection)
     assert "Dan's recent conversation" not in rendered and "live B0267.1 → [ap:31RYU5]" in rendered
     rows = mt.as_json(selection)["programs"]["31RYU5"]["rows"]
@@ -190,7 +190,7 @@ def test_select_reads_live_or_history_and_renders_the_feed(tmp_path):
 
 def test_desk_feed_never_raises_and_a_failed_program_stays_its_own(tmp_path):
     text = mt.desk_feed(["[ap:31RYU5]"], archive_path=tmp_path / "missing" / "archive.sqlite3",
-                        host=Host({}), projects=tmp_path)
+                        host=Host({}), projects=tmp_path, agy=False)
     assert text.startswith("Dan's recent conversation with the Manager could not be read")
     path = archive(tmp_path, [(row(1, last_at=NOW), conversation_turns())])
     calls = []
@@ -201,7 +201,7 @@ def test_desk_feed_never_raises_and_a_failed_program_stays_its_own(tmp_path):
             raise RuntimeError("body unreadable")
         return conversation_turns()
     selection = mt.select(["[ap:31RYU5]", "[ap:KAGHVA]"], now_ms=NOW, archive_path=path, host=Host({}),
-                          projects=tmp_path, read=read, recent_sessions=0)
+                          projects=tmp_path, read=read, recent_sessions=0, agy=False)
     assert "body unreadable" in selection["programs"][0]["error"]
     assert selection["programs"][1]["error"] is None and selection["programs"][1]["windows"]
     assert "Could not be read: RuntimeError: body unreadable" in mt.render(selection)

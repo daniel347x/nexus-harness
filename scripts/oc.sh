@@ -18,6 +18,67 @@
 set -euo pipefail
 _OC_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
+if [ ! -f "$_OC_HERE/../.published-source.json" ]; then
+  _oc_cmd="${1:-}"; _oc_cmd="${_oc_cmd%.py}"; _oc_cmd="${_oc_cmd#oc_}"
+  _oc_refresh=0
+  case "$_oc_cmd" in
+    claude_restart)
+      _oc_refresh=1
+      for _oc_a in "${@:2}"; do
+        case "$_oc_a" in
+          -h|--help|--status|--status=*|--operations|--recover|--recover=*) _oc_refresh=0; break ;;
+        esac
+      done
+      ;;
+    restart)
+      _oc_refresh=1
+      for _oc_a in "${@:2}"; do
+        case "$_oc_a" in
+          -h|--help) _oc_refresh=0; break ;;
+        esac
+      done
+      ;;
+    engine)
+      if [ "${2:-}" = "restart" ]; then
+        _oc_refresh=1
+        for _oc_a in "${@:3}"; do
+          case "$_oc_a" in
+            -h|--help) _oc_refresh=0; break ;;
+          esac
+        done
+      fi
+      ;;
+    tripwire)
+      _oc_skip=0
+      _oc_help=0
+      for _oc_a in "${@:2}"; do
+        if [ "$_oc_skip" -eq 1 ]; then _oc_skip=0; continue; fi
+        case "$_oc_a" in
+          -h|--help) _oc_help=1; break ;;
+          --config|--dest) _oc_skip=1 ;;
+          --config=*|--dest=*|-*) ;;
+          install) _oc_refresh=1 ;;
+        esac
+      done
+      [ "$_oc_help" -eq 0 ] || _oc_refresh=0
+      ;;
+    memory_cap)
+      _oc_help=0
+      for _oc_a in "${@:2}"; do
+        case "$_oc_a" in
+          -h|--help) _oc_help=1; break ;;
+          --install) _oc_refresh=1 ;;
+        esac
+      done
+      [ "$_oc_help" -eq 0 ] || _oc_refresh=0
+      ;;
+  esac
+  if [ "$_oc_refresh" -eq 1 ]; then
+    exec /bin/bash "$_OC_HERE/source_entry.sh" --refresh scripts/oc.sh -- "$@"
+  fi
+  exec /bin/bash "$_OC_HERE/source_entry.sh" scripts/oc.sh -- "$@"
+fi
+
 if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   echo "usage: bash $_OC_HERE/oc.sh ‹name› [args…]   (e.g. view, sessions, steer, launch, standing, preflight, seal, peek, search, session, shelves, seat)"
   echo "scripts:"; for f in "$_OC_HERE"/oc_*.py; do n="$(basename "$f" .py)"; echo "  ${n#oc_}"; done

@@ -121,3 +121,60 @@ def test_address_reads_the_origin_from_pane_remote(tmp_path, monkeypatch):
     live.write_text(json.dumps({"login": "x"}), encoding="utf-8")
     with pytest.raises(ValueError):
         S.address("ABC123")
+
+
+def _snapshot(tmp_path, commit="d" * 40, checkout=None):
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    (snap / "scripts").mkdir(parents=True)
+    checkout = checkout or (tmp_path / "canonical")
+    (checkout / "scripts").mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "e" * 40, "root": str(snap), "checkout": str(checkout)}), encoding="utf-8")
+    return snap, checkout, commit
+
+
+def test_serve_logs_the_startup_identity_it_captured(tmp_path, monkeypatch, capsys):
+    snap, _, commit = _snapshot(tmp_path)
+    monkeypatch.setattr(S, "__file__", str(snap / "scripts" / "phone_links_server.py"))
+
+    class Stop(Exception):
+        pass
+
+    class Server:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def serve_forever(self):
+            raise Stop
+
+    monkeypatch.setattr(S.http.server, "ThreadingHTTPServer", Server)
+    with pytest.raises(Stop):
+        S.serve(root=str(tmp_path / "old"), port=0)
+    assert f"phone-links: bound {commit[:8]} · opencode-companion main" in capsys.readouterr().out
+    # Outside a snapshot the same log line says so rather than inventing a commit.
+    monkeypatch.setattr(S, "__file__", str(tmp_path / "checkout" / "scripts" / "phone_links_server.py"))
+    with pytest.raises(Stop):
+        S.serve(root=str(tmp_path / "old"), port=0)
+    assert "a checkout, not a published snapshot" in capsys.readouterr().out
+
+
+def test_install_unit_writes_the_tracked_template_with_the_canonical_source_entry(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    monkeypatch.setattr(S.Path, "home", classmethod(lambda cls: home))
+    assert S.main(["--install-unit"]) == 0
+    target = home / ".config" / "systemd" / "user" / S.UNIT
+    canonical = S.stable_entry("", origin=S.__file__)
+    expected = S.TEMPLATE.read_text(encoding="utf-8").replace("@REPO@", str(canonical))
+    assert target.read_text(encoding="utf-8") == expected
+    assert (f'ExecStart=/bin/bash "{canonical}/scripts/source_entry.sh" '
+            '--python-isolated scripts/phone_links_server.py') in expected
+    assert "@" not in expected
+    assert "installed" in capsys.readouterr().out
+
+    # From a bound snapshot the same renderer still names the canonical checkout, never the snapshot folder.
+    snap, checkout, _ = _snapshot(tmp_path, commit="f" * 40)
+    S.install_unit(unit_dir=tmp_path / "snapshot-units", origin=str(snap / "scripts" / "phone_links_server.py"))
+    text = (tmp_path / "snapshot-units" / S.UNIT).read_text(encoding="utf-8")
+    assert f'ExecStart=/bin/bash "{checkout}/scripts/source_entry.sh"' in text
+    assert str(snap) not in text
