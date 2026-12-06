@@ -12,6 +12,9 @@ The sockets supply the trivial first and second jobs. This script launches exact
 one quick-haiku55-low seat, resumes it through seat resume, and requests its normal
 seat cancel / close_input path once both turns have ended. It never forgets data,
 restarts a service, adjusts collection settings, or sends a process signal.
+The resume operation instead reattaches an already closed, caller-owned seat named
+by --session, then measures two turns and another normal close without a new seat ID.
+--not-before schedules the measurement after an operator-supplied validity boundary.
 
 Local samples run every five seconds. Host commands are separated by at least five
 seconds; health deltas include every other live client, not just this probe.
@@ -197,6 +200,9 @@ class Sampler:
         self.launch_output = None
         self.transcript = None
         self.phase = "Before launch"
+        self.epoch = {"host_pid": health["host_pid"], "process_witness": health.get("process_witness"),
+                      "metrics_since": (health.get("verbs") or {}).get("since"),
+                      "source_commit": (health.get("source") or {}).get("commit")}
         self.tracked: dict[int, str] = {}
         self.socket_inodes: set[str] = set()
         self.tape = NativeTape(output / "native_events.jsonl")
@@ -321,7 +327,8 @@ class Sampler:
                       "roots": sorted(roots), "processes": processes, "missing": missing, "host": host,
                       "host_target_fds": host_target_fds, "files": files, "stores": stores,
                       "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock,
-                      "host_observation": "The initial health process witness, not an inferred replacement"}
+                      "epoch": dict(self.epoch),
+                      "host_observation": "The last explicit phase health witness, not an inferred replacement"}
             if self.transcript:
                 try:
                     info = self.transcript.stat()
@@ -349,6 +356,7 @@ class Probe:
         self.output.mkdir(parents=True, exist_ok=True)
         (self.output / "commands").mkdir(exist_ok=True)
         self.commands, self.checkpoints = [], []
+        self.phase_epochs = []
         self.last_command = 0.0
         self.sampler = None
         source = Path(__file__).resolve()
@@ -367,6 +375,8 @@ class Probe:
         stdout, stderr = prefix.with_suffix(".stdout"), prefix.with_suffix(".stderr")
         row = {"label": label, "argv": words, "started_at": utc(),
                "stdout": str(stdout), "stderr": str(stderr)}
+        if self.sampler:
+            row["epoch"] = dict(self.sampler.epoch)
         self.commands.append(row)
         with stdout.open("w") as out, stderr.open("w") as err:
             child = subprocess.Popen(words, cwd=self.args.companion, stdin=subprocess.PIPE,
@@ -403,6 +413,24 @@ class Probe:
         return self.command(label, ["bash", str(self.args.companion / "scripts/claude_host.sh"),
                                    "call", method], params)
 
+    def begin_phase(self, label: str) -> None:
+        """Read PID and counter epoch before the phase, rather than carrying them across a restart."""
+        reply = self.host(label + " phase health", "health")
+        health = reply["value"]
+        epoch = {"unavailable": True}
+        if isinstance(health, dict):
+            epoch = {"host_pid": health.get("host_pid"), "process_witness": health.get("process_witness"),
+                     "metrics_since": (health.get("verbs") or {}).get("since"),
+                     "source_commit": (health.get("source") or {}).get("commit")}
+        with self.sampler.lock:
+            if isinstance(health, dict):
+                self.sampler.health = health
+                self.sampler.root = Path(health["state_root"])
+            self.sampler.phase, self.sampler.epoch = label, epoch
+        self.phase_epochs.append({"phase": label, "at": utc(), "epoch": epoch,
+                                  "health_stdout": reply["command"]["stdout"]})
+        write_json(self.output / "phase_epochs.json", self.phase_epochs)
+
     def census(self, label: str) -> dict:
         table = proc_table()
         rows = [process_details(row) for row in table.values() if is_claude_print(row)]
@@ -427,7 +455,7 @@ class Probe:
         return result
 
     def checkpoint(self, label: str) -> dict:
-        self.sampler.phase = label
+        self.begin_phase(label)
         local = self.sampler.sample()
         sid = self.sampler.sid
         state = self.oc(label + " seat state", "seat", "state", sid, "--json")
@@ -441,14 +469,18 @@ class Probe:
         self.oc(label + " Claude info", "claude", "info", sid)
         health = self.oc(label + " health counters", "claude", "health", "--json")
         result = {"label": label, "local_at": local["at"], "state": state["value"],
-                  "status": status["value"], "record": record, "health": health["value"]}
+                  "status": status["value"], "record": record, "health": health["value"],
+                  "epoch": dict(self.sampler.epoch),
+                  "epoch_stable": ((health["value"] or {}).get("verbs", {}).get("since")
+                                   == self.sampler.epoch.get("metrics_since")
+                                   and "unavailable" not in self.sampler.epoch)}
         self.checkpoints.append(result)
         write_json(self.output / "checkpoints.json", self.checkpoints)
         return result
 
     def wait_turn(self, label: str) -> None:
         deadline = time.monotonic() + self.args.turn_budget
-        self.sampler.phase = label
+        self.begin_phase(label)
         while time.monotonic() < deadline:
             reply = self.oc(label + " state observation", "seat", "state",
                             self.sampler.sid, "--json")
@@ -492,20 +524,29 @@ class Probe:
     #   id=claude-probe@Probe.run,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Measure one owned Haiku seat through quick launch idle resume and normal cancel with native frames process incarnations memory descriptors host beliefs and store growth; qualify host counter epochs across replacement and never signal or forget a session.,
+    #   comment=Measure quick launch or native reattachment of one owned Haiku seat through idle follow-up and normal close; reread and tag host epochs before each phase and preserve native process memory descriptor transcript and store evidence without signalling or forgetting.,
     # ]
     def run(self) -> dict:
-        """Run the owned lifecycle; preserve exact IDs and qualify changing host counter epochs."""
+        """Run an owned lifecycle or reattachment with explicit phase epochs and exact input receipts."""
         health = self.host("Initial host health", "health")["value"]
         if not isinstance(health, dict):
             raise RuntimeError("Initial host health was unavailable")
         self.sampler = Sampler(self.output, health, self.args.poll)
         self.sampler.thread.start()
         try:
+            self.begin_phase("Before launch census")
             baseline = self.census("Before launch census")
-            launch = self.oc("Owned quick launch", "seat", "quick", "--agent", "quick-haiku55-low",
-                             "--socket", self.args.socket, "--program", self.args.program,
-                             "--no-map", "--no-wait", launch=True)
+            if self.args.operation == "resume":
+                self.sampler.sid = self.args.session
+                write_json(self.output / "session.json", {"session": self.sampler.sid, "observed_at": utc()})
+                self.begin_phase("Owned native reattachment")
+                launch = self.oc("Owned native reattachment", "seat", "resume", self.sampler.sid,
+                                 "--socket", self.args.socket, "--no-wait")
+            else:
+                self.begin_phase("Owned quick launch")
+                launch = self.oc("Owned quick launch", "seat", "quick", "--agent", "quick-haiku55-low",
+                                 "--socket", self.args.socket, "--program", self.args.program,
+                                 "--no-map", "--no-wait", launch=True)
             self.sampler.discover()
             if not self.sampler.sid:
                 raise RuntimeError("Launch ID was not observed; inspect the saved launch output")
@@ -513,10 +554,11 @@ class Probe:
                 raise RuntimeError("Launch did not return success; inspect this exact session without relaunching")
             self.checkpoint("After first input")
             self.wait_turn("First turn")
-            self.sampler.phase = "Idle between turns"
+            self.begin_phase("Idle between turns")
             self.sampler.sample()
             time.sleep(self.args.idle_seconds)
             self.checkpoint("Idle between turns")
+            self.begin_phase("Owned second turn")
             resume = self.oc("Owned second turn", "seat", "resume", self.sampler.sid,
                              "--socket", self.args.resume_socket, "--no-wait")
             if resume["command"]["returncode"] != 0:
@@ -526,10 +568,12 @@ class Probe:
             self.checkpoint("Before close")
             note = self.output / "close_note.txt"
             note.write_text("The owned lifecycle probe completed both turns; close this probe seat normally.\n")
-            self.sampler.phase = "Close requested"
+            self.begin_phase("Close requested")
             close = self.oc("Owned normal close", "seat", "cancel", self.sampler.sid,
                             "--note-file", str(note))
             closed_at = time.monotonic()
+            self.sampler.phase = "Immediately after close acknowledgement"
+            self.sampler.sample()
             for offset in self.args.post_close:
                 time.sleep(max(0, closed_at + offset - time.monotonic()))
                 self.checkpoint(f"After close at {offset:g} seconds")
@@ -587,20 +631,27 @@ class Probe:
 # ]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("operation", choices=("run", "census"))
+    parser.add_argument("operation", choices=("run", "resume", "census"))
     parser.add_argument("--companion", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--program")
     parser.add_argument("--socket")
     parser.add_argument("--resume-socket")
+    parser.add_argument("--session", help="exact owned seat ID for native reattachment")
+    parser.add_argument("--not-before", help="ISO timestamp of the measurement validity boundary")
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
     parser.add_argument("--command-budget", type=float, default=540)
     parser.add_argument("--turn-budget", type=float, default=540)
     parser.add_argument("--post-close", type=float, nargs="+", default=(0, 30, 120, 600))
     args = parser.parse_args()
-    if args.operation == "run" and not all((args.program, args.socket, args.resume_socket)):
-        parser.error("run needs --program, --socket, and --resume-socket")
+    if args.operation in ("run", "resume") and not all((args.program, args.socket, args.resume_socket)):
+        parser.error("run and resume need --program, --socket, and --resume-socket")
+    if args.operation == "resume" and not args.session:
+        parser.error("resume needs --session")
+    if args.not_before:
+        boundary = datetime.fromisoformat(args.not_before.replace("Z", "+00:00")).timestamp()
+        time.sleep(max(0, boundary - time.time()))
     probe = Probe(args)
     try:
         if args.operation == "census":
