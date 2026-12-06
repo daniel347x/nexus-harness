@@ -206,9 +206,9 @@ def delete_doc(db, key: str):
 
 # @beacon[
 #   id=opc-memory@upsert_doc,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Atomically refreshes documents and FTS and owned edges; carries cadence and byte-identical equally classified vectors across L3-L6 rewrites while L1 and L2 get fresh vectors. Equal content hashes write nothing.,
+#   comment=Replaces changed current documents FTS chunks and owned edges without version history; ingested_ts records replacement while unchanged L3-L6 vectors and cadence survive and L1-L2 vectors refresh.,
 # ]
 def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
     """Replace source rows now; retain unchanged meaning only at the hourly levels."""

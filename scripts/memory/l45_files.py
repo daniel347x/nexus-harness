@@ -50,6 +50,12 @@ def replace_document(db, built):
         raise
 
 
+# @beacon[
+#   id=opc-memory@claim_document,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Builds the current L4 claim and verified quotation edges dated by said_at rather than written.at; composition metadata remains separate from its event date.,
+# ]
 def claim_document(db, claim, topic, path, modified):
     meta = deepcopy({key: value for key, value in claim.items() if key != "heading"})
     key = "claim:" + claim["id"]
@@ -88,6 +94,12 @@ def claim_document(db, claim, topic, path, modified):
     return pages.finish_doc(doc, chunks, linked)
 
 
+# @beacon[
+#   id=opc-memory@ruling_document,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Builds current L5 ruling text and evidence edges at written.at while retaining current state grill notes and delivery metadata; no past ruling version is selected.,
+# ]
 def ruling_document(db, ruling, path, modified):
     meta = deepcopy({key: value for key, value in ruling.items() if key not in {"title", "notes"}})
     key, ts = "ruling:" + ruling["id"], pages.timestamp((ruling.get("written") or {}).get("at"))

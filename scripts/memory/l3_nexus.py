@@ -284,6 +284,12 @@ class ReportText(HTMLParser):
         return "\n\n".join(parts)
 
 
+# @beacon[
+#   id=opc-memory@l3_document,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Builds current L3 Git record text using exported creation or commit-time fallback; book records inherit program creation and retain the file modification time separately.,
+# ]
 def document(db, path, item, modified, program_title=None):
     meta = dict(item["frontmatter"])
     program = program_of(path, meta)
@@ -327,9 +333,9 @@ def delete_path(db, path, retained=(), *, level=3):
 
 # @beacon[
 #   id=opc-memory@l3_stream_roots,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Indexes Residue Field Notes Board and sub-session pages from complete cache exports with their stream-root labels and real modification dates; unchanged pages are neither rendered nor reverified.,
+#   comment=Indexes current Residue Field Notes Board and sub-session pages at their page or subtree modification date without per-line dates; unchanged pages skip rendering and verification.,
 # ]
 async def stream_roots(args, cfg, *, wf=None):
     """Read only the configured root pages, with modified-time skips."""

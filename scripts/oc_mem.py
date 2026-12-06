@@ -50,6 +50,12 @@ def numbers(value):
         raise argparse.ArgumentTypeError("levels must be a comma-separated list from 1 to 6") from None
 
 
+# @beacon[
+#   id=opc-memory@build_parser,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Declares the memory CLI: search alone accepts event-date bounds; show and walk read current sources and edges without a date window.,
+# ]
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -347,9 +353,9 @@ def cmd_status(args, cfg):
 
 # @beacon[
 #   id=opc-memory@mem_show,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Shows indexed source refs and their surrounding chunks plus exact named Reply sources or the mechanical message before his; all source authors and unknown dates remain explicit.,
+#   comment=Shows current indexed chunks and edges plus named Reply sources from History without a date window; authors and unknown dates stay explicit.,
 # ]
 def cmd_show(args, cfg):
     hit = args.store.chunk_by_ref(args.ref)
@@ -405,6 +411,12 @@ def cmd_show(args, cfg):
     return 0
 
 
+# @beacon[
+#   id=opc-memory@walk_data,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Traverses current evidence edges by direction relation and depth with labelled source hits; search date bounds do not constrain this separate read.,
+# ]
 def walk_data(db, ref, *, rels=None, incoming=False, to_level=None, depth=2):
     frontier, seen, result = [ref], {ref}, []
     for n in range(depth):

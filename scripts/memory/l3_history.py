@@ -11,6 +11,12 @@ import json
 from memory import chunking, edges, manager_turns, store
 
 
+# @beacon[
+#   id=opc-memory@assistant_document,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Builds the Manager's current L3 assistant prose at its native message timestamp with separate authorship and source identity; no tool-only text becomes a record.,
+# ]
 def document(conversation, entry):
     context = f"The Manager, not Dan · {entry.session} · message {entry.ref}"
     chunks = [{"seq": 0, "text": context, "class": "context", "retrievable": 0}]

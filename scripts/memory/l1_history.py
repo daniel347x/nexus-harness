@@ -226,9 +226,9 @@ def reply_document(session, turn, section, number, source, original=None):
 
 # @beacon[
 #   id=opc-memory@make_doc,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Builds Dan's L1 words plus separate L3 Reply companions and explicit source edges; named-source context replaces adjacency while a plain turn labels its predecessor only as the message before his.,
+#   comment=Builds L1 words and L3 Reply companions at the turn timestamp with session creation as fallback; named sources stay distinct from mechanical adjacency.,
 # ]
 def make_doc(session: dict, turn: dict, previous: dict | None = None, *, lookup=None) -> dict | None:
     """Archive and live reads share authorship, source identity, context and companion construction."""
@@ -438,9 +438,9 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
 
 # @beacon[
 #   id=opc-memory@live_turns,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Reads recent Manager transcripts through History's reducer and host role check; transient Reply context uses its named local or cross-session source and an unavailable host only disables the live footer.,
+#   comment=Reads current recent Manager transcripts through History's reducer and host role check into transient dated words and named Reply context; never reads a past transcript version.,
 # ]
 def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None) -> list[dict]:
     """Read live Manager words without writing them; injectable external seams for tests."""

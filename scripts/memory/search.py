@@ -266,6 +266,12 @@ def carried_into(db, hit):
     return list(found.values())
 
 
+# @beacon[
+#   id=opc-memory@attach_context,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Enriches selected hits with current source context evidence climbs carry links and claim freshness; these attachments have no search date window.,
+# ]
 def attach_context(db, hit, now_ms):
     if hit["level"] == 1:
         row = db.execute("SELECT text FROM chunks WHERE doc_id=? AND seq=1 AND class='context'",
@@ -315,9 +321,9 @@ def attach_context(db, hit, now_ms):
 
 # @beacon[
 #   id=opc-memory@search,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Searches labelled levels with RRF copies evidence and explicit source context; named Reply and note links propagate relevance without authority while mechanical adjacency has no ranking meaning and undated notes have no age discount.,
+#   comment=Searches the current index with event-date filters after bounded retrieval then RRF copies recency live turns and evidence context; no historical snapshot or version selection.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     """Keyword search works even when piece B, its provider, or the live host is absent."""

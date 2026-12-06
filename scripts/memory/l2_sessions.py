@@ -205,6 +205,12 @@ def write_doc(db, built) -> bool:
     return changed
 
 
+# @beacon[
+#   id=opc-memory@page_document,
+#   slice_labels=opc-memory-time,
+#   kind=ast,
+#   comment=Builds current L2 or L6 page text dated by root creation with subtree modification stored separately; verifies quotes without treating creation as a text-version date.,
+# ]
 def page_document(db, records, root_id, *, level=2, session=None, kind=None,
                   dock_name=None, extra_meta=None, parent_key=None):
     title, text, meta = render_page(records, root_id)

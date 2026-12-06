@@ -197,9 +197,9 @@ def content_spans(spans, part):
 
 # @beacon[
 #   id=opc-memory@app_notes.documents,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Builds independently confirmed L1 note words through existing paragraph classes and L3 agent summaries from exact source spans with per-span decisions reasons dates and annotation edges.,
+#   comment=Builds confirmed L1 note words and L3 agent summaries from exact current spans at the noted date; legacy undated notes remain explicitly date unknown with source annotation edges.,
 # ]
 def documents(db, note, partition):
     """Only independently confirmed own spans reach the existing L1 paragraph classifier."""
