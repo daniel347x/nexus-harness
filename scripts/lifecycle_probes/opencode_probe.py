@@ -231,6 +231,8 @@ class Probe:
         self.shells = oc_running_shells
         self.sid = None
         self.tracked = {}
+        self.shell_ids = set()
+        self.external_paths = set()
         self.started = time.monotonic()
         self.sequence = 0
 
@@ -247,8 +249,11 @@ class Probe:
         try:
             result = subprocess.run(command, cwd=self.args.repo, capture_output=True, text=True, timeout=timeout)
             value = {"argv": command, "exit": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
-        except subprocess.TimeoutExpired:
-            value = {"argv": command, "exit": None, "error": "observer command timed out"}
+        except subprocess.TimeoutExpired as error:
+            def text(value):
+                return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
+            value = {"argv": command, "exit": None, "error": "observer command timed out",
+                     "stdout": text(error.stdout), "stderr": text(error.stderr)}
         value["duration_s"] = round(time.monotonic() - start, 3)
         self.record("command", value)
         return value
@@ -270,6 +275,11 @@ class Probe:
             result["inbox"] = self.get(f"/api/session/{self.sid}/inbox", timeout=15)
             location = session.get("location") or {}
             result["own_running_shells"] = self.shells(directories=[location["directory"]], timeout=10).get(self.sid, [])
+            for shell in result["own_running_shells"]:
+                if isinstance(shell.get("id"), str):
+                    self.shell_ids.add(shell["id"])
+                if isinstance(shell.get("file"), str):
+                    self.external_paths.add(Path(shell["file"]))
         return result
 
     def observe(self, label, info=False):
@@ -281,9 +291,15 @@ class Probe:
         state = self.command("seat", "state", self.sid, "--json") if self.sid else None
         detail = self.command("seat", "info", self.sid) if self.sid and info else None
         after = self.native() if self.sid else None
+        if self.sid:
+            self.external_paths.add(
+                Path.home() / ".local/state/opencode-companion/first-inputs" / f"{self.sid}.json")
+        for shell_id in self.shell_ids:
+            self.external_paths.update((self.args.data_root / "shell").glob(f"*/{shell_id}.*"))
         return self.record("sample", {
             "label": label, "native_before": native, "belief": state, "info": detail,
             "native_after": after, "processes": processes, "storage": storage, "proxy": proxy,
+            "external_artifacts": [file_size(path) for path in sorted(self.external_paths)],
         })
 
     def wait_turn(self, label):
@@ -322,7 +338,7 @@ class Probe:
         self.sid = receipt.get("session")
         save(self.out / "launch.json", {"command": result, "receipt": receipt})
         if not self.sid or receipt.get("outcome") != "ok":
-            raise RuntimeError("Launch did not return a successful owned session receipt; do not repeat it")
+            raise RuntimeError("Launch outcome is unavailable; reconcile launch.json before another run")
         print(f"Owned probe session: {self.sid}", flush=True)
 
 
