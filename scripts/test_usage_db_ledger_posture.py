@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import json
 import sys
 from pathlib import Path
@@ -13,7 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_posture as posture  # noqa: E402
 import oc_usage  # noqa: E402,F401
+import oc_usage_api as api  # noqa: E402
 import oc_usage_ledger as ledger  # noqa: E402
+import oc_usage_opendesign as opendesign  # noqa: E402
+import oc_subscriptions as subs  # noqa: E402
 import usage_db_quota as quota  # noqa: E402
 import usage_db_report as report  # noqa: E402
 import usage_db_store as store  # noqa: E402
@@ -51,6 +55,23 @@ def build(conn, *, now=NOW):
 
 def family(result, name):
     return next(row for row in result["families"] if row["family"] == name)
+
+
+def opendesign_reading():
+    """Use the real parser, common envelope and registry normalization, including model coverage."""
+    stamp = datetime.fromtimestamp(NOW, timezone.utc).isoformat()
+    reset = datetime.fromtimestamp(NOW + 150 * HOUR, timezone.utc).isoformat()
+    parsed = opendesign.parse_opendesign({"funding": {
+        "schemaVersion": 1, "modelId": opendesign.MODEL, "generatedAt": stamp,
+        "funding": "coding_plan", "fundingCheck": "available", "modelCovered": True,
+        "codingPlan": {"generatedAt": stamp, "eligible": True, "tier": "max", "windows": [
+            {"policyId": "fixture-weekly", "durationSeconds": 604800, "resetMode": "anchored_recurring",
+             "usedCredits": "361", "limitCredits": "750000", "remainingCredits": "749639",
+             "resetsAt": reset}]},
+    }})
+    account = subs.Account("opendesign", "main", "opendesign:main", True, "Max",
+                           ({"kind": "vela"},), {}, "file")
+    return subs.conform(api._success(api.PROVIDERS["opendesign"], api._account(), parsed, NOW), account)
 
 
 @pytest.mark.parametrize("label,provider,name", POOLS)
@@ -179,10 +200,13 @@ def test_configured_real_opendesign_meter_excludes_only_its_retained_and_histori
     conn = store.connect(tmp_path / "usage.sqlite")
     for label, provider, _ in POOLS:
         quota.import_reading(conn, reading(label, provider, at=NOW - HOUR), "fixture", sampled_at=NOW - HOUR)
-    real = {"provider": "opendesign", "account": {"label": "main"}, "status": "ok", "observed_at": NOW,
-            "windows": [{"id": "weekly", "unit": "credits", "used": 361, "limit": 750000,
-                         "percent_used": 361 / 750000 * 100, "resets_at": NOW + 150 * HOUR}]}
+    real = opendesign_reading()
+    assert real["windows"][0]["scope"] == "model" and real["windows"][0]["model"] == opendesign.MODEL
     quota.import_reading(conn, real, "fixture", sampled_at=NOW)
+    pace = next(row for row in quota.pace_report(conn, now=NOW) if row["provider"] == "opendesign")
+    assert pace["window"] == "weekly" and pace["window_scope"] == "model"
+    raw = json.loads(conn.execute("SELECT raw FROM quota_readings WHERE provider='opendesign'").fetchone()[0])
+    assert raw["window"]["model"] == opendesign.MODEL and raw["window"]["scope"] == "model"
     path = tmp_path / "subscriptions.json"
     path.write_text(json.dumps({"schemaVersion": 1, "accounts": [
         {"provider": "opendesign", "label": "main", "enabled": reader_enabled,
@@ -198,11 +222,36 @@ def test_configured_real_opendesign_meter_excludes_only_its_retained_and_histori
                for window in family(result, name)["windows"] for login in window["logins"])
     if reader_enabled:
         assert design["decided_by"] == "weekly"
+        assert len(design["windows"]) == 1 and len(design["windows"][0]["logins"]) == 1
         assert all(not login["estimated"] for window in design["windows"] for login in window["logins"])
         # The historical ledger survives on disk but cannot influence today's real-meter band.
         path.write_text('{"schemaVersion": 1, "accounts": []}')
         restored = family(build(conn), "opendesign")
         assert any(login["provider"] == "ledger" for window in restored["windows"] for login in window["logins"])
+    conn.close()
+
+
+@pytest.mark.parametrize("provider,account_window,model_window", [
+    ("claude", {"kind": "weekly_all"}, {"kind": "weekly_scoped", "model": "Fable"}),
+    ("chatgpt", {"seconds": 604800, "scope": "account"},
+     {"seconds": 604800, "scope": "model", "model": "Codex"}),
+])
+def test_model_sublimits_stay_out_of_account_capacity(tmp_path, provider, account_window, model_window):
+    from allocator_providers import normalize_window_identity
+    conn = store.connect(tmp_path / "usage.sqlite")
+    windows = [{**normalize_window_identity(provider, raw), "unit": "percent", "used": used,
+                "limit": 100, "percent_used": used, "resets_at": NOW + 100 * HOUR}
+               for raw, used in ((account_window, 20), (model_window, 90))]
+    quota.import_reading(conn, {"provider": provider, "account": {"label": "main"}, "ok": True,
+                               "status": "ok", "observed_at": NOW, "windows": windows},
+                         "fixture", sampled_at=NOW)
+    pace = quota.pace_report(conn, now=NOW)
+    scoped = next(row for row in pace if row["window"] != "weekly")
+    assert scoped["window_scope"] == "model" and scoped["window"].startswith("weekly:")
+    result = family(build(conn), posture.METER_FAMILIES[provider])
+    assert [window["window"] for window in result["windows"]] == ["weekly"]
+    assert len(result["windows"][0]["logins"]) == 1
+    assert result["windows"][0]["logins"][0]["used"] == 20
     conn.close()
 
 

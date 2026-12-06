@@ -140,6 +140,8 @@ The reader never copies that credential into OpenCode or writes it. It discovers
 `GET /api/v1/billing/summary`, all on `https://amr-api.open-design.ai` with Bearer auth.
 Only returned windows are Coding Plan meters, in their native credits with the provider's reset;
 the current Max response has one anchored 7-day window and no 5-hour or monthly counter.
+Its unqualified period window is account capacity in posture even though model-scope metadata
+records Coding Plan coverage; qualified model sublimits such as `weekly:fable` remain excluded.
 Subscription and recharge wallet balances remain separate, never added to the window limit.
 The saved Cloud API key still receives 401 on the workspace funding route.
 A rejected control login reports STALE or an auth-needed line with the full sign-in command above;
