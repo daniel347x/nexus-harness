@@ -679,7 +679,10 @@
     open.local.textContent = c.storageError() ? 'not kept locally' : '';
     open.local.hidden = !open.local.textContent;
     open.takeBack.hidden = s.owner;
-    if (!open.microphone.title.includes('ElevenLabs')) open.microphone.title += ' · ElevenLabs Scribe';
+    const micTitle = open.microphone.title ?? '';
+    const micBase = micTitle === open.micTitled ? open.micBaseTitle : micTitle;
+    open.micBaseTitle = micBase; open.micTitled = micBase + ' · ElevenLabs Scribe';
+    open.microphone.title = open.micTitled;
     count(open);
     opcRefineCore.thinkingWarning(refineSettings().thinking, open.refine, open.after, open.ras, ...open.rasChoices);
     if (open.write) {

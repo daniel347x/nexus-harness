@@ -117,7 +117,10 @@
       }
       v.castPill = p.id;
     }
-    if (!v.microphone.title.includes('ElevenLabs')) v.microphone.title += ' · ElevenLabs Scribe';
+    const micTitle = v.microphone.title ?? '';
+    const micBase = micTitle === v.micTitled ? v.micBaseTitle : micTitle;
+    v.micBaseTitle = micBase; v.micTitled = micBase + ' · ElevenLabs Scribe';
+    v.microphone.title = v.micTitled;
     v.refine.textContent = ['refine', 'chunk'].includes(p?.work[0]?.kind) ? 'Cancel Refine' : 'Refine';
     v.undo.hidden = p?.undo == null;
     if (p?.note) { v.status.textContent = c.status(p.id); v.status.dataset.error = String(!!p.note); }

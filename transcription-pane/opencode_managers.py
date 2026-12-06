@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 
 import conversation_rows
 import oc_client
+import oc_doorbells
 import opencode_conversation
 from oc_common import context_profile
 from oc_running import MANAGER_AGENTS, is_manager_session
@@ -281,7 +282,7 @@ class OpenCodeManagers:
     #   id=opc-pane@OpenCodeManagers.prepare,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Persists and reads back exact full intent before any upstream operation; a browser id binds server-clock native ids and immutable target/body/model. Repeated preparation never changes the first intent.,
+    #   comment=Persists and reads back exact full intent before any upstream operation; a browser id binds server-clock native ids and immutable target/body/model (plus optional typed managerSession on launch, validated via oc_doorbells.manager_number). Repeated preparation never changes the first intent.,
     # ]
     def prepare(self, args):
         require(isinstance(args, dict) and args.get("schemaVersion") == 1 and type(args.get("schemaVersion")) is int
@@ -290,7 +291,10 @@ class OpenCodeManagers:
         kind = args.get("kind")
         fields = {"send": {"target", "original", "submitted", "delivery"},
                   "launch": {"name", "agent", "model"}, "control": {"target", "operation", "model"}}
-        require(isinstance(kind, str) and kind in fields and set(args) == BASE | {"kind"} | fields[kind], "invalid OpenCode intent fields")
+        require(isinstance(kind, str) and kind in fields, "invalid OpenCode intent fields")
+        required = BASE | {"kind"} | fields[kind]
+        allowed = required | ({"managerSession"} if kind == "launch" else set())
+        require(required <= set(args) <= allowed, "invalid OpenCode intent fields")
         # Existing intents resolve before catalog reads, which may have changed since launch.
         with self.lock, self._db() as db:
             prior = self._read(db, args["operationId"])
@@ -299,6 +303,12 @@ class OpenCodeManagers:
                 return reply(**prior)
         if kind == "launch":
             require(isinstance(args["name"], str) and bool(args["name"].strip()), "Manager name required")
+            if "managerSession" in args and args["managerSession"] is not None:
+                require(isinstance(args["managerSession"], str) and len(args["managerSession"]) <= 32,
+                        "managerSession must be a Manager-Session number (e.g. 364 or 364-a)")
+                if args["managerSession"].strip():
+                    require(oc_doorbells.manager_number({"manager_session": args["managerSession"].strip()}) is not None,
+                            "managerSession must be a Manager-Session number (e.g. 364 or 364-a)")
             require(args["agent"] in self.defaults()["agents"], "Choose an installed primary Manager persona")
             self._model(args["model"], self.workspace)
         else:
@@ -359,7 +369,7 @@ class OpenCodeManagers:
     #   id=opc-pane@OpenCodeManagers.execute,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Claims a durable prepared intent before exactly one native POST; repeated calls and pane restart only read receipts. Revalidates root Manager authority and compares first-admitted native payload, never treating an id alone as an ACK.,
+    #   comment=Claims a durable prepared intent before exactly one native POST; repeated calls and pane restart only read receipts. Revalidates root Manager authority, stamps typed metadata.manager_session on launch when supplied via oc_doorbells.manager_number, and compares first-admitted native payload, never treating an id alone as an ACK.,
     # ]
     def execute(self, operation_id, kind):
         record = self._record(operation_id)
@@ -389,8 +399,10 @@ class OpenCodeManagers:
                     self._save(record)
                     return reply(**record)
             elif kind == "launch":
+                stamped = oc_doorbells.manager_number({"manager_session": str(intent.get("managerSession") or "").strip()})
                 status, data = self.client.oc_create_session(title=intent["name"], agent=intent["agent"], model=intent["model"],
-                    directory=self.workspace, id=record["nativeId"])
+                    directory=self.workspace, id=record["nativeId"],
+                    **({"metadata": {"manager_session": stamped}} if stamped else {}))
             elif intent["operation"] == "interrupt":
                 status, data = self.client.oc_interrupt(intent["target"]["sessionId"])
                 if status < 400 and isinstance(data, dict) and type(data.get("interrupted")) is bool:

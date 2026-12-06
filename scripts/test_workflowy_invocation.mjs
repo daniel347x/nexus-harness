@@ -231,16 +231,31 @@ test("capability is per session: old daemon is usable unkeyed, including zero-ar
   assert.equal(f.tools().at(-1).frame.params.arguments.params._nexus, undefined)
 })
 
-test("forbidden _nexus from pre-P4 rolls back to unkeyed without executing twice", async () => {
+test("forbidden _nexus rolls back to unkeyed via typed extra.parameters without executing twice", async () => {
   let count = 0
   const f = await fixture((_input, _init, frame) => result(frame.id, ++count === 1
-    ? failure("forbidden_parameter", { message: "forbidden parameter '_nexus'" }) : undefined))
+    ? failure("forbidden_parameter", { message: "unknown key", extra: { parameters: ["_nexus"] } }) : undefined))
   const e = event("rollback")
   f.before(e)
   await f.call(e)
   assert.match(f.tools()[0].frame.params.arguments.params._nexus.invocation_id, keyPattern)
   assert.equal(f.tools()[1].frame.params.arguments.params._nexus, undefined)
   assert.equal(count, 2)
+})
+
+test("forbidden_parameter without typed _nexus in extra.parameters does not roll back", async () => {
+  for (const fault of [
+    failure("forbidden_parameter", { message: "forbidden parameter '_nexus'" }),
+    failure("forbidden_parameter", { message: "mentions _nexus", extra: { parameters: ["other_param"] } }),
+  ]) {
+    let count = 0
+    const f = await fixture((_input, _init, frame) => { count++; return result(frame.id, fault) })
+    const e = event("no-rollback")
+    f.before(e)
+    const response = await f.call(e)
+    assert.deepEqual((await response.json()).result, fault)
+    assert.equal(count, 1)
+  }
 })
 
 test("a possibly executed key NEVER becomes an unkeyed recovery on rollback", async () => {

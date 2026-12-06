@@ -466,3 +466,15 @@ test('hidden and detached Delete controls cannot ask another question or issue a
   button.click(); button.click(); await n.c.settled();
   assert.equal(questions, 1); assert.deepEqual(saves, ['']);
 });
+
+test('Note Editor microphone tooltip suffixes ElevenLabs Scribe once from remembered base title, never by word matching', () => {
+  const f = page(), n = note(f, { title: 'ElevenLabs notes' });
+  const mic = f.q('.opc-dictation-mic');
+  const baseTitle = n.c.recorderLine();
+  assert.ok(baseTitle.includes('ElevenLabs'), 'base title itself mentions ElevenLabs');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+  input(f, 'trigger repaint');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+  input(f, 'trigger repaint 2');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+});

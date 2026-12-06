@@ -778,8 +778,8 @@ def test_ask_agy_wait_on_deadline_attention_and_missing_capability(agy_ask_env, 
 
 # --------------------------------------------------------------------------- E4: BACKEND_CAPABILITIES
 
-def test_backend_capabilities_antigravity_resume_stays_false():
-    assert oc_seat.BACKEND_CAPABILITIES["antigravity"]["resume"] is False
-    assert oc_seat.backend_supports_resume(EID) is False
+def test_backend_capabilities_antigravity_resume_is_true():
+    assert oc_seat.BACKEND_CAPABILITIES["antigravity"]["resume"] is True
+    assert oc_seat.backend_supports_resume(EID) is True
     assert oc_seat.backend_supports_resume("cc-11111111-2222-3333-4444-555555555555") is True
     assert oc_seat.backend_supports_resume("ses_abc") is True

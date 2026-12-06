@@ -146,3 +146,16 @@ test('selecting a retained Boom pill restores its captured cast without erasing 
   assert.equal(f.q('textarea').value, 'Earlier question.');
   assert.equal(f.c.state().pills[later].text, 'Later question.');
 });
+
+test('Boom microphone tooltip suffixes ElevenLabs Scribe once from remembered base title, never by word matching', () => {
+  const f = setup();
+  f.ctx.opcBoomQuestion.open({ handle: '[ap:ELFIX1]', title: 'ElevenLabs setup', submit: async () => true });
+  const mic = f.q('.opc-dictation-mic');
+  const baseTitle = f.c.recorderLine();
+  assert.ok(baseTitle.includes('ElevenLabs'), 'base title itself mentions ElevenLabs');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+  input(f, 'trigger repaint');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+  input(f, 'trigger repaint 2');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+});

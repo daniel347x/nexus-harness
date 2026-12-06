@@ -194,8 +194,25 @@ test('Reply RA&B menu renders exactly four .opc-note-ras-choice buttons and four
   assert.equal(sends.length, 4, 'each RA&B row carries its own .opc-reply-rab-send → Send button');
   assert.ok(sends.every(b => b.textContent === '→ Send' && !b.classList.contains('opc-note-ras-choice')));
   const mic = f.q('.opc-dictation-mic');
+  const c = f.ctx.opcComposer.get();
   assert.equal(mic.textContent, '🎙 Record');
-  assert.match(mic.title, /ElevenLabs/);
+  const baseTitle = c.recorderLine();
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+  // Re-painting never doubles the suffix, and a base title mentioning ElevenLabs still gets suffixed once.
+  f.q('textarea').value = 'trigger repaint';
+  f.q('textarea').fire('input');
+  assert.equal(mic.title, baseTitle + ' · ElevenLabs Scribe');
+  const elKey = 'item:claude:sess1@reply-elevenlabs';
+  c.openBox('reply:' + elKey, 'reply', null, 'ElevenLabs reply',
+    { key: elKey, ref: null, turn: { who: 'assistant', speaker: '', time: null, title: '', session: 'claude:sess1', excerpt: 'Earlier message.' } });
+  f.ctx.opcReply.open({star: {key: elKey}, text: 'Earlier message.'});
+  const elMic = f.q('.opc-dictation-mic');
+  const elBase = c.recorderLine();
+  assert.ok(elBase.includes('ElevenLabs'), 'base title itself mentions ElevenLabs');
+  assert.equal(elMic.title, elBase + ' · ElevenLabs Scribe');
+  f.q('textarea').value = 'trigger repaint 2';
+  f.q('textarea').fire('input');
+  assert.equal(elMic.title, elBase + ' · ElevenLabs Scribe');
 });
 
 test('RA&B -> Send stopped by a block without a draft reopens directly on that empty block pill with did-not-send wording and keeps the drafted pill unread', async () => {

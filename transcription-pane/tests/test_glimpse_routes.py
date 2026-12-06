@@ -35,7 +35,10 @@ PRE_S1 = json.loads((ROWS_FIXTURES / "pre_s1_forbidden.json").read_text(encoding
 def daemon_fault(reply):
     """GlimpseError as GlimpseClient raises it for a structured daemon fault."""
     error = reply["error"]
-    return GlimpseError(str(error), {"code": error["code"], "message": error["message"]})
+    structured = {"code": error["code"], "message": error["message"]}
+    if isinstance(error.get("extra"), dict):
+        structured["extra"] = error["extra"]
+    return GlimpseError(str(error), structured)
 
 
 class FakeClient:
@@ -545,8 +548,12 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(result["status"], "daemon")
 
     def test_pre_s1_daemon_refusal_retries_once_without_only_include_rows(self):
-        for refusal, value, family, verb in ((PRE_S1["forbidden_run"], {"group": "Architecture"}, "glimpse", "run"),
-                                             (PRE_S1["forbidden_dock"], {"dock": "abcd1234", "recursive": False}, "anchor", "dock.render")):
+        typed_run = {**PRE_S1["forbidden_run"], "error": {**PRE_S1["forbidden_run"]["error"], "message": "unknown key",
+                                                          "extra": {"parameters": ["include_rows"]}}}
+        typed_dock = {**PRE_S1["forbidden_dock"], "error": {**PRE_S1["forbidden_dock"]["error"],
+                                                            "extra": {"parameters": ["include_rows"]}}}
+        for refusal, value, family, verb in ((typed_run, {"group": "Architecture"}, "glimpse", "run"),
+                                             (typed_dock, {"dock": "abcd1234", "recursive": False}, "anchor", "dock.render")):
             with self.subTest(operation=refusal["operation"]):
                 options = {"headings_only": True, "sort_by": "created", "sort_direction": "asc", "include_rows": True}
                 self.client.calls.clear()
@@ -565,7 +572,9 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(result["request"]["options"], options)  # Refresh repeats the same request
 
     def test_retry_has_no_capability_memory_old_then_new_daemon(self):
-        self.client.script = [daemon_fault(PRE_S1["forbidden_run"]), "# old"]
+        typed_run = {**PRE_S1["forbidden_run"], "error": {**PRE_S1["forbidden_run"]["error"],
+                                                          "extra": {"parameters": ["include_rows"]}}}
+        self.client.script = [daemon_fault(typed_run), "# old"]
         self.assertNotIn("rows", self.render({"node": "abcd1234"}, {"include_rows": True})[2])
         envelope = ENVELOPES["node_parcel"]["structuredContent"]
         self.client.calls.clear()
@@ -578,9 +587,14 @@ class RouteTests(unittest.TestCase):
     def test_other_errors_are_not_retried(self):
         stale = ENVELOPES["stale_focus"]["structuredContent"]
         unknown = ENVELOPES["unknown_parameter"]["structuredContent"]
+        typed_run = {**PRE_S1["forbidden_run"], "error": {**PRE_S1["forbidden_run"]["error"],
+                                                          "extra": {"parameters": ["include_rows"]}}}
         cases = (daemon_fault(stale), daemon_fault(unknown),
+                 daemon_fault(PRE_S1["forbidden_run"]),  # prose only, no typed extra.parameters
                  GlimpseError("forbidden parameter 'include_rows'; allowed parameters: []"),  # text only, no structured code
                  GlimpseError("x", {"code": "forbidden_parameter", "message": "forbidden parameter 'output_file'; allowed parameters: []"}),
+                 GlimpseError("x", {"code": "forbidden_parameter", "message": "forbidden parameter 'include_rows'; allowed parameters: []",
+                                    "extra": {"parameters": ["output_file"]}}),
                  GlimpseError("No live Workflowy tab connected; cannot read browser storage"))
         for error in cases:
             with self.subTest(error=str(error)[:60]):
@@ -597,7 +611,7 @@ class RouteTests(unittest.TestCase):
         self.assertIn("could not be resolved occurrence-exactly", result["error"])
         # Without include_rows a forbidden_parameter is never retried either.
         self.client.calls.clear()
-        self.client.script = [daemon_fault(PRE_S1["forbidden_run"]), "# no"]
+        self.client.script = [daemon_fault(typed_run), "# no"]
         self.assertEqual(self.render({"node": "abcd1234"})[0], 502)
         self.assertEqual(len(self.client.calls), 1)
 

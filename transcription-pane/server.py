@@ -4930,7 +4930,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the old include_rows fallback. The writer route lists candidates or accepts one candidate id and optional writing-call key through the existing resolver and History reader. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured read and write guards stay unchanged.,
+    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the typed forbidden_parameter extra.parameters include_rows fallback. The writer route lists candidates or accepts one candidate id and optional writing-call key through the existing resolver and History reader. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured read and write guards stay unchanged.,
     # ]
     def _glimpse_route(self, path, query):
         """Read-only browser boundary, including writer selection; no tab-health prerequisite or local row builder."""
@@ -5059,11 +5059,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     reply = client.call(family, verb, params)
                 except GlimpseError as error:
-                    # A daemon from before include_rows refuses exactly that parameter (structured code, never
-                    # Markdown text): render once more without only it. Any other error stays an error.
+                    # A daemon that refuses include_rows reports structured code forbidden_parameter with
+                    # extra.parameters naming it: render once more without only it. Any other error stays an error.
                     fault = getattr(error, "error", None) or {}
-                    if not ("include_rows" in params and fault.get("code") == "forbidden_parameter" and
-                            str(fault.get("message", "")).startswith("forbidden parameter 'include_rows';")):
+                    extra = fault.get("extra") if isinstance(fault, dict) else None
+                    forbidden = extra.get("parameters") if isinstance(extra, dict) else None
+                    if not ("include_rows" in params and isinstance(fault, dict)
+                            and fault.get("code") == "forbidden_parameter"
+                            and isinstance(forbidden, list) and "include_rows" in forbidden):
                         raise
                     params = {key: item for key, item in params.items() if key != "include_rows"}
                     reply = client.call(family, verb, params)

@@ -846,6 +846,22 @@ class LaunchExecutionTests(ManagerTest):
             self.manager.execute("op-launch-one", "launch")
         self.assertEqual(len(self.proto.creates), 1)
 
+    def test_launch_stamps_typed_manager_session_metadata(self):
+        import oc_doorbells
+        self.manager.prepare(self.launch_args(operation="op-launch-ms", name="Scratch chat",
+                                              agent="manager", managerSession="0364-A"))
+        reply = self.manager.execute("op-launch-ms", "launch")
+        self.assertEqual((reply["state"], reply["acknowledged"]), ("created", True))
+        self.assertEqual(self.proto.creates[-1]["metadata"], {"manager_session": "364-a"})
+        created = {**self.proto.sessions[reply["nativeId"]], "metadata": self.proto.creates[-1]["metadata"]}
+        self.assertEqual(oc_doorbells.opencode_managers([created])[reply["nativeId"]]["numbers"], {"364-a"})
+        for label, bad in (("invalid text", "not-a-number"), ("wrong type", 364), ("too long", "1" * 33)):
+            with self.subTest(bad=label):
+                self.assertRefused(
+                    lambda bad=bad: self.manager.prepare(self.launch_args(operation="op-launch-ms-bad",
+                                                                          managerSession=bad)),
+                    400, "schema")
+
     def test_a_catalog_model_without_variants_can_be_launched_without_a_variant(self):
         self.proto.catalog = [{"providerID": "xai", "id": "grok-4.5", "name": "Grok", "limit": {"context": 500_000}}]
         record = self.manager.prepare(self.launch_args(operation="op-launch-novar", model={"providerID": "xai",

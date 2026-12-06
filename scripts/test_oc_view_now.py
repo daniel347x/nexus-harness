@@ -17,7 +17,13 @@ NOW = 1_800_000_000_000
 HOUR = 3_600_000
 
 
-def session(sid, title, updated, parent=None, **md):
+def session(sid, title, updated, parent=None, *, program=None, conductor_n=None, manager_session=None, **md):
+    if program is not None:
+        md["program"] = program
+    if conductor_n is not None:
+        md["conductor_n"] = conductor_n
+    if manager_session is not None:
+        md["manager_session"] = manager_session
     return {"id": sid, "title": title, "parentID": parent, "agent": "conductor" if not parent else "worker",
             "metadata": md or None, "time": {"created": updated - HOUR, "updated": updated}}
 
@@ -101,10 +107,10 @@ def test_window_spans():
 
 
 def test_rows_group_running_halted_and_finished_with_owed(stores):
-    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR),
+    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=3),
                 session("ses_a2", "[ap:AAAAAA]-003 ▸ worker", NOW - HOUR, parent="ses_a1"),
-                session("ses_b1", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 10 * HOUR),
-                session("ses_c1", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 20 * HOUR)]
+                session("ses_b1", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 10 * HOUR, program="[ap:BBBBBB]", conductor_n=7),
+                session("ses_c1", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 20 * HOUR, program="[ap:CCCCCC]", conductor_n=1)]
     cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"),
                    "CCCCCC": card("done", ["Dan: reload and try Y"], "Gamma")})
     rows = N.program_rows(window(sessions, {"ses_a2": "busy"}), cards=cards, now_ms=NOW)
@@ -121,9 +127,10 @@ def test_rows_group_running_halted_and_finished_with_owed(stores):
 
 def test_compact_caps_finished_counts_idle_jobs_and_expands_blocks(stores, monkeypatch):
     monkeypatch.setattr(N, "FINISHED_SHOWN", 2)
-    sessions = [session(f"ses_p{i}", f"[ap:P{i}AAAA]-001 · PROGRAM · P{i}", NOW - (i + 1) * HOUR) for i in range(4)]
+    sessions = [session(f"ses_p{i}", f"[ap:P{i}AAAA]-001 · PROGRAM · P{i}", NOW - (i + 1) * HOUR,
+                        program=f"[ap:P{i}AAAA]", conductor_n=1) for i in range(4)]
     sessions.append(session("ses_m", "Manager-Session-300 ▸ ⚡ quick fork worker · thing", NOW - HOUR,
-                            quick=True, kind="seat"))
+                            quick=True, kind="seat", manager_session="300"))
     cards = Cards({f"P{i}AAAA": card("done") for i in range(4)})
     w = window(sessions, {})
     rows = N.program_rows(w, cards=cards, now_ms=NOW)
@@ -142,8 +149,8 @@ def assistant(created, text="", tool=None):
 
 
 def test_block_shows_current_texts_tool_and_previous_three(stores, monkeypatch):
-    sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 5 * HOUR),
-                session("ses_new", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR)]
+    sessions = [session("ses_old", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 5 * HOUR, program="[ap:AAAAAA]", conductor_n=1),
+                session("ses_new", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=2)]
     created_new = sessions[1]["time"]["created"]
     histories = {
         "ses_new": [assistant(NOW - HOUR + i * 1000, f"current {i}") for i in range(7)]
@@ -269,9 +276,9 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
     """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
     Conductor is older than it, are rebuilt over their sessions of any age (Meta's members, read by id); a finished
     row is left alone."""
-    older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR, program="[ap:AAAAAA]"),
-             session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR, program="[ap:AAAAAA]"),
-             session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR, program="[ap:BBBBBB]")]
+    older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR, program="[ap:AAAAAA]", conductor_n=2),
+             session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR, program="[ap:AAAAAA]", conductor_n=1),
+             session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR, program="[ap:BBBBBB]", conductor_n=4)]
     asked = []
 
     def db(where, params):
@@ -279,8 +286,8 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
         return [s for s in older if s["id"] in params]
     monkeypatch.setattr(N, "db_sessions", db)
     in_window = [session("ses_w", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR // 6, parent="ses_c2", program="[ap:AAAAAA]"),
-                 session("ses_h2", "[ap:BBBBBB]-005 · PROGRAM · Beta", NOW - 20 * HOUR),
-                 session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR)]
+                 session("ses_h2", "[ap:BBBBBB]-005 · PROGRAM · Beta", NOW - 20 * HOUR, program="[ap:BBBBBB]", conductor_n=5),
+                 session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR, program="[ap:CCCCCC]", conductor_n=1)]
     meta_of(monkeypatch, [*older, *in_window])
     cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"), "CCCCCC": card("done")})
     w = window(list(in_window), {"ses_w": "busy"})
@@ -294,7 +301,7 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
 
     asked.clear()
     rows = N.complete_rows(first, w, verbose=True, cards=cards, now_ms=NOW)
-    assert asked == [{"ses_c1", "ses_c2", "ses_w", "ses_h1"}]         # -v: the running and the halted program's
+    assert asked == [{"ses_c1", "ses_c2", "ses_w", "ses_h1", "ses_h2"}]  # -v: the running and the halted program's
     assert [r.handle for r in rows] == [r.handle for r in first] and rows[-1] is first[-1]
     beta = next(r for r in rows if r.handle == "[ap:BBBBBB]")
     created = in_window[1]["time"]["created"]
@@ -420,7 +427,7 @@ def test_now_and_classic_flags_do_not_mix(argv, capsys):
 
 
 def test_running_line_carries_the_first_relay_marker(stores):
-    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR)]
+    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=3)]
     w = window(sessions, {"ses_a1": "busy"})
     row = N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW)[0]
     row.markers = ["⚠ final reply reached proxy 3m ago, turn still open", "⚠ other"]
@@ -431,12 +438,12 @@ def test_running_line_carries_the_first_relay_marker(stores):
 def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger_count(stores, monkeypatch):
     """Agents = every session the program ever had (window and all-age read, parked seat bases left out) or History's
     conversation count when larger; first = its earliest activity."""
-    older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]"),
+    older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]", conductor_n=1),
              session("ses_o2", "[ap:AAAAAA]-001 ▸ worker", NOW - 99 * HOUR, parent="ses_o1", program="[ap:AAAAAA]"),
              session("ses_warm", "[ap:AAAAAA] seat base", NOW - 98 * HOUR, kind="warm", program="[ap:AAAAAA]")]
     monkeypatch.setattr(N, "db_sessions", lambda where, params: [s for s in older if s["id"] in params])
-    in_window = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR),
-                 session("ses_b1", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - 2 * HOUR)]
+    in_window = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=2),
+                 session("ses_b1", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - 2 * HOUR, program="[ap:BBBBBB]", conductor_n=1)]
     meta_of(monkeypatch, [*older, *in_window])
     cards = Cards({"AAAAAA": card("done"), "BBBBBB": card("done")})
     w = window(list(in_window), {})

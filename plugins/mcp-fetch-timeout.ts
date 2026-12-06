@@ -243,7 +243,7 @@ async function workflowyFetch(state: WrapperState, input: any, init: any, url: s
         await pause(error.retry_after > 0 ? error.retry_after : 1, init?.signal)
         continue
       }
-      if (capable && error?.code === "forbidden_parameter" && JSON.stringify(error).includes("_nexus")) {
+      if (capable && error?.code === "forbidden_parameter" && Array.isArray(error?.extra?.parameters) && error.extra.parameters.includes("_nexus")) {
         mayHaveRun = false
         state.capabilities.set(scope, false)
         void response.body?.cancel().catch(() => {})

@@ -491,7 +491,12 @@
     view.chain.textContent = manualRefine || writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
     view.box.dataset.ring = String(p?.role === 'block');
     view.box.dataset.refining = String(refining);
-    if (view.mic && !view.mic.title.includes('ElevenLabs')) view.mic.title += ' · ElevenLabs Scribe';
+    if (view.mic) {
+      const micTitle = view.mic.title ?? '';
+      const micBase = micTitle === view.micTitled ? view.micBaseTitle : micTitle;
+      view.micBaseTitle = micBase; view.micTitled = micBase + ' · ElevenLabs Scribe';
+      view.mic.title = view.micTitled;
+    }
     // The shared view owns these nodes and their actions. Reply supplies only
     // the summary-based label and read/tick presentation of its current pills.
     for (const item of pills(r.box)) {

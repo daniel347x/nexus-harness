@@ -95,7 +95,7 @@ class Host:
         if method == "incident":
             return None
         if method in QUESTIONS:
-            raise client.HostError("ValueError: unknown method")
+            raise client.HostError("ValueError: unknown method", code="unknown_method")
         raise AssertionError(f"not a read: {method}")
 
 
