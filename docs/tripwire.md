@@ -14,8 +14,8 @@ Code: `scripts/oc_tripwire.py` (WSL), `scripts/windows/oc_tripwire_watch.ps1` (W
 | Side | What runs | File on the machine | Deployed from |
 |---|---|---|---|
 | WSL | `oc-tripwire.service` (system unit, root, `Restart=always`) runs `oc_tripwire.py watch` | `/etc/systemd/system/oc-tripwire.service` | `UNIT_TEMPLATE` in `oc_tripwire.py` |
-| WSL | the watcher, and every root verb | `/usr/local/lib/oc-tripwire/oc_tripwire.py` | `scripts/oc_tripwire.py`, copied by `install` |
-| WSL | the one config: mode, both folder lists, the E: settings | `/etc/oc-tripwire/sentinels.toml` | `CONFIG_TEMPLATE` + `WINDOWS_BLOCK`, with `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS` filled by `proposed`; written once, then only `mode` and `install` change it |
+| WSL | the watcher, and every root verb | `/usr/local/lib/oc-tripwire/commits/‹commit›/oc_tripwire.py`, one self-contained copy per installed commit; the unit's `ExecStart` and the config's `trip_script` name the current one, and `status` prints it (*Linux watcher source*) | `scripts/oc_tripwire.py` of the published `origin/main` snapshot `oc.sh` runs, copied by `install`; it deletes the older unversioned `/usr/local/lib/oc-tripwire/oc_tripwire.py` and leaves earlier commits' copies in place |
+| WSL | the one config: mode, both folder lists, the E: settings | `/etc/oc-tripwire/sentinels.toml` | `CONFIG_TEMPLATE` + `WINDOWS_BLOCK`, with `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS` filled by `proposed`; written once, then only `mode` and `install` change it (`install` also sets `trip_script` to its commit's copy) |
 | WSL | state, made at run time | `/var/lib/oc-tripwire/`: `armed.json`, `state.json` (from the first halt on), `tripwire.log` (one line per event, rotated at 256 KiB), `incidents/`, `trips/` (the inbox), `watch.lock` | |
 | Windows | the logon task `oc-tripwire-e` (per user, at sign-in, `conhost --headless`, restarts on failure) runs the script's `-Run` | Task Scheduler `\oc-tripwire-e` | the script's own `-Install`, run by `install` |
 | Windows | the watcher | `C:\ProgramData\oc-tripwire\oc_tripwire_watch.ps1` | `scripts/windows/oc_tripwire_watch.ps1`, copied by `install` |
@@ -156,8 +156,9 @@ A missing config prints *not installed* and exits 2. `resume` with no halt stand
 - **De-duplication:** one forward per sentinel or folder per 60 s, cleared when the sentinel is back.
 - **The mode check:** `off` logs *TRIP ignored (mode off)*. `observe` and `halt` are forwarded, and the WSL side
   applies its mode.
-- **Forwarding:** `wsl.exe -d Ubuntu -u root -e /usr/bin/python3 -I /usr/local/lib/oc-tripwire/oc_tripwire.py
-  --config /etc/oc-tripwire/sentinels.toml trip --path /mnt/e/… --reason … --source windows`, waiting up to 30 s.
+- **Forwarding:** `wsl.exe -d Ubuntu -u root -e /usr/bin/python3 -I /usr/local/lib/oc-tripwire/commits/‹commit›/oc_tripwire.py
+  --config /etc/oc-tripwire/sentinels.toml trip --path /mnt/e/… --reason … --source windows` (the config's
+  `trip_command`, which `install` points at its commit's copy), waiting up to 30 s.
   Only arguments with spaces are quoted: `wsl.exe` does not read a quoted `-d` as an option.
 - **WSL not reached** (no start, no answer in 30 s, a non-zero exit): a log line and its own pop-up, *SENTINEL TRIPWIRE
   . E: . WSL NOT REACHED*, saying nothing was frozen.
@@ -224,8 +225,10 @@ config's `repo` names (the trip message runs its `oc.sh steer`).
 3. `oc.sh tripwire status`: it must end *All sentinels present and watched.*
 4. `oc.sh tripwire drill` proves the whole path on test sentinels.
 
-After a code change, run `install` again: it keeps the config (it sets the mode it is given, `halt` by default, and
-adds the E: block to a config that lacks it), restarts the service and re-registers the task.
+After a code change is pushed to `origin/main`, run `install` again: it refreshes `origin/main`, installs that commit's
+copy, keeps the config (it sets the mode it is given, `halt` by default, points `trip_script` at the new copy, and
+adds the E: block to a config that lacks it), restarts the service and re-registers the task
+(`docs/architecture/opc-runtime-code.md`).
 
 ## Known limits
 
