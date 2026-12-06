@@ -537,6 +537,83 @@ test('annual warning grows on the existing clock and clears only for a newer nam
   assert.equal(named(), undefined, 'an older annual revision cannot rearm');
 });
 
+test('a revoked annual token is immediate, names the re-mint and monthly fallback, and clears only on a newer revision', async () => {
+  const deadline = EARLY + 100 * DAY, clock = { now: deadline - 200 * DAY };
+  const enrollment = (end, digit) => ({ phase: 'stored', minted_at: date(end - 365 * DAY),
+    deadline: date(end), warn_at: date(end - 14 * DAY), revision: digit.repeat(32) });
+  const revoked = { ...enrollment(deadline, '1'), phase: 'revoked' };
+  let reply = healthReply(clock.now, { state: 'ready', annual: enrollment(deadline, '1') });
+  const page = boot({ clock, statusRoute: () => reply, renewalRoute: () => { throw new Error('Unexpected renewal'); } });
+  await tick();
+  const control = page.api.get(page.ui.root), named = () => warningFor(page, 'third', 'annual');
+  assert.equal(named(), undefined, 'a stored token far from its deadline is quiet');
+  reply = healthReply(++clock.now, { state: 'ready', annual: revoked });
+  await control.refresh(false);
+  assert.ok(named(), 'a fresh revoked reading shows at once, without the five-minute wait or the deadline window');
+  assert.equal(named().getAttribute('data-flashing'), 'false', 'revoked is a steady warning, not the final-48-hour flash');
+  assert.match(named().outerHTML, /Claude third · annual token revoked/);
+  assert.match(named().outerHTML, /New work uses this account's verified monthly sign-in\./);
+  assert.match(named().outerHTML, /oc\.sh claude_accounts setup-token third/);
+  assert.equal(named().children[1].children[0].textContent, 'Renew annual token');
+  assert.equal(named().children[1].children[0].getAttribute('aria-label'), 'Renew annual token for third');
+  assert.equal(named().children[1].children[1].href, RUNBOOK);
+  assert.ok(Number(named().style.getPropertyValue('--claude-annual-glow')) > 0, 'revoked keeps a visible steady glow');
+  control.select('third');
+  const status = page.ui.renewalControls.children[2].textContent;
+  assert.match(status, /Annual token revoked/);
+  assert.match(status, /verified monthly sign-in/);
+  assert.match(status, /oc\.sh claude_accounts setup-token third/);
+  assert.match(status, /Estimated end \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC/);
+});
+
+test('monthly renewal or the same annual revision cannot clear a revoked annual token', async () => {
+  const deadline = EARLY + 100 * DAY, clock = { now: deadline - 200 * DAY };
+  const enrollment = (end, digit) => ({ phase: 'stored', minted_at: date(end - 365 * DAY),
+    deadline: date(end), warn_at: date(end - 14 * DAY), revision: digit.repeat(32) });
+  const revoked = { ...enrollment(deadline, '1'), phase: 'revoked' };
+  let reply = healthReply(clock.now, { state: 'ready', annual: revoked, early: EARLY + 300 * DAY });
+  const page = boot({ clock, statusRoute: () => reply, renewalRoute: () => { throw new Error('Unexpected renewal'); } });
+  await tick();
+  const control = page.api.get(page.ui.root), named = () => warningFor(page, 'third', 'annual');
+  assert.ok(named(), 'the revoked annual box starts from the fresh read');
+  reply = healthReply(++clock.now, { state: 'ready', annual: revoked, early: EARLY + 400 * DAY });
+  await control.refresh(false);
+  assert.ok(named(), 'a renewed monthly sign-in cannot clear the annual revocation');
+  reply = healthReply(++clock.now, { state: 'ready', annual: enrollment(deadline, '1'), early: EARLY + 400 * DAY });
+  await control.refresh(false);
+  assert.ok(named(), 'the same annual revision reported stored cannot clear its revocation');
+  assert.match(named().outerHTML, /annual token revoked/);
+  control.select('third');
+  assert.match(page.ui.renewalControls.children[2].textContent, /Annual token revoked/);
+  reply = healthReply(++clock.now, { state: 'ready', annual: enrollment(deadline + 365 * DAY, '2'),
+    early: EARLY + 400 * DAY });
+  await control.refresh(false);
+  assert.equal(named(), undefined, 'a newer revision from a re-mint clears it');
+  assert.equal(page.ui.header.hidden, true);
+  reply = healthReply(++clock.now, { state: 'ready', annual: revoked, early: EARLY + 400 * DAY });
+  await control.refresh(false);
+  assert.equal(named(), undefined, 'the old revoked revision cannot rearm after the re-mint');
+});
+
+test('the pane\'s revoked prose replaces the built-in fallback wording', async () => {
+  const deadline = EARLY + 100 * DAY, clock = { now: deadline - 200 * DAY };
+  const enrollment = (end, digit) => ({ phase: 'stored', minted_at: date(end - 365 * DAY),
+    deadline: date(end), warn_at: date(end - 14 * DAY), revision: digit.repeat(32) });
+  const revoked = { ...enrollment(deadline, '1'), phase: 'revoked' };
+  let reply = healthReply(clock.now, { state: 'ready', annual: revoked });
+  const page = boot({ clock, statusRoute: () => reply, renewalRoute: () => { throw new Error('Unexpected renewal'); } });
+  await tick();
+  const control = page.api.get(page.ui.root), named = () => warningFor(page, 'third', 'annual');
+  assert.ok(named());
+  // The pane's prose, when supplied, is what the box shows; the built-in wording is only a fallback.
+  reply = healthReply(++clock.now, { state: 'ready',
+    annual: { ...revoked, warning: 'Claude third: the annual token was revoked; new work uses the same account\'s verified monthly sign-in; re-mint with oc.sh claude_accounts setup-token third.' } });
+  await control.refresh(false);
+  assert.match(named().outerHTML, /the annual token was revoked; new work uses the same account's verified monthly sign-in/);
+  assert.doesNotMatch(named().outerHTML, /New work uses this account's verified monthly sign-in\./,
+    'the supplied prose replaces the fallback, not duplicates it');
+});
+
 test('one labelled private surface handles monthly and annual pastes without treating replies as warning clearance', async () => {
   const clock = { now: EARLY - LEAD + 1000 }, secret = randomUUID() + '#' + randomUUID();
   let outcome = 'failed', received = 0, exact = true, annualMeta = null, loseReply;
