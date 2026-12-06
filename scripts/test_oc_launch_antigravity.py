@@ -712,3 +712,41 @@ def test_b5_freeze_live_sessions_recognises_live_and_idle_agy_conductors(tmp_pat
     res_down = oc_freeze.live_sessions(PROG, [{"number": 1, "execution": {"backend": "antigravity", "id": AGY_1}}])
     assert res_down["readable"] is False
     assert any("Antigravity host does not answer" in n for n in res_down["notes"])
+
+
+def test_earlier_conductor_ignores_a_dead_preinput_failed_start():
+    """A transient mcp_preload_failed must not wedge the row.
+
+    The native owner closed and proved the prompt was never written, so there is no Conductor to bind and no state to
+    reconcile: `earlier_conductor` must report "nothing here" so a re-run is allowed. Before this, one timeout made
+    every relaunch refuse as registry/host OUT OF SYNC until a human edited the note (found by the Piece G proof).
+    """
+    dead = {
+        "execution_id": "agy-3da3df4a-9d6c-45e7-9eb3-48e312437f37", "role": "worker",
+        "owner": "gone", "program": PROG, "model": "gemini-4-neon", "effort": "xhigh",
+        "last_input_uuid": None, "last_input_at": None,
+        "terminal_error": {"category": "runtime", "message": "Native MCP preload failed before first input"},
+        "start_failure": {"code": "mcp_preload_failed", "never_written": True, "closed": True},
+        "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 1, "title": "T",
+                   "program": PROG, "socket": "[ap:TEST01]"},
+    }
+    rec, problems = oc_launch.earlier_conductor(
+        {dead["execution_id"]: dead}, program=PROG, n=1,
+        model_id="gemini-4-neon", variant="xhigh", backend="antigravity")
+    assert rec is None and problems == [], (rec, problems)
+
+
+def test_earlier_conductor_still_flags_a_live_unignited_antigravity_row():
+    """The exclusion is narrow: an owned session that never ignited is still a row a human must settle."""
+    live = {
+        "execution_id": "agy-11111111-2222-4333-8444-555555555555", "role": "worker",
+        "owner": "owned", "program": PROG, "model": "gemini-4-neon", "effort": "xhigh",
+        "last_input_uuid": None, "last_input_at": None, "terminal_error": None, "start_failure": None,
+        "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 1, "title": "T",
+                   "program": PROG, "socket": "[ap:TEST02]"},
+    }
+    rec, problems = oc_launch.earlier_conductor(
+        {live["execution_id"]: live}, program=PROG, n=1,
+        model_id="gemini-4-neon", variant="xhigh", backend="antigravity")
+    assert rec is not None
+    assert any("no ignition was ever accepted" in p for p in problems), problems

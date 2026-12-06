@@ -490,6 +490,13 @@ def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: s
                           if mine else [])
         rec = mine[0]
         lab = rec.get("labels") or {}
+        # A start that failed BEFORE any input was written is not a Conductor this row must settle with: the native
+        # owner closed and proved the prompt was never written, so nothing of the launch exists to bind or reconcile.
+        # Without this, one transient MCP preload timeout wedges the row: `earlier_conductor` matches the dead
+        # session by its registry_n label and every relaunch refuses as "OUT OF SYNC" until a human edits the note.
+        if (str(rec.get("owner") or "") == "gone" and not rec.get("last_input_uuid")
+                and (rec.get("terminal_error") or rec.get("start_failure"))):
+            return None, []
         problems = [what for what, ok in (
             (f"its role is {rec.get('role')!r}, not 'worker'", rec.get("role") == "worker"),
             (f"its standing_role label is {lab.get('standing_role')!r}", lab.get("standing_role") == "conductor"),
@@ -1460,7 +1467,20 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                         oc_backend.EXIT_ATTENTION)
                 print(f"✅ VERIFY title ok: {title!r} · role ok: worker (standing_role=conductor, "
                       f"result_required=false) · model ok: {provider}/{model_id}#{args.variant}", flush=True)
-                ready = oc_agy.wait_ready(agy_host, eid)
+                try:
+                    ready = oc_agy.wait_ready(agy_host, eid)
+                except oc_agy.McpPreloadFailed as error:
+                    # The native owner closed and positively recorded that this execution wrote NO prompt, so nothing
+                    # is replayed and the row is clean: say so plainly, and name the one safe recovery. (oc_seat retries
+                    # this once by starting a fresh execution; here the fresh start is the whole `oc.sh launch` re-run,
+                    # which earlier_conductor now permits because a dead pre-input start no longer looks bindable.)
+                    print(f"   {eid}: mcp_preload_failed · the prompt was never written · nothing to reconcile. "
+                          f"Re-run the same launch: it starts a fresh session and is safe.", flush=True)
+                    raise oc_backend.SeatError(
+                        f"⚠️ {eid}: the Neon frontend failed its MCP preload before any input was written "
+                        f"({(error.failure or {}).get('code') or 'mcp_preload_failed'}). No prompt was sent and "
+                        f"no state was created. This is transient: re-run the same launch.",
+                        oc_backend.EXIT_ATTENTION) from None
                 receipt = oc_agy.deliver(agy_host, eid, ready["generation"], ignition, input_uuid, ignition_stamp())
             except oc_backend.SeatError as e:
                 code = oc_backend.report(e, sys.stdout)
