@@ -168,6 +168,18 @@ def arm_request(**over):
     return request
 
 
+def u1_page(handle, run_id, jobs=None):
+    """A complete U1 return page in the note reader, as a page rule's planner reads it at arming (W4): ``jobs`` maps
+    each job key to its pre-made socket (``next.mode: existing``); its run.id is the PAGE's own operation id."""
+    from test_conductor_bookkeeping_forms import QUICK, page, run_block
+    jobs = jobs or {"main": "[ap:NEXTJOB]"}
+    nexts = [{"mode": "existing", "form": "quick", "handle": socket, "key": key} for key, socket in jobs.items()]
+    starts = [{"job": key, "command": "seat.quick", "argv": ["--agent", "sol61-xhigh", "--socket", "$socket",
+                                                              "--program", "$program", "--no-wait"]} for key in jobs]
+    base.NOTES[handle] = page(run_block(id=run_id, next=nexts, start=starts), header="", briefing=QUICK)
+    return base.NOTES[handle]
+
+
 def matching_rule():
     return {"id": "record it", "after": "job:main",
             "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
@@ -1205,7 +1217,8 @@ def test_authored_clock_start_arms_its_commitment_and_fires_once(lanes_board, mo
     assert len(adapter.sent) == before + 1 and "did not start" in adapter.sent[-1][1]
     sb.step(T0 + 195)
     assert len(adapter.sent) == before + 1                # lane 2, once
-    assert clock_items(store)[[k for k in clock_items(store) if k != key][0]]["state"] == "fired"
+    # W5: the item says what its commitment's checks decided (fired, suspended, held or failed), never hidden
+    assert clock_items(store)[[k for k in clock_items(store) if k != key][0]]["state"] == "failed"
 
 
 def test_scheduled_start_fires_only_on_its_clock(lanes_board, child_on_lanes_board, monkeypatch):

@@ -706,8 +706,11 @@ def page_fixture(lab, monkeypatch, tmp_path, *, fail_start=None):
     targets = [{"kind": "seat", "session": "ses_" + job, "socket": socket, "job": job, "label": "job:" + job}
                for job, socket in (("main", base.S), ("second", "[ap:SECOND]"))]
     lab.sb.returns.arm(arm_request(operation="page-operation", targets=targets, page="[ap:PAGE]"), by=COND, now=T0)
-    row = actions.intend(lab.store, "run_page", event=None, rule="page:page-operation", program=P, now=T0)
-    return_actions.annotate(lab.store, row["id"], process={"page": "[ap:PAGE]", "operation": "page-operation"})
+    # W4: a matched PAGE's row is tagged by the target page's own operation (its run.id) and planned from its note
+    monkeypatch.setattr(return_lanes, "NOTE_READER", lambda h: runtime.notes[h][1] if h in runtime.notes else "")
+    row = actions.intend(lab.store, "run_page", event=None, rule="page:return-17", program=P, now=T0)
+    return_actions.annotate(lab.store, row["id"], process={"page": "[ap:PAGE]", "operation": "return-17",
+                                                           "arming_operation": "page-operation"})
     return_actions.intend_once(lab.store, row)
     return row, runtime
 
@@ -783,7 +786,7 @@ def test_p4chk_12a_page_exceptions_retain_the_exact_operation(lab, monkeypatch, 
     lab.run(row["id"], now=T0 + 100)
     assert len(runtime.started) == 2, "A run or settle exception closed the only resumable PAGE owner."
     assert runtime.events.count("start main") == runtime.events.count("start second") == 1
-    assert lab.row(row["id"])["receipt"]["operation"] == "page-operation"
+    assert lab.row(row["id"])["receipt"]["operation"] == "return-17"     # the target page's own (W4)
     assert Path(lab.row(row["id"])["receipt"]["operation_receipt"]["journal"]).is_file()
 
 

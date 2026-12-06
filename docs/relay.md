@@ -182,6 +182,9 @@ Escalation reasons are `crashed`, `stalled`, `blocked`, `low_confidence`,
 The guidance assigns the Conductor's action for each. The escalation table is unchanged
 by delegated piece checks: a plain accept or a first cheap repair is applied by the
 owner and is not an exit; every other check outcome stops with these reasons.
+When a later check of the same landing stops, the owner first applies that
+landing's earlier cheap repair (or records it as not applied), and the stop's
+detail lists every check of the landing.
 
 The landing table finishes before taking a held stop. Its detail has one line
 per cause, `‹row› · ‹reason› · ‹detail›`, in table order; the first held cause
