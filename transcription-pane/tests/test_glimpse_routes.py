@@ -1,4 +1,4 @@
-"""Guarded NEXUS boundary, with mock tools and exact live-file fixtures only."""
+"""Guarded NEXUS boundary, with mock tools and exact snapshot-file fixtures only."""
 import scratch_settings
 import contextlib
 import datetime
@@ -67,9 +67,23 @@ class FakeClient:
         return self.markdown
 
 
+class FakeSourceStore:
+    """materialized_root's read-only lookup: only commits whose snapshot already exists on disk."""
+
+    def __init__(self, roots=None):
+        self.roots = dict(roots or {})
+
+    def materialized_root(self, repository, commit):
+        return self.roots.get((repository, commit))
+
+
 class RouteTests(unittest.TestCase):
+    COMPANION_COMMIT = "c" * 40
+    NEXUS_COMMIT = "a" * 40
+    RETAINED_COMMIT = "b" * 40
+
     def setUp(self):
-        # Unique fixtures outside every checkout and separate from live config.
+        # Unique snapshot fixtures outside every checkout and separate from live config.
         self.temp = tempfile.TemporaryDirectory(dir=scratch_dir('fixtures/glimpse-routes'))
         self.checkout = pathlib.Path(self.temp.name)
         self.assets = self.checkout / "workflowy-glimpse-cache"
@@ -78,12 +92,28 @@ class RouteTests(unittest.TestCase):
             path = self.assets / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(("/*! marked v15.0.12 */\n" + name + "\n雪").encode() if name == "marked.min.js" else b"fixture\x00\xff\r\n" + name.encode())
+        self.retained = self.checkout / "retained-snapshot"
+        retained_assets = self.retained / "workflowy-glimpse-cache"
+        retained_assets.mkdir(parents=True)
+        (retained_assets / "marked.min.js").write_bytes(b"retained commit bytes")
         self.client = FakeClient()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.httpd.glimpse_client_factory = lambda: self.client
-        self.httpd.nexus_checkout = self.checkout
+        self.httpd.nexus_source = {"schema": 1, "repository": "workflowy-nexus-mcp-tools",
+                                   "commit": self.NEXUS_COMMIT, "root": str(self.checkout)}
+        self.httpd.companion_source = {"schema": 1, "repository": "opencode-companion",
+                                       "commit": self.COMPANION_COMMIT, "root": str(self.checkout)}
+        self.httpd.source_store = FakeSourceStore({
+            ("workflowy-nexus-mcp-tools", self.RETAINED_COMMIT): self.retained,
+        })
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+
+    def nexus(self, name, commit=None):
+        return f"/src/nexus/{commit or self.NEXUS_COMMIT}/{name}"
+
+    def companion(self, name, commit=None):
+        return f"/src/companion/{commit or self.COMPANION_COMMIT}/{name}"
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -385,8 +415,8 @@ class RouteTests(unittest.TestCase):
         for path, method, data in ((RENDER, "POST", {"kind": "parcel", "value": {"node": "abcd1234"}}),
                                    (CATALOG, "GET", None), (REFRESH, "POST", {}), (DOCKS, "POST", {"all": True}),
                                    (ANCESTORS, "POST", {"handle": "abcd1234"}),
-                                   ("/nexus-md/marked.min.js", "GET", None), ("/glimpse.html", "GET", None),
-                                   ("/glimpse.js", "GET", None), ("/glimpse.css", "GET", None)):
+                                   (self.nexus("marked.min.js"), "GET", None), ("/glimpse.html", "GET", None),
+                                   (self.companion("glimpse.js"), "GET", None), (self.companion("glimpse.css"), "GET", None)):
             with self.subTest(path=path):
                 with patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("unguarded file read")):
                     self.assertEqual(self.request(path, method=method, data=data, headers={"Origin": "https://foreign.invalid"})[0], 403)
@@ -395,13 +425,13 @@ class RouteTests(unittest.TestCase):
                 self.assertNotIn("Access-Control-Allow-Origin", headers)
         self.assertEqual(self.client.calls, [])
 
-    def test_assets_exact_bytes_mime_and_no_copy_fallback(self):
+    def test_commit_addressed_assets_exact_bytes_mime_and_retained_lookup(self):
         for name in ASSETS:
             with self.subTest(name=name):
-                code, headers, data = self.request("/nexus-md/" + name, method="GET")
+                code, headers, data = self.request(self.nexus(name), method="GET")
                 self.assertEqual(code, 200)
                 self.assertEqual(data, (self.assets / name).read_bytes())
-                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
                 if name.endswith(".js"):
                     self.assertIn("javascript", headers["Content-Type"])
                 elif name.endswith(".css"):
@@ -409,14 +439,26 @@ class RouteTests(unittest.TestCase):
                 else:
                     self.assertIn("font/woff2", headers["Content-Type"])
         marked = self.assets / "marked.min.js"
-        self.assertIn(b"v15.0.12", self.request("/nexus-md/marked.min.js", method="GET")[2])
-        marked.write_bytes(b"changed-live-source")
-        self.assertEqual(self.request("/nexus-md/marked.min.js", method="GET")[2], b"changed-live-source")
+        self.assertIn(b"v15.0.12", self.request(self.nexus("marked.min.js"), method="GET")[2])
+        # A retained prior commit's materialized snapshot serves its own immutable bytes, never the pinned commit's.
+        code, headers, data = self.request(self.nexus("marked.min.js", self.RETAINED_COMMIT), method="GET")
+        self.assertEqual((code, data), (200, b"retained commit bytes"))
+        self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
+        # Unknown or unmaterialized commits are 404: the pinned snapshot is never substituted for another URL.
+        for commit in ("0" * 40, self.NEXUS_COMMIT[:-1], "g" * 40, "local"):
+            with self.subTest(commit=commit):
+                code, _, result = self.request(f"/src/nexus/{commit}/marked.min.js", method="GET")
+                self.assertEqual(code, 404, result)
+                self.assertEqual(result["schemaVersion"], 1)
+        # The removed unversioned /nexus-md/* route is gone.
+        for path in ("/nexus-md/marked.min.js", "/nexus-md/katex/fonts/KaTeX_Main-Regular.woff2"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, method="GET")[0], 404)
+        # A pinned snapshot that lacks the file is still a 404 naming the commit.
         marked.unlink()
-        code, _, result = self.request("/nexus-md/marked.min.js", method="GET")
+        code, _, result = self.request(self.nexus("marked.min.js"), method="GET")
         self.assertEqual(code, 404)
-        self.assertIn(str(self.checkout), result["error"])
-        self.assertIn("set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane", result["error"])
+        self.assertIn(self.NEXUS_COMMIT, result["error"])
 
     def test_asset_allowlist_nested_font_and_symlink_escape(self):
         (self.assets / "private.txt").write_text("not served")
@@ -424,34 +466,10 @@ class RouteTests(unittest.TestCase):
         (self.assets / "glimpse-md-render.js").unlink()
         (self.assets / "glimpse-md-render.js").symlink_to(self.checkout / "outside")
         for name in ("private.txt", "../outside", "katex/fonts/../katex.min.js", "katex/fonts/sub/a.woff2", "katex/fonts/%2e%2e", "glimpse-md-render.js"):
-            self.assertEqual(self.request("/nexus-md/" + name, method="GET")[0], 404, name)
-
-    def test_invalid_startup_setting_disables_only_renderer_files(self):
-        reason = (f"{self.checkout / 'pane-glimpse.json'}: invalid pane glimpse configuration; "
-                  "expected only nexus_checkout with an absolute path")
-        phone_before = self.request("/m", method="GET")
-        self.httpd.nexus_checkout_error = reason
-        # Both the configured checkout and a would-be default contain real fixture bytes.
-        with patch.object(server, "DEFAULT_NEXUS_CHECKOUT", self.checkout):
-            for checkout in (self.checkout, None):
-                self.httpd.nexus_checkout = checkout
-                for path, method in (("marked.min.js", "GET"),
-                                     ("katex/fonts/KaTeX_Main-Regular.woff2", "GET"),
-                                     ("not-allowlisted", "GET"), ("marked.min.js", "POST")):
-                    with self.subTest(checkout=checkout, path=path, method=method):
-                        code, _, result = self.request("/nexus-md/" + path, method=method)
-                        self.assertGreaterEqual(code, 400)
-                        self.assertIsInstance(result, dict)
-                        self.assertEqual(result["schemaVersion"], 1)
-                        self.assertTrue(result["status"])
-                        self.assertIn(reason, result["error"])
-                        self.assertIn("fix it and restart the pane", result["error"])
-                        # The scratch path itself contains "fixtures"; require only the named error, never asset bytes.
-                        self.assertEqual(result["error"], reason + "; fix it and restart the pane")
-            self.assertEqual(self.request("/nexus-md/marked.min.js", method="GET",
-                                          headers={"Origin": "https://foreign.invalid"})[0], 403)
-        self.assertEqual(phone_before[0], 200)
-        self.assertEqual(self.request("/m", method="GET"), phone_before)
+            self.assertEqual(self.request(self.nexus(name), method="GET")[0], 404, name)
+        # The same names under an unknown commit stay 404 before any file is read.
+        for name in ("marked.min.js", "katex/fonts/../katex.min.js"):
+            self.assertEqual(self.request(self.nexus(name, "0" * 40), method="GET")[0], 404, name)
 
     def test_large_document_not_cropped_or_refused_below_existing_limits(self):
         self.client.markdown = "雪" * (1024 * 1024)
@@ -466,16 +484,16 @@ class RouteTests(unittest.TestCase):
         self.client.markdown = "x" * (16 * 1024 * 1024)
         self.assertEqual(self.render({"node": "abcd1234"})[0], 413)
 
-    def test_actual_b1_checkout_bytes_when_present(self):
+    def test_actual_nexus_renderer_bytes_when_present(self):
         actual = pathlib.Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools-wt-paneviews")
         if not (actual / "workflowy-glimpse-cache/glimpse-md-render.js").is_file():
             self.skipTest("B1 renderer not delivered yet")
-        self.httpd.nexus_checkout = actual
+        self.httpd.nexus_source = {**self.httpd.nexus_source, "root": str(actual)}
         for name in ASSETS:
-            code, _, data = self.request("/nexus-md/" + name, method="GET")
+            code, _, data = self.request(self.nexus(name), method="GET")
             self.assertEqual(code, 200)
             self.assertEqual(data, (actual / "workflowy-glimpse-cache" / name).read_bytes())
-        self.assertIn(b"v15.0.12", self.request("/nexus-md/marked.min.js", method="GET")[2])
+        self.assertIn(b"v15.0.12", self.request(self.nexus("marked.min.js"), method="GET")[2])
 
     # ---- the row list (UnitSpec S §§5.1, 6.3, 6.4): include_rows, the envelope and the old-daemon retry
 
@@ -651,45 +669,20 @@ class RouteTests(unittest.TestCase):
         self.assertIn("16 MiB", result["error"])
 
 
-class ConfigTests(unittest.TestCase):
-    def test_main_starts_with_invalid_glimpse_settings(self):
-        scratch = scratch_dir('fixtures/glimpse-config')
-        with tempfile.TemporaryDirectory(dir=scratch) as temp:
-            home = pathlib.Path(temp)
-            path = home / ".config/opencode-companion/pane-glimpse.json"
-            path.parent.mkdir(parents=True)
-            for text in ('{', '[]', '{}', '{"nexus_checkout":null}', '{"nexus_checkout":""}',
-                         '{"nexus_checkout":"relative"}', '{"nexus_checkout":"/a","extra":"PRIVATE-CONTENTS"}'):
-                with self.subTest(text=text):
-                    path.write_text(text)
-                    stderr = io.StringIO()
-                    with patch.object(pathlib.Path, "home", return_value=home), \
-                            patch.object(server, "ThreadingHTTPServer") as constructor, \
-                            contextlib.redirect_stderr(stderr):
-                        result = server.main()
-                    constructor.assert_called_once_with((server.HOST, server.PORT), server.Handler)
-                    self.assertNotEqual(result, 1)
-                    httpd = constructor.return_value
-                    httpd.serve_forever.assert_called_once_with()
-                    reason = (f"{path}: invalid pane glimpse configuration; "
-                              "expected only nexus_checkout with an absolute path")
-                    self.assertEqual(httpd.nexus_checkout_error, reason)
-                    self.assertIsNone(httpd.nexus_checkout)
-                    self.assertEqual(stderr.getvalue(), reason + "\n")
-                    self.assertNotIn("PRIVATE-CONTENTS", stderr.getvalue())
+class StartupBindingTests(unittest.TestCase):
+    def test_main_refuses_unbound_startup_before_binding_any_source(self):
+        stderr = io.StringIO()
 
-    def test_missing_valid_and_invalid_settings(self):
-        scratch = scratch_dir('fixtures/glimpse-config')
-        with tempfile.TemporaryDirectory(dir=scratch) as temp:
-            path = pathlib.Path(temp) / "pane-glimpse.json"
-            self.assertEqual(server.load_glimpse_settings(path), server.DEFAULT_NEXUS_CHECKOUT)
-            path.write_text(json.dumps({"nexus_checkout": temp}))
-            self.assertEqual(server.load_glimpse_settings(path), pathlib.Path(temp).resolve())
-            for text in ("", "{}", "[]", '{"nexus_checkout":"relative"}', '{"nexus_checkout":null}', '{"nexus_checkout":"/a","nexus_checkout":"/b"}', '{"nexus_checkout":"/a","extra":1}'):
-                path.write_text(text)
-                with self.assertRaises(ValueError) as caught:
-                    server.load_glimpse_settings(path)
-                self.assertIn(str(path), str(caught.exception))
+        class NeverServed:
+            def __init__(self, address, handler):
+                raise AssertionError("no server is built outside a published snapshot")
+
+        with patch.object(server.published_source, "identity_from_file", return_value=None), \
+                patch.object(server, "ThreadingHTTPServer", NeverServed), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(server.main([]), 1)
+        self.assertIn("refusing unbound startup", stderr.getvalue())
+        self.assertIn("transcription-pane/start.sh", stderr.getvalue())
 
 
 if __name__ == "__main__":

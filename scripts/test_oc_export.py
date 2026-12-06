@@ -785,3 +785,28 @@ def test_export_earlier_commits_pages_alone_only_on_typed_not_found(world, monke
     saved = run(ex.export_earlier(unit, reason="checkpoint", journal_through=None))
     assert saved.error is None and saved.commits == 1
     assert any("PAGE81" in f for f in repo.ls_files(first.folder))
+
+
+# ----------------------------------------------------------------------------- the systemd pair
+
+def test_render_units_names_the_canonical_stable_entry_and_never_the_snapshot(tmp_path, monkeypatch):
+    canonical = E.stable_entry("scripts/oc.sh", origin=E.__file__)
+    rendered = E.render_units("dan", "/home/dan")
+    for name, text in rendered.items():
+        assert "/var/lib/opencode-companion/runtime" not in text and "@" not in text
+        if name.endswith(".service"):
+            assert f'ExecStart=/bin/bash "{canonical}"' in text
+
+    commit, checkout = "a" * 40, tmp_path / "canonical"
+    (checkout / "scripts").mkdir(parents=True)
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    snap.mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "b" * 40, "root": str(snap), "checkout": str(checkout)}), encoding="utf-8")
+    monkeypatch.setattr(E, "__file__", str(snap / "scripts" / "oc_export.py"))
+    bound = E.render_units("dan", "/home/dan")
+    for name, text in bound.items():
+        assert str(snap) not in text and "/var/lib/opencode-companion/runtime" not in text
+        if name.endswith(".service"):
+            assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh"' in text

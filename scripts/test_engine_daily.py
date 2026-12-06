@@ -77,7 +77,9 @@ def test_the_daily_unit_runs_once_a_day_and_install_starts_its_timer_beside_the_
     assert "OnCalendar=*-*-* *:*:00" in oc_engine.unit_text("oc-engine-check.timer")      # the minute check: unchanged
     service = oc_engine.unit_text("oc-engine-daily.service", user="dan", home="/home/dan")
     assert "Type=oneshot" in service and "User=dan" in service and "Environment=HOME=/home/dan" in service
-    assert f'ExecStart=/bin/bash "{oc_engine.HERE / "oc.sh"}" engine daily' in service.splitlines()   # never --dry-run
+    canonical = oc_engine.stable_entry("scripts/oc.sh", origin=oc_engine.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" engine daily' in service.splitlines()   # never --dry-run
+    assert "/var/lib/opencode-companion/runtime" not in service
     assert "@" not in service
     commands = oc_engine.install_commands()
     assert [c[3] for c in commands if c[2] == "tee"][-2:] == ["/etc/systemd/system/oc-engine-daily.service",

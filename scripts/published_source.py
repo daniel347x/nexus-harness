@@ -639,6 +639,37 @@ def commit_from_cmdline(argv: Sequence[str]) -> str | None:
     return None
 
 
+def _git_common_checkout(origin_dir: Path) -> Path | None:
+    """Resolve the canonical Git checkout root in pure Python (handles primary checkouts and linked worktrees)."""
+    for candidate in (origin_dir, *origin_dir.parents):
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return candidate
+        if dot_git.is_file():
+            try:
+                raw = dot_git.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in raw.splitlines():
+                if line.startswith("gitdir:"):
+                    gitdir_raw = line.partition(":")[2].strip()
+                    gitdir = Path(gitdir_raw)
+                    if not gitdir.is_absolute():
+                        gitdir = (candidate / gitdir).resolve()
+                    commondir_file = gitdir / "commondir"
+                    if commondir_file.is_file():
+                        try:
+                            rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                            common = (gitdir / rel).resolve()
+                            return common.parent if common.name == ".git" else common
+                        except OSError:
+                            pass
+                    if gitdir.name == ".git":
+                        return gitdir.parent
+                    break
+    return None
+
+
 def stable_entry(relative_path: str, *, origin: str | Path) -> Path:
     """Resolve a stable canonical checkout entry path from a bound snapshot or any checkout/worktree."""
     ident = identity_from_file(origin)
@@ -648,18 +679,20 @@ def stable_entry(relative_path: str, *, origin: str | Path) -> Path:
     else:
         origin_path = Path(origin).resolve()
         origin_dir = origin_path if origin_path.is_dir() else origin_path.parent
-        try:
-            proc = subprocess.run(
-                ["git", "-C", str(origin_dir), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                common = Path(proc.stdout.strip())
-                base = common.parent if common.name == ".git" else common
-        except OSError:
-            base = None
+        base = _git_common_checkout(origin_dir)
+        if base is None:
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(origin_dir), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    common = Path(proc.stdout.strip())
+                    base = common.parent if common.name == ".git" else common
+            except (OSError, TypeError):
+                base = None
         if base is None:
             for candidate in (origin_dir, *origin_dir.parents):
                 if (candidate / ".git").exists() or (candidate / "scripts" / "oc.sh").is_file():

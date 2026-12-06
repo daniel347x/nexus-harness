@@ -536,7 +536,9 @@ def test_the_check_as_a_command_and_its_lines_in_engine_status(world, monkeypatc
 def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_timers():
     service = oc_engine.unit_text("oc-engine-check.service", user="dan", home="/home/dan")
     assert "Type=oneshot" in service and "User=dan" in service and "Environment=HOME=/home/dan" in service
-    assert f'ExecStart=/bin/bash "{oc_engine.HERE / "oc.sh"}" engine check' in service and "@" not in service
+    canonical = oc_engine.stable_entry("scripts/oc.sh", origin=oc_engine.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" engine check' in service and "@" not in service
+    assert "/var/lib/opencode-companion/runtime" not in service
     timer = oc_engine.unit_text("oc-engine-check.timer")
     assert "OnCalendar=*-*-* *:*:00" in timer and "WantedBy=timers.target" in timer
     commands = oc_engine.install_commands()

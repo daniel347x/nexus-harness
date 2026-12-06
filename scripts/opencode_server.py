@@ -193,9 +193,9 @@ def rendered_opencode_config(plugin_dir: Path) -> bytes:
 def fetch_plugin_source_rpc(*, base: str | None = None, password: str | None = None, timeout: float = 5.0) -> dict:
     """Query POST /api/rpc/opencode-companion.source/status on a throwaway probe or live OpenCode server."""
     if base is not None and password is not None:
-        result = http_post(base, '/api/rpc/opencode-companion.source/status', password, {}, timeout=timeout)
+        result = http_post(base, '/api/rpc/opencode-companion.source/status', password, {'input': {}}, timeout=timeout)
     else:
-        raw = oc_call('POST', '/api/rpc/opencode-companion.source/status', {}, timeout=int(max(1, round(timeout))))
+        raw = oc_call('POST', '/api/rpc/opencode-companion.source/status', {'input': {}}, timeout=int(max(1, round(timeout))))
         result = raw['output'] if isinstance(raw, dict) and 'output' in raw else raw
     if not isinstance(result, dict):
         raise RuntimeError(f'opencode-companion.source/status returned non-object payload: {result!r}')

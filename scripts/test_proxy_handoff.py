@@ -6,6 +6,7 @@ All waits here are test assertions, never production drain deadlines. No live se
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import os
@@ -75,9 +76,24 @@ class Rig:
         self.root = root
         self.home = root / "state"
         self.native = root / "native"
-        self.code = root / "code"
+        # The real bound layout: proxy/ beside .published-source.json and scripts/, exactly where
+        # proxy/oc_payload_proxy.sh and proxy/oc_payload_proxy.py look for their snapshot and helpers.
+        self.code = root / "proxy"
         self.code.mkdir()
         stage_host_launcher(root / "scripts")
+        for name in ("published_source.py", "allocator_providers.py"):
+            shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
+        self.commit = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:40]
+        self.tree = hashlib.sha256(b"tree:" + str(root).encode("utf-8")).hexdigest()[:40]
+        # The proxy shell's owned() recognizes this snapshot's own proxy through the manifest checkout it reads.
+        # A temp runtime root cannot sit under the fixed production store path, so the fixture's canonical checkout
+        # is the snapshot root itself (the legacy first-upgrade shape) and the runtime-store form is exercised by a
+        # spawned cmdline in test_proxy_owned_matches_prior_commit_and_legacy_path.
+        self.manifest = {
+            "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+            "commit": self.commit, "tree": self.tree, "root": str(root), "checkout": str(root),
+        }
+        (root / ".published-source.json").write_text(json.dumps(self.manifest, indent=2) + "\n", encoding="utf-8")
         self.gates = {}
         self.pids = set()
         self.children = []
@@ -462,3 +478,41 @@ def test_twelve_model_streams_survive_one_warm_handoff(rig):
             gate.release.set()
         for stream in streams:
             stream.close()
+
+
+def _fake_proxy_process(path, port):
+    """A live process whose argv is exactly a proxy invocation at `path` for `port` (owned() reads /proc)."""
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(path), "--port", str(port)])
+
+
+def test_proxy_owned_matches_prior_commit_and_legacy_path(rig):
+    """Commit B's shell owns commit A's proxy, and the legacy checkout's: both argv shapes, and the exact port only."""
+    children = []
+    try:
+        paths = [rig.root / "proxy" / "oc_payload_proxy.py",                       # the legacy canonical-checkout form
+                 Path("/var/lib/opencode-companion/runtime/opencode-companion") / ("c" * 40) /
+                 "proxy" / "oc_payload_proxy.py"]                                  # any materialized prior commit
+        for path in paths:
+            child = _fake_proxy_process(path, rig.port)
+            children.append(child)
+            rig.state.mkdir(parents=True, exist_ok=True)
+            (rig.state / "proxy.pid").write_text(str(child.pid), encoding="utf-8")
+            assert f"running (pid {child.pid})" in rig.control("status").stdout
+        # The same argv on another port is not ours: --port is part of ownership, never the script name alone.
+        other = _fake_proxy_process(paths[1], rig.port + 1)
+        children.append(other)
+        (rig.state / "proxy.pid").write_text(str(other.pid), encoding="utf-8")
+        assert "NOT running" in rig.control("status").stdout
+    finally:
+        for child in children:
+            child.terminate()
+        for child in children:
+            child.wait(timeout=5)
+
+
+def test_proxy_status_endpoint_includes_source(rig):
+    """GET /_proxy/status carries the exact immutable identity the running proxy captured from its snapshot."""
+    rig.control("start")
+    status = rig.status()
+    assert status["source"] == rig.manifest
+    assert status["source"]["commit"] == rig.commit and status["source"]["root"] == str(rig.root)

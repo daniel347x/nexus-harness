@@ -924,8 +924,10 @@ def test_the_doctrine_opens_the_once_overs_prompt():
 
 def test_install_writes_both_units_then_enables_the_timer(capsys):
     service = O.unit_text("oc-optimizer.service", user="dan", home="/home/dan")
-    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep\n' in service and "User=dan" in service
+    canonical = O.stable_entry("scripts/oc.sh", origin=O.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" optimizer sweep\n' in service and "User=dan" in service
     assert "Environment=HOME=/home/dan" in service and "@" not in service.replace("@beacon", "")
+    assert "/var/lib/opencode-companion/runtime" not in service
     timer = O.unit_text("oc-optimizer.timer")
     assert "OnCalendar=*:07/30" in timer and "WantedBy=timers.target" in timer
     commands = O.install_commands()

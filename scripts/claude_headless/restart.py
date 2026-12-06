@@ -436,6 +436,11 @@ def _posix_witness(pid):
     return witness(pid)
 
 
+_REAL_START_HOST_FRESH = start_host_fresh
+_REAL_SIGTERM = _sigterm
+_REAL_POSIX_WITNESS = _posix_witness
+
+
 # @beacon[
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,opc-claude-restart,
@@ -681,7 +686,12 @@ class RestartLifecycle:
                 plan = None
         else:
             plan = None
-        live_run = (self.starter is None and self.witness is _posix_witness and self.kill is _sigterm)
+        live_run = (
+            self.starter is None
+            and start_host_fresh is _REAL_START_HOST_FRESH
+            and self.witness is _REAL_POSIX_WITNESS
+            and self.kill is _REAL_SIGTERM
+        )
         if live_run and not (isinstance(self.target_source, dict) and self.target_source.get('commit')):
             raise RestartRefused(
                 'live Claude host restart requires a bound published snapshot (.published-source.json); '

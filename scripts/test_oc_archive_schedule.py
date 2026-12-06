@@ -68,7 +68,9 @@ def test_installer_writes_system_units_through_sudo_and_never_resets_slot_on_rei
     assert {f.name: (f.read_text(), f.stat().st_mtime_ns) for f in units.iterdir()} == installed
     assert schedule.read_json(state / "slot.json") == initial == {"next_due": "2026-11-23"}
     service = installed["oc-archive-daily.service"][0]
-    assert f'ExecStart=/bin/bash "{schedule.LAUNCHER}" archive_schedule --apply\n' in service
+    canonical = schedule.stable_entry("scripts/oc.sh", origin=schedule.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" archive_schedule --apply\n' in service
+    assert "/var/lib/opencode-companion/runtime" not in service
     assert "User=dan\n" in service and "Group=dan\n" in service and "Environment=HOME=/home/dan\n" in service
     assert "Type=exec\n" in service and "ExitType=cgroup\n" in service and "RuntimeMaxSec=" in service
     assert "@" not in service.replace("@beacon", "") and "PrivateTmp=" not in service and "Restart=" not in service
@@ -85,6 +87,24 @@ def test_installer_writes_system_units_through_sudo_and_never_resets_slot_on_rei
     assert not [argv for argv in second if "tee" in argv or "chmod" in argv]  # unchanged text is never rewritten
     assert [argv for argv in second if "systemctl" in argv and "list-timers" not in argv] == enable
     assert not any("--user" in argv for argv in fake.calls)
+
+
+def test_render_units_from_a_snapshot_names_the_canonical_stable_entry(tmp_path, monkeypatch):
+    commit = "c" * 40
+    checkout = tmp_path / "canonical"
+    (checkout / "scripts").mkdir(parents=True)
+    snap = tmp_path / "runtime" / "opencode-companion" / commit
+    (snap / "scripts").mkdir(parents=True)
+    (snap / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": commit, "tree": "d" * 40, "root": str(snap), "checkout": str(checkout)}), encoding="utf-8")
+    origin = str(snap / "scripts" / "oc_archive_schedule.py")
+    monkeypatch.setattr(schedule, "__file__", origin)
+    monkeypatch.setattr(schedule, "LAUNCHER", schedule.stable_entry("scripts/oc.sh", origin=origin))
+    rendered = schedule.render_units("dan", "/home/dan")
+    service = rendered[f"{schedule.UNIT}.service"]
+    assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh" archive_schedule --apply' in service
+    assert str(snap) not in service and "/var/lib/opencode-companion/runtime" not in service
 
 
 def test_installer_disables_an_old_user_timer_and_refuses_root(tmp_path, monkeypatch):

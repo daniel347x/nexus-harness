@@ -77,7 +77,9 @@ def test_history_installer_previews_then_installs_the_pair_once(systemd, tmp_pat
     service = (tmp_path / units.SERVICE).read_text()
     timer = (tmp_path / units.TIMER).read_text()
     assert 'User=dev\nGroup=staff\nEnvironment="HOME=/home/with space%%"\n' in service
-    assert f'ExecStart=/bin/bash "{units.HERE / "oc.sh"}" history capture\n' in service
+    canonical = units.stable_entry('scripts/oc.sh', origin=units.__file__)
+    assert f'ExecStart=/bin/bash "{canonical}" history capture\n' in service
+    assert '/var/lib/opencode-companion/runtime' not in service
     assert 'OnCalendar=*:10/15\nPersistent=true\n' in timer
     assert all(stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o644 for name in units.UNITS)
     assert [cmd[:6] + cmd[-1:] if cmd[2] == 'install' else cmd for cmd in systemd.calls] == [
@@ -147,6 +149,22 @@ def test_backup_setup_also_installs_history_capture(systemd, tmp_path, monkeypat
     assert ('sudo', '-n', 'systemctl', 'enable', '--now', units.TIMER) in systemd.calls
     assert ('sudo', '-n', 'systemctl', 'enable', '--now', *backup.TIMERS) in systemd.calls
     assert units.SERVICE in capsys.readouterr().out
+
+
+def test_render_units_from_a_snapshot_names_the_canonical_checkout(tmp_path, monkeypatch):
+    commit = 'a' * 40
+    checkout = tmp_path / 'canonical checkout'
+    (checkout / 'scripts').mkdir(parents=True)
+    snap = tmp_path / 'runtime' / 'opencode-companion' / commit
+    (snap / 'scripts').mkdir(parents=True)
+    (snap / '.published-source.json').write_text(json.dumps({
+        'schema': 1, 'repository': 'opencode-companion', 'remote': 'origin', 'branch': 'main',
+        'commit': commit, 'tree': 'b' * 40, 'root': str(snap), 'checkout': str(checkout)}), encoding='utf-8')
+    monkeypatch.setattr(units, '__file__', str(snap / 'scripts' / 'history_capture_units.py'))
+    rendered = units._render_units()
+    service = rendered[units.SERVICE]
+    assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh" history capture\n' in service
+    assert str(snap) not in service and '/var/lib/opencode-companion/runtime' not in service
 
 
 def test_history_status_reports_timer_separately_from_last_capture(systemd, monkeypatch, capsys):
