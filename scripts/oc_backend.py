@@ -587,10 +587,11 @@ def _host_what(method: str) -> str:
 #   id=oc-backend@_pass_window,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The keeper pass's bound on one Claude host call (PassDeadline's host leg: the pass's per-call seconds and total, on its own trip), or None outside a pass (unbounded, as before). A tripped or spent leg refuses the call here, before any socket: SeatError EXIT_ERROR, nothing written, never a host gap, so a watch that waits gaps out (wait_ready, a receipt loop) stops instead of spinning to its own budget.,
+#   comment=The keeper pass's bound on one Claude host call (PassDeadline's host leg: its own per-call figure host_seconds, 10 s, and the pass's total, on its own trip), or None outside a pass (unbounded, as before). A tripped or spent leg refuses the call here, before any socket: SeatError EXIT_ERROR, nothing written, never a host gap, so a watch that waits gaps out (wait_ready, a receipt loop) stops instead of spinning to its own budget.,
 # ]
 def _pass_window(method: str):
-    """→ (the open pass's PassDeadline, this call's end on time.monotonic()), or None outside a keeper pass."""
+    """→ (the open pass's PassDeadline, this call's end on time.monotonic(), whether that end is the leg's total left
+    rather than its per-call figure), or None outside a keeper pass."""
     from workflowy_invocation import ClaudeHostUnreachable, current_pass_deadline
     deadline = current_pass_deadline()
     if deadline is None:
@@ -601,7 +602,7 @@ def _pass_window(method: str):
     except ClaudeHostUnreachable as refused:
         raise SeatError(f"❌ Claude host {method} not made: {refused}; the keeper's next pass asks again",
                         EXIT_ERROR, lost=False) from None
-    return deadline, until, left < deadline.seconds   # the third: its window is the leg's total left
+    return deadline, until, left < deadline.host_seconds   # the third: its window is the leg's total left
 
 
 def _bound_missed(window, method: str, error: BaseException) -> str | None:

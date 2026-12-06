@@ -77,23 +77,26 @@ def test_u4_snapshot_identity_through_return_consumers(monkeypatch, backend):
     established = return_lanes._establish_return_id(
         None, watch, {}, snapshot, now=1_796_571_100)
     if backend == "antigravity":
-        # Today's mismatch, explicitly pinned by sections 3.3 and 8.1 U4:
-        # a native input/generation/cursor exists, but all three consumers
-        # treat a non-Claude identity as OpenCode. Qualified absence, not owned.
-        assert awaited is False
-        assert witness is None
-        assert established == {
-            "return_id_why": "U1's newest turn is another completion, or this one cannot be read"}
-        wait_phase.assert_called_once_with(session)
+        # Section 3.3's build (U2 remediation W3): the Antigravity branch reads the same
+        # input, generation and cursor the snapshot holds, so the awaited input, the
+        # completion witness and U1's return id are all established, never misrouted.
+        import oc_agy
+        assert awaited is True
+        assert witness == expected_identity
+        wait_phase.assert_not_called()
         get_session.assert_not_called()
         claude_status.assert_not_called()
-        # Even a future evidence owner alone cannot fix the other side of
-        # this seam: _establish_return_id still expects an OpenCode idle id.
-        native_claim = {"return_id": "native-return-u4", "returned_at": "2026-12-06T17:00:00Z",
-                        "completion_input_id": "input-u4", "completion_cursor": 71}
-        monkeypatch.setattr(bookkeeping, "seat_return_evidence", Mock(return_value=native_claim))
-        assert return_lanes._establish_return_id(None, watch, {}, snapshot) == {
-            "return_id_why": "U1's identity names another completion than the claimed witness"}
+        receipt = {"message_uuid": "input-u4", "generation": 3, "responded": True,
+                   "response_at": 1_796_571_050}
+        monkeypatch.setattr(oc_agy, "_turn_end", Mock(return_value=TurnEnd(
+            "done", evidence={"record": record, "receipt": receipt})))
+        claim = bookkeeping.seat_return_evidence(session, program=watch["program"])
+        assert (claim["completion_input_id"], claim["completion_generation"],
+                claim["completion_cursor"]) == ("input-u4", 3, 71)
+        established = return_lanes._establish_return_id(None, watch, {}, snapshot, now=1_796_571_100)
+        assert established == {"return_id": claim["return_id"],
+                               "owner_returned_at": claim["returned_at"]}
+        assert "return_id_why" not in established
     else:
         assert awaited is True
         assert witness == expected_identity

@@ -102,18 +102,24 @@ nothing. `chunk_text` renders a chunk the same way for a packet and for lane 2.
 The fork lane (`engine/switchboard/conductor_forks.py`) assembles each packet
 through `packet_material`, reading the program's recorded pointers through U1's
 own context reader and every selected note whole (`point.read`, whose `modified`
-time is the revision witness). It records the packet witness and the base
-inventory it used on the handling action; a later fork of the same base reuses
-that inventory, so a fork's reads never update its sleeping base. If the
+time is the revision witness). The base's inventory is the newest of its U3
+records: its startup record (below) or the inventory an earlier fork action of
+it used. Each action keeps its packet witness and that inventory, unchanged, so
+a fork's reads never update its sleeping base. If the
 material cannot be assembled, the packet names why and keeps the whole baton
 and the focused self-fetch.
 
 `oc.sh conductor_loads summary PROGRAM [--json]` prints the startup material
 (`--init-model-page` supplies INIT's model rule; `--running-relay` selects the
-second profile); `--json` adds the inventory. `oc.sh conductor_loads chunk
+second profile); `--json` adds the inventory. With `--record`, run in an
+adopted fresh base's own turn (or with `--base SESSION`), it also records the
+printed inventory as that base's startup record: one settled `fork_return` row
+in the engine store, keyed by the base's native session, never a handling
+action. `oc.sh conductor_loads chunk
 PROGRAM --context-file ABSOLUTE_JSON_PATH [--json]` prints one act chunk for the
 act context in the file (optionally with `retained` witnesses); off, lane 2 and
-an unknown act use this same command. Both only read Workflowy and the
-checkout: no start, store or record write, adoption, refusal or cap. Nothing in
+an unknown act use this same command. Apart from `--record`, both only read
+Workflowy and the checkout: no start, program-record write, adoption, refusal or
+cap. Nothing in
 startup, packets or this command calls `resident_set`: the named resident-set
 addition stays separate and open.

@@ -4,8 +4,9 @@ In a program that has adopted it, the Switchboard owns every wait the Conductor'
 bookkeeping starts, and each return has one handler. If the Conductor already
 wrote what a plain outcome means, a script carries out that instruction (lane 1).
 Otherwise the current Conductor gets the return, with the information queued for
-it since its last message (lane 2). The fork slot (lane 3) sits between them; with
-no provider installed, or `conductor_fork: off`, lane 2 takes the return.
+it since its last message (lane 2). The fork slot (lane 3) sits between them and
+holds the fork lane ([conductor-forks.md](conductor-forks.md)); with
+`conductor_fork: off`, or a return the fork lane does not take, lane 2 takes it.
 
 A rule executes a judgment the Conductor already made. It matches fixed evidence
 and runs the exact action that was armed; it never reads free prose, writes a new
@@ -121,10 +122,18 @@ and the label: repeating the same request adopts the same watch and
 commitments, and a changed request under the same identity is an input
 conflict. The receipt lists the chosen rule and any other rule that matched.
 
+A rule acts only on the return of the target its `after` names, and only on a
+clean end: among the rules naming that target the first match wins, and an end
+in attention or failure (a crash, an error result) matches none and reaches lane
+2 with that reason. A `then.waits` entry is watched as a target of its own; a
+`rule:ID` rule is armed on the worker its `start` started, once that start is
+established. A `start` fires only from its matched rule, never from a bare turn
+end.
+
 | `when.source` | `equals` |
 |---|---|
 | `note_last_line` | One exact string: the last nonempty line of the current output note, outside fences and the preserved prompt. |
-| `native_last_line` | One exact string: the last line of the final native message of the awaited input's own episode. |
+| `native_last_line` | One exact string: the last line of the awaited input's own final reply (Claude's result, OpenCode's assistant text after the input, Antigravity's committed reply), never a prompt. |
 | `gate_record` | A nonempty mapping of exact typed equalities on `artifact`, `target`, `target_version`, `baseline_version`, `verdict`, `above_bar`, `below_bar`, `confidence`, `halt_flags`, `findings`, `work_order`, `ledger_items`, with `record: {target, target_version}` selecting the current record. Missing and null differ; an empty list matches only an empty list. |
 | `wait` | `still running`; its only action is `rearm`. |
 | `clock` | `due`, with `after: {at: …}`. |
@@ -146,7 +155,8 @@ seat or pre-pass base) or `seat.resume` (an explicit session), parsed by the rea
 seat parser; a relay start, or anything that needs a return page's effects, is a
 `page`. Whole tokens only: `$socket` (the action's own socket), `$program`,
 `$page`, and `$event_session`, which may stand only as `seat.fork`'s `--base`
-value and becomes the returning pre-pass's id. No shell text, `--self`,
+value and is bound at arming to the session of the job its `after` names: the
+returning pre-pass's id. No shell text, `--self`,
 `--fork-self` or `--force`. An existing `--then-start` commitment on the same
 socket, with the same program, after-session and command, is joined; a
 conflicting one cannot run and wakes the Conductor.
@@ -342,9 +352,10 @@ At the no-rule boundary the return reaches the fork slot. With no provider
 installed, every such return goes to lane 2, whatever the policy says. With
 `conductor_fork: off` no provider is called, and the return goes to lane 2 with
 `The fork lane is off.` An `on_return` hint never overrides `off`; an explicit
-`wake` bypasses the slot. `off` is never an instruction to fork. What another
-dial value, or an absent one, does at this boundary belongs to the fork lane's
-own documentation.
+`wake` bypasses the slot. `off` is never an instruction to fork. The slot names
+the fork lane (`engine.switchboard.conductor_forks:ForkLane`); what another dial
+value, or an absent one, does at this boundary is the fork lane's:
+[conductor-forks.md](conductor-forks.md).
 
 ## Warmth
 
@@ -366,7 +377,8 @@ closes. OpenCode Conductors are `not applicable: native Claude sender`. Detail:
 | The keeper stops | Running workers and action children keep running; a restart reads the same watches and actions. The engine's own check tells the Manager. |
 | A PAGE starts one fan-out job, then fails | The step's receipt keeps each established id; settlement resumes the same operation once, never repeating a known start, and a job still unproved after that goes to lane 2 once. |
 | A Manager or Dan steer races a start | The engine's existing suspension and admission decide; an admitted effect is recorded, not undone. |
-| `off`, or the program not adopted | Armed rows stay; nothing is started or woken by the loop. Real steers and questions go through. |
+| `off` | Armed rows stay; nothing is started or woken by the loop: a return's PAGE or wake does not run, a matched start's commitment is suspended (`confirm` fires it once, `cancel` drops it), and the return's line is queued for the Conductor's next message. Switching on replays nothing. Real steers and questions go through. |
+| The program not adopted, or in stage 1 | Not adopted: nothing is armed. Stage 1: a return watch keeps only its would-have record; nothing is routed, started or woken. |
 | A quiet note's publication is incomplete | Exit 3: the same `--note-id` adopts the record and repairs the missing step. No wake, no duplicate. |
 | The question's digest is unavailable | The question goes unchanged; the lines stay queued. |
 | The observation projection fails | The pending value and its named gap stay (`return-status` `observations`); work and watches are untouched. |
@@ -377,13 +389,17 @@ Returns are projected into the program's `returns.jsonl`
 ([conductor-bookkeeping.md](conductor-bookkeeping.md), *Return observations*),
 read by the unchanged measurement consumer. A script-only handling has
 `handler: script` and no paid-call ids; lane 2's input id comes from the Door's
-receipt. The loop projects kinds `seat` and `relay`. Still running, clock events,
+receipt. The loop projects kinds `seat` and `relay`; a relay series' owner projects
+each delegated piece check as one `in_series_piece_check` return (the checker's done and
+its mechanical application together, `handler: script`, the same id across restarts).
+Still running, clock events,
 warm pings, quiet notes, process exits and hand-overs create no return. Keep
 relay-series returns and ordinary returns apart when measuring.
 
 ## What it does not do
 
-It launches no fork. There is no second loop, daemon, queue or poller: the
+The return loop itself launches no fork; the fork lane in its slot does
+([conductor-forks.md](conductor-forks.md)). There is no second loop, daemon, queue or poller: the
 engine's keeper, Switchboard, digest and Door do the work.
 There is no second sender: warmth uses the existing owned fork-base warmer. There is no queue cap,
 age limit, retry counter, confirmation or approval step. `off` is never an
@@ -392,8 +408,6 @@ waits, cast or fork policy.
 
 ## Known limits
 
-- **No piece-check observation kind.** Relay piece checks are not projected as
-  `in_series_piece_check`; the series' own state and report carry them.
 - **A held or suspended scheduled start is not fired again.** When a scheduled
   start's commitment is left held by its checks, or suspended by a Manager's
   steer, `oc.sh switchboard confirm` and `resume` do not fire it; its line is
@@ -403,3 +417,6 @@ waits, cast or fork policy.
   yet held warm. A watch opened in the keeper's pass gets its claim the same way.
 - **Clock rules of `none`, `wake` or `rearm`.** The grammar accepts them, and
   they are not scheduled; only `page` and `start` are.
+- **`rule:ID` after a `page` rule.** A `rule:ID` rule is armed only on the
+  worker a `start` started; one naming a `page` rule is never armed, and that
+  page's workers return through the page's own arming.

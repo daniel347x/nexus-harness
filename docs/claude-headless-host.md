@@ -2214,7 +2214,7 @@ verbatim, then read, judge, write U1's one return page and stop (`CONDUCTOR PAGE
 fork: a replay adopts the fork carrying its action and attempt (a different candidate is an input conflict), a lost
 launch reply retains the id in the door's receipts (never a second fork), and a base whose turn is open leaves the
 action pending (exit 2, no attempt spent). The engine's detached action watches the fork; this call never waits and
-rings no doorbell.
+rings no doorbell. Operator reference: [conductor-forks.md](conductor-forks.md).
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket

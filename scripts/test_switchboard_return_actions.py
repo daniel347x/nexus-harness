@@ -348,11 +348,13 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     assert first.get("state") == "delivered"                  # classified through the real owner's receipt
     assert finish["sends"] == []                              # the recorded message was already there: nothing sent
     assert len(created) == 1                                  # one create, adopted, never a second start
-    sb.step(T0 + 30)                                          # the hand-off: the next return watch opens, once
-    opened, = [w for w in watches.live(store) if w.get("target") == "[ap:WORK02]"]
-    assert opened["rule"] == "return_route"
+    sb.step(T0 + 30)                                          # the hand-off: the next return watch opens, once,
+    on_socket = lambda: [w for w in watches.live(store)       # on the adopted native session (W1.3), its socket kept
+                         if (w.get("return_target") or {}).get("socket") == "[ap:WORK02]"]
+    opened, = on_socket()
+    assert opened["rule"] == "return_route" and opened["target"] == SID
     sb.step(T0 + 31)
-    assert len([w for w in watches.live(store) if w.get("target") == "[ap:WORK02]"]) == 1   # never two
+    assert len(on_socket()) == 1                              # never two
 
     # (c) the socket's sessions unreadable: pending, nothing replaced
     c3 = start_commitment(socket="[ap:WORK03]")

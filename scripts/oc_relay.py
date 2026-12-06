@@ -4701,10 +4701,17 @@ def resume_legs(state: dict, args, admitted: dict) -> None:
         if kind in ("held", "back"):
             last.update(phase="processed", resumed_after=outcome["reason"])
             if kind == "held":
+                # A reopen the relay's own check applied on this landing, before its stop
+                # (relay_piece_checks._finish_phase), is that check's application, not a
+                # held piece this ruling resolves: it stays in Re-opened.
+                applied_here = {c["piece"] for c in state.get("piece_checks") or []
+                                if c.get("leg") == last["leg"] and c.get("action") == "reopen"
+                                and (state["reopened"].get(c["piece"]) or {}).get("check") == c.get("socket")}
                 for cause in last["evaluation"]["causes"]:
                     if cause["id"] == "C14a":
                         for item in cause["data"]:
-                            state["reopened"].pop(item["piece"], None)
+                            if item["piece"] not in applied_here:
+                                state["reopened"].pop(item["piece"], None)
         elif kind == "destructive":
             check = next(c for c in last["evaluation"]["checks"] if c["id"] == "C2")
             ruled = (last.get("destructive_ruling") or {}).get("findings", [])

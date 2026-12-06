@@ -140,6 +140,91 @@ def waits_on(w: dict, e: dict) -> bool:
     return bool(core and core in (str(e.get("subject") or "").upper(), str(e.get("series") or "").upper()))
 
 
+def _names_target(rule: dict, label, arm: dict | None = None) -> bool:
+    """Whether an authored rule's ``after`` names this returning target (contract §6.2): ``job:KEY`` a job of the
+    arming operation, ``wait:KEY`` an entry of ``then.waits``, ``rule:ID`` the worker an earlier rule's start
+    produced. A rule acts only on its own target's return; a clock rule is scheduled, never matched on a return."""
+    after = (rule or {}).get("after") or {}
+    kind, label = after.get("kind"), str(label or "")
+    if kind == "job":
+        return label == f"job:{after.get('key')}" or (
+            not label.startswith(("wait:", "rule:")) and ((arm or {}).get("target") or {}).get("job") == after.get("key"))
+    if kind == "wait":
+        return label == f"wait:{after.get('key')}"
+    if kind == "rule":
+        return label == f"rule:{after.get('id')}"
+    return False
+
+
+def _unclean_end(snapshot: dict) -> str | None:
+    """Why the awaited episode's end cannot carry a lane-1 outcome, or None: an attention or failed end (a crash, an
+    error result, an input that never completed) satisfies no rule, whatever its last line says; lane 2 names it."""
+    native = (snapshot or {}).get("native") or {}
+    raw = native.get("raw_phase")
+    if raw not in ("attention", "failed") or ((snapshot or {}).get("identity") or {}).get("kind") == "relay":
+        return None
+    error = native.get("error") if isinstance(native.get("error"), dict) else {}
+    detail = " ".join(str(error.get("text") or "; ".join(native.get("reasons") or [])).split())[:160]
+    return f"the awaited episode ended in {raw}" + (f" ({detail})" if detail else "") + \
+        "; a lane-1 rule runs only on a clean end"
+
+
+def _wait_targets(then: dict) -> list[dict]:
+    """The parsed ``then.waits`` entries as arming targets labelled ``wait:KEY`` (contract §6.2): each carries the
+    arms of the rules that name it; an omitted bound keeps U1's 3000 seconds for a seat, 6900 for a relay."""
+    out = []
+    for wait in (then or {}).get("waits") or []:
+        target = dict(wait.get("target") or {})
+        default = 6900 if target.get("kind") == "relay" else 3000
+        out.append({**target, "label": f"wait:{wait['key']}", "max_s": wait.get("max_s") or default})
+    return out
+
+
+def _establish_session(store: Store, w: dict, arm_keys: list, e: dict) -> dict:
+    """A started worker's seat watch opened before its native session was known (its start's reply named none)
+    carries that session once the worker's own turn end on the socket it names establishes it — the event's session on
+    that exact socket, never a guess from another; a socket-fallback wait keeps no session. → the watch as it stands."""
+    subject = _core(e.get("subject")) or str(e.get("subject") or "").upper()
+
+    def fill(target):
+        target = dict(target or {})
+        if target.get("kind", "seat") == "seat" and not target.get("session") and target.get("socket") \
+                and _core(target["socket"]) == subject:
+            return {**target, "session": e["session"]}, True
+        return target, False
+    fields, arms = {}, dict(w.get("return_arms") or {})
+    for key in arm_keys:
+        target, filled = fill(arms[key].get("target"))
+        if filled:
+            arms[key] = {**arms[key], "target": target}
+            fields["return_arms"] = arms
+    target, filled = fill(w.get("return_target"))
+    if filled:
+        fields["return_target"] = target
+    return (watches.update(store, w["id"], **fields) or w) if fields else w
+
+
+def _receipt_session(output) -> str | None:
+    """The session a start's own receipt names (the launcher's Contract C receipt, its last stdout line), or None."""
+    try:
+        from oc_receipt import read_receipt
+        got = read_receipt(output if isinstance(output, str) else None)
+    except Exception:  # noqa: BLE001 — an unreadable receipt names nothing; the turn end names it later
+        return None
+    session = got.get("session") if isinstance(got, dict) else None
+    return session if isinstance(session, str) and session else None
+
+
+def _matched_episode(store: Store, cid) -> dict | None:
+    """The completed return whose authored rule matched and fired this commitment (``awaits.commitment``), across the
+    program's return watches, closed rows included — the only standing on which a re-armed U2 start may fire again."""
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+        for episode in _episode_records(watches.view(r)).values():
+            if (episode.get("awaits") or {}).get("commitment") == cid:
+                return episode
+    return None
+
+
 def _child_board(store: Store):
     """The action child's own board (its Meta, its Seats, its Door): ``BOARD`` (tests) replaces it. ``Switchboard``
     is imported here: the package's own module is still loading when this module is imported."""
@@ -194,10 +279,11 @@ def return_outcome_available(ctx: checks.Ctx) -> checks.Check:
 #   id=engine-sb@return_rule_matches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's ordered matching check (contract YTGG90 §6.11): the first authored lane-1 rule matched on the persisted snapshot, with the ledger of the other matching ids; no match or an unavailable source names lane 2 with its reason — never an invented outcome.,
+#   comment=U2's ordered matching check (contract YTGG90 §6.11): for the returning target only the rules whose after names it (job:KEY, wait:KEY, rule:ID), the first authored match on the persisted snapshot with the ledger of the other matching ids; an attention or failed end, no match or an unavailable source names lane 2 with its reason — never an invented outcome.,
 # ]
 def return_rule_matches(ctx: checks.Ctx) -> checks.Check:
-    """The first authored match on the persisted snapshot, or the honest lane-2 reason."""
+    """The first authored match on the persisted snapshot among the rules naming this target, or the honest lane-2
+    reason."""
     w = _watch_of(ctx)
     if w is None:
         return checks.Check(False, "no claimed return watch is on this context")
@@ -205,9 +291,15 @@ def return_rule_matches(ctx: checks.Ctx) -> checks.Check:
     snapshot = episode.get("snapshot") or {}
     if not snapshot:
         return checks.Check(False, "its evidence snapshot is not gathered yet")
+    unclean = _unclean_end(snapshot)
     matched, unmatched = [], []
     for label, arm in sorted((w.get("return_arms") or {}).items()):
         for rule in arm.get("then", {}).get("rules") or []:
+            if not _names_target(rule, arm.get("label") or label, arm):
+                continue
+            if unclean:
+                unmatched.append(f"{label}: {unclean}")
+                continue
             try:
                 outcome = extract_outcome(snapshot, rule["when"])
                 got = match_rule([rule], outcome) if outcome.get("available") else None
@@ -455,7 +547,7 @@ def _warm(sb, program, *, now=None) -> None:
 #   id=engine-sb@ReturnLanes,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.7, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction, and an authored after:{at} rule is stored once per rule as a waiting schedule item (a start's commitment armed with no after-session, never in the arm record's commitments map). event() records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Every U2 queue line enters digest.add with its deterministic source key (_line_key), its id kept on the receipt. note, prepare_message and take_message are the message surface's verbs. Native and Workflowy I/O stay outside custody transactions.,
+#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.7, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction; each target (a job, a then.waits entry, or the worker a rule:ID start produced, armed at that start's hand-off on its native session) commits only the starts authored on its own return, $event_session bound to its session; an authored after:{at} rule is stored once per rule as a waiting schedule item (a start's commitment armed with no after-session, never in the arm record's commitments map). A return_start commitment fires only from its matched rule (route_action) or, re-armed, after that match (rearmed) — never on a raw turn end. event() keeps a mirrored watch to its would-have record and records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Every U2 queue line enters digest.add with its deterministic source key (_line_key), its id kept on the receipt. note, prepare_message and take_message are the message surface's verbs. Native and Workflowy I/O stay outside custody transactions.,
 # ]
 class ReturnLanes:
     """The return lanes on one board. ``world`` (tests) is the board's own: ``alive`` replaces a claimant-liveness
@@ -484,10 +576,13 @@ class ReturnLanes:
             if not isinstance(value, str) or not value.strip():
                 raise ReturnRuleError(f"The arming request needs its {name}.", code="malformed_rule", field=name)
         targets = request.get("targets")
-        if not isinstance(targets, list) or not targets:
+        if not isinstance(targets, list):
             raise ReturnRuleError("The arming request names no target.", code="malformed_rule", field="targets")
-        jobs = [{"key": t.get("job")} for t in targets if isinstance(t, dict)]
+        jobs = [{"key": t.get("job")} for t in targets if isinstance(t, dict) and t.get("job") is not None]
         then = parse_then(request.get("then"), jobs=jobs)          # the grammar refused before any effect
+        targets = [*targets, *_wait_targets(then)]   # each then.waits entry is a watched target of its own
+        if not targets:
+            raise ReturnRuleError("The arming request names no target.", code="malformed_rule", field="targets")
         on_return = request.get("on_return")
         if on_return is not None and not isinstance(on_return, dict):
             raise ReturnRuleError("on_return is opaque JSON-compatible data, not prose.", code="malformed_rule",
@@ -517,14 +612,15 @@ class ReturnLanes:
                 commitments_made += list((existing.get("commitments") or {}).values())
                 continue
             made = self._open_target(program, target, label, key, record, by=by, now=now)
+            made["receipt"] = len(receipts)                    # its own receipt row, whatever was adopted around it
             opened.append(made)
             watches_made += made["watches"]
             receipts.append({"armed": key, "watch": made["watch"]})
-        for made in opened:                                   # commitments after every record is written, so a
-            made_now = self._commit_then(made, by=by, now=now)  # rule:ID or job:KEY after resolves its own target
+        for made in opened:                                   # commitments after every record is written: each
+            made_now = self._commit_then(made, by=by, now=now)  # target commits the starts authored on its own return
             commitments_made += made_now["commitments"]
             made["commitment_map"] = made_now["commitment_map"]
-            receipts[-len(opened) + opened.index(made)]["commitments"] = made_now["commitment_map"]
+            receipts[made["receipt"]]["commitments"] = made_now["commitment_map"]
         _warm(self.sb, program, now=now)           # §6.9: the acknowledged watches keep its Conductor warm
         return {"operation": operation, "watches": watches_made, "commitments": commitments_made,
                 "receipts": receipts}
@@ -565,55 +661,34 @@ class ReturnLanes:
                                "job": t.get("job"), "input_id": t.get("input_id")})
         return {"watch": w["id"], "watches": [w["id"]], "record": record, "program": program}
 
-    def _commit_then(self, made: dict, *, by: str, now: float) -> dict:
+    def _commit_then(self, made: dict, *, by: str, now: float, clock: bool = True) -> dict:
         """One target's authored starts as commitments and its authored clock rules as stored schedule items, after
-        every arm record of the request is written: a ``job:KEY`` or ``wait:KEY`` after resolves its own watch; a
-        ``rule:ID`` after waits for its producing start (its commitment when that start is established, never before
-        its id exists); an ``after: {at}`` rule is stored once per authored rule (contract §6.8), a start's
-        commitment kept out of the arm record's commitments map so a matched return can never fire it."""
+        every arm record of the request is written: only the starts whose ``after`` names this target (``job:KEY``,
+        ``wait:KEY``, or the ``rule:ID`` label of a worker an earlier start produced), each with this target's
+        session as its after-session — and so as its ``$event_session``; a ``rule:ID`` start is committed onto its
+        producer's started worker at that start's hand-off, never before its id exists; an ``after: {at}`` rule is
+        stored once per authored rule (contract §6.8), a start's commitment kept out of the arm record's commitments
+        map so a matched return can never fire it (``clock`` False: a chained arm, whose request already scheduled
+        them)."""
         record, program = made["record"], made["program"]
-        commitment_map, pending, clock_commitments = {}, {}, []
+        label = record.get("label")
+        after_session = (record.get("target") or {}).get("session")
+        commitment_map, clock_commitments = {}, []
         for rule in record["then"].get("rules") or []:
             if rule["after"].get("kind") == "clock":
-                if rule["action"]["kind"] in ("page", "start"):
+                if clock and rule["action"]["kind"] in ("page", "start"):
                     cid = self._schedule_authored_clock(program, record, rule, by=by, now=now)
                     if cid is not None:
                         clock_commitments.append(cid)
                 continue          # a clock rule of action none/wake/rearm keeps today's behaviour: never scheduled
-            if rule["action"]["kind"] != "start":
-                continue
-            after = rule["after"]
-            after_session = None
-            if after["kind"] == "job":
-                row, other = self._record_of_label(program, record["operation"], after.get("key"))
-                if other is not None:
-                    after_session = (other.get("target") or {}).get("session")
-            elif after["kind"] == "wait":
-                other = next((w for w in record["then"].get("waits") or [] if w.get("key") == after.get("key")),
-                             None)
-                if other is not None:
-                    after_session = (other.get("target") or {}).get("session")
-            elif after["kind"] == "rule":
-                pending[rule["id"]] = rule
+            if rule["action"]["kind"] != "start" or not _names_target(rule, label, record):
                 continue
             cid = self._commit_start(program, rule, after=after_session, by=by, now=now)
             commitment_map[rule["id"]] = cid
-        if commitment_map or pending:
-            self._merge_arm(record, commitments=commitment_map, pending=pending)
+        if commitment_map:
+            self._merge_arm(record, commitments=commitment_map)
         return {"commitments": [*commitment_map.values(), *clock_commitments],
                 "commitment_map": commitment_map}
-
-    def _record_of_label(self, program: str, operation: str, key):
-        """The armed record of one label of this operation (a ``job:KEY`` after), with its watch row."""
-        for w in watches.live(self.store):
-            if w.get("rule") != RETURN_WATCH_RULE or _core(w.get("program")) != _core(program):
-                continue
-            for arm_key, rec in (w.get("return_arms") or {}).items():
-                if rec.get("operation") != operation:
-                    continue
-                if rec.get("label") in (key, f"job:{key}") or (rec.get("target") or {}).get("job") == key:
-                    return w, rec
-        return None, None
 
     def _merge_arm(self, record: dict, **fields) -> None:
         """Merge this arm's fields against committed custody, without replacing another writer's arms."""
@@ -623,18 +698,21 @@ class ReturnLanes:
                 arms = w.get("return_arms") or {}
                 if key in arms:
                     arms[key] = {**arms[key], **fields}
-                    pending = {**(w.get("pending_starts") or {}), **fields.get("pending", {})}
-                    watches.update(self.store, w["id"], return_arms=arms, pending_starts=pending)
+                    watches.update(self.store, w["id"], return_arms=arms)
                     return
 
     def _commit_start(self, program: str, rule: dict, *, after, by: str, now: float) -> int:
         """One authored start as a Switchboard commitment (contract §6.2): compiled through U1's real owner, one live
-        commitment per socket; an identical existing arrangement is joined, a conflicting one refused. The commitment
-        keeps no watch of its own: it fires from its ``after`` session's turn end, and the return watch on that
-        target outlives it — a failed start must never close the return watch."""
+        commitment per socket; an identical existing arrangement is joined, a conflicting one refused. ``after`` is
+        its target's established session, and so ``$event_session`` (the returning pre-pass id). The commitment keeps
+        no watch of its own and never fires on a raw turn end: only its rule, matched on its target's completed
+        return (``route_action``), fires it; the return watch on that target outlives it — a failed start must never
+        close the return watch."""
         action = rule["action"]
-        compiled = compile_then_start(rule, refs={"socket": action["socket"], "program": program,
-                                                  "page": None})          # $page is not a start token of U1's list
+        refs = {"socket": action["socket"], "program": program, "page": None}   # $page is not a start token of U1's
+        if after:                                                               # list
+            refs["event_session"] = after
+        compiled = compile_then_start(rule, refs=refs)
         agent = (compiled.get("parsed") or {}).get("agent")
         command = [compiled["verb"], *compiled.get("argv")]   # the commitment's command is the whole launcher line
         held = commitments.armed_on(self.store, action["socket"])
@@ -716,6 +794,8 @@ class ReturnLanes:
 
         The claim and action row are recorded against committed custody in one short sb transaction. Meta carries
         no input generation: only the child compares native witnesses. No spawn or native read runs in that write.
+        A mirrored watch keeps only its would-have record (no claim, no child). A started worker's watch whose
+        session was not yet known takes it from the worker's own turn end on that socket.
         """
         with self.store.write("sb"):
             rows = self.store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))
@@ -724,6 +804,14 @@ class ReturnLanes:
             w = watches.view(rows[0])
             if w.get("state") == "closed" or (w.get("return_target") or {}).get("kind") == "relay":
                 return []
+            if e.get("kind") == "action.done" and e.get("action") in ("start_seat", "run_return_start"):
+                return []                           # a start's own record names its socket; it is never its return
+            if w.get("mode") == "mirror":           # stage 1: what it would have done, and nothing else
+                done = actions.would(self.store, "route_return", event=e["id"], rule=f"watch:{w['id']}",
+                                     program=w.get("program"), target=str(w.get("target")),
+                                     why="mirrored (stage 1)", now=now)
+                return [f"{w.get('program') or w.get('target')}: {w.get('target')} returned: would have routed it "
+                        f"(mirrored)"] if done else []
             episode = w.get("episode") or {}
             records = _episode_records(w)
             arm_keys = list(w.get("return_arms") or {})
@@ -744,6 +832,8 @@ class ReturnLanes:
                 first = min(arm_keys, key=lambda key: (arms[key].get("armed_at") or 0, key))
                 input_id = (arms[first].get("target") or {}).get("input_id")
                 arm_keys = [key for key in arm_keys if (arms[key].get("target") or {}).get("input_id") == input_id]
+            if e.get("kind") == "seat.ended" and e.get("session"):
+                w = _establish_session(self.store, w, arm_keys, e)
             rule_tag = f"watch:{w['id']}"
             row = actions.intend(self.store, "route_return", event=e["id"], rule=rule_tag, program=w.get("program"),
                                  target=str(w.get("target")), now=now)
@@ -811,6 +901,16 @@ class ReturnLanes:
                                  self.sb.rules.text(rule.fail_text, author=c.get("author_socket") or c.get("after"),
                                                     target=target, check=failed, found=check.found), cause, now)
 
+    def rearmed(self, c: dict, e: dict, now: float, world: dict) -> list[str]:
+        """A U2 commitment armed again (confirm, resume): it fires again only when its own rule already matched its
+        own target's completed return (``_matched_episode``), through ``fire_start``'s checks — never from a raw turn
+        end. A scheduled start's commitment (no after-session) keeps today's behaviour: nothing fires here."""
+        if _matched_episode(self.store, c["id"]) is not None:
+            return self.fire_start(c, {"id": e.get("id"), "kind": e.get("kind")}, e, now, world)
+        if not c.get("after"):
+            return []
+        return [f"{c['label']}: armed again; its rule has not matched its own target's return, so nothing fires"]
+
     # -- U2's kind of the one settlement dispatcher
 
     def start_outcome(self, c: dict, action: dict, event, now: float) -> list[str]:
@@ -831,15 +931,19 @@ class ReturnLanes:
 
     def _handoff_return(self, c: dict, action: dict, now: float) -> list[str]:
         """The arranged hand-off once its child's start happened, once, whole: the commitment fired (only from armed),
-        its own watch released, the next return watch on the worker's socket, the factual line in the digest, and any
-        ``rule:ID``-chained arrangement of the arm completed onto that watch."""
+        its own watch released, the next return watch on the started worker — on its native session when the start
+        named it (an adopted session, or the start receipt's), else on its socket until the worker's own turn end
+        names it — the factual line in the digest, and the rules authored ``after: rule:ID`` on this start armed onto
+        that watch (one arm labelled ``rule:ID``, their starts committed with the worker's session as after-session)."""
         rule = self.sb.rules.rules.get(c["rule"])
         target = f"[ap:{c['socket']}]"
         ev = action.get("evidence") or {}
         adopted = ev.get("adopted")
+        session = adopted or _receipt_session(ev.get("output"))
         how = "" if not adopted else (f" ({adopted} was already on its socket: adopted, never a second start)"
                                       if ev.get("why") else f" (its start's reply was lost; {adopted} on its socket "
                                                             "confirms the start)")
+        chained = self._chained_arm(c, session, target, now=now)
         with self.store.write("sb"):
             current = commitments.get(self.store, c["id"])
             if not current or current["state"] != "armed":
@@ -847,26 +951,76 @@ class ReturnLanes:
             commitments.change(self.store, c["id"], "fired", reason=f"adopted {adopted}" if adopted else "started",
                                now=now)
             self.sb._release(c, now)
-            w = watches.open_row(self.store, target=target, program=c["program"], owner=f"conductor:{c['program']}",
+            w = watches.open_row(self.store, target=session or target, program=c["program"],
+                                 owner=f"conductor:{c['program']}",
                                  mode="deliver" if self.sb.opted_in(c["program"]) else "mirror", by=c["label"],
                                  rule=RETURN_WATCH_RULE, now=now)
+            fields = {}
+            if not w.get("episode"):
+                fields["return_target"] = {"kind": "seat", "session": session, "series": None, "socket": target,
+                                           "job": None, "input_id": None}
+            if chained is not None:
+                fields["return_arms"] = {**(w.get("return_arms") or {}), chained["key"]: chained["record"]}
+            if fields:
+                w = watches.update(self.store, w["id"], **fields) or w
             did = digest.add(self.store, c["program"], self.sb.rules.text(
                 rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=c.get("author_socket")
                 or c.get("after"), target=target, agent=c.get("agent"), commitment=c["label"]) + how, now=now,
                 key=_line_key("commitment", c["id"], "started"))
-        return [f"{c['label']}: started {target} on {c.get('agent')}; its return is watched by the return loop "
+        said = [f"{c['label']}: started {target} on {c.get('agent')}; its return is watched by the return loop "
                 f"(digest {did})"]
+        if chained is not None:                      # its own rules' starts, committed outside the custody write
+            made = {"watch": w["id"], "watches": [w["id"]], "record": chained["record"], "program": c["program"]}
+            try:
+                got = self._commit_then(made, by=c["label"], now=now, clock=False)
+                said.append(f"{chained['key']}: armed on {session or target} "
+                            f"({len(got['commitments'])} chained start(s))")
+            except Exception as error:  # noqa: BLE001 — the arm stays; a matched rule with no commitment is lane 2
+                why = " ".join(str(error).split())[:200]
+                did = digest.add(self.store, c["program"],
+                                 f"{chained['key']}'s chained start could not be armed on {target}: {why}. Its rule "
+                                 "reaches you as an ordinary return.", now=now,
+                                 key=_line_key("commitment", c["id"], "chain-unarmed"))
+                said.append(f"{chained['key']}: its chained start could not be armed ({why}; digest {did})")
+        return said
+
+    def _chained_arm(self, c: dict, session, target: str, *, now: float) -> dict | None:
+        """The arm a ``rule:ID`` chain needs on the worker this commitment started (contract §6.2: its watch is created
+        when that start is established, never before its id exists): the producing arm record — the one whose
+        commitments map names this commitment, closed watches included — and its rules authored ``after: rule:ID``;
+        None when no rule names this start. Read only; the caller writes it."""
+        rule_id = c.get("rule_id")
+        if not rule_id:
+            return None
+        for r in self.store.read("SELECT * FROM sb_watches WHERE rule=?", (RETURN_WATCH_RULE,)):
+            w = watches.view(r)
+            if _core(w.get("program")) != _core(c.get("program")):
+                continue
+            for rec in (w.get("return_arms") or {}).values():
+                if (rec.get("commitments") or {}).get(rule_id) != c["id"]:
+                    continue
+                label = f"rule:{rule_id}"
+                if not any(_names_target(rule, label) for rule in (rec.get("then") or {}).get("rules") or []):
+                    return None
+                record = {"schema_version": 1, "operation": rec.get("operation"), "page": rec.get("page"),
+                          "input_sha256": rec.get("input_sha256"), "label": label,
+                          "target": {"kind": "seat", "session": session, "socket": target, "label": label},
+                          "then": rec.get("then"), "on_return": rec.get("on_return"), "max_s": rec.get("max_s"),
+                          "armed_at": now, "armed_by": c["label"]}
+                return {"key": f"{rec.get('operation')}:{label}", "record": record}
+        return None
 
     def _not_started(self, c: dict, state: str, reason: str, text: str, cause: dict, now: float) -> list[str]:
         """A U2 commitment that did not start: its new state and its line, keyed by the commitment, that state and
         its cause (contract §6.8). A definite failure tells its Conductor once, through the qualified delivery (the
         engine's current address, resolved at the send — never a bare _resolve wake), its held line for nobody the
-        same keyed line; held and suspended stay live, their line queued for the Conductor's next message."""
+        same keyed line; held and suspended stay live, their line queued for the Conductor's next message, as is a
+        failure's while the Switchboard is off for the program."""
         commitments.change(self.store, c["id"], state, reason=reason, now=now)
         if state in commitments.ENDED:
             self.sb._release(c, now)
         key = _line_key("commitment", c["id"], state, (cause or {}).get("id"))
-        if state == "failed":
+        if state == "failed" and self.sb.live(c["program"]):    # off: its line waits for the next message instead
             got = deliver(self.sb, c["program"], text, event=(cause or {}).get("id"),
                           rule=f"return:{c['label']}", now=now, fresh=False,   # the pass's own notice: the indexed
                           line_key=key)                                        # view, never a fresh read in it
@@ -1642,11 +1796,12 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
 #   id=engine-sb@return_snapshot,
 #   slice_labels=opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Gather lifecycle, note and gate evidence in the detached return-routing child, not on every empty keeper pass. Read the shared turn adapter and preserve raw phase, ownership and delivery attention while mapping stopped phases to ended. Retain the backend's input, generation or cursor witness for exact completion identity; a current native snapshot alone does not prove the awaited input completed.,
+#   comment=Gather lifecycle, note and gate evidence in the detached return-routing child, not on every empty keeper pass. Read the shared turn adapter and preserve raw phase, ownership and delivery attention while mapping stopped phases to ended; the native messages are the awaited episode's own final assistant reply on every backend (_final_messages). Retain the backend's input, generation or cursor witness for exact completion identity; a current native snapshot alone does not prove the awaited input completed.,
 # ]
 def _snapshot(sb, w: dict, *, now: float) -> dict:
     """The awaited episode's fixed evidence, gathered here in the child (contract §6.11): the native turn end of the
-    exact awaited input, the current output note, and its gate records — absence stays unavailable, never an empty
+    exact awaited input with its own final assistant reply (``_final_messages``), the current output note, and its
+    gate records — absence stays unavailable, never an empty
     success. The claim's own completion witness rides in ``identity`` (the stable return id is read from U1's
     existing owners against it, never re-derived): Claude's ``record.last_input_uuid`` and ``result.cursor``,
     Antigravity's ``record.last_input_uuid``, ``generation`` and ``last_rpc_cursor``, an OpenCode closing idle
@@ -1662,7 +1817,7 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
         native = {"phase": ended, "raw_phase": turn.phase, "owner": getattr(turn, "owner", None),
                   "delivery_attention": bool(getattr(turn, "delivery_attention", False)),
                   "error": turn.error, "reasons": list(turn.reasons),
-                  "messages": _final_messages(turn), "input_id": _input_id(turn)}
+                  "messages": _final_messages(turn, str(session)), "input_id": _input_id(turn)}
         from engine.meta import rules as meta_rules
         backend = meta_rules.backend_of(str(session))
         if backend == "claude":
@@ -1691,22 +1846,90 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
             "gate_records": _gate_records(note), "episode": {"ended": now}}
 
 
-def _final_messages(turn) -> list[str]:
-    """The awaited episode's own final messages as text (both backends), oldest first."""
+# @beacon[
+#   id=engine-sb@return_final_messages,
+#   slice_labels=opc-engine,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The one reader of a returned turn's final assistant reply, used by the return router's native_last_line and the fork lane's CONDUCTOR PAGE line (contract YTGG90 §6.1; U3 1AJIEE §6.4): Claude the turn's own user-origin result text (result.result; a doorbell turn's through _wake_result); OpenCode the assistant text items after the newest user input before the closing idle marker, never a user, synthetic or system prompt; Antigravity the host's committed turn_reply for the awaited input, its recorded last words only when that owner cannot be consulted. Oldest first; nothing readable is an empty list, never the prompt.,
+# ]
+def _final_messages(turn, session: str | None = None) -> list[str]:
+    """The awaited episode's own final assistant reply as text, oldest first, on every backend (contract §6.1):
+    Claude's result text, OpenCode's assistant text after the awaited input, Antigravity's committed reply. A prompt,
+    a placeholder or another turn is never it; nothing readable is an empty list."""
     evidence = getattr(turn, "evidence", None) or {}
+    record = evidence.get("record") if isinstance(evidence.get("record"), dict) else {}
+    backend = _reply_backend(session, evidence, record)
+    if backend == "claude":
+        result = evidence.get("result") if isinstance(evidence.get("result"), dict) else {}
+        text = result.get("result")
+        return [text] if isinstance(text, str) and text.strip() else []
+    if backend == "antigravity":
+        return _agy_reply(record, session)
+    return _opencode_reply(evidence)
+
+
+def _reply_backend(session, evidence: dict, record: dict) -> str:
+    """The backend whose reply shape this turn carries: its session id when known, else its evidence's own shape."""
+    from engine.meta import rules as meta_rules
+    if session:
+        return meta_rules.backend_of(str(session))
+    if "messages" in evidence or "idle" in evidence:
+        return "opencode"
+    if record.get("execution_id"):
+        return meta_rules.backend_of(str(record["execution_id"]))
+    return "claude" if "result" in evidence else "opencode"
+
+
+def _opencode_reply(evidence: dict) -> list[str]:
+    """OpenCode's reply: the text items of the assistant messages after the newest user input before the closing idle
+    marker (``oc_client.msg_text``), never that input or any user, synthetic or system message."""
+    from oc_client import msg_text, msg_type
+    messages = [m for m in evidence.get("messages") or [] if isinstance(m, dict)]
+    idle = evidence.get("idle") if isinstance(evidence.get("idle"), dict) else {}
+    marker = next((i for i, m in enumerate(messages) if idle.get("id") and m.get("id") == idle.get("id")),
+                  len(messages))
+    start = max((i for i, m in enumerate(messages[:marker]) if msg_type(m) == "user"), default=None)
+    if start is None:
+        return []                                    # no awaited input to tie a reply to
     out = []
-    for message in evidence.get("messages") or []:
-        if isinstance(message, str):
-            out.append(message)
-        elif isinstance(message, dict):
-            text = message.get("text") or message.get("content") or ""
-            out.append(text if isinstance(text, str) else "")
-    record = evidence.get("record") or {}
-    result = evidence.get("result") or {}
-    text = result.get("text") or record.get("last_message") or record.get("last_words") or ""
-    if text:
-        out.append(text if isinstance(text, str) else "")
-    return [m for m in out if isinstance(m, str) and m.strip()]
+    for m in messages[start + 1:marker]:
+        if msg_type(m) != "assistant":
+            continue
+        try:
+            text = msg_text(m)
+        except Exception:  # noqa: BLE001 — an unreadable item is no reply text
+            text = ""
+        if isinstance(text, str) and text.strip():
+            out.append(text)
+    return out
+
+
+def _agy_reply(record: dict, session) -> list[str]:
+    """Antigravity's reply: the host's committed ``turn_reply`` for the awaited input (its steps' texts, the final
+    step last); a reply that is not that input's, or not completed, is none. Only when that owner cannot be consulted
+    (no host, no turn_reply operation) is the record's ``last_words`` read."""
+    eid, mid = record.get("execution_id") or session, record.get("last_input_uuid")
+    if eid and mid:
+        try:
+            import oc_agy
+            host = oc_agy.connect(wait=False)
+            reply = oc_agy.turn_reply(host, str(eid), str(mid)) if oc_agy.supports_operation(host, "turn_reply") \
+                else _NO_OWNER
+        except Exception:  # noqa: BLE001 — the owner could not be consulted
+            reply = _NO_OWNER
+        if reply is not _NO_OWNER:
+            if not isinstance(reply, dict) or not reply.get("completed") or reply.get("message_uuid") not in (None, mid):
+                return []
+            texts = ["\n".join(t for t in (step.get("texts") or []) if isinstance(t, str) and t)
+                     for step in reply.get("steps") or [] if isinstance(step, dict)]
+            texts = [t for t in texts if t.strip()]
+            final = reply.get("text")
+            return texts or ([final] if isinstance(final, str) and final.strip() else [])
+    last = record.get("last_words")
+    return [last] if isinstance(last, str) and last.strip() else []
+
+
+_NO_OWNER = object()      # the Antigravity reply owner could not be consulted (distinct from "it holds no reply")
 
 
 def _input_id(turn) -> str | None:
@@ -1776,12 +1999,14 @@ def _awaited_input(w: dict, snapshot: dict) -> bool:
     """A supplied input is the authored witness, never replaced by two agreeing latest-turn reads."""
     expected = (w.get("return_target") or {}).get("input_id")
     witness = snapshot.get("identity") or {}
-    observed = witness.get("input") if witness.get("backend") == "claude" else witness.get("last_user")
+    observed = witness.get("input") if witness.get("backend") in ("claude", "antigravity") \
+        else witness.get("last_user")
     return not expected or expected == observed
 
 
 def _completion_witness(snapshot: dict):
-    """A native completion witness is available only when its backend actually named the completion."""
+    """A native completion witness is available only when its backend actually named the completion: Claude its input
+    and result cursor, Antigravity its input, generation and RPC cursor, OpenCode its closing idle marker."""
     identity = snapshot.get("identity") or {}
     if identity.get("kind") == "relay":
         return identity if identity.get("series") and identity.get("outcome") and identity.get("ended") else None
@@ -1789,6 +2014,9 @@ def _completion_witness(snapshot: dict):
         return None
     if identity.get("backend") == "claude":
         return identity if identity.get("input") and identity.get("cursor") else None
+    if identity.get("backend") == "antigravity":
+        return identity if identity.get("input") and identity.get("generation") is not None \
+            and identity.get("cursor") is not None else None
     return identity if identity.get("idle") else None
 
 
@@ -1796,7 +2024,7 @@ def _completion_witness(snapshot: dict):
 #   id=engine-sb@return_identity,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The completion episode's stable return id (contract YTGG90 §6.10): consume U1's unchanged id against the already durable native witness and authored input, keeping the evidence owner's own returned-at clock beside the id for the §6.12 projection; relay evidence uses its terminal basis and U1's normalized ended clock. Replay keeps the original witness, id and clock; newest-turn mismatches remain qualified and cannot support owned.,
+#   comment=The completion episode's stable return id (contract YTGG90 §6.10): consume U1's unchanged id against the already durable native witness and authored input — Claude by input and result cursor, Antigravity by input, host generation and RPC cursor, OpenCode by its idle marker — keeping the evidence owner's own returned-at clock beside the id for the §6.12 projection; relay evidence uses its terminal basis and U1's normalized ended clock. Replay keeps the original witness, id and clock; newest-turn mismatches remain qualified and cannot support owned.,
 # ]
 def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None) -> dict:
     """The completion episode's stable return id (contract §6.10; U1 identity rule GPD1Z1 §6.12), read in the child
@@ -1830,10 +2058,12 @@ def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None
         armed_input = target.get("input_id")
         if claimed is None:
             return {"return_id_why": "U1's newest turn is another completion, or this one cannot be read"}
-        if witness.get("backend") == "claude":
+        if witness.get("backend") in ("claude", "antigravity"):
             same = claimed.get("completion_input_id") is not None \
                 and claimed.get("completion_input_id") == witness.get("input") \
                 and claimed.get("completion_cursor") == witness.get("cursor")
+            if witness.get("backend") == "antigravity":    # its host generation names the native conversation too
+                same = same and claimed.get("completion_generation") == witness.get("generation")
             if same and armed_input and claimed.get("completion_input_id") != armed_input:
                 same = False                         # the arm named this exact awaited input
         else:
@@ -1871,7 +2101,7 @@ def _gate_records(note: str) -> list[dict]:
 #   id=engine-sb@return_route_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run the authored match or current-policy boundary, storing each episode's projection value with its transition and publishing through the one repair entry. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
+#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run, for the returning target only, the rules whose after names it (first authored match wins; an attention or failed end matches none) or the current-policy boundary with the no-match reason, storing each episode's projection value with its transition and publishing through the one repair entry. A matched start is the only way a return_start commitment fires. While the Switchboard is off nothing is started or woken: the line waits for the Conductor's next message. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
 # ]
 def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     """Persist the claimed witness and original clock before U1's identity lookup, then match or route.
@@ -1944,17 +2174,24 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     if failed is not None:
         return _close(store, row, act, "failed", {"why": f"return_outcome_available: {check.found}"}, now=now)
     arms = w.get("return_arms") or {}
-    matched, ledger, first_outcome = None, [], None
+    unclean = _unclean_end(snapshot)
+    matched, ledger, first_outcome, named, unavailable = None, [], None, 0, []
     for label in sorted(arms):
         arm = arms[label]
         for rule in arm.get("then", {}).get("rules") or []:
+            if not _names_target(rule, arm.get("label") or label, arm):
+                continue                   # a rule acts only on its own target's return (job:, wait:, rule:)
+            named += 1
             if not _awaited_input(w, snapshot):
                 continue
-            try:
-                outcome = extract_outcome(snapshot, rule["when"])
-            except ReturnRuleError as error:
-                outcome = {"available": False, "source": (rule.get("when") or {}).get("source"),
-                           "reason": str(error)}
+            source = (rule.get("when") or {}).get("source")
+            if unclean:                    # a crash or error end satisfies no rule, whatever its last line says
+                outcome = {"available": False, "source": source, "reason": unclean}
+            else:
+                try:
+                    outcome = extract_outcome(snapshot, rule["when"])
+                except ReturnRuleError as error:
+                    outcome = {"available": False, "source": source, "reason": str(error)}
             if outcome.get("available"):
                 got = match_rule([rule], outcome)
                 if got:
@@ -1964,13 +2201,23 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
                         first_outcome = outcome
                 elif first_outcome is None:
                     first_outcome = outcome
+            else:
+                unavailable.append(outcome.get("reason"))
     snapshot["outcome"] = first_outcome or {
         "available": False, "source": "native_last_line",
-        "reason": "no armed source could be read for this episode; the boundary names it"}
+        "reason": (unavailable[0] if unavailable else "no armed source could be read for this episode; the boundary "
+                                                      "names it") if named else "no authored rule names this target"}
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "snapshot": snapshot})
     w = _route_watch(store, watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0]), row)
     if matched is None:
-        said = _boundary(sb, store, row, act, w, episode, snapshot, now=now)
+        no_match = None
+        if named:                          # lane 2 names why no authored rule for this target ran
+            seen = first_outcome or {}
+            no_match = "no rule matched: " + (
+                f"{seen.get('source')} is {seen.get('value')!r}" if "value" in seen else
+                f"{seen.get('source')} gave {seen.get('fields')!r}" if seen else
+                unavailable[0] if unavailable else "the returned turn is not the awaited input")
+        said = _boundary(sb, store, row, act, w, episode, snapshot, now=now, why=no_match)
     else:
         label, arm, got = matched
         got = {**got, "matched_ids": ledger}
@@ -1983,7 +2230,9 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
 def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: str, arm: dict, got: dict,
              *, now=None) -> str:
     """The matched rule's exact action (contract §6.2): none records and queues; rearm retains the open row; wake is
-    lane 2; page and start fire their own child under the armed identity."""
+    lane 2; page and start fire their own child under the armed identity. While the Switchboard is off for the
+    program, a page or wake runs nothing and its line waits for the Conductor's next message, and a start's commitment
+    is suspended by its own checks (confirm or cancel), never started; a matched start settles its source watch."""
     now = time.time() if now is None else now
     rule_id = got["rule"]["id"]
     action = got["rule"]["action"]
@@ -1991,6 +2240,12 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
     value = ((episode.get("snapshot") or {}).get("outcome") or {}).get("value")
     line = (f"{w.get('target')} returned: rule {rule_id} matched ({got['source']} = {value!r}); "
             f"{len(got.get('matched_ids') or [])} rule(s) matched, first chosen")
+    _save_episode(store, w["id"], {"route_action": episode.get("route_action"),   # the ledger: the chosen rule and
+                                   "matched_ids": list(got.get("matched_ids") or [])})   # every other that matched
+    if kind in ("wake", "page") and not sb.live(w.get("program")):
+        return _switched_off(sb, store, row, act, w, episode, "wake" if kind == "wake" else "run_page",
+                             f"{line}; its {'PAGE ' + str(action.get('page')) if kind == 'page' else 'wake'} "
+                             "was not run.", now=now)
     if kind == "rearm":
         _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
                                        "state": "rearmed", "handled_at": now})
@@ -2030,13 +2285,15 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
         if c is None or c.get("state") != "armed":
             return _boundary(sb, store, row, act, w, episode, (episode.get("snapshot") or {}), now=now,
                              why=f"its start's commitment is not armed ({cid})")
+        # the match is durable before the firing: a commitment its checks suspend may be confirmed and fire again
+        _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "rule": rule_id,
+                                       "awaits": {"commitment": c["id"]}})
         sb_returns = sb.returns if getattr(sb, "returns", None) is not None else ReturnLanes(sb)
         said = sb_returns.fire_start(c, {"id": row.get("event"), "kind": "route_return", "session": None},
                                      {"id": row.get("event")}, now, sb.world)
-        _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "state": "fired",
-                                       "handled_at": now, "rule": rule_id,
-                                       "awaits": {"commitment": c["id"]},
+        _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
                                        **_observe_patch(w, episode, "script", now=now)})
+        _finish_delivery(store, w, episode, now=now, state="fired", handled_at=now)   # its source watch settled
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: its armed start dispatched ({'; '.join(said)})"
     return _boundary(sb, store, row, act, w, episode, (episode.get("snapshot") or {}), now=now,
@@ -2068,6 +2325,24 @@ def _fire_action(sb, store: Store, row: dict, act, w: dict, episode: dict, kind:
     _close(store, row, act, "done", {"fired": kind, "action_row": fresh["id"] if fresh else None,
                                      "digest_id": did}, now=now)
     return f"{kind} dispatched under {rule_tag} (action {fresh['id'] if fresh else '?'}; digest {did})"
+
+
+def _switched_off(sb, store: Store, row: dict, act, w: dict, episode: dict, kind: str, text: str, *, now=None) -> str:
+    """The return path while the Switchboard is off for the program (contract §2 inv. 11, §7, §10.1), the way the
+    engine's doorbell holds a landing: nothing is started or woken; what it would have done is recorded, the return's
+    factual line is queued for the Conductor's next message (keyed by this route), and the episode is handled there —
+    switching on replays nothing. Armed commitments and scheduled items stay as they are."""
+    now = time.time() if now is None else now
+    program = w.get("program")
+    did = digest.add(store, program, f"{text} The Switchboard is off: nothing was started or woken.", now=now,
+                     key=_line_key("route", row["id"], "off", kind))
+    actions.would(store, kind, event=row.get("event"), rule=f"off:{row.get('rule')}", program=program,
+                  target=f"conductor:{program}", why="switched off", now=now)
+    _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "switched_off": True,
+                                   **_observe_patch(w, episode, "Conductor", now=now)})
+    _finish_delivery(store, w, episode, now=now)
+    _close(store, row, act, "done", {"switched_off": kind, "digest_id": did}, now=now)
+    return f"switched off: no {kind}; the return's line is queued for its Conductor's next message (digest {did})"
 
 
 # @beacon[
@@ -2129,9 +2404,14 @@ def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot
     Duplicate observations do not replace that claim; only a later authored arm can propose a new episode.
     Everything else — no provider, a
     failure, an unowned or unrelated action, an episode with no established return id, an unreadable policy — lane 2
-    with its reason."""
+    with its reason. While the Switchboard is off for the program no provider is called and nobody is woken: the
+    return's line waits for the Conductor's next message (``_switched_off``)."""
     now = time.time() if now is None else now
     program = w.get("program")
+    if not sb.live(program):
+        reason = why or (snapshot.get("outcome") or {}).get("reason") or "no rule matched"
+        return _switched_off(sb, store, row, act, w, episode, "wake", f"{w.get('target')} returned: {reason}.",
+                             now=now)
     route = None
     policy, policy_why = _policy_map(program)
     if policy is None:
@@ -2380,6 +2660,10 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
     rule = notice.get("rule") or f"return:{row.get('rule')}"
     program = w.get("program")
     state, delivered, got_delivery = None, False, None
+    if not sb.live(program):                      # off: nothing is sent; the notice keeps its identity until on
+        return _retain_delivery(store, row, w, episode,
+                                {"held": "off", "why": "the Switchboard is off for this program: nothing is woken; "
+                                                       "the notice keeps its identity until it is on"}, now=now)
     if wake is not None and wake["state"] == "intended":
         try:
             view = sb.meta.program(program, fresh=True)
@@ -2572,26 +2856,29 @@ def _resume_notice(sb, store: Store, row: dict, program: str, text: str, *, even
                     "why": f"its original wake is {receipt.state}; its native identity is kept"}
         if wake["state"] not in ("refused", "intended"):
             return {"held": "unknown", "wake": wake, "why": "its wake has no accepted receipt; nothing resent"}
-        if wake["state"] == "intended":
-            try:
-                view = sb.meta.program(program, fresh=True)
-                current, why = acting_conductor(view)
-            except Exception as error:
-                return {"held": "unknown", "why": f"its registry could not be read ({type(error).__name__})"}
-            if not current:
-                return {"held": "unknown", "why": why}
-            prepared = _prepare_notice(sb, row, None, current["session"], program, text, event=event, rule=rule)
-            if prepared is None:
-                message, taken = sb.digest.attach(current["session"], text, program=program)
-            else:
-                message = prepared["message"]
-                taken = lambda state, key: sb.digest.take(prepared["digest_ids"], state, key)
-            from . import LABEL
-            got = actions.wake(store, sb.seats.door, wake, current["session"], message, label=LABEL, now=now)
-            state = (got.get("receipt") or {}).get("state")
-            taken(state, key)
-            return {"delivered": current["session"], "wake": got} if state in ("delivered", "pending") else {
-                "held": "unknown", "wake": got, "why": f"its wake is {state or got.get('state')}"}
+    if not sb.live(program):                      # off: nothing is sent; the notice keeps its identity until on
+        return {"held": "off", "wake": wake,
+                "why": "the Switchboard is off for this program: nothing is woken until it is on"}
+    if wake is not None and wake["state"] == "intended":
+        try:
+            view = sb.meta.program(program, fresh=True)
+            current, why = acting_conductor(view)
+        except Exception as error:
+            return {"held": "unknown", "why": f"its registry could not be read ({type(error).__name__})"}
+        if not current:
+            return {"held": "unknown", "why": why}
+        prepared = _prepare_notice(sb, row, None, current["session"], program, text, event=event, rule=rule)
+        if prepared is None:
+            message, taken = sb.digest.attach(current["session"], text, program=program)
+        else:
+            message = prepared["message"]
+            taken = lambda state, key: sb.digest.take(prepared["digest_ids"], state, key)
+        from . import LABEL
+        got = actions.wake(store, sb.seats.door, wake, current["session"], message, label=LABEL, now=now)
+        state = (got.get("receipt") or {}).get("state")
+        taken(state, key)
+        return {"delivered": current["session"], "wake": got} if state in ("delivered", "pending") else {
+            "held": "unknown", "wake": got, "why": f"its wake is {state or got.get('state')}"}
     return deliver(sb, program, text, event=event, rule=rule, now=now, fresh=True, owner_row=row,
                    again=bool(wake and wake["state"] == "refused"))
 

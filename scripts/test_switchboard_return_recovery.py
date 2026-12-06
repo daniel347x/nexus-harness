@@ -37,12 +37,15 @@ def no_live_observation_file(tmp_path, monkeypatch):
 
 
 def completed(user="input-A", idle="idle-A"):
+    """A completed OpenCode turn in its real message shape: the awaited input, the assistant's text item, the closing
+    idle marker."""
     return TurnEnd("done", None, (), {
         "messages": [{"id": user, "type": "user", "text": "The exact awaited input."},
-                     {"id": "call-" + idle, "type": "assistant", "text": "An unmatched return.",
+                     {"id": "call-" + idle, "type": "assistant",
+                      "content": [{"type": "text", "text": "An unmatched return."}],
                       "time": {"created": 2000, "completed": 2500}},
-                     {"id": idle, "type": None, "text": "An unmatched return.", "time": {"created": 3000}}],
-        "idle": {"id": idle}})
+                     {"id": idle, "type": "idle", "time": {"created": 3000}}],
+        "idle": {"id": idle, "type": "idle"}})
 
 
 class Lab:
@@ -424,7 +427,10 @@ def test_p4chk_07a_unreadable_start_keeps_its_working_owner(lab, monkeypatch, tm
     assert len(creates) == 1 and reads and native["sends"] == []
     assert native["record"]["message_id"] == "original-message"
     lab.sb.step(T0 + 100)
-    assert len([w for w in watches.live(lab.store) if w.get("target") == "[ap:WORK02]"]) == 1
+    # W1: the started worker's watch carries its adopted native session, on its socket
+    opened = [w for w in watches.live(lab.store) if (w.get("return_target") or {}).get("socket") == "[ap:WORK02]"]
+    assert len(opened) == 1 and opened[0]["target"] == "ses_original"
+    assert opened[0]["return_target"]["session"] == "ses_original"
 
 
 def test_p4chk_07a_native_read_error_is_rechecked_without_replacement(lab, monkeypatch, tmp_path):

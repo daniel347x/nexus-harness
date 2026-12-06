@@ -505,27 +505,27 @@ class Switchboard:
         said = []
         for c in commitments.live(self.store):
             if c["state"] == "armed" and c.get("after") == e.get("session"):
-                if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind: its own detached start (§6.11)
-                    said += self.returns.fire_start(c, e, e, now, world)
-                else:
-                    said += self._fire(c, e, e, now, world)
+                if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind never fires on a raw turn end:
+                    continue                                            # only its rule, matched on its own target's
+                said += self._fire(c, e, e, now, world)                 # completed return (route_action), fires it
         return said
 
     def _rearmed(self, e: dict, now: float, world: dict) -> list[str]:
         """A commitment armed again (confirm, resume) after its author's turn had ended: its checks run now on that turn
-        end (§10), the arming its actions' cause, so each arming acts at most once."""
+        end (§10), the arming its actions' cause, so each arming acts at most once. U2's return start fires again only
+        when its own rule already matched its target's return (``ReturnLanes.rearmed``)."""
         try:
             c = commitments.get(self.store, e.get("subject"))
         except commitments.CommitmentError:
             return []
         if not c or c["state"] != "armed":
             return []
+        if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind: re-fired only once its rule matched (§6.11)
+            return self.returns.rearmed(c, e, now, world)
         ended = [x for x in self.store.events(kinds=["seat.ended"], since=c["made_at"])
                  if x.get("session") == c.get("after") and x.get("phase") != "waiting" and x["id"] < e["id"]]
         if not ended:
             return []
-        if c["rule"] in return_lanes.RETURN_COMMITMENT_RULES:   # U2's kind: its own detached start (§6.11)
-            return self.returns.fire_start(c, ended[-1], e, now, world)
         return self._fire(c, ended[-1], e, now, world)
 
     # @beacon[

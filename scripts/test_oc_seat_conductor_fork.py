@@ -243,7 +243,7 @@ def test_the_first_message_is_section_9_6_as_written_for_a_full_program():
     assert text == spec_text(FORK, returns=f"{RET}, {RET2}")
     assert text == oc_seat.conductor_fork_prompt(sid=FORK, base=CON, n=7, program=PROGRAM, returns=[RET, RET2],
                                                  note=None, quick=False, runtime="opencode")   # R12: one symbol
-    with pytest.raises(ValueError, match="claude or opencode"):
+    with pytest.raises(ValueError, match="claude, opencode or antigravity"):   # the released runtimes
         oc_seat.conductor_fork_prompt(sid=FORK, base=CON, n=7, program=PROGRAM, returns=[RET], note=None, quick=False,
                                       runtime="codex")
     noted = oc_seat.conductor_fork_prompt(sid=FORK, base=CON, n=7, program=PROGRAM, returns=[], note="a steer",
@@ -423,7 +423,7 @@ def test_every_other_refusal_says_nothing_started(conducting, monkeypatch):
         with pytest.raises(exc, match=match):
             oc_seat.start_conductor_fork(returns=[RET], note=None, **{"environ": conducting["env"], **kw})
         assert conducting["started"] == []
-    refused("runs only inside a Claude Code Conductor's own turn.*Nothing started", environ={})
+    refused("runs only inside a Claude Code or Antigravity Conductor's own turn.*Nothing started", environ={})
     refused("runs only inside", environ={"CC_CONTEXT_EXECUTION_ID": CON})
     conducting["host"].health = {"seat_fork": 1, "manager_fork": 1}             # a host from before Conductor forks
     with pytest.raises(oc_backend.SeatError, match="predates Conductor forks.*Nothing started") as old:

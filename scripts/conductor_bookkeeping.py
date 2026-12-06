@@ -5992,10 +5992,32 @@ def _utc(value, *, milliseconds=False):
 #   id=conductor-bookkeeping@seat_return_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read the existing native terminal classifier and exact input result or own idle marker for one stable seat completion episode; unavailable clocks and identities stay unavailable and no wait or model is started.,
+#   comment=Read the existing native terminal classifier and exact input result, Antigravity input receipt with its host generation and RPC cursor, or own idle marker for one stable seat completion episode; unavailable clocks and identities stay unavailable and no wait or model is started.,
 # ]
 def seat_return_evidence(target, *, program):
-    """Native evidence only; repeated stopped-seat reads retain the same generation and clock."""
+    """Native evidence only; repeated stopped-seat reads retain the same generation and clock. An Antigravity seat
+    is identified as the return router's snapshot holds it: the host record's newest input, generation and RPC
+    cursor, read through the one turn adapter, with that input's own receipt response clock."""
+    if target.startswith("agy-"):
+        import seat_turn
+        turn = seat_turn.turn_end(target)
+        record = (turn.evidence or {}).get("record") or {}
+        mid, generation, cursor = record.get("last_input_uuid"), record.get("generation"), record.get("last_rpc_cursor")
+        if turn.phase not in ("done", "attention") or not mid or generation is None or cursor is None:
+            return None
+        receipt = (turn.evidence or {}).get("receipt")
+        if not isinstance(receipt, dict) or receipt.get("message_uuid") != mid:
+            import oc_agy
+            receipt = oc_agy.call(oc_agy.connect(wait=False), "receipt", execution_id=target, message_uuid=mid)
+        if not isinstance(receipt, dict) or receipt.get("message_uuid") != mid or not receipt.get("responded"):
+            return None
+        clock = _utc(receipt.get("response_at"))
+        if not clock:
+            return None
+        return {"program": program, "return_id": _digest([program, target, mid, generation, cursor]),
+                "returned_at": clock, "kind": "seat", "target_session": target,
+                "completion_basis": "Antigravity input receipt response_at with its host generation and RPC cursor",
+                "completion_input_id": mid, "completion_generation": generation, "completion_cursor": cursor}
     if target.startswith("cc-"):
         import oc_claude
         status = oc_claude.status(target)

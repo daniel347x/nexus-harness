@@ -294,10 +294,15 @@ class _Off:
 
 class ClaudeAdapter:
     """Claude Code through the host: the Send gate (``oc_steer.claude_gate``), then ``oc_steer.claude_send`` (open or
-    resume) or ``oc_claude.steer`` (mid-turn), each with the Door's pre-chosen message UUID; the receipt by that UUID."""
+    resume) or ``oc_claude.steer`` (mid-turn), each with the Door's pre-chosen message UUID; the receipt by that UUID.
+    Nothing of the message reaching the host (``oc_claude.NotSent``: a resume still not ready at the end of its watch,
+    or a Send or steer never written) is refused: the Door's refusal path frees a first attempt's key for its caller's
+    retry, and keeps a retried intent pending under the same id. Never a pending reading for a message the host never
+    had: no caller would send it again."""
     backend = "claude"
     STEER_WATCH = 5.0   # seconds a send's acknowledgement is watched before it is reported pending (observation only;
     #                     S-0's point 8b: a keeper pass never waits oc_claude.deliver's 120 s; the receipt reads it later)
+    #                     Inside a keeper pass it also bounds a resume's readiness watch (oc_claude.pass_ready_budget).
 
     def mint(self) -> str:
         return str(uuid.uuid4())
@@ -332,6 +337,8 @@ class ClaudeAdapter:
                                                    budget=self.STEER_WATCH)
         except oc_backend.SeatBusy as busy:
             return Native("refused", f"busy ({busy.reason}): nothing was delivered")
+        except oc_claude.NotSent as error:   # nothing of it reached the host: no look needed, none could find it
+            return Native("refused", f"nothing was sent: {_one_line(error)}")
         except oc_backend.SeatError as error:
             if error.exit_code == oc_backend.EXIT_UNKNOWN:
                 raise   # the host may have it: the Door looks by the UUID

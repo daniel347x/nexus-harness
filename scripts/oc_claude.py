@@ -77,6 +77,30 @@ UNSENT_GRACE = READY_BUDGET + 300.0   # start's own observation budgets (ready +
 BACKGROUND_BUSY_KINDS = frozenset({"background_tasks", "wake_pending", "watches"})
 
 
+class NotSent(SeatError):
+    """Nothing of this message reached the host: a failure before its Send or steer (a resume, the readiness watch, a
+    model switch), or that Send or steer itself failed before any write (``lost`` False: never sent, or refused). Its
+    caller may send the message again, once (the Door refuses it, freeing its key; ``oc_steer`` says NOT SENT). A call
+    that may have written is never this: it stays unknown and is reconciled by its message UUID, never resent."""
+
+
+def not_sent(error: SeatError, tail: str = "") -> NotSent:
+    """``error`` (a SeatError met before anything of the message was written) as NotSent, its words and codes kept."""
+    if isinstance(error, NotSent) and not tail:
+        return error
+    return NotSent(f"{error}{tail}", error.exit_code, code=error.code, error=error.error, backend=error.backend)
+
+
+def pass_ready_budget(watch: float | None = None) -> float:
+    """The readiness watch's budget on a send path: ``READY_BUDGET``, as ever, outside a keeper pass; inside one, the
+    caller's own watch (the Door's ``ClaudeAdapter.STEER_WATCH``, which the keeper's relay passes as --deliver-wait),
+    never more than ``READY_BUDGET``; ``wait_ready`` then keeps it within what remains on the pass's Claude host leg."""
+    from workflowy_invocation import current_pass_deadline
+    if watch is None or current_pass_deadline() is None:
+        return READY_BUDGET
+    return min(float(watch), READY_BUDGET)
+
+
 # ------------------------------------------------------------------------------------ reading a record
 
 def describe(record: dict) -> str:
@@ -480,7 +504,7 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
 #   id=oc-claude@wait_ready,
 #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Observes launch/settings and Workflowy readiness with fast host attempts inside the existing ready budget; a host gap stays pending. Preserves fixed background forks with no startup turn and legacy result/idle proofs; never kills or resends.,
+#   comment=Observes launch/settings and Workflowy readiness with fast host attempts inside the existing ready budget; a host gap stays pending. Preserves fixed background forks with no startup turn and legacy result/idle proofs; never kills or resends. Inside a keeper pass the watch is the pass's own: its budget is at most what remains on the pass's Claude host leg, its waiting is charged to that leg, and one that runs out is counted there (host_cut) rather than tripping it, so the caller's step goes again next pass (a spent total still trips the leg, as ever).,
 # ]
 def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, out: Callable = print,
                poll: float = 0.5, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -489,7 +513,25 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
 
     Only fork_start also requires native input readiness. A fixed background fork has no
     startup turn; a legacy notice needs its result followed by an idle PUSH.
+
+    Inside a keeper pass (``workflowy_invocation.pass_deadline``) the budget is at most what remains on the pass's
+    Claude host leg (callers on the keeper's send path pass ``pass_ready_budget``: the Door's few seconds), the
+    watch's time is charged to that leg, and a watch that runs out is counted on it (``host_cut``) rather than tripping
+    it: the host answered, the session is not ready yet, nothing was sent, and the caller's step goes again next pass.
+    A watch that spends the leg's whole total still trips it, as any spent total does.
     """
+    from workflowy_invocation import current_pass_deadline
+    deadline = current_pass_deadline()
+    if deadline is None:
+        return _watch_ready(host, eid, budget, out=out, poll=poll, sleep=sleep, clock=clock, fork_start=fork_start)
+    with deadline.host_timed():
+        return _watch_ready(host, eid, min(budget, deadline.host_remaining()), out=out, poll=poll, sleep=sleep,
+                            clock=clock, fork_start=fork_start, deadline=deadline)
+
+
+def _watch_ready(host: HostConnection, eid: str, budget: float, *, out: Callable, poll: float, sleep: Callable,
+                 clock: Callable, fork_start: bool, deadline=None) -> dict:
+    """wait_ready's watch; ``deadline``: the keeper pass's, whose host leg is told of a watch that runs out."""
     t0 = clock()
     shown = 0
     while True:
@@ -500,6 +542,8 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
                 raise
             waited = clock() - t0
             if waited >= budget:
+                if deadline is not None:
+                    deadline.host_cut()
                 # This is an observation failure, not a failed fork input. In particular
                 # its live-count slot must not be released merely because the host is away.
                 raise SeatError(f"❓ {eid}: Claude host UNKNOWN after {budget:.0f}s of readiness observation; "
@@ -527,6 +571,8 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
                             f"sent. Inspect `{HINT} info {eid}`.", EXIT_ATTENTION)
         waited = clock() - t0
         if waited >= budget:
+            if deadline is not None:
+                deadline.host_cut()
             if fork_start:
                 raise SeatError(f"❌ {eid}: its fork startup is not ready for input after {budget:.0f}s of observation "
                                 f"(host state {state}, native state {record.get('native_session_state') or 'unknown'}, "
@@ -541,7 +587,8 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
                    ) if record.get('workflowy_readiness_required') and not record.get('workflowy_ready') else 'ready'
             out(f"   … {eid} still {state} · Workflowy {mcp} after {waited:.0f}s "
                 "(no deadline is applied to the session itself)")
-        sleep(poll)
+        # inside a pass, never past the watch's end: its last look then still fits the leg's total
+        sleep(poll if deadline is None else min(poll, max(0.0, budget - waited)))
 
 
 def _fork_input_ready(record: dict) -> bool:
@@ -570,16 +617,20 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for Workflowy tools and a pre-send host gap, then sends one exact UUID minted here or pinned by the caller, with its send stamp and idle admission when supported. A lost reply queries only that receipt. The ack watch retains acceptance through UNKNOWN laps without resending; an uncertain or withheld receipt (never written: item 108) stops it with exit 4 and the next step.,
+#   comment=Waits for Workflowy tools and a pre-send host gap, then sends one exact UUID minted here or pinned by the caller, with its send stamp and idle admission when supported. Inside a keeper pass that readiness watch is the caller's (pass_ready_budget: the Door's few seconds), never READY_BUDGET's hour. A failure before the Send, or a Send that failed before any write, is NotSent (nothing of it reached the host). A lost reply queries only that receipt. The ack watch retains acceptance through UNKNOWN laps without resending; an uncertain or withheld receipt (never written: item 108) stops it with exit 4 and the next step.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
              clock: Callable = time.monotonic, stamp: dict | None = None, only_if_idle: bool = False,
              message_uuid: str | None = None) -> dict:
     # The host repeats the mandatory readiness wait at its own send boundary (pane callers too).
-    # Observe first here so callers retain the existing ready budget rather than an opaque IPC wait.
+    # Observe first here so callers retain the existing ready budget rather than an opaque IPC wait (inside a keeper
+    # pass, the caller's own watch: pass_ready_budget).
     if (getattr(host, 'health', None) or {}).get('workflowy_readiness'):
-        wait_ready(host, eid, out=out, poll=poll, sleep=sleep, clock=clock)
+        try:
+            wait_ready(host, eid, budget=pass_ready_budget(budget), out=out, poll=poll, sleep=sleep, clock=clock)
+        except SeatError as e:
+            raise not_sent(e) from None   # before the Send: nothing of this message reached the host
     mid = message_uuid or str(uuid.uuid4())
     idle_only = {"only_if_idle": True} if only_if_idle and host_sends_only_if_idle(host) else {}
     try:
@@ -588,9 +639,8 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
     except SeatError as e:
         if isinstance(e, SeatBusy):
             raise SeatBusy(f"{e}\n   ({eid}: nothing was delivered)", e.reason, error=e.error) from None
-        if not e.lost:
-            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code,
-                            code=e.code, error=e.error) from None
+        if not e.lost:   # never written (not sent, or refused before any write): NotSent, so it may go again, once
+            raise not_sent(e, f"\n   ({eid}: nothing was delivered)") from None
         try:
             receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
         except SeatError:
@@ -899,23 +949,23 @@ def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *,
 #   id=oc-claude@steer,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One steer UUID, minted here or pinned by the caller, after a connect-only host wait. Queued and delivered stay receipt facts with the caller's stamp when supported. A lost reply queries the same receipt and UNKNOWN ack laps keep acceptance; uncertain, cancelled or withheld (never written: item 108) stop it with exit 4; never resends.,
+#   comment=One steer UUID, minted here or pinned by the caller, after a connect-only host wait. Queued and delivered stay receipt facts with the caller's stamp when supported. A steer that failed before any write is NotSent (nothing of it reached the host). A lost reply queries the same receipt and UNKNOWN ack laps keep acceptance; uncertain, cancelled or withheld (never written: item 108) stop it with exit 4; never resends.,
 # ]
 def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
           out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
           clock: Callable = time.monotonic, stamp: dict | None = None, message_uuid: str | None = None) -> dict:
     """→ the receipt as last observed: `delivered` true once Claude echoed it, else still queued after `budget`
-    seconds of watching (it lands when the command in flight finishes). Raises SeatError when the host refused it,
-    or when it became uncertain (the host cannot confirm delivery), was cancelled (an interrupt dropped it) or was
-    withheld (never written after a host restart: nothing reached Claude) before delivery."""
+    seconds of watching (it lands when the command in flight finishes). Raises NotSent when it failed before any write
+    (never sent, or refused by the host), SeatError when it became uncertain (the host cannot confirm delivery), was
+    cancelled (an interrupt dropped it) or was withheld (never written after a host restart: nothing reached Claude)
+    before delivery."""
     mid = message_uuid or str(uuid.uuid4())
     try:
         receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
                             wait=True, **stamp_params(host, stamp))
     except SeatError as e:
-        if not e.lost:
-            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code,
-                            code=e.code, error=e.error) from None
+        if not e.lost:   # never written: NotSent, so it may go again, once
+            raise not_sent(e, f"\n   ({eid}: nothing was delivered)") from None
         try:
             receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
         except SeatError:
