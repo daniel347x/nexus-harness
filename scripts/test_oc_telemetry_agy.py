@@ -1,17 +1,24 @@
-"""oc_telemetry reads Neon (Antigravity) sessions from the host's own records: a small synthetic host database with the
-store's two Antigravity tables, one execution and its native hooks, read the way the Claude and OpenCode sessions are
-(Inventory, agy_steps, phase_run, phase_report) and fed to the wall-clock optimizer's digest."""
+"""oc_telemetry reads Neon (Antigravity) sessions the way it reads Claude and OpenCode ones: which sessions belong to a
+program or socket is Program Core's member list (oc_meta.members / on_sockets), each listed session's launch facts are
+its stored card through Program Core's own Antigravity reader (Meta.feeds['antigravity'], MemoryAntigravity behind
+HostAntigravity here), and its step timeline is the host database's native hook records (a small synthetic database
+with the store's two Antigravity tables), read by agy_steps and measured by phase_run, phase_report and the wall-clock
+optimizer's digest."""
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 import oc_optimizer as O
 import oc_telemetry as T
+from engine.meta.feeds import HostAntigravity, MemoryAntigravity
 
 HOST = "6c50ccaa-ed05-4d9c-a81c-c4bb22493693"
 SID = "agy-" + HOST
 HELPER_HOST = "5e27f3bb-fd96-41c6-9f30-a5b7db27927f"
+HELPER = "agy-" + HELPER_HOST
+ORPHAN_HOST = "0d9e8f7a-1b2c-4d3e-8f4a-5b6c7d8e9f01"   # names [ap:PROGAA] in the host database; Program Core: not listed
 T0 = 1_796_469_285.0          # 2026-12-05 11:14:45 UTC, seconds (the host's clock unit)
 SOCKET_HEAD = ("[name: not editable] [ap:SOCKAA] ⚖️ DISPATCHED · RESULT · Build the core · Leg 4 · quick-neon-xhigh "
                "#prog-result\n\nsession_role: IMPLEMENTER")
@@ -26,6 +33,17 @@ def execution(host, *, parent=None, row="IMPL.primary", title=None, kind="seat")
             "parent": parent, "labels": labels, "backend": "antigravity", "host_uuid": host, "execution_id": "agy-" + host,
             "native_session_id": "7ab29230-d1b4-43d0-b016-2fd0cc434618", "role": "worker", "generation": 1,
             "cwd": f"/home/x/antigravity/{host}/workspace", "first_launched_at": T0, "system_prompt": "x" * 2000}
+
+
+def card(host, **kw):
+    """The stored card the host builds from that execution (Runtime.card's launch keys), as Program Core reads it."""
+    e = execution(host, **kw)
+    return {**{k: e[k] for k in ("role", "agent", "model", "program", "socket", "parent", "labels", "host_uuid")},
+            "created": e["first_launched_at"], "recency": T0 + 211, "effort": "xhigh"}
+
+
+HELPER_CARD = dict(parent=SID, row="HELPER.Implementer", kind="helper",
+                   title="[ap:PROGAA]-006 ▸ ⚡ quick helper · [ap:HELPAA] · helper")
 
 
 def tool(name, args, call_id):
@@ -63,21 +81,17 @@ HOOKS = [
 ]
 
 
-@pytest.fixture
-def host_db(tmp_path):
+def write_host_db(path, executions=()):
     """A host database with only the store's Antigravity tables (claude_headless.store's schema), as a host that ran
-    only Neon workers would have; read-only from here on."""
-    path = tmp_path / "host.sqlite3"
+    only Neon workers would have: these execution records, and HOOKS on HOST; read-only from here on."""
     con = sqlite3.connect(path)
     con.executescript("""
         CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
           body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
         CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);""")
-    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(execution(HOST))))
-    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)",
-                (HELPER_HOST, json.dumps(execution(HELPER_HOST, parent=SID, row="HELPER.Implementer", kind="helper",
-                                                   title="[ap:PROGAA]-006 ▸ ⚡ quick helper · [ap:HELPAA] · helper"))))
+    for record in executions:
+        con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (record["host_uuid"], json.dumps(record)))
     for n, (at, event, payload) in enumerate(HOOKS):
         callback = f"cb{n:03d}"
         body = {"callback_id": callback, "generation": 1, "event": event, "emitted_at": T0 + at + 0.25,
@@ -93,28 +107,99 @@ def host_db(tmp_path):
 
 
 @pytest.fixture
-def inv(host_db, tmp_path, monkeypatch):
-    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+def host_db(tmp_path):
+    """The host's database as it is: the listed executions, and one more naming [ap:PROGAA] and [ap:SOCKAA] that
+    Program Core does not list (the telemetry must not find it by its labels)."""
+    return write_host_db(tmp_path / "host.sqlite3", (execution(HOST), execution(HELPER_HOST, **HELPER_CARD),
+                                                     execution(ORPHAN_HOST)))
+
+
+@pytest.fixture
+def program_core(monkeypatch):
+    """Program Core as the telemetry asks it: its member list (oc_meta.members / on_sockets: the session and its
+    helper, the helper by its parent link) and its own Antigravity reader holding each one's stored card."""
     import oc_meta
-    monkeypatch.setattr(oc_meta, "members", lambda handles, meta=None: (set(), []))   # Meta lists no agy- session yet
-    monkeypatch.setattr(oc_meta, "on_sockets", lambda handles, meta=None: (set(), []))
-    return T.Inventory(tmp_path / "no-opencode.db", host_db)
+    host = MemoryAntigravity()
+    host.put(SID, **card(HOST))
+    host.put(HELPER, **card(HELPER_HOST, **HELPER_CARD))
+    listed = {"[ap:PROGAA]": {SID, HELPER}, "[ap:SOCKAA]": {SID, HELPER}}
+
+    def ask(handles, meta=None):
+        return set().union(*(listed.get(h, set()) for h in handles)), []
+    monkeypatch.setattr(oc_meta, "members", ask)
+    monkeypatch.setattr(oc_meta, "on_sockets", ask)
+    return SimpleNamespace(feeds={"antigravity": HostAntigravity(host)}, host=host, listed=listed)
+
+
+@pytest.fixture
+def inv(host_db, program_core, tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    inventory = T.Inventory(tmp_path / "no-opencode.db", host_db)
+    inventory.meta = program_core
+    return inventory
 
 
 def ms(seconds):
     return int((T0 + seconds) * 1000)
 
 
-def test_the_inventory_knows_neon_sessions_from_the_hosts_own_records(inv):
+def test_the_inventory_reads_neon_sessions_through_program_core(inv, program_core):
     s = inv.get(SID)
-    assert (s["backend"], s["row"], s["program"], s["socket"], s["parent"]) == (
-        "antigravity", "IMPL.primary", "[ap:PROGAA]", "[ap:SOCKAA]", None)
-    assert s["created"] == ms(0) and s["updated"] == ms(211)
-    assert [x["sid"] for x in inv.program("[ap:PROGAA]")] == sorted([SID, "agy-" + HELPER_HOST])
-    assert [x["sid"] for x in inv.by_socket({"[ap:SOCKAA]"})] == sorted([SID, "agy-" + HELPER_HOST])
-    assert inv.resolve("agy-6c50ccaa")["sid"] == SID
-    assert {r["sid"]: r.get("parent") for r in T.phase_program_targets(inv, "[ap:PROGAA]")} == {
-        SID: None, "agy-" + HELPER_HOST: SID}
+    assert (s["backend"], s["row"], s["program"], s["socket"], s["parent"], s["title"]) == (
+        "antigravity", "IMPL.primary", "[ap:PROGAA]", "[ap:SOCKAA]", None, execution(HOST)["labels"]["title"])
+    assert s["created"] == ms(0) and s["updated"] == ms(211)            # the card's own recency
+    # the orphan execution names the program and the socket in the host database, but Program Core does not list it
+    assert [x["sid"] for x in inv.program("[ap:PROGAA]")] == sorted([SID, HELPER])
+    assert [x["sid"] for x in inv.by_socket({"[ap:SOCKAA]"})] == sorted([SID, HELPER])
+    assert {r["sid"]: r.get("parent") for r in T.phase_program_targets(inv, "[ap:PROGAA]")} == {SID: None, HELPER: SID}
+    assert inv.unread == set() and inv.get("agy-" + ORPHAN_HOST) is None
+    assert set(program_core.host.calls) == {"select"}                  # stored cards only: no changes page, no inputs
+
+
+def test_launch_facts_are_program_cores_never_the_host_databases(tmp_path, program_core, monkeypatch):
+    """A host database holding only the hook timeline: the launch facts still come whole, from Program Core."""
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    inventory = T.Inventory(tmp_path / "no-opencode.db", write_host_db(tmp_path / "hooks-only.sqlite3"))
+    inventory.meta = program_core
+    s = inventory.get(SID)
+    assert (s["row"], s["kind"], s["host_role"], s["agent"], s["model"], s["leg"]) == (
+        "IMPL.primary", "seat", "worker", "quick-neon-xhigh", "gemini-4-neon", 1)
+    helper = inventory.get(HELPER)
+    assert (helper["parent"], helper["row"], helper["kind"]) == (SID, "HELPER.Implementer", "helper")
+    assert T.agy_steps(s, use_cache=False)[1] is None                  # its hooks: the host database's own records
+
+
+def test_an_unreadable_card_leaves_the_session_out_and_says_unread(inv, program_core):
+    program_core.host.down = True                                       # the host does not answer
+    assert inv.program("[ap:PROGAA]") == [] and inv.unread == {"[ap:PROGAA]"}
+    assert inv.by_socket({"[ap:SOCKAA]"}) == [] and inv.unread == {"[ap:PROGAA]", "[ap:SOCKAA]"}
+    bare = inv.get(SID)                                                 # asked by its exact id: its hooks still read
+    assert (bare["sid"], bare["backend"], bare["row"], bare["program"], bare["parent"]) == (
+        SID, "antigravity", None, None, None)
+    assert T.agy_steps(bare, use_cache=False)[1] is None
+
+
+def test_a_host_that_predates_the_feed_is_unread_too(inv, program_core):
+    del program_core.host.health["antigravity_feed"]
+    assert inv.program("[ap:PROGAA]") == [] and inv.unread == {"[ap:PROGAA]"}
+
+
+def test_a_neon_prefix_resolves_through_the_hosts_resolver(inv, monkeypatch):
+    import oc_agy
+    import oc_backend
+    asked = []
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: "host")
+
+    def resolve_id(handle, host):
+        asked.append((handle, host))
+        if handle == "agy-0d9e8f7a":
+            raise oc_agy.SeatError("❌ no Antigravity host session matches 'agy-0d9e8f7a'")
+        return SID
+    monkeypatch.setattr(oc_agy, "resolve_id", resolve_id)
+    assert inv.resolve("agy-6c50ccaa")["row"] == "IMPL.primary" and asked == [("agy-6c50ccaa", "host")]
+    assert inv.resolve(SID)["sid"] == SID and len(asked) == 1          # an exact id asks no resolver
+    with pytest.raises(SystemExit, match="no Antigravity host session"):
+        inv.resolve("agy-0d9e8f7a")
 
 
 def test_hooks_become_steps_with_the_calls_the_rules_read(inv):

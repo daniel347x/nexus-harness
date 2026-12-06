@@ -1029,13 +1029,16 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
 
 # ---------------------------------------------------------------------------------------------- loading: Antigravity
 #
-# A Neon (Antigravity) worker runs inside the same host as the Claude seats, which keeps its records in their own
-# tables of the host database (claude_headless.store: agy_records, agy_events). Read here read-only, never through the
-# host's code: the execution record (program, socket, parent, launch labels with the stamp row and title) and every
-# native hook the agent loop fired (SessionStart, PreInvocation/PostInvocation around each model invocation,
-# PreToolUse/PostToolUse around each tool with its name, arguments and result), each timed by the host's own
-# `native hook` event. One invocation becomes one OpenCode-shaped step: its tools run from PreToolUse to PostToolUse;
-# the model's own time inside the invocation (its wait, thinking and writing) has no separate clock and stays `other`.
+# A Neon (Antigravity) worker runs inside the same host as the Claude seats. Which Neon sessions belong to a program or
+# a socket is Program Core's answer, as for the other two backends (oc_meta.members / on_sockets), and a listed
+# session's launch facts (program, socket, parent, launch labels with the stamp row and title) are its stored card
+# through Program Core's own Antigravity reader (Inventory._agy_card). Only its step timeline is read here from the host
+# database's own records (claude_headless.store: agy_records, agy_events), read-only, never through the host's code:
+# Program Core keeps no hook records. That timeline is every native hook the agent loop fired (SessionStart,
+# PreInvocation/PostInvocation around each model invocation, PreToolUse/PostToolUse around each tool with its name,
+# arguments and result), each timed by the host's own `native hook` event. One invocation becomes one OpenCode-shaped
+# step: its tools run from PreToolUse to PostToolUse; the model's own time inside the invocation (its wait, thinking and
+# writing) has no separate clock and stays `other`.
 
 AGY_PREFIX = "agy-"
 AGY_STEPS_VERSION = 2                        # bump when agy_hook_steps reads the hooks differently (cache identity)
@@ -1049,32 +1052,6 @@ AGY_PHASE_FLAGS = {
 AGY_PHASE_NOTE = ("Antigravity: a step is one native model invocation, bounded by the host's PreInvocation/PostInvocation "
                   "hook clocks; tools run PreToolUse→PostToolUse. The model's own time (wait, thinking, writing) has no "
                   "separate clock and stays in other.")
-AGY_EXECUTION_FIELDS = ("execution_id", "agent", "model", "program", "socket", "parent", "labels", "role",
-                        "first_launched_at", "cwd", "native_session_id")
-
-
-def agy_executions(host_db: Path) -> dict[str, dict]:
-    """{agy-… id: its execution's launch facts} from the host database, read-only: what an Inventory row needs, never
-    the system prompt or native state. An absent database or table (no Neon worker ever ran) is {}."""
-    if not host_db.exists():
-        return {}
-    paths = ", ".join(f"'$.{key}'" for key in AGY_EXECUTION_FIELDS)
-    out = {}
-    try:
-        with closing(sqlite3.connect(f"file:{host_db}?mode=ro", uri=True, timeout=3)) as con:
-            last = dict(con.execute("select host_uuid, max(time) from agy_events group by host_uuid").fetchall())
-            for host, encoded in con.execute(f"select host_uuid, json_extract(body, {paths}) from agy_records "
-                                             "where kind='execution' and record_key=''"):
-                record = dict(zip(AGY_EXECUTION_FIELDS, json.loads(encoded)))
-                labels = record.get("labels")
-                record["labels"] = json.loads(labels) if isinstance(labels, str) else labels if isinstance(labels, dict) else {}
-                record["host_uuid"], record["last_activity_at"] = host, last.get(host)
-                sid = record.get("execution_id") or AGY_PREFIX + host
-                if str(sid).startswith(AGY_PREFIX):
-                    out[sid] = record
-    except (sqlite3.Error, ValueError, TypeError):
-        return {}
-    return out
 
 
 def agy_call(tool_call: dict) -> tuple[str, dict]:
@@ -1463,13 +1440,13 @@ def open_ro(path: Path) -> sqlite3.Connection | None:
 
 
 class Inventory:
-    """Every session the local records know, all three backends (OpenCode, Claude and Antigravity on the same host),
-    from metadata only (no history read)."""
+    """Every session of all three backends, from metadata only (no history read): OpenCode's and Claude's from the local
+    records (OpenCode's database, the host's Claude records), Neon (Antigravity) ones from Program Core."""
 
     def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
         self.con = open_ro(oc_db)
         self.host_db = host_db
-        self.meta = None              # the Meta program() and by_socket() ask (None: oc_meta opens the live one)
+        self.meta = None              # the Meta program(), by_socket() and the Neon cards ask (None: the live one)
         self.unread: set[str] = set()   # programs or sockets Meta could not answer whole: their sessions a lower bound
         self.host = {}
         if host_db.exists():
@@ -1477,7 +1454,7 @@ class Inventory:
                 self.host = {r["execution_id"]: r for r in read_host(host_db).values() if r.get("execution_id")}
             except (OSError, sqlite3.Error, ValueError):
                 self.host = {}
-        self.agy = agy_executions(host_db)   # agy- id → its execution's launch facts (the host's own records)
+        self._agy_reader = None       # Program Core's own Antigravity reader (Meta.feeds['antigravity']), on first use
 
     def _oc_columns(self) -> set[str]:
         if self.con is None:
@@ -1526,60 +1503,95 @@ class Inventory:
                 "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
                 "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
 
-    def _agy(self, r: dict) -> dict:
-        """An Antigravity execution as an Inventory row: its launch labels carry the title, kind and stamp row."""
-        labels = r.get("labels") or {}
-        return {"sid": r["execution_id"], "backend": "antigravity", "title": labels.get("title") or "",
-                "agent": r.get("agent") or "", "model": r.get("model") or "", "program": r.get("program"),
-                "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
-                "seat_role": labels.get("seat_role"), "line": _meta_vocab.line_of(r), "leg": _stamp_leg(r),
-                "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
-                "forked_from": fork_origin(r),
-                "created": int((r.get("first_launched_at") or 0) * 1000),
-                "updated": int((r.get("last_activity_at") or 0) * 1000), "cwd": r.get("cwd") or "",
-                "record": r, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
+    def _agy(self, card: dict) -> dict:
+        """A Neon (Antigravity) session as an Inventory row, from its stored card (Program Core's reader, _agy_card):
+        its launch labels carry the title, kind and stamp row; a card names no working directory."""
+        labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+        return {"sid": card.get("execution_id") or card.get("id"), "backend": "antigravity",
+                "title": labels.get("title") or "", "agent": card.get("agent") or "", "model": card.get("model") or "",
+                "program": card.get("program"), "socket": card.get("socket"),
+                "kind": labels.get("kind") or card.get("role"),
+                "seat_role": labels.get("seat_role"), "line": _meta_vocab.line_of(card), "leg": _stamp_leg(card),
+                "host_role": card.get("role"), "parent": card.get("parent") or labels.get("parent_seat"),
+                "forked_from": fork_origin(card),
+                "created": int((card.get("created") or 0) * 1000),
+                "updated": int((card.get("recency") or 0) * 1000), "cwd": "",
+                "record": card, "host_db": str(self.host_db), "row": labels.get("row") if labels.get("stamp_v") else None}
 
-    def _agy_where(self, field: str, wanted: set[str]) -> set[str]:
-        """The agy- executions whose own launch record names one of these programs or sockets (handles compared by
-        norm_handle). Meta's membership does not list Antigravity executions yet; their host records do."""
-        keys = {norm_handle(w) for w in wanted if w}
-        return {sid for sid, r in getattr(self, "agy", {}).items() if r.get(field) and norm_handle(r[field]) in keys}
+    def _agy_bare(self, sid: str) -> dict:
+        """A Neon session known by its exact id alone (its card unread now): where its hooks are, every label unknown."""
+        return {"sid": sid, "backend": "antigravity", "title": "", "agent": "", "model": "", "program": None,
+                "socket": None, "kind": None, "seat_role": None, "line": None, "leg": None, "host_role": None,
+                "parent": None, "forked_from": None, "created": 0, "updated": 0, "cwd": "", "record": {},
+                "host_db": str(self.host_db), "row": None}
+
+    # @beacon[
+    #   id=oc-telemetry@Inventory._agy_card,
+    #   slice_labels=opc-basic,opc-engine,
+    #   kind=ast,
+    #   comment=A Neon (Antigravity) session's launch facts by its exact id, through Program Core's own Antigravity reader (Meta.feeds['antigravity'].session: the same stored card Meta indexes, stored facts only over host IPC, opened once per Inventory from its meta, else the live Meta), never the telemetry's own read of the host's execution records. → the card, or None when the host holds no such execution; raises when it cannot be read now (host down, or a host predating the feed): a listing then says unread, get answers the bare id.,
+    # ]
+    def _agy_card(self, sid: str) -> dict | None:
+        if self._agy_reader is None:
+            import oc_meta
+            self._agy_reader = (self.meta or oc_meta.open_meta()).feeds["antigravity"]
+        return self._agy_reader.session(sid)
+
+    def _agy_rows(self, ids) -> tuple[list[dict], bool]:
+        """(rows, whole) for these listed agy- ids, each from its stored card. The first card that cannot be read stops
+        the batch (the reader is down for all of them): not whole, a lower bound. One the host no longer holds is
+        absent, as its hooks are."""
+        rows = []
+        for sid in ids:
+            try:
+                card = self._agy_card(sid)
+            except Exception:  # noqa: BLE001 — Program Core's reader cannot answer now: unread, never none
+                return rows, False
+            if card is not None:
+                rows.append(self._agy(card))
+        return rows, True
 
     # @beacon[
     #   id=oc-telemetry@Inventory.program,
     #   slice_labels=opc-basic,opc-engine,
     #   kind=ast,
-    #   comment=Every session of a program, all three backends, any age (spec VXED27 §5 M6): which sessions are a program's is Meta's answer (oc_meta.members: program(p).members, its index else its fresh read, on a worker thread), plus the Antigravity (Neon) executions whose own host record names the program (Meta does not list them yet), each read here by id from the local records (OpenCode's database, a hundred ids a read; the host's records); a program Meta could not answer whole is added to unread (a lower bound, said by pane_program and the CLI), never read as none.,
+    #   comment=Every session of a program, all three backends, any age (spec VXED27 §5 M6): which sessions are a program's is Program Core's answer alone (oc_meta.members: program(p).members, its index else its fresh read, on a worker thread; Neon sessions included, a helper by its parent link), each read here by id (OpenCode's database, a hundred ids a read; the host's Claude records; a Neon session's stored card through Program Core's Antigravity reader, _agy_card); a program Meta could not answer whole, or whose Neon cards could not be read, is added to unread (a lower bound, said by pane_program and the CLI), never read as none.,
     # ]
     def program(self, prog: str) -> list[dict]:
         import oc_meta
         found, unread = oc_meta.members([prog], meta=self.meta)
-        if unread:
+        rows, whole = self._by_ids(found)
+        if unread or not whole:
             self.unread.add(prog)
-        return self._by_ids(set(found) | self._agy_where("program", {prog}))
+        return rows
 
-    def _by_ids(self, found) -> list[dict]:
-        """The sessions Meta named, each read here by id from the local records (OpenCode's database, a hundred ids a
-        read; the host's records, Claude's and Antigravity's), oldest first."""
+    def _by_ids(self, found) -> tuple[list[dict], bool]:
+        """(the sessions Program Core named, each read here by id, oldest first: OpenCode's from its database, a hundred
+        ids a read; Claude's from the host's records; Neon's from its stored card, _agy_rows; whole: every card read)."""
         ids = sorted(s for s in found if not str(s).startswith(("cc-", AGY_PREFIX)))
         out = []
         for start in range(0, len(ids), 100):
             part = ids[start:start + 100]
             out += self._oc(f"where id in ({','.join('?' * len(part))})", part)
         out += [self._cc(self.host[sid]) for sid in sorted(found) if sid in self.host]
-        agy = getattr(self, "agy", {})
-        out += [self._agy(agy[sid]) for sid in sorted(found) if sid in agy]
-        return sorted(out, key=lambda s: (s["created"], s["sid"]))
+        agy, whole = self._agy_rows(sorted(s for s in found if str(s).startswith(AGY_PREFIX)))
+        return sorted(out + agy, key=lambda s: (s["created"], s["sid"])), whole
 
     def resolve(self, handle: str) -> dict:
         h = handle.strip().strip("`'\"")
-        if h.startswith(AGY_PREFIX):
-            body = h[len(AGY_PREFIX):].lower().replace("-", "")
-            hits = [r for sid, r in self.agy.items() if sid[len(AGY_PREFIX):].replace("-", "").startswith(body)]
-            if len(body) < 8 or len(hits) != 1:
-                raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} Antigravity session(s) on the host "
-                                 "match (an agy- id needs at least 8 hex characters; copy it from the tool output)")
-            return self._agy(hits[0])
+        if h.startswith(AGY_PREFIX):   # an exact id as given; a prefix by the host's own resolver (exact or unique)
+            import oc_agy
+            try:
+                sid = oc_agy.exact_id(h)
+                if sid is None:
+                    import oc_backend
+                    sid = oc_agy.resolve_id(h, oc_backend.connect(require_seats=False, wait=False))
+            except Exception as error:  # noqa: BLE001 — refused (too short, none, ambiguous) or the host unreachable
+                raise SystemExit(f"❌ {handle!r}: {str(error).removeprefix('❌').strip()}") from None
+            s = self.get(sid)
+            if s is None:
+                raise SystemExit(f"❌ {handle!r}: the host holds no Antigravity session {sid}")
+            return s
         if h.startswith("cc-") or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", h):
             body = (h[3:] if h.startswith("cc-") else h).lower().replace("-", "")
             if len(body) < 8:
@@ -1595,11 +1607,17 @@ class Inventory:
         return hits[0]
 
     def get(self, sid: str) -> dict | None:
-        """One session by its exact id (ses_…, cc-… or agy-…), or None; never a prefix match."""
+        """One session by its exact id (ses_…, cc-… or agy-…), or None; never a prefix match. A Neon session comes from
+        its stored card (_agy_card); one whose card cannot be read now is answered by its id alone (_agy_bare: its
+        hooks still read, every label unknown)."""
         if sid.startswith("cc-"):
             return self._cc(self.host[sid]) if sid in self.host else None
         if sid.startswith(AGY_PREFIX):
-            return self._agy(self.agy[sid]) if sid in self.agy else None
+            try:
+                card = self._agy_card(sid)
+            except Exception:  # noqa: BLE001 — Program Core's reader cannot answer now: the id alone, never a guess
+                return self._agy_bare(sid)
+            return self._agy(card) if card is not None else None
         hits = self._oc("where id = ?", [sid])
         return hits[0] if hits else None
 
@@ -1607,13 +1625,16 @@ class Inventory:
     #   id=oc-telemetry@Inventory.by_socket,
     #   slice_labels=opc-basic,opc-engine,
     #   kind=ast,
-    #   comment=Every session ever on these sockets, all three backends (spec VXED27 §5 "sessions on a socket"): which sessions were on a socket is Meta's answer (oc_meta.on_sockets: socket(s).sessions, oc_seat.socket_rows' rule behind it, on a worker thread), plus the Antigravity executions whose own host record names the socket, each read here by id from the local records; a socket Meta could not answer whole is added to unread (a lower bound). sid_run reads a session's job family through it.,
+    #   comment=Every session ever on these sockets, all three backends (spec VXED27 §5 "sessions on a socket"): which sessions were on a socket is Program Core's answer alone (oc_meta.on_sockets: socket(s).sessions, oc_seat.socket_rows' rule behind it, on a worker thread; Neon sessions included), each read here by id (a Neon one from its stored card through Program Core's Antigravity reader); a socket Meta could not answer whole is added to unread, and every asked socket when a Neon card could not be read (a lower bound). sid_run reads a session's job family through it.,
     # ]
     def by_socket(self, sockets: set[str]) -> list[dict]:
         import oc_meta
         found, unread = oc_meta.on_sockets(sorted(sockets), meta=self.meta)
         self.unread.update(h for part in unread for h in part)
-        return self._by_ids(set(found) | self._agy_where("socket", set(sockets)))
+        rows, whole = self._by_ids(found)
+        if not whole:
+            self.unread.update(s for s in sockets if s)
+        return rows
 
 
 def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:
@@ -3910,11 +3931,11 @@ def phase_sum(rows: list[dict]) -> dict:
 
 
 def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
-    """Labelled sessions plus descendants on any backend: helper suites count on the helper, not its parent."""
+    """Program Core's members (Neon helpers among them by their parent link) plus the OpenCode and Claude descendants
+    the local records link to them: helper suites count on the helper, not its parent."""
     members = {s["sid"]: s for s in inv.program(prog)}
     children = {}
-    for s in inv._oc("", []) + [inv._cc(r) for r in getattr(inv, "host", {}).values()] \
-            + [inv._agy(r) for r in getattr(inv, "agy", {}).values()]:
+    for s in inv._oc("", []) + [inv._cc(r) for r in getattr(inv, "host", {}).values()]:
         if s.get("parent"):
             children.setdefault(s["parent"], []).append(s)
     pending = list(members)
