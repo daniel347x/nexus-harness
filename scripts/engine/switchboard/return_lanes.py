@@ -22,9 +22,9 @@ What a caller learns:
   the row — never a failed wake and never a death; a Conductor proven not live (or a sealed program) holds its notice
   as a held digest line for the successor, the Manager alert remaining ``conductor_gone``'s own route.
 - ``lane3_off`` — the complete off path (§6.10): exactly ``{"route": "conductor", "reason": "The fork lane is off."}``,
-  no side effects, before any provider is resolved or imported. ``LANE3_PROVIDER`` — the one code-owned slot, ``None``
-  until U3 installs its fork lane in its own reviewed commit; ``lane3_provider`` — its resolver, run only in the
-  action child, only at the no-rule boundary, only after explicit off is ruled out.
+  no side effects, before any provider is resolved or imported. ``LANE3_PROVIDER`` — the one code-owned slot, naming
+  U3's fork lane (``engine.switchboard.conductor_forks:ForkLane``, U3 P3); ``lane3_provider`` — its resolver, run only
+  in the action child, only at the no-rule boundary, only after explicit off is ruled out.
 
 The pass reads only the store and /proc; every fresh Workflowy read, native turn-end read and policy read runs in a
 child. No file outside ``engine/`` reaches the store; outside scripts use ``oc.sh switchboard``.
@@ -49,9 +49,10 @@ RETURN_COMMITMENT_RULES = tuple(return_actions.RETURN_COMMITMENT_RULES)   # U2's
 RETURN_TIMER_RULES = ("return_clock",)    # U2's scheduled-clock timer rule(s)
 EVENTS = ("seat.ended", "leg.changed", "conductor.seated", "action.done")   # the return_route rule's kinds (§6.11)
 
-LANE3_PROVIDER: str | None = None   # U3's slot (contract §6.10; U3 lock 1AJIEE §5.1): a "module:Class" path, None
-                                    # until U3 P3 installs its fork lane in its own reviewed commit. No config file,
-                                    # table, registry, daemon or adoption record of its own.
+LANE3_PROVIDER: str | None = "engine.switchboard.conductor_forks:ForkLane"
+                                    # U3's slot (contract §6.10; U3 lock 1AJIEE §5.1): the "module:Class" path U3 P3
+                                    # installs. No config file, table, registry, daemon or adoption record of its own;
+                                    # explicit off never resolves it, and only an adopted program's return reaches it.
 
 # Test seams (production leaves every one None): the child builds its own board and readers; a test monkeypatches the
 # module attribute, never an environment variable or a production switch.
@@ -759,7 +760,8 @@ class ReturnLanes:
         acts = [{k: r[k] for k in ("id", "kind", "event", "commitment", "rule", "program", "target", "key", "state",
                                    "would", "intended_at", "done_at")}
                 for r in self.store.read("SELECT * FROM sb_actions WHERE kind IN "
-                                         "('route_return','run_page','run_return_start','prepare_message') "
+                                         "('route_return','run_page','run_return_start','prepare_message',"
+                                         "'fork_return') "
                                          "ORDER BY id DESC LIMIT 50")]
         pending = [dict(r) for r in self.store.read("SELECT key, intent_at FROM engine_once WHERE outcome IS NULL "
                                                     "AND key LIKE 'sb:%' ORDER BY intent_at LIMIT 50")]

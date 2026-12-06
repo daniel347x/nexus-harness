@@ -6,6 +6,8 @@ starts nothing), no fabricated base environment or binding (the return proof is 
 manual door's current-turn proof kept distinct. Fakes only: no host, Workflowy, stdin or network; the engine store
 is real (a temporary OC_ENGINE_DIR), armed as the engine's return loop would arm it."""
 import json
+
+from test_switchboard_conductor_forks import env, manual_transfer_half  # noqa: F401  (P3's half)
 import sys
 import uuid
 from pathlib import Path
@@ -267,7 +269,7 @@ def test_the_launcher_parser_takes_only_the_action_id(tmp_path, monkeypatch, ret
 # ----------------------------------------------------- the manual door's proof stays distinct
 
 
-def test_manual_and_return_proofs_remain_distinct(conducting, monkeypatch, tmp_path):
+def test_manual_and_return_proofs_remain_distinct(conducting, monkeypatch, tmp_path, env):
     """P2's half of spec [ap:1AJIEE] §9.1's row: the manual door keeps its genuine current-turn proof (the call in
     the Conductor's transcript, manager_fork_call with conductor_fork_door, its 600 s call-age rule), and launches
     with exactly that — fork_self_binding, fork_point call, no return proof and no fork_action; the return door
@@ -291,5 +293,6 @@ def test_manual_and_return_proofs_remain_distinct(conducting, monkeypatch, tmp_p
     with pytest.raises(SystemExit, match="Nothing started"):
         oc_seat.start_conductor_fork(returns=["[ap:RET001]"], note=None, environ=state["env"])
     assert oc_seat.FORK_CALL_MAX_AGE_S == 600.0                 # the 600 s call-age rule stays the manual door's own
+    manual_transfer_half(env, monkeypatch)                      # P3's half: the engine's serial transfer
 
 

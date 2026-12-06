@@ -17,6 +17,7 @@ from claude_headless.client import Client, HostError
 from claude_headless.host import Host
 from test_claude_fork_host import files, launch_base, ready, real_builder, started, turn  # noqa: F401
 from test_claude_headless_host import auth, send, teardown, until
+from test_switchboard_conductor_forks import base_input_race_half, env  # noqa: F401  (P3's half)
 
 RETURN_LABELS = {'kind': 'fork', 'fork_source': 'conductor', 'fork_point': 'return', 'fork_action': 'rf_host01',
                  'fork_attempt': 1, 'fork_creation_key': 'cand-h1', 'fork_return_ids': '["ep-22dd-1"]',
@@ -136,7 +137,7 @@ def test_what_is_not_this_actions_return_fork_is_refused_before_anything_registe
     asyncio.run(scenario())
 
 
-def test_base_input_race_and_unknown_launch(tmp_path, real_builder):
+def test_base_input_race_and_unknown_launch(tmp_path, real_builder, env):
     """A real input that wins the idle race (the fixture CLI's held input: a genuinely delivered, never-completed
     turn) leaves the fork refused — nothing registered, no attempt consumed — and the base's own input stays exactly
     as it was, never interrupted or released; the retained candidate's UUID never gets a second native owner, and
@@ -184,3 +185,4 @@ def test_base_input_race_and_unknown_launch(tmp_path, real_builder):
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+    base_input_race_half(env)                                   # P3's half: the engine's pending action

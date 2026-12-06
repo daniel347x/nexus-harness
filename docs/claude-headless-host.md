@@ -2160,8 +2160,9 @@ only while `CONDUCTOR_FORK_OPENCODE_RELEASED` is False (released with the return
 
 **A return-triggered Conductor fork (`oc_seat fork --return-action ‹id›`).** The internal launcher form of U3's
 return door (spec [ap:1AJIEE] §§5.2, 6.3): the engine's armed return-fork action, resolved read-only from the
-engine's store (`conductor_fork_return.resolve_return_action`; the arm lives in the watch's body, and the engine's
-`switchboard return-fork-proof` verb lands with P3's chain), launches one fork of the program's live bound Conductor
+engine's store (`conductor_fork_return.resolve_return_action`; the arm lives in the return watch's body, written by
+the engine's fork lane `engine/switchboard/conductor_forks.py`, whose detached action calls this door and binds
+each attempt's candidate with `ForkLane.proof`), launches one fork of the program's live bound Conductor
 whose turn is completed — a Claude base through `oc_claude.start`'s `fork_return_proof` (the distinct proof: never a
 `fork_self_binding`, verified by `Host.verify_return_proof` outside the launch lock and by `fork_base`'s third
 branch under it, health `return_fork`), an OpenCode base through `oc_manager_fork.start_conductor_return` (the

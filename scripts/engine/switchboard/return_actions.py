@@ -37,7 +37,8 @@ from pathlib import Path
 from ..store import Store
 from . import actions, commitments
 
-ACTION_KINDS = ("route_return", "run_page", "run_return_start", "prepare_message")
+ACTION_KINDS = ("route_return", "run_page", "run_return_start", "prepare_message",
+                "fork_return")       # U3 P3's handling action (contract [ap:1AJIEE] §5.1), registered additively
 LOG_DIR = "return-actions"           # beside the store, on the WSL disk (store.py's own rule)
 LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "oc.sh")
 
@@ -224,6 +225,11 @@ def settle(store: Store, key: str, *, alive=None, spawner=None, now: float | Non
     evidence = parent.get("evidence") or {}
     if (evidence.get("continuation") or {}).get("owner") == "conductor":
         return f"{key}: pending judgment with its Conductor; its escalation was delivered"
+    if parent["kind"] == "fork_return":   # U3 P3's program serialization: a queued action waits, never spawned
+        from . import conductor_forks
+        behind = conductor_forks.waiting_behind(store, parent)
+        if behind:
+            return f"{key}: queued behind fork action {behind}; no child until it settles"
     held = evidence.get("claim")
     if claimant_alive(held, alive=alive) is True:
         return f"{key}: its child pid {held['pid']} is alive; pending"
@@ -290,8 +296,13 @@ def _prepare_message(store: Store, row: dict, act, *, now=None, settle: bool = F
     return unbuilt("prepare_message")(store, row, act, now=now, settle=settle)
 
 
+def _fork_return(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
+    from . import conductor_forks          # U3 P3's handling action: its chain, run and settled the same way
+    return conductor_forks.action(store, row, act, now=now, settle=settle)
+
+
 DISPATCH = {"route_return": _route_return, "run_page": _run_page, "run_return_start": _run_return_start,
-            "prepare_message": _prepare_message}
+            "prepare_message": _prepare_message, "fork_return": _fork_return}
 SETTLE = dict(DISPATCH)
 
 
