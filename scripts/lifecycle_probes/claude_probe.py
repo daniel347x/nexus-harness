@@ -268,8 +268,25 @@ class Sampler:
                     key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
                     held = [line for line in Path("/proc/locks").read_text().splitlines()
                             if key in line.split()]
+                    descriptors = []
+                    candidates = [(row["pid"], row.get("fds", {})) for row in processes]
+                    if host:
+                        candidates.append((host["pid"], host_target_fds))
+                    for pid, fds in candidates:
+                        for fd, target in fds.items():
+                            if target != str(path):
+                                continue
+                            try:
+                                lines = (Path("/proc") / str(pid) / "fdinfo" / fd).read_text().splitlines()
+                                descriptors.extend({"pid": pid, "fd": fd, "lock": line}
+                                                   for line in lines if line.startswith("lock:"))
+                            except OSError:
+                                pass
                     owner_lock = {"path": str(path), "device_inode": key,
-                                  "held": bool(held), "kernel_locks": held}
+                                  "held": True if held or descriptors else None,
+                                  "kernel_locks": held, "descriptor_locks": descriptors,
+                                  "qualification": "An empty global listing does not prove an unlocked file; "
+                                                   "inherited locks may appear only in fdinfo"}
                 except OSError as error:
                     owner_lock = {"path": str(path), "unavailable": str(error)}
             for entry in files:
