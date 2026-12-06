@@ -22,6 +22,7 @@ FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', '
                  'stream_ends', 'task_inputs', 'working_store')
 JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 LEGACY_CHILD_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+HOST_WAL_LIMIT = 64 * 1024 * 1024  # host.sqlite3's PRAGMA journal_size_limit (Desk-344)
 
 
 def _validate_request_ref(ref):
@@ -539,7 +540,7 @@ class RowSetCounters:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own host.sqlite3 in WAL mode (incremental auto_vacuum on fresh DBs) with inline FULL durability or installed group-sync hooks: Claude operating journals, canonical v2 permissions/incidents (v1 readable until forget), non-retreating event_head, per-session working_store retirement/revisions and raw-backed row structure, plus separate Neon agy_* records and versions on the same commit funnel without logical retirement. Catalog and agenda attach derived hooks; raw generation files stay separate from database rows.,
+#   comment=Own host.sqlite3 in WAL mode (incremental auto_vacuum on fresh DBs; journal_size_limit 64 MiB, so a restarted log truncates a grown WAL file) with inline FULL durability or installed group-sync hooks: Claude operating journals, canonical v2 permissions/incidents (v1 readable until forget), non-retreating event_head, per-session working_store retirement/revisions and raw-backed row structure, plus separate Neon agy_* records and versions on the same commit funnel without logical retirement. Catalog and agenda attach derived hooks; raw generation files stay separate from database rows.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -566,8 +567,11 @@ class Store:
         if self.db.execute('PRAGMA page_count').fetchone()[0] == 0:
             self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         self.db.execute('PRAGMA journal_mode=WAL')
+        # Desk-344: once a checkpoint has copied the log back, the first commit of the restarted log truncates
+        # the WAL file to this size, so a log that grew (a VACUUM, a device stall) gives its disk back.
+        self.db.execute(f'PRAGMA journal_size_limit={HOST_WAL_LIMIT}')
         self.db.execute('PRAGMA synchronous=FULL')
-        indexed = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_by_session'").fetchone()
+        indexed =self.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_by_session'").fetchone()
         started = time.monotonic()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
