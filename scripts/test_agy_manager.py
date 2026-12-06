@@ -323,7 +323,12 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
             after = rig.host.antigravity.events(eid)
             assert after['rows'][:len(before['rows'])] == before['rows']
             assert after['epoch'] == before['epoch'] and after['generation'] == 2
-            assert after['total'] == before['total'] + 2
+            added = after['rows'][len(before['rows']):]
+            # The existing native peer emits a resume notice between input and
+            # answer. It remains a metadata row, not an extra prose message.
+            assert [row['kind'] for row in added] == ['user', 'meta', 'assistant']
+            assert added[1]['isMeta'] is True and added[1]['native_type'] == 'SYSTEM_MESSAGE'
+            assert after['total'] == before['total'] + 3
         finally:
             await rig.finish()
     asyncio.run(scenario())
