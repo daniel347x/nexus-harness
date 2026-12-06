@@ -246,6 +246,9 @@ class Sampler:
                     if found:
                         self.socket_inodes.add(found.group(1))
             host_row = table.get(self.health["host_pid"])
+            witness = self.health.get("process_witness") or {}
+            if host_row and host_row["start_ticks"] != witness.get("start_ticks"):
+                host_row = None
             host = process_details(host_row, links=False) if host_row else None
             host_target_fds = {}
             if uuid and host:
@@ -317,7 +320,8 @@ class Sampler:
             result = {"at": utc(), "epoch": time.time(), "phase": self.phase, "session": self.sid,
                       "roots": sorted(roots), "processes": processes, "missing": missing, "host": host,
                       "host_target_fds": host_target_fds, "files": files, "stores": stores,
-                      "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock}
+                      "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock,
+                      "host_observation": "The initial health process witness, not an inferred replacement"}
             if self.transcript:
                 try:
                     info = self.transcript.stat()
@@ -488,10 +492,10 @@ class Probe:
     #   id=claude-probe@Probe.run,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Measure one owned Haiku seat through quick launch idle resume and normal cancel while recording native frames process incarnations memory descriptors host beliefs and shared store growth; never signal or forget a session.,
+    #   comment=Measure one owned Haiku seat through quick launch idle resume and normal cancel with native frames process incarnations memory descriptors host beliefs and store growth; qualify host counter epochs across replacement and never signal or forget a session.,
     # ]
     def run(self) -> dict:
-        """Run the owned lifecycle; preserve evidence and the exact ID on an uncertain command."""
+        """Run the owned lifecycle; preserve exact IDs and qualify changing host counter epochs."""
         health = self.host("Initial host health", "health")["value"]
         if not isinstance(health, dict):
             raise RuntimeError("Initial host health was unavailable")
@@ -553,10 +557,17 @@ class Probe:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                     witnesses.append({"path": str(path), "bytes": path.stat().st_size, "sha256": digest})
             write_json(self.output / "file_witnesses.json", witnesses)
+            comparable = (isinstance(final_health, dict)
+                          and health.get("process_witness") == final_health.get("process_witness")
+                          and (health.get("verbs") or {}).get("since")
+                          == (final_health.get("verbs") or {}).get("since"))
             result = {"session": self.sampler.sid, "host_source": health.get("source"),
                       "host_pid": health["host_pid"], "baseline_processes": len(baseline["processes"]),
                       "final_processes": len(final_census["processes"]), "close": close["command"],
                       "initial_health": health, "final_health": final_health,
+                      "counter_windows_comparable": comparable,
+                      "counter_qualification": ("One host incarnation and one counter epoch" if comparable else
+                                               "Changed or unavailable host incarnation; do not subtract counters"),
                       "native_counts": self.sampler.tape.counts, "final_processes_owned": final_sample["processes"],
                       "output": str(self.output), "finished_at": utc()}
             write_json(self.output / "result.json", result)
