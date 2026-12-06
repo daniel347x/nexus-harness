@@ -146,6 +146,31 @@ def test_page_and_command_grammar(monkeypatch):
             B.parse_handoff_file(bad, "[ap:PROG]")
 
 
+def test_handoff_successor_seat_mapping_parses_and_refuses():
+    B = engine()
+    both = handoff_request(successor={"model": "anthropic/claude-opus-4-5", "variant": "xhigh"})
+    parsed = B.parse_handoff_file(yaml.safe_dump({"handoff_request": both}), "[ap:PROG]")
+    assert parsed["successor"] == {"model": "anthropic/claude-opus-4-5", "variant": "xhigh"}
+    for lone in ({"model": "anthropic/claude-opus-4-5"}, {"variant": "max"}):
+        assert B.parse_handoff_file(
+            yaml.safe_dump({"handoff_request": handoff_request(successor=dict(lone))}), "[ap:PROG]")["successor"] == lone
+    halt = handoff_request(occasion="halt", card={"result": "The halt is recorded.", "owed": "Nothing."},
+                           successor={"model": "anthropic/claude-opus-4-5"})
+    with pytest.raises(B.BookkeepingError) as error:
+        B.parse_handoff_file(yaml.safe_dump({"handoff_request": halt}), "[ap:PROG]")
+    assert error.value.code == "malformed_input" and "successor" in str(error.value)
+    for bad in [
+        handoff_request(successor={"model": "m", "level": "xhigh"}),
+        handoff_request(successor={"model": 5}),
+        handoff_request(successor={"variant": ""}),
+        handoff_request(successor="anthropic/claude-opus-4-5"),
+        handoff_request(successor={}),
+    ]:
+        with pytest.raises(B.BookkeepingError) as error:
+            B.parse_handoff_file(yaml.safe_dump({"handoff_request": bad}), "[ap:PROG]")
+        assert error.value.code == "malformed_input"
+
+
 def test_owner_parsers_remain_compatible(monkeypatch, capsys):
     """This preservation test also runs at the old pin, before the module exists."""
     import oc_relay

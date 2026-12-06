@@ -47,8 +47,9 @@ RUN_KEYS = {"schema_version", "id", "program", "scope", "producer", "returned", 
 HANDOFF_KEYS = {
     "schema_version", "id", "session_number", "occasion", "reason", "stopped_at", "next_step",
     "next_reads", "waits", "unhandled_returns", "chat_only_notes", "tidy", "report",
-    "tethers", "development_artifacts", "card",
+    "tethers", "development_artifacts", "card", "successor",
 }
+SUCCESSOR_SEAT_KEYS = ("model", "variant")
 COMMANDS = {"seat.dispatch", "seat.quick", "seat.fork", "seat.resume", "relay.start", "relay.resume"}
 HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}))")
 FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
@@ -509,10 +510,15 @@ def parse_return_page(note: str, page: str) -> dict:
 #   id=conductor-bookkeeping@parse_handoff_file,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Parse the small hand-over request without a root-note dump successor choice or inferred ruling; terminal card choices retain their existing report rule.,
+#   comment=Parse the small hand-over request without a root-note dump or inferred ruling; an optional successor mapping (model and/or variant text) is accepted only on occasion handoff; terminal card choices retain their existing report rule.,
 # ]
 def parse_handoff_file(text: str, program: str) -> dict:
-    """Read the v1 facts-only hand-over file; parsing has no domain effects."""
+    """Read the v1 facts-only hand-over file; parsing has no domain effects.
+
+    An optional ``successor: {model, variant}`` names the next Conductor's seat
+    for the existing self-resume (either key alone); only ``occasion: handoff``
+    seats a successor, so the key is malformed input on any other occasion.
+    """
     _handle(program, "program")
     outer = _mapping(_yaml(text), "handoff file", {"handoff_request"}, {"handoff_request"})
     request = _mapping(outer["handoff_request"], "handoff_request", HANDOFF_KEYS, {
@@ -523,6 +529,13 @@ def parse_handoff_file(text: str, program: str) -> dict:
     for key in ("id", "reason", "stopped_at", "next_step"):
         _text(request[key], f"handoff_request.{key}")
     _require(request["occasion"] in ("handoff", "halt", "work_complete", "seal"), "Invalid hand-over occasion.")
+    if "successor" in request:
+        _require(request["occasion"] == "handoff",
+                 "handoff_request.successor names the next Conductor's seat; only occasion handoff seats one.")
+        seat = _mapping(request["successor"], "handoff_request.successor", set(SUCCESSOR_SEAT_KEYS))
+        _require(bool(seat), "handoff_request.successor names a model, a variant or both.")
+        for key in seat:
+            _text(seat[key], f"handoff_request.successor.{key}")
     for handle in _list(request.get("next_reads", []), "next_reads"):
         _handle(handle, "next_reads entry")
     for wait in _list(request.get("waits", []), "waits"):
@@ -553,6 +566,16 @@ def parse_handoff_file(text: str, program: str) -> dict:
         _require(("report" in card) != ("no_report" in card), "A done card needs exactly one of report or no_report.")
     _json(request)
     return _HandoffRequest(copy.deepcopy(request), text)
+
+
+def _successor_seat(successor) -> dict:
+    """The requested successor model/variant, in launch-flag order; empty when the file names none."""
+    return {key: successor[key] for key in SUCCESSOR_SEAT_KEYS if key in (successor or {})}
+
+
+def _seat_words(successor) -> list:
+    """The existing launch owner's own --model/--variant flags for a requested seat; none when absent."""
+    return [word for key, value in _successor_seat(successor).items() for word in (f"--{key}", value)]
 
 
 # @beacon[
@@ -3258,7 +3281,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
 #   id=conductor-bookkeeping@plan_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts.,
+#   comment=Plan the facts-only hand-over against live full or quick state and the sole registry with complete tidy inventory exact candidate edits Report human HTML link startup facts and measuring-only state and accepted PREFIX sizes; continue only the numbered session's own Report page titled and placed per the recipe never a same-numbered dry-run capture; use the existing self-resume dry run without writes or starts and pass it a requested successor model/variant that the preview also records.,
 # ]
 async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     """Print the complete proposed stop while the existing launch owner supplies its own dry run."""
@@ -3533,10 +3556,14 @@ async def _complete_handoff_plan(plan, *, runtime):
         plan, {**state, "value": plan["state_plan"]["after"]}, observation_file=journal.observation_file,
         carried_ids=list(dict.fromkeys(i for i in carried if i)))
     # The dry-run launch owner is read-only; it does not require a throwaway facts file.
+    # A requested successor seat reaches that dry run and is recorded in the preview.
     hook = getattr(runtime, "plan_self_resume", None)
-    plan["self_resume"] = await _await(hook(plan["program"])) if request["occasion"] == "handoff" and hook else {
+    seat = _successor_seat(request.get("successor")) or None
+    plan["self_resume"] = await _await(hook(plan["program"], successor=seat)) if request["occasion"] == "handoff" and hook else {
         "noop": "Only a context hand-over seats a successor."}
     if request["occasion"] == "handoff" and hook:
+        if seat:
+            plan["self_resume"]["successor"] = copy.deepcopy(seat)
         _require(plan["self_resume"].get("raw_exit") == 0,
                  "The existing self-resume dry run refused: " + plan["self_resume"].get("output", ""),
                  code="launch_preflight")
@@ -5647,8 +5674,10 @@ async def _handoff_seat(journal, *, runtime):
         facts = _startup_facts(journal.plan, context["state"], observation_file=journal.observation_file,
                                carried_ids=carried, registry=context["registry"])
         journal.data["startup_facts"] = facts
+        # The requested seat (if any) stays on the receipt beside its existing fields.
         journal.data["successor"] = receipt = {"status": "in progress", "phase": "intent",
-                                               "number": facts["successor_number"]}
+                                               "number": facts["successor_number"],
+                                               **_successor_seat(journal.plan["input"].get("successor"))}
         journal.save()
         await _checkpoint(runtime, "after native intent", "self-resume", journal)
         try:
@@ -5690,9 +5719,10 @@ async def _handoff_successor_record(journal, *, runtime):
     target_backend = ("claude" if receipt["target"].startswith("cc-")
                       else "antigravity" if receipt["target"].startswith("agy-")
                       else "opencode")
+    # A requested model/variant is recorded after the existing fields; absent, the record is unchanged.
     desired["handoff"]["successor"] = {
         "number": receipt["number"], "session_id": receipt["target"], "seated_at": receipt.get("seated_at") or _clock(runtime),
-        "by": "self-resume", "backend": target_backend,
+        "by": "self-resume", "backend": target_backend, **_successor_seat(journal.plan["input"].get("successor")),
     }
     if target_backend == "opencode":
         desired["handoff"]["successor"]["opencode_session_id"] = receipt["target"]
@@ -6446,9 +6476,11 @@ class BookkeepingRuntime:
         context = await _context(plan["program"], self)
         return {"notes": results, "state_handle": context["state"]["handle"], "errors": errors}
 
-    async def plan_self_resume(self, program):
+    async def plan_self_resume(self, program, successor=None):
+        """The existing owner's read-only self-resume dry run, with a requested seat's --model/--variant."""
         from oc_receipt import read_receipt
-        code, output = await self._command(["launch", program, "--self-resume", "--dry-run", "--json"])
+        code, output = await self._command(["launch", program, "--self-resume", "--dry-run", "--json",
+                                            *_seat_words(successor)])
         result = {"raw_exit": code, "output": output}
         receipt = read_receipt(output)
         predecessor = receipt.get("predecessor") if isinstance(receipt, dict) else None
@@ -6479,21 +6511,27 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.launch_handoff,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Run the existing self-resume launcher once with durable typed startup facts and child output then inspect its actual registry and native evidence; preserve created ignited bound and incomplete archival phases rather than interpreting nonzero as absence.,
+    #   comment=Run the existing self-resume launcher once with durable typed startup facts and child output then inspect its actual registry and native evidence; a requested successor model/variant goes to both its dry-run preflight and the launch as --model/--variant; preserve created ignited bound and incomplete archival phases rather than interpreting nonzero as absence.,
     # ]
     async def launch_handoff(self, *, journal, facts):
-        """The existing owner alone reserves, verifies, ignites and binds the successor."""
+        """The existing owner alone reserves, verifies, ignites and binds the successor.
+
+        A requested successor seat (the file's ``successor`` mapping) is passed to
+        the owner as ``--model``/``--variant``; absent, the successor inherits.
+        """
         path = journal.directory / "handoff-facts.json"
         _atomic_json(path, facts)
         from conductor_handoff_facts import parse_handoff_facts
         parse_handoff_facts(path.read_text(encoding="utf-8"))
-        current = await self.plan_self_resume(journal.program)
+        successor = journal.plan["input"].get("successor")
+        current = await self.plan_self_resume(journal.program, successor)
         _require(current["raw_exit"] == 0 and current.get("predecessor") == facts["predecessor"],
                  "The existing launch owner's current predecessor no longer matches this stop; nothing was launched.",
                  code="launch_preflight", step="seat the successor")
         receipt = journal.data["successor"]
         output_path = journal.directory / "self-resume.log"
-        words = ["launch", journal.program, "--self-resume", "--handoff-facts-file", str(path), "--json"]
+        words = ["launch", journal.program, "--self-resume", "--handoff-facts-file", str(path), "--json",
+                 *_seat_words(successor)]
         receipt.update(argv=words, output_path=str(output_path), facts_file=str(path), started_at=_clock(self))
         journal.save()
         with output_path.open("ab", buffering=0) as output:
