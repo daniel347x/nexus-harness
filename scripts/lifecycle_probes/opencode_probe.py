@@ -21,7 +21,7 @@ Raw measurements belong outside Git. Shared process changes are not attributed
 to the probe: only an exact OPENCODE_SESSION_ID environment value identifies a
 tool process as belonging to the measured session.
 
-L2 of [ap:E7O4O0] rev 1, section 8.2:
+L2 of [ap:E7O4O0] rev 1.1, section 8.2:
   python3 scripts/lifecycle_probes/opencode_probe.py run --assert \
     --repo /absolute/path/to/opencode-companion --out /absolute/scratch/L2 \
     --program '[ap:PROGRAM]' --first-socket '[ap:FIRST]' \
@@ -498,13 +498,13 @@ def retained_artifacts(probes):
 #   id=opc-lifecycle-probes@assert_opencode_truth,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Measure L2 on two owned GPT sessions: distinguish two typed idle turns, background-shell waiting and archived active versus adapter gone; always DELETE allocated sessions, verify 404 and zero rows, and write one verdict with retained diagnostic artifacts.,
+#   comment=Measure rev 1.1 L2 on two owned GPT sessions: distinguish two typed idle turns, background-shell waiting and archived active versus adapter gone; always DELETE allocated sessions, verify 404 and zero rows, and write one verdict with retained diagnostic artifacts.,
 # ]
 def run_assertions(probe):
-    """Execute the L2 frontier, asserting today's archive mismatch rather than fixing it."""
+    """Execute the rev 1.1 L2 frontier, asserting today's archive mismatch rather than fixing it."""
     from copy import copy
 
-    verdict = {"measurement": "L2", "contract": "[ap:E7O4O0] rev 1, section 8.2",
+    verdict = {"measurement": "L2", "contract": "[ap:E7O4O0] rev 1.1, section 8.2",
                "started_at": utc(), "status": "failed", "checks": [], "sessions": [],
                "cleanup": [], "retained_artifacts": None, "error": None,
                "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
@@ -638,7 +638,7 @@ def run_assertions(probe):
                   sample[key]["active"] is not None for key in ("native_before", "native_after")),
               {"belief": belief(sample), "native_before": sample["native_before"],
                "native_after": sample["native_after"],
-               "change_in_study": "Section 2.2 and section 2.3, text path 10"})
+               "change_in_study": "Section 2.2 and section 2.3, item 10"})
         save(archived.out / "before delete.messages.json", archived.messages(archived.sid))
         close(archived)
         check("Archived running session is gone after DELETE", archived.sid in closed, verdict["cleanup"])

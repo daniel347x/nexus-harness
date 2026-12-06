@@ -1,4 +1,4 @@
-"""U6 of [ap:E7O4O0] rev 1, sections 3.1–3.2 and 8.1.
+"""U6 of [ap:E7O4O0] rev 1.1, sections 3.1–3.2 and 8.1.
 
 Pin the missing episode attribution in Program Core, not the proposed fix:
 Neon's collection rejects the previous input's Result on a reused socket;
