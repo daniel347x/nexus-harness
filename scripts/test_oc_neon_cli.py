@@ -53,9 +53,9 @@ def test_neon_script_entry_keeps_one_module_and_hand_import_offline(tmp_path, js
 
     binary = tmp_path / "fake-agy"
     invocations = tmp_path / "native-invocations.txt"
-    payload = {"status": "success", "groups": [{"name": "Gemini Models", "buckets": [
+    payload = {"status": "success", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
         {"window": key, "remaining_fraction": .7, "reset_time": now + seconds}
-        for key, seconds in (("5h", 3600), ("weekly", 6 * 86400))]}]}
+        for key, seconds in (("5h", 3600), ("weekly", 6 * 86400))]}]}}}
     binary.write_text("#!/bin/sh\n"
                       f"printf '%s\\n' \"$*\" >> {shlex.quote(str(invocations))}\n"
                       f"printf '%s\\n' {shlex.quote(json.dumps(payload))}\n")
