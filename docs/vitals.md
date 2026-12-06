@@ -12,10 +12,12 @@ no alarms, no actions, never a session list through the Claude host.
   day gzips every closed day (`.jsonl.gz`) and deletes days older than 120. About 2.4 KB a record (3.4 MB a day
   raw, about 0.4 MB gzipped). `state.json` beside it holds the previous sample's counters (the delta basis).
   Backed up by WSL backup group A (`.local/state/opencode-companion`: every 15 minutes, daily, and the Library set).
-- **Cost:** one sample is about 0.2–0.3 s of WSL CPU (Python start, imports, a /proc scan of every process) plus
-  about 0.06 s for the launcher and about 0.08 s of Windows CPU for `tasklist`: under 0.5% of one core. Wall time is
-  about 1.5 s, most of it the Workflowy read. Each source has its own timeout (3 s local, 10 s Workflowy, 5 s
-  `tasklist`); after 12 s the sampler writes what it has and ends.
+- **Cost:** one sample is about 0.1–0.16 s of WSL CPU in the sampler (Python, a /proc scan of every process, the
+  probes; the top of the range on a freshly published snapshot, whose bytecode it compiles once) plus the launcher and
+  systemd's own start, about 0.2–0.25 s in all by systemd's count, and about 0.08 s of Windows CPU for `tasklist`:
+  under 0.5% of one core. It imports no project module but `oc_client`, so a busy `origin/main` does not make it
+  dearer. Wall time is about 1.3 s, most of it the Workflowy read. Each source has its own timeout (3 s local, 10 s
+  Workflowy, 5 s `tasklist`); after 12 s the sampler writes what it has and ends.
 
 ## Reading
 
@@ -69,7 +71,7 @@ or after a gap of an hour or more.
 | `claude_host.wal_mb`, `rows_behind_sets`, `reader_queued`, `health_kb` | MiB; sets; requests; KiB | `load.wal_bytes`, `load.rows_behind_sets`, `reader.queued`, the answer's size |
 | **`opencode`** `answer_ms`, `pid` | ms | `GET /api/info` on 127.0.0.1:4096 |
 | **`workflowy`** `control_ms`, `pid`, `active_work`, `active_operations`, `active_background` | ms; counts | `GET /mcp/_nexus/drain`, the daemon's read-only control snapshot (its HTTP server only, no Workflowy API) |
-| `workflowy.handshake_ms`, `read_ms` | ms | one MCP session on the keeper's stdlib client (`oc_common.WorkflowyHTTP`, bounded by `PassDeadline`): the handshake, then one live `node.read` of the fixed 10-byte node `bf17da7f` (daemon plus Workflowy's API) |
+| `workflowy.handshake_ms`, `read_ms` | ms | one MCP session, a single attempt with no retry (the framing of `oc_common.WorkflowyHTTP`, not its import): the handshake, then one live `node.read` of the fixed 10-byte node `bf17da7f` (daemon plus Workflowy's API) |
 | **`sessions`** `claude_processes`, `agy_processes` | count | `procs.claude.n`, `procs.agy.n` |
 | `sessions.claude_host_children` | count | native Claude processes whose parent is the host core (processes adopted after a warm restart are not) |
 | `sessions.claude_host_held`, `claude_host_running` | count | `load.sessions_held` / `sessions_running` in the host's health: sessions the core holds, and those whose native process runs (null on a host started before this count) |

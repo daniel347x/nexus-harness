@@ -267,12 +267,41 @@ def opencode_probe(wait=LOCAL_WAIT):
             "active_error": None if count is not None else f"/api/session/active answered HTTP {status}"}
 
 
+def workflowy_endpoint():
+    """The daemon's MCP URL and bearer token, found the way oc_view's _mcp_url and _token find them (environment, then
+    OpenCode's MCP config and the broker_token file). Not imported from there: oc_view and oc_common are thousands of
+    lines that every new published snapshot recompiles, about 0.3 s of CPU in a minute when origin/main moves."""
+    token = os.environ.get("WORKFLOWY_BROKER_TOKEN", "").strip() or None
+    if token is None:
+        import glob
+        explicit = os.environ.get("WORKFLOWY_BROKER_TOKEN_FILE")
+        for path in [explicit] if explicit else [os.path.expanduser("~/.local/share/workflowy-mcp/broker_token"),
+                                                 *sorted(glob.glob("/mnt/c/Users/*/AppData/Local/workflowy-mcp/broker_token"))]:
+            if path and os.path.exists(path):
+                with open(path, encoding="utf-8") as stream:
+                    token = stream.read().strip()
+                break
+    url = os.environ.get("WORKFLOWY_MCP_URL")
+    if not url:
+        host = os.environ.get("WORKFLOWY_MCP_HTTP_DIAL_HOST")
+        if not host:
+            from urllib.parse import urlparse
+            try:
+                with open(os.path.expanduser("~/.config/opencode/opencode.json"), encoding="utf-8") as stream:
+                    servers = json.load(stream).get("mcp", {}).get("servers", {})
+                host = urlparse(servers.get("workflowy", {}).get("url", "")).hostname
+            except (OSError, ValueError, AttributeError):
+                host = None
+        url = (f"http://{host or '127.0.0.1'}:{os.environ.get('WORKFLOWY_MCP_HTTP_PORT', '8766')}"
+               f"{os.environ.get('WORKFLOWY_MCP_HTTP_PATH', '/mcp')}")
+    return url, token
+
+
 def daemon_control(wait=LOCAL_WAIT):
     """The Workflowy daemon's read-only control snapshot (the engine check's probe): ms, pid and its work counters."""
     from urllib.request import Request, urlopen
-    from oc_view import _mcp_url, _token
-    token = _token()
-    request = Request(_mcp_url().rstrip("/") + "/_nexus/drain",
+    url, token = workflowy_endpoint()
+    request = Request(url.rstrip("/") + "/_nexus/drain",
                       headers={"Accept": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})})
     started = time.monotonic()
     with urlopen(request, timeout=wait) as response:
@@ -297,25 +326,74 @@ def windows_process(pid, wait=TASKLIST_WAIT, run=subprocess.run):
             "ws_mb": int(re.sub(r"[,.]", "", match.group(2))) / 1024}
 
 
-def workflowy_read(node=WORKFLOWY_PROBE_NODE, wait=WORKFLOWY_WAIT):
-    """One MCP session on the stdlib client the keeper uses, bounded by the keeper's PassDeadline: the handshake and
-    one tiny live ``node.read`` (ms each)."""
-    import asyncio
-    from oc_common import WorkflowyHTTP
-    from workflowy_invocation import PassDeadline, pass_deadline
+def workflowy_read(node=WORKFLOWY_PROBE_NODE, wait=WORKFLOWY_WAIT, endpoint=workflowy_endpoint):
+    """One MCP session, one attempt, no retry (a stopwatch must not retry): the handshake, then one tiny live
+    ``node.read`` (ms each), then the session closed. The same Streamable-HTTP framing as oc_common.WorkflowyHTTP,
+    without its recovery machinery or its import cost; every socket wait is bounded by ``wait``."""
+    import http.client
+    from urllib.parse import urlsplit
+    url, token = endpoint()
+    parts = urlsplit(url)
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+               **({"Authorization": f"Bearer {token}"} if token else {})}
+    deadline = time.monotonic() + wait
+    connection = (http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection)(
+        parts.hostname, parts.port, timeout=wait)
 
-    async def run():
+    def post(body):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"no answer within {wait:g} s")
+        connection.timeout = remaining
+        if connection.sock is not None:
+            connection.sock.settimeout(remaining)
+        connection.request("POST", path, json.dumps(body).encode("utf-8"), headers)
+        response = connection.getresponse()
+        if response.getheader("Mcp-Session-Id"):
+            headers["Mcp-Session-Id"] = response.getheader("Mcp-Session-Id")
+        raw = response.read().decode("utf-8", "replace")
+        if response.status not in (200, 202, 204):
+            raise RuntimeError(f"Workflowy MCP answered HTTP {response.status}")
+        if "id" not in body:
+            return None
+        if (response.getheader("Content-Type") or "").split(";", 1)[0] == "text/event-stream":
+            messages = [json.loads("\n".join(line[5:].lstrip(" ") for line in event.splitlines()
+                                             if line.startswith("data:")))
+                        for event in raw.replace("\r\n", "\n").split("\n\n") if "data:" in event]
+        else:
+            messages = [json.loads(raw)] if raw else []
+        for message in messages:
+            if isinstance(message, dict) and message.get("id") == body["id"]:
+                if "error" in message:
+                    raise RuntimeError("Workflowy MCP error: " + str(message["error"])[:120])
+                return message.get("result") or {}
+        raise RuntimeError("Workflowy MCP reply ended without the request's answer")
+
+    try:
         started = time.monotonic()
-        async with WorkflowyHTTP() as client:
-            opened = time.monotonic()
-            text = await client.call("node", "read", {"node_handle": node, "max_lines": 5})
-            read = time.monotonic()
-        if "[name:" not in text[:200]:
-            raise RuntimeError("node.read answered: " + " ".join(text.split())[:120])
-        return {"handshake_ms": (opened - started) * 1000, "read_ms": (read - opened) * 1000}
-
-    with pass_deadline(PassDeadline(wait, total=wait)):
-        return asyncio.run(run())
+        opened_with = post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                                       "clientInfo": {"name": "oc-vitals", "version": "1"}}})
+        headers["MCP-Protocol-Version"] = opened_with.get("protocolVersion", "2025-03-26")
+        post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        opened = time.monotonic()
+        result = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "node", "arguments": {"verb": "read",
+                                                                "params": {"node_handle": node, "max_lines": 5}}}})
+        read = time.monotonic()
+    finally:
+        try:
+            if "Mcp-Session-Id" in headers and deadline > time.monotonic():
+                connection.request("DELETE", path, headers=headers)
+                connection.getresponse().read()
+        except Exception:  # noqa: BLE001 — closing the session is best effort; the reading stands
+            pass
+        connection.close()
+    text = " ".join(item.get("text", "") for item in result.get("content") or [] if isinstance(item, dict))
+    if result.get("isError") or "[name:" not in text[:200]:
+        raise RuntimeError("node.read answered: " + " ".join(text.split())[:120])
+    return {"handshake_ms": (opened - started) * 1000, "read_ms": (read - opened) * 1000}
 
 
 def _why(error):
@@ -666,7 +744,7 @@ def published_commit():
 #   id=oc-vitals@sample,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): /proc first, then five bounded probes in parallel threads (host health over its socket, OpenCode info and active, daemon control snapshot then tasklist, one tiny node.read), deltas against the previous sample's counters, one JSON line appended. Never lists sessions; a slow or failed source becomes null plus its reason; never alarms or acts.,
+#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): five bounded probes in four parallel threads (host health over its socket, OpenCode info and active, daemon control snapshot then tasklist, one single-attempt MCP node.read), then /proc, deltas against the previous sample's counters, one JSON line appended. Never lists sessions; a slow or failed source becomes null plus its reason; never alarms or acts.,
 # ]
 def sample(folder=None, slot=None, proc=PROC):
     """Take one sample and append it; one sampler at a time (a second exits at once)."""
