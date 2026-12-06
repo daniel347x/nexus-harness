@@ -62,6 +62,12 @@ def _unwrap(parsed: Any) -> Any:
     return parsed["data"] if isinstance(parsed, dict) and "data" in parsed else parsed
 
 
+# @beacon[
+#   id=oc-client@oc_raw,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Shared authenticated OpenCode HTTP boundary: read the full reply and preserve status plus wrapped JSON or text; HTTP errors are returned while transport failures still raise.,
+# ]
 def oc_raw(method: str, path: str, body: Any = None, timeout: int = 60) -> tuple[int, Any]:
     """(status, parsed JSON — still wrapped — or text). Never raises on HTTP errors."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -108,6 +114,12 @@ def _query(params: dict[str, Any] | None) -> str:
     return ("?" + urllib.parse.urlencode(items)) if items else ""
 
 
+# @beacon[
+#   id=oc-client@oc_list,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Page native session or message lists through cursor.next with filters only on the first request; accumulate every item unless a caller supplies a count or monotonic deadline.,
+# ]
 def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, max_items: int | None = None,
             deadline: float | None = None) -> list:
     """Every item of a paged list (following cursor.next), or the first max_items. A cursor already encodes the
@@ -163,6 +175,12 @@ def oc_children(parent_sid: str) -> list[dict]:
     return sorted(kids, key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)
 
 
+# @beacon[
+#   id=oc-client@oc_status,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Reduce this server process's active execution inventory to harness busy entries; absence does not exclude background shells and a failed read returns an explicit false coverage flag.,
+# ]
 def oc_status() -> tuple[bool, dict[str, str]]:
     """(ok, {session_id: "busy"}) — foreground turns only; an absent session may still own a running shell."""
     try:
@@ -175,9 +193,9 @@ def oc_status() -> tuple[bool, dict[str, str]]:
 
 # @beacon[
 #   id=oc_client@oc_running_shells,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=One bounded read of loaded locations then each selected location's live shell registry; group running shells by their owning session for the boom and seat waits without booting evicted folders. Unreadable coverage raises rather than claiming idle or live.,
+#   comment=Read loaded locations then selected live shell registries within one total deadline; group status running by metadata.sessionID without booting an unloaded folder. Registry errors raise instead of certifying an idle session.,
 # ]
 def oc_running_shells(*, directories=None, timeout: float = 5.0, get=None) -> dict[str, list[dict]]:
     """Running own shells by session, shared by NOW, --running and oc_seat. No session or history reads.
@@ -236,9 +254,9 @@ def oc_inbox(sid: str) -> list[dict]:
 
 # @beacon[
 #   id=oc_client@prompt_evidence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Exact-id prompt evidence: inbox first then session-scoped paged history until that id or exhaustion, never a newest-N window or an assumed individual-message endpoint. Returns pending/delivered/missing plus unchanged native body for exact comparison; read failures stay errors.,
+#   comment=Locate one exact msg_ receipt in inbox first then fully paged session history; pending and delivered describe admission location rather than execution success, and missing requires exhaustion or 404. Return the unchanged body for comparison; other read failures raise.,
 # ]
 def prompt_evidence(sid: str, mid: str) -> tuple[str, dict | None]:
     """Exact native id in inbox or fully paged session history, with its unchanged body.
@@ -305,6 +323,12 @@ def confirm_prompt(sid: str, mid: str, wait_s: float = 4.0) -> tuple[str, str]:
         time.sleep(1.0)
 
 
+# @beacon[
+#   id=oc-client@oc_create_session,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Create the persistent native conversation with explicit model location metadata and optional caller-chosen ses_ identity; creation is separate from sending its first prompt or starting an execution.,
+# ]
 def oc_create_session(*, title: str, agent: str | None = None, model: dict | None = None, parent: str | None = None,
                       metadata: dict | None = None, directory: str | None = None,
                       permissions: list | None = None, id: str | None = None) -> tuple[int, Any]:
@@ -338,6 +362,12 @@ def oc_update_session(sid: str, *, title: str | None = None, metadata: dict | No
     return oc_request("PATCH", f"/api/session/{sid}", body)
 
 
+# @beacon[
+#   id=oc-client@oc_prompt,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Admit one asynchronous prompt with optional exact msg_ identity and send metadata; steer targets a step boundary while queue targets a new turn and resume false leaves input parked. A 200 receipt is not completion.,
+# ]
 def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | None = None,
               *, id: str | None = None, metadata: dict | None = None) -> tuple[int, Any]:
     """Queue a prompt (always asynchronous); 200 → the inbox item {id: msg_…, payload, delivery}.
@@ -383,6 +413,12 @@ def oc_fork(sid: str, before: str | None = None) -> tuple[int, Any]:
     return oc_request("POST", f"/api/session/{sid}/fork", {"before": before} if before else {})
 
 
+# @beacon[
+#   id=oc-client@oc_delete,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Invoke native persistent session deletion including linked children; unlike interrupt or archive this removes conversation data. Eligibility and verified originals belong to the History caller rather than this transport wrapper.,
+# ]
 def oc_delete(sid: str) -> tuple[int, Any]:
     """Deletes the session AND its children."""
     return oc_request("DELETE", f"/api/session/{sid}")

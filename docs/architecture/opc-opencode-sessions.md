@@ -126,6 +126,14 @@ waiting-to-ended transition. Each idle lap can page the entire transcript;
 request duration adds to that cadence. Numeric returns are 0 done, 2 still
 live, 4 attention, 5 unknown and 9 handed over; gone is a separate error exit.
 
+An `interrupted` outcome alone does not make `_turn_error` return an error:
+it needs an assistant/idle error body, while `failed` has a fallback error.
+Manager-fork collection additionally treats an interrupted outcome or missing
+final text as attention. The older launch/resume/send admission readers still
+use the narrower `oc_status` foreground inventory, not the full shell/watch
+verdict; some of those paths discard its coverage flag. These are existing
+differences between callers, not new state definitions or implementation fixes.
+
 ## 3. Identity, transport and service replacement
 
 ```mermaid

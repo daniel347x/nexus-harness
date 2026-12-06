@@ -406,6 +406,12 @@ def set_state(witness, **fields) -> None:
     witness.retry(**fields)
 
 
+# @beacon[
+#   id=opc-proxy@status_payload,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Project published retry relay and observer-coverage facts with this process and listener identity; status neither reads native files nor waits for enrichment, and an empty stream list is not session-deletion evidence.,
+# ]
 def status_payload(session: str | None, store=None) -> dict:
     """Cheap process/listener identity and published facts, never a disk read or observer join."""
     store = store or OBSERVATION
@@ -617,6 +623,12 @@ class Relay(BaseHTTPRequestHandler):
 
     # -- the forward, with backoff --------------------------------------------------------------------------------
 
+    # @beacon[
+    #   id=opc-proxy@Relay._forward,
+    #   slice_labels=opc-opencode-sessions,
+    #   kind=ast,
+    #   comment=Attribute each exchange by x-opencode-session-id while forwarding cache-affinity session-id unchanged; retry eligible failures only before response bytes and relay streams before off-path observation. Physical EOF and flush facts do not close a native step or session.,
+    # ]
     def _forward(self):
         """Existing pre-byte retry loop and transparent relay, with exact memory-only transport witnesses."""
         if self.command == "GET" and self.path.split("?")[0] == "/_proxy/status":
@@ -814,9 +826,9 @@ class Relay(BaseHTTPRequestHandler):
 
 # @beacon[
 #   id=opc-proxy@HandoffServer,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Counts accepted sockets before dispatch and contains connection-local retirement faults while unrelated handlers drain without a deadline; shared listener FD ownership preserves the kernel accept queue.,
+#   comment=Count admitted proxy connections before handler dispatch and drain them without a deadline while a successor retains the same listener and accept queue. Streams and backoffs can keep retired generations alive independently of persistent OpenCode sessions.,
 # ]
 class HandoffServer(ThreadingHTTPServer):
     """Accepted sockets outlive listener retirement and other connections' accept/dispatch faults."""
@@ -976,9 +988,9 @@ def receive_listener(pid, bind, port):
 # @beacon[
 #   id=auto-beacon@main-8x8g,
 #   role=main,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Starts the proxy from the bound published snapshot, records immutable startup source alongside its three-file hash in GET /_proxy/status, takes cold or shared SO_REUSEPORT listener and drains retired predecessors on their original code.,
+#   comment=Start one source-bound proxy generation and its shared or cold listener plus observer; on retirement stop intake then drain admitted relays and the finite observer FIFO without a cutoff. Status reports startup source and code hash; replacement does not reap native conversations.,
 # ]
 def main() -> int:
     """Bind first; freeze foreign obligations on retirement, drain admitted work and finish its FIFO."""
