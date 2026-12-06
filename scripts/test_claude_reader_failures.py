@@ -11,13 +11,16 @@ B10 run writes its numbers there.
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import socket
 import time
 
-from test_claude_reader_kit import (Background, call, case_door_frozen, case_door_stopped, case_flooded, case_frozen,
-                                    case_slow_and_abandoned, case_stopped, exchange, framed, health, loop_lag,
-                                    read_reply, seed_events, start_host, stop_host, until, wal_state)
+import pytest
+
+from test_claude_reader_kit import (_STARTED, Background, call, case_door_frozen, case_door_stopped, case_flooded,
+                                    case_frozen, case_slow_and_abandoned, case_stopped, exchange, framed, health,
+                                    loop_lag, read_reply, seed_events, start_host, stop_host, until, wal_state)
 
 SLOW_SID = '22222222-2222-4222-8222-222222222222'
 CUT = {'ok': False, 'error': 'StatementCut',
@@ -30,10 +33,35 @@ CUT = {'ok': False, 'error': 'StatementCut',
 LOOP_LAG_BLOCKED_MS = 1000
 
 
+def _cut_short(number, frame):
+    raise KeyboardInterrupt(f'signal {number}: run cut short')
+
+
+@pytest.fixture(autouse=True)
+def _no_host_outlives_its_test():
+    """A start runs its host in a session of its own, so a timeout or a runner that kills this process group never
+    reaches it, and a plain SIGTERM ends pytest without running a ``finally``. For each test here SIGTERM and SIGHUP
+    raise KeyboardInterrupt instead (the test's ``finally`` and this teardown run, then pytest stops), and teardown
+    stops every host a start recorded that no stop ended: a failed start, a failed test, or a cut-short run."""
+    previous = {number: signal.signal(number, _cut_short) for number in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        try:
+            for path in list(_STARTED):
+                stop_host(path, timeout=10)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
 def _seed_slow_statement(root, rows=600_000):
-    """One conversation with many diagnostics: row_diagnostics' sort over them is one statement far past 200 ms."""
+    """One conversation with a complete row set and many diagnostics: row_diagnostics' sort over them is one statement
+    far past 200 ms. The row set is needed: a conversation without one answers at once and reads no diagnostics."""
+    from claude_headless.rows import SqliteRows
     seed_events(root, 10)
     db = sqlite3.connect(Path(root) / 'host.sqlite3')
+    db.execute('INSERT INTO row_sets(sid,body) VALUES (?,?)', (SLOW_SID, json.dumps(SqliteRows.empty('complete'))))
     db.executemany('INSERT INTO row_diagnostics(sid,scope,n,body) VALUES (?,?,?,?)',
                    ((SLOW_SID, 'main', n, json.dumps({'revision': rows - n, 'pad': 'x' * 40})) for n in range(rows)))
     db.commit()

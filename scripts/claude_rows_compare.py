@@ -190,7 +190,8 @@ def stored_facade(live, history, store, **kwargs):
     from claude_headless.rows import SqliteRows
 
     class StoredFacade(live.ClaudeFacade):
-        def _refresh(self, idx, until=None):
+        def _refresh(self, idx, until=None, *, _raise_revision=False):
+            # One read snapshot holds the stored rows still, so _raise_revision never fires here.
             if getattr(idx, '_stored_loaded', False):
                 return
             sid = idx.execution.removeprefix('cc-')

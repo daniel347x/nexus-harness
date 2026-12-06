@@ -96,9 +96,13 @@ def test_runtime_forms_and_prohibitions_inventory(capsys):
                  "From the Switchboard, not Dan", "attachment", "oc.sh ask", "retain_wait",
                  "[ap:IFLO88]", "[ap:X87LXF]", "[ap:RIXJ62]", "[ap:24ZVP5]", "not a routing authority"):
         assert word in loop, word
-    # The known limits are stated as limits, not as working behaviour.
-    for word in ("confirm", "resume", "hand-over", "not scheduled"):
+    # The known limits are stated as limits, not as working behaviour. A suspended or held scheduled start is no
+    # longer one (W5): confirm or resume fires it once, which the clock section states as working behaviour.
+    for word in ("hand-over", "not scheduled"):
         assert word in loop.split("## Known limits", 1)[1], word
+    clock = loop.split("## Relay targets and clock starts", 1)[1].split("\n## ", 1)[0]
+    for word in ("confirm", "resume", "same scheduled key", "starts no"):
+        assert word in clock, word
     # Its stated prohibitions (§2's invariants, as the operator meets them).
     for sentence in ("launches no fork", "no second loop", "no second sender", "no queue cap",
                      "`off` is never an instruction to fork", "adopts no program"):

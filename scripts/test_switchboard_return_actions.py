@@ -26,7 +26,7 @@ from engine.switchboard import Switchboard, actions, commitments, checks, digest
 from engine.switchboard import return_actions, return_lanes
 from test_engine_switchboard import Adapter, Meta, Seats, S, T0
 from test_switchboard_return_lanes import (  # noqa: F401 — the lanes file's fixtures travel with the moved tests
-    _QuietDoor, arm_request, child_on_lanes_board, done_turn, lanes_board, no_live_return_evidence)
+    _QuietDoor, arm_request, child_on_lanes_board, done_turn, lanes_board, no_live_return_evidence, u1_page)
 
 
 @pytest.fixture(autouse=True)
@@ -503,11 +503,13 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
         targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": "ses_page_worker"},
                  {"job": "second", "label": "job:second", "kind": "seat", "socket": S5, "session": "ses_second"}],
         then={"schema_version": 1, "waits": [], "rules": [page_rule, start_rule]})
+    base.NOTES.pop("[ap:PAGE]", None)          # installed below: unread at arming, planned again at its firing
     prsb.returns.arm(arm_request_page, by=COND, now=T0)
     label = commitments.armed_on(prsb.store, S5)["label"]
     jobs = [full_job(key="main"), full_job(key="second")]
     u1_install(runtime, run_block(next=jobs, start=[start_for("main"), start_for("second")]),
                briefing="### Job · main\nDo the first job.\n### Job · second\nDo the second job.")
+    base.NOTES["[ap:PAGE]"] = runtime.notes["[ap:PAGE]"][1]    # the planner reads the target page (W4)
     class Seal:
         """``oc_seal.SealClient``, replaced: the real U1 executor enters it and receives the fixture runtime."""
 
@@ -529,7 +531,7 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
             return_lanes.route_action(prsb.store, route_row, act, now=T0 + 62)
     page_row = return_actions._row(prsb.store, [s for s in pspawns if s["kind"] == "run_page"][-1]["id"],
                                    by_id=True)
-    assert page_row["rule"] == "page:op-page"
+    assert page_row["rule"] == "page:return-17"                 # the target page's own operation (W4)
     # the child runs the real U1 operation, which dies before job two's intent: the row and its job rows stay put
     runtime.stop_at = ("before native intent", "second")
     real_witness = dying_witness(monkeypatch)
@@ -538,10 +540,11 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
         return_actions.run(page_row["id"], store=prsb.store)   # the operation dies inside job second's start
     monkeypatch.setattr(return_actions, "_witness", real_witness)
     assert len(runtime.started) == 1                          # job main started; job second never got its intent
-    per_job = prsb.store.read("SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-page:%' "
+    per_job = prsb.store.read("SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:return-17:%' "
                               "ORDER BY id")
-    assert [r["rule"] for r in per_job] == ["page:op-page:main", "page:op-page:second"]   # one claimed row per job
-    assert runtime.commitment_labels == {"second": label}     # each job's P9 identity reached the launcher boundary
+    assert per_job == []                    # W4: the target page names no socket (U1 creates them): no row before
+    assert runtime.commitment_labels == {}  # its start, and the arming page's own commitment never labels its jobs
+    assert label not in json.dumps(runtime.commitment_labels)
     # the settlement re-invokes the SAME operation: U1 finishes only the missing effects, job main never restarts
     assert return_actions.settle(prsb.store, page_row["key"], alive=lambda claim: False,
                                  spawner=lambda s, r, **k: r).startswith(page_row["key"])
@@ -549,9 +552,10 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
                              alive=lambda claim: False)
     assert len(runtime.started) == 2 and runtime.events.count("start main") == 1   # the same identity, once each
     finished = {r["rule"]: r for r in prsb.store.read(
-        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-page:%'")}
+        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:return-17:%'")}
+    assert sorted(finished) == ["page:return-17:main", "page:return-17:second"]
     assert all(r["state"] == "done" for r in finished.values())   # finished from U1's own per-job receipts
-    assert json.loads(finished["page:op-page:main"]["evidence"]).get("target") == "cc-created-1"
+    assert json.loads(finished["page:return-17:main"]["evidence"]).get("target") == "cc-created-1"
 
     # Fixture-supplied failed-receipt consumption, not native-refusal proof: its row fails and one lane-2 notice
     # goes out. A lost reply stays pending with its original identity, never replaced.
@@ -561,8 +565,9 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     monkeypatch.setattr(return_lanes, "NOTE_READER", lambda h: base.NOTES.get(h, ""))
     monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: {"conductor_fork": "off"})
     runtime2 = StepRuntime(tmp_path / "u1-journal-2")
-    u1_install(runtime2, run_block(next=jobs, start=[start_for("main"), start_for("second")]),
+    u1_install(runtime2, run_block(id="return-page-2", next=jobs, start=[start_for("main"), start_for("second")]),
                briefing="### Job · main\nDo the first job.\n### Job · second\nDo the second job.")
+    base.NOTES["[ap:PAGE]"] = runtime2.notes["[ap:PAGE]"][1]
     class Sealruntime2:
         async def __aenter__(self):
             return runtime2
@@ -605,14 +610,15 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     got = return_actions.run(page_row2["id"], store=prsb2.store)
     assert "ran" in got["did"]
     finished2 = {r["rule"]: r for r in prsb2.store.read(
-        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-page-2:%'")}
-    assert finished2["page:op-page-2:main"]["state"] == "done"      # the first id and its watch survive
-    assert finished2["page:op-page-2:second"]["state"] == "failed"  # a definite refusal, from U1's own receipt
+        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:return-page-2:%'")}
+    assert finished2["page:return-page-2:main"]["state"] == "done"      # the first id and its watch survive
+    assert finished2["page:return-page-2:second"]["state"] == "failed"  # a definite refusal, from U1's own receipt
     assert [s for s, _ in padapter2.sent] == [COND] and "refused" in padapter2.sent[0][1]   # one owned notice
 
     runtime3 = StepRuntime(tmp_path / "u1-journal-3")
-    u1_install(runtime3, run_block(next=jobs, start=[start_for("main"), start_for("second")]),
+    u1_install(runtime3, run_block(id="return-page-3", next=jobs, start=[start_for("main"), start_for("second")]),
                briefing="### Job · main\nDo the first job.\n### Job · second\nDo the second job.")
+    base.NOTES["[ap:PAGE]"] = runtime3.notes["[ap:PAGE]"][1]
     prsb3, padapter3, pspawns3 = routing_board(store)
     prsb3.on(by="test", why="a fixture program", program=P)
     monkeypatch.setattr(return_lanes, "BOARD", lambda s: prsb3)
@@ -643,10 +649,10 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     runtime3.fail_start = "second"                            # the reply is lost: U1 records an unproved start
     got = return_actions.run(page_row3["id"], store=prsb3.store)
     finished3 = {r["rule"]: r for r in prsb3.store.read(
-        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-page-3:%'")}
-    assert finished3["page:op-page-3:main"]["state"] == "done"
-    assert finished3["page:op-page-3:second"]["state"] == "intended"   # unknown retained, never replaced
-    identity = json.loads(finished3["page:op-page-3:second"]["evidence"] or "{}")
+        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:return-page-3:%'")}
+    assert finished3["page:return-page-3:main"]["state"] == "done"
+    assert finished3["page:return-page-3:second"]["state"] == "intended"   # unknown retained, never replaced
+    identity = json.loads(finished3["page:return-page-3:second"]["evidence"] or "{}")
     assert identity.get("receipt", {}).get("status") == "unknown"   # U1's own reconciliation, kept with its id
     assert padapter3.sent == []                               # no notice: an unproved start is not a failure
 
@@ -680,6 +686,7 @@ def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board
     rule = {"id": "run the next page", "after": "job:main",
             "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
             "action": {"kind": "page", "page": "[ap:NEXTPAGE]"}}
+    u1_page("[ap:NEXTPAGE]", "op-next", {"main": "[ap:NEXTJOB]"})   # the target page, planned at arming (W4)
     got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
     sb.step(T0 + 61)
@@ -690,7 +697,7 @@ def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board
         with store.once(route_row["key"]) as act:
             return_lanes.route_action(store, route_row, act, now=T0 + 62)
     page_rows = [s for s in spawns if s["kind"] == "run_page"]
-    assert len(page_rows) == 1 and page_rows[0]["rule"] == "page:op-1"
+    assert len(page_rows) == 1 and page_rows[0]["rule"] == "page:op-next"   # its own operation, not op-1's
     page_row = return_actions._row(store, page_rows[0]["id"], by_id=True)
 
     def page_handler(store_, row_, act_, **kw):
@@ -701,7 +708,8 @@ def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board
     assert calls[0][1]["commitment_labels"] == {}                      # no then-start commitments: no identities
     assert store.read("SELECT outcome FROM engine_once WHERE key=?", (page_row["key"],))[0]["outcome"] == "done"
     assert [j["job"] for j in calls[0][1]["jobs"]] == ["main"]         # its start row claimed, unlabelled
-    assert calls[0][1]["jobs"][0]["start"].startswith("sb:start_seat:-:page:op-1:")
+    assert calls[0][1]["jobs"][0]["start"] == "sb:start_seat:-:page:op-next:main"
+    assert store.read("SELECT target FROM sb_actions WHERE rule='page:op-next:main'")[0]["target"] == "[ap:NEXTJOB]"
     got = return_actions.run(page_row["id"], store=store, dispatch={"run_page": page_handler}, now=T0 + 64)
     assert len(calls) == 1 and "nothing done" in got["did"]            # a restart replays nothing
 
@@ -720,9 +728,11 @@ def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board
     page_rule = {"id": "run the next page", "after": "job:main",
                  "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
                  "action": {"kind": "page", "page": "[ap:PAGE]"}}
+    base.NOTES.pop("[ap:PAGE]", None)          # installed below: unread at arming, planned again at its firing
     page_rsb.returns.arm(arm_request(operation="op-bridge", input_sha256="c" * 64, page="[ap:PAGE]",
                                      then={"schema_version": 1, "waits": [], "rules": [page_rule]}), by=COND, now=T0)
     u1_install(bridge_runtime, run_block(next=full_job(), start=start_for()))
+    base.NOTES["[ap:PAGE]"] = bridge_runtime.notes["[ap:PAGE]"][1]     # planned again at its firing (W4)
 
     class Seal:
         """``oc_seal.SealClient``, replaced: the real U1 executor enters it and receives the fixture runtime."""
@@ -745,11 +755,11 @@ def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board
             return_lanes.route_action(page_rsb.store, route_row, act, now=T0 + 132)
     bridge_row = return_actions._row(page_rsb.store,
                                      [s for s in page_spawns if s["kind"] == "run_page"][-1]["id"], by_id=True)
-    assert bridge_row["rule"] == "page:op-bridge"
+    assert bridge_row["rule"] == "page:return-17"
     got = return_actions.run(bridge_row["id"], store=page_rsb.store)
     assert len(bridge_runtime.started) == 1 and bridge_runtime.events.count("start main") == 1
     assert got["did"].startswith("ran:")
-    job_row, = page_rsb.store.read("SELECT * FROM sb_actions WHERE rule='page:op-bridge:main'")
+    job_row, = page_rsb.store.read("SELECT * FROM sb_actions WHERE rule='page:return-17:main'")
     assert job_row["state"] == "done" and json.loads(job_row["evidence"]).get("target") == "cc-created-1"
     got = return_actions.run(bridge_row["id"], store=page_rsb.store,
                              settle_dispatch=return_actions.SETTLE, alive=lambda claim: False)
@@ -784,6 +794,7 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
                         "start": {"command": "seat.quick",
                                   "argv": ["--agent", "quick-opus55-max", "--socket", "$socket", "--program",
                                            "$program", "--no-wait"]}}}]})
+    u1_page("[ap:FANPAGE]", "op-fanpage", {"main": "[ap:FANMAIN]", "second": S5})   # W4: the target page's own jobs
     got = sb.returns.arm(request, by=COND, now=T0)
     second = commitments.armed_on(store, S5)["id"]
     assert commitments.armed_on(store, S) is None          # the page's first job arms no commitment here
@@ -812,10 +823,10 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
         return_lanes.page_action(store, page_row, act, run_operation=run_operation, now=T0 + 63)
     assert calls == [("[ap:FANPAGE]", calls[0][1])]
     labels = calls[0][1]["commitment_labels"]
-    assert labels == {"second": commitments.get(store, second)["label"]}   # its own commitment's identity
-    rows = sorted(r["rule"] for r in store.read(
-        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-1:%'"))
-    assert rows == ["page:op-1:main", "page:op-1:second"]                 # one claimed start row per job
+    assert labels == {"second": commitments.get(store, second)["label"]}   # its own socket's commitment identity
+    rows = sorted((r["rule"], r["target"]) for r in store.read(
+        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-fanpage:%'"))
+    assert rows == [("page:op-fanpage:main", "[ap:FANMAIN]"), ("page:op-fanpage:second", S5)]   # one row per job
     # the real P9 guard refuses another starter on the armed socket, before any backend is read
     import oc_seat
     for socket, cid in ((S5, second),):
@@ -853,6 +864,7 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
     jobs = [full_job(key="main"), full_job(key="second")]
     u1_install(bruntime, run_block(next=jobs, start=[start_for("main"), start_for("second")]),
                briefing="### Job · main\nDo the first job.\n### Job · second\nDo the second job.")
+    base.NOTES["[ap:PAGE]"] = bruntime.notes["[ap:PAGE]"][1]           # planned again at its firing (W4)
 
     class FanSeal:
         async def __aenter__(self):
@@ -883,12 +895,12 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
     fan_row = return_actions._row(sb.store, [s for s in fan_spawns if s["kind"] == "run_page"][-1]["id"], by_id=True)
     got = return_actions.run(fan_row["id"], store=sb.store)
     assert len(bruntime.started) == 2 and bruntime.events.count("start main") == 1
-    assert bruntime.commitment_labels.get("second") == commitments.get(store, second)["label"]
+    assert bruntime.commitment_labels == {}    # W4: U1 creates these jobs' sockets; the arming page's never label them
     finished = {r["rule"]: r for r in sb.store.read(
-        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:op-fan:%'")}
-    assert finished["page:op-fan:main"]["state"] == "done"
-    assert json.loads(finished["page:op-fan:main"]["evidence"]).get("target") == "cc-created-1"
-    assert finished["page:op-fan:second"]["state"] == "done"
+        "SELECT * FROM sb_actions WHERE kind='start_seat' AND rule LIKE 'page:return-17:%'")}
+    assert finished["page:return-17:main"]["state"] == "done"
+    assert json.loads(finished["page:return-17:main"]["evidence"]).get("target") == "cc-created-1"
+    assert finished["page:return-17:second"]["state"] == "done"
 
 
 
@@ -904,6 +916,7 @@ def test_scheduled_page_runs_the_stored_operation_once(lanes_board, child_on_lan
     at_text = datetime.fromtimestamp(T0 + 200, timezone.utc).isoformat().replace("+00:00", "Z")
     rule = {"id": "offpeak page", "after": {"at": at_text}, "when": {"source": "clock", "equals": "due"},
             "action": {"kind": "page", "page": "[ap:PAGE]"}}
+    base.NOTES.pop("[ap:PAGE]", None)          # installed below: unread at arming, planned again at its firing
     sb.returns.arm(arm_request(page="[ap:PAGE]", then={"schema_version": 1, "waits": [], "rules": [rule]}),
                    by=COND, now=T0)
     sb.step(T0 + 210)
@@ -931,6 +944,7 @@ def test_scheduled_page_runs_the_stored_operation_once(lanes_board, child_on_lan
     monkeypatch.setattr(return_lanes, "NOTE_READER", lambda h: base.NOTES.get(h, ""))
     bridge_runtime = StepRuntime(tempfile.mkdtemp(prefix="u1-clock-"))
     u1_install(bridge_runtime, run_block(next=full_job(), start=start_for()))
+    base.NOTES["[ap:PAGE]"] = bridge_runtime.notes["[ap:PAGE]"][1]     # planned again at its firing (W4)
 
     class Seal:
         """``oc_seal.SealClient``, replaced: the real U1 executor enters it and receives the fixture runtime."""
@@ -958,6 +972,7 @@ def test_scheduled_page_runs_the_stored_operation_once(lanes_board, child_on_lan
     at2 = datetime.fromtimestamp(T0 + 300, timezone.utc).isoformat().replace("+00:00", "Z")
     rule2 = {"id": "offpeak page 2", "after": {"at": at2}, "when": {"source": "clock", "equals": "due"},
              "action": {"kind": "page", "page": "[ap:CLOCKPAGE]"}}
+    u1_page("[ap:CLOCKPAGE]", "op-clock-2", {"main": "[ap:CLOCKJOB]"})
     sb.returns.arm(arm_request(operation="op-2", input_sha256="b" * 64, page="[ap:CLOCKPAGE]",
                                then={"schema_version": 1, "waits": [], "rules": [rule2]}), by=COND, now=T0 + 240)
     sb.step(T0 + 310)

@@ -1503,7 +1503,12 @@ proved gone on an active tenure, stay owned across warm restarts, and hand over 
 `close` + `hand-over`) or whose family is at its wall is handed over (ending `recovered`), at most
 once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
 a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
-decides nothing. Each call a pass makes into the Workflowy daemon gets at most 25 s (`WORKFLOWY_DEADLINE`, its retries
+decides nothing. The look runs outside the pass ([ap:RKOXZ0]): one detached `oc.sh standing ensure` child on the
+keeper's store (the same records, compare-and-swap and window, under the keeper's own deadline, so a recovery that
+cannot reach Workflowy before writing still waits), never a second while it lives (its witness, `recovery-look.json`
+beside the store, outlives a keeper restart); the pass names its pid, then its exit and lines (`recovery` step). While
+it runs, every duty resolves the old holder until the child's commit, as on the passes before the look. Each call a
+pass makes into the Workflowy daemon gets at most 25 s (`WORKFLOWY_DEADLINE`, its retries
 included), and the pass gets 60 s of total Workflowy waiting (`WORKFLOWY_TOTAL`), inside the same `PassDeadline`
 ([ap:XIMNDR]). The first call with no answer, or the spent total, makes the rest of that pass go on without Workflowy
 and names the cause on the same `workflowy` line. The duties that need no Workflowy answer still run in it (a wake,
@@ -1526,7 +1531,7 @@ the engine check's last look, alarm and recovery, and the daily pass's newest ru
 hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer and
 the daily pass's), reloads systemd, enables the keeper at boot without starting it and starts both timers (`--print`
 shows the units and the commands); `sudo systemctl start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
-answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass by hand;
+answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass, the keeper's own look and by hand;
 `scripts/start_after_reboot.sh` still runs it after waiting briefly for those three, harmlessly beside the keeper.
 
 **The engine check** (`oc.sh engine check`, `scripts/oc_engine.py`; the system timer `oc-engine-check.timer`, every
@@ -1705,7 +1710,10 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   session ends, a successor Conductor in its place), and its commitments fire. `--then-start` on `oc_seat.sh quick`,
   `dispatch` and `fork` (or `commit` by hand) arms one commitment per entry of the author socket's `prompt_for` as the
   author starts, after a check that refuses with nothing started. When the author lands clear (`launch: clear`) and every check passes, the Switchboard starts
-  the worker and watches it for the Conductor, without waking it. A failed check (a `launch: hold` among them) wakes
+  the worker and watches it for the Conductor, without waking it. The start never holds the keeper's pass: it runs
+  detached (capped at 600 s, its output and exit status under `seat-starts/` beside the store), and the first pass
+  after it ends settles it once from its exit (killed at its cap, or dead with no status, by its socket's sessions);
+  it is never made twice. A failed check (a `launch: hold` among them) wakes
   the Conductor, naming the check; so does the worker's own landing. What it did meanwhile rides the next message
   that reaches the Conductor, under `From the Switchboard, not Dan`. While a commitment is armed on a socket, every
   other start on that socket is refused, `--force` included (`oc.sh switchboard cancel N` first). `off` stops every start and Conductor wake at once; looking and recording go on,

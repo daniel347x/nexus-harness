@@ -143,7 +143,7 @@ def loop(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------ them: one stable episode per handled return
 
-def test_script_and_paid_handlers_share_stable_episodes(loop):
+def test_script_and_paid_handlers_share_stable_episodes(loop, monkeypatch):
     """Script-only (``none``, a fired COMMITMENT start, a matched PAGE), ordinary lane 2 with the Door's actual
     message id, and a relay stop land as full records in the program's own ``returns.jsonl`` under U1's own ids and
     clocks; a repeated observation of the same completion claims nothing twice and keeps that one id."""
@@ -192,6 +192,9 @@ def test_script_and_paid_handlers_share_stable_episodes(loop):
     page_rule = {"id": "run the page", "after": "job:main",
                  "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
                  "action": {"kind": "page", "page": "[ap:OBSNEXT]"}}
+    from test_switchboard_return_lanes import u1_page        # the target page, planned at arming (W4)
+    loop.notes["[ap:OBSNEXT]"] = u1_page("[ap:OBSNEXT]", "op-obs-next", {"main": "[ap:OBSJOB]"})
+    monkeypatch.setattr(return_lanes, "NOTE_READER", lambda handle: loop.notes.get(handle, ""))
     loop.arm(operation="op-page", input_sha256="6" * 64,
              targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": base.S, "session": session,
                        "input_id": "u-obs"}],

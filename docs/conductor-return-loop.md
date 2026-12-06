@@ -126,9 +126,9 @@ A rule acts only on the return of the target its `after` names, and only on a
 clean end: among the rules naming that target the first match wins, and an end
 in attention or failure (a crash, an error result) matches none and reaches lane
 2 with that reason. A `then.waits` entry is watched as a target of its own; a
-`rule:ID` rule is armed on the worker its `start` started, once that start is
-established. A `start` fires only from its matched rule, never from a bare turn
-end.
+`rule:ID` rule is armed on the worker its `start` started, or on each worker its
+`page` started, once that start is established. A `start` fires only from its
+matched rule, never from a bare turn end.
 
 | `when.source` | `equals` |
 |---|---|
@@ -147,7 +147,7 @@ unavailable: the rule cannot run, and lane 2 names the missing witness.
 | `none` | Records the outcome and queues its pointer; no start and no DECISION. |
 | `rearm` | Keeps the same watch and bound; no new observer and no paid wake. |
 | `wake` | Lane 2 at once, with the outcome; it bypasses the fork slot. |
-| `page` | `page: "[ap:PAGE]"`: an already-authored return page, planned at arming, whose whole `oc.sh step` runs once, detached, under its stored operation id (a PAGE). |
+| `page` | `page: "[ap:PAGE]"`: an already-authored return page, planned at arming (its own operation id `run.id`, input digest and jobs stored), whose whole `oc.sh step` runs once, detached, under that identity (a PAGE). Its start rows and P9 labels are its own jobs', never the arming page's. |
 | `start` | `socket` and `start: {command, argv}`: an already-written job, compiled into one Switchboard commitment and started through the engine's `actions.start_seat` (a COMMITMENT). |
 
 A `start.command` is `seat.dispatch`, `seat.quick`, `seat.fork` (an existing
@@ -270,10 +270,12 @@ An unrecognized result goes to lane 2.
 A program's returns belong to the address `conductor:[ap:P]`, resolved at the
 moment of delivery by Program Core's qualified answer: the newest registry row
 bound to a session, and only when that session is live. One outcome-first notice
-goes through the engine's Door: the return id, target and output, the rule and
-action outcome or failed step, the ids already started, unresolved work and the
-step's receipt. Returns that become actionable before one notice is admitted ride
-it together, each by id.
+goes through the engine's Door: the return id, target and output with its report
+status and heading, the source page and rule (or no rule matched, with why), the
+fixed fields read, the ids already started, unresolved work (each prepared
+alternative still armed, with its cancel command, and the operation's targets still
+running) and the step's receipt. Returns that become actionable before one notice
+is admitted ride it together, each by id.
 
 - **UNKNOWN** (a source that cannot be read) is held on the watch: never a death,
   never a resend.
@@ -337,14 +339,19 @@ return; only an exposed stop or a finished series is the return. A dead owner
 gives one queued recovery line, and the relay is not started again. Delegated
 piece checks: [relay.md](relay.md) and RELAY SERIES [ap:24ZVP5].
 
-`after: {at: …}` stores one scheduled item. The engine's `return_clock` rule fires
+`after: {at: …}` stores one scheduled item, also on a page that starts no
+worker (the item then holds custody alone). The engine's `return_clock` rule fires
 it once on or after the instant (a past instant is due on the next pass; a
 restart fires the same key once), through the same checks as any start of its
 kind: the switch, a Manager's suspension, admission, the one-commitment-per-socket
 guard and the cap. No Conductor timer, `oc_timer` or background sleep is
-involved. An item that cannot start sends one lane-2 notice naming the failed
-check. `off` keeps the item; `on` follows the engine's own semantics. A new date
-is a new arrangement.
+involved. A Manager's or Dan's steer after arming never hides the item: at the
+instant it is suspended, and its line is queued for the Conductor.
+`oc.sh switchboard confirm` (or `resume` for a held one) then fires a suspended
+start once, under the same scheduled key; a suspended PAGE is run by stepping its
+page. An item that cannot start sends one lane-2 notice naming the failed check.
+`off` keeps the item; `on` follows the engine's own semantics. A new date is a
+new arrangement.
 
 ## The fork slot and the off path
 
@@ -408,15 +415,8 @@ waits, cast or fork policy.
 
 ## Known limits
 
-- **A held or suspended scheduled start is not fired again.** When a scheduled
-  start's commitment is left held by its checks, or suspended by a Manager's
-  steer, `oc.sh switchboard confirm` and `resume` do not fire it; its line is
-  queued for the Conductor, who decides what to start.
 - **Warmth after a hand-over.** The wait claims move to a successor at the
   program's next `return-arm` or routed return; until then the successor is not
   yet held warm. A watch opened in the keeper's pass gets its claim the same way.
 - **Clock rules of `none`, `wake` or `rearm`.** The grammar accepts them, and
   they are not scheduled; only `page` and `start` are.
-- **`rule:ID` after a `page` rule.** A `rule:ID` rule is armed only on the
-  worker a `start` started; one naming a `page` rule is never armed, and that
-  page's workers return through the page's own arming.
