@@ -25,7 +25,9 @@ Desk's first: the allocator's own notices, a program's questions):
 |            | whatever the read said (``not yet``, ``attention``, ``unknown``): it expires, its | (none open: |
 |            | open items riding the next batch; with none open it is answered, nothing sent     | answered)   |
 | replied    | relays each answer line once (key ``batch:B0141:‹item›:‹digest›``): a role's       | answered    |
-|            | address through ``seats.deliver``, a program's through oc_steer (recorded)        |             |
+|            | address through ``seats.deliver``, a program's through oc_steer (recorded); a     |             |
+|            | line held (a busy holder, a target still starting): again 30 s later, up to its   |             |
+|            | delivery window from the reply, then failed (its item rides the next batch)       |             |
 
 Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the Door's and
 the store's once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and
@@ -38,7 +40,10 @@ relay through oc_steer watches its delivery only briefly (``relay_send``'s ``--d
 without one, carried over, or
 unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
-reply: it goes out beside it, and each batch out is read in turn.
+reply: it goes out beside it, and each batch out is read in turn. A ``replied`` batch is no longer with the primary:
+one whose relay line is held (a busy standing holder, or a Claude target still starting) is tried again on its own
+``RETRY_AFTER`` and holds no other batch back, and past its delivery window (``policy.window`` from its
+``replied_at``) the line fails and its item rides the next batch.
 
 A sent batch is read until the primary answers it, but never past its reply window: the delivery table's window,
 counted from when the message its reply is read from went out (its follow-up once asked, else the Desk's note, else
@@ -235,7 +240,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends and busy standing-role relays retry after 30 seconds; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
+#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends, busy standing-role relays and relays to a Claude target still starting retry after 30 seconds; a held relay line never holds back the composed, urgent or read steps (a replied batch is no longer with the primary), and past its delivery window from the reply it fails and its item rides the next batch; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
@@ -251,10 +256,13 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
     out = sorted((b for b in doc["batches"].values() if b.get("state") in queue.OUT),
                  key=lambda b: (b.get("created_at") or 0, b["id"]))
     world = dict(now=now, primary=primary, reader=reader, relay=relay, log=log, publisher=publisher, desk=desk)
-    for state, step in (("replied", _settle), ("composed", _send)):
-        batch = next((b for b in out if b["state"] == state), None)
-        if batch is not None:
-            return step(seats, role, batch, **world)
+    for batch in (b for b in out if b["state"] == "replied"):   # a replied batch whose relay line is held (a busy
+        said = _settle(seats, role, batch, **world)              # holder, a target still starting) waits on its own
+        if said is not None:                                     # retry and holds nothing else back
+            return said
+    batch = next((b for b in out if b["state"] == "composed"), None)
+    if batch is not None:
+        return _send(seats, role, batch, **world)
     for batch in (b for b in out if b["state"] == "sent"):   # each batch out is read: an urgent one may sit beside
         if _desk_owed(batch):   # an urgent batch's offer (and any note it owes) follows its copy: never read before it
             said = offer_to_desk(seats, role, batch, now=now, log=log, desk=desk)
@@ -264,7 +272,8 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
         said = _read(seats, role, batch, **world)
         if said is not None:
             return said
-    if out and not any(i["state"] == "urgent" for i in queue.waiting(doc)):
+    with_primary = [b for b in out if b["state"] != "replied"]   # a replied batch has its answer: only relays remain
+    if with_primary and not any(i["state"] == "urgent" for i in queue.waiting(doc)):
         return None   # one batch out at a time, except what the delivery table sends at once: it never waits for one
     return _compose(seats, role, now=now, force=force, log=log)
 
@@ -807,7 +816,7 @@ def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
 
 def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | None:
     if now < float(batch.get("relay_retry_at") or 0):
-        return None   # a standing role relay met a busy holder a moment ago: retry after RETRY_AFTER
+        return None   # a relay met a busy holder, or a target still starting, a moment ago: retry after RETRY_AFTER
     numbers = batch["items"]
     doc = queue.read(seats.store, role)
     items = {n: doc["items"].get(str(n)) or {} for n in numbers}
@@ -831,8 +840,13 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
         entry = _relay_one(seats, batch, line, items.get(n) or {}, key=f"batch:{batch['id']}:{key}", via=via,
                            relay=relay)
         if entry.get("sent") == "busy":
-            busy_waits.append((line["target"], entry.get("output") or "busy"))
-            continue
+            if now < _held_until(batch):
+                busy_waits.append((line["target"], entry.get("output") or "busy"))
+                continue
+            # past its delivery window: the held line fails, and its item rides the next batch, as any failed line's does
+            entry = {**entry, "sent": "not sent", "rc": entry.get("rc") or 1,
+                     "output": f"held past its delivery window ({policy.window() / 60:g} min from the reply): "
+                               f"{entry.get('output') or 'busy'}"}
         entry.update(item=n, at=now)
         log("relayed", batch=batch["id"], **entry)
         with queue.edit(seats.store, role) as d:
@@ -886,9 +900,13 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     whatever became of its record (a failed record is record debt, kept visible on the entry, never a reason to send
     again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
     WorkflowyUnreachable, and one that met its Claude host bound ClaudeHostUnreachable, so the batch is settled again
-    next pass, the line sent then, once); unknown keeps the exact message id oc_steer bound before its first write as
-    the key's intent, which the keeper reconciles by that id (the Door's receipt): settled, never sent again. The
-    entry's ``sent`` says which."""
+    next pass, the line sent then, once; that bound includes a resumed session's readiness watch that ran out, and a
+    steer or Send the host never got reads not sent, never unknown; a target still starting, a Claude session's
+    launching or initializing, is held like a busy holder, ``sent: "busy"``, and tried again after RETRY_AFTER until
+    its delivery window, ``_held_until``, has passed: then ``_settle`` fails it and its item rides the next batch);
+    unknown keeps the exact message id oc_steer bound
+    before its first write as the key's intent, which the keeper reconciles by that id (the Door's receipt): settled,
+    never sent again. The entry's ``sent`` says which."""
     target = line["target"]
     entry = {"target": target, "kind": line["kind"], "under": line.get("under"), "text": line["text"],
              **({"adds": line["adds"]} if line.get("adds") else {})}
@@ -911,8 +929,11 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect,
                     "sent": "busy", "output": got.receipt.detail}
         if got.state == "refused" and host_missed_since(hosted):   # the Door freed its key: nothing went out
-            raise ClaudeHostUnreachable(f"the relay to {target} could not reach the Claude host: the batch settles "
-                                        "next pass", what=f"relay to {target}")
+            raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything was "
+                                        "sent: the batch settles next pass", what=f"relay to {target}")
+        if got.state == "refused" and _starting(got.receipt.detail):   # held as a busy holder is, nothing sent
+            return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect, "sent": "busy",
+                    "output": f"still starting, held for a later pass ({got.receipt.detail})"}
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
@@ -944,9 +965,12 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             if missed_since(mark):   # it met the keeper's Workflowy deadline: the batch settles again next pass
                 raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles "
                                            "next pass", what=f"relay to {target}")
-            if host_missed_since(hosted):   # it met the pass's Claude host bound: likewise
-                raise ClaudeHostUnreachable(f"the relay to {target} could not reach the Claude host: the batch "
-                                            "settles next pass", what=f"relay to {target}")
+            if host_missed_since(hosted):   # it met the pass's Claude host bound (or its readiness watch): likewise
+                raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything "
+                                            "was sent: the batch settles next pass", what=f"relay to {target}")
+            if _still_starting(out):   # its target is still starting: held as a busy holder is, never failed
+                return {**entry, "sid": sid, "rc": 1, "sent": "busy",
+                        "output": "still starting, held for a later pass (nothing sent)"}
             return {**entry, "sid": sid, "rc": rc or 1, "sent": sent, "output": out[-1500:].strip()}
         if act.intent is None:   # a relay that reported its send without binding its message id first
             act.intend({"target": target, "text": line["text"]})
@@ -964,13 +988,36 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
 def _sent(rc: int, out: str, seen: dict) -> str:
     """What became of one relay's send, read at oc_steer's own receipt boundary: ``sent`` (its delivery hook fired, it
     exited 0, or it said the steer WAS delivered and only its record failed), ``not sent`` (it bound no message before
-    its first possible write, or said NOT SENT: nothing was handed over) or ``unknown`` (it bound an exact message id,
-    and neither a delivery nor a refusal followed)."""
+    its first possible write, or said NOT SENT: nothing was handed over, a steer or Send the host never got
+    (``oc_claude.NotSent``) included) or ``unknown`` (it bound an exact message id, and neither a delivery nor a
+    refusal followed: possibly written)."""
     if seen.get("delivered") or rc == 0 or DELIVERED in out:
         return "sent"
     if not seen.get("dispatched") or "NOT SENT" in out:
         return "not sent"
     return "unknown"
+
+
+def _held_until(batch: dict) -> float:
+    """Until when a replied batch's held relay line (a busy holder, a target still starting) may wait: its delivery
+    window, the delivery table's (``policy.window``, the batch's one window), counted from the reply it relays
+    (``replied_at``; a legacy row without it, from ``created_at``). Past it the line fails and its item rides the next
+    batch, so no held line waits for ever."""
+    return float(batch.get("replied_at") or batch.get("created_at") or 0) + policy.window()
+
+
+def _starting(detail: str | None) -> bool:
+    """A standing role's relay the Door refused because its Claude holder is still starting (oc_steer's gate, `wait`:
+    launching or initializing): nothing was sent, and the line waits like a busy holder's (``RETRY_AFTER``)."""
+    import oc_steer
+    return oc_steer.CLAUDE_STARTING in (detail or "")
+
+
+def _still_starting(out: str) -> bool:
+    """A program's relay that oc_steer did not send because its Claude target is still starting (its STILL_STARTING
+    line, printed only for that gate): the line waits like a busy holder's (``RETRY_AFTER``), never fails."""
+    import oc_steer
+    return oc_steer.STILL_STARTING in (out or "")
 
 
 def _relayed(seats, key: str) -> dict | None:

@@ -1511,11 +1511,17 @@ a nudge, the batch to the last adopted primary, the coverage notice); what needs
 decided from the missing answer, and the pass's errors say `workflowy: unreachable`, on its end beat and on the first
 beat of every pass after it until one ends without a miss (so the heartbeat says it all through an outage, though each
 such pass begins as soon as the last ends). Every Claude host call a pass makes (the Door's sends and receipts, the
-inbox batch's relay and reply read, Meta's Catalog, a check, a ring) gets the same 25 s and 60 s on that
-`PassDeadline`'s own Claude host leg (Desk-316): a host call with no answer, or the spent total, refuses the rest of
-that pass's host calls (never its Workflowy calls), and the errors say `claude host: unreachable` the same way. A relay
-not sent then waits whole for the next pass, one handed over keeps its receipt id, and nothing is resent; the batch's
-relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
+inbox batch's relay and reply read, Meta's Catalog, a check, a ring) gets 10 s (`CLAUDE_HOST_CALL`: the host is
+local, so no answer by then is a stalled host) and the same 60 s total on that `PassDeadline`'s own Claude host leg
+(Desk-316): a host call with no answer, or the spent total, refuses the rest of that pass's host calls (never its
+Workflowy calls), and the errors say `claude host: unreachable` the same way. A send that must first resume an ended
+Claude session watches its readiness for the Door's 5 s at most (never more than the leg has left), not an hour;
+still not ready, nothing is sent (the Door refuses it; a relay says NOT SENT), and the pass says so as a `claude host`
+step, not an error. A relay whose target is still starting on a later pass is held as a busy holder's is, tried again
+after 30 s; a held line never holds back the inbox's other batches (urgent ones go at once), and past its delivery
+window (15 min from the reply it relays) it fails and its item rides the next batch. A relay not sent then (a steer or Send the host never got
+included) waits whole for the next pass, one handed over keeps its receipt id, and nothing is resent; the batch's relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down
+role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
 the engine check's last look, alarm and recovery, and the daily pass's newest run; `oc.sh engine pass` runs one pass by
 hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer and
 the daily pass's), reloads systemd, enables the keeper at boot without starting it and starts both timers (`--print`
