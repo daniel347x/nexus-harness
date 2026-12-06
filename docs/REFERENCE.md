@@ -1516,9 +1516,10 @@ local, so no answer by then is a stalled host) and the same 60 s total on that `
 (Desk-316): a host call with no answer, or the spent total, refuses the rest of that pass's host calls (never its
 Workflowy calls), and the errors say `claude host: unreachable` the same way. A send that must first resume an ended
 Claude session watches its readiness for the Door's 5 s at most (never more than the leg has left), not an hour;
-still not ready, nothing is sent (the Door refuses it; a relay says NOT SENT). A relay not sent then (a steer or Send
-the host never got included) waits whole for the next pass, one handed over keeps its receipt id, and nothing is
-resent; the batch's relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down
+still not ready, nothing is sent (the Door refuses it; a relay says NOT SENT), and the pass says so as a `claude host`
+step, not an error. A relay whose target is still starting on a later pass is held as a busy holder's is, tried again
+after 30 s, never failed or carried to the next batch. A relay not sent then (a steer or Send the host never got
+included) waits whole for the next pass, one handed over keeps its receipt id, and nothing is resent; the batch's relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down
 role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
 the engine check's last look, alarm and recovery, and the daily pass's newest run; `oc.sh engine pass` runs one pass by
 hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer and

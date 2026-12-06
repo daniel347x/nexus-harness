@@ -186,6 +186,10 @@ CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delive
 # A Claude steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written):
 # said so, so the keeper's relay reads "not sent" (engine.seats.batch._sent) and its line may go again, once.
 NOT_SENT_LINE = "NOT SENT: nothing of this message reached the Claude host; it may be sent again (once)."
+CLAUDE_STARTING = "starting (native initialize and settings readback)"   # the gate's `wait` while it starts up
+# A Claude session still starting (that `wait`): nothing was sent, and it takes messages once it is ready. Said so, so
+# the keeper's relay holds its line for a later pass, as it holds one for a busy holder (engine.seats.batch).
+STILL_STARTING = "⏳ still starting: nothing was sent; it takes messages once it is ready"
 MANAGER_CAP = 1500          # characters of a message from a non-Manager sender to a Manager (detail goes by handle)
 WORKER_REMINDER = (
     "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
@@ -862,7 +866,7 @@ def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = T
     if owner == "draining" or state == "input_closing" or record.get("stdout_eof"):
         return "wait", "its process is closing (it can be resumed once closed)"
     if state in ("launching", "initializing"):
-        return "wait", "starting (native initialize and settings readback)"
+        return "wait", CLAUDE_STARTING
     if state != "ready":
         return "refuse", f"state {state}, owner {owner}"
     if record.get("setting_control_pending"):
@@ -1111,7 +1115,7 @@ async def may_resume(args: argparse.Namespace, text: str) -> bool:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass; a target still starting (the gate's wait, CLAUDE_STARTING) also says STILL_STARTING, so the relay holds its line like a busy holder's.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1224,6 +1228,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         else:
             print(f"NOT SENT: this Claude Code {role} is {reason}. Try again in a moment, follow it up once it lands "
                   f"({resume_hint}), or steer its Conductor. Nothing sent.")
+            if reason == CLAUDE_STARTING:
+                print(STILL_STARTING)
         return 1
     worker_idle = is_worker and (verdict == "resume" or (verdict == "open" and not in_background
                                                           and not record.get("pending_recovery")))
@@ -1235,6 +1241,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "wait" and not args.queue:
         print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue: the command then "
               f"watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
+        if reason == CLAUDE_STARTING:
+            print(STILL_STARTING)
         return 1
 
     if args.dry_run:

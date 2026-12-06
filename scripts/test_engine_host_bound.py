@@ -559,3 +559,69 @@ def test_a_steer_the_host_never_got_is_refused_at_the_door_and_its_key_is_sent_o
     with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
         again = door.send(CONDUCTOR, "Nudge.", key="k", label="Inbox-037")
     assert again.state == "delivered" and [m["mid"] for m in host.steers] == [again.message_id]
+
+
+# ------------------------------------------------------------------ 5 · Leg 2: a still-starting target is held, not failed
+
+def held(s, n) -> bool:
+    """The line waits like a busy holder's: the batch stays replied, retried after RETRY_AFTER, its item neither relayed
+    nor carried to the next batch (never asked about again)."""
+    row, item = batch_row(s), queue.read(s.store, "inbox")["items"][str(n)]
+    return (row["state"] == "replied" and row.get("relay_retry_at") is not None and not row.get("relays")
+            and item["state"] not in ("relayed",) and not item.get("asked"))
+
+
+def test_a_relay_whose_target_is_still_starting_next_pass_is_held_like_a_busy_holder_and_sent_once_when_ready(
+        relay_world, host):
+    from engine.seats.clock import RETRY_AFTER
+    s, keeper, n, recorded = relay_world
+    gone(host)
+    first, _ = within(keeper, T0 + 903, STEER_WATCH + BOUND + SLACK)   # Leg 1: resumed, its watch cut, next pass
+    assert host.resumes == 1 and host.sends == []
+    report, _ = within(keeper, T0 + 904, BOUND + SLACK)   # still initializing: base fails the line here
+    assert held(s, n), (batch_row(s), queue.read(s.store, "inbox")["items"][str(n)])
+    assert batch_row(s)["relay_retry_at"] == T0 + 904 + RETRY_AFTER
+    assert any("relay waits" in said and "still starting" in said for said in report["steps"]["seats"])
+    assert host.sends == [] and recorded == [] and free(s) and HOST_KEY not in report["errors"]
+
+    within(keeper, T0 + 910, BOUND + SLACK)              # inside the busy holder's 30 s: nothing
+    assert host.sends == [] and host.resumes == 1 and held(s, n)
+    host.record.update(state="ready")                    # it is up: the line goes once
+    within(keeper, T0 + 904 + RETRY_AFTER + 1, BOUND + SLACK)
+    assert item_state(s, n) == "relayed" and len(host.sends) == 1 and len(recorded) == 1
+    assert batch_row(s)["state"] == "answered"
+    within(keeper, T0 + 904 + RETRY_AFTER + 2, BOUND + SLACK)
+    assert len(host.sends) == 1                          # never a second message
+    assert any("readiness" in said for said in first["steps"].get(HOST_KEY, []))   # the cut pass: a slow resume
+    assert HOST_KEY not in first["errors"]                                          # ... never an outage
+
+
+def test_a_role_relay_whose_holder_is_still_starting_is_held_through_the_door_and_sent_once_when_ready(host):
+    from engine.seats.clock import RETRY_AFTER
+    s, _ = seated()
+    s.hand_over("allocator", to=CONDUCTOR, now=T0)       # a Claude holder on this test's host
+    n = a_sent_batch(s, {"sender": "Seat allocator", "sender_kind": "allocator", "reply": "role:allocator",
+                         "summary": "Top-up confirmed?"})
+    assert advance(s, T0 + 902, reader=answered("B0001.1 → allocator: Yes, confirmed.")) == "B0001 answered: 1 line"
+    s.door._adapters["claude"] = ClaudeAdapter()         # the real adapter, the real gate, from here on
+    host.record.update(owner="host", state="initializing", native_session_state="idle", last_input_uuid="u-0")
+    with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
+        said = advance(s, T0 + 903)                      # base: "settled: 0 sent ... 1 failed": asked again later
+    assert said and "relay waits" in said and "still starting" in said, said
+    assert held(s, n) and host.sends == []
+    with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
+        assert advance(s, T0 + 915) is None              # inside the 30 s: nothing
+    host.record.update(state="ready")
+    with I.pass_deadline(I.PassDeadline(BOUND, total=60.0)):
+        assert advance(s, T0 + 903 + RETRY_AFTER + 1).startswith("B0001 settled: 1 sent")
+    assert item_state(s, n) == "relayed" and len(host.sends) == 1 and "Yes, confirmed." in host.sends[0]["submitted"]
+
+
+def test_a_capture_and_the_heartbeat_tell_a_cut_readiness_watch_from_an_outage(relay_world):
+    s, keeper, n, recorded = relay_world
+    reach = I.PassDeadline(BOUND, total=60.0)
+    with I.pass_deadline(reach):
+        reach.host_cut()
+        seen = keeper.capture_context()["claude_host"]
+    assert seen["cuts"] == 1 and seen["misses"] == 0 and seen["first_miss"] is None
+    assert seen["per_call"] == BOUND

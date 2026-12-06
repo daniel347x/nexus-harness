@@ -235,7 +235,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends and busy standing-role relays retry after 30 seconds; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
+#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends, busy standing-role relays and relays to a Claude target still starting retry after 30 seconds; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
@@ -807,7 +807,7 @@ def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
 
 def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | None:
     if now < float(batch.get("relay_retry_at") or 0):
-        return None   # a standing role relay met a busy holder a moment ago: retry after RETRY_AFTER
+        return None   # a relay met a busy holder, or a target still starting, a moment ago: retry after RETRY_AFTER
     numbers = batch["items"]
     doc = queue.read(seats.store, role)
     items = {n: doc["items"].get(str(n)) or {} for n in numbers}
@@ -887,7 +887,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
     WorkflowyUnreachable, and one that met its Claude host bound ClaudeHostUnreachable, so the batch is settled again
     next pass, the line sent then, once; that bound includes a resumed session's readiness watch that ran out, and a
-    steer or Send the host never got reads not sent, never unknown); unknown keeps the exact message id oc_steer bound
+    steer or Send the host never got reads not sent, never unknown; a target still starting, a Claude session's
+    launching or initializing, is held like a busy holder, ``sent: "busy"``, and tried again after RETRY_AFTER, never
+    failed and never carried to the next batch); unknown keeps the exact message id oc_steer bound
     before its first write as the key's intent, which the keeper reconciles by that id (the Door's receipt): settled,
     never sent again. The entry's ``sent`` says which."""
     target = line["target"]
@@ -914,6 +916,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
         if got.state == "refused" and host_missed_since(hosted):   # the Door freed its key: nothing went out
             raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything was "
                                         "sent: the batch settles next pass", what=f"relay to {target}")
+        if got.state == "refused" and _starting(got.receipt.detail):   # held as a busy holder is, nothing sent
+            return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect, "sent": "busy",
+                    "output": f"still starting, held for a later pass ({got.receipt.detail})"}
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
@@ -948,6 +953,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             if host_missed_since(hosted):   # it met the pass's Claude host bound (or its readiness watch): likewise
                 raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything "
                                             "was sent: the batch settles next pass", what=f"relay to {target}")
+            if _still_starting(out):   # its target is still starting: held as a busy holder is, never failed
+                return {**entry, "sid": sid, "rc": 1, "sent": "busy",
+                        "output": "still starting, held for a later pass (nothing sent)"}
             return {**entry, "sid": sid, "rc": rc or 1, "sent": sent, "output": out[-1500:].strip()}
         if act.intent is None:   # a relay that reported its send without binding its message id first
             act.intend({"target": target, "text": line["text"]})
@@ -973,6 +981,20 @@ def _sent(rc: int, out: str, seen: dict) -> str:
     if not seen.get("dispatched") or "NOT SENT" in out:
         return "not sent"
     return "unknown"
+
+
+def _starting(detail: str | None) -> bool:
+    """A standing role's relay the Door refused because its Claude holder is still starting (oc_steer's gate, `wait`:
+    launching or initializing): nothing was sent, and the line waits like a busy holder's (``RETRY_AFTER``)."""
+    import oc_steer
+    return oc_steer.CLAUDE_STARTING in (detail or "")
+
+
+def _still_starting(out: str) -> bool:
+    """A program's relay that oc_steer did not send because its Claude target is still starting (its STILL_STARTING
+    line, printed only for that gate): the line waits like a busy holder's (``RETRY_AFTER``), never fails."""
+    import oc_steer
+    return oc_steer.STILL_STARTING in (out or "")
 
 
 def _relayed(seats, key: str) -> dict | None:

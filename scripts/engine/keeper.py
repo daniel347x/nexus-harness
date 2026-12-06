@@ -107,7 +107,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery runs once a minute after boot readiness; housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery runs once a minute after boot readiness; housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat, an error for an outage, a step line for a readiness watch cut, a slow resume); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -152,7 +152,8 @@ class Keeper:
         (a step that raised) is said on its end beat and on the next pass's first beat too, so a reader that looks
         mid-pass never sees it cleared; what that pass finds replaces it at its end. Its Claude host calls are bounded
         on that deadline's host leg (their own per-call figure, the same total), said the same way under
-        ``errors["claude host"]``."""
+        ``errors["claude host"]``; a readiness watch the leg cut (a slow resume, never an outage) is a step line under
+        ``steps["claude host"]``."""
         now = self.clock() if now is None else now
         start = time.monotonic()
         self.number += 1
@@ -185,6 +186,9 @@ class Keeper:
                                      + (f"; {later} later call(s) this pass not made" if later else "")
                                      + "; what needs it waits for the next pass"]
             self.carried[key] = [f"unreachable at pass {self.number}, the last to end: {first}; this pass tries again"]
+        if reach.host_cuts:   # a resumed session not ready inside its watch: a slow resume, said as a step, no outage
+            report["steps"].setdefault(CLAUDE_HOST, []).append(
+                f"{reach.host_cuts} readiness watch(es) cut at the pass's bound: nothing sent, tried again later")
         report["ended_at"] = now + (time.monotonic() - start)
         self._beat(now, report["ended_at"], report)
         return report
@@ -206,7 +210,7 @@ class Keeper:
         Workflowy deadline as it stands (None between passes): its bounds, the waiting spent, the calls waiting now and
         its first miss. Plain attributes only, never a method that takes the deadline's lock: the pass a capture
         interrupts may hold it. ``claude_host``: the same deadline's Claude host leg (its own per-call figure), read the
-        same way."""
+        same way, with ``cuts``: readiness watches that ran out this pass (a slow resume, not an outage)."""
         deadline = current_pass_deadline()
         reach = host = None
         if deadline is not None:
@@ -217,7 +221,8 @@ class Keeper:
             since, waiting = deadline._host_since, deadline._host_waiting
             spent = deadline._host_spent + (time.monotonic() - since if waiting and since is not None else 0.0)
             host = {"per_call": deadline.host_seconds, "total": deadline.total, "spent": round(spent, 3),
-                    "waiting_calls": waiting, "first_miss": deadline.host_first, "misses": deadline.host_misses}
+                    "waiting_calls": waiting, "first_miss": deadline.host_first, "misses": deadline.host_misses,
+                    "cuts": deadline.host_cuts}
         return {"pass": self.number, "pass_started_at": self.pass_started_at, "step": self.step_now,
                 "workflowy": reach, "claude_host": host}
 
