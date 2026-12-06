@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -619,8 +620,8 @@ def test_explicit_stop_close_and_hand_over_produces_fresh_successor(monkeypatch)
 
 # ------------------------------------------------------------------ 8 · pick_standing capability gate & live-role refusal
 
-@pytest.mark.parametrize("live_role", ["inbox_agent", "allocator_agent", "inbox", "allocator"])
-def test_pick_standing_refuses_native_alias_on_live_roles_even_when_host_advertises_capability(tmp_path, live_role):
+@pytest.mark.parametrize("live_role", ["inbox_agent", "inbox"])
+def test_pick_standing_refuses_native_alias_on_inbox_even_when_host_advertises_capability(tmp_path, live_role):
     (tmp_path / "quick-sol62-high.md").write_text("model: openai/gpt-6.2#high\n", encoding="utf-8")
     ladders = {live_role: {"preferred": ["neon-xhigh", "sol62-high"]}}
     pick = posture.pick_standing(
@@ -631,26 +632,46 @@ def test_pick_standing_refuses_native_alias_on_live_roles_even_when_host_adverti
     assert "neon-xhigh" in pick.detail and "live role" in pick.detail
 
 
-def test_pick_standing_gates_non_live_role_on_antigravity_send_only_if_idle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("role", ["allocator_agent", "allocator", "proof_standing"])
+def test_pick_standing_gates_allocator_and_non_live_roles_on_antigravity_send_only_if_idle(
+    tmp_path, monkeypatch, role
+):
     (tmp_path / "quick-sol62-high.md").write_text("model: openai/gpt-6.2#high\n", encoding="utf-8")
-    ladders = {"proof_standing": {"preferred": ["neon-xhigh", "sol62-high"]}}
+    ladders = {role: {"preferred": ["neon-xhigh", "sol62-high"]}}
     families = posture.call_families()
 
     # 1. Host advertises antigravity_send_only_if_idle: native alias accepted.
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: MultiAgyHost(only_if_idle=True))
-    ok_pick = posture.pick_standing("proof_standing", ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
+    ok_pick = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
     assert ok_pick is not None and ok_pick.agent == "quick-neon-xhigh"
     assert "neon" in ok_pick.detail
 
     # 2. Host lacks antigravity_send_only_if_idle: native alias skipped loudly.
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: MultiAgyHost(only_if_idle=False))
-    no_cap = posture.pick_standing("proof_standing", ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
+    no_cap = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
     assert no_cap is not None and no_cap.agent == "quick-sol62-high"
     assert "antigravity_send_only_if_idle" in no_cap.detail
 
     # 3. Host unreachable: native alias skipped loudly.
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: (_ for _ in ()).throw(
         oc_backend.SeatError("no Antigravity host", oc_backend.EXIT_NO_HOST)))
-    down = posture.pick_standing("proof_standing", ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
+    down = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
     assert down is not None and down.agent == "quick-sol62-high"
     assert "unreachable" in down.detail.lower() or "no antigravity host" in down.detail.lower()
+
+
+def test_conftest_clears_inherited_agy_context_env_family(monkeypatch):
+    """Tests run inside a Neon worker never inherit its AGY_CONTEXT_* environment."""
+    assert [k for k in os.environ if k.startswith("AGY_CONTEXT_")] == []
+    import conftest
+    for name in (
+        "AGY_CONTEXT_EXECUTION_ID",
+        "AGY_CONTEXT_GENERATION",
+        "AGY_CONTEXT_BINDING",
+        "AGY_CONTEXT_HOST_SOCKET",
+        "AGY_CONTEXT_TOOL_CALL_ID",
+        "AGY_CONTEXT_TOOL_CALL_BINDING",
+    ):
+        monkeypatch.setenv(name, "test-value")
+    conftest._clear_caller_session_env(monkeypatch)
+    assert [k for k in os.environ if k.startswith("AGY_CONTEXT_")] == []

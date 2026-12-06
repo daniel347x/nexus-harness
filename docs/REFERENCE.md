@@ -1460,7 +1460,7 @@ engine check.
   opens the next: the first rung on the role's ladder [ap:UM3CSW] outside `hot` and `wall` (else the first `hot`;
   all at `wall`: said, and the first taken; unreadable: the declared fallback, Grok 4.7 high for the inbox, Opus 5.5
   max for the allocator; native Neon aliases are gated on the host's advertised `antigravity_send_only_if_idle`
-  capability and remain refused on live roles until the Manager's ladder line), a page in the role's Dock from its
+  capability — open for the allocator and non-live roles, still refused on the inbox until its ladder line), a page in the role's Dock from its
   launch template with the next number filled in, the start (`oc.sh seat quick --standing-role ROLE`: on Antigravity,
   `role: worker`, `labels.standing_role`, `labels.result_required: "false"`, and no one-shot Result boundary), then one
   stand-down line to the predecessor. `--to` adopts an existing session (a hand-launched holder; `agy-…` requires an

@@ -281,12 +281,38 @@ def test_standing_skips_unlaunchable_rungs_and_uses_the_quick_wrappers_provider(
                             "cast-only (no readable quick agent file), unmetered (family unknown)")
 
 
-def test_standing_skips_native_fresh_only_alias_even_if_a_page_lists_it(standing_agents):
-    ladders = {"allocator_agent": {"preferred": ["neon-xhigh", "sol62-high"]}}
-    pick = sp.pick_standing("allocator_agent", ladders, {"chatgpt": "cold"}, sp.call_families(),
-                            agents=standing_agents)
+@pytest.mark.parametrize("role", ["inbox_agent", "inbox"])
+def test_standing_inbox_still_refuses_native_alias_even_when_host_supports_standing(standing_agents, role):
+    ladders = {role: {"preferred": ["neon-xhigh", "sol62-high"]}}
+    pick = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, sp.call_families(),
+                            agents=standing_agents, native_standing=lambda: (True, ""))
     assert pick.agent == "quick-sol62-high"
     assert "neon-xhigh (native quick alias refused on live role until the Manager's ladder line)" in pick.detail
+
+
+@pytest.mark.parametrize("role", ["allocator_agent", "allocator"])
+def test_standing_allocator_accepts_native_alias_when_host_supports_standing_and_skips_with_reason_otherwise(
+    standing_agents, role
+):
+    ladders = {role: {"preferred": ["neon-xhigh", "sol62-high"]}}
+    families = sp.call_families()
+
+    ok = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, families,
+                          agents=standing_agents, native_standing=lambda: (True, ""))
+    assert ok.agent == "quick-neon-xhigh"
+    assert "neon unknown" in ok.detail
+
+    no_cap = sp.pick_standing(
+        role, ladders, {"chatgpt": "cold"}, families, agents=standing_agents,
+        native_standing=lambda: (False, "Antigravity host does not advertise antigravity_send_only_if_idle"),
+    )
+    assert no_cap.agent == "quick-sol62-high"
+    assert "neon-xhigh (Antigravity host does not advertise antigravity_send_only_if_idle)" in no_cap.detail
+
+    # With conftest's nonexistent OC_CLAUDE_HOST_SOCKET and no probe override, an unreachable host skips loudly.
+    unreachable = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=standing_agents)
+    assert unreachable.agent == "quick-sol62-high"
+    assert "neon-xhigh (Antigravity host unreachable (" in unreachable.detail
 
 
 @pytest.mark.parametrize("reading,ladder_read,warning", [

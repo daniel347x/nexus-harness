@@ -201,7 +201,7 @@ class StandingSeat:
     detail: str
 
 
-LIVE_NATIVE_STANDING_REFUSED = frozenset(("inbox_agent", "allocator_agent", "inbox", "allocator"))
+LIVE_NATIVE_STANDING_REFUSED = frozenset(("inbox_agent", "inbox"))
 
 
 def _host_supports_standing() -> tuple[bool, str]:
@@ -221,11 +221,11 @@ def _host_supports_standing() -> tuple[bool, str]:
 #   id=oc-seat-posture@pick_standing,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Pick a standing role's launchable quick file by tier and room, naming skipped rungs. Native quick aliases remain refused loudly on live roles (inbox_agent, allocator_agent, inbox, allocator) until the Manager's ladder line; on non-live roles they are accepted behind the host's advertised antigravity_send_only_if_idle capability (skipped loudly when absent or the host is unreachable); unknown families are not guessed and Kimi remains allowed on the allocator ladder.,
+#   comment=Pick a standing role's launchable quick file by tier and room, naming skipped rungs. Native quick aliases remain refused loudly on the inbox live role (inbox_agent, inbox) until the Manager's ladder line; on allocator (allocator_agent, allocator) and non-live roles they are accepted behind the host's advertised antigravity_send_only_if_idle capability (skipped loudly when absent or the host is unreachable); unknown families are not guessed and Kimi remains allowed on the allocator ladder.,
 # ]
 def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], families: dict[str, str], *,
                   agents: Path = AGENTS, native_standing=None) -> StandingSeat | None:
-    """Choose a standing holder; gate native aliases on antigravity_send_only_if_idle and refuse live roles."""
+    """Choose a standing holder; gate native aliases on antigravity_send_only_if_idle while refusing the inbox."""
     from oc_backend import native_quick_worker
     ladder = ladders.get(role)
     if not isinstance(ladder, dict):
