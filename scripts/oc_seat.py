@@ -1185,7 +1185,7 @@ def map_lock(timeout: float = 120):
 #   role=read_map,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=packages/seatbases.json: handle → parked session id and NOTHING else · the only file oc_seat keeps · a bad file is a loud stop.,
+#   comment=Read only the flat packages/seatbases.json handle-to-parked-session map; launch and first-input receipts have separate owners. A missing map is empty and a malformed map is a loud stop.,
 # ]
 def read_map() -> dict[str, str]:
     """{handle: parked session id}. Absent file = no handles. Anything else in the file is a loud stop."""
@@ -1369,9 +1369,9 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 # @beacon[
 #   id=oc-seat@create_base,
 #   role=create_base,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Render and reuse a byte-identical base without a new launch; otherwise apply Dan's GPT-6.2 ruling and gate Kimi Code before parking through oc_pack.warm, then record the flat map and existing role model program and launch metadata. Record the flat map; its metadata (role model program seat_base and launch stamp) is written through engine.meta.vocab.,
+#   comment=Render and reuse an existing byte-identical manifest base or park one fresh OpenCode conversation through oc_pack.warm under existing model admission. Store its sb handle-to-session mapping separately from native role model program and launch metadata; no keep-warm loop is started.,
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
@@ -1509,9 +1509,9 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 # @beacon[
 #   id=oc-seat@cmd_fork,
 #   role=cmd_fork,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Fork through the existing native owner: cc stays on Claude; agy routes to fork_agy (native ACP session/fork); sb snapshots and completed ses pre-passes (the OpenCode adapter's turn end done: one that ended on an error is not completed) retain their model and reading; a base History trimmed exits 3 (trimmed_refusal). Apply Dan's GPT-6.2 ruling to the inherited model and gate Kimi Code before the native fork and its new-socket send; preserve row admission parent/helper provenance native level and restamped launch metadata. Its metadata is written through engine.meta.vocab (every relationship key, so fork_session's merge leaves none of the base's: no null list), with --line or its socket's title's line.,
+#   comment=Route native base forks by backend; an OpenCode sb base or completed lead pre-pass copies history into a new session then restamps every relationship and sends its new socket under existing model admission. Keep actual inherited model and level unless explicitly changed; a History-trimmed base reports exit 3 rather than relaunching it.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1891,9 +1891,9 @@ def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool,
 
 # @beacon[
 #   id=oc-seat@wait_quick_mcp,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Repair the same quick folder's failed Workflowy connection with a bodyless connect POST/204; serialize retries on the existing poll interval and require the full five-second catalog settle plus status recheck inside max_s before one prompt.,
+#   comment=Wait for the shared quick location's Workflowy MCP before any quick prompt; poll every 2 s within max_s and repair only failed connections with the same-location connect POST. A repair owes a full 5 s catalog settle and status recheck; this is location readiness rather than per-session MCP ownership.,
 # ]
 def wait_quick_mcp(max_s: int = 90) -> None:
     """Wait until the Workflowy MCP server is connected for QUICK_DIR. A folder's first request starts its OpenCode
@@ -2278,9 +2278,9 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 # @beacon[
 #   id=oc-seat@start_quick,
 #   role=start_quick,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start a quick worker through its explicit native alias or existing Claude/OpenCode owner. Preserve maps title stamps parent identity and preallocated first input; emit an optional allocated callback with session socket and agent immediately after creation before delivery; optional socket_result=False omits Antigravity's ## Result attribution instruction for file-only seats (boom answerer). Helper pool choice and admissions stay unchanged.,
+#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; helper selection and optional native socket-result handling retain their existing owners.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2305,7 +2305,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     HELPER.<the parent's t3 row name> (helper_row), else HELPER.<parent kind>, else the worker's declared role.
     `attachment` (text of any length: the boom's brief and material) rides in the first message after the usual line,
     on either backend (quick_prompt); None or blank leaves every byte of the start as it was. `line` (--line) is the
-    line its work is on, else the line its socket's title names (from the title read the start already makes); its
+    line its work is on, else typed `dispatch.line` from the socket note read the start already makes; its
     relationship keys are written through engine.meta.vocab.
     A helper's lead is read once (quick_parent), before the backend is chosen, and its program (--program, else the
     lead's) binds its closures. helper_seat chooses ordinary DeepSeek subscription requests by room, even without a
@@ -2939,9 +2939,9 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 # @beacon[
 #   id=oc-seat@start_quick_fork,
 #   role=start_quick_fork,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Fork a quick worker before its recorded native boundary with existing title numbering and map cross-checks; apply Dan's GPT-6.2 ruling and Kimi admission to the final inherited or overridden model before fork/switch/send, notify optional allocated(session, socket, agent) right after fork creation, then restamp the new socket without Manager duties. Its metadata comes from engine.meta.vocab, with --line or its socket's title's line.,
+#   comment=Copy a verified OpenCode message-boundary snapshot into a quick worker and replace inherited Manager relationships with the new socket's vocab metadata. Existing model admission covers fork optional model switch and first send; allocation is reported before delivery and source history remains intact.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
@@ -2953,7 +2953,7 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     Existing program and Manager-direct titles gain only an optional stored per-socket run number; the restamp
     cross-checks every supplied Project Map. Every launch-stamp and relationship key is written through
     engine.meta.vocab (the copied Manager metadata has none of its own to keep): `launcher` (oc_quick's fork route
-    passes its own), row from --row or the declared role, the line from --line or the socket's title.
+    passes its own), row from --row or the declared role, the line from --line or typed `dispatch.line` in the socket note.
     Dan's model ruling and Kimi admission use the final model, not the source's agent name."""
     refuse_claude_fork(source)
     source = resolve_sid(source)
@@ -5460,9 +5460,9 @@ def compose_cast_prompt(agent: str) -> dict:
 
 # @beacon[
 #   id=oc-seat@start_dispatch,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Dispatch a fresh worker or lead through its existing backend owner with PLAN THEN READ for a pre-pass. Apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission, gate Kimi Code across create and send, and notify optional allocated(session, socket, agent) right after creation before delivery. Its metadata comes from engine.meta.vocab, with --line or its socket's title's line on it and its first send stamp.,
+#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, reports allocation then sends the first prompt under existing admission. A pre-pass reads once for later native forks rather than creating an sb base.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -5476,7 +5476,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     and a best-effort stored per-socket run number; numbering never waits or refuses. A lead pre-pass reads the
      socket's background assignment once and gets PLAN, THEN READ; independent jobs later fork its conversation. Launch stamp:
     oc_seat.dispatch; row --row, else PREPASS.base for a pre-pass, else the socket's role through ROLE_ROWS; the line
-    --line, else its socket's title's; the relationship keys through engine.meta.vocab.
+    --line, else typed `dispatch.line` in its socket note; the relationship keys through engine.meta.vocab.
     Dan's model ruling precedes admission; Kimi Code admission stays held through creation and the first send."""
     cast_agent(agent)
     if not ap_core(program or ""):
@@ -5814,9 +5814,9 @@ UNSENT_GRACE = 120.0
 
 # @beacon[
 #   id=oc-seat@wait_phase,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=OpenCode lifecycle probe reading session record first (archived/404 -> gone; always populates evidence.session even on running), /api/session/active, inbox, 0-msg UNSENT_GRACE (-> starting else attention), closing idle marker, own_shells (fail-closed -> unknown on registry error), and Switchboard owned_watches.,
+#   comment=Project session existence archive active inventory inbox and typed closing idle marker into a companion phase; archive maps to gone before active is checked and is not native deletion proof. Empty history gets 120 s starting grace; idle shells or owned watches mean waiting, shell-read errors mean unknown, and watch-read errors currently count as zero.,
 # ]
 def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
     """One read of an OpenCode session → ``(phase, messages, reason, session)``.
@@ -5824,6 +5824,8 @@ def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
     ``session`` is always populated on every non-gone/non-unknown turn (including ``running``).
     ``messages`` is ``None`` when skipped during ``active``/``inbox`` running, else a ``list``.
     Unreadable background shells fail closed to ``unknown`` (never ``done``).
+    Archive maps to ``gone`` before active lookup is interpreted, although native archive
+    does not itself stop an execution. An unreadable watch count currently falls back to zero.
     """
     try:
         session = oc_get(f"/api/session/{sid}", timeout=20)
@@ -5884,9 +5886,9 @@ def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
 
 # @beacon[
 #   id=oc-seat@_turn_end,
-#   slice_labels=opc-basic,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=OpenCode adapter for seat_turn.turn_end: maps wait_phase into canonical TurnEnd with waiting on own_shells or owned_watches, attention on _turn_error or never_ignited, and evidence carrying session (always) and messages (when fetched) for cmd_info and oc_standing.,
+#   comment=Adapt one wait_phase read into TurnEnd with session messages and closing idle evidence; preserve shell or watch waiting and zero-input attention, then promote a recorded final-turn error from done to attention. This turn verdict is not a permanent native session state.,
 # ]
 def _turn_end(sid: str):
     """``seat_turn.turn_end`` for an OpenCode session, from one ``wait_phase`` read."""
@@ -5911,9 +5913,9 @@ def _turn_end(sid: str):
 # @beacon[
 #   id=oc-seat@do_wait,
 #   role=do_wait,
-#   slice_labels=opc-basic,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=OpenCode blocking wait loop polling _turn_end with numeric exit codes (0/2/4/5/9), honest still-phase timeout lines (still waiting vs still running), proxy retry/relay lines, and explicit blocking-loop-only post-shell settle transition guard.,
+#   comment=Poll OpenCode TurnEnd and proxy facts after an initial 3 s and then 5 s gaps; every waiter repeats session and global active reads and takes one extra settling lap after waiting. Preserve own-turn accounting and 0/2/4/5/9 outcomes. Proxy facts are diagnostics; this waiter never interrupts, archives or deletes the session.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None) -> int:
@@ -6588,9 +6590,9 @@ forklift_wait = fork_wait   # the older name
 
 # @beacon[
 #   id=oc-seat@cmd_wait,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh seat wait: dispatches cc- to oc_claude.wait, agy- to oc_agy.wait, ses_ to do_wait, --socket to socket_wait, and --fork to fork/conductor-fork bells, wrapping Manager doorbells and Switchboard waiting rows.,
+#   comment=Route blocking waits by native ID socket or fork through each backend's own polling owner; ses_ reaches do_wait. Retain Manager doorbells and mirrored Switchboard waiting rows; a top-level seat needs an armed waiter rather than an automatic parent completion event.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/fork bell. --tail applies to either backend (default 1500, a
@@ -6727,9 +6729,9 @@ def _socket_quota() -> str | None:
 
 # @beacon[
 #   id=oc-seat@socket_wait,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Socket doorbell router (--socket) under one observer budget and Switchboard waiting row: checks typed boom_wait first, then sessions on the socket (Case 1), then OpenCode manager-quick prompt matching (Case 2), else falls back to oc_socket_wait.watch note polling (Case 3).,
+#   comment=Resolve a socket bell under one observer budget: typed boom publication first, native metadata sessions next, then legacy OpenCode manager-quick prompt matching, else note polling. Delegated 90 s note and holder reads differ from 5 s local handover checks and typed boom receipt polls; none turns Result-heading text into native lifecycle proof.,
 # ]
 def socket_wait(socket: str, max_s: int, superseded=None) -> int:
     """Typed boom publication first, then the established socket cases under one absolute observer recovery budget."""
@@ -6782,9 +6784,9 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 
 # @beacon[
 #   id=oc-seat@cmd_state,
-#   slice_labels=opc-basic,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh seat state id [--json]: calls seat_turn.read_state across Claude, OpenCode, and Antigravity and prints one deterministic seat-state/1 JSON object or canonical verdict line (exit 0 known, 5 unknown, 1 HandleError; never emits a Contract C launch receipt).,
+#   comment=Read one shared cross-backend lifecycle verdict and emit seat-state/1 JSON or its canonical line; OpenCode uses the existing wait_phase adapter rather than proxy silence or result prose. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
 # ]
 def cmd_state(a) -> int:
     """Read-only, non-blocking lifecycle state for any Claude, OpenCode, or Antigravity seat."""
@@ -6820,9 +6822,9 @@ def cmd_state(a) -> int:
 # @beacon[
 #   id=oc-seat@cmd_info,
 #   role=cmd_info,
-#   slice_labels=opc-basic,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh seat info: prints OpenCode proxy relay observation before seat_turn.read_state so native blocks never hide relay facts (§7.1; rereads only if canonical_id differs), calls seat_turn.read_state once across all three backends, prints format_state_line, and passes turn to secondary diagnostic formatters (zero double-read).,
+#   comment=Publish independent OpenCode proxy facts before the single shared lifecycle read, then print canonical state and secondary model accounting error and text diagnostics. Reuse captured session/messages where present; fetching a running session's history adds diagnostics without deciding its phase again.,
 # ]
 def cmd_info(a) -> int:
     """Print the canonical lifecycle verdict via seat_turn.read_state, then secondary backend diagnostics.
@@ -6941,9 +6943,9 @@ def backend_supports_resume(sid: str | None) -> bool:
 # @beacon[
 #   id=oc-seat@cmd_resume,
 #   role=cmd_resume,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Resume through the existing follow-up owner (Claude, Antigravity via cmd_resume_agy with BACKEND_CAPABILITIES.antigravity.resume=True, and OpenCode) with role-aware context native/pre-pass guards and BACK inputs; a session History trimmed exits 3 with trimmed_refusal (--check-only too), never a lookup error; gate an idle Kimi Code seat before any level switch or send, without predecessor exclusion. Preserve resume_scope exact waits and sender stamps. Its follow-up stamp names the line it serves (--line, else its socket's title now).,
+#   comment=Send a follow-up to the same native session through its backend owner; OpenCode checks foreground active inventory and context before optional level switch and stamped input, then waits only for new own turns. Pre-pass extension is explicit and a History-trimmed session exits 3 rather than being recreated; existing admission and sender scopes remain intact.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,

@@ -120,7 +120,7 @@ def program_of(record):
 
 # @beacon[
 #   id=opc@rules.is_busy,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Claude host live-work predicate (re-exported as oc_backend.seat_busy): True on unknown ownership, launching/initializing, pending inputs or recovery, active native turn, background tasks/unsettled, native_retry_active, queued turns, or native_wake_pending. Drives card_of busy and _read_turn receipt checks.,
 # ]
@@ -142,6 +142,12 @@ def is_busy(record):
     return False
 
 
+# @beacon[
+#   id=opc@is_waiting,
+#   slice_labels=opc-seat-lifecycle,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Classifies a Claude stored card as waiting only when an owned native turn is idle with background work or a due wake and no pending input, recovery, retry or queued turn.,
+# ]
 def is_waiting(record):
     """True when a live Claude host record is idle on its own turn yet waiting on background work or a due wake."""
     if record.get("owner") not in ("host", "draining"):
@@ -160,7 +166,7 @@ def is_waiting(record):
 
 # @beacon[
 #   id=opc@rules.collection_refusal,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Version-independent collector admission: the plain reason one live process may not be collected (a missing or malformed native capability signal in its record), or None; generation is the live session's own (collection.collection_refusal(session) passes it).,
 # ]
@@ -211,7 +217,7 @@ def collection_refusal(record, generation=None):
 
 # @beacon[
 #   id=opc@rules.card_of,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=One host record as the card body (contract rev 1 §2): the shape the oc_* listings use (oc_claude.session_row re-exports it) plus identity, generation, recency, exit and turn state, pending recovery, account, last input and measured windows; archived is the tombstone's {at, key, by} or False (callers test it by truth). Pure.,
 # ]

@@ -172,6 +172,12 @@ _UPSERT = (f"INSERT INTO cards ({', '.join(schema.COLUMNS)}) VALUES ({', '.join(
            + ', '.join(f'{c}=excluded.{c}' for c in schema.COLUMNS if c != 'sid'))
 
 
+# @beacon[
+#   id=opc@Cards,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Owns committed indexed Claude cards, record-transaction hooks and live-field touches; repairs and first builds run cooperatively while Reader queries reuse the same answer code on read-only connections.,
+# ]
 class Cards:
     """The Catalog attached to one core: its hooks, its touch lines' target and its background build."""
 
@@ -519,6 +525,12 @@ class Cards:
         syncer = getattr(self.host, 'syncer', None)
         return STEP_SECONDS_GROUP if syncer is not None and syncer.state != 'fallen_back' else STEP_SECONDS
 
+    # @beacon[
+    #   id=opc@Cards.step,
+    #   slice_labels=opc-host-core,
+    #   kind=ast,
+    #   comment=Builds or repairs one cooperative card slice with a 12 ms inline or 6 ms group-mode work target; progress and readiness advance only after commit, whose latency is not preempted by that target.,
+    # ]
     def step(self, budget=None):
         """One bounded slice of owed work on the core's thread (``budget`` seconds of work, else
         :meth:`step_budget`'s); never while the store's transaction is open.

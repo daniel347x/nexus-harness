@@ -554,9 +554,9 @@ BIND_ATTEMPTS = 2
 
 # @beacon[
 #   id=oc-launch@bind_row,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-program-core,
 #   kind=ast,
-#   comment=The registry bind, idempotent: each attempt opens a FRESH Workflowy session, reads the root, binds only a still-null sid line and reads it back; a dropped connection or lost reply gets one more attempt that reads first, so a landed edit is never repeated and another binding is never overwritten.,
+#   comment=Bind a reserved registry row idempotently on a fresh Workflowy connection and verify its exact session ID by readback; a dropped reply gets one more read-first attempt without overwriting another binding. This proves session attribution rather than result landing or native death.,
 # ]
 async def bind_row(program: str, n: int, sid: str, compose: Callable[[str], str], *,
                    attempts: int = BIND_ATTEMPTS) -> tuple[bool, str, str]:
@@ -856,6 +856,12 @@ async def run(args: argparse.Namespace) -> int:
     return rc
 
 
+# @beacon[
+#   id=oc-launch@_run_launch,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Reserve or adopt a Conductor row and route its native backend; on OpenCode create a fresh session then verify title model and agent before exact-message ignition and registry binding. Program resume creates a successor; closing predecessor registry rows does not delete their sessions.,
+# ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
     handoff_incomplete = False

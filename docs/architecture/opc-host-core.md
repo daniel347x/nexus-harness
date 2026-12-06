@@ -1,0 +1,154 @@
+# Claude host core, read front door and health
+
+**Beacon tags:** `opc-host-core`, `opc-claude-host-sessions`.
+The session lifecycle is detailed in [opc-claude-host-sessions.md](opc-claude-host-sessions.md);
+storage and row projection in [opc-rows.md](opc-rows.md).
+This is the existing implementation, not a proposed isolation design.
+Paths below are relative to `scripts/claude_headless/` unless stated otherwise.
+
+## Processes and ownership
+
+```mermaid
+flowchart TB
+    CLI["CLI and App clients<br/>client.Client: fresh length-prefixed Unix connection"]
+    Socket["One owner-only Unix listener<br/>wire.read_packet and SO_PEERCRED"]
+    Door["claude-door<br/>frontdoor.door_main<br/>accepts beside the core; no Store"]
+    CoreAccept["Core FrontDoor.listen / take / route"]
+    Core["Host.connection → Host.dispatch<br/>one asyncio loop; sole host Store writer"]
+    Forker["reader.fork_parent<br/>forked before Host opens Store or starts threads<br/>fixed startup modules; owns child pidfds"]
+    Front["claude-reader<br/>reader._Reader<br/>queue, held callers and nonblocking reply sender"]
+    Query["Four claude-rq workers by default<br/>reader._WorkerProcess<br/>one interpreter and read-only connection each"]
+    Bulk["One claude-rbulk worker<br/>inventory by all only"]
+    Catalog["Committed Claude cards and catalog_meta<br/>catalog.Cards: core record hooks and bounded rebuild"]
+    DB["host.sqlite3<br/>Store records, events, receipts and journals"]
+    Native["Resident Claude NativeSession tasks<br/>writer, stdout, stderr, exit and controls"]
+    Neon["Antigravity Runtime.dispatch<br/>all operations enter this same core loop"]
+    Sync["Optional Syncer thread<br/>durability barriers and channel tail"]
+    Projector["Optional claude-projector process<br/>rows.sqlite3"]
+
+    CLI --> Socket
+    Socket --> Door
+    Socket --> CoreAccept
+    Door -->|"Reader verb and ready route"| Front
+    Door -->|"Every other packet"| CoreAccept
+    CoreAccept -->|"Reader on and eligible"| Front
+    CoreAccept -->|"Core verb or Reader off"| Core
+    Front --> Query
+    Front --> Bulk
+    Query -->|"Short read snapshot"| Catalog
+    Query --> DB
+    Bulk --> Catalog
+    Core --> Native
+    Core --> Neon
+    Core --> DB
+    DB -->|"record hook in the same transaction"| Catalog
+    Core --> Sync
+    Core --> Projector
+    Forker -.-> Door
+    Forker -.-> Front
+    Forker -.-> Query
+    Forker -.-> Bulk
+    Forker -.-> Projector
+```
+
+The fork parent owns only its exact children; the core remains the native
+session owner. A Reader never launches or controls a native process.
+`reader.fork_parent`, `reader._Children`, `reader.ReaderLink` and
+`reader.read_host` establish these boundaries. `host_start.start_admission`
+and `Host.__init__` retain the host lock and startup operation identity.
+The Reader switch is stored in `catalog_meta.reader`, defaulting to off;
+`FrontDoor.route` also requires a serving Catalog for card-based verbs.
+An in-process Host without a fork parent has no Reader service.
+
+## Exact routing, not a generic read/write split
+
+`reader.READER_VERBS` and `CATALOG_VERBS`, interpreted by
+`FrontDoor.route`, are the routing authority:
+
+| Route with Reader on | Methods |
+|---|---|
+| Reader; Catalog must serve | `state`, `list`, `program_activity`, `session`, `live`, `inventory`, `changes`, `quota`, `seat_facts` |
+| Reader; no Catalog readiness dependency | `receipt`, `permission_receipt`, `replay`, `subscribe`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incidents`, `incident`, `recoveries`, `quota_checks` |
+| Front door switch operation | `reader_switch` |
+| Core | Every other method, including `health`, `control_receipt`, `tool_snapshot`, launch/resume/reconnect, Send/steer, controls, context reads, account and observer operations, forget/reinstate, rows/sync switches, and **every `antigravity` operation** |
+
+When the Reader is off, reads run in the core. While the Catalog is not
+serving, its methods stay on the core: questions return `questions_not_ready`,
+`list` and `program_activity` await the background build, and `state` can use
+the record path (`Host.dispatch`, `Host.catalog_built`).
+Reader failure after an eligible handoff returns `ReaderUnavailable`; there
+is no load-dependent fallback to the core. A handed-off connection permits
+one request only. `inventory by all` uses the separate bulk worker; other
+inventory selectors use ordinary query workers.
+
+`Host.dispatch` awaits `Runtime.dispatch` for the outer `antigravity` verb.
+That await is **not** an executor boundary: a synchronous `Runtime.state`,
+`list`, `changes`, `select`, `inputs`, `events` or `turn_reply` body runs on
+the core until it returns. Stored-only Neon feed methods avoid transcript
+observation but do not gain Reader isolation. Claude context and control
+operations likewise remain core-owned because they can issue native controls
+or depend on live owner state.
+
+## What can hold the core, and what only waits
+
+`Host.connection` dispatches a request on the core and serializes its reply.
+An async wait releases the loop; synchronous Python, file operations, SQLite
+work and inline sync before the next await do not. There is no general
+per-verb CPU or wall-time deadline in `Host.dispatch`.
+
+| Work | Existing execution boundary and timing |
+|---|---|
+| Native frames | `NativeSession.stdout` → `frame` → `project`; state projection and its transaction execute on the core. Raw retention and inline durability can hold it. |
+| Neon methods | `Host.dispatch` → `antigravity.Runtime.dispatch`; no Reader or executor hop is added by the outer await. Cost depends on the selected method and retained data. |
+| Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` targets 12 ms of work inline or 6 ms in group mode; that is not a preemptive SQLite or commit deadline. |
+| Channel tail | `channels.tail_tick` checks resident readers every 50 ms in inline mode. Group mode uses the Syncer thread's tail and read coalescing instead. |
+| Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` schedules collection independently per live Claude process. |
+| Forget | `Host.run_forgets` deletes up to 2,000 rows per batch with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
+| Durability | Inline commits and raw fsync run synchronously. Optional group mode moves log/raw sync to `Syncer` and awaits barriers; some checkpoint/fallback work remains on the core. See `opc-rows.md` and the host manual. |
+
+These are code budgets and cadences, not measured latency guarantees.
+External observations must name the answering host's startup commit and their
+measurement interval; current source alone cannot assign a duration to a verb.
+
+## Reader queues, holds and release
+
+`reader._Reader` has a 256-waiting-request queue, four query workers by
+default and one bulk worker. Each worker runs the same read implementation
+in a short read-only transaction and ends the snapshot before sending.
+`reader.StatementBudget` cuts each SQLite statement after 7 million VM
+steps, the configured approximation of 200 ms of database work; it does not
+preempt arbitrary Python, raw-file reads or JSON encoding.
+
+Held `subscribe` and supported `since`/`wait` requests live in the front,
+not in occupied workers. Its `PRAGMA data_version` watcher runs every 20 ms,
+rechecks are scheduled at most 20 times per second, `wait` is at most 60 s,
+and at most 1,024 callers are held (`catalog/waits.py:hold_terms`,
+`hold_ready`; `reader._Reader`, `_Wake`). An abandoned sender is dropped
+after 30 s. A query unanswered for 30 s loses that caller; this is not an
+execution kill. Ended children use individual restart backoff of 1–30 s.
+Startup waits at most 5 s for Reader readiness,
+then the host serves regardless. The door waits at most 1 s for an incomplete
+first packet before handing it to the core.
+
+Under group sync, receipt-bearing reads can wait after their read snapshot
+ends for the published durability boundary. This is a separate wait from the
+SQLite statement budget (`syncer.reader_fence`, `wait_fence`).
+
+At core EOF the fork parent kills its exact door children immediately, gives
+its other exact children 2 s to end, then reaps them; it never signals a native
+session (`reader._Children.end_with_core`). Native sessions and their retained
+channels have a different lifetime.
+
+## Health is several different observations
+
+| Source | What it measures, and what it does not |
+|---|---|
+| `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes. It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
+| `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb attribution and busy fraction. It is not a complete end-to-end request trace. |
+| `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. |
+| `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/running/sending work, process RSS/CPU, door `to_core` / `to_reader`, and stage histograms. These calls do not enter the core verb timer. |
+| `call_timing.CallTimings.observe` | Native model-call send/first-token/last-token clocks, with late-read qualification. This is not the host IPC latency meter. |
+| `metrics.render`, `render_reader`; `scripts/oc_claude.py:main` | `oc.sh claude health` presents the above counters; `--json` retains the underlying fields. Health capability flags do not certify native work, collection or feature acceptance. |
+
+The stage clocks start when the front door takes a request, not when a client
+first attempts to connect. Add client timing to measure that missing interval.

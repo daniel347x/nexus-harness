@@ -59,7 +59,7 @@ EFFORT_VARIANTS = ('medium', 'high', 'xhigh', 'max')
 
 # @beacon[
 #   id=claude-headless@manager_quick_definition,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-manager,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Generates launch-local native manager-quick plus its -medium/-high/-xhigh/-max effort variants from the one quick-worker doctrine; inherited model and MCP tools, no native grandchildren.,
 # ]

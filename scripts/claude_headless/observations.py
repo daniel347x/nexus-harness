@@ -404,7 +404,7 @@ def watched_snapshot(host, target):
 
 # @beacon[
 #   id=opc@ObservationLedger,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; terminal/readback receipts survive lost replies and restart.,
 # ]

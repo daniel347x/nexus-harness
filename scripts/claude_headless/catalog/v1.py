@@ -331,7 +331,7 @@ def _encode(cursor):
 
 # @beacon[
 #   id=opc@catalog.list_v1,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=v1 list from the cards: list_view's rows, union selectors, window, role and socket narrowing, unpaged table order, byte-fit pages inside the first page's fence with today's cursor form (bound to the host incarnation passed in context); a window walks a cached plan from four index probes, and a union of two or more keys one from the keys' own indexes (candidates).,
 # ]

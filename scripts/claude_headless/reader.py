@@ -496,7 +496,7 @@ def _preload():
 
 # @beacon[
 #   id=opc@reader.fork_parent,
-#   slice_labels=opc-claude-restart,opc-runtime-code,
+#   slice_labels=opc-claude-restart,opc-runtime-code,opc-host-core,
 #   kind=ast,
 #   comment=Preloads bound published-snapshot host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that fixed commit snapshot; descriptor cleanup and no-Reader fallback stay here.,
 # ]
@@ -801,7 +801,7 @@ def _handoff_message(packet, context=None, took=None, flushed=None, via=None):
 
 # @beacon[
 #   id=opc@reader.ChildLink,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=A child of the fork parent the core keeps alive (each Reader process: the front, every query process, the bulk one; and item 69's second kind: R1's projector.main): forked on request running an entry already in memory, its own comm, one socket pair, ended by the core's end-of-file, restarted with its own 1 s to 30 s backoff, its messages read without waiting. start() waits a bounded time for its ready; send() never blocks.,
 # ]
@@ -969,7 +969,7 @@ class ChildLink:
 
 # @beacon[
 #   id=opc@reader.ReaderLink,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=The core's side of the Reader, a ChildLink for its front plus one per query process, the bulk one and the door (DECISION [ap:QEPPTB]; each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker and broker_door hand each worker, and the door, and the current front the two ends of one socket pair, never waiting; numbers read from status messages and the door's page without waiting (the front's stage histograms among them, kept across its restarts for health.reader.stages; handed_off and refused count the core's hand-offs and the door's); hand_off is one non-blocking send_fds carrying the front door's stamps, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
 # ]
@@ -1630,6 +1630,12 @@ def complete(work):
     raise RuntimeError('this verb needs the live core')
 
 
+# @beacon[
+#   id=opc@StatementBudget,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Interrupts each read-only SQLite statement after the calibrated VM-step budget; this is not a request wall-clock timeout and does not preempt Python, encoding or durability waits.,
+# ]
 class StatementBudget:
     """§6's cut on one read connection (item 69, 4: R1 applies it to the connection ``projector.open_read`` returns):
     200 ms of one statement's own SQLite work, ``STATEMENT_STEPS`` counted from each statement's start, never a clock
@@ -1887,7 +1893,7 @@ class _Wake:
 
 # @beacon[
 #   id=opc@reader._Reader,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
 #   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket and off the door's channel alike (DECISION [ap:QEPPTB]; the door told how many it took; overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; times every answered request's stages (STAGES) into per-kind histograms it sends the core once a second (health.reader.stages), and on a scratch host writes each request's stamps to a trace; on the core's end-of-file finishes within the cut and exits.,
 # ]
@@ -2614,9 +2620,9 @@ class _Request:
 
 # @beacon[
 #   id=opc@reader._worker_main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=One Reader worker process (a query process, or the bulk one), forked from the fork parent: exactly one worker in its interpreter (§6 as amended, DECISION [ap:SH1LT7]), with its own read-only autocommit query_only connection and the 200 ms StatementBudget cut; takes one request at a time from the front over the channel the core brokers, runs it in one snapshot ended before its reply is built (_Job.run and _Wake.run: the core's own code), sends the bytes back without blocking with its run's two stamps (began, ended: the front times the request's stages from them), reports its numbers to the core; exits on the core's end-of-file, outlives a front that goes and takes the next front's channel.,
+#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot before reply encoding, and any required durability fence waits without holding that snapshot.,
 # ]
 def _worker_main(sock, config):
     """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any

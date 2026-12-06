@@ -454,7 +454,7 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.result,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Classifies terminal results from same-generation primary assistant and rate facts. Confirmed annual failure retains exact recovery and explicit zero-result proof for a never-reached input; unknown effects never replay and weekly lockout keeps its halt.,
     # ]
@@ -874,7 +874,7 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.proved_loss,
-    #   slice_labels=opc-basic,opc-claude-restart,
+    #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=The one proved-loss classifier: retain exact login expiry before the distinct quota, interruption and crash cases. An unconfirmed annual auth hint is retained rather than treated as either a login failure or a generic resume.,
     # ]
@@ -1033,7 +1033,7 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.tick,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
     #   comment=The one-second supervision pass over what is live and what is due only (contract rev 1 §9): the host's lifecycle tick, the notice and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (a recovery's row read by its key); a recovery whose attention was set and that is no longer due passes. Without an agenda (a stand-in host), every recovery row, as before.,
     # ]
