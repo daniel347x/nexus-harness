@@ -37,7 +37,7 @@ def report(host, record, outcome):
 
 # @beacon[
 #   id=opc@adoption.takeover,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Decides one channels record at reconstruction or orphan recheck from its live witness and UUID lock, never state or owner: adopt the live process, drain a dead one through the normal exit path, or leave it uncertain and undamaged for a later host. Frozen retirements stay out of host.sessions.,
 # ]
@@ -205,6 +205,12 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
         store.put('receipts', sid, receipt, receipt['message_uuid'])
 
 
+# @beacon[
+#   id=opc@build,
+#   slice_labels=opc-claude-host-sessions,opc-claude-restart,
+#   kind=ast,
+#   comment=Rebuilds the exact channels generation at committed offsets without replay; a proved-live same-boot process can retain its valid monotonic settled span while gap work and blockers still reset it.,
+# ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
     starts as the constructor sets it. For a live process (same boot, proved by witness), a valid saved monotonic
@@ -335,7 +341,7 @@ def abandon_controls(session, controls):
 
 # @beacon[
 #   id=opc@adoption.catch_up,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Holds Send from attach until the suffix read and permission answers are done, then one observation readback (or the launch's initialize for a process never initialized), pending controls uncertain and settings and Workflowy readiness restored. Protocol replies and readbacks only, never user input; adoption does not depend on any answer.,
 # ]

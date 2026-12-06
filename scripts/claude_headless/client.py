@@ -223,7 +223,7 @@ class Client:
 
     # @beacon[
     #   id=opc@Client.request,
-    #   slice_labels=opc-claude-restart,opc-claude-seats,
+    #   slice_labels=opc-claude-restart,opc-claude-seats,opc-host-core,
     #   kind=ast,
     #   comment=One packet after connect; a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, asks again under the connect-wait rules (0.25 s to 2 s apart, a notice from 5 s, the caller's deadline); an observer makes one attempt. Never a resend after a possible write.,
     # ]

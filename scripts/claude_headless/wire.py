@@ -70,6 +70,12 @@ def array_items_raw(text):
         pos += 1
 
 
+# @beacon[
+#   id=opc@read_packet,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Reads one eight-byte-length-prefixed JSON object with the explicit 64 MiB payload limit; byte waits yield but decoding and parsing run synchronously on the caller's loop.,
+# ]
 async def read_packet(reader):
     length = struct.unpack('!Q', await reader.readexactly(8))[0]
     if length > IPC_LIMIT:
@@ -80,6 +86,12 @@ async def read_packet(reader):
     return value
 
 
+# @beacon[
+#   id=opc@write_packet,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Serializes one bounded JSON reply synchronously before framed writes and asynchronous drain, returning payload bytes for the core metrics boundary.,
+# ]
 async def write_packet(writer, value):
     """Write one framed packet; answers its payload size in bytes (the core's metrics hook reads it)."""
     payload = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')

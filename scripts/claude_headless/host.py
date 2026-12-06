@@ -724,7 +724,7 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.close_input,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=The shared-predicate EOF admission point. Login expiry may disregard only its own scheduled handoff; native work or a cancelled or superseded handoff revokes the authorization before the writer closes input.,
     # ]
@@ -1009,7 +1009,7 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.writer,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1); a user input that failed past its guard (its write or its stdin_written evidence) goes to the release, which marks it uncertain before the writer writes again, never withheld (fix zeta leg 4). A close's stdin_closed follows its EOF (on channels the write of its end_session: H1), so a close journaled as ended has always ended input. A close is never re-attempted; one that does not end input (revoked, its end_session withheld, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
     # ]
@@ -1363,7 +1363,7 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.project,
-    #   slice_labels=opc-claude-seats,opc-rows,
+    #   slice_labels=opc-claude-seats,opc-rows,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Project native-frame operating state (distinct from row projection): isolates Agent scopes, consumes stream_event boundaries for usage/completed_call, early tool tracking, settlement resets and context_revision, dispatches control_request to permission, tracks same-key Workflowy outcomes and annual-auth turn activity; ignores system/thinking_tokens and never treats synthetic diagnostics as model/usage witnesses.,
     # ]
@@ -2223,7 +2223,7 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.exited,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Await channel pidfd once (pipes keep their PID-exit observer), then journal exit before drain EOF with adopted unknown codes explicitly null; close only local input/owned UUID fd and release the settled owner, never a timeout-driven kill.,
     # ]
@@ -2277,7 +2277,7 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.send,
-    #   slice_labels=opc-basic,opc-claude-seats,
+    #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one transaction with no await (clarification 144), its live state sharing that commit/abort boundary (a rollback puts the record and pending set back exactly; its input is queued for the writer only once committed: R2 leg 13), and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)); a duplicate's stored receipt not yet written is answered after the barrier too (clarification 141).,
     # ]
@@ -2536,7 +2536,7 @@ class NativeSession:
 class Host:
     # @beacon[
     #   id=opc@Host.__init__,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
     #   comment=Open the exclusive Store, capture immutable startup published-source identity for health and start receipts, and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader, rows, sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
     # ]
@@ -2739,7 +2739,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.finalize_start_ready,
-    #   slice_labels=opc-claude-restart,
+    #   slice_labels=opc-claude-restart,opc-host-core,
     #   kind=ast,
     #   comment=After late binding, asynchronously probes ordinary health and one bounded list page and shares the operation's exact factual ready/notice finalizer; no early endpoint, whole-inventory readiness dependency, physical recovery coordinator, native launch or semantic replay.,
     # ]
@@ -2830,7 +2830,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.forget,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,
     #   kind=ast,
     #   comment=Admit exact proved-gone conversations by committing an archived tombstone and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
     # ]
@@ -2959,7 +2959,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.run_forgets,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,
     #   kind=ast,
     #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; the per-session table list then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
     # ]
@@ -3094,7 +3094,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.measure_loop_lag,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
     #   comment=Serve-owned one-second ticker records wake-up lateness over the last 60 seconds; reschedule from each observed wake rather than busy-looping missed ticks, with no control, restart or recovery action.,
     # ]
@@ -3111,7 +3111,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.load_health,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-host-core,
     #   kind=ast,
     #   comment=Additive cheap load facts: committed queued/running set and exact event debt (in file mode the Projector's own, projector.health, R1.10), 60-second ticker lag maximum, this start's timings, walk and counts (startup) and existing bound-receipt instant, plus WAL stat and available filesystem bytes; unreadable sets are not perpetual catch-up debt.,
     # ]
@@ -3375,7 +3375,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.reconstruct,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Route Antigravity records to their separate native owner without Claude recovery; Claude channels still go to adoption first, then witness and UUID-lock reconciliation, raw gaps, exact receipts and the existing proved-loss classifier commit together. No uncertain owner replays input or becomes an empty conversation.,
     # ]
@@ -3833,7 +3833,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.launch,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged; a return fork's proof (fork_return_proof, spec [ap:1AJIEE] §6.3) is verified outside the lock and by fork_base's third branch under it, never persisted. Under group sync (line R2) its journal is two deferred scopes, a barrier before the spawn and one before the answer, and its directories and files, its own and the builder's, are made with no sync on the core's thread and synced by the round the barrier before the spawn waits for (clarification 134(2)(ii), item 139); its parts are timed (134(2)(iii)).,
     # ]
@@ -4331,7 +4331,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.reconnect,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Idempotent exact-conversation transport restoration under the shared reconnect_blockers rule; a tombstone refuses with its History key before role or path checks; a proved-gone owner's dead-generation markers and uncertain inputs are released with a logged incident, never replayed; a live owner is reused.,
     # ]
@@ -4488,7 +4488,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.lifecycle_tick,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the start's selection notes (and any old-path inventory) are let go, with one malloc_trim, once the Catalog serves with no build or restage owed, which is also when the cards' settled is stamped once for the start by index (settled_stamp), and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
@@ -4623,9 +4623,9 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.release_ended,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=After journaled exit and settled drains, close channel reader descriptors and drop the in-memory owner (its card no longer resident); state/list/replay/receipts/release/resume then read its stored record, exactly as after a host restart.,
+    #   comment=Reclaims the resident session and channel descriptors only after journaled owner absence and successful drain storage; collection does not remove its durable evidence.,
     # ]
     def release_ended(self, session):
         """Host.sessions holds live owners only. A session whose process exited, whose drains settled and whose exit
@@ -4726,7 +4726,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.reconcile_pending_inputs,
-    #   slice_labels=opc-basic,opc-claude-seats,
+    #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Settles user inputs from named primary results of any origin; same-generation started or delivered-steer evidence before an idle closed result releases unmatched holds as stale uncertain (never a mere Send acknowledgement). Recovery-action receipts keep their user-origin-only rule. Journals each in one batch, also on reconstruct; never replays or uses time.,
     # ]
@@ -4983,9 +4983,9 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.dispatch,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Route Antigravity through its existing native owner, admitting stored events, turn replies and feed reads while stopping; Catalog reads, native controls, accounts, observation and exact Send barriers keep their existing contracts.,
+    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop; an await of native dispatch is not read isolation. Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads remain available during a stop."""
@@ -5334,6 +5334,12 @@ class Host:
             return self.clear_infrastructure_error(**params)
         raise coded(ValueError('unknown method'), UNKNOWN_METHOD)
 
+    # @beacon[
+    #   id=opc@Host.connection,
+    #   slice_labels=opc-host-core,
+    #   kind=ast,
+    #   comment=Authenticates local framed IPC, offers the first packet to Reader routing, then times core dispatch through reply drain; serialization is synchronous and handed-off reads never enter these verb counters.,
+    # ]
     async def connection(self, reader, writer, first=None):
         oversize = {'ok': False, 'error': 'oversize_response',
                     'message': 'response exceeds 64 MiB; read raw records in slices',
@@ -5425,7 +5431,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.begin_shutdown,
-    #   slice_labels=opc-basic,opc-claude-restart,
+    #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
     #   kind=ast,
     #   comment=SIGTERM stops the existing listener and new mutations, pauses channel readers and scheduling, then drains admitted Claude and Antigravity writer frames. It never closes native input, retires, interrupts or signals a useful native session.,
     # ]
@@ -5487,7 +5493,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.serve,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
     #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel (with a front door attached its listener accepts each connection in one pass, [ap:BQKQDF] 133), readiness, supervision and row lifecycle; the channel tail is tail_tick inline and the Syncer's raw round under group sync (line R2); the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
     # ]

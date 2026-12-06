@@ -100,7 +100,7 @@ per-verb CPU or wall-time deadline in `Host.dispatch`.
 |---|---|
 | Native frames | `NativeSession.stdout` → `frame` → `project`; state projection and its transaction execute on the core. Raw retention and inline durability can hold it. |
 | Neon methods | `Host.dispatch` → `antigravity.Runtime.dispatch`; no Reader or executor hop is added by the outer await. Cost depends on the selected method and retained data. |
-| Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` uses an approximately 12 ms background work budget; that is not a preemptive SQLite or commit deadline. |
+| Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` targets 12 ms of work inline or 6 ms in group mode; that is not a preemptive SQLite or commit deadline. |
 | Channel tail | `channels.tail_tick` checks resident readers every 50 ms in inline mode. Group mode uses the Syncer thread's tail and read coalescing instead. |
 | Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` schedules collection independently per live Claude process. |
 | Forget | `Host.run_forgets` deletes up to 2,000 rows per batch with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |

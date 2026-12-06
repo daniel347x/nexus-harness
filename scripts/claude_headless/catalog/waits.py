@@ -79,7 +79,7 @@ def hold_terms(method, params):
 
 # @beacon[
 #   id=opc@catalog.hold_ready,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=From one read-only connection, whether a held request now has something to answer: the session's card version past V; for changes the same indexed question asked with limit 1; for rows_changed R1's installed readiness (set_rows_ready) or else a row past (since_changed, after_seq) in its scope.,
 # ]

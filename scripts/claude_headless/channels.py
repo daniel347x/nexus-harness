@@ -193,7 +193,7 @@ class Reader:
 
 # @beacon[
 #   id=opc@channels.Process,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=NativeSession-compatible FIFO/file seam: pidfd wakes exit once without idle polls and waitpid reaps only our child; attach preserves unknown codes, readers end after proved exit, and end_input journals one end_session through the owning session.,
 # ]
@@ -454,7 +454,7 @@ def _retained_fds(pid, run_dir, identity):
 
 # @beacon[
 #   id=opc@channels.attach,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Attach the exact live process and channels at committed offsets. Claude protocol 1 retains fd 0/1/2 checks; an ACP recorded identity requires one current descriptor per exact device/inode/mode/status-flags tuple even after stdio log redirection. No missing or ambiguous match installs a writer.,
 # ]
@@ -524,7 +524,7 @@ def pending_write_bytes(process):
 
 # @beacon[
 #   id=opc@channels.tail_tick,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=The sole 50 ms channel poll for Claude and Antigravity: stat each resident channel reader once and wake only for new bytes, errors or proved exit; idle sessions have no poll task or wake, and pipes are untouched.,
 # ]

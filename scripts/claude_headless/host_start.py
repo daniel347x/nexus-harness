@@ -19,6 +19,12 @@ def _identity_from_file(path):
     return published_source.identity_from_file(path)
 
 
+# @beacon[
+#   id=opc@start_admission,
+#   slice_labels=opc-host-core,opc-claude-restart,
+#   kind=ast,
+#   comment=Admits an external host start against existing physical-transition ownership using owed operation rows; inherited driver starts retain their already-admitted lock and operation identity.,
+# ]
 @contextmanager
 def start_admission(root, operation_id=None, *, inherited=False):
     """External starts honor existing transition ownership; admitted driver children don't relock it.

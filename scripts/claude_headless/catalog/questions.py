@@ -254,6 +254,12 @@ def _selected(context, by, value, after):
     return v1._primary(db, after, _END)  # all
 
 
+# @beacon[
+#   id=opc@inventory,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Answers indexed Claude inventory by one declared selector with paged complete-through identity; explicit maintenance by all uses the Reader bulk lane, not every ordinary list request.,
+# ]
 def inventory(db, **params):
     """The sessions one key selects, at any age (``window``: recency inside it, no tombstone), paged by sid;
     ``newest: N`` answers the N most recently active in one page."""
@@ -311,6 +317,12 @@ def _after(ids, last):
 
 # --------------------------------------------------------------------------------------------------- changes
 
+# @beacon[
+#   id=opc@changes,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Pages committed Claude card changes in version order for an optional stable key; its version is complete through the returned prefix, and callers carry it into their next follow.,
+# ]
 def changes(db, **params):
     """The cards changed since ``since`` (a version from an earlier answer, 0 at first), in version order, optionally
     of one stable key. ``version`` is the version this answer is complete through: the last row's while

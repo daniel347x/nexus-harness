@@ -336,7 +336,7 @@ def _input_turn(receipt: dict):
 
 # @beacon[
 #   id=oc-claude@_read_turn,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Full Claude turn-end oracle for seat_turn, status, and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle BACKGROUND_BUSY_KINDS (background_tasks, wake_pending, watches) to waiting, populates owner and resumable, and escalates recorded result errors via _turn_error to attention.,
 # ]
@@ -428,7 +428,7 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude JSON status view (oc.sh claude status): calls _read_turn and exposes real turn.phase (preserving waiting) directly without word-property erasure.,
+#   comment=Exposes the Claude turn phase and reasons from _read_turn alongside the host busy predicate and retained diagnostics; waiting remains a distinct phase even when busy is true.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
     host, eid = _resolve(execution_id, host, wait=wait)
@@ -478,7 +478,7 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
 
 # @beacon[
 #   id=oc-claude@wait_ready,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Observes launch/settings and Workflowy readiness with fast host attempts inside the existing ready budget; a host gap stays pending. Preserves fixed background forks with no startup turn and legacy result/idle proofs; never kills or resends.,
 # ]
@@ -1424,9 +1424,9 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 
 # @beacon[
 #   id=oc-claude@wait,
-#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Claude blocking wait loop polling _read_turn using real turn.phase (preserving waiting in output), mapping phases to exit codes (0 done, 2 running/waiting, 4 attention, 5 unknown, 9 handed over) and checking fork final text.,
+#   comment=Observes one Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; UNKNOWN retries to the caller deadline and done never closes the process. Preserves waiting, fork text and exits 0 done, 2 live, 4 attention, 5 unknown and 9 handed over.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
