@@ -463,6 +463,7 @@
     // The actual shared presenter, not a second renderer: cold then held pages
     // at both phone widths and desktop, normal and Maximized.
     fx.assetReply=null;fx.catalog={status:200,body:{schemaVersion:1,docks:[],groups:[],errors:[]}};
+    fx.markdown=()=>'# Refresh fixture\n\nExact held document.';
     for(const width of [375,390,1280]){
       frameEl.style.width=width+'px';frameEl.style.height='844px';await load();
       fx.statusReply={schemaVersion:1,brokerInstance:'fixture broker',availability:'recent',

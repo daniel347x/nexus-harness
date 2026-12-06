@@ -64,8 +64,8 @@
         const work=q.account==='work',now=Date.now()/1000;
         if(!['personal','work'].includes(q.account))throw new Error('account quota must be explicitly labelled');
         d={schemaVersion:1,backend:'usage',ageSeconds:42,now,refreshing:false,claude:{ok:true,account:{label:q.account},windows:[
-          {label:'weekly',percent:work?81:45,resets_at:now+(work?172800:50400)},
-          {label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}};
+          {kind:'weekly_all',label:'weekly',percent:work?81:45,resets_at:now+(work?172800:50400)},
+          {kind:'weekly_scoped',label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}};
       }
       else if(u.pathname==='/api/claude/account-switch'&&opts.method==='POST'){
         fx.accountPosts.push(body);d=env({operation:fx.accountOperation={id:body.operationId,account:body.account,phase:fx.accountPhase,canCancel:fx.accountPhase==='waiting'}});
