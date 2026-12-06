@@ -1,6 +1,7 @@
 """Account-aware quota integration: offline native commands and private state only."""
 import json
 from concurrent.futures import ThreadPoolExecutor
+import sys
 
 import pytest
 
@@ -8,6 +9,7 @@ import oc_usage_neon as neon
 
 NOW = 1_800_000_000.0
 NATIVE_COMMAND = neon._native_command
+ENGINE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin"
 
 
 @pytest.fixture(autouse=True)
@@ -109,15 +111,72 @@ def test_observation_projection_keeps_its_clock_and_does_not_invent_a_refill():
 
 
 def test_native_command_is_only_the_official_current_login_usage_read(monkeypatch):
+    from claude_headless import antigravity
     from types import SimpleNamespace
     seen = []
     monkeypatch.setenv("GEMINI_API_KEY", "never forward")
     monkeypatch.setattr(neon.subprocess, "run", lambda command, **kwargs:
                         seen.append((command, kwargs)) or SimpleNamespace(returncode=0, stdout=json.dumps(payload())))
     result = NATIVE_COMMAND()
-    assert seen[0][0] == ["agy", "usage", "--json"]
+    assert seen[0][0] == [antigravity.CLI, "usage", "--json"]
     assert "GEMINI_API_KEY" not in seen[0][1]["env"]
     assert "NEVER RETAIN" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("caller", ["read_all", "read_usage"])
+def test_native_callers_resolve_shared_executable_under_engine_path(tmp_path, monkeypatch, caller):
+    """Run the actual native command through each registry caller, outside the service PATH."""
+    from claude_headless import antigravity
+    import oc_subscriptions as subs
+    binary = tmp_path / "local-bin" / "agy"
+    binary.parent.mkdir()
+    receipt = tmp_path / "native-invocations.jsonl"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        f"with pathlib.Path({str(receipt)!r}).open('a') as output:\n"
+        "    output.write(json.dumps({'argv': sys.argv[1:], 'path': os.environ['PATH'],\n"
+        "                             'api_key_present': 'GEMINI_API_KEY' in os.environ}) + '\\n')\n"
+        f"print({json.dumps(payload())!r})\n"
+    )
+    binary.chmod(0o700)
+    monkeypatch.setattr(antigravity, "CLI", str(binary))
+    monkeypatch.setattr(neon, "_native_command", NATIVE_COMMAND)
+    monkeypatch.setenv("PATH", ENGINE_PATH)
+    monkeypatch.setenv("GEMINI_API_KEY", "never forward")
+    subs.enroll_neon("neon:personal", "one@example.invalid")
+    def read():
+        if caller == "read_all":
+            return next(row for row in subs.read_all("neon") if row["id"] == "neon:personal")
+        return subs.read_usage("neon:personal")
+    first, cached = read(), read()
+    assert first["provider_data"]["measurement"] == "native", first
+    assert first["windows"][0]["remaining"] == 70
+    assert cached["observed_at"] == first["observed_at"]
+    assert [json.loads(line) for line in receipt.read_text().splitlines()] == [
+        {"argv": ["usage", "--json"], "path": ENGINE_PATH, "api_key_present": False}]
+    state = neon.native_state()
+    assert state["next_read_at"] - state["last_attempt_at"] == 3600
+    assert state["error"] is None
+    assert "NEVER RETAIN" not in json.dumps(state)
+
+
+def test_missing_native_executable_names_path_and_retains_prior_observations(tmp_path, monkeypatch):
+    """An actual failed exec names its canonical path and consumes only the private reserved hour."""
+    from claude_headless import antigravity
+    first = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload)
+    binary = tmp_path / "missing-local-bin" / "agy"
+    monkeypatch.setattr(antigravity, "CLI", str(binary))
+    monkeypatch.setattr(neon, "_native_command", NATIVE_COMMAND)
+    monkeypatch.setenv("PATH", ENGINE_PATH)
+    failed = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path)
+    assert str(binary) in failed["error"]
+    assert "FileNotFoundError" in failed["error"] and "previous observations are retained" in failed["error"]
+    assert failed["accounts"] == first["accounts"]
+    assert failed["last_success_at"] == NOW
+    assert failed["last_attempt_at"] == NOW + 3600
+    assert failed["next_read_at"] == NOW + 7200
+    assert neon.refresh_native_quota(now=NOW + 3601, cache_dir=tmp_path) == failed
 
 
 def test_operator_declaration_binds_only_future_observations_and_never_switches_auth(tmp_path):

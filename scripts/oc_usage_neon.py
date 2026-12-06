@@ -60,11 +60,12 @@ def native_state(cache_dir=api._CACHE_DEFAULT):
 
 
 def _native_command():
-    """Invoke only the official active-login quota command, never an auth or account switch."""
+    """Use the native host's canonical executable, independent of the caller's PATH, for quota only."""
+    from claude_headless.antigravity import CLI
     env = {key: value for key, value in os.environ.items() if key not in {
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CLOUD_ACCESS_TOKEN", "GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}}
-    result = subprocess.run(["agy", "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+    result = subprocess.run([CLI, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, timeout=30, env=env)
     if result.returncode:
         raise api.ProviderError(f"The native quota command exited {result.returncode}; no diagnostic body was retained")
@@ -135,10 +136,10 @@ def parse_native_quota(payload, observed_at):
 #   id=oc-usage-neon@refresh_native_quota,
 #   slice_labels=opc-neon-usage,
 #   kind=ast,
-#   comment=Reserve one durable provider-wide hour before the official active-login quota read; all callers accounts failures and refreshes share the same lock and attempt clock while earlier observations remain intact.,
+#   comment=Reserve one durable provider-wide hour before the official active-login quota read through the native host's canonical executable; all callers accounts failures and refreshes share the lock and attempt clock while a missing executable is named and earlier observations remain intact.,
 # ]
 def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None):
-    """At most one actual quota invocation per hour, including failed and interrupted attempts."""
+    """Reserve every attempt for an hour; name a missing executable and retain prior observations on failure."""
     target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
     with api._locked(target):
         state = native_state(cache_dir)
@@ -178,6 +179,9 @@ def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None):
             state.update(response=raw, response_observed_at=observed_at,
                          response_declaration=declaration if declaration == neon_declaration() else None)
             publish(raw, observed_at)
+        except FileNotFoundError as error:
+            state["error"] = (f"Native quota read failed (FileNotFoundError): executable {error.filename!r} "
+                              "was not found; previous observations are retained")
         except Exception as error:
             state["error"] = f"Native quota read failed ({type(error).__name__}); previous observations are retained"
         api._save(target, state)

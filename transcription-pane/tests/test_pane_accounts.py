@@ -392,6 +392,18 @@ class StatusReadingTests(SwitchFixture):
         self.assertEqual(reading['labels'], [])
         self.assertEqual(reading['accounts'], [])
 
+    def test_revoked_annual_metadata_reaches_context_without_private_fields(self):
+        payload = self.machine.status()
+        row = payload['accounts'][1]
+        row['annual_enrollment'] = {'label': 'work', 'phase': 'revoked', 'revision': '1' * 32,
+            'minted_at': '2027-06-01T17:32:11Z', 'deadline': '2028-05-31T17:32:11Z',
+            'token': 'FAKE BEARER', 'authorization_url': 'private native link'}
+        public = claude_accounts.public_status(payload)['accounts'][1]['annual_enrollment']
+        self.assertEqual(public['phase'], 'revoked')
+        self.assertEqual(public['revision'], '1' * 32)
+        self.assertNotIn('FAKE BEARER', json.dumps(public))
+        self.assertNotIn('private native link', json.dumps(public))
+
     def test_a_status_that_cannot_name_the_selected_label_is_unusable(self):
         self.assertIsNone(claude_accounts.public_status({'accounts': [{'label': 'personal'}]}))
         self.assertIsNone(claude_accounts.public_status(['work']))

@@ -67,6 +67,58 @@ def test_enabled_monthly_room_admits_after_weekly_limit(monkeypatch, overage, fo
     assert result["quota"]["extra_usage_available"]
 
 
+@pytest.mark.parametrize("follow_up", [False, True])
+@pytest.mark.parametrize("overage", [False, True])
+def test_report_support_never_uses_enabled_paid_room(monkeypatch, follow_up, overage):
+    monkeypatch.setattr(B, "_quota_usage", lambda account, now: reading())
+    with pytest.raises(B.SeatError) as error:
+        B.quota_guard(None, role="worker", records=[record(isUsingOverage=overage)], account=ACCOUNT,
+                      labels={"row": "RESEARCH.explain"}, settings=B.load_settings({}, {}), now=NOW,
+                      out=lambda _: None, follow_up=follow_up)
+    assert error.value.exit_code == B.EXIT_QUOTA
+
+
+def test_manager_paid_admission_and_support_subscription_room_are_unchanged(monkeypatch):
+    monkeypatch.setattr(B, "_quota_usage", lambda account, now: reading())
+    common = dict(account=ACCOUNT, labels={"row": "RESEARCH.explain"}, settings=B.load_settings({}, {}),
+                  now=NOW, out=lambda _: None)
+    assert B.quota_guard(None, role="manager", records=[record()], **common)["quota"]["extra_usage_available"]
+    roomy = record(status="allowed", unifiedWindows={"seven_day": {"utilization": .5, "resetsAt": NOW + 3600}})
+    B.quota_guard(None, role="worker", records=[roomy], **common)
+
+
+def test_report_support_does_not_spend_extra_when_only_the_five_hour_window_is_full(monkeypatch):
+    monkeypatch.setattr(B, "_quota_usage", lambda account, now: reading())
+    full = record(status="allowed", unifiedWindows={
+        "seven_day": {"utilization": .5, "resetsAt": NOW + 3600},
+        "five_hour": {"utilization": 1.0, "resetsAt": NOW + 100},
+    })
+    with pytest.raises(B.SeatError, match="five-hour subscription room"):
+        B.quota_guard(None, role="worker", records=[full], account=ACCOUNT, labels={"row": "RESEARCH.explain"},
+                      settings=B.load_settings({}, {}), now=NOW, out=lambda _: None)
+
+
+@pytest.mark.parametrize("kind", ["weekly_all", "five_hour"])
+def test_report_support_sees_a_full_selected_login_meter_without_a_native_frame(monkeypatch, kind):
+    usage = {**reading(), "windows": [{"kind": kind, "percent": 100, "resets_at": NOW + 3600}]}
+    monkeypatch.setattr(B, "_quota_usage", lambda account, now: usage)
+    with pytest.raises(B.SeatError, match="selected login.*current usage meter"):
+        B.quota_guard(None, role="worker", records=[], account=ACCOUNT, labels={"row": "RESEARCH.explain"},
+                      settings=B.load_settings({}, {}), now=NOW, out=lambda _: None)
+
+
+@pytest.mark.parametrize("change", [
+    {"observed_at": NOW - U.CLAUDE_TTL - 1}, {"account": {"label": "another", "identity": "another-login"}},
+    {"windows": [{"kind": "weekly_scoped", "percent": 100, "resets_at": NOW + 3600}]},
+    {"windows": [{"kind": "weekly_all", "percent": 100, "resets_at": NOW - 1}]},
+])
+def test_report_support_does_not_turn_old_other_login_or_scoped_meter_data_into_a_wall(monkeypatch, change):
+    usage = {**reading(), "windows": [{"kind": "weekly_all", "percent": 100, "resets_at": NOW + 3600}], **change}
+    monkeypatch.setattr(B, "_quota_usage", lambda account, now: usage)
+    B.quota_guard(None, role="worker", records=[], account=ACCOUNT, labels={"row": "RESEARCH.explain"},
+                  settings=B.load_settings({}, {}), now=NOW, out=lambda _: None)
+
+
 @pytest.mark.parametrize("extra", [
     {"is_enabled": False}, {"user_disabled": True}, {"spend_limit_reached": True},
     {"used_credits": 4000}, {"used_credits": 4500}, {"disabled_reason": "out_of_credits"},

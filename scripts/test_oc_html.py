@@ -222,6 +222,34 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     assert page['createdAt'] == T0 != world['clock']['now'], 'creation is not the opener clock'
 
 
+@pytest.mark.parametrize('update', [False, True])
+def test_report_start_receipt_and_printed_command_reach_the_same_allocator_aware_worker(world, monkeypatch, update):
+    import oc_seat
+    import oc_seat_posture as posture
+    if update:
+        opened(world)
+    receipt = {}
+    lines = opened(world, reuse='[ap:RPT001]' if update else None, receipt_out=receipt)
+    argv = receipt['report']['start']
+    assert '--model' not in argv and '--variant' not in argv
+    assert '--row RESEARCH.explain' in next(line for line in lines if line.startswith('start '))
+    monkeypatch.setattr(posture, 'disabled', lambda: False)
+    monkeypatch.setattr(posture, 'closed_families', lambda _p: posture.Closure({'claude': ['the program line']}))
+    monkeypatch.setattr(posture, 'read_bands', lambda: ({'claude': 'cold', 'neon': 'cold'}, 'now', None))
+    monkeypatch.setattr(posture, 'read_ladders', lambda: (
+        {'prose_writers': {'preferred': ['opus55-xhigh', 'neon-xhigh']}}, posture.LADDERS_PAGE))
+    monkeypatch.setattr(posture, 'posture_lines', lambda *a, **kw: [])
+    monkeypatch.setattr(oc_seat, 'seal_warning', lambda _p: None)
+    monkeypatch.setattr(oc_seat, 'then_start', lambda *a: None)
+    monkeypatch.setattr(oc_seat, 'no_doorbell', lambda _sid: 0)
+    started = []
+    monkeypatch.setattr(oc_seat, 'start_quick', lambda **kw: started.append(kw) or 'agy-report')
+    args = oc_seat.parser().parse_args(argv[2:])
+    assert oc_seat.cmd_quick(args) == 0
+    assert started[0]['agent'] == 'quick-neon-xhigh'
+    assert started[0]['program'] == '[ap:PROGAA]' and started[0]['row'] == 'RESEARCH.explain'
+
+
 @pytest.mark.parametrize('change,message', [
     ({'name': 'x' * 61}, '1 to 60 characters'),
     ({'brief': ' \n ', 'trigger': 'discretion'}, 'the brief is empty: a report at your discretion names its DECISION'),

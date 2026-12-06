@@ -2167,21 +2167,70 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   id=oc-seat@worker_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=A quick worker start (oc.sh seat quick, never a helper) against its program's closures, read once by its call site (closed_families, bounded) and shared with its posture lines. A DeepSeek subscription pool the program closes steps down by room among the open DeepSeek pools through step_down, as an ordinary helper name does, with one line naming the closure and where it was read; none open, or a company-facing program, stops the start with nothing started. Any other choice, and an open pool, starts as asked; an unreadable line warns once.,
+#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain report writers use the recorded prose worker seat or their default, then the existing prose_writers step_down ladder when closed or walled; the selected Claude login must have subscription room, never paid extra usage. Preserve company-facing exclusions and one explanation. Other workers retain the existing DeepSeek closed-pool choice and posture warnings.,
 # ]
 def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
-                closure=None) -> tuple[str, str | None, str | None]:
+                closure=None, row: str | None = None) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a quick worker started by `oc.sh seat quick` (a helper's is helper_seat). `closure` is
     its program's closed_families, read once at the call site and given to its posture lines too, which name a closed
-    family and never recommend one. Only a DeepSeek subscription pool the program closes moves the start: the same
+    family and never recommend one. For ordinary workers only a DeepSeek pool the program closes moves the start: the same
     step_down by room on the helpers ladder an ordinary helper name gets (closed and wall pools skipped, ladder order
     breaking ties), with one printed line. It never leaves the DeepSeek pools, so with none open, or in a
     company-facing program, it stops with nothing started. Any other family, and an open pool, starts as asked; a
     closed non-DeepSeek choice is named by the posture lines (stepping it down its role's ladder needs a reading of the
-    start's role this call site does not have). An unreadable recorded line warns once and starts as asked."""
+    start's role this call site does not have). RESEARCH.explain supplies the report writer's role: use its recorded
+    prose worker default, then step_down on prose_writers for a closed or walled family. Check the selected Claude
+    login through the existing subscription-only quota guard before choosing it; actual launch repeats that guard
+    on its captured account. Unknown readings warn, never invent room or a wall."""
     import oc_seat_posture as posture
     closure = closure or posture.Closure()
     families = posture.call_families()
+    if row == "RESEARCH.explain" and not posture.disabled():
+        from oc_view_research import company_facing, non_chinese_agent
+        requested = agent
+        default = closure.seats.get("prose worker")
+        if default and not model:
+            candidate = str(default).removeprefix("quick-")
+            if posture.model_of_agent(f"quick-{candidate}"):
+                agent, variant = f"quick-{candidate}", None
+            else:
+                print(f"⚠️🎛️ the allocator's prose worker seat {default!r} is unreadable; using {agent}.", flush=True)
+        family = posture.family_of(model or posture.model_of_agent(agent), families)
+        bands, at, error = posture.read_bands()
+        warnings = [w for w in (closure.warning, error) if w]
+        blocked = set(closure.families) | {f for f, band in (bands or {}).items() if band == "wall"}
+        # A family's other logins may have room while the selected new-work login is already spending extra usage.
+        # Reuse native admission, without spawning, changing accounts or granting that paid allowance to support.
+        if "claude" not in blocked and (family == "claude" or family in blocked):
+            import oc_backend
+            try:
+                host = oc_backend.connect(wait=False)
+                oc_backend.quota_guard(host, role="worker", labels={"row": row}, out=lambda _line: None)
+            except oc_backend.SeatError as exc:
+                if exc.exit_code == oc_backend.EXIT_QUOTA:
+                    blocked.add("claude")
+                    warnings.append(f"selected Claude login has no subscription room ({exc})")
+                else:
+                    warnings.append(f"selected Claude login could not be checked ({exc})")
+        company = company_facing(program)
+        if family in blocked or company and not non_chinese_agent(agent):
+            ladders, source = posture.read_ladders()
+            rungs = posture.helper_rungs(ladders or {}, company_facing=company, ladder_name="prose_writers")
+            if company:
+                rungs = [r for r in rungs if non_chinese_agent(r if r.startswith("quick-") else f"quick-{r}")]
+            available = {"prose_writers": {"preferred": rungs}}
+            rung = posture.step_down(agent, blocked, available, families, model=model, bands=bands,
+                                     ladder_name="prose_writers")
+            if rung is None:
+                raise SystemExit(f"❌ no report writer seat is open on the prose_writers ladder {source}; "
+                                 f"closed or walled families: {', '.join(sorted(blocked)) or 'none'}. Nothing started.")
+            agent, model, variant = rung.agent, None, None
+        print(f"🎛️ report writer starts on {agent}: allocator prose worker default, then the next open prose_writers "
+              f"rung when closed or walled; Claude uses subscription room only"
+              + (f", not {requested}" if agent != requested else "")
+              + (f" · posture {at}" if at else "")
+              + "".join(f"; {warning}" for warning in warnings) + ".", flush=True)
+        return agent, model, variant
     family = posture.family_of(model or posture.model_of_agent(agent), families)
     if family not in posture.DEEPSEEK_POOLS or family not in closure.families:
         if closure.warning:
@@ -5054,7 +5103,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; a worker's program closures are read once for worker_seat and its posture lines; forward explicit GPT-6.2 replay overrides. Valid inline self-forks read no stdin; file titles load during parsing and refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row to worker_seat so automatic report writers use their prose ladder and subscription room. Forward explicit GPT-6.2 replay overrides. Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5205,7 +5254,8 @@ def cmd_quick(a) -> int:
         if not (parent_seat or helper):
             import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
             closure = posture.Closure() if posture.disabled() or not program else posture.closed_families(program)
-            agent, model, variant = worker_seat(agent, model=model, variant=variant, program=program, closure=closure)
+            agent, model, variant = worker_seat(agent, model=model, variant=variant, program=program, closure=closure,
+                                                **({"row": row} if row == "RESEARCH.explain" else {}))
             for posture_line in posture.posture_lines([("implementers", "worker", model or posture.model_of_agent(agent))],
                                                       flag="--agent", closure=closure):
                 print(posture_line, flush=True)

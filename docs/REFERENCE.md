@@ -1013,6 +1013,11 @@ folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on
 (`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
 and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
+The printed start and structured `report.start` both go through `seat quick` with row `RESEARCH.explain`.
+Opus xhigh remains the default. At launch, the program's allocator `prose worker` seat default takes precedence;
+closed or walled families step down on the existing `prose_writers` ladder, with company-facing exclusions.
+The selected Claude login is checked separately from its family: report support uses subscription room, never
+paid extra usage reserved for Managers. Updates through `--reuse` follow the same launch path. Nothing running is moved.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another

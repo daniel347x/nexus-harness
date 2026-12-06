@@ -1158,7 +1158,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity on a capable host, fresh work keeps the default and older seat-fork hosts warn. Preserve self-binding proofs, the distinct return proof (fork_return_proof, never combined with fork_self_binding, health return_fork), preconditions, cap exceptions and query-only loss handling; after accepted input enroll only intended fork bases in the explicitly commissioned native warmth timer. An ordinary start's first message goes under a caller-pinned message UUID when given (the quick starter's recorded first input).,
+#   comment=Start with one captured quota and credential admission, carrying the report writer's RESEARCH.explain row into the existing quota guard so paid extra usage cannot admit support. Preserve native fork affinity, fresh defaults, self and return proofs, preconditions, cap exceptions and query-only loss handling. After accepted input enroll only intended fork bases in the commissioned warmth timer. Ordinary first messages retain the caller-pinned UUID when given.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1251,7 +1251,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
             if enforce_quota:
                 quota_guard(host, role=role, settings=settings, out=out,
                             account=admission.get("account"), credential_binding=admission.get("credential_binding"),
-                            **({"labels": labels} if conductor_fork(labels) else {}))
+                            **({"labels": labels} if conductor_fork(labels)
+                               or (labels or {}).get("row") == "RESEARCH.explain" else {}))
             preconditions = launch_preconditions(host, role=role, settings=settings, enforce_quota=enforce_quota,
                                                  socket=socket if socket_guard else None, labels=labels)
             try:
@@ -1623,7 +1624,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up guards the live generation's actual credential or the exact resume ticket, preserving fork affinity and the default rules. Weekly-only warnings and exact input, context, recovery and uncertain reply handling stay in place.,
+#   comment=Follow-up guards the live generation's actual credential or exact resume ticket, preserving fork affinity and defaults. Carry a report writer's RESEARCH.explain row so paid extra usage cannot admit a new support input. Other weekly-only warnings and exact input, context, recovery and uncertain reply handling stay in place.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -1731,7 +1732,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
                         quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                                     follow_up=True, account=admission.get("account"),
                                     credential_binding=admission.get("credential_binding"),
-                                    **({"labels": record["labels"]} if conductor_fork(record.get("labels")) else {}))
+                                    **({"labels": record["labels"]} if conductor_fork(record.get("labels"))
+                                       or (record.get("labels") or {}).get("row") == "RESEARCH.explain" else {}))
                     return host.call("resume", execution_id=eid, wait=True,
                                      **({'admission_id': admission['admission_id']} if admission else {}))
             try:
@@ -1753,7 +1755,9 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
         elif enforce_quota:
             quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                         follow_up=True, account=process_account(record),
-                        credential_binding=record.get("credential_binding"))
+                        credential_binding=record.get("credential_binding"),
+                        **({"labels": record["labels"]} if (record.get("labels") or {}).get("row")
+                           == "RESEARCH.explain" else {}))
     ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
     if resumed and (line := fork_login_line(ready)):
         out(line)

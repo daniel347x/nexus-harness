@@ -2673,12 +2673,23 @@ monthly sign-in cannot clear it. With no warning, choose the label in desktop **
 **Context → Claude Max** and tap **Renew sign-in** or **Set up annual token**. **Stored locally**
 confirms capture, not account identity or working model access, and does not renew the monthly sign-in.
 
+**A revoked annual token** — the provider no longer accepts the stored token — shows a bright, steady violet
+warning in the same headers **at once**, with no five-minute wait and regardless of its estimated deadline.
+It names the label, says new work uses that account's verified monthly sign-in, and gives the re-mint command
+`oc.sh claude_accounts setup-token ‹label›`; **Renew annual token** opens the same browser link and private
+paste flow, never a second one. The label's **Usage** / **Context → Claude Max** status line says the same, in
+place of **Stored locally**. Closing the form, renewing the monthly sign-in, or another reading of the same
+annual revision cannot clear it: only a fresh, newer annual revision clears it, and an older one cannot rearm
+it. `annual_enrollment.status` supplies the `revoked` phase with the unchanged revision, mint and estimated
+deadline, plus that warning prose. Code: `static/claude-renewal.js`.
+
 **Five minutes first (Dan, 2026-11-23).** Every one of these boxes, monthly and annual, desktop and phone,
 including **sign-in health unknown** and **annual token status unknown**, appears only once its condition
 has held for five minutes without a break, and goes as soon as it clears. One failed, slow or stale
 account read (a pane or Claude host restart, a phone network gap) shows nothing. A fresh reading that a
-login is already signed out or ended, or that an annual token is past its estimated deadline, shows at
-once. The wait belongs to the page, so a reload starts it again. `oc.sh claude_accounts status` gives
+login is already signed out or ended, that an annual token was revoked, or that an annual token is past its
+estimated deadline, shows at once. The wait belongs to the page, so a reload starts it again.
+`oc.sh claude_accounts status` gives
 the Claude host 5 s for its running-account counts; a slower host reads as *Running accounts unavailable*,
 never as unknown sign-ins. Code: `GRACE_MS` in `static/claude-renewal.js`, `HOST_STATUS_BUDGET` in
 `scripts/oc_claude_accounts.py`.

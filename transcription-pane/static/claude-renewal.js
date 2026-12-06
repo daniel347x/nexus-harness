@@ -54,11 +54,13 @@
 
   function annualEvidence(row) {
     const { revision, minted, deadline, warnAt, observed } = row;
+    const revoked = row.revoked === true;
     if (typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision) ||
-        ![minted, deadline, warnAt, observed].every(Number.isFinite) ||
-        minted >= deadline || warnAt >= deadline) return null;
+        ![minted, deadline, observed].every(Number.isFinite) || minted >= deadline ||
+        (!revoked && (!Number.isFinite(warnAt) || warnAt >= deadline))) return null;
     // The stored v1 `flashing` flag latches visibility, not the current visual phase.
-    return { revision, minted, deadline, warnAt, observed, flashing: row.flashing === true };
+    return { revision, minted, deadline, warnAt, observed, flashing: row.flashing === true, revoked,
+      warning: typeof row.warning === 'string' && row.warning.trim() ? row.warning : '' };
   }
 
   function restoreAnnualAlerts() {
@@ -76,7 +78,7 @@
   //   id=opc-pane@mountLoginRenewal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paint amber monthly warnings three days before the unchanged cutoff and violet annual warnings with a daily glow and a final 48-hour flash. Each box waits until its condition has held five minutes (a fresh reading of a signed-out or ended credential shows at once) and goes as soon as it clears. One clock and ordered reads preserve separate date and revision clearance. The private action remains bound to the named account.,
+  //   comment=Paint amber monthly warnings three days before the unchanged cutoff and violet annual warnings with a daily glow and a final 48-hour flash. A fresh revoked annual reading shows a steady violet box at once, naming the monthly fallback and the setup-token command; only a newer revision clears it. Each box otherwise waits until its condition has held five minutes (a fresh reading of a signed-out or ended credential, or a past deadline, shows at once) and goes as soon as it clears. One clock and ordered reads preserve separate date and revision clearance. The private action remains bound to the named account.,
   // ]
   function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs, caption = label => label }) {
     const header = document.querySelector('[data-claude-login-header]');
@@ -126,7 +128,13 @@
         controls.hidden = !shown;
         renew.textContent = shown ? 'Renew sign-in · ' + caption(shown) : '';
         annualStart.textContent = shown ? 'Set up annual token · ' + caption(shown) : '';
-        annualStatus.textContent = annual?.phase === 'stored' || annual?.phase === 'expired'
+        const retired = annual?.phase === 'revoked' || (annualAlerts.get(shown)?.revoked === true &&
+          annualAlerts.get(shown).revision === annual?.revision);
+        annualStatus.textContent = retired
+          ? 'Annual token revoked · New work uses this account\'s verified monthly sign-in · Re-mint with ' +
+            'oc.sh claude_accounts setup-token ' + shown + ' · Minted ' + utc(stamp(annual.minted_at)) +
+            ' · Estimated end ' + utc(stamp(annual.deadline))
+          : annual?.phase === 'stored' || annual?.phase === 'expired'
           ? 'Annual token ' + (annual.phase === 'expired' ? 'past its estimated deadline' : 'stored locally') +
             ' · Minted ' + utc(stamp(annual.minted_at)) + ' · Estimated end ' + utc(stamp(annual.deadline)) +
             ' · Account and model access not verified.'
@@ -141,14 +149,18 @@
 
     function acceptAnnual(label, annual, at) {
       const row = annualEvidence({ revision: annual?.revision, minted: stamp(annual?.minted_at),
-        deadline: stamp(annual?.deadline), warnAt: stamp(annual?.warn_at), observed: at });
-      if (!row || !['stored', 'expired'].includes(annual?.phase)) return false;
+        deadline: stamp(annual?.deadline), warnAt: stamp(annual?.warn_at), observed: at,
+        revoked: annual?.phase === 'revoked', warning: annual?.warning });
+      if (!row || !['stored', 'expired', 'revoked'].includes(annual?.phase)) return false;
       const prior = annualAlerts.get(label);
       if (prior) {
         if (at < prior.observed) return false;
         if (row.revision === prior.revision) {
           if (row.minted !== prior.minted || row.deadline !== prior.deadline) return false;
           row.flashing = prior.flashing;
+          // A revocation belongs to that credential, not one reading: the same revision cannot clear it.
+          row.revoked = row.revoked || prior.revoked === true;
+          row.warning = row.warning || prior.warning;
         } else if (at <= prior.observed || row.minted <= prior.minted || row.deadline <= prior.deadline) {
           return false;
         }
@@ -206,25 +218,39 @@
       }
       const annualDisplay = [], annualGlow = new Map();
       for (const [label, row] of annualAlerts) {
-        if (row.warnAt <= now) row.flashing = true;
-        if (!row.flashing) {
-          next = Math.min(next, row.warnAt);
-          continue;
-        }
-        const flashAt = row.deadline - ANNUAL_FLASH_MS;
-        const flashing = now >= flashAt;
-        if (flashing) {
-          if (row.deadline > now) next = Math.min(next, row.deadline);
+        const revoked = row.revoked === true;
+        let flashing = false;
+        if (revoked) {
+          // A revoked token is a settled fact, not a date: steady and immediate until a newer revision.
+          row.flashing = false;
+          annualGlow.set(label, '0.66');
         } else {
-          const day = Math.max(0, Math.floor((now - row.warnAt) / DAY_MS));
-          annualGlow.set(label, Math.min(0.78, 0.12 + day * 0.06).toFixed(2));
-          next = Math.min(next, flashAt, row.warnAt + (day + 1) * DAY_MS);
+          if (row.warnAt <= now) row.flashing = true;
+          if (!row.flashing) {
+            next = Math.min(next, row.warnAt);
+            continue;
+          }
+          const flashAt = row.deadline - ANNUAL_FLASH_MS;
+          flashing = now >= flashAt;
+          if (flashing) {
+            if (row.deadline > now) next = Math.min(next, row.deadline);
+          } else {
+            const day = Math.max(0, Math.floor((now - row.warnAt) / DAY_MS));
+            annualGlow.set(label, Math.min(0.78, 0.12 + day * 0.06).toFixed(2));
+            next = Math.min(next, flashAt, row.warnAt + (day + 1) * DAY_MS);
+          }
         }
         const unknown = !fresh || !annualRead.has(label);
-        const headline = 'Claude ' + label + (unknown ? ' · annual token status unknown' :
+        const headline = 'Claude ' + label + (revoked ? ' · annual token revoked' :
+          unknown ? ' · annual token status unknown' :
           now >= row.deadline ? ' · annual token past its estimated deadline' : ' · renew annual token');
-        const dates = (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
-        annualDisplay.push({ label, mode: 'annual', flashing, headline, dates, certain: !unknown && now >= row.deadline });
+        const dates = revoked
+          ? (unknown ? 'Last known · ' : '') + (row.warning ||
+            'New work uses this account\'s verified monthly sign-in. Re-mint with ' +
+              'oc.sh claude_accounts setup-token ' + label + '. Estimated deadline ' + utc(row.deadline))
+          : (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
+        annualDisplay.push({ label, mode: 'annual', flashing, headline, dates,
+          certain: !unknown && (revoked || now >= row.deadline) });
       }
       try {
         for (const [key, rows] of [[ALERT_KEY, [...alerts.values()]], [ANNUAL_ALERT_KEY,
