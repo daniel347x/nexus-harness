@@ -60,7 +60,7 @@ flowchart TB
 
     Render -->|"POST /api/glimpse/render"| Route
     Client --> Init
-    Tool -->|"Markdown or row envelope"| Client
+    Tool -->|"render: Markdown or row envelope<br/>catalog: inventory data"| Client
     Client -->|"completed render response"| Render
     Client -->|"completed catalog response"| Catalog
     Render -->|"only the current sequence adopts<br/>Markdown, rows, spec and notices"| Status
