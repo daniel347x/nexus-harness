@@ -212,13 +212,16 @@ def test_scry_refusal_reaches_both_command_errors(
     assert not directory.exists()
 
 
-def test_runtime_inventory_requests_complete_archive_inclusive_scry():
+@pytest.mark.parametrize("root_note", ["The root note.", None])
+def test_runtime_inventory_requests_complete_archive_inclusive_scry(root_note):
     from types import SimpleNamespace
     calls = []
-    reply = {"root": {"id": "root", "name": "Program", "note": "The root note."},
-             "children": [{"id": "child", "parent_id": "root", "name": "Record",
-                           "note": "The whole record.", "children": [], "children_status": "complete"}],
-             "node_count": 2, "export_root_children_status": "complete"}
+    reply = {"root": {"id": "root", "name": "Program", "note": root_note},
+             "children": [{"id": "folder", "parent_id": "root", "name": "📁 Group", "note": None,
+                           "children": [{"id": "child", "parent_id": "folder", "name": "Record",
+                                         "note": "The whole record.", "children": [], "children_status": "complete"}],
+                           "children_status": "complete"}],
+             "node_count": 3, "export_root_children_status": "complete"}
 
     async def scry(family, verb, params):
         calls.append((family, verb, copy.deepcopy(params)))
@@ -229,8 +232,51 @@ def test_runtime_inventory_requests_complete_archive_inclusive_scry():
     assert calls == [("node", "scry", {"root_handle": "[ap:PROG]", "allow_anchor_dock": True,
                                      "include_archives": True, "size_limit": 0})]
     assert inventory["root"] == "root"
-    assert [row["id"] for row in inventory["nodes"]] == ["root", "child"]
-    assert inventory["nodes"][1]["note"] == "The whole record."
+    assert [row["id"] for row in inventory["nodes"]] == ["root", "folder", "child"]
+    assert [row["note"] for row in inventory["nodes"]] == [root_note or "", "", "The whole record."]
+    assert inventory["nodes"][2]["parent_id"] == "folder"
+    assert reply["children"][0]["note"] is None
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_handoff_dry_run_accepts_empty_note_group_through_real_inventory(tmp_path, monkeypatch, quick):
+    from types import SimpleNamespace
+    import oc_archive_cut
+    import oc_handoff
+
+    runtime = HandoffRuntime(tmp_path / "journal", quick=quick)
+    runtime.notes["empty-note-group"] = "📁 Group", None
+    runtime.parents["empty-note-group"] = "[ap:PROG]"
+    runtime.parents["[ap:OLD]"] = "empty-note-group"
+    monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: [])
+    calls = []
+
+    async def scry(family, verb, params):
+        assert (family, verb) == ("node", "scry")
+        calls.append(copy.deepcopy(params))
+        nodes = {handle: {"id": handle, "name": name, "note": note,
+                          "parent_id": runtime.parents.get(handle, "[ap:PROG]"),
+                          "children": [], "children_status": "complete"}
+                 for handle, (name, note) in runtime.notes.items()}
+        root = nodes["[ap:PROG]"]
+        root["parent_id"] = None
+        for handle, node in nodes.items():
+            if handle != root["id"]:
+                nodes[node["parent_id"]]["children"].append(node)
+        return json.dumps({"root": root, "children": root["children"], "node_count": len(nodes),
+                           "export_root_children_status": "complete"})
+
+    runtime.inventory = B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory
+    request = request_for(runtime)
+    path = tmp_path / "request.yaml"
+    path.write_text(yaml.safe_dump({"handoff_request": request}), encoding="utf-8")
+    args = oc_handoff.parser().parse_args(["[ap:PROG]", "--file", str(path), "--dry-run"])
+    before = copy.deepcopy(runtime.notes)
+    plan = asyncio.run(oc_handoff.run(args, runtime=runtime))
+    assert "Dry run: no effects." in oc_handoff.render(plan)
+    assert calls and all(p["size_limit"] == 0 and p["include_archives"] for p in calls)
+    assert runtime.notes == before and not runtime.calls and not runtime.launched
+    assert not runtime.journal_directory.exists()
 
 
 def test_runtime_inventory_still_validates_successful_scry_completeness():

@@ -76,14 +76,19 @@ def test_complete_live_rows_equal_snapshot_and_root_metadata_stays_unknown(route
     assert len(wf.calls) == 2
 
 
-@pytest.mark.parametrize("damage",["truncated","count","duplicate","none_note","root_note","missing_status","missing_children","parent"])
+@pytest.mark.parametrize("damage",["truncated","root_truncated","count","duplicate","missing_note","root_note","invalid_note","missing_status","missing_children","parent"])
 def test_incomplete_scry_never_reaches_planner(damage,monkeypatch,capsys):
     reply = body()
-    if damage == "truncated": reply["children"][1]["children_status"] = "truncated_by_max_nodes"
+    if damage == "truncated":
+        reply["children"][1].update(note=None,children_status="truncated_by_max_nodes")
+    elif damage == "root_truncated":
+        reply["root"]["note"] = None
+        reply["export_root_children_status"] = "truncated_by_depth"
     elif damage == "count": reply["node_count"] += 1
     elif damage == "duplicate": reply["children"].append(deepcopy(reply["children"][-1])); reply["node_count"] += 1
-    elif damage == "none_note": reply["children"][-1]["note"] = None
-    elif damage == "root_note": reply["root"]["note"] = None
+    elif damage == "missing_note": del reply["children"][-1]["note"]
+    elif damage == "root_note": del reply["root"]["note"]
+    elif damage == "invalid_note": reply["children"][-1]["note"] = {"unread":True}
     elif damage == "missing_status": del reply["export_root_children_status"]
     elif damage == "missing_children": del reply["children"][-1]["children"]
     elif damage == "parent": reply["children"][-1]["parent_id"] = "elsewhere"
@@ -93,12 +98,23 @@ def test_incomplete_scry_never_reaches_planner(damage,monkeypatch,capsys):
     assert "inventory_incomplete" in capsys.readouterr().err
 
 
-def test_file_terrain_null_note_is_an_empty_note():
-    folder = {"id":"folder","name":"📁 Unit W3-U7","note":None,"parent_id":"root","children":[],"children_status":"complete"}
+@pytest.mark.parametrize("route",["file","inband"])
+def test_complete_scry_null_notes_are_empty_in_both_transports(route):
+    leaf = {**child("leaf","A record","Keep the whole record: café 🧭."),"parent_id":"folder"}
+    folder = {"id":"folder","name":"📁 Unit W3-U7","note":None,"parent_id":"root","children":[leaf],"children_status":"complete"}
     terrain = {"export_root_id":"root","export_root_name":"program","export_root_note":None,"nodes":[folder],
-               "export_root_children_status":"complete","original_ids_seen":["root","folder"]}
-    inventory = I.inventory_from_scry({"mode":"file","node_count":2},terrain=terrain)
-    assert [row["note"] for row in inventory["rows"]] == ["",""]
+               "export_root_children_status":"complete","original_ids_seen":["root","folder","leaf"]}
+    reply = ({"mode":"file","node_count":3} if route == "file" else
+             {"root":{"id":"root","name":"program","note":None},"children":[folder],
+              "node_count":3,"export_root_children_status":"complete"})
+    before = deepcopy((reply,terrain))
+    inventory = I.inventory_from_scry(reply,terrain=terrain)
+    assert [row["id"] for row in inventory["rows"]] == ["root","folder","leaf"]
+    assert [row["note"] for row in inventory["rows"]] == ["","",leaf["note"]]
+    assert [record["note"] for record in inventory["records"]] == ["","",leaf["note"]]
+    assert inventory["rows"][1]["self_bytes"] == len(folder["name"].encode("utf-8"))
+    assert inventory["rows"][2]["parent_id"] == "folder"
+    assert (reply,terrain) == before
 
 
 def test_file_original_ids_and_complete_status_are_checked():
@@ -106,4 +122,3 @@ def test_file_original_ids_and_complete_status_are_checked():
                "export_root_children_status":"complete","original_ids_seen":["root","missing"]}
     with pytest.raises(I.InventoryIncomplete,match="original_ids_seen"):
         I.inventory_from_scry({"mode":"file","node_count":1},terrain=terrain)
-
