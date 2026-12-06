@@ -38,6 +38,16 @@ class Pending(RuntimeError):
     with the engine until that turn settles; nothing was started and no attempt was spent."""
 
 
+class BoundaryMoved(Pending):
+    """The base's turn has settled, but its completed history moved past the arm's boundary before any fork was made
+    (spec [ap:1AJIEE] §6.3, §7; WorkOrder W10): the engine re-arms the same attempt on the base's current completed
+    boundary and launches again. Nothing was started and no attempt was spent."""
+
+    def __init__(self, message: str, *, boundary=None, newest=None):
+        super().__init__(message)
+        self.boundary, self.newest = boundary, newest
+
+
 def refuse(why: str, action: str | None = None) -> SystemExit:
     """The doors' one refusal shape: plain words, Nothing started, the action left with the engine."""
     whom = f"fork --return-action {action}" if action else "fork --return-action"
