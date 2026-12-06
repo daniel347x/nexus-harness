@@ -241,30 +241,60 @@ def descriptors(pid):
     return found
 
 
+def descendants(pid):
+    """Every live process under ``pid`` by its /proc parent chain (exact pids, never a pattern), read before a stop:
+    a start runs its host in a session of its own, so nothing but these pids reaches its fork parent and Readers."""
+    children = {}
+    for name in os.listdir('/proc'):
+        if name.isdigit():
+            try:
+                children.setdefault(parent(int(name)), []).append(int(name))
+            except (OSError, IndexError, ValueError):
+                pass
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), ()):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def _signal(pids, number):
+    for pid in pids:
+        try:
+            os.kill(pid, number)
+        except OSError:
+            pass
+
+
 def stop_host(socket_path, timeout=30.0, pid=None):
     """SIGTERM the exact core its health names (a warm stop: drain, then os._exit) and wait for the core, its fork
     parent and every Reader process to be gone. Answers the pids it stopped. ``pid``: the core's own, for a core a test
-    started itself (not by ``start_host``), so it is stopped even when its health does not answer."""
+    started itself (not by ``start_host``), so it is stopped even when its health does not answer. A warm stop that has
+    not ended them within ``timeout`` is finished with SIGKILL on those exact pids and the core's /proc descendants,
+    then reported as a failure: a scratch host never outlives its test."""
     try:
         answer = health(socket_path)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         pid = _STARTED.pop(str(socket_path), None) or pid  # a host whose health fails is still stopped, by its pid
-        if pid and alive(pid):
-            os.kill(pid, signal.SIGTERM)
-            until(lambda: not alive(pid), timeout)
-            return [pid]
-        return []
-    _STARTED.pop(str(socket_path), None)
-    link = answer.get('reader') or {}
-    pids = [answer['host_pid'], link.get('fork_parent_pid'), *reader_pids(link)]
-    pids = [pid for pid in pids if pid]
-    for pid in pids[1:]:  # a Reader process a case left frozen still ends on the core's end-of-file
-        try:
-            os.kill(pid, signal.SIGCONT)
-        except OSError:
-            pass
-    os.kill(answer['host_pid'], signal.SIGTERM)
-    until(lambda: not any(alive(pid) for pid in pids), timeout)
+        if not (pid and alive(pid)):
+            return []
+        pids = [pid]
+    else:
+        _STARTED.pop(str(socket_path), None)
+        link = answer.get('reader') or {}
+        pids = [answer['host_pid'], link.get('fork_parent_pid'), *reader_pids(link)]
+        pids = [pid for pid in pids if pid]
+    family = [*pids, *(child for child in descendants(pids[0]) if child not in pids)]
+    _signal(family[1:], signal.SIGCONT)  # a Reader process a case left frozen still ends on the core's end-of-file
+    os.kill(pids[0], signal.SIGTERM)
+    try:
+        until(lambda: not any(alive(pid) for pid in pids), timeout)
+    except AssertionError:
+        left = [pid for pid in family if alive(pid)]
+        _signal(left, signal.SIGKILL)
+        until(lambda: not any(alive(pid) for pid in left), 10)
+        raise AssertionError(f'the warm stop left {left} running after {timeout} s; killed them') from None
     return pids
 
 

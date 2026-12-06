@@ -11,13 +11,16 @@ B10 run writes its numbers there.
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import socket
 import time
 
-from test_claude_reader_kit import (Background, call, case_door_frozen, case_door_stopped, case_flooded, case_frozen,
-                                    case_slow_and_abandoned, case_stopped, exchange, framed, health, loop_lag,
-                                    read_reply, seed_events, start_host, stop_host, until, wal_state)
+import pytest
+
+from test_claude_reader_kit import (_STARTED, Background, call, case_door_frozen, case_door_stopped, case_flooded,
+                                    case_frozen, case_slow_and_abandoned, case_stopped, exchange, framed, health,
+                                    loop_lag, read_reply, seed_events, start_host, stop_host, until, wal_state)
 
 SLOW_SID = '22222222-2222-4222-8222-222222222222'
 CUT = {'ok': False, 'error': 'StatementCut',
@@ -28,6 +31,28 @@ CUT = {'ok': False, 'error': 'StatementCut',
 # of thousands of ms); machine load alone measured 62 ms at load average 20, so a 50 ms bound tripped
 # on load, not on a block. One second stays far above load and far below a real block.
 LOOP_LAG_BLOCKED_MS = 1000
+
+
+def _cut_short(number, frame):
+    raise KeyboardInterrupt(f'signal {number}: run cut short')
+
+
+@pytest.fixture(autouse=True)
+def _no_host_outlives_its_test():
+    """A start runs its host in a session of its own, so a timeout or a runner that kills this process group never
+    reaches it, and a plain SIGTERM ends pytest without running a ``finally``. For each test here SIGTERM and SIGHUP
+    raise KeyboardInterrupt instead (the test's ``finally`` and this teardown run, then pytest stops), and teardown
+    stops every host a start recorded that no stop ended: a failed start, a failed test, or a cut-short run."""
+    previous = {number: signal.signal(number, _cut_short) for number in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        try:
+            for path in list(_STARTED):
+                stop_host(path, timeout=10)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
 
 
 def _seed_slow_statement(root, rows=600_000):
