@@ -462,12 +462,12 @@ def core_of(program) -> str | None:
 #   id=opc-memory@manager_select,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=One selection for the Desk's run input and oc.sh desk conversation: Dan's newest stretch of conversation with the Manager (within the recent budget across at most the recent sessions) and, per program named, the recent Manager turns naming its AP-ID core with their neighbours, skipping turns already shown and sharing one budget across programs. A program whose turns cannot be read carries its error; it never stops the others.,
+#   comment=Select the Desk's recent conversation and per-program neighbouring turns through the shared Claude and Neon live readers or archived History, preserving the existing session and character budgets and exact references. Native discovery and turn reduction use the same Antigravity source; a failed program read never stops the others.,
 # ]
 def select(programs=(), *, include_recent=True, cfg: dict | None = None, now_ms=None, archive_path=None, rows=None,
            host=None, projects=None, reducer=None, read=None, agy=None, **overrides) -> dict:
     """→ {budget, info, newest, recent: [(conversation, entries, whole?)], programs: [{core, windows, above, error,
-    skipped}]}. Raises only when the conversations themselves cannot be listed (History unreadable)."""
+    skipped}]}. The same Antigravity source supplies discovery and turns. Raises only when History cannot be listed."""
     budget = settings(cfg, **overrides)
     convs, info = conversations(now_ms=now_ms, archive_path=archive_path, rows=rows, host=host, projects=projects,
                                 agy=agy)
