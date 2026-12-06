@@ -31,9 +31,12 @@ LOOP_LAG_BLOCKED_MS = 1000
 
 
 def _seed_slow_statement(root, rows=600_000):
-    """One conversation with many diagnostics: row_diagnostics' sort over them is one statement far past 200 ms."""
+    """One conversation with a complete row set and many diagnostics: row_diagnostics' sort over them is one statement
+    far past 200 ms. The row set is needed: a conversation without one answers at once and reads no diagnostics."""
+    from claude_headless.rows import SqliteRows
     seed_events(root, 10)
     db = sqlite3.connect(Path(root) / 'host.sqlite3')
+    db.execute('INSERT INTO row_sets(sid,body) VALUES (?,?)', (SLOW_SID, json.dumps(SqliteRows.empty('complete'))))
     db.executemany('INSERT INTO row_diagnostics(sid,scope,n,body) VALUES (?,?,?,?)',
                    ((SLOW_SID, 'main', n, json.dumps({'revision': rows - n, 'pad': 'x' * 40})) for n in range(rows)))
     db.commit()
