@@ -5,9 +5,8 @@ records gain their clock only at the real receipt, and a projection failure neve
 
 The piece-check case is not built here by name or by skip marker: the relay owner would have to supply the engine
 the complete check identity, checker session and completion clock (contract §6.11 — a named dependency on that
-owner, reported in the leg's Result; no id or clock is minted for it). The P3 warmth and P5 note and hand-over
-halves of ``test_running_clock_warm_note_and_handoff_are_not_returns`` are likewise owed to P5; this file builds
-P4's half only.
+owner, reported in the leg's Result; no id or clock is minted for it). ``test_running_clock_warm_note_and_handoff_are_
+not_returns`` holds P4's half and P5's: the P3 warmth, note and hand-over halves.
 
 Every native and Workflowy boundary is controlled: the turn-end reader, the note reader, the policy reader and the
 board a route child builds are module seams the tests monkeypatch; U1's evidence owners answer from fixtures in
@@ -263,9 +262,12 @@ def test_script_and_paid_handlers_share_stable_episodes(loop):
 
 
 def test_running_clock_warm_note_and_handoff_are_not_returns(loop):
-    """P4's half (contract §6.12): still-running re-arms and clock firings — a scheduled PAGE among them — add no
-    completion episode, and a carried completion keeps its original id and its owner's original clock. The P3
-    warmth and the P5 note and hand-over halves are owed to P5 and are not built here."""
+    """§9.1 row, at the actual projection boundary (contract §6.12). P4's half: still-running re-arms and clock
+    firings — a scheduled PAGE among them — add no completion episode, and a carried completion keeps its original id
+    and its owner's original clock. P3's warmth half: an armed wait keeps its Conductor's base warm, and that base's
+    own maintenance turn is never the awaited worker episode. P5's halves: a quiet note queues one line and records no
+    return; a Conductor hand-over moves the wait claims to the successor and adds no episode, the carried completion
+    keeping its id and clock."""
     # a still-running re-arm records nothing
     session = loop.case_session(11)
     rearm_rule = {"id": "keep waiting", "after": "job:main",
@@ -307,6 +309,49 @@ def test_running_clock_warm_note_and_handoff_are_not_returns(loop):
     loop.sb.step(T0 + 701)
     record = loop.one(seat_id(session))
     assert record["returned_at"] == first_clock == OWNER_CLOCK                # never a pass time
+
+    # P3's warmth half: the open watch keeps its Conductor's base warm; that base's own maintenance turn ending is
+    # no worker episode — no route child, no record, the waiting watch untouched
+    import oc_base_warm
+    waiting = loop.case_session(14)
+    watch_id = loop.arm(operation="op-warm", input_sha256="f" * 64,
+                        targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": base.S,
+                                  "session": waiting, "input_id": "u-obs"}])["watches"][0]
+    claims = json.loads((oc_base_warm.state_root() / (COND.removeprefix("cc-") + ".json")).read_text())
+    assert f"watch:{watch_id}" in claims["waits"] and claims["active"] is True
+    before, spawned = loop.records(), len(loop.spawns)
+    base.ended(loop.store, COND, at=T0 + 800)                                   # the maintenance ping's own turn
+    loop.sb.step(T0 + 801)
+    assert loop.records() == before and len(loop.spawns) == spawned
+    assert not loop.watch(watch_id).get("episode")
+
+    # P5's note half: a quiet note queues one line and records no return
+    from test_switchboard_quiet_notes import FakeWorkflowy
+    wf = FakeWorkflowy()
+    loop.mp.setattr(return_lanes, "NOTE_CLIENT", lambda: wf)
+    loop.mp.setattr(return_lanes, "RECORD_HOME", lambda program: ("uuid-working-notes", "📁 Working notes"))
+    got = loop.sb.returns.note({"schema_version": 1, "program": P, "id": "n-obs", "kind": "record",
+                                "sender": {"session": COND, "label": "Conductor -002 of [ap:PROG01]"},
+                                "text": "The audit is green; nothing needs an answer."}, by=COND)
+    assert got["state"] == "recorded" and got["digest_id"] in [r["id"] for r in digest.queued(loop.store, P)]
+    assert loop.records() == before and len(loop.spawns) == spawned and not loop.watch(watch_id).get("episode")
+
+    # P5's hand-over half: the successor seated, the claims move with the next arm; no episode, the carried
+    # completion's id and clock unchanged, nothing sent
+    successor = "cc-d0000000-0000-4000-8000-00000000000d"
+    sent = len(loop.adapter.sent)
+    loop.meta.conductor = successor
+    loop.store.event("meta", "conductor.seated", at=T0 + 900, program=P, session=successor)
+    loop.sb.step(T0 + 901)
+    later = loop.arm(operation="op-after", input_sha256="0" * 64,
+                     targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": base.S,
+                               "session": loop.case_session(15), "input_id": "u-obs"}])["watches"][0]
+    old = json.loads((oc_base_warm.state_root() / (COND.removeprefix("cc-") + ".json")).read_text())
+    new = json.loads((oc_base_warm.state_root() / (successor.removeprefix("cc-") + ".json")).read_text())
+    assert f"watch:{watch_id}" not in old["waits"]
+    assert {f"watch:{watch_id}", f"watch:{later}"} <= set(new["waits"]) and new["active"] is True
+    assert loop.records() == before and len(loop.spawns) == spawned and len(loop.adapter.sent) == sent
+    assert loop.one(seat_id(session))["returned_at"] == OWNER_CLOCK
 
 
 def test_projection_failure_does_not_gate_work(loop):

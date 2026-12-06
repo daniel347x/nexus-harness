@@ -31,6 +31,9 @@ What a caller learns:
   field and never ``_resolve``), then the existing wake action, digest attachment and Door. UNKNOWN is held pending on
   the row — never a failed wake and never a death; a Conductor proven not live (or a sealed program) holds its notice
   as a held digest line for the successor, the Manager alert remaining ``conductor_gone``'s own route.
+- ``reconcile_warmth`` — the armed waits' warmth (§6.9): an adopted program's open deliver-mode return watches held as
+  ``watch:ID`` wait claims on its current native Claude Conductor's base (``oc_base_warm.retain_wait`` /
+  ``release_wait``), run after ``arm`` and at the end of a route child — never in the keeper's pass.
 - ``lane3_off`` — the complete off path (§6.10): exactly ``{"route": "conductor", "reason": "The fork lane is off."}``,
   no side effects, before any provider is resolved or imported. ``LANE3_PROVIDER`` — the one code-owned slot, ``None``
   until U3 installs its fork lane in its own reviewed commit; ``lane3_provider`` — its resolver, run only in the
@@ -363,6 +366,88 @@ def _is_off(dial) -> bool:
     return dial is False or (isinstance(dial, str) and dial.strip().lower() == "off")
 
 
+# --------------------------------------------------------------------------- the armed waits' warmth (§6.9)
+
+def _wait_claims(warmer, core: str) -> dict:
+    """This program's wait claims in the warmer's own per-base records → {base: {wait_id, …}} (read only; the
+    warmer's files are the claims' one home)."""
+    found: dict = {}
+    root = warmer.state_root()
+    for path in sorted(root.glob("*.json")) if root.is_dir() else ():
+        if path.name == "config.json":
+            continue
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for wait_id, claim in ((row.get("waits") or {}) if isinstance(row, dict) else {}).items():
+            if isinstance(claim, dict) and _core(claim.get("program")) == core and row.get("base"):
+                found.setdefault(row["base"], set()).add(wait_id)
+    return found
+
+
+# @beacon[
+#   id=engine-sb@return_reconcile_warmth,
+#   slice_labels=opc-engine,opc-claude-seats,
+#   kind=ast,
+#   comment=The one warmth reconciler for an adopted program's armed waits (contract YTGG90 §6.9): its open deliver-mode return watches are retained as wait claims (watch:ID) on the base of its current native Claude Conductor (acting_conductor on the indexed view), through oc_base_warm.retain_wait; claims on any other base, or for a closed watch, are released through release_wait. UNKNOWN moves nothing; no live Conductor releases all; an OpenCode Conductor is not applicable. Called after ReturnLanes.arm and at the end of a route child, never in the keeper's pass; retain_wait never reactivates an owner-released base (an explicit arm is the only re-entry).,
+# ]
+def reconcile_warmth(sb, program: str, *, now: float | None = None) -> dict:
+    """One program's wait claims made to match its open deliver-mode return watches on its current native Claude
+    Conductor (contract §6.9) → ``{base, retained, released}`` (or ``{unknown}`` / ``{maintenance}``). Several watches
+    share one base and release independently; releasing the last claim never stops an independently retained fork
+    base (``release_wait``); a hand-over moves the claims at the next arm or route child, never pinging the old id."""
+    import oc_base_warm as warmer
+    core = _core(program)
+    if not core:
+        return {"unknown": "no program core"}
+    wanted = {f"watch:{w['id']}" for w in watches.live(sb.store)
+              if w.get("rule") == RETURN_WATCH_RULE and _core(w.get("program")) == core
+              and w.get("mode") == "deliver" and w.get("state") != "closed"}
+    try:
+        reading = acting_conductor(sb.meta.program(f"[ap:{core}]"))
+    except Exception as error:  # noqa: BLE001 — an unread registry is UNKNOWN: nothing moves
+        return {"unknown": f"its registry could not be read ({type(error).__name__})"}
+    current, why = reading
+    if current is None and reading.status == ConductorStatus.UNKNOWN:
+        return {"unknown": why}
+    base = (current or {}).get("session")
+    native = bool(base and str(base).startswith("cc-"))
+    claims = _wait_claims(warmer, core)
+    released, retained = [], []
+    for other, ids in sorted(claims.items()):
+        for wait_id in sorted(ids):
+            if not native or other != base or wait_id not in wanted:
+                warmer.release_wait(other, wait_id=wait_id, now=now)
+                released.append({"base": other, "wait": wait_id})
+    if not native:
+        return {"base": base, "released": released, "retained": [],
+                **({"maintenance": warmer.NOT_APPLICABLE} if base else {"why": why})}
+    import oc_backend
+    host = _WarmHost(oc_backend.host_socket())
+    for wait_id in sorted(wanted - claims.get(base, set())):
+        row = warmer.retain_wait(base, wait_id=wait_id, host=host, program=f"[ap:{core}]",
+                                 owner=f"conductor:[ap:{core}]", now=now)
+        retained.append({"base": base, "wait": wait_id, "active": row.get("active")})
+    return {"base": base, "retained": retained, "released": released}
+
+
+class _WarmHost:
+    """The host handle ``retain_wait`` records: only its socket path (the warmer's own tick connects later)."""
+
+    def __init__(self, socket_path):
+        self.socket_path = socket_path
+
+
+def _warm(sb, program, *, now=None) -> None:
+    """The reconciler where a caller's own work must never fail on it (a failed warmth observation never prevents a
+    real job or return)."""
+    try:
+        reconcile_warmth(sb, program, now=now)
+    except Exception:  # noqa: BLE001 — warmth is maintenance, never a gate
+        pass
+
+
 # --------------------------------------------------------------------------- the lanes
 
 # @beacon[
@@ -439,6 +524,7 @@ class ReturnLanes:
             commitments_made += made_now["commitments"]
             made["commitment_map"] = made_now["commitment_map"]
             receipts[-len(opened) + opened.index(made)]["commitments"] = made_now["commitment_map"]
+        _warm(self.sb, program, now=now)           # §6.9: the acknowledged watches keep its Conductor warm
         return {"operation": operation, "watches": watches_made, "commitments": commitments_made,
                 "receipts": receipts}
 
@@ -1888,6 +1974,7 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
         got = {**got, "matched_ids": ledger}
         said = _matched(sb, store, row, act, w, episode, label, arm, got, now=now)
     publish_observations(store, w.get("program"))
+    _warm(sb, w.get("program"), now=now)           # §6.9: a closed watch's claim released, a successor's retained
     return said
 
 

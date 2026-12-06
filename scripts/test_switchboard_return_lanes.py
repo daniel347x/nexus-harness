@@ -1357,3 +1357,80 @@ def test_a_lane2_notice_held_for_nobody_is_one_keyed_line(lanes_board):
     assert len(failed) == 1 and failed[0]["held"] == 1
     assert failed[0]["source_key"] == f"u2:commitment:{c['id']}:failed:501"
     assert adapter.sent == []
+
+
+# ---------------------------------------------------------------- P5: the armed waits' warmth (§6.9)
+
+SUCCESSOR = "cc-d0000000-0000-4000-8000-00000000000d"
+
+
+def _warm_row(eid):
+    """The warmer's own per-base record (oc_base_warm, under the test's private OC_BASE_WARM_DIR)."""
+    import oc_base_warm
+    path = oc_base_warm.state_root() / (eid.removeprefix("cc-") + ".json")
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _arm_one(sb, operation, session, **over):
+    return sb.returns.arm(arm_request(operation=operation, targets=[
+        {"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": session, "max_s": 3000}],
+        **over), by=COND, now=T0)
+
+
+def test_armed_waits_keep_the_current_conductor_warm(lanes_board, child_on_lanes_board, monkeypatch):
+    """§6.9 through the one reconciler (P5): every acknowledged deliver-mode return watch is one wait claim
+    (``watch:ID``) on the current native Claude Conductor's base, retained after ``arm`` and released when its watch
+    closes in a route child, the others kept; a hand-over moves the claims to the successor and sends nothing; an
+    owner's release is never undone by the reconciler (an explicit arm is the only re-entry); UNKNOWN moves nothing;
+    an OpenCode Conductor is not applicable; the keeper's pass never reconciles."""
+    import oc_base_warm
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda session: done_turn())
+    w1 = _arm_one(sb, "op-1", "ses_worker",
+                  then={"schema_version": 1, "waits": [], "rules": [matching_rule()]})["watches"][0]
+    w2 = _arm_one(sb, "op-2", "ses_second")["watches"][0]
+    row = _warm_row(COND)
+    assert set(row["waits"]) == {f"watch:{w1}", f"watch:{w2}"} and row["active"] is True
+    assert row["waits"][f"watch:{w1}"]["owner"] == f"conductor:{P}" and "expires_at" not in row   # no invented horizon
+
+    # the keeper's pass never reconciles warmth: the completion is claimed there, nothing more
+    real, calls = return_lanes.reconcile_warmth, []
+    monkeypatch.setattr(return_lanes, "reconcile_warmth", lambda *a, **k: calls.append(a))
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    assert calls == [] and len(spawns) == 1
+    monkeypatch.setattr(return_lanes, "reconcile_warmth", real)
+
+    # the route child closes watch 1: its claim alone is released; watch 2 keeps the base warm
+    said = route_child(store, return_actions._row(store, spawns[0]["id"], by_id=True), turn=done_turn())
+    assert "record it" in said
+    row = _warm_row(COND)
+    assert set(row["waits"]) == {f"watch:{w2}"} and row["active"] is True
+
+    # a hand-over: the successor holds every open claim, the old base none (and nothing is sent to either)
+    meta.conductor = SUCCESSOR
+    w3 = _arm_one(sb, "op-3", "ses_third")["watches"][0]
+    old, new = _warm_row(COND), _warm_row(SUCCESSOR)
+    assert old["waits"] == {} and old["active"] is False and old["reason"] == "last wait claim released"
+    assert set(new["waits"]) == {f"watch:{w2}", f"watch:{w3}"} and new["active"] is True
+    assert adapter.sent == []
+
+    # the owner's release stays: the reconciler records the claim but never reactivates the base
+    oc_base_warm.release(SUCCESSOR, now=T0 + 100)
+    w4 = _arm_one(sb, "op-4", "ses_fourth")["watches"][0]
+    new = _warm_row(SUCCESSOR)
+    assert f"watch:{w4}" in new["waits"] and new["released_by_owner"] is True and new["active"] is False
+
+    # UNKNOWN: an unread registry moves nothing
+    real_program = meta.program
+    meta.program = lambda handle, **kw: (_ for _ in ()).throw(OSError("registry offline"))
+    w5 = _arm_one(sb, "op-5", "ses_fifth")["watches"][0]
+    assert f"watch:{w5}" not in _warm_row(SUCCESSOR)["waits"] and _warm_row(COND)["waits"] == {}
+    meta.program = real_program
+
+    # an OpenCode Conductor: not applicable, never enrolled; the native claims are released
+    meta.conductor = "ses_opencode_conductor"
+    got = return_lanes.reconcile_warmth(sb, P)
+    assert got["maintenance"] == oc_base_warm.NOT_APPLICABLE and got["retained"] == []
+    assert _warm_row(SUCCESSOR)["waits"] == {}
+    assert not list(oc_base_warm.state_root().glob("ses_*"))
