@@ -25,6 +25,11 @@ What a caller learns:
   (an identical repeat adopts; a different candidate is an input conflict). The doors keep reading the arm through
   P2's read-only ``conductor_fork_return.resolve_return_action``; automatic arms live in the return watch's body, and
   a manual action's automatic retry arm lives on its ``sb_actions`` row (since its lane-2 watch closed at delivery).
+- The packet (P4, contract §§6.7–6.8): ``conductor_loads.packet_material`` against the base's recorded inventory —
+  the baton identified or replaced whole, standing-source deltas only, and §6.8's one act chunk; the inventory used
+  is kept on the action and reused for the same base, never updated by a fork's reads. Warmth (§6.10) is U2's own
+  reconciler (``return_lanes._warm``: ``retain_wait`` / ``release_wait``) after the page's execution and settlement;
+  the one sender stays ``oc_base_warm.tick_one``.
 - ``head`` / ``waiting_behind`` — program serialization: the program's oldest unfinished handling action is the only
   one with a running child; U2's settler leaves the others pending (``return_actions.settle``'s narrow fork case).
 
@@ -73,6 +78,10 @@ FIND_PAGE = None      # (program, action, attempt) → a page handle that attemp
 RUN_OPERATION = None  # page → U1's receipt (default: U2's _invoke_operation, U1's execute_step)
 WORKFLOWY = None      # () → an async Workflowy client for the defaults above (default: oc_seal.SealClient)
 USAGE_LEDGER = None   # the usage ledger's path for FORK_CALLS' default (default: usage_db_store.DEFAULT_DB)
+MATERIAL = None       # (program, material context) → the same context with ``sources`` (default: _material_context,
+                      # U1's context reader and whole-note point.reads, read-only)
+BASE_INVENTORY = None  # (program, base) → the base's recorded inventory or None (default: carried from the context
+                       # or from this base's newest earlier fork action; never updated by a fork's reads)
 
 
 def _lanes():
@@ -513,7 +522,7 @@ class ForkLane:
     #   id=engine-sb@ForkLane.step_action,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The handling action's chain (contract 1AJIEE §§6.4–6.6), one durable phase at a time in U2's child: packet, arm and proof, P2's door, one bounded observation of the fork, its CONDUCTOR PAGE validated by U1's own parser, U1's execute_step once, one keyed digest delta, the episodes settled and the named or fork_batch wake; a queued action waits behind its program's head. Definite failures retry once, then go to the base; unknowns keep their identity.,
+    #   comment=The handling action's chain (contract 1AJIEE §§6.4–6.6), one durable phase at a time in U2's child: packet, arm and proof, P2's door, one bounded observation of the fork, its CONDUCTOR PAGE validated by U1's own parser, U1's execute_step once, one keyed digest delta, the episodes settled (U2's warmth reconciler releasing a closed watch's claim and retaining the page's new ones) and the named or fork_batch wake; the packet is P4's packet_material against the base's recorded inventory; a queued action waits behind its program's head. Definite failures retry once, then go to the base; unknowns keep their identity.,
     # ]
     def step_action(self, row: dict, act, *, now=None) -> str:
         row = _row(self.store, row["id"]) or row
@@ -543,8 +552,9 @@ class ForkLane:
         return False, why
 
     def _phase_queued(self, row, act) -> tuple:
-        packet = self._packet(row)
-        self._phase(row, "arm", packet=packet, packet_sha256=_sha(packet), attempt=1)
+        packet, witness, inventory = self._packet(row)
+        self._phase(row, "arm", packet=packet, packet_sha256=_sha(packet), attempt=1, packet_witness=witness,
+                    base_inventory=inventory)
         return True, f"packet assembled ({len(packet)} characters)"
 
     def _phase_arm(self, row, act) -> tuple:
@@ -744,8 +754,9 @@ class ForkLane:
         except Exception:  # noqa: BLE001 — the observation's own end; the turn read below decides
             pass
         try:
+            import seat_turn
             lanes = _lanes()
-            turn = lanes._turn_end(str(session))
+            turn = (lanes.TURN_END or seat_turn.turn_end)(str(session))   # the one public reader, U2's seam honoured
         except Exception as error:  # noqa: BLE001
             return {"phase": "unknown", "final": "", "why": f"{type(error).__name__}"}
         phase = {"done": "ended", "attention": "ended", "failed": "failed", "running": "running",
@@ -882,6 +893,7 @@ class ForkLane:
         _merge(self.store, row["id"], operation_receipt=reference, started=started,
                operation_error=(receipt or {}).get("error") if isinstance(receipt, dict) else None,
                watches_armed=((receipt or {}).get("waits") or {}).get("watches") if isinstance(receipt, dict) else None)
+        lanes._warm(self.sb, row["program"])   # §6.10: the page's newly armed watches retain the base (U2's claims)
         if reference.get("outcome") == "completed":
             self._phase(row, "delta")
             return True, f"U1 completed {reference.get('operation')}; started {started or 'nothing'}"
@@ -961,6 +973,7 @@ class ForkLane:
                 lanes._observe_receipt(self.store, view, ep, wake=(wake or {}).get("wake"), now=now)
             lanes._finish_delivery(self.store, view, ep, now=now, handled_at=now)
         lanes.publish_observations(self.store, row["program"])
+        lanes._warm(self.sb, row["program"], now=now)   # §6.10: U2's one reconciler; a closed watch's claim released
 
     def _phase_wake(self, row, act) -> tuple:
         ev = row["evidence"]
@@ -1030,6 +1043,70 @@ class ForkLane:
 
     # -- the packet (contract §6.4 items 2–6; P2's door adds items 1 and 7)
 
+    def _base_inventory(self, program, base, context) -> dict | None:
+        """What the base is recorded to hold (contract §6.7): the startup inventory the ReturnContext carries for
+        this base, else the one this base's newest earlier fork action used, unchanged — a fork's reads never become
+        its base's inventory. None: unrecorded, so nothing is presumed resident."""
+        if BASE_INVENTORY is not None:
+            return BASE_INVENTORY(program, base)
+        supplied = (context or {}).get("base_inventory")
+        if isinstance(supplied, dict) and supplied.get("base") == base and supplied.get("entries") is not None:
+            return supplied
+        core = _core(program)
+        for r in self.store.read("SELECT id, program FROM sb_actions WHERE kind=? ORDER BY id DESC", (KIND,)):
+            if _core(r["program"]) != core:
+                continue
+            ev = (_row(self.store, r["id"]) or {}).get("evidence") or {}
+            held = ev.get("base_inventory")
+            if (ev.get("base") or {}).get("id") == base and isinstance(held, dict) and held.get("entries") is not None:
+                return held
+        return None
+
+    def _live_relay(self, program) -> bool:
+        """§6.7's running_relay selector: a live (not closed) return watch of this program targets a relay or a
+        series leg; completed history does not select it."""
+        core = _core(program)
+        for w in watches.live(self.store):
+            target = w.get("return_target") or {}
+            if (_core(w.get("program")) == core and w.get("state") != "closed"
+                    and str(target.get("kind") or "") in ("relay", "series", "series_leg")):
+                return True
+        return False
+
+    def _material_context(self, program, context: dict) -> dict:
+        """``MATERIAL``'s default: U1's recorded pointers and every selected source read whole, read-only."""
+        import conductor_loads as loads
+
+        async def go():
+            if WORKFLOWY is not None:
+                client = WORKFLOWY()
+            else:
+                from oc_seal import SealClient
+                client = SealClient()
+            async with client as wf:
+                pointers = await loads.program_pointers(program, wf, base=context.get("base"))
+                merged = {**pointers, **context}
+                docs = await loads.read_documents(loads.material_handles(merged, loads.load_manifest()), wf)
+                return merged, docs
+        merged, docs = asyncio.run(go())
+        files = loads.read_files(merged, loads.load_manifest(), Path(__file__).resolve().parents[3])
+        return {**merged, "sources": {**docs, **files}}
+
+    def _material(self, row, ev) -> tuple:
+        """§6.4 items 3, 4 (standing) and 6 through P4's ``packet_material``: → (material, inventory) or raises."""
+        import conductor_loads as loads
+        context = ev.get("context") or {}
+        target = context.get("target") or {}
+        base = (ev.get("base") or {}).get("id")
+        act = {"program": row["program"], "base": base, "on_return": context.get("on_return"),
+               "job": target.get("job") or "main", "wake": context.get("wake") or "return",
+               "seats": [s for s in (target.get("role"), target.get("stands_for")) if isinstance(s, str)],
+               "current": context.get("current") if isinstance(context.get("current"), dict) else {},
+               "target_kind": target.get("kind"), "live_relay": self._live_relay(row["program"])}
+        material_context = (MATERIAL or self._material_context)(row["program"], act)
+        inventory = self._base_inventory(row["program"], base, context)
+        return loads.packet_material(material_context, loads.load_manifest(), base_inventory=inventory), inventory
+
     def _state(self, program) -> dict:
         if STATE_READER is not None:
             return STATE_READER(program)
@@ -1043,10 +1120,18 @@ class ForkLane:
             return {"handle": state.get("handle"), "note": state.get("note") or found["root"].get("note")}
         return asyncio.run(go())
 
-    def _packet(self, row) -> str:
+    def _packet(self, row) -> tuple:
+        """The stored packet (§6.4 items 2–6) → (text, packet witness, the base inventory it was assembled against).
+        P4's material (baton rule, standing deltas, act chunk) when it can be assembled; otherwise P3's whole baton
+        and the focused self-fetch, with the reason named — never an apparently complete packet."""
         import conductor_bookkeeping as bookkeeping
         lanes = _lanes()
         ev = row["evidence"]
+        try:
+            material, inventory = self._material(row, ev)
+        except Exception as error:  # noqa: BLE001 — a named gap; P3's whole baton and the backstop still go
+            material, inventory = None, None
+            material_gap = f"{type(error).__name__}: {error}"[:300]
         context = ev.get("context") or {}
         program = row["program"]
         ids = [r["return_id"] for r in ev.get("returns") or []]
@@ -1062,16 +1147,22 @@ class ForkLane:
             out += [f"Output {handle} · sha256 {_sha(note)}", note if note else "(its note could not be read: a gap)"]
         else:
             out.append("(the return names no output handle: a gap)")
-        out += ["", "## The current baton (whole)"]
-        try:
-            state = self._state(program)
-            out += [f"State {state.get('handle')} · sha256 {_sha(state.get('note'))}", state.get("note") or ""]
-        except Exception as error:  # noqa: BLE001 — a named gap, never an apparently complete packet
-            out.append(f"(the current state could not be read: {type(error).__name__}: {error}; fetch it before "
-                       "writing)")
+        if material is not None:
+            out += ["", "## The current baton (whole)", material["sections"]["The current baton (whole)"]]
+        else:
+            out += ["", "## The current baton (whole)"]
+            try:
+                state = self._state(program)
+                out += [f"State {state.get('handle')} · sha256 {_sha(state.get('note'))}", state.get("note") or ""]
+            except Exception as error:  # noqa: BLE001 — a named gap, never an apparently complete packet
+                out.append(f"(the current state could not be read: {type(error).__name__}: {error}; fetch it before "
+                           "writing)")
         out += ["", "## Pending decisions since the base's last accepted delivery (read here; not taken)"]
         queued = digest.queued(self.store, program)
         out += [f"- {q.get('source_key') or q['id']}: {q['text']}" for q in queued] or ["- none"]
+        if material is not None:
+            title = "Standing sources since your base's recorded inventory"
+            out += ["", f"## {title}", material["sections"][title]]
         out += ["", "## The previous job on this thread"]
         page = context.get("page")
         if page:
@@ -1084,10 +1175,16 @@ class ForkLane:
                            f"read {page} directly)")
         else:
             out.append("(no previous job is named for this thread)")
-        out += ["", "## The act's mechanical material",
-                "Not assembled by the engine in this piece: read what the act needs as INDEX directs (the focused "
-                "self-fetch backstop)."]
-        return "\n".join(out) + "\n"
+        if material is not None:
+            title = "The act's mechanical material (§6.8)"
+            out += ["", f"## {title}", material["sections"][title]]
+            witness = material["witness"]
+        else:
+            out += ["", "## The act's mechanical material (§6.8)",
+                    f"Not assembled ({material_gap}): read what the act needs as INDEX directs (the focused "
+                    "self-fetch backstop); nothing is presumed resident."]
+            witness = {"unavailable": material_gap}
+        return "\n".join(out) + "\n", witness, inventory
 
     def _read(self, handle) -> str:
         try:

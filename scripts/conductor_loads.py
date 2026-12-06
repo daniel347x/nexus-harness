@@ -1,9 +1,14 @@
 """Pure source selection and card projection for the U3 version 1 manifest.
 
 Inputs are already read source records and recorded pointers, not a Workflowy
-connection. P4 supplies the live adapter and delivery inventory; P1 neither
-attaches material to a session nor changes that session's residency. No function
-here starts work, writes a store, or decides the next job.
+connection. P4 adds the material it assembles from them: ``startup_material``
+(contract [ap:1AJIEE] §6.7's fresh-base profile, generated card, INIT substitution
+and the base inventory of exact witnesses) and ``packet_material`` (a fork's
+standing-source deltas, the whole-current-baton rule and §6.8's act chunk against
+that inventory), plus the read-only live adapter (``program_pointers`` and
+``read_documents``) the fork lane and ``oc.sh conductor_loads`` use. No function
+here starts work, writes a store, or decides the next job; the named resident-set
+addition (``resident_set``) is never called by startup, packet or warmth.
 """
 from __future__ import annotations
 
@@ -724,6 +729,338 @@ def resident_set(context: dict, manifest: dict) -> dict:
             packet_required.append(kind)
     return {"name": "decision_pmdzd7", "selectors": rows, "instances": instances,
             "packet_required": packet_required, "unavailable": unavailable, "evidence": rule["evidence"]}
+
+
+# ---------------------------------------------------------------- P4: the fresh base's startup and a fork's packet
+
+CARD = "generated_card"
+
+
+def _render(spans) -> str:
+    """Delivered spans as text, each under its exact witness line (source, selector, lines, digest, revision)."""
+    out = []
+    for span in spans:
+        selector = span.get("selector") or {}
+        boundary = selector.get("heading") or ",".join(selector.get("keys") or selector.get("symbols") or []) or ""
+        out.append(f"### {span['source']} · {selector.get('kind', 'note')}{' · ' + boundary if boundary else ''} · "
+                   f"lines {span['start_line']}–{span['end_line']} · sha256 {span['source_digest']} · "
+                   f"revision {span['revision_or_modified']}\n{span.get('text', '')}")
+    return "\n".join(out)
+
+
+def _card_witness(card) -> str:
+    lines = card["text"].count("\n") + 1 if card["text"] else 0
+    return json.dumps({"source": CARD, "source_digest": card["source_digest"], "revision_or_modified":
+                       card["source_digest"], "start_line": 1, "end_line": lines},
+                      sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _entry_key(source, selector) -> str:
+    return json.dumps([source, selector], sort_keys=True, ensure_ascii=False)
+
+
+# @beacon[
+#   id=conductor-loads@startup_material,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=An adopted fresh minimal base's startup (contract 1AJIEE §6.7): the selected non_relay or running_relay profile resolved from recorded pointers to ordered deduplicated whole bodies and exact sections, the full baton, the whole-note decision set and the generated card, under INIT's substitution with its two titles-only peeks; returns the text and the base inventory of exact witnesses. Never the resident-set addition; gaps stay named.,
+# ]
+def startup_material(context: dict, manifest: dict) -> dict:
+    """§6.7's profile as delivered material plus the inventory a base that holds it can prove.
+
+    ``context`` carries the recorded pointers ``profile_selectors`` reads and ``sources`` (documents by handle,
+    including the card's canonical tables and heading sources). ``inventory`` lists each standing entry's exact
+    witness by source and selector, the baton's and the card's; nothing here decides what the base read."""
+    selection = profile_selectors(context, manifest)
+    unavailable = list(selection["unavailable"])
+    rows = selection["selectors"]
+    requirements, delivery = _resolve(rows, context, [], manifest, unavailable)
+    card = summary_card(_mapping(context.get("sources")), manifest)
+    unavailable += [{**gap, "card": True} for gap in card["unavailable"]]
+    state_handles = {_key(_reference(value)) for value in _items(context.get("state_source"))
+                     if isinstance(value, (str, dict))}
+    entries, baton = [], None
+    for requirement in requirements:
+        for span in requirement.get("spans", []):
+            entry = {"source": span["source"], "handle": _key(requirement), "selector": requirement["select"],
+                     "witness": span["witness"], "source_digest": span["source_digest"],
+                     "revision_or_modified": span["revision_or_modified"],
+                     "start_line": span["start_line"], "end_line": span["end_line"]}
+            if requirement.get("id") == "state" and _key(requirement) in state_handles:
+                baton = entry
+            entries.append(entry)
+    card_witness = _card_witness(card)
+    header = [f"# Fresh minimal base · profile {selection['profile']} · contract [ap:1AJIEE] §6.7",
+              manifest["profile_selection"]["fresh_startup"],
+              "Act bodies come only from §6.8's chunk (`oc.sh conductor_loads chunk`), including an act due during "
+              "startup; the card supplies the row inventory and does not waive a required body's applicable read.",
+              "INIT's titles-only peeks, unchanged: " + "; ".join(
+                  f"{peek['handle']} (recursive, child Dock descent stopped)" for peek in selection["peeks"]), ""]
+    text = "\n".join(header) + _render(delivery) + "\n\n## Generated mechanical card\n" + card["text"] + "\n"
+    if unavailable:
+        text += "\n## Not obtained (named gaps; read these before relying on them)\n" + "\n".join(
+            f"- {gap.get('source', gap.get('rule'))}: {gap.get('reason')}" for gap in unavailable) + "\n"
+    witnesses = [entry["witness"] for entry in entries] + [card_witness]
+    return {"profile": selection["profile"], "text": text, "delivery": delivery, "requirements": requirements,
+            "peeks": selection["peeks"], "card": {"source_digest": card["source_digest"], "witness": card_witness,
+                                                  "text": card["text"], "sources": card["sources"]},
+            "inventory": {"profile": selection["profile"], "entries": entries, "baton": baton,
+                          "card": {"source_digest": card["source_digest"], "witness": card_witness},
+                          "witnesses": witnesses},
+            "decisions": [row.get("handle") for row in rows if row.get("id") == "decisions"],
+            "unavailable": unavailable, "resolution": "supplied_sources" if context.get("sources") else "selectors_only"}
+
+
+def chunk_text(chunk: dict, manifest: dict, retained: list[str]) -> str:
+    """One act chunk as text — the fork packet's §6.8 section and the lane-2 command's output alike: matched rules,
+    the missing-specialization fact, the retained-span inventory a union page discharges with, what is resident,
+    the delivered bodies, named gaps and the focused backstop."""
+    held = _witnesses(retained)
+    lines = [f"Matched rules: {', '.join(chunk['matched_rules']) or 'none'}."]
+    if chunk["missing_specialization"]:
+        lines.append("Missing specialization: the act is unknown; the generic page form, decision mechanics, "
+                     "inherited core and card, and the typed wake and seat dependencies apply.")
+    for requirement in chunk["requirements"]:
+        if requirement.get("handle") not in manifest["whole_note_union_pages"] or requirement["select"]["kind"] != "note":
+            continue
+        spans = [w for w in held if any(_same_version(w, s) for s in requirement.get("spans", []))]
+        if spans:
+            lines.append(f"{requirement['handle']}: the whole-page read is the exact current-version union of your "
+                         "retained spans " + ", ".join(f"lines {w['start_line']}–{w['end_line']}" for w in spans)
+                         + " and the remaining body below.")
+    resident = [r for r in chunk["requirements"] if r.get("spans") and not any(
+        d["source"] == s["source"] for s in r["spans"] for d in chunk["delivery"])]
+    if resident:
+        lines.append("Resident at the identical version (identified, not re-sent): " + ", ".join(
+            f"{_key(r)}{' · ' + r['select']['heading'] if r['select'].get('heading') else ''}" for r in resident) + ".")
+    lines.append(_render(chunk["delivery"]) if chunk["delivery"] else "(no act body beyond what you hold)")
+    if chunk["unavailable"]:
+        lines.append("Not obtained (named gaps):\n" + "\n".join(
+            f"- {gap.get('source', gap.get('rule'))}: {gap.get('reason')}" for gap in chunk["unavailable"]))
+    lines.append("Focused backstop: " + " ".join(chunk["focused_backstop"]))
+    return "\n".join(lines)
+
+
+def _standing_deltas(held: dict | None, current: dict) -> dict:
+    """Compare the base's recorded standing entries with the current profile's, by source and selector boundary."""
+    now = {_entry_key(e["source"], e["selector"]): e for e in current["entries"]}
+    if not isinstance(held, dict) or not isinstance(held.get("entries"), list):
+        return {"known": False, "unchanged": [], "changed": [], "new": [], "withdrawn": []}
+    before = {_entry_key(e.get("source"), e.get("selector")): e for e in held["entries"] if isinstance(e, dict)}
+    out = {"known": True, "unchanged": [], "changed": [], "new": [], "withdrawn": []}
+    for key, entry in now.items():
+        prior = before.get(key)
+        if prior is None:
+            out["new"].append({"current": entry, "prior": None})
+        elif prior.get("witness") == entry["witness"]:
+            out["unchanged"].append(entry)
+        else:
+            out["changed"].append({"current": entry, "prior": prior})
+    out["withdrawn"] = [entry for key, entry in before.items() if key not in now]
+    return out
+
+
+# @beacon[
+#   id=conductor-loads@packet_material,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A fork packet's material against its base's recorded inventory (contract 1AJIEE §§6.4 items 3/4/6, 6.7, 6.8): the baton identified by its inherited whole-copy witness or sent whole with prior and current witnesses; unchanged standing bodies and card absent, each changed, new or withdrawn standing source an identified complete replacement; then §6.8's one act chunk with resident and in-packet spans subtracted. An unrecorded inventory presumes nothing resident and re-sends no standing body.,
+# ]
+def packet_material(context: dict, manifest: dict, *, base_inventory: dict | None) -> dict:
+    """The packet's baton, standing-source and act-chunk sections, with their witnesses and gaps.
+
+    ``base_inventory`` is what the base is recorded to hold (``startup_material``'s inventory, carried from its
+    startup or its last real wake); a fork's reads never update it. None is an unrecorded inventory: the baton
+    travels whole, standing sources travel as references with their current witnesses, and the chunk subtracts
+    nothing."""
+    current = startup_material(context, manifest)
+    held = base_inventory if isinstance(base_inventory, dict) and base_inventory.get("entries") is not None else None
+    deltas = _standing_deltas(held, current["inventory"])
+    documents = _mapping(context.get("sources"))
+    baton_now = current["inventory"]["baton"]
+    baton_before = (held or {}).get("baton") if held else None
+    sections, sent_witnesses = [], []
+
+    def body_of(entry):
+        document = documents.get(entry["handle"])
+        if isinstance(document, dict) and "nodes" in document:
+            document = next((n for n in document["nodes"] if n.get("identity") == entry["source"]), None)
+        if not isinstance(document, dict) or not isinstance(document.get("text"), str):
+            return None
+        return _span({"handle": entry["handle"], "select": entry["selector"]}, document,
+                     entry["start_line"], entry["end_line"])
+
+    # §6.4 item 3: the whole current baton, identified when unchanged, otherwise one complete replacement
+    baton = {"current": baton_now, "prior": baton_before}
+    if baton_now is None:
+        baton["state"] = "unavailable"
+        text = "(the current baton could not be read: a named gap; fetch it before writing)"
+    elif baton_before is not None and baton_before.get("witness") == baton_now["witness"]:
+        baton["state"] = "inherited"
+        text = (f"Unchanged since your inherited whole copy ({baton_now['source']} · sha256 "
+                f"{baton_now['source_digest']} · revision {baton_now['revision_or_modified']}); not re-sent.")
+    else:
+        baton["state"] = "replaced"
+        span = body_of(baton_now)
+        prior = (f"sha256 {baton_before['source_digest']} · revision {baton_before['revision_or_modified']}"
+                 if baton_before else "no inherited copy is recorded")
+        text = (f"One complete current replacement. Inherited: {prior}. Current: sha256 "
+                f"{baton_now['source_digest']} · revision {baton_now['revision_or_modified']}.\n"
+                + (_render([span]) if span else "(its body could not be read: a named gap)"))
+        if span:
+            sent_witnesses.append(span["witness"])
+    sections.append(("The current baton (whole)", text))
+
+    # §6.7 residency: unchanged standing bodies stay inherited; changes travel as identified complete replacements
+    lines = []
+    standing = [e for e in deltas["changed"] + deltas["new"] if e["current"] is not baton_now
+                and e["current"].get("witness") != (baton_now or {}).get("witness")]
+    if not deltas["known"]:
+        lines.append("This base's standing inventory is not recorded: nothing is presumed resident and no standing "
+                     "body is re-sent. Current standing witnesses (references; read any whose inherited copy differs):")
+        lines += [f"- {e['handle']} · {e['selector'].get('kind')}{' · ' + e['selector']['heading'] if e['selector'].get('heading') else ''}"
+                  f" · sha256 {e['source_digest']} · revision {e['revision_or_modified']}"
+                  for e in current["inventory"]["entries"] if e is not baton_now]
+    else:
+        lines.append(f"Inherited unchanged: {len([e for e in deltas['unchanged'] if e is not baton_now])} standing "
+                     "source spans at their recorded versions (not re-sent).")
+        for item in standing:
+            entry, prior = item["current"], item["prior"]
+            span = body_of(entry)
+            kind = "changed" if prior else "new"
+            head = (f"{kind}: {entry['handle']} · prior "
+                    + (f"sha256 {prior['source_digest']} · revision {prior['revision_or_modified']}"
+                       if prior else "none (a new standing source)")
+                    + f" · current sha256 {entry['source_digest']} · revision {entry['revision_or_modified']}")
+            lines.append(head + "\n" + (_render([span]) if span else "(its body could not be read: a named gap)"))
+            if span:
+                sent_witnesses.append(span["witness"])
+        lines += [f"withdrawn: {e.get('handle')} · {(e.get('selector') or {}).get('kind')} (no longer a standing "
+                  "source; its inherited copy is history)" for e in deltas["withdrawn"]
+                  if not baton_before or e.get("witness") != baton_before.get("witness")]
+    card_before = ((held or {}).get("card") or {}).get("source_digest") if held else None
+    card_now = current["card"]
+    if held and card_before == card_now["source_digest"]:
+        lines.append(f"The generated card is inherited unchanged (sha256 {card_now['source_digest']}).")
+        card_state = "inherited"
+    elif held:
+        lines.append(f"changed: the generated card · prior sha256 {str(card_before)} · current sha256 "
+                     f"{card_now['source_digest']} (a standing-source delta, whole)\n{card_now['text']}")
+        card_state = "replaced"
+    else:
+        lines.append(f"The generated card's current sha256 is {card_now['source_digest']} (not presumed "
+                     "inherited; `oc.sh conductor_loads summary` prints it).")
+        card_state = "unrecorded"
+    sections.append(("Standing sources since your base's recorded inventory", "\n".join(lines)))
+
+    # §6.8: the one act chunk, against the base's resident witnesses and this packet's own replacements
+    retained = list((held or {}).get("witnesses") or []) + sent_witnesses
+    chunk = select_chunk(context, manifest, retained)
+    sections.append(("The act's mechanical material (§6.8)", chunk_text(chunk, manifest, retained)))
+    text = "\n\n".join(f"## {title}\n{body}" for title, body in sections) + "\n"
+    witness = {"base_inventory": "recorded" if held else "unrecorded", "baton": baton["state"],
+               "card": card_state, "standing": {key: [e["current"]["witness"] if "current" in e else e["witness"]
+                                                      for e in deltas[key]] for key in ("changed", "new")},
+               "withdrawn": [e.get("witness") for e in deltas["withdrawn"]],
+               "chunk": [s["witness"] for s in chunk["delivery"]], "matched_rules": chunk["matched_rules"]}
+    return {"text": text, "sections": dict(sections), "baton": baton, "standing": deltas, "card": card_state,
+            "chunk": chunk, "witness": witness, "unavailable": current["unavailable"] + chunk["unavailable"]}
+
+
+# ---------------------------------------------------------------- the read-only live adapter (Workflowy; no writes)
+
+_MODIFIED = re.compile(r"\bmodified (\d+)\b")
+
+
+def point_document(text: str, handle: str) -> dict | None:
+    """One ``anchor point.read`` (whole note, no line numbers) as a source record: the note body after its header,
+    with the header's ``modified`` time as the revision witness (None when the header does not name one)."""
+    raw = str(text or "")
+    if raw.lstrip().startswith("{"):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and (data.get("success") is False or data.get("error")):
+                return None
+        except ValueError:
+            pass
+    lines = raw.split("\n")
+    end = next((i for i, line in enumerate(lines) if not line.strip()), len(lines))
+    found = _MODIFIED.search("\n".join(lines[1:end]))
+    return {"identity": handle, "text": "\n".join(lines[end + 1:]),
+            "revision_or_modified": int(found[1]) if found else None}
+
+
+async def read_documents(handles, wf) -> dict:
+    """Read each handle's whole live note once (``point.read``); an unreadable source is simply absent (a gap)."""
+    out = {}
+    for handle in dict.fromkeys(h for h in handles if isinstance(h, str) and h):
+        try:
+            text = await wf.call("anchor", "point.read", {"node_handle": handle, "max_lines": 0,
+                                                          "with_line_numbers": False})
+        except Exception:  # noqa: BLE001 — absent: the selection names the gap
+            continue
+        document = point_document(text, handle)
+        if document is not None:
+            out[handle] = document
+    return out
+
+
+def material_handles(context: dict, manifest: dict) -> list[str]:
+    """Every handle a startup or packet selection may read: the profile, the act chunk and the card's sources."""
+    found = [_key(r) for r in profile_selectors(context, manifest)["selectors"]]
+    found += [_key(r) for r in select_chunk({k: v for k, v in context.items() if k != "sources"}, manifest,
+                                            [])["selectors"]]
+    card = manifest["card"]
+    found += [card["role_source"], *card["clause_sources"], card["index_source"]]
+    if _items(context.get("named_clauses")):
+        found.append(card["human_source"])
+    found += [row["handle"] for row in manifest["sources"] if "handle" in row and any(
+        row["id"] in refs for name, refs in manifest["groups"].items() if name not in ("core", "program_fixtures"))]
+    return [h for h in dict.fromkeys(found) if isinstance(h, str) and not h.startswith("scripts/")]
+
+
+def read_files(context: dict, manifest: dict, root: str | Path) -> dict:
+    """The act chunk's repository file sources (``python_symbols``), read at the checkout's consumed commit."""
+    import subprocess
+    rows = select_chunk({k: v for k, v in context.items() if k != "sources"}, manifest, [])["selectors"]
+    files = [row["file"] for row in rows if "file" in row]
+    if not files:
+        return {}
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True, text=True,
+                                timeout=20).stdout.strip() or None
+    except Exception:  # noqa: BLE001 — no commit: the selector names its gap
+        commit = None
+    out = {}
+    for name in dict.fromkeys(files):
+        try:
+            text = (Path(root) / name).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        out[name] = {"identity": name, "text": text, "revision_or_modified": commit, "commit": commit}
+    return out
+
+
+async def program_pointers(program: str, wf, *, base: str | None = None) -> dict:
+    """The recorded pointers ``startup_material`` reads, through U1's own context reader: root, policy (its
+    StageConfiguration note or the root's policy), the live state handle, the current Conductor row's Briefs and
+    the decisions the state names. The accepted-frontier chronology and Brief-named purpose are not crawled here:
+    they stay named gaps unless the policy records them."""
+    from conductor_bookkeeping import BookkeepingRuntime, _context
+    found = await _context(program, BookkeepingRuntime(wf))
+    state = found.get("state") or {}
+    value = state.get("value") if isinstance(state.get("value"), dict) else {}
+    policy = found.get("policy") if isinstance(found.get("policy"), dict) else {}
+    rows = [r for r in found.get("registry") or [] if isinstance(r, dict)]
+    row = next((r for r in reversed(rows) if base and r.get("opencode_session_id") == base), rows[-1] if rows else {})
+    decisions = {"last_decision": [h for h in _items(value.get("last_decision")) if isinstance(h, str)],
+                 "policy": [h for h in _items(policy.get("decision") or policy.get("accepted_by")) if isinstance(h, str)]}
+    return {"program": program, "program_root": program,
+            "policy_source": value.get("stage_configuration") or program,
+            "state_source": state.get("handle") or program, "policy": policy, "semantic_state": value,
+            "registry_row": {"briefs": [b for b in _items(row.get("briefs")) if isinstance(b, str)]},
+            "purpose_sources": [h for h in _items(policy.get("purpose") or policy.get("skyview")) if isinstance(h, str)],
+            "decision_inputs": decisions}
 
 
 def _card_entry(kind, key, fields, source, document, selector, start, end):

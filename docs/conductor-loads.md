@@ -83,6 +83,37 @@ allocator-group addition carries its allocator section even for a program-level
 allocator wake. Explicitly bound project procedures are instance inputs, never
 unnamed procedures inferred from prose.
 
-P1 has no material CLI, packet-delivery adapter, native start, engine action,
-engine-store write or adoption-setting change. Those integrations belong to later
-gates. Installing these pure modules starts nothing and opts no program in.
+## Startup, packets and the lane-2 command
+
+`startup_material` is an adopted fresh base's §6.7 startup: the selected
+profile's bodies in profile order (each source span once), the generated card,
+INIT's substitution line and its two titles-only peeks, and an `inventory`: each
+standing entry's exact witness by source and selector, the baton's and the
+card's. `packet_material` compares that recorded inventory with the current
+profile for a fork's packet: the baton is identified by its inherited whole-copy
+witness or sent whole with prior and current witnesses; unchanged standing
+bodies and the card stay inherited; a changed, new or withdrawn standing source
+(the card included) is an identified complete replacement; then §6.8's act
+chunk, with resident spans and this packet's own replacements subtracted. An
+unrecorded inventory presumes nothing resident: the baton goes whole, standing
+sources go as references with their current witnesses, and the chunk subtracts
+nothing. `chunk_text` renders a chunk the same way for a packet and for lane 2.
+
+The fork lane (`engine/switchboard/conductor_forks.py`) assembles each packet
+through `packet_material`, reading the program's recorded pointers through U1's
+own context reader and every selected note whole (`point.read`, whose `modified`
+time is the revision witness). It records the packet witness and the base
+inventory it used on the handling action; a later fork of the same base reuses
+that inventory, so a fork's reads never update its sleeping base. If the
+material cannot be assembled, the packet names why and keeps the whole baton
+and the focused self-fetch.
+
+`oc.sh conductor_loads summary PROGRAM [--json]` prints the startup material
+(`--init-model-page` supplies INIT's model rule; `--running-relay` selects the
+second profile); `--json` adds the inventory. `oc.sh conductor_loads chunk
+PROGRAM --context-file ABSOLUTE_JSON_PATH [--json]` prints one act chunk for the
+act context in the file (optionally with `retained` witnesses); off, lane 2 and
+an unknown act use this same command. Both only read Workflowy and the
+checkout: no start, store or record write, adoption, refusal or cap. Nothing in
+startup, packets or this command calls `resident_set`: the named resident-set
+addition stays separate and open.

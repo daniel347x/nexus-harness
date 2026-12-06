@@ -6,15 +6,86 @@ import subprocess
 
 import pytest
 
+import conductor_loads
 from conductor_fork_policy import ForkPolicyError
 from conductor_loads import (
-    decision_inventory, load_manifest, profile_selectors, resident_set,
-    resolve_selector, select_chunk, summary_card,
+    decision_inventory, load_manifest, packet_material, profile_selectors, resident_set,
+    resolve_selector, select_chunk, startup_material, summary_card,
 )
 
 
 def doc(text, identity=None, revision="rev 1"):
     return {"text": text, "identity": identity, "revision_or_modified": revision}
+
+
+# ---------------------------------------------------------------- P4 fixtures: one program's actual sources
+
+CORE = ["[ap:QE4RXD]", "[ap:RDT0YE]", "[ap:93GK36]", "[ap:U0PDIS]", "[ap:EZ6JGQ]", "[ap:IABDLR]", "[ap:X87LXF]",
+        "[ap:IFLO88]", "[ap:O2QNOF]", "[ap:ZLKE2H]", "[ap:XY27PH]", "[ap:QJ37XO]", "[ap:93TLNH]", "5f9031b7",
+        "f382b87e", "[ap:P7G3HA]", "[ap:KBE3LV]"]                  # §6.7 row 1, INIT's model page chosen as P7G3HA
+FIXTURES = ["[ap:ROOT]", "[ap:POLICY]", "[ap:BRIEF1]", "[ap:PURPOSE]", "[ap:INPUT]", "[ap:CLAUSE]", "[ap:GUIDANCE]",
+            "[ap:BAR]", "[ap:STATE]", "[ap:ACCEPT]", "[ap:LASTDEC]"]   # rows 2–6, in profile order
+RUNNING = ["The safeties", "Start once, then one background wait", "When the relay exits: one action per reason",
+           "The piece check", "Re-arming and seats"]
+POINTERS = {
+    "init_model_page": "[ap:P7G3HA]", "program_root": "[ap:ROOT]", "policy_source": "[ap:POLICY]",
+    "registry_row": {"briefs": ["[ap:BRIEF1]"]}, "purpose_sources": ["[ap:PURPOSE]"], "state_source": "[ap:STATE]",
+    "decision_inputs": {"policy": ["[ap:ACCEPT]"], "last_decision": ["[ap:LASTDEC]"]},
+    "policy": {"required_conductor_worker_clauses": [{"handle": "[ap:CLAUSE]", "guidance": "[ap:GUIDANCE]"}],
+               "audit_bar": {"bar": "[ap:BAR]"}, "conductor_fork": "off",
+               "standing_inputs": [{"handle": "[ap:INPUT]", "select": {"kind": "section", "heading": "Exact input"}}]},
+}
+
+
+def _table(header, rows):
+    return "| " + " | ".join(header) + " |\n|" + "---|" * len(header) + "\n" + "".join(
+        "| " + " | ".join(row) + " |\n" for row in rows)
+
+
+def card_docs(manifest, *, manual="[ap:MANUAL1]", revision=100):
+    card = manifest["card"]
+    clause = ["METERED SEAT — [ap:CLAUSE1]", "Real description.", "optional", "optional", "REQUIRED · lead seat",
+              "Lead seats only.", "Today.", "[ap:GUIDE]", "—"]
+    return {
+        "[ap:TDWESX]": doc("Role rules.\n" + _table(card["role_header"], [
+            ["IMPLEMENTER (stage 0)", manual, "[ap:XJNC7N]", "Whole contract.", "Socket.", "Full notes.", "[ap:GUIDE]"]]),
+            "[ap:TDWESX]", revision),
+        "[ap:47K1C8]": doc("Clause rules.\n" + _table(card["clause_header"], [clause]), "[ap:47K1C8]", revision),
+        **{shelf: doc(_table(card["facet_header"] if shelf == "8e0847bf" else card["clause_header"], []), shelf, revision)
+           for shelf in ("00db5a85", "2570856e", "6e82be1b", "e8750e24", "8e0847bf")},
+    }
+
+
+def relay_note():
+    return "Preamble of relay guidance.\n" + "".join(
+        f"## {heading}\nRelay body for {heading}.\n" for heading in RUNNING + [
+            "Low confidence: one menu, two deciders", "The series report", "Calibration",
+            "Repair rounds and leg-launch mode", "Traps", "Allocator lines while a relay runs"])
+
+
+def program_sources(manifest, **changed):
+    """Every standing, card and act source this program's startup and packets read, as live-read records."""
+    docs = {h: doc(f"# {h}\nCore body {h} · core-marker-{h}.\n", h, 100) for h in CORE}
+    docs["[ap:93TLNH]"] = doc("INDEX rule.\n" + _table(manifest["card"]["index_header"], [
+        ["UNIT [ap:OQZPRN]", "An actual unit.", "Program.", "Conductor.", "At unit close."]]) +
+        "core-marker-[ap:93TLNH].\n", "[ap:93TLNH]", 100)
+    for h in FIXTURES:
+        docs[h] = doc(f"Fixture body {h} · fixture-marker-{h}.\n", h, 100)
+    docs["[ap:INPUT]"] = doc("Preamble.\n## Exact input\nThe standing input.\n## Other\nNot standing.\n", "[ap:INPUT]", 100)
+    docs["[ap:STATE]"] = doc("```yaml\nconductor_state:\n  next_step: Collect the leg.\n```\n", "[ap:STATE]", 100)
+    docs["[ap:24ZVP5]"] = doc(relay_note(), "[ap:24ZVP5]", 100)
+    docs["[ap:9SMN82]"] = doc("Quick worker preamble.\n## The socket, the start and the return\nSocket rules.\n"
+                              "## Later\nLater rules.\n", "[ap:9SMN82]", 100)
+    for h in ("[ap:VL689Q]", "[ap:J6Q9QZ]", "[ap:4676H2]", "[ap:6CKACG]", "[ap:GPD1Z1]", "[ap:YTGG90]",
+              "[ap:PNMOTT]", "[ap:KP29P7]", "[ap:45ZM0P]", "[ap:Y4DHSH]", "[ap:H7FOFB]", "2570856e"):
+        docs.setdefault(h, doc(f"# {h}\nAct body {h} · act-marker-{h}.\n", h, 100))
+    docs.update(card_docs(manifest))
+    docs.update(changed)
+    return docs
+
+
+def delivered_handles(result):
+    return list(dict.fromkeys(span["source"] for span in result["delivery"]))
 
 
 def source_index(manifest):
@@ -394,6 +465,44 @@ def test_chunk_dependencies_and_whole_note_duties():
                        "job_form":"manifest_base"}, manifest)
     assert {"[ap:24DKOF]","[ap:MIUIP4]","[ap:QBMHEQ]","00db5a85"} <= handles(author)
 
+    # P4's half: a fork packet's chunk against its base's recorded inventory (§§6.7–6.8, the whole-note ledger)
+    select_text = "Preamble.\n## SELECT\nEvery field.\n## Rationale\nKeep all of it.\n"
+    docs = program_sources(manifest, **{"[ap:VL689Q]": doc(select_text, "[ap:VL689Q]", 100)})
+    start = startup_material({**POINTERS, "live_relay": True, "sources": docs}, manifest)
+    select_section = resolve_selector({"handle": "[ap:VL689Q]", "select": {"kind": "section", "heading": "SELECT"}},
+                                      docs["[ap:VL689Q]"])[0]["witness"]
+    held = {**start["inventory"], "witnesses": start["inventory"]["witnesses"] + [select_section]}
+    consolidate = packet_material({**POINTERS, "live_relay": True, "act": "CONSOLIDATE", "sources": docs}, manifest,
+                                  base_inventory=held)
+    whole = next(s for s in consolidate["chunk"]["delivery"] if s["source"] == "[ap:VL689Q]")
+    assert whole["text"] == select_text and whole["selector"] == {"kind": "note"}   # whole before SELECT, not the extract
+    assert {"[ap:VL689Q]", "[ap:J6Q9QZ]", "[ap:4676H2]"} <= set(delivered_handles(consolidate["chunk"]))
+    assert "core-marker" not in consolidate["text"] and "fixture-marker" not in consolidate["text"]
+    # the two named pages: the exact current-version union of the resident running sections and the remaining body
+    relay = packet_material({**POINTERS, "live_relay": True, "act": "RELAY-START", "sources": docs}, manifest,
+                            base_inventory=start["inventory"])
+    relay_spans = [s for s in relay["chunk"]["delivery"] if s["source"] == "[ap:24ZVP5]"]
+    sent = "".join(s["text"] for s in relay_spans)
+    assert "Preamble of relay guidance." in sent and "Relay body for Calibration." in sent
+    assert not any(f"Relay body for {heading}." in sent for heading in RUNNING)       # resident: identified only
+    assert "the exact current-version union of your retained spans" in relay["text"]
+    # a stale running section is no proof: the changed page travels as identified replacements, and the union
+    # discharges against those in-packet spans, never the stale inherited ones
+    moved = program_sources(manifest, **{"[ap:VL689Q]": doc(select_text, "[ap:VL689Q]", 100),
+                                         "[ap:24ZVP5]": doc(relay_note().replace("Relay body for The piece check.",
+                                                                                 "Relay body for The piece check, v2."),
+                                                            "[ap:24ZVP5]", 101)})
+    stale = packet_material({**POINTERS, "live_relay": True, "act": "RELAY-START", "sources": moved}, manifest,
+                            base_inventory=start["inventory"])
+    standing = stale["sections"]["Standing sources since your base's recorded inventory"]
+    assert standing.count("changed: [ap:24ZVP5]") == len(RUNNING) and "The piece check, v2." in standing
+    chunk_spans = "".join(s["text"] for s in stale["chunk"]["delivery"] if s["source"] == "[ap:24ZVP5]")
+    assert "Preamble of relay guidance." in chunk_spans and "v2." not in chunk_spans
+    # a card witness or a stale extract never discharges another page's whole-note duty
+    card_only = {**start["inventory"], "witnesses": [start["inventory"]["card"]["witness"]]}
+    assert any(s["source"] == "[ap:VL689Q]" for s in packet_material(
+        {**POINTERS, "act": "CONSOLIDATE", "sources": docs}, manifest, base_inventory=card_only)["chunk"]["delivery"])
+
 
 def test_summary_card_is_generated_not_parallel_doctrine():
     manifest = load_manifest()
@@ -452,13 +561,125 @@ def test_summary_card_is_generated_not_parallel_doctrine():
     assert not any(entry["kind"] == "role" for entry in guarded["entries"])
     assert any(gap["source"] == "[ap:TDWESX]" for gap in guarded["unavailable"])
 
+    # P4's half: the startup card is this one projection; a changed row travels as the card's standing delta
+    sources = program_sources(manifest)
+    start = startup_material({**POINTERS, "sources": sources}, manifest)
+    assert start["card"]["text"] == summary_card(sources, manifest)["text"]
+    assert "## Generated mechanical card\n" + start["card"]["text"] in start["text"]
+    assert "[ap:MANUAL1]" in start["text"] and "Full notes." not in start["text"]   # a manual stays a handle
+    assert "[ap:TDWESX]" not in delivered_handles(start) and "[ap:47K1C8]" not in delivered_handles(start)
+    same = packet_material({**POINTERS, "sources": sources}, manifest, base_inventory=start["inventory"])
+    assert same["card"] == "inherited" and start["card"]["text"] not in same["text"]
+    drifted = program_sources(manifest, **card_docs(manifest, manual="[ap:MANUAL2]", revision=101))
+    moved = packet_material({**POINTERS, "sources": drifted}, manifest, base_inventory=start["inventory"])
+    assert moved["card"] == "replaced" and "changed: the generated card" in moved["text"]
+    assert "[ap:MANUAL2]" in moved["text"] and start["card"]["source_digest"] in moved["text"]   # drift is visible
+
+
+class _PointRead:
+    """The Workflowy boundary of ``oc.sh conductor_loads`` as a test plays it: ``anchor point.read`` answers with the
+    daemon's header (created/modified) and the whole note; a missing handle is the daemon's error."""
+
+    def __init__(self, docs):
+        self.docs, self.reads = docs, []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def call(self, family, verb, params):
+        handle = params["node_handle"]
+        self.reads.append((family, verb, handle, params.get("max_lines")))
+        d = self.docs.get(handle)
+        if d is None:
+            return '{"success": false, "error": {"code": "not_found"}}'
+        return f"{handle} title\ncreated 1 · modified {d['revision_or_modified']} · abcd1234\npath: fixture\n\n{d['text']}"
+
+
+def test_minimal_startup_and_lane2_backstop(monkeypatch, tmp_path, capsys):
+    manifest = load_manifest()
+    called = []
+    monkeypatch.setattr(conductor_loads, "resident_set", lambda *a, **k: called.append(a) or pytest.fail(
+        "the reopened resident-set addition is never called by startup, packet or the lane-2 command"))
+    docs = program_sources(manifest)
+    plain = startup_material({**POINTERS, "sources": docs}, manifest)
+    assert plain["profile"] == "non_relay" and plain["resolution"] == "supplied_sources"
+    assert delivered_handles(plain) == CORE + FIXTURES                 # §6.7's exact order, each source read once
+    standing_input = next(s for s in plain["delivery"] if s["source"] == "[ap:INPUT]")
+    assert standing_input["text"] == "## Exact input\nThe standing input.\n"   # its declared section, not the note
+    assert next(s for s in plain["delivery"] if s["source"] == "[ap:STATE]")["text"] == docs["[ap:STATE]"]["text"]
+    assert plain["inventory"]["baton"]["source"] == "[ap:STATE]"       # the full baton, witnessed
+    assert plain["decisions"] == ["[ap:ACCEPT]", "[ap:LASTDEC]"]        # the decision set whole, by its recorded union
+    # INIT's substitution: its duties stay, the loading batches are this profile, the peeks unchanged
+    assert manifest["profile_selection"]["fresh_startup"] in plain["text"]
+    assert "f382b87e (recursive, child Dock descent stopped)" in plain["text"]
+    assert "5f9031b7 (recursive, child Dock descent stopped)" in plain["text"]
+    assert "## Generated mechanical card" in plain["text"]
+    for awareness_only in ("[ap:TDWESX]", "[ap:47K1C8]", "00db5a85", "2570856e", "[ap:Y4DHSH]", "[ap:VL689Q]",
+                           "[ap:45ZM0P]", "[ap:24ZVP5]", "[ap:PNMOTT]"):
+        assert awareness_only not in delivered_handles(plain), awareness_only
+    witnesses = plain["inventory"]["witnesses"]
+    assert len(witnesses) == len(plain["inventory"]["entries"]) + 1 and plain["inventory"]["card"]["witness"] in witnesses
+    relay = startup_material({**POINTERS, "live_relay": True, "sources": docs}, manifest)
+    assert relay["profile"] == "running_relay"
+    sections = [(e["source"], e["selector"].get("heading")) for e in relay["inventory"]["entries"]
+                if e["selector"]["kind"] == "section"]
+    assert sections == [("[ap:INPUT]", "Exact input")] + [("[ap:24ZVP5]", h) for h in RUNNING] + [
+        ("[ap:9SMN82]", "The socket, the start and the return")]       # the six exact running-core sections
+    assert all(f"Relay body for {heading}." in relay["text"] for heading in RUNNING) and "Socket rules." in relay["text"]
+    assert "Relay body for Calibration." not in relay["text"]          # act supplements stay act reads
+    assert "Preamble of relay guidance." not in relay["text"] and "Later rules." not in relay["text"]
+    gaps = startup_material({**POINTERS, "init_model_page": None, "sources": docs}, manifest)
+    assert any("model" in gap["reason"] for gap in gaps["unavailable"])   # no invented INIT model choice
+    # a source-complete act read still discharges its real duty: CONSOLIDATION is no startup body, so it arrives whole
+    consolidate = select_chunk({**POINTERS, "act": "CONSOLIDATE", "sources": docs}, manifest, witnesses)
+    assert next(s for s in consolidate["delivery"] if s["source"] == "[ap:VL689Q]")["text"] == docs["[ap:VL689Q]"]["text"]
+    # unknown metadata: the generic page form, decision mechanics, typed seat dependencies, focused self-fetch
+    unknown = select_chunk({**POINTERS, "wake": "return", "seats": ["ADJUDICATOR"], "sources": docs}, manifest, witnesses)
+    assert unknown["missing_specialization"] and unknown["focused_backstop"]
+    assert {"every_act", "unknown_act", "audit_return"} <= set(unknown["matched_rules"])
+    assert {"[ap:GPD1Z1]", "[ap:6CKACG]", "[ap:72KKU5]"} <= handles(unknown["selectors"])
+
+    # off and an unknown act use the same lane-2 command; it reads Workflowy and the checkout and writes nothing
+    import oc_conductor_loads as cli
+    wf = _PointRead(docs)
+    monkeypatch.setattr(cli, "CLIENT", lambda: wf)
+
+    async def pointers(program, client, *, base=None):
+        assert program == "[ap:PROG]" and client is wf
+        return deepcopy(POINTERS)
+    monkeypatch.setattr(conductor_loads, "program_pointers", pointers)
+    context_file = tmp_path / "act.json"
+    context_file.write_text('{"wake": "return", "retained": []}', encoding="utf-8")
+    assert cli.main(["chunk", "[ap:PROG]", "--context-file", str(context_file)]) == 0
+    off_text = capsys.readouterr().out
+    assert "Missing specialization: the act is unknown" in off_text and "Focused backstop:" in off_text
+    assert "act-marker-[ap:6CKACG]" in off_text and "Matched rules: every_act, unknown_act" in off_text
+    assert all(read[:2] == ("anchor", "point.read") and read[3] == 0 for read in wf.reads)   # whole-note reads only
+    context_file.write_text('{"act": "CONSOLIDATE"}', encoding="utf-8")
+    assert cli.main(["chunk", "[ap:PROG]", "--context-file", str(context_file), "--json"]) == 0
+    known = __import__("json").loads(capsys.readouterr().out)
+    assert not known["missing_specialization"] and "consolidate" in known["matched_rules"]
+    assert any(s["source"] == "[ap:VL689Q]" and s["selector"] == {"kind": "note"} for s in known["delivery"])
+    assert cli.main(["summary", "[ap:PROG]", "--json"]) == 0
+    summary = __import__("json").loads(capsys.readouterr().out)
+    assert summary["profile"] == "non_relay" and summary["inventory"]["witnesses"]
+    assert [e["source"] for e in summary["inventory"]["entries"]] == CORE + FIXTURES
+    with pytest.raises(SystemExit) as bad:
+        cli.main(["chunk", "[ap:PROG]", "--context-file", "relative.json"])
+    assert bad.value.code == 2
+    capsys.readouterr()
+    assert called == []
+
 
 # ---------------------------------------------------------------- U3 P3's half of the packet row ([ap:1AJIEE] §6.4)
 
 from test_switchboard_conductor_forks import env, fork_rows, land, qualify, run_child  # noqa: E402,F401
 
 
-def test_packet_has_current_semantics_and_previous_job(env):
+def test_packet_has_current_semantics_and_previous_job(env, monkeypatch):
     """P3's half: two sequential fork pages while the base sleeps, the second on another thread. The second
     packet carries the whole current baton (its timed steer and measurement dependency as semantic witnesses, by
     its version witness), the first fork's pending decision, the return and the actual previous instruction; the
@@ -485,3 +706,52 @@ def test_packet_has_current_semantics_and_previous_job(env):
     assert witness in packet                                                          # the baton's version witness
     assert [q["source_key"] for q in digest.queued(env.store, "[ap:PROG]")] == [f"fork:{first['id']}:delta"]
     assert env.adapter.sent == []                                                     # the base slept throughout
+
+    # P4's half: two more fork pages on a base whose startup inventory is recorded (§6.7 residency, the
+    # whole-current-baton rule); between them the baton and one standing page change while the base sleeps
+    from engine.switchboard import return_actions
+    run_child(env, second["id"])
+    land(env, second["id"], "[ap:THREADB]", decided="Thread B: hold the audit until 14:30 UTC.")
+    run_child(env, second["id"])
+    env.policy["fork_batch"] = 9                          # the base keeps sleeping: no fork_batch wake in this half
+    manifest = load_manifest()
+    docs = program_sources(manifest)
+
+    def material(program, act):
+        current = {**docs, "[ap:STATE]": doc(env.notes["[ap:STATE]"], "[ap:STATE]", 100 + len(env.notes["[ap:STATE]"]))}
+        return {**deepcopy(POINTERS), **act, "sources": current}
+    monkeypatch.setattr(env.F, "MATERIAL", material)
+    startup = startup_material(material("[ap:PROG]", {}), manifest)["inventory"]
+    monkeypatch.setattr(env.F, "BASE_INVENTORY", lambda program, base: startup if base == "cc-conductor" else None)
+    qualify(env, "ses_t3", at=1_900_000_000.0 + 600)
+    third = fork_rows(env)[-1]
+    run_child(env, third["id"])
+    packet = env.native.launched[-1]["packet"]
+    assert "Unchanged since your inherited whole copy" in packet and startup["baton"]["source_digest"] in packet
+    assert "Collect thread B." not in packet                                           # identified, not duplicated
+    assert "core-marker" not in packet and "fixture-marker" not in packet             # standing bodies stay inherited
+    assert "The generated card is inherited unchanged" in packet
+    assert "Thread B: hold the audit" in packet and "Build the parser, then stop." in packet
+    land(env, third["id"], "[ap:THREADC]", decided="Thread C: accept.")
+    run_child(env, third["id"])
+
+    # the base sleeps on; the baton and the policy page change; the next fork's base still lacks both
+    env.notes["[ap:STATE]"] = "```yaml\nconductor_state:\n  next_step: Collect thread D.\n```\n"
+    docs["[ap:POLICY]"] = doc("Policy, second version: tests are owed before the audit.\n", "[ap:POLICY]", 101)
+    monkeypatch.setattr(env.F, "BASE_INVENTORY", None)    # production's default: carried from this base's actions
+    qualify(env, "ses_t4", at=1_900_000_000.0 + 900)
+    fourth = fork_rows(env)[-1]
+    run_child(env, fourth["id"])
+    packet = env.native.launched[-1]["packet"]
+    assert "One complete current replacement" in packet and "Collect thread D." in packet
+    assert startup["baton"]["source_digest"] in packet                                # the prior witness, named
+    assert "changed: [ap:POLICY]" in packet and "Policy, second version" in packet     # its complete replacement
+    assert "core-marker" not in packet and "fixture-marker" not in packet
+    assert "Thread C: accept." in packet                                               # every pending decision
+    evidence = [return_actions._row(env.store, r["id"], by_id=True)["evidence"] for r in (third, fourth)]
+    assert evidence[0]["base_inventory"] == evidence[1]["base_inventory"] == startup   # a fork's reads never update it
+    assert evidence[1]["packet_witness"]["baton"] == "replaced"
+    assert evidence[1]["packet_witness"]["standing"]["changed"]
+    keys = [q["source_key"] for q in digest.queued(env.store, "[ap:PROG]")]
+    assert keys == [f"fork:{r['id']}:delta" for r in (first, second, third)]          # read, never taken
+    assert env.adapter.sent == []
