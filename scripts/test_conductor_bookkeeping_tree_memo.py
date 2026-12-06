@@ -104,6 +104,24 @@ def test_memo_returns_copies_not_shared_values():
     assert len(t._rows_cache["[ap:UNIT]"]) == len(rows) - 1
 
 
+def test_non_mapping_dispatch_is_handed_back_unchanged():
+    # Ledger R1-F1: a fenced dispatch whose value is not a mapping comes back as parsed,
+    # cold and warm, as before the memo: a list of two-item entries is never coerced into
+    # a dict, and a scalar never raises inside dispatch().
+    B = engine()
+    tree = memo_tree()
+    tree["nodes"] += [
+        node("[ap:DL]", "list dispatch", "[ap:UNIT]", "```yaml\ndispatch: [ab, cd]\n```\n"),
+        node("[ap:DS]", "scalar dispatch", "[ap:UNIT]", "```yaml\ndispatch: see above\n```\n"),
+        node("[ap:DI]", "int dispatch", "[ap:UNIT]", "```yaml\ndispatch: 5\n```\n"),
+    ]
+    t = B._Tree(tree)
+    for handle, parsed in (("[ap:DL]", ["ab", "cd"]), ("[ap:DS]", "see above"), ("[ap:DI]", 5)):
+        row = t.index.rows[handle]
+        assert t.dispatch(row) == parsed
+        assert t.dispatch(row) == parsed
+
+
 def test_lineage_memo_is_keyed_by_node_and_consolidation():
     B = engine()
     t = B._Tree(memo_tree())

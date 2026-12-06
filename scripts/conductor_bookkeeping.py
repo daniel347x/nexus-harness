@@ -1452,13 +1452,14 @@ class _Tree:
         dispatch record, and is not parsed here; every other candidate keeps the strict
         read's outcomes, including its malformed and one-record-only failures. Memoized
         per node id: only a successful read enters the memo, so a malformed block keeps
-        raising on every call, and the dict is returned as a copy."""
+        raising on every call; a dict is returned as a copy, and a non-mapping parse is
+        handed back unchanged, never coerced into a mapping."""
         cached = self._dispatch_cache.get(node["id"])
         if cached is not None:
-            return dict(cached)
+            return dict(cached) if isinstance(cached, dict) else cached
         value = _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
         self._dispatch_cache[node["id"]] = value
-        return dict(value)
+        return dict(value) if isinstance(value, dict) else value
 
     def record_role(self, node, dispatch=None):
         """A record's own typed role, in the forms real records use (Chain 3 O1
