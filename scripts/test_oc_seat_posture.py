@@ -331,3 +331,84 @@ roles:
     assert ladders["implementers"]["preferred"] == ["sol62-high"]
     assert ladders["allocator_agent"]["preferred"] == ["opus55-max", "fable52-max"]
     assert ladders["inbox_agent"]["acceptable"] == ["glm53sub-max", "ds41go-flash"]
+
+
+# ---------------------------------------------------------------------------------------------- OpenRouter cash skip
+# [ap:RV65GY] (b): OpenRouter has no posture band and is NOT open unless named in rules.cash_routes (with standing cash
+# not zeroed) or named on the program's line in force.
+
+def test_followup_openrouter_warning_says_no_open_seat_when_no_cash_named(agents):
+    (agents / "quick-glm53-openrouter-prime.md").write_text(
+        "---\nmodel: openrouter/z-ai/glm-5.3-prime\n---\n", encoding="utf-8")
+    (agents / "quick-qwen3-max.md").write_text(
+        "---\nmodel: openrouter/qwen/qwen3.8-max-0902#xhigh\n---\n", encoding="utf-8")
+    families = sp.call_families()
+    ladders = {"implementers": {
+        "preferred": ["sol61-xhigh"],
+        "acceptable": ["opus55-xhigh", "neon-xhigh", "glm53sub-max", "glm53-openrouter-prime", "qwen3-max"],
+    }}
+    bands = {**OPEN, "claude": "hot", "chatgpt": "hot", "glm": "wall", "neon": None}
+    seat = [("implementers", "worker", OPUS)]
+    # Every banded rung above OpenRouter is short or closed, and no cash is named: never suggest glm53-openrouter-prime.
+    out = sp.posture_lines(seat, bands=bands, at="16:35 UTC", ladders=ladders, families=families, agents=agents,
+                           closure=closure("neon"))
+    assert "no open seat found on the implementers ladder" in out[1]
+    assert "glm53-openrouter-prime" not in out[1] and "qwen3-max" not in out[1]
+
+    # Live [ap:UM3CSW] shape: rules.cash_routes lists the seats, but pools.openrouter_dollars_a_day is 0 -> still not open.
+    live_block = {
+        "seat_ladders": ladders,
+        "rules": {"cash_routes": ["glm53-openrouter-prime", "qwen3-max"]},
+        "pools": {"openrouter_dollars_a_day": 0},
+    }
+    out_zero = sp.posture_lines(seat, bands=bands, at="16:35 UTC", ladders=live_block, families=families, agents=agents,
+                                closure=closure("neon"))
+    assert "no open seat found on the implementers ladder" in out_zero[1]
+    assert "glm53-openrouter-prime" not in out_zero[1]
+
+
+def test_followup_openrouter_allowed_when_named_in_cash_routes_or_program_line(agents):
+    (agents / "quick-glm53-openrouter-prime.md").write_text(
+        "---\nmodel: openrouter/z-ai/glm-5.3-prime\n---\n", encoding="utf-8")
+    (agents / "quick-qwen3-max.md").write_text(
+        "---\nmodel: openrouter/qwen/qwen3.8-max-0902#xhigh\n---\n", encoding="utf-8")
+    families = sp.call_families()
+    ladders = {"implementers": {
+        "preferred": ["sol61-xhigh"],
+        "acceptable": ["opus55-xhigh", "neon-xhigh", "glm53sub-max", "glm53-openrouter-prime", "qwen3-max"],
+    }}
+    bands = {**OPEN, "claude": "hot", "chatgpt": "hot", "glm": "wall", "neon": None}
+    seat = [("implementers", "worker", OPUS)]
+
+    # 1. Named in allocator rules.cash_routes (with standing cash open): glm53-openrouter-prime is open.
+    out_rule = sp.posture_lines(seat, bands=bands, at="16:35 UTC", ladders=ladders, families=families, agents=agents,
+                                closure=closure("neon"), cash_routes={"glm53-openrouter-prime"})
+    assert "is glm53-openrouter-prime (--agent quick-glm53-openrouter-prime)" in out_rule[1]
+
+    # 2. Named in the program's line in force (even when standing cash is 0): glm53-openrouter-prime is open.
+    program_cash = sp.Closure({"neon": ["ConductorState [ap:ST]"]}, seats={"implementer": "glm53-openrouter-prime"})
+    out_line = sp.posture_lines(seat, bands=bands, at="16:35 UTC", ladders=ladders, families=families, agents=agents,
+                                closure=program_cash)
+    assert "is glm53-openrouter-prime (--agent quick-glm53-openrouter-prime)" in out_line[1]
+
+    # 3. step_down skips OpenRouter by default and lands there only when cash_routes allows it.
+    assert sp.step_down("quick-glm53sub-max", {"glm", "claude", "chatgpt", "neon"}, ladders, families,
+                        agents=agents, ladder_name="implementers") is None
+    rung = sp.step_down("quick-glm53sub-max", {"glm", "claude", "chatgpt", "neon"}, ladders, families,
+                        agents=agents, ladder_name="implementers", cash_routes={"glm53-openrouter-prime"})
+    assert rung is not None and rung.agent == "quick-glm53-openrouter-prime"
+
+
+def test_followup_step_down_company_facing_enforces_no_chinese_without_subblock(agents):
+    """Contract line 3: company-facing ladders without a company_facing: sub-block still exclude RULES['no_chinese']."""
+    families = sp.call_families()
+    ladders = {"implementers": {
+        "preferred": ["sol61-xhigh"],
+        "acceptable": ["opus55-xhigh", "glm53sub-max"],
+        "last_resort": ["grok47sub-high"],
+    }}
+    (agents / "quick-grok47sub-high.md").write_text("---\nmodel: xai/grok-4.7#high\n---\n", encoding="utf-8")
+    rung = sp.step_down("quick-opus55-xhigh", {"claude", "chatgpt"}, ladders, families,
+                        company_facing=True, agents=agents, ladder_name="implementers")
+    assert rung is not None and rung.agent == "quick-grok47sub-high"
+    assert any("glm53sub-max" in p and "company-facing" in p for p in rung.passed)

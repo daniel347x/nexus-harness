@@ -3567,3 +3567,69 @@ def test_r4_c2_shell_command_string_requires_a_c_flag_before_recursing(command):
     assert segments[0][0] == (
         ["bash", "scripts/restart_oc_server.sh", "--activate"] if "--activate" in command
         else ["opencode", "service", "restart"])
+
+
+def test_followup_relay_step_down_on_closed_deepseek_pool_moves_by_room(monkeypatch, capsys):
+    """[ap:RV65GY] (c): a relay step-down implementer on a closed DeepSeek pool steps off by room through
+    oc_seat.worker_seat with one closed_families read and one explanation."""
+    import oc_seat
+    import oc_seat_posture as posture
+    reads, started = [], []
+    ladders = {"helpers": {"preferred": ["ds41go-flash", "ds41ollama-flash", "ds41cmdcode-flash",
+                                         "ds41opendesign-flash"]}}
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    monkeypatch.setattr(posture, "closed_families",
+                        lambda p: reads.append(p) or posture.Closure({"go": ["ConductorState [ap:ST]"]}))
+    monkeypatch.setattr(posture, "read_bands",
+                        lambda: ({"go": "wall", "ollama": "hot", "cmdcode": "cold", "opendesign": "on line"},
+                                 "21:00 UTC", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: (ladders, "[ap:UM3CSW]"))
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: started.append(kw) or "ses_relay")
+
+    sid = R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
+    assert sid == "ses_relay"
+    assert reads == ["[ap:PROG]"]
+    assert started == [{"agent": "quick-ds41cmdcode-flash", "socket": "[ap:SOCKET]", "program": "[ap:PROG]",
+                        "launcher": "oc_relay", "row": "IMPL.primary"}]
+    out = capsys.readouterr().out
+    assert "[ap:PROG]'s allocator line closes go (ConductorState [ap:ST])" in out
+    assert "quick-ds41cmdcode-flash (cmdcode cold)" in out
+
+
+def test_followup_relay_step_down_on_open_deepseek_pool_is_unchanged(monkeypatch, capsys):
+    import oc_seat
+    import oc_seat_posture as posture
+    started = []
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    monkeypatch.setattr(posture, "closed_families",
+                        lambda p: posture.Closure({"claude": ["ConductorState [ap:ST]"]}))
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: started.append(kw) or "ses_relay")
+
+    sid = R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
+    assert sid == "ses_relay"
+    assert started == [{"agent": "quick-ds41go-flash", "socket": "[ap:SOCKET]", "program": "[ap:PROG]",
+                        "launcher": "oc_relay", "row": "IMPL.primary"}]
+    assert "this worker starts on" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("closed,bands", [
+    (("go", "ollama", "cmdcode", "opendesign"), {"go": "cold", "ollama": "cold", "cmdcode": "cold", "opendesign": "cold"}),
+    (("go",), {"go": "wall", "ollama": "wall", "cmdcode": "wall", "opendesign": "wall"}),
+])
+def test_followup_relay_step_down_with_every_deepseek_pool_closed_refuses(monkeypatch, closed, bands):
+    import oc_seat
+    import oc_seat_posture as posture
+    started = []
+    ladders = {"helpers": {"preferred": ["ds41go-flash", "ds41ollama-flash", "ds41cmdcode-flash",
+                                         "ds41opendesign-flash"]}}
+    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
+    monkeypatch.setattr(posture, "closed_families",
+                        lambda p: posture.Closure({f: ["ConductorState [ap:ST]"] for f in closed}))
+    monkeypatch.setattr(posture, "read_bands", lambda: (bands, "21:00 UTC", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: (ladders, "[ap:UM3CSW]"))
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: started.append(kw) or "ses_relay")
+
+    with pytest.raises(SystemExit, match=r"❌ \[ap:PROG\]'s allocator line closes go \(ConductorState \[ap:ST\]\): "
+                       r"no DeepSeek pool on the helpers ladder \[ap:UM3CSW\] is open.*nothing started"):
+        R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
+    assert started == []

@@ -581,6 +581,275 @@ def test_the_suite_switch_skips_the_worker_closure_read(start, worker, monkeypat
     assert "🎛️" not in capsys.readouterr().out
 
 
+def test_desk_226_deepseek_helper_agent_without_helper_flags_honours_closed_go(start, monkeypatch, capsys):
+    """Desk-226 (DR-20261205-144, [ap:PXM89E]): `oc_seat.sh quick --agent quick-ds41go-flash --program X` with neither
+    --helper nor --parent-seat still reads the program's closures and steps off closed `go` to an open DeepSeek pool."""
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)
+    monkeypatch.setattr(oc_seat, "program_quick_maps", lambda program: [])
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({**LADDERS, "implementers": IMPLEMENTERS}, "[ap:UM3CSW]"))
+    start["closure"] = posture.Closure({"go": ST})
+    start["bands"].update(go="wall", ollama="hot", cmdcode="cold", opendesign="on line")
+    rc = oc_seat.main(["quick", "--agent", "quick-ds41go-flash", "--socket", "[ap:SOCKET]",
+                       "--program", PROG, "--no-wait"])
+    assert rc == 0
+    assert launched(start) == "quick-ds41cmdcode-flash"
+    assert start["reads"] == [PROG]
+    out = capsys.readouterr().out
+    assert f"{PROG}'s allocator line closes go (ConductorState [ap:ST])" in out
+    assert "quick-ds41cmdcode-flash (cmdcode cold)" in out
+
+
+# ---------------------------------------------------------------------------------------------- role-ladder & OpenRouter
+# [ap:RV65GY] (a) explicit non-DeepSeek worker step-down along its role's ladder, and (b) OpenRouter cash skip.
+
+ROLE_BLOCK = {
+    "seat_ladders": {
+        "helpers": LADDERS["helpers"],
+        "implementers": {
+            "preferred": ["sol61-xhigh"],
+            "acceptable": ["opus55-max", "neon-xhigh", "glm54sub-max", "glm53-openrouter-prime"],
+        },
+        "spec_authors": {
+            "preferred": ["opus55-max", "opus55-xhigh"],
+            "acceptable": ["sol61-max", "neon-xhigh"],
+            "last_resort": ["grok47sub-xhigh"],
+        },
+        "deciding": {
+            "preferred": ["opus55-max"],
+            "acceptable": ["opus55-xhigh", "neon-xhigh"],
+            "last_resort": ["grok47sub-xhigh"],
+        },
+        "wallclock_optimizers": {
+            "preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh"],
+            "acceptable": ["sol61-max", "opus55-max"],
+            "last_resort": [],
+        },
+    },
+    "roles": {
+        "implementer": "implementers",
+        "quick worker": "implementers",
+        "RECON": "spec_authors",
+        "spec author": "spec_authors",
+        "adjudicator": "deciding",
+        "wall-clock optimizer": "wallclock_optimizers",
+        "helper": "helpers",
+    },
+    "rules": {
+        "cash_routes": ["ds41-flash", "glm53-openrouter-prime", "qwen3-max"],
+    },
+    "pools": {
+        "openrouter_dollars_a_day": 0,
+    },
+}
+
+
+@pytest.fixture
+def role_worker(start, monkeypatch):
+    """cmd_quick worker start with the full allocator ladders block (roles, rules, pools), Antigravity stubbed, and
+    a counter proving program_title_source is called at most once."""
+    import copy
+    block = copy.deepcopy(ROLE_BLOCK)
+    state = {"block": block, "note": "dispatch:\n  role: IMPLEMENTER\n", "socket_reads": 0, "agy": []}
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)
+    monkeypatch.setattr(posture, "read_ladders", lambda: (state["block"], "[ap:UM3CSW]"))
+
+    def title_source(socket):
+        state["socket_reads"] += 1
+        return ("[ap:SOCKET] ⚡ Task", state["note"], "")
+
+    monkeypatch.setattr(oc_seat, "program_title_source", title_source)
+
+    def fake_agy(**kw):
+        # Exercise socket_title through the same socket_source parameter to prove zero second socket reads.
+        oc_seat.socket_title(kw["socket"], kw.get("title"), agent=kw["agent"],
+                             program_worker=bool(kw.get("program")) and not kw.get("helper"),
+                             quick=True, facts={}, role_read=not kw.get("helper"),
+                             socket_source=kw.get("socket_source"))
+        state["agy"].append(kw)
+        return "agy-started"
+
+    monkeypatch.setattr(oc_seat, "start_quick_agy", fake_agy)
+    start["agy"] = state["agy"]
+
+    def run(agent, *, program=PROG, model=None, row=None):
+        a = SimpleNamespace(agent=agent, socket="[ap:SOCKET]", program=program, helper=False, parent_seat=None,
+                            no_wait=True, title=None, model=model, variant=None, target=None, force=False, row=row,
+                            line=None, map=None, no_map=True, fork_from=None, before=None, fork_self=False)
+        return oc_seat.cmd_quick(a)
+
+    state["run"] = run
+    return state
+
+
+def started_agent(start) -> str:
+    return (start["created"] or start["claude"] or start.get("agy") or [])[0]["agent"]
+
+
+@pytest.mark.parametrize("note", ["dispatch:\n  role: IMPLEMENTER\n", "session_role: IMPLEMENTER\n"])
+def test_followup_implementer_on_closed_family_steps_down_with_one_socket_read(start, role_worker, capsys, note):
+    role_worker["note"] = note
+    start["closure"] = posture.Closure({"claude": ST, "neon": ["the allocator's look"]})
+    start["bands"].update(claude="cold", chatgpt="cold", glm="cold", neon=None)
+    assert role_worker["run"]("quick-opus55-max") == 0
+    # Below opus55-max on implementers: neon-xhigh (neon closed) -> glm54sub-max (glm open).
+    assert started_agent(start) == "quick-glm54sub-max"
+    assert start["reads"] == [PROG]
+    assert role_worker["socket_reads"] == 1
+    out = capsys.readouterr().out
+    line, = [ln for ln in out.splitlines() if "this worker" in ln and "starts on" in ln]
+    assert f"{PROG}'s allocator line closes claude (ConductorState [ap:ST])" in line
+    assert "quick-glm54sub-max" in line and "implementers ladder [ap:UM3CSW]" in line
+    assert "passed over neon-xhigh (neon closed)" in line
+
+
+def test_followup_role_ladders_differ_recon_and_adjudicator_step_along_own_ladder(start, role_worker, capsys):
+    # 1. RECON -> spec_authors (steps past opus55-xhigh to sol61-max, never implementers' sol61-xhigh or glm54sub-max).
+    role_worker["note"] = "session_role: RECON\n"
+    start["closure"] = posture.Closure({"claude": ST})
+    start["bands"].update(claude="cold", chatgpt="cold", glm="cold", grok="cold")
+    assert role_worker["run"]("quick-opus55-max") == 0
+    assert started_agent(start) == "quick-sol61-max"
+    assert role_worker["socket_reads"] == 1
+    out = capsys.readouterr().out
+    assert "spec_authors ladder [ap:UM3CSW]" in out and "opus55-xhigh (claude closed)" in out
+
+    # 2. ADJUDICATOR -> deciding (steps to neon-xhigh, never GPT/GLM; with neon closed too, steps to grok47sub-xhigh).
+    start["created"].clear()
+    start["claude"].clear()
+    role_worker["agy"].clear()
+    role_worker["socket_reads"] = 0
+    role_worker["note"] = "dispatch:\n  role: ADJUDICATOR\n"
+    start["closure"] = posture.Closure({"claude": ST, "neon": ST})
+    assert role_worker["run"]("quick-opus55-max", row="IMPL.primary") == 0       # socket role wins over --row
+    assert started_agent(start) == "quick-grok47sub-xhigh"
+    assert role_worker["socket_reads"] == 1
+    out = capsys.readouterr().out
+    assert "deciding ladder [ap:UM3CSW]" in out
+    assert "opus55-xhigh (claude closed)" in out and "neon-xhigh (neon closed)" in out
+
+    # 3. No socket role -> falls back to --row (ANALYST.wallclock -> wallclock_optimizers, never GLM).
+    start["created"].clear()
+    start["claude"].clear()
+    role_worker["agy"].clear()
+    role_worker["socket_reads"] = 0
+    role_worker["note"] = "plain quick prompt with no role line\n"
+    start["closure"] = posture.Closure({"chatgpt": ST, "claude": ST})
+    assert role_worker["run"]("quick-sol61-xhigh", row="ANALYST.wallclock") == 0
+    assert started_agent(start) == "quick-neon-xhigh"
+    assert role_worker["socket_reads"] == 1
+    assert "wallclock_optimizers ladder [ap:UM3CSW]" in capsys.readouterr().out
+
+
+def test_followup_no_open_rung_on_role_ladder_refuses_in_helper_shape(start, role_worker):
+    role_worker["note"] = "dispatch:\n  role: ADJUDICATOR\n"
+    start["closure"] = posture.Closure({"claude": ST, "neon": ST, "grok": ST})
+    start["bands"].update(chatgpt="cold", glm="cold")                            # open on implementers, NOT on deciding
+    with pytest.raises(SystemExit, match=r"❌ .*closes claude \(ConductorState \[ap:ST\]\): no rung of the deciding "
+                       r"ladder \[ap:UM3CSW\] is on an open family.*no worker seat is open, nothing started"):
+        role_worker["run"]("quick-opus55-max")
+    assert start["created"] == [] and start["claude"] == [] and role_worker["agy"] == []
+
+
+def test_followup_company_facing_worker_never_steps_onto_no_chinese_family(start, role_worker, capsys):
+    role_worker["note"] = "dispatch:\n  role: IMPLEMENTER\n"
+    start["bands"].update(claude="cold", chatgpt="cold", glm="cold", neon=None)
+    # 1. With claude, chatgpt and neon closed on Sample Swarm, only glm54sub-max (Chinese) remains -> refuses!
+    start["closure"] = posture.Closure({"claude": ST, "chatgpt": ST, "neon": ST})
+    with pytest.raises(SystemExit, match=r"no rung of the implementers ladder \[ap:UM3CSW\] is on an open family"):
+        role_worker["run"]("quick-opus55-max", program="[ap:SWSMP1]")
+    assert start["created"] == [] and start["claude"] == [] and role_worker["agy"] == []
+
+    # 2. With claude and neon closed but chatgpt open on Sample Swarm, skips glm54sub-max (company-facing) -> sol61-xhigh.
+    start["closure"] = posture.Closure({"claude": ST, "neon": ST})
+    assert role_worker["run"]("quick-opus55-max", program="[ap:SWSMP1]") == 0
+    assert started_agent(start) == "quick-sol61-xhigh"
+    out = capsys.readouterr().out
+    assert "glm54sub-max (glm company-facing)" in out
+
+
+def test_followup_hot_non_closed_worker_starts_as_asked_with_warning(start, role_worker, capsys):
+    role_worker["note"] = "session_role: RECON\n"
+    start["closure"] = posture.Closure()
+    start["bands"].update(claude="hot", chatgpt="cold")
+    assert role_worker["run"]("quick-opus55-max") == 0
+    assert started_agent(start) == "quick-opus55-max"
+    out = capsys.readouterr().out
+    assert "reads HOT on the allocator's posture" in out and "Starting as asked" in out
+
+
+def test_followup_unreadable_closure_warns_and_starts_as_asked(start, role_worker, capsys):
+    role_worker["note"] = "dispatch:\n  role: IMPLEMENTER\n"
+    start["closure"] = posture.Closure(warning=f"{PROG}'s allocator line in force could not be read (timeout)")
+    assert role_worker["run"]("quick-opus55-max") == 0
+    assert started_agent(start) == "quick-opus55-max"
+    assert "could not be read (timeout): quick-opus55-max starts as asked." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("note,row", [
+    ("session_role: MYSTERY_ROLE\n", None),
+    ("plain prompt without role\n", "RESEARCH.diagnosis"),
+])
+def test_followup_unmapped_role_warns_and_starts_as_asked(start, role_worker, capsys, note, row):
+    role_worker["note"] = note
+    start["closure"] = posture.Closure({"claude": ST})
+    start["bands"].update(claude="cold", chatgpt="cold")
+    assert role_worker["run"]("quick-opus55-max", row=row) == 0
+    assert started_agent(start) == "quick-opus55-max"
+    out = capsys.readouterr().out
+    assert "is CLOSED for this program" in out and "Starting as asked" in out
+
+
+def test_followup_glm_worker_with_glm_closed_never_steps_onto_openrouter_unless_named(start, role_worker, capsys):
+    role_worker["note"] = "dispatch:\n  role: IMPLEMENTER\n"
+    start["bands"].update(claude="wall", chatgpt="wall", glm="cold", neon=None)
+    start["closure"] = posture.Closure({"glm": ST, "neon": ST})
+    # 1. openrouter_dollars_a_day: 0 -> glm53-openrouter-prime is NOT open -> refuses, never spends OpenRouter cash.
+    with pytest.raises(SystemExit, match=r"no rung of the implementers ladder \[ap:UM3CSW\] is on an open family"):
+        role_worker["run"]("quick-glm54sub-max")
+    assert start["created"] == []
+
+    # 2. Named in allocator rules.cash_routes with standing cash budget open (> 0) -> may land there.
+    role_worker["block"]["pools"]["openrouter_dollars_a_day"] = 20
+    assert role_worker["run"]("quick-glm54sub-max") == 0
+    assert started_agent(start) == "quick-glm53-openrouter-prime"
+
+    # 3. Standing cash 0 again, but program's line in force names glm53-openrouter-prime -> may land there.
+    start["created"].clear()
+    role_worker["block"]["pools"]["openrouter_dollars_a_day"] = 0
+    start["closure"] = posture.Closure({"glm": ST, "neon": ST}, seats={"implementer": "glm53-openrouter-prime"})
+    assert role_worker["run"]("quick-glm54sub-max") == 0
+    assert started_agent(start) == "quick-glm53-openrouter-prime"
+
+
+def test_followup_helper_never_steps_onto_openrouter_without_named_cash(start, monkeypatch):
+    helpers_with_or = {
+        "helpers": {
+            "preferred": ["ds41go-flash"],
+            "acceptable": ["ds41-flash"],
+        },
+        "rules": {"cash_routes": ["ds41-flash"]},
+        "pools": {"openrouter_dollars_a_day": 0},
+    }
+    monkeypatch.setattr(posture, "read_ladders", lambda: (helpers_with_or, "[ap:UM3CSW]"))
+    start["closure"] = posture.Closure({"go": ST})
+    with pytest.raises(SystemExit, match=r"no rung of the helpers ladder \[ap:UM3CSW\] is on an open family"):
+        oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"] == []
+
+    # When the program's line names ds41-flash, the helper step-down may land there.
+    start["closure"] = posture.Closure({"go": ST}, seats={"helper": "ds41-flash"})
+    assert oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead") == "ses_started"
+    assert start["created"][0]["agent"] == "quick-ds41-flash"
+
+
+@pytest.mark.parametrize("agent", ["quick-glm53-openrouter-prime", "quick-ds41-flash"])
+def test_followup_explicit_openrouter_agent_starts_as_asked(start, role_worker, agent):
+    start["closure"] = posture.Closure({"claude": ST})
+    assert role_worker["run"](agent) == 0
+    assert started_agent(start) == agent
+
+
+
 # ---------------------------------------------------------------------------------------------- the engine's admission
 
 class Records(Daemon):

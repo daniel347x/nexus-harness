@@ -267,6 +267,83 @@ def _cast_launch_mode(row: dict, roles: dict | None = None) -> str:
     return "quick"
 
 
+def role_ladder(role: str | None, roles: dict[str, str], ladders: dict | None = None) -> str | None:
+    """Resolve one role word through the allocator's normalized `roles:` map (hyphen-folded too); None if unmapped."""
+    if not role or not isinstance(roles, dict):
+        return None
+    key = _role(role)
+    folded = " ".join(key.replace("-", " ").split())
+    target = roles.get(key) or roles.get(folded)
+    if target is None:
+        for raw_key, candidate in roles.items():
+            rk = _role(raw_key)
+            if rk in (key, folded) or " ".join(rk.replace("-", " ").split()) == folded:
+                target = candidate
+                break
+    if not isinstance(target, str) or not target.strip():
+        return None
+    target = target.strip()
+    if ladders is not None and target not in ladders:
+        return None
+    return target
+
+
+def is_chinese_model(model: str | None) -> bool:
+    """Whether `model`'s maker family is in the allocator's RULES['no_chinese'] exclusion table."""
+    return bool(model) and model_family(model) in RULES["no_chinese"]
+
+
+# @beacon[
+#   id=oc-allocator-compile@ladder_policy,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Export one seat-ladders/1 block's ladders, normalized role-to-ladder map, RULES['no_chinese'] exclusion, and effective openrouter cash_routes (empty when pools.openrouter_dollars_a_day is 0 or rules.cash_routes is omitted), sharing the compile's own role and SeatCatalog rules.,
+# ]
+def ladder_policy(block: dict | None, *, agents_dir: str | Path = AGENTS_DIR) -> dict:
+    """Read ladders, normalized roles, RULES['no_chinese'], and standing OpenRouter cash_routes from one ladders block.
+
+    Accepts either a full seat-ladders/1 block (`seat_ladders`, `roles`, `rules`, `pools`) or a bare `seat_ladders`
+    dict (legacy callers/mocks). Standing OpenRouter cash is open only when `rules.cash_routes` names the route AND
+    `pools.openrouter_dollars_a_day` is not zero or disabled.
+    """
+    block = block if isinstance(block, dict) else {}
+    ladders = block["seat_ladders"] if isinstance(block.get("seat_ladders"), dict) else block
+    raw_roles = block.get("roles") if isinstance(block.get("roles"), dict) else {}
+    rules = block.get("rules") if isinstance(block.get("rules"), dict) else {}
+    pools = block.get("pools") if isinstance(block.get("pools"), dict) else {}
+    roles: dict[str, str] = {}
+    for role_name, ladder_name in raw_roles.items():
+        if not isinstance(ladder_name, str) or not ladder_name.strip():
+            continue
+        target = ladder_name.strip()
+        key = _role(role_name)
+        if key:
+            roles[key] = target
+            folded = " ".join(key.replace("-", " ").split())
+            if folded and folded != key:
+                roles.setdefault(folded, target)
+    budget = pools.get("openrouter_dollars_a_day")
+    cash_open = (budget is None
+                 or (isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0))
+    raw_cash = rules.get("cash_routes")
+    cash_routes: set[str] = set()
+    if cash_open and isinstance(raw_cash, (list, tuple)):
+        catalog = SeatCatalog(agents_dir)
+        for entry in raw_cash:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            for route in catalog.resolve(entry.strip()):
+                agent = str(route["agent"])
+                cash_routes.add(agent)
+                cash_routes.add(agent.removeprefix("quick-"))
+    return {
+        "ladders": ladders,
+        "roles": roles,
+        "no_chinese": RULES["no_chinese"],
+        "cash_routes": frozenset(cash_routes),
+    }
+
+
 # @beacon[
 #   id=oc-allocator-compile@SeatCatalog,
 #   slice_labels=opc-allocator,

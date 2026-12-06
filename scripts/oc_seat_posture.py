@@ -8,19 +8,21 @@ family reads hot or wall gets one loud line naming the next seat on its role's l
 seat ladders page [ap:UM3CSW], read live; the allocator's cached statements when the read fails).
 
 It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
-Pool bands come from the posture's stored meter readings, including ledger estimates; a pool without a stored reading
-(including OpenRouter cash) has no band and counts as open.
+Pool bands come from the posture's stored meter readings, including ledger estimates; OpenRouter cash has no band and
+is NOT open for warnings or step-downs unless the allocator's data names that cash route (with standing cash budget
+open) or the program's line in force names that seat.
 
 Standing agents use the same readings to pick, rather than merely suggest, a seat when no override was given.
 DeepSeek helpers use the four subscription pools on their ladder by room left: cold, on line, then hot, with ladder
 order breaking ties. A wall or a program closure skips that pool; the remaining ladder is the refusal fallback.
 
-A helper's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
-program's allocator line closes, and `step_down` gives the next rung of the helpers ladder on an open family, the rung
-a helper whose own family is closed starts on (oc_seat.helper_seat; the engine's admission for a helper commitment).
-The same `step_down` owns the by-room choice when given the posture bands; no second helper selector. A worker start
-(`oc.sh seat quick`, oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and
-never suggest one, and a DeepSeek subscription pool its program closes takes that same by-room choice.
+A program's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
+program's allocator line closes, and `step_down` gives the next open rung of a named ladder (`helpers` by default),
+enforcing `RULES['no_chinese']` for company-facing programs and skipping unnamed OpenRouter cash. The same `step_down`
+owns the by-room choice for DeepSeek subscription pools when given posture bands. A worker start (`oc.sh seat quick`,
+oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and never suggest a closed
+or unnamed-cash seat; a closed DeepSeek pool takes that by-room choice (including relay step-down implementers), and an
+explicit non-DeepSeek worker on a closed family steps down its role's ladder from the allocator's `roles:` map.
 """
 from __future__ import annotations
 
@@ -102,8 +104,8 @@ def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None
     return bands, (at[11:16] + " UTC" if len(at) >= 16 else at or None), None
 
 
-def read_ladders() -> tuple[dict | None, str]:
-    """(the seat_ladders mapping, where it came from): the page live, else the allocator's cached statements."""
+def _read_ladders_block() -> tuple[dict | None, str]:
+    """(the full seat-ladders/1 YAML block, where it came from): the page live, else the allocator's cached statements."""
     try:
         from oc_common import WorkflowyHTTP, extract_yaml_block, run_bounded
 
@@ -111,41 +113,85 @@ def read_ladders() -> tuple[dict | None, str]:
             async with WorkflowyHTTP() as wf:
                 return (await wf.read_note(LADDERS_PAGE))[1]
         block = extract_yaml_block(run_bounded(read, LADDERS_READ_S) or "", "seat_ladders")
-        ladders = (block or {}).get("seat_ladders")
-        if isinstance(ladders, dict):
-            return ladders, LADDERS_PAGE
+        if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
+            return block, LADDERS_PAGE
     except Exception:  # noqa: BLE001 — the cached compile below is the fallback
         pass
     try:
         data = json.loads(statements_path().read_text(encoding="utf-8"))
-        ladders = (((data.get("ladders") or {}).get("block") or {}).get("seat_ladders"))
-        if isinstance(ladders, dict):
-            return ladders, f"{LADDERS_PAGE} (the allocator's cached copy)"
+        block = (data.get("ladders") or {}).get("block")
+        if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
+            return block, f"{LADDERS_PAGE} (the allocator's cached copy)"
     except (OSError, ValueError, AttributeError):
         pass
     return None, LADDERS_PAGE
 
 
+def read_ladders() -> tuple[dict | None, str]:
+    """(the seat_ladders mapping, where it came from): the page live, else the allocator's cached statements."""
+    block, source = _read_ladders_block()
+    ladders = (block or {}).get("seat_ladders")
+    return (ladders if isinstance(ladders, dict) else None), source
+
+
+_DEFAULT_READ_LADDERS = read_ladders
+
+
+def read_ladder_policy(agents: Path = AGENTS) -> tuple[dict | None, str]:
+    """(allocator ladder_policy dict, source): one read of [ap:UM3CSW] (or cached statements), respecting test mocks
+    of read_ladders() so offline callers never hit Workflowy."""
+    from oc_allocator_compile import ladder_policy
+    if read_ladders is _DEFAULT_READ_LADDERS:
+        block, source = _read_ladders_block()
+    else:
+        block, source = read_ladders()
+    if not isinstance(block, dict):
+        return None, source
+    return ladder_policy(block, agents_dir=agents), source
+
+
+def _normalize_cash(routes) -> frozenset[str]:
+    if not routes:
+        return frozenset()
+    out = set()
+    for entry in routes:
+        token = str(entry or "").strip()
+        if token:
+            out.add(token)
+            out.add(token.removeprefix("quick-"))
+    return frozenset(out)
+
+
+def _cash_allowed(seat: str, allowed_cash: frozenset[str]) -> bool:
+    return bool(allowed_cash) and (seat in allowed_cash or seat.removeprefix("quick-") in allowed_cash)
+
+
 def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
-              short_family: str, agents: Path = AGENTS, closed=frozenset()) -> tuple[str, str] | None:
+              short_family: str, agents: Path = AGENTS, closed=frozenset(),
+              cash_routes=frozenset(), company_facing: bool = False) -> tuple[str, str] | None:
     """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family, not hot or wall,
-    and not closed for the program (`closed`: closed_families' set). Quick Conductors never suggest Kimi or a
-    quick-only native alias: their launch needs a Conductor backend. A seat without a registered model or known family
-    is skipped. → (seat, its provider/model#level)."""
+    not closed for the program (`closed`: closed_families' set), not excluded by company-facing RULES['no_chinese'],
+    and never OpenRouter cash unless named in `cash_routes`. Quick Conductors never suggest Kimi or a quick-only native
+    alias: their launch needs a Conductor backend. A seat without a registered model or known family is skipped.
+    → (seat, its provider/model#level)."""
+    from oc_allocator_compile import is_chinese_model
     from oc_backend import native_quick_worker
-    ladder = ladders.get(role) or {}
-    for tier in TIERS:
-        for seat in ladder.get(tier) or []:
-            if role == "conductor" and native_quick_worker(
-                    str(seat) if str(seat).startswith("quick-") else f"quick-{seat}"):
-                continue
-            model = seat_model(str(seat), agents)
-            family = family_of(model, families)
-            if family is None or family == short_family or family in closed or bands.get(family) in SHORT:
-                continue
-            if role == "conductor" and family == "kimi":
-                continue
-            return str(seat), model
+    allowed_cash = _normalize_cash(cash_routes)
+    for seat in helper_rungs(ladders, company_facing=company_facing, ladder_name=role):
+        if role == "conductor" and native_quick_worker(
+                str(seat) if str(seat).startswith("quick-") else f"quick-{seat}"):
+            continue
+        model = seat_model(str(seat), agents)
+        family = family_of(model, families)
+        if family is None or family == short_family or family in closed or bands.get(family) in SHORT:
+            continue
+        if company_facing and is_chinese_model(model):
+            continue
+        if family == "openrouter" and not _cash_allowed(str(seat), allowed_cash):
+            continue
+        if role == "conductor" and family == "kimi":
+            continue
+        return str(seat), model
     return None
 
 
@@ -267,16 +313,18 @@ def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AG
 #   id=oc-seat-posture@posture_lines,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Given the program's closures (closed_families), a closed seat family is named with where it was read whatever its band (even unread), and no alternative is ever a closed family; none open says so. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
+#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Given the program's closures (closed_families), a closed seat family is named with where it was read whatever its band (even unread), and no alternative is ever a closed family, company-facing excluded model, or unnamed OpenRouter cash seat; none open says so. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
 # ]
 def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
-                  ladders=None, families=None, agents: Path = AGENTS, closure: Closure | None = None) -> list[str]:
-    """`seats` = [(role, label, provider/model[#level] or None)], role `conductor` or `implementers`. Returns the lines
-    to print: one stamp line, then one ⚠️ line per seat whose family reads hot or wall, or is closed for the program
-    (`closure`: its closed_families, each named with where it was read, whatever its band); nothing when disabled().
-    An alternative is never a family the closure closes: with none open, the line says no open seat was found.
-    Quick Conductor alternatives exclude Kimi and quick-only native aliases. An unreadable posture is one line, plus
-    each closed seat's. Never raises."""
+                  ladders=None, families=None, agents: Path = AGENTS, closure: Closure | None = None,
+                  cash_routes=None, company_facing: bool = False, ladders_source: str | None = None) -> list[str]:
+    """`seats` = [(role, label, provider/model[#level] or None)]. Returns the lines to print: one stamp line, then one
+    ⚠️ line per seat whose family reads hot or wall, or is closed for the program (`closure`: its closed_families, each
+    named with where it was read, whatever its band); nothing when disabled(). An alternative is never a family the
+    closure closes, never a Chinese model on a company-facing program, and never OpenRouter cash unless named in the
+    allocator's cash_routes (with standing cash open) or on the program's line in force; with none open, the line says
+    no open seat was found. Quick Conductor alternatives exclude Kimi and quick-only native aliases. An unreadable
+    posture is one line, plus each closed seat's. Never raises."""
     if bands is None and disabled():
         return []
     try:
@@ -296,13 +344,23 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
         lines = ([f"🎛️ posture {at or 'now'} · " + " · ".join(parts)] if bands is not None else
                  [f"🎛️ posture unreadable ({why}): seats not checked against the allocator's bands. "
                   "Read `oc.sh posture` yourself if Claude or ChatGPT may be short."])
+        base_cash = frozenset()
         if flagged and ladders is None:
-            ladders, source = read_ladders()
+            policy, source = read_ladder_policy(agents=agents)
+            ladders = policy["ladders"] if policy else None
+            base_cash = policy["cash_routes"] if policy else frozenset()
         else:
-            source = LADDERS_PAGE
+            source = ladders_source or LADDERS_PAGE
+            if isinstance(ladders, dict) and ("seat_ladders" in ladders or "rules" in ladders or "pools" in ladders):
+                from oc_allocator_compile import ladder_policy
+                policy = ladder_policy(ladders, agents_dir=agents)
+                ladders = policy["ladders"]
+                base_cash = policy["cash_routes"]
+        allowed_cash = (_normalize_cash(cash_routes) if cash_routes is not None else base_cash) | closure.cash_seats()
         for role, label, family, band in flagged:
             pick = (next_open(role, ladders, bands or {}, families, short_family=family, agents=agents,
-                              closed=closure.families) if ladders else None)
+                              closed=closure.families, cash_routes=allowed_cash,
+                              company_facing=company_facing) if ladders else None)
             where = f"the {role} ladder {source}"
             shut = f" (closed for this program: {', '.join(sorted(closure.families))})" if closure.families else ""
             alt = (f"the next open seat on {where} is {pick[0]} ({suggestion(role, pick[0], pick[1], flag=flag, agents=agents)})"
@@ -407,25 +465,36 @@ def recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
 
 @dataclass(frozen=True)
 class Closure:
-    """One program overlay: each closed family → its source, the recorded role seat defaults, and why the recorded
-    line could not be read (`warning`, None when it was)."""
+    """One program overlay: each closed family → its source, the recorded role seat defaults, why the recorded
+    line could not be read (`warning`, None when it was), and any extra seat names named in multi-seat `seats:` lines."""
     where: dict = field(default_factory=dict)
     warning: str | None = None
     seats: dict = field(default_factory=dict)
+    extra_seats: frozenset = field(default_factory=frozenset)
 
     @property
     def families(self) -> frozenset:
         return frozenset(self.where)
+
+    def cash_seats(self) -> frozenset[str]:
+        """Seat names explicitly named on this program's allocator line in force (bare and quick- forms)."""
+        raw = list(self.extra_seats)
+        for value in (self.seats or {}).values():
+            if isinstance(value, str):
+                raw.append(value)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                raw.extend(str(item) for item in value if isinstance(item, str))
+        return _normalize_cash(raw)
 
 
 # @beacon[
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read the program's allocator overlay once: closed families are the union of the allocator's last look and its recorded line in force; retain that line's role seat defaults for automatic support starts too. Typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded and an unreadable record is named in the warning.,
+#   comment=Read the program's allocator overlay once: closed families are the union of the allocator's last look and its recorded line in force; retain that line's role seat defaults and multi-seat named routes (for program-named OpenRouter cash) too. Typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded and an unreadable record is named in the warning.,
 # ]
 def closed_families(program: str | None, *, recorded=None) -> Closure:
-    """The allocator's look and recorded line in force as one Closure, including role seat defaults.
+    """The allocator's look and recorded line in force as one Closure, including role seat defaults and named seats.
     A read that fails or times out adds no recorded restrictions and is named in `warning`."""
     where: dict = {}
     for family in sorted(look_closed(program)):
@@ -438,6 +507,7 @@ def closed_families(program: str | None, *, recorded=None) -> Closure:
                    f"({' '.join(str(error).split())[:160] or type(error).__name__})")
         blocks = []
     seats = {}
+    extra: set[str] = set()
     for source, block in blocks:
         for family in sorted(line_closed(block)):
             where.setdefault(family, []).append(source)
@@ -451,8 +521,10 @@ def closed_families(program: str | None, *, recorded=None) -> Closure:
                     match = re.fullmatch(r"\s*(.+?)\s+([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\s*", entry)
                     if match:
                         defaults.update((role.strip(), match[2]) for role in match[1].split(","))
+                    else:
+                        extra.update(re.findall(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b", entry))
             seats.update((" ".join(str(role).lower().split()), value) for role, value in defaults.items())
-    return Closure(where, warning, seats)
+    return Closure(where, warning, seats, frozenset(extra))
 
 
 @dataclass(frozen=True)
@@ -483,13 +555,17 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise retain the next-open-rung order and company-facing ladder. Unknown bands never become walls; no usable rung returns None.,
+#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block) and skipping OpenRouter cash unless named in cash_routes. Unknown bands never become walls; no usable rung returns None.,
 # ]
 def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
-              model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS) -> Rung | None:
+              model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS,
+              cash_routes=frozenset()) -> Rung | None:
     """A named ladder's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
-    existing refusal order. Program closures always bind; company-facing programs use only their own ladder.
+    existing refusal order. Program closures always bind; company-facing programs use their company_facing order when
+    present and always exclude RULES['no_chinese'] models; OpenRouter cash is skipped unless named in `cash_routes`.
     A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
+    from oc_allocator_compile import is_chinese_model
+
     def quick(seat: str) -> str:
         return seat if seat.startswith("quick-") else f"quick-{seat}"
 
@@ -504,16 +580,18 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
     seats = helper_rungs(ladders, company_facing=company_facing, ladder_name=ladder_name)
     own = family_of(model or model_of_agent(agent, agents), families)
     checked = [(seat, *family(seat)) for seat in seats]
-    closed = set(closed)
+    program_closed = set(closed)
+    blocked = set(program_closed)
+    allowed_cash = _normalize_cash(cash_routes)
     if bands is not None:
-        closed.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
+        blocked.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
         if own in DEEPSEEK_POOLS and not company_facing:
-            pools = [(seat, fam) for seat, _, fam in checked if fam in DEEPSEEK_POOLS and fam not in closed]
+            pools = [(seat, fam) for seat, _, fam in checked if fam in DEEPSEEK_POOLS and fam not in blocked]
             if pools:
                 order = {"cold": 0, "on line": 1, "hot": 2}
                 seat, fam = min(pools, key=lambda row: order.get(bands.get(row[1]), 3))
                 passed = tuple(f"{other} ({other_fam} "
-                               f"{'wall' if bands.get(other_fam) == 'wall' else 'closed' if other_fam in closed else bands.get(other_fam) or 'unknown'})"
+                               f"{'wall' if bands.get(other_fam) == 'wall' else 'closed' if other_fam in blocked else bands.get(other_fam) or 'unknown'})"
                                for other, _, other_fam in checked
                                if other != seat and other_fam in DEEPSEEK_POOLS)
                 return Rung(quick(seat), seat, fam, passed)
@@ -522,7 +600,23 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
         at = next((i for i, (_, _, fam) in enumerate(checked) if fam == own), None)
     passed = []
     for seat, found, fam in (checked[at + 1:] + checked[:at] if at is not None else checked):
-        if fam and fam not in closed:
-            return Rung(quick(seat), seat, fam, tuple(passed))
-        passed.append(f"{seat} ({f'{fam} closed' if fam else 'family unknown' if found else 'no quick agent file'})")
+        if not found:
+            passed.append(f"{seat} (no quick agent file)")
+            continue
+        if not fam:
+            passed.append(f"{seat} (family unknown)")
+            continue
+        if company_facing and is_chinese_model(found):
+            passed.append(f"{seat} ({fam} company-facing)")
+            continue
+        if fam in program_closed:
+            passed.append(f"{seat} ({fam} closed)")
+            continue
+        if fam in blocked:
+            passed.append(f"{seat} ({fam} wall)")
+            continue
+        if fam == "openrouter" and not _cash_allowed(seat, allowed_cash):
+            passed.append(f"{seat} (openrouter cash not named)")
+            continue
+        return Rung(quick(seat), seat, fam, tuple(passed))
     return None

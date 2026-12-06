@@ -722,13 +722,13 @@ class SocketRunNumber:
 # ]
 def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False,
                  quick: bool = False, run_number: SocketRunNumber | None = None, facts: dict | None = None,
-                 role_read: bool = False) -> str:
+                 role_read: bool = False, socket_source=None) -> str:
     """Preserve the old socket/role/detail bytes, then optionally stamp this fresh run's stored sequence number.
     `facts` (a dict, optional) receives the declared role, remediation marker and containers for the launch row: a
     program worker's from its title read; with `role_read`, a program-less quick worker's from one read of its own;
     and `line`, the typed `dispatch.line` in the socket's note, from whichever read was made (none with --title and no role read)."""
     if program_worker:
-        tail = program_socket_title(socket, title, agent=agent, quick=quick, facts=facts)
+        tail = program_socket_title(socket, title, agent=agent, quick=quick, facts=facts, source=socket_source)
     elif role_read and facts is not None and (read := quiet_socket_read(socket)) is not None:
         name, note, ancestors = read
         role = title_role(name, note)
@@ -884,16 +884,23 @@ def program_title_source(socket: str) -> tuple[str, str, str]:
 
 
 def program_socket_title(socket: str, title: str | None, *, agent: str | None, quick: bool = False,
-                         facts: dict | None = None) -> str:
+                         facts: dict | None = None, source=None) -> str:
     """Never suppress socket/role with --title; lookup failure is visible and never blocks existing calls. `facts`
     receives `role` (the declared or manual-named role, None for the QUICK/WORKER fallback) and `remediation`."""
     name, note, ancestors = "", "", ""
     failed = False
-    try:
-        name, note, ancestors = program_title_source(socket)
-    except Exception as e:  # noqa: BLE001 — display enrichment cannot refuse execution
-        failed = True
-        print(f"⚠️  socket title lookup for {socket} failed ({type(e).__name__}); role unknown", flush=True)
+    if source is not None:
+        if isinstance(source, Exception):
+            failed = True
+            print(f"⚠️  socket title lookup for {socket} failed ({type(source).__name__}); role unknown", flush=True)
+        else:
+            name, note, ancestors = source
+    else:
+        try:
+            name, note, ancestors = program_title_source(socket)
+        except Exception as e:  # noqa: BLE001 — display enrichment cannot refuse execution
+            failed = True
+            print(f"⚠️  socket title lookup for {socket} failed ({type(e).__name__}); role unknown", flush=True)
     role = title_role(name, note)
     if not role and not failed and not quick:
         # No declared role: the role manual the socket cites names it (a pre-pass fork's socket often has only that).
@@ -2105,7 +2112,7 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   id=oc-seat@helper_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
+#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
 # ]
 def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
                 program: str | None = None) -> tuple[str, str | None, str | None]:
@@ -2145,12 +2152,14 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
             if not closed:
                 print(f"⚠️🎛️ {warning}: {agent} starts as asked.", flush=True)
                 return agent, model, variant
-    ladders, source = posture.read_ladders()
+    policy, source = posture.read_ladder_policy()
+    ladders = policy["ladders"] if policy else None
     if not ladders:
         print(f"⚠️🎛️ the helpers ladder {source} could not be read: {agent} starts as asked.", flush=True)
         return agent, model, variant
+    allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
     rung = posture.step_down(agent, closure.families, ladders, families, model=model,
-                             company_facing=company, bands=bands)
+                             company_facing=company, bands=bands, cash_routes=allowed_cash)
     origin = (f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): " if closed else "")
     if rung is None:
         raise SystemExit(f"❌ {origin}no rung of the helpers ladder {source} is on an open family "
@@ -2168,29 +2177,62 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     return (agent, model, variant) if chosen == agent else (chosen, None, None)
 
 
+def _row_ladder(row: str, roles: dict, ladders: dict) -> str | None:
+    """Resolve an oc_stamp row code to its ladder name through oc_stamp.ROWS labels and the allocator's roles map."""
+    from oc_allocator_compile import role_ladder
+    label = oc_stamp.ROWS.get(row)
+    if label:
+        ladder = role_ladder(label, roles, ladders)
+        if ladder:
+            return ladder
+    if "." in row:
+        family_label = oc_stamp.ROWS.get(row.split(".", 1)[0])
+        if family_label:
+            return role_ladder(family_label, roles, ladders)
+    return None
+
+
+def resolve_worker_ladder(socket_role: str | None, row: str | None, policy: dict | None) -> tuple[str | None, str | None]:
+    """Role source (contract [ap:RV65GY] line 1): socket role (`dispatch.role` / `session_role`) first, else `--row`.
+    Maps only through the allocator's `roles:` map (never copied here); returns (ladder_name, role_label)."""
+    if not isinstance(policy, dict):
+        return None, socket_role or row
+    from oc_allocator_compile import role_ladder
+    roles = policy.get("roles") or {}
+    ladders = policy.get("ladders") or {}
+    if socket_role:
+        ladder = role_ladder(socket_role, roles, ladders)
+        if not ladder:
+            mapped_row = oc_stamp.role_row(socket_role)
+            if mapped_row:
+                ladder = _row_ladder(mapped_row, roles, ladders)
+        return ladder, socket_role
+    if row:
+        return _row_ladder(row, roles, ladders), row
+    return None, None
+
+
 # @beacon[
 #   id=oc-seat@worker_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain lets the recorded prose worker seat replace only the built-in writer; explicit alternative agents stay chosen unless closed or walled, then use the existing prose_writers step_down ladder. The selected Claude login must have subscription room, never paid extra usage. Preserve company-facing exclusions and one explanation. Other workers retain the existing DeepSeek closed-pool choice and posture warnings.,
+#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain lets the recorded prose worker seat replace only the built-in writer and uses prose_writers step_down with subscription-only Claude room. Closed DeepSeek subscription pools (workers and relay step-down legs) move by room on helpers; closed explicit non-DeepSeek workers step down their role's ladder (socket role, else --row, through allocator roles: and RULES['no_chinese'], skipping unnamed OpenRouter cash; unmapped roles warn and start as asked; no open rung refuses in helper shape).,
 # ]
 def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
-                closure=None, row: str | None = None) -> tuple[str, str | None, str | None]:
-    """(agent, model, variant) for a quick worker started by `oc.sh seat quick` (a helper's is helper_seat). `closure` is
-    its program's closed_families, read once at the call site and given to its posture lines too, which name a closed
-    family and never recommend one. For ordinary workers only a DeepSeek pool the program closes moves the start: the same
-    step_down by room on the helpers ladder an ordinary helper name gets (closed and wall pools skipped, ladder order
-    breaking ties), with one printed line. It never leaves the DeepSeek pools, so with none open, or in a
-    company-facing program, it stops with nothing started. Any other family, and an open pool, starts as asked; a
-    closed non-DeepSeek choice is named by the posture lines (stepping it down its role's ladder needs a reading of the
-    start's role this call site does not have). RESEARCH.explain supplies the report writer's role: its recorded
-    prose worker default replaces only the built-in writer, not an explicit alternative agent. Both use step_down
-    on prose_writers for a closed or walled family. Check the selected Claude
-    login through the existing subscription-only quota guard before choosing it; actual launch repeats that guard
-    on its captured account. Unknown readings warn, never invent room or a wall."""
+                closure=None, row: str | None = None, socket_role=None,
+                read_policy=None) -> tuple[str, str | None, str | None]:
+    """(agent, model, variant) for a quick worker started by `oc.sh seat quick` or `oc_relay.Runtime.start_leg` (a
+    helper's is helper_seat). `closure` is its program's closed_families, read once at the call site and shared with
+    posture lines. RESEARCH.explain uses the recorded prose worker default and prose_writers step_down with
+    subscription-only Claude quota checks. A DeepSeek pool the program closes moves by room on the helpers ladder (never
+    leaving DeepSeek pools; stops when none is open or company-facing). An explicit non-DeepSeek worker whose family the
+    program closes steps down its role's ladder (socket role first, else --row, through the allocator's `roles:` map),
+    honouring company-facing RULES['no_chinese'] and skipping unnamed OpenRouter cash; unmapped roles warn and start as
+    asked, and no open rung refuses in helper shape. Open families and hot bands start as asked."""
     import oc_seat_posture as posture
     closure = closure or posture.Closure()
     families = posture.call_families()
+    load_policy = read_policy or posture.read_ladder_policy
     if row == "RESEARCH.explain" and not posture.disabled():
         from oc_html import WRITER_AGENT
         from oc_view_research import company_facing, non_chinese_agent
@@ -2221,13 +2263,15 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
                     warnings.append(f"selected Claude login could not be checked ({exc})")
         company = company_facing(program)
         if family in blocked or company and not non_chinese_agent(agent):
-            ladders, source = posture.read_ladders()
+            policy, source = load_policy()
+            ladders = policy["ladders"] if policy else {}
+            allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
             rungs = posture.helper_rungs(ladders or {}, company_facing=company, ladder_name="prose_writers")
             if company:
                 rungs = [r for r in rungs if non_chinese_agent(r if r.startswith("quick-") else f"quick-{r}")]
             available = {"prose_writers": {"preferred": rungs}}
-            rung = posture.step_down(agent, blocked, available, families, model=model, bands=bands,
-                                     ladder_name="prose_writers")
+            rung = posture.step_down(agent, blocked, available, families, company_facing=company, model=model,
+                                     bands=bands, ladder_name="prose_writers", cash_routes=allowed_cash)
             if rung is None:
                 raise SystemExit(f"❌ no report writer seat is open on the prose_writers ladder {source}; "
                                  f"closed or walled families: {', '.join(sorted(blocked)) or 'none'}. Nothing started.")
@@ -2239,37 +2283,87 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
               + "".join(f"; {warning}" for warning in warnings) + ".", flush=True)
         return agent, model, variant
     family = posture.family_of(model or posture.model_of_agent(agent), families)
-    if family not in posture.DEEPSEEK_POOLS or family not in closure.families:
+    if not family or family not in closure.families:
         if closure.warning:
             print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
         return agent, model, variant
     origin = f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): "
     from oc_view_research import company_facing
-    if company_facing(program):
-        raise SystemExit(f"❌ {origin}{program} is company-facing, so no other DeepSeek pool may be chosen: no worker "
-                         "seat is open, nothing started. Name another seat with --agent, or ask your Conductor.")
+    company = company_facing(program)
+    if family in posture.DEEPSEEK_POOLS:
+        if company:
+            raise SystemExit(f"❌ {origin}{program} is company-facing, so no other DeepSeek pool may be chosen: no worker "
+                             "seat is open, nothing started. Name another seat with --agent, or ask your Conductor.")
+        warnings = [closure.warning] if closure.warning else []
+        bands, at, error = posture.read_bands()
+        if not bands:
+            bands = None
+            warnings.append(f"posture unreadable ({error or 'no family bands'})")
+        policy, source = load_policy()
+        ladders = policy["ladders"] if policy else None
+        if not ladders:
+            print(f"⚠️🎛️ {origin}the helpers ladder {source} could not be read: {agent} starts as asked.", flush=True)
+            return agent, model, variant
+        allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
+        rung = posture.step_down(agent, closure.families, ladders, families, model=model, bands=bands,
+                                 cash_routes=allowed_cash)
+        if rung is None or rung.family not in posture.DEEPSEEK_POOLS:
+            shut = ", ".join(f"{pool} {'closed' if pool in closure.families else 'wall'}"
+                             for pool in sorted(posture.DEEPSEEK_POOLS)
+                             if pool in closure.families or (bands or {}).get(pool) == "wall")
+            raise SystemExit(f"❌ {origin}no DeepSeek pool on the helpers ladder {source} is open"
+                             + (f" ({shut})" if shut else "") + ": no worker seat is open, nothing started. "
+                             "Name another seat with --agent, or ask your Conductor.")
+        chosen = rung.agent if agent.startswith("quick-") else rung.agent.removeprefix("quick-")
+        reason = "coldest open DeepSeek pool, ladder order breaks ties" if bands is not None else "next open pool"
+        band = f" {bands.get(rung.family) or 'unknown'}" if bands is not None else ""
+        print(f"{'⚠️' if warnings else ''}🎛️ {origin}this worker starts on {chosen} ({rung.family}{band}): {reason} "
+              f"on the helpers ladder {source}" + (f" at {at}" if at else "") + f", not {agent}"
+              + (f"; passed over {', '.join(rung.passed)}" if rung.passed else "")
+              + "".join(f"; {warning}" for warning in warnings) + ".", flush=True)
+        return chosen, None, None
+
+    # Explicit non-DeepSeek worker on a closed family ([ap:RV65GY] (a), Desk-213 [ap:KERYDI]).
+    policy, source = load_policy()
+    ladders = policy["ladders"] if policy else None
+    if not ladders:
+        print(f"⚠️🎛️ {origin}the seat ladders {source} could not be read: {agent} starts as asked.", flush=True)
+        return agent, model, variant
+    raw_role = socket_role() if callable(socket_role) else socket_role
+    ladder_name, role_label = resolve_worker_ladder(raw_role, row, policy)
+    if not ladder_name:
+        if closure.warning:
+            print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
+        who = repr(role_label) if role_label else "unknown"
+        print(f"⚠️🎛️ {origin}role {who} is not mapped to a seat ladder in {source}: {agent} starts as asked.",
+              flush=True)
+        return agent, model, variant
     warnings = [closure.warning] if closure.warning else []
     bands, at, error = posture.read_bands()
     if not bands:
         bands = None
         warnings.append(f"posture unreadable ({error or 'no family bands'})")
-    ladders, source = posture.read_ladders()
-    if not ladders:
-        print(f"⚠️🎛️ {origin}the helpers ladder {source} could not be read: {agent} starts as asked.", flush=True)
-        return agent, model, variant
-    rung = posture.step_down(agent, closure.families, ladders, families, model=model, bands=bands)
-    if rung is None or rung.family not in posture.DEEPSEEK_POOLS:
-        shut = ", ".join(f"{pool} {'closed' if pool in closure.families else 'wall'}"
-                         for pool in sorted(posture.DEEPSEEK_POOLS)
-                         if pool in closure.families or (bands or {}).get(pool) == "wall")
-        raise SystemExit(f"❌ {origin}no DeepSeek pool on the helpers ladder {source} is open"
-                         + (f" ({shut})" if shut else "") + ": no worker seat is open, nothing started. "
+    allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
+    rung = posture.step_down(agent, closure.families, ladders, families, company_facing=company,
+                             model=model, bands=bands, ladder_name=ladder_name, cash_routes=allowed_cash)
+    if rung is None:
+        parts = []
+        if closure.families:
+            parts.append(f"closed: {', '.join(sorted(closure.families))}")
+        walled = sorted(f for f, b in (bands or {}).items() if b == "wall" and f not in closure.families)
+        if walled:
+            parts.append(f"wall: {', '.join(walled)}")
+        if company:
+            parts.append("company-facing: no Chinese models")
+        detail = "; ".join(parts) or "none"
+        raise SystemExit(f"❌ {origin}no rung of the {ladder_name} ladder {source} is on an open family "
+                         f"({detail}): no worker seat is open, nothing started. "
                          "Name another seat with --agent, or ask your Conductor.")
     chosen = rung.agent if agent.startswith("quick-") else rung.agent.removeprefix("quick-")
-    reason = "coldest open DeepSeek pool, ladder order breaks ties" if bands is not None else "next open pool"
+    reason = f"company-facing {ladder_name} order" if company else "next open rung"
     band = f" {bands.get(rung.family) or 'unknown'}" if bands is not None else ""
-    print(f"{'⚠️' if warnings else ''}🎛️ {origin}this worker starts on {chosen} ({rung.family}{band}): {reason} "
-          f"on the helpers ladder {source}" + (f" at {at}" if at else "") + f", not {agent}"
+    print(f"{'⚠️' if warnings else ''}🎛️ {origin}this worker ({role_label}) starts on {chosen} ({rung.family}{band}): "
+          f"{reason} on the {ladder_name} ladder {source}" + (f" at {at}" if at else "") + f", not {agent}"
           + (f"; passed over {', '.join(rung.passed)}" if rung.passed else "")
           + "".join(f"; {warning}" for warning in warnings) + ".", flush=True)
     return chosen, None, None
@@ -2280,7 +2374,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits Antigravity's ## Result attribution instruction for file-only seats (boom answerer), and optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary) while leaving Claude and OpenCode starts unchanged. Helper selection and optional native socket-result handling retain their existing owners.,
+#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits Antigravity's ## Result attribution instruction for file-only seats (boom answerer), optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary), and optional socket_source reuses cmd_quick's single socket read without a second Workflowy call. Helper selection and optional native socket-result handling retain their existing owners.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2289,7 +2383,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                 default_row: str | None = None, attachment: str | None = None,
                 allow_gpt62: bool = False, line: str | None = None, allocated=None,
-                socket_result: bool = True, standing_role: str | None = None) -> str:
+                socket_result: bool = True, standing_role: str | None = None, socket_source=None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2331,14 +2425,16 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                attachment=attachment, line=line, parent=parent,
                                **({"allocated": allocated} if allocated is not None else {}),
                                **({"socket_result": False} if not socket_result else {}),
-                               **({"standing_role": standing_role} if standing_role else {}))
+                               **({"standing_role": standing_role} if standing_role else {}),
+                               **({"socket_source": socket_source} if socket_source is not None else {}))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
                                   force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
                                   map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
                                   attachment=attachment, line=line, parent=parent,
-                                  **({"allocated": allocated} if allocated is not None else {}))
+                                  **({"allocated": allocated} if allocated is not None else {}),
+                                  **({"socket_source": socket_source} if socket_source is not None else {}))
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = parent
@@ -2362,7 +2458,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
     facts: dict = {}
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper)}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper, socket_source=socket_source)}".strip()
     if target is not None and not 0 < target <= 1:
         raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
     line = vocab.clean_line(line) or facts.get("line")
@@ -2452,7 +2548,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                        lookup_conductor: bool = True, conductor_n: int | None = None,
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                        default_row: str | None = None, attachment: str | None = None, line: str | None = None,
-                       parent: tuple[str, str | None] | None = None, allocated=None) -> str:
+                       parent: tuple[str, str | None] | None = None, allocated=None, socket_source=None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2484,7 +2580,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     kind = "helper" if helper else "seat"
     who = "helper" if helper else "worker"
     facts: dict = {}
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper)}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper, socket_source=socket_source)}".strip()
     line = vocab.clean_line(line) or facts.get("line")
     labels, provenance = vocab.claude(vocab.Start(kind, launch_stamp_for(launcher=launcher, program=program,
                                                                          socket=socket, row=row, default=default_row,
@@ -2527,7 +2623,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
                     line=None, parent=None, allocated=None, socket_result: bool = True,
-                    standing_role: str | None = None, _mcp_retry=True) -> str:
+                    standing_role: str | None = None, socket_source=None, _mcp_retry=True) -> str:
     """Retry a closed never-written MCP failure once; publish only the ready execution before its exact input.
 
     allocated receives session, socket and agent after matched registration and
@@ -2550,7 +2646,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     default_row = default_row or (_HELPER_ROWS.get(parent_seat, "HELPER") if helper else None)
     who, facts = ("helper" if helper else "worker"), {}
     tail = socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
-                        quick=True, facts=facts, role_read=not helper)
+                        quick=True, facts=facts, role_read=not helper, socket_source=socket_source)
     line = vocab.clean_line(line) or facts.get("line")
     eid = oc_agy.new_execution_id()
     import uuid
@@ -2640,7 +2736,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
             lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
             launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
             parent=parent, allocated=allocated, socket_result=socket_result, standing_role=standing_role,
-            _mcp_retry=False)
+            socket_source=socket_source, _mcp_retry=False)
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
@@ -5355,7 +5451,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row to worker_seat so automatic report writers use their prose ladder and subscription room. Forward explicit GPT-6.2 replay overrides and Q4 --standing-role (refused with --fork-self). Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row, lazy single socket role read, and cached ladder policy to worker_seat and posture_lines so closed workers step down their role's ladder (or helpers for DeepSeek pools, prose_writers for RESEARCH.explain) with zero duplicate socket or ladder reads. Forward explicit GPT-6.2 replay overrides and Q4 --standing-role (refused with --fork-self). Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5505,13 +5601,56 @@ def cmd_quick(a) -> int:
                 pass   # an unavailable default map never prevents a start
             if not map_handles:
                 map_handles = asyncio.run(infer_maps(socket=socket))
+        socket_source = None
         if not (parent_seat or helper):
             import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
             closure = posture.Closure() if posture.disabled() or not program else posture.closed_families(program)
+            company = False
+            if not posture.disabled() and program:
+                from oc_view_research import company_facing
+                company = company_facing(program)
+            role_box: dict = {"done": False, "role": None, "source": None}
+            policy_box: list = []
+
+            def read_socket_role() -> str | None:
+                if not role_box["done"]:
+                    role_box["done"] = True
+                    if program and socket:
+                        try:
+                            src = program_title_source(socket)
+                            role_box["source"] = src
+                            role_box["role"] = title_role(src[0], src[1])
+                        except Exception as exc:  # noqa: BLE001 — role read failure falls back to --row
+                            role_box["source"] = exc
+                return role_box["role"]
+
+            def read_policy_once():
+                if not policy_box:
+                    policy_box.append(posture.read_ladder_policy())
+                return policy_box[0]
+
             agent, model, variant = worker_seat(agent, model=model, variant=variant, program=program, closure=closure,
-                                                **({"row": row} if row == "RESEARCH.explain" else {}))
-            for posture_line in posture.posture_lines([("implementers", "worker", model or posture.model_of_agent(agent))],
-                                                      flag="--agent", closure=closure):
+                                                row=row, socket_role=read_socket_role, read_policy=read_policy_once)
+            socket_source = role_box["source"]
+            warning_ladder = "implementers"
+            cached_ladders = None
+            cached_cash = None
+            cached_source = None
+            if not posture.disabled():
+                if row == "RESEARCH.explain":
+                    warning_ladder = "prose_writers"
+                elif policy_box:
+                    pol, pol_src = policy_box[0]
+                    if pol:
+                        cached_ladders, cached_cash, cached_source = pol["ladders"], pol["cash_routes"], pol_src
+                        mapped, _ = resolve_worker_ladder(role_box["role"], row, pol)
+                        if mapped:
+                            warning_ladder = mapped
+            for posture_line in posture.posture_lines(
+                    [(warning_ladder, "worker", model or posture.model_of_agent(agent))],
+                    flag="--agent", closure=closure, company_facing=company,
+                    **({"ladders": cached_ladders, "cash_routes": cached_cash, "ladders_source": cached_source}
+                       if cached_ladders is not None else {})):
                 print(posture_line, flush=True)
         rec = getattr(a, "_receipt", None)
 
@@ -5526,7 +5665,8 @@ def cmd_quick(a) -> int:
                           map_handles=map_handles, row=row, line=line,
                           **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}),
                           **({"allocated": _on_allocated} if rec is not None else {}),
-                          **({"standing_role": standing_role} if standing_role else {}))
+                          **({"standing_role": standing_role} if standing_role else {}),
+                          **({"socket_source": socket_source} if socket_source is not None else {}))
         if rec is not None:
             rec.setdefault("agent", agent)
             rec.update(session=sid, socket=socket, root=program, allocation="created", ignited=True)

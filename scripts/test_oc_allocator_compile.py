@@ -776,3 +776,50 @@ def test_demand_language_pins_committed_derivation_values():
     for field in ("burst_window_hours", "idle_split_hours"):
         assert compile.DEMAND_LANGUAGE["constants"][field] == values[field]
     assert compile.DEMAND_LANGUAGE["constants"]["conductor_min"] == values["quick_conductor_min"]
+
+
+def test_followup_ladder_policy_reads_roles_no_chinese_and_cash_routes(agents):
+    (agents / "quick-glm53-openrouter-prime.md").write_text("---\nmodel: openrouter/z-ai/glm-5.3-prime\n---\n",
+                                                            encoding="utf-8")
+    block = {
+        "seat_ladders": {
+            "implementers": {"preferred": ["sol"], "acceptable": ["glm", "glm53-openrouter-prime"]},
+            "spec_authors": {"preferred": ["opus"]},
+            "deciding": {"preferred": ["opus"]},
+            "wallclock_optimizers": {"preferred": ["sol", "opus"]},
+        },
+        "roles": {
+            "implementer": "implementers",
+            "RECON": "spec_authors",
+            "adjudicator": "deciding",
+            "wall-clock optimizer": "wallclock_optimizers",
+        },
+        "rules": {"cash_routes": ["glm53-openrouter-prime"]},
+        "pools": {"openrouter_dollars_a_day": 0},
+    }
+    # Live shape: openrouter_dollars_a_day == 0 means no standing OpenRouter cash even when rules.cash_routes lists routes.
+    zero = compile.ladder_policy(block, agents_dir=agents)
+    assert zero["ladders"] == block["seat_ladders"]
+    assert zero["no_chinese"] == compile.RULES["no_chinese"]
+    assert zero["cash_routes"] == frozenset()
+    assert compile.role_ladder("IMPLEMENTER", zero["roles"], zero["ladders"]) == "implementers"
+    assert compile.role_ladder("RECON", zero["roles"], zero["ladders"]) == "spec_authors"
+    assert compile.role_ladder("ADJUDICATOR", zero["roles"], zero["ladders"]) == "deciding"
+    assert compile.role_ladder("WALL CLOCK OPTIMIZER", zero["roles"], zero["ladders"]) == "wallclock_optimizers"
+    assert compile.role_ladder("wall-clock optimizer", zero["roles"], zero["ladders"]) == "wallclock_optimizers"
+    assert compile.role_ladder("MYSTERY_ROLE", zero["roles"], zero["ladders"]) is None
+    assert compile.is_chinese_model("zai-coding-plan/glm-5.4#max") is True
+    assert compile.is_chinese_model("openrouter/qwen/qwen3.8-max-0902#xhigh") is True
+    assert compile.is_chinese_model("anthropic/claude-opus-5-5#max") is False
+    assert compile.is_chinese_model("antigravity/gemini-4-neon#xhigh") is False
+
+    # Standing cash open (> 0) or no zero cap: rules.cash_routes resolves via SeatCatalog.
+    block_open = {**block, "pools": {"openrouter_dollars_a_day": 20}}
+    opened = compile.ladder_policy(block_open, agents_dir=agents)
+    assert "glm53-openrouter-prime" in opened["cash_routes"]
+    assert "quick-glm53-openrouter-prime" in opened["cash_routes"]
+    assert "sol-cash" not in opened["cash_routes"]
+
+    # No rules.cash_routes or empty rules.cash_routes: no standing OpenRouter cash.
+    block_empty = {**block_open, "rules": {"cash_routes": []}}
+    assert compile.ladder_policy(block_empty, agents_dir=agents)["cash_routes"] == frozenset()

@@ -2335,7 +2335,9 @@ Before it starts anything, `oc.sh quick` (its Conductor and, without `--full`, a
 worker that is not a helper) print one `🎛️ posture` line: each seat's subscription family and its band from
 `oc.sh posture` (`scripts/oc_seat_posture.py`, about two seconds). A family reading hot or wall adds one `⚠️🎛️` line
 naming the next seat on that role's seat ladder ([ap:UM3CSW], read live; else the allocator's cached copy) whose
-family is open, with the flag that asks for it. It warns and never refuses; an unreadable posture is one line, and
+family is open, with the flag that asks for it (OpenRouter cash has no band and is not open unless the allocator's
+`rules.cash_routes` names it with standing cash open, or the program's line in force names that seat; an explicit
+OpenRouter start still runs as asked). It warns and never refuses; an unreadable posture is one line, and
 `OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
 Kimi, but an explicit Kimi choice is allowed. A helper (`--helper` or `--parent-seat`) instead chooses among the four
 DeepSeek subscription pools by room left at start, even without a program: coldest posture band first, with ladder
@@ -2346,9 +2348,13 @@ program closes the other DeepSeek families. A known closure still binds that mod
 creation and keep their model for forks. Non-DeepSeek requests and company-facing choices stay unchanged unless
 closed. One `🎛️` line names the choice and why; unreadable posture starts as asked with one warning while known
 closures still bind. Only a ladder with no open rung stops it. An `oc.sh seat quick` worker reads the same closed
-set once: its posture lines name a closed family and where it was read, and never suggest one; a DeepSeek pool its
-program closes moves by room as above, but only to another open DeepSeek pool (none open: nothing starts). Any other
-worker choice starts as asked.
+set once: its posture lines name a closed family and where it was read, and never suggest a closed family or unnamed
+OpenRouter cash; a DeepSeek pool its program closes moves by room as above, only to another open DeepSeek pool (none
+open: nothing starts; relay step-down implementers reuse `worker_seat` and the same closure read). An explicit
+non-DeepSeek worker on a family its program closes steps down its role's ladder (socket `role:` / `session_role:`, else
+`--row`, through the allocator's `roles:` map, enforcing `RULES['no_chinese']` for company-facing programs and skipping
+unnamed OpenRouter cash); unmapped roles warn and start as asked, hot bands only warn, unreadable closures warn and
+start as asked, and only a ladder with no open rung stops with nothing started.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
 `config/native-quick-workers.json` declares each native entry's eligible `launch` modes (`["quick", "conductor"]` for `quick-neon-xhigh`); `SeatCatalog` compiles Conductor selections to `launch: conductor` and non-Conductor quick selections to `launch: quick`, while dispatch and manifest bases remain unsupported.
 Posture reads its `neon` family from a labelled local estimate of completed native planner calls, with provisional
