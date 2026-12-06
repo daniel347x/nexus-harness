@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "contract": "[ap:YTGG90]",
+  "source_draft": "[ap:DLH6XB]",
+  "source_result": "[ap:PBKTQ7]",
+  "captured_at": "2026-12-06T18:05:00+00:00",
+  "integration_base": "50181da56fd0a24d560a7d4bf7fd34c7486a3e49",
+  "basis": "Exact live node.read output files before editing and after acknowledged edits; changed passages are evidence, not runtime instructions. Only passages that act solely in a program that has adopted the return loop, and say so in their own words, were applied; every other draft passage is held, untouched.",
+  "pages": [
+    {
+      "handle": "[ap:IFLO88]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "13"
+      ],
+      "held_from_these_items": "item 13's last sentence (the delegated relay piece check): the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "before": {
+        "sha256": "82c14c8e3ab50cd24bc4d34b4e0d5839ef0279f990fe9272977bc9f7b392ccae",
+        "note_bytes": 18776
+      },
+      "after": {
+        "sha256": "45bc3430cf197f7714bbce88314edec5d860d24b8ee6094a6c1ebbf196a8e5cf",
+        "note_bytes": 19697
+      },
+      "edits": [
+        {
+          "before_lines": [
+            17,
+            17
+          ],
+          "after_lines": [
+            17,
+            19
+          ],
+          "before": "**The one page and command.** Reading, classification, authority, HALTs, Navigator judgment and required DECISIONs above remain yours. Use `docs/conductor-bookkeeping.md` in `opencode-companion` for the six-section return page and `run` form, including HOME for a routine no-job or blinded-next-reader return. A routine return is not a DECISION merely to use the command. Your page supplies the next briefing, explicit carried lessons, state changes and human account once; the script projects state/card/socket/start/wait and its tagged human child, without another authored account. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh step \"[ap:PAGE]\" --max 3000` for a seat, or `--max 6900` for a relay, in your background shell (`background: true`; Claude Bash `run_in_background: true`), with a shell timeout covering bookkeeping and the bound, for example 3600000 ms or 7200000 ms respectively. Omitted bounds use those same defaults; a supplied bound passes unchanged. Read the receipt, retain running or unknown outcomes and re-arm its exact remaining waits before ending your turn. Resume an unfinished effect from that receipt, never repeat a successful start. PARTIAL stays unresolved and DRAFT stays in flight until acceptance; no script selects a ruling or executes a return rule.\n",
+          "after": "**The one page and command.** Reading, classification, authority, HALTs, Navigator judgment and required DECISIONs above remain yours. Use `docs/conductor-bookkeeping.md` in `opencode-companion` for the six-section return page and `run` form, including HOME for a routine no-job or blinded-next-reader return. A routine return is not a DECISION merely to use the command. Your page supplies the next briefing, explicit carried lessons, state changes and human account once; the script projects state/card/socket/start/wait and its tagged human child, without another authored account. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh step \"[ap:PAGE]\" --max 3000` for a seat, or `--max 6900` for a relay, in your background shell (`background: true`; Claude Bash `run_in_background: true`), with a shell timeout covering bookkeeping and the bound, for example 3600000 ms or 7200000 ms respectively. Omitted bounds use those same defaults; a supplied bound passes unchanged. Read the receipt, retain running or unknown outcomes and re-arm its exact remaining waits before ending your turn. Resume an unfinished effect from that receipt, never repeat a successful start. PARTIAL stays unresolved and DRAFT stays in flight until acceptance; no script selects a ruling, and a return rule runs only as you armed it, in an adopted program.\n\n**In a program that has adopted the return loop** (its own `return_loop: adopted` and Switchboard stage 2; `docs/conductor-return-loop.md` in `opencode-companion`), run the same `oc.sh step` in the foreground: it returns once the Switchboard holds every wait (`Wait owner: Switchboard`). A receipt with `Wait owner: caller` and `arming_failure` kept the background path's waits: re-arm them as above. A return that a rule you wrote in `then` matches is handled without waking you; its line, and whatever else the Switchboard did, rides the next message that reaches you, so your next real wake carries the pending records, and you record those starts on your next page. A return no rule matches, a rule that cannot run (its missing evidence named), a failed start, a PARTIAL and anything else needing judgment come to you as an ordinary return, and steps 1–7 apply unchanged.\n",
+          "after_sha256": "6b6083046eedb3cb7e997382f367dea15c6540f4ec86e3ab51ead001835ac88a"
+        }
+      ],
+      "rationale": {
+        "handle": "0a864a45",
+        "disposition": "Edited and read back.",
+        "path": "adopted",
+        "draft_items": [
+          "14"
+        ],
+        "held_from_these_items": null,
+        "before": {
+          "sha256": "54d5e054d094377fa5548b4f21138f917cea52a91900e4559deaf4b217b46d9e",
+          "note_bytes": 3960
+        },
+        "after": {
+          "sha256": "840c432f4ed062be7ec1c6b6561c51048988beb6323772ada85769c61343b7db",
+          "note_bytes": 4233
+        },
+        "edits": [
+          {
+            "before_lines": [
+              7,
+              7
+            ],
+            "after_lines": [
+              7,
+              7
+            ],
+            "before": "The one authored page keeps reading, ruling and the next assignment with the Conductor, while `step` carries the repeated state, socket, human and card projections. A background wait keeps steers deliverable; its exact bound and receipt distinguish a running worker from a finished one. No second authored account is needed to make that decision executable.\n",
+            "after": "The one authored page keeps reading, ruling and the next assignment with the Conductor, while `step` carries the repeated state, socket, human and card projections. A background wait keeps steers deliverable; its exact bound and receipt distinguish a running worker from a finished one. No second authored account is needed to make that decision executable. In an adopted program a rule runs the judgment you already wrote, so a plain return needs no second read or DECISION to become a start; its records wait for your next real wake instead of buying a wake of their own, and everything a rule did not decide still comes to you.\n",
+            "after_sha256": "86e6fc1faf80f963f2faee93f0daeebb7204addfb8359139d3f21a68ccfa3ba5"
+          }
+        ]
+      }
+    },
+    {
+      "handle": "[ap:X87LXF]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "15"
+      ],
+      "held_from_these_items": "item 15's `next.mode: existing` sentence: conductor_bookkeeping._next accepts `existing` in any program, so it acts in every program, not only an adopted one",
+      "before": {
+        "sha256": "3d1e057756e5176dbe7cbf753e3f070466e0bb17b9997876518b733ecf5714a0",
+        "note_bytes": 15539
+      },
+      "after": {
+        "sha256": "bccf30ee0c0cc0c40cae48295d65959ac94659fdfe8911a2a5bd9bf28b47fdd8",
+        "note_bytes": 16092
+      },
+      "edits": [
+        {
+          "before_lines": [
+            28,
+            28
+          ],
+          "after_lines": [
+            28,
+            28
+          ],
+          "before": "**Scripted path.** Supply the already-decided assignment on the one return page (`docs/conductor-bookkeeping.md` in `opencode-companion`). `oc.sh step` projects its recipe socket, derives the required input core, runs the mechanical dispatch checks, registers before starting, records the native id, writes your account and Progress and invokes the existing wait owner. It chooses no worker, changes no rights and grants no acceptance. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh step \"[ap:PAGE]\" --max 3000` for a seat or `--max 6900` for a relay, in your background shell (`background: true`; Claude Bash `run_in_background: true`) with a covering shell timeout, for example 3600000 ms or 7200000 ms respectively. Omitted bounds use those same seat/relay defaults; supplied bounds pass unchanged and the receipt repeats the exact re-arm. Do not repeat successful socket/state/card/start/wait projections manually. A failed or uncertain effect resumes from its receipt, never a replacement start.\n",
+          "after": "**Scripted path.** Supply the already-decided assignment on the one return page (`docs/conductor-bookkeeping.md` in `opencode-companion`). `oc.sh step` projects its recipe socket, derives the required input core, runs the mechanical dispatch checks, registers before starting, records the native id, writes your account and Progress and invokes the existing wait owner. It chooses no worker, changes no rights and grants no acceptance. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh step \"[ap:PAGE]\" --max 3000` for a seat or `--max 6900` for a relay, in your background shell (`background: true`; Claude Bash `run_in_background: true`) with a covering shell timeout, for example 3600000 ms or 7200000 ms respectively. Omitted bounds use those same seat/relay defaults; supplied bounds pass unchanged and the receipt repeats the exact re-arm. Do not repeat successful socket/state/card/start/wait projections manually. A failed or uncertain effect resumes from its receipt, never a replacement start. That background wait is the path of every program that has not adopted the return loop. In an adopted program (its own `return_loop: adopted` and Switchboard stage 2), run the same command in the foreground: it returns once the Switchboard acknowledges custody of every target it started (`Wait owner: Switchboard`), each target of a fan-out watched on its own, so there is no wait to arm, no remaining fan-out wait to re-arm and no second starter. A receipt with `Wait owner: caller` and `arming_failure` kept the background path's waits: re-arm them.\n",
+          "after_sha256": "35d50f2848cea6f146bc6c40262842297487ab8d00819de23ccad81f4437cbc8"
+        }
+      ],
+      "rationale": {
+        "handle": "3c907142",
+        "disposition": "Edited and read back.",
+        "path": "adopted",
+        "draft_items": [
+          "16"
+        ],
+        "held_from_these_items": "item 16's `existing` sentence, for the same reason",
+        "before": {
+          "sha256": "390067704fdf9b4a1813d6055bdc55a937d34554620915ae7410433d05c13fb2",
+          "note_bytes": 3305
+        },
+        "after": {
+          "sha256": "341c1fc6cf13b9efab861bcf668ff528954e8db2dbd3401058a587397330a8ed",
+          "note_bytes": 3506
+        },
+        "edits": [
+          {
+            "before_lines": [
+              13,
+              13
+            ],
+            "after_lines": [
+              13,
+              13
+            ],
+            "before": "The one-page `step` path carries the supplied assignment through the existing owners rather than creating another launcher or cast choice; its successful projections need no manual duplicates. `--no-wait` and a background wait: a foreground wait blocks the Conductor and delays every steer sent to it. Session switching (`resume --model … --variant …`) exists for moves like a Fable 5.1 recon moved to Opus 5.5 once `oc.sh usage` shows Fable's weekly limit at 50% or more. GPT speed: the priority tier costs about 2.5 times the subscription usage for the same work, so the choice follows the week's load and the risk of running out before the reset; Dan ruled that GPT Conductors get the rule Claude Code Conductors already had.\n",
+            "after": "The one-page `step` path carries the supplied assignment through the existing owners rather than creating another launcher or cast choice; its successful projections need no manual duplicates. In an adopted program the Switchboard owns each target's watch once it acknowledges custody, so a background wait would only buy a second, empty turn; the foreground call ends at that acknowledgement. `--no-wait` and a background wait: a foreground wait blocks the Conductor and delays every steer sent to it. Session switching (`resume --model … --variant …`) exists for moves like a Fable 5.1 recon moved to Opus 5.5 once `oc.sh usage` shows Fable's weekly limit at 50% or more. GPT speed: the priority tier costs about 2.5 times the subscription usage for the same work, so the choice follows the week's load and the risk of running out before the reset; Dan ruled that GPT Conductors get the rule Claude Code Conductors already had.\n",
+            "after_sha256": "6fc47cdbd3e270ff3f1e9d1c8133dd8cd4f27a9ebe0a1e155efe782f2cd7118a"
+          }
+        ]
+      }
+    }
+  ],
+  "held": [
+    {
+      "draft_item": "1",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "2",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "3",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "4",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "5",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "6",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "7",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "8",
+      "handle": "[ap:24ZVP5]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "9",
+      "handle": "e4be2bb7",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "10",
+      "handle": "[ap:45ZM0P]",
+      "why": "F9's arming form and summary-first audit reading apply to every relay series; the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "11",
+      "handle": "[ap:IULRU4]",
+      "why": "the legacy pre-screen read by window applies to every legacy-format series' audit prompts",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "12",
+      "handle": "[ap:IULRU4]",
+      "why": "the adjudicator's reading list applies to every relay series' audit prompts",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "17",
+      "handle": "[ap:RIXJ62]",
+      "why": "`--note` and `--queue` work in every program; and the digest bullet predates the adoption gate (4d5c1d9a): only an adopted program's Conductor's question carries the queued lines, so the passage is re-derived when applied",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "18",
+      "handle": "[ap:RIXJ62]",
+      "why": "the script pointers serve every program; `QuestionDigest` is now adoption-gated (item 17)",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "19",
+      "handle": "[ap:L3WEGW]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "20",
+      "handle": "[ap:L3WEGW]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "21",
+      "handle": "[ap:L3WEGW]",
+      "why": "the relay's own piece check is armed by `relay start --piece-check-ruling/--piece-check-agent` in any program (relay_piece_checks), so this acts in every program, not only an adopted one",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "22",
+      "handle": "[ap:H7FOFB]",
+      "why": "warmth of native Claude fork bases under oc-base-warm.timer serves every program, not the return loop",
+      "disposition": "Held, untouched."
+    }
+  ],
+  "other_program_settings": "Unchanged; applying these passages adopts no program."
+}
