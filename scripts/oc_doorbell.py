@@ -289,7 +289,7 @@ def _opencode_session(sid: str) -> dict:
 
 # @beacon[
 #   id=oc-doorbell@identify_caller,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
 #   comment=Is this wait started by a Manager conversation, and which one? Nearest runtime ancestor (CLAUDE_PID / an opencode server) → host record role Manager or an OpenCode Manager-agent session → Caller(conversation, started, label); anything else None (one note when an identity could not be read). The Claude identity read waits out a host restart (never silently demoted to an ordinary doorbell); never guesses.,
 # ]

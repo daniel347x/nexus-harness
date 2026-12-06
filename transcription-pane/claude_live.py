@@ -169,7 +169,7 @@ class _ListLookup:
 
 # @beacon[
 #   id=opc-pane@ClaudeList,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
 #   comment=One App store and one daemon follow the host changes; only the follower builds rows and closes membership over program and parent selectors. Immutable published snapshots and a ten-minute App change log answer every tab without host reads or the conversation lock. Manager fill publishes before the week; warm refills diff without changing the App instance.,
 # ]
@@ -917,7 +917,7 @@ def canonical_uuid(value):
 
 # @beacon[
 #   id=opc-pane@host_row_fields,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
 #   comment=Pure host-summary display fields shared by live inventory and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
 # ]
@@ -1322,7 +1322,7 @@ def shared_history_read(fn):
 
 # @beacon[
 #   id=opc-pane@ClaudeFacade,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
 #   comment=History and Manager controls retain their independent lanes and operation-local observers. ClaudeList owns list reads and row builds outside both lanes; published list authorities survive the ordinary handle LRU. Exact-generation Send receipts conversation locking and archived Refine authority stay unchanged.,
 # ]

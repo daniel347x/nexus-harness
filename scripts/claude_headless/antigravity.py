@@ -1295,7 +1295,7 @@ class Native:
 
 # @beacon[
 #   id=opc@AntigravityRuntime,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
 #   comment=Launch, fork, resume, load and reattach checked ACP owners under §3.5.5; retract only a retained-stream-disproved identity mismatch during reconstruction; serve stored-only cards, inputs, committed assistant turn replies, bounded close, and truthful native lifecycle capabilities without another lifecycle oracle.,
 # ]
@@ -1459,7 +1459,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_state,
-    #   slice_labels=opc-seat-lifecycle,
+    #   slice_labels=opc-seat-lifecycle,opc-manager,
     #   kind=ast,
     #   comment=Live Antigravity host state read (used by oc_agy.wait, info, and _turn_end): observes transcript_full.jsonl, reconciles delivery and receipts, projects phase via work_status, and attaches work, delivery, context, and usage fields.,
     # ]
@@ -1551,7 +1551,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_select,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-manager,
     #   kind=ast,
     #   comment=Project all native executions selected by exact program parent or execution identity and Catalog-normalized socket; stored cards retain freshness and no implicit age window or row cap is added.,
     # ]
@@ -1586,6 +1586,12 @@ class Runtime:
              'stamp': copy.deepcopy(row.get('stamp')), 'read': bool(row.get('consumed'))}
             for row in receipts[after:through]]}
 
+    # @beacon[
+    #   id=opc-manager@Runtime.launch,
+    #   slice_labels=opc-manager,
+    #   kind=ast,
+    #   comment=Registers one native worker with immutable launch facts and a private workspace then starts the existing ACP owner asynchronously; the UUID is idempotent and the context target is advisory.,
+    # ]
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
                      program, socket, parent, labels, context_target=None):
         from .host import owner_lock, validate_labels
@@ -1796,7 +1802,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_turn_reply,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-manager,
     #   kind=ast,
     #   comment=Read-only assistant reply readback for a completed turn from committed Store PLANNER_RESPONSE rows only (never reads ~/.gemini, never mutates receipts or replays prompts); bounded strictly to the requested turn so old turns stay readable after newer turns run.,
     # ]
@@ -1991,7 +1997,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_fork,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-manager,
     #   kind=ast,
     #   comment=Fork an Antigravity execution natively through ACP session/fork under §3.5.5: enforces fork blockers (and self-binding proof for mid-turn Conductor self-forks), allocates a distinct child execution, workspace, lock, binding and generation 1 with zero copied pending flags, keeps parent delivered results provenance-only, preserves unresolved parent delivery honestly as child-local records, and verifies applied choices on setup.,
     # ]

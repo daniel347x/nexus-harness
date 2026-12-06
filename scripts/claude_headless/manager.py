@@ -399,7 +399,7 @@ def publish_manager_prompt(text: str, path: Path | None = None) -> str:
 
 # @beacon[
 #   id=opc@compose_manager_prompt,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-manager,
 #   kind=ast,
 #   comment=Composes native Manager doctrine; a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), surviving explicit opencode-only doctrine markers warn; strict mode rejects both.,
 # ]
