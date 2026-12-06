@@ -168,6 +168,64 @@ def test_run_probes_bounds_and_reasons():
     assert v._why(RuntimeError("Bearer abc123 refused")) == "RuntimeError: Bearer … refused"
 
 
+def test_workflowy_read_is_one_bounded_mcp_session():
+    """A fake daemon speaking Streamable HTTP: JSON for initialize, 202 for the notification, SSE for the tool call."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Daemon(BaseHTTPRequestHandler):
+        answer_text = "[name: not editable] #opc-basic\n"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((body["method"], self.headers.get("Authorization"), self.headers.get("Mcp-Session-Id")))
+            if "id" not in body:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if body["method"] == "initialize":
+                payload, kind = json.dumps({"jsonrpc": "2.0", "id": body["id"],
+                                            "result": {"protocolVersion": "2025-03-26"}}), "application/json"
+            else:
+                assert body["params"] == {"name": "node", "arguments": {
+                    "verb": "read", "params": {"node_handle": v.WORKFLOWY_PROBE_NODE, "max_lines": 5}}}
+                result = {"content": [{"type": "text", "text": Daemon.answer_text}]}
+                payload = ("event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+                           + "\n\n")
+                kind = "text/event-stream"
+            data = payload.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Mcp-Session-Id", "s1")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_DELETE(self):
+            seen.append(("DELETE", None, self.headers.get("Mcp-Session-Id")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Daemon)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = lambda: (f"http://127.0.0.1:{server.server_port}/mcp", "tok")  # noqa: E731
+    try:
+        found = v.workflowy_read(wait=5, endpoint=endpoint)
+        assert found["handshake_ms"] >= 0 and found["read_ms"] >= 0
+        assert [m for m, _, _ in seen] == ["initialize", "notifications/initialized", "tools/call", "DELETE"]
+        assert seen[0][1] == "Bearer tok" and seen[0][2] is None and seen[2][2] == "s1"
+        Daemon.answer_text = "Error: node not found"
+        with pytest.raises(RuntimeError, match="node.read answered: Error: node not found"):
+            v.workflowy_read(wait=5, endpoint=endpoint)
+    finally:
+        server.shutdown()
+
+
 def test_host_health_speaks_the_framed_protocol(tmp_path):
     path = tmp_path / "h.sock"
     server = socket.socket(socket.AF_UNIX)

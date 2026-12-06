@@ -4,8 +4,9 @@ In a program that has adopted it, the Switchboard owns every wait the Conductor'
 bookkeeping starts, and each return has one handler. If the Conductor already
 wrote what a plain outcome means, a script carries out that instruction (lane 1).
 Otherwise the current Conductor gets the return, with the information queued for
-it since its last message (lane 2). The fork slot (lane 3) sits between them; with
-no provider installed, or `conductor_fork: off`, lane 2 takes the return.
+it since its last message (lane 2). The fork slot (lane 3) sits between them and
+holds the fork lane ([conductor-forks.md](conductor-forks.md)); with
+`conductor_fork: off`, or a return the fork lane does not take, lane 2 takes it.
 
 A rule executes a judgment the Conductor already made. It matches fixed evidence
 and runs the exact action that was armed; it never reads free prose, writes a new
@@ -342,9 +343,10 @@ At the no-rule boundary the return reaches the fork slot. With no provider
 installed, every such return goes to lane 2, whatever the policy says. With
 `conductor_fork: off` no provider is called, and the return goes to lane 2 with
 `The fork lane is off.` An `on_return` hint never overrides `off`; an explicit
-`wake` bypasses the slot. `off` is never an instruction to fork. What another
-dial value, or an absent one, does at this boundary belongs to the fork lane's
-own documentation.
+`wake` bypasses the slot. `off` is never an instruction to fork. The slot names
+the fork lane (`engine.switchboard.conductor_forks:ForkLane`); what another dial
+value, or an absent one, does at this boundary is the fork lane's:
+[conductor-forks.md](conductor-forks.md).
 
 ## Warmth
 
@@ -383,7 +385,8 @@ relay-series returns and ordinary returns apart when measuring.
 
 ## What it does not do
 
-It launches no fork. There is no second loop, daemon, queue or poller: the
+The return loop itself launches no fork; the fork lane in its slot does
+([conductor-forks.md](conductor-forks.md)). There is no second loop, daemon, queue or poller: the
 engine's keeper, Switchboard, digest and Door do the work.
 There is no second sender: warmth uses the existing owned fork-base warmer. There is no queue cap,
 age limit, retry counter, confirmation or approval step. `off` is never an

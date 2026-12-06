@@ -231,6 +231,33 @@ def has_deliveries(store: Store, program, base) -> bool:
     return False
 
 
+# @beacon[
+#   id=engine-sb@record_base_inventory,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The startup-inventory recorder (contract 1AJIEE §6.7, "record the exact source witnesses in the base inventory"): one already-settled fork_return record row in U3's own sb_actions rows (entry startup, no returns, no attempts, never intended, so no settler, head or child ever sees it), keyed by the base's native session, whose evidence carries the inventory oc.sh conductor_loads summary --record printed into that base. ForkLane._base_inventory reads the newest one for the base; an identical repeat is the same row.,
+# ]
+def record_base_inventory(store: Store, program, base, inventory: dict, *, now=None) -> int:
+    """Record what an adopted fresh base loaded at startup, for ``ForkLane._base_inventory`` → the record row's id."""
+    if not base or not isinstance(inventory, dict) or inventory.get("entries") is None:
+        raise ValueError("a base session and a startup inventory with its entries are required")
+    actions.ensure(store)
+    now = time.time() if now is None else now
+    held = {**inventory, "base": str(base)}
+    rule = f"fork-base:{_core(program)}:{base}:{_sha(json.dumps(held, sort_keys=True))[:16]}"
+    key = actions.key_of(KIND, None, None, rule)
+    evidence = {"record": "base_inventory", "entry": "startup", "phase": "recorded", "returns": [], "attempts": [],
+                "base": {"id": str(base)}, "base_inventory": held}
+    with store.write("sb") as tx:
+        found = tx.execute("SELECT id FROM sb_actions WHERE key=?", (key,)).fetchone()
+        if found:
+            return found["id"]
+        return tx.execute("INSERT INTO sb_actions(kind, event, commitment, rule, program, target, key, state, would, "
+                          "intended_at, done_at, evidence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (KIND, None, None, rule, program, str(base), key, "done", 0, now, now,
+                           json.dumps(evidence, sort_keys=True))).lastrowid
+
+
 def delivered_to(store: Store, program, base, input_id) -> list[dict]:
     """The episodes U2's lane 2 delivered into ``base``'s input ``input_id`` (each episode's Door receipt, kept on its
     observation as ``base_session`` and ``input_id``), oldest return first: ``[{watch, return_id}]``."""
@@ -687,6 +714,8 @@ class ForkLane:
         attempt = int(ev.get("attempt") or 1)
         try:
             got = self._launch(row)
+        except door.BoundaryMoved as moved:
+            return self._rebind(row, attempt, moved)
         except door.Pending as pending:
             if ev.get("entry") == "manual" and attempt == 1:  # the manual door's own call launches it
                 return self._pending(row, f"attempt {attempt} waits for its manual door: {pending}")
@@ -710,6 +739,28 @@ class ForkLane:
         return True, f"attempt {attempt} running as {native}"
 
     _phase_launch_unknown = _phase_launch
+
+    # @beacon[
+    #   id=engine-sb@ForkLane._rebind,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=W10 (contract 1AJIEE §2 inv. 4, §§6.3, 7): the door found the base settled but its completed history past the arm's boundary before any fork was made, so the same attempt is re-armed on the base's current boundary (fresh base facts, the same candidate and nonce, the rebinding logged) and launched again; no attempt is spent. An unreadable or unchanged boundary stays pending, so later fork actions never wait behind a stale boundary.,
+    # ]
+    def _rebind(self, row, attempt, moved) -> tuple:
+        ev = (_row(self.store, row["id"]) or row)["evidence"]
+        facts = self._base_facts((ev.get("base") or {}).get("id"))
+        entry = next((a for a in ev.get("attempts") or [] if a.get("attempt") == attempt), None)
+        old = ((entry or {}).get("base_facts") or {}).get("message")
+        if entry is None or not facts.get("message") or facts.get("message") == old:
+            return self._pending(row, f"attempt {attempt}'s boundary could not be re-bound yet: {moved}")
+        rebinds = list(entry.get("rebinds") or []) + [{"from": old, "to": facts["message"], "at": time.time()}]
+        base_facts = {**(entry.get("base_facts") or {}), **{k: facts.get(k) for k in ("generation", "message")
+                                                             if facts.get(k) is not None}}
+        self._attempt_update(row, attempt, base_facts=base_facts, rebinds=rebinds)
+        fresh = next(a for a in (_row(self.store, row["id"]) or row)["evidence"]["attempts"]
+                     if a.get("attempt") == attempt)
+        self._write_arm(row, fresh, phase="armed")
+        return True, f"attempt {attempt} re-armed from boundary {old} to {facts['message']} (no attempt spent)"
 
     def _manual_door_launch(self, ev, attempt) -> dict:
         """``LAUNCH_MANUAL``'s default: the manual door launches attempt 1 itself, in its own call's process (the base's
@@ -1045,8 +1096,9 @@ class ForkLane:
 
     def _base_inventory(self, program, base, context) -> dict | None:
         """What the base is recorded to hold (contract §6.7): the startup inventory the ReturnContext carries for
-        this base, else the one this base's newest earlier fork action used, unchanged — a fork's reads never become
-        its base's inventory. None: unrecorded, so nothing is presumed resident."""
+        this base, else the newest of this base's U3 records — its startup record (``record_base_inventory``, from
+        ``oc.sh conductor_loads summary --record``) or the inventory an earlier fork action of it used, unchanged; a
+        fork's reads never become its base's inventory. None: unrecorded, so nothing is presumed resident."""
         if BASE_INVENTORY is not None:
             return BASE_INVENTORY(program, base)
         supplied = (context or {}).get("base_inventory")

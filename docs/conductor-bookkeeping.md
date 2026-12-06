@@ -117,6 +117,14 @@ A required DECISION retains its existing home, gate and content. A routine retur
 is normally the next assignment's socket, not a routine DECISION or a separate
 fork account.
 
+In a program that has adopted the return loop, a fork the fork lane starts writes
+one such page with `producer: {kind: fork, base_session: …}` and, inside
+`## Decided`, one fenced `conductor_fork_return` mapping (`schema_version: 1`,
+`action`, `attempt`, the ordered `returns`, `wake`, and a `question` only for a
+`manager` or `dan` wake). It ends its turn with `CONDUCTOR PAGE · [ap:PAGE]`; the
+engine validates the page and runs its operation through the same executor
+([conductor-forks.md](conductor-forks.md)).
+
 **HOME** is an ordinary AP titled `Conductor return · ‹operation id›`, beside
 the first socket in ordered `run.returned`. If that socket is inside the next
 blinded reader's own socket or dock, put HOME beside that container. Its header is:

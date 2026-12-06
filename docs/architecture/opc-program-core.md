@@ -171,7 +171,7 @@ sequenceDiagram
     M->>D: Commit AP kind with provenance
     Note over M,D: Birth replaces inference or backfill, never a birth or retype
     C->>W: Later append Result to the same socket note
-    Note over W,D: The socket kind does not change; landing uses a separate note read
+    Note over W,D: The socket kind does not change, landing uses a separate note read
 ```
 
 `config/record_kinds.toml` is the companion vocabulary: nineteen program record
