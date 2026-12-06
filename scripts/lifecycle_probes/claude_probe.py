@@ -32,7 +32,12 @@ Prepared measurements for [ap:E7O4O0] rev 1.1, section 8.2 (run on operator foll
 
 L1 adds a post-close native resume and final close, and writes verdict.json.
 L5 alone starts and warm-replaces a throwaway host, with a unique state directory
-and OC_CLAUDE_HOST_SOCKET used by every child command. It never invokes a service
+and OC_CLAUDE_HOST_SOCKET used by every child command, and without the caller's own
+Claude or Neon session environment (CLAUDE*, CC_CONTEXT_*, AGY_CONTEXT_*). Before the
+warm departure it waits up to --settle-budget seconds for the Claude settled span.
+To keep one host commit across all three starts, pass --companion as the materialized
+published snapshot (/var/lib/opencode-companion/runtime/opencode-companion/COMMIT),
+which runs itself rather than the checkout's moving origin/main. It never invokes a service
 restart command. Its signals are SIGTERM for warm departure and SIGKILL for the
 second trial's abrupt end during an admitted close, to its own host subprocess only;
 native sessions are closed through their runtime's ordinary close. Both modes
@@ -850,6 +855,19 @@ class Probe:
                 return health
         raise TimeoutError("The throwaway host did not publish its own health witness")
 
+    def await_settled_span(self, session: str) -> dict:
+        """Read the owned Claude record until the host's own settled span starts, or the settle budget ends."""
+        deadline = time.monotonic() + self.args.settle_budget
+        observations = []
+        while True:
+            record = self.owned_record(session)  # command() spaces host calls by the poll interval
+            observations.append({"at": utc(), "settled_since": record.get("settled_since"),
+                                 "background_level_known": record.get("background_level_known"),
+                                 "collection_refusal": record.get("collection_refusal")})
+            write_json(self.output / "settled_span_wait.json", observations)
+            if record.get("settled_since") is not None or time.monotonic() >= deadline:
+                return record
+
     def stop_isolated_host(self, *, abrupt=False) -> None:
         # Popen owns this child until wait reaps it; no PID search or service stop.
         if abrupt:
@@ -866,7 +884,7 @@ class Probe:
     #   id=claude-probe@Probe.assert_restart,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Prepare rev 1.1 L5 on an isolated host: retain one owned Claude and Neon generation across a real warm process replacement, then close and resume the same IDs for an abrupt host end during an admitted close; compare OS witnesses settlement and semantic input hashes before ordinary owned-session cleanup.,
+    #   comment=L5 on an isolated host: retain one owned Claude and Neon generation across a real warm process replacement, after waiting (bounded) for the old host's own Claude settled span to start so its survival is tested rather than vacuous, then close and resume the same IDs for an abrupt host end during an admitted close; compare OS witnesses settlement and semantic input hashes before ordinary owned-session cleanup.,
     # ]
     def assert_restart(self) -> None:
         """L5: the same two native processes survive an owned warm host replacement without input replay."""
@@ -874,6 +892,9 @@ class Probe:
         neon = self.launch_owned("antigravity", self.args.neon_socket)
         self.wait_owned_turn(claude)
         self.wait_owned_turn(neon)
+        # A never-tasked Claude seat has no settled span until the collector's seed readback (one collection
+        # cadence); departing before it would leave the span check with nothing to preserve.
+        self.await_settled_span(claude)
         # Capture settlement after both turns, immediately before host departure.
         before = {session: self.owned_record(session) for session in (claude, neon)}
         inputs = {session: self.semantic_inputs(record) for session, record in before.items()}
@@ -1016,16 +1037,23 @@ class Probe:
     #   id=claude-probe@Probe.run_assertions,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Run L1 or isolated L5 and write a JSON verdict with evidence checks owned IDs cleanup and source identity; an explicit L1 continuation restores the saved first-turn record original baseline and recorded incarnations without replay, and names the observer interruption and sampling gap beside the verdict.,
+    #   comment=Run L1 or isolated L5 and write a JSON verdict with evidence checks owned IDs cleanup and source identity; L5 removes the caller's Claude and Neon session context from the throwaway host's environment and records the names; an explicit L1 continuation restores the saved first-turn record original baseline and recorded incarnations without replay, and names the observer interruption and sampling gap beside the verdict.,
     # ]
     def run_assertions(self) -> dict:
         """One JSON verdict, including cleanup failures and any explicit observer continuation."""
         started, errors, cleanup = utc(), [], []
         baseline = None
         continuation_evidence = None
+        inherited_removed = []
         if self.args.assertion == "L5":
             self.isolated_root = self.output / f"isolated-state-{os.getpid()}"
             self.env["OC_CLAUDE_HOST_SOCKET"] = f"/tmp/opencode/re7euz-l5-{os.getpid()}.sock"
+            # A service-started host carries no caller session context. Started from a Claude tool shell it
+            # would pass names its strip list does not know to every seat, which refuses their collection.
+            inherited_removed = sorted(name for name in self.env
+                                       if name.startswith(("CLAUDE", "CC_CONTEXT_", "AGY_CONTEXT_")))
+            for name in inherited_removed:
+                self.env.pop(name)
         try:
             health = (self.start_isolated_host() if self.args.assertion == "L5"
                       else self.host("Initial assertion health", "health")["value"])
@@ -1110,6 +1138,7 @@ class Probe:
                    "checks": self.assertion_checks, "sessions": self.owned, "cleanup": cleanup, "errors": errors,
                    "continuation": continuation_evidence,
                    "isolation": {"socket": self.env.get("OC_CLAUDE_HOST_SOCKET"),
+                                 "inherited_env_names_removed": inherited_removed,
                                  "state_root": str(self.isolated_root) if self.args.assertion == "L5" else None,
                                  "host_pid": self.isolated_host.pid if self.isolated_host else None,
                                  "host_running": self.isolated_host.poll() is None if self.isolated_host else None},
@@ -1247,6 +1276,8 @@ def main() -> int:
     parser.add_argument("--idle-seconds", type=float, default=30)
     parser.add_argument("--command-budget", type=float, default=540)
     parser.add_argument("--turn-budget", type=float, default=540)
+    parser.add_argument("--settle-budget", type=float, default=240,
+                        help="L5: longest wait for the old host's Claude settled span (one 180 s collection cadence)")
     parser.add_argument("--post-close", type=float, nargs="+", default=(0, 30, 120, 600))
     args = parser.parse_args()
     if args.operation in ("run", "resume") and not all((args.program, args.socket, args.resume_socket)):
