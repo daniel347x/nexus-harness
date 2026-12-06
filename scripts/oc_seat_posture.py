@@ -383,10 +383,11 @@ def recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
 
 @dataclass(frozen=True)
 class Closure:
-    """What a program's allocator line closes now: each closed family → where it was read; `warning` says why the
-    recorded line could not be read (None when it was)."""
+    """One program overlay: each closed family → its source, the recorded role seat defaults, and why the recorded
+    line could not be read (`warning`, None when it was)."""
     where: dict = field(default_factory=dict)
     warning: str | None = None
+    seats: dict = field(default_factory=dict)
 
     @property
     def families(self) -> frozenset:
@@ -397,11 +398,11 @@ class Closure:
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The families closed to a program now, for a helper start and a worker start's posture lines and DeepSeek pool: the union of the allocator's last look (state.json's rule hard and closed_routes, admission.read's source, absent while the loop is retired) and the line in force as its Conductor records it (ConductorState allocator:, a quick program's quick_state.allocator: its closed: list, else its last_line's closed: field; set_aside never counts). The Workflowy read is bounded; unreadable is a warning, never a refusal.,
+#   comment=Read the program's allocator overlay once: closed families are the union of the allocator's last look and its recorded line in force; retain that line's role seat defaults for automatic support starts too. Typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded and an unreadable record is named in the warning.,
 # ]
 def closed_families(program: str | None, *, recorded=None) -> Closure:
-    """The union of the allocator's look (`look_closed`) and the program's recorded line in force (`recorded_blocks`, or
-    `recorded(program)`), as a Closure. A read that fails or times out closes nothing and is named in `warning`."""
+    """The allocator's look and recorded line in force as one Closure, including role seat defaults.
+    A read that fails or times out adds no recorded restrictions and is named in `warning`."""
     where: dict = {}
     for family in sorted(look_closed(program)):
         where.setdefault(family, []).append("the allocator's look")
@@ -412,10 +413,22 @@ def closed_families(program: str | None, *, recorded=None) -> Closure:
         warning = (f"{program}'s allocator line in force could not be read "
                    f"({' '.join(str(error).split())[:160] or type(error).__name__})")
         blocks = []
+    seats = {}
     for source, block in blocks:
         for family in sorted(line_closed(block)):
             where.setdefault(family, []).append(source)
-    return Closure(where, warning)
+        if isinstance(block, dict):
+            defaults = block.get("seats")
+            if not isinstance(defaults, dict):
+                line = str(block.get("last_line") or "").split(" · why: ", 1)[0]
+                found = re.search(r"·\s*seats:\s*([^·]*)", line)
+                defaults = {}
+                for entry in found[1].split(";") if found else ():
+                    match = re.fullmatch(r"\s*(.+?)\s+([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\s*", entry)
+                    if match:
+                        defaults.update((role.strip(), match[2]) for role in match[1].split(","))
+            seats.update((" ".join(str(role).lower().split()), value) for role, value in defaults.items())
+    return Closure(where, warning, seats)
 
 
 @dataclass(frozen=True)

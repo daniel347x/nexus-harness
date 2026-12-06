@@ -1390,7 +1390,7 @@ def _annual_guard_snapshot(rows, account, binding, now) -> dict:
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 admission on the actual captured route. Annual quota uses the shared monthly-first meter and exact native rejection; missing monthly detail is not a veto or paid allowance. Stored OAuth, weekly-only follow-up warnings, the seat cap and refusal journal retain their roles; Conductor forks (labels fork_source conductor) are left out of the cap, counted and refused alike, while the quota still applies to them. On a host that answers the questions the quota comes from quota_rows and the cap from the busy set (v1 live=True), never the default window; an older host keeps today's one read for both.,
+#   comment=D5 admission on the actual captured route. RESEARCH.explain support writers require subscription room from native or current same-login meter evidence and never use paid extra usage; Manager admission is unchanged. Annual quota retains its monthly-first meter and exact native rejection. Other stored OAuth and follow-up rules remain unchanged. The seat cap excludes Conductor forks; capable hosts supply quota_rows and the busy set, with the old one-read fallback.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
@@ -1399,7 +1399,8 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
                 labels: dict | None = None) -> dict:
     """Admit on weekly room OR usable subscription extra usage ([ap:6932VR]). Follow-up weekly
     quota only warns; known disabled/exhausted paid entitlement stops overage, never the mere use
-    of overage. The unchanged global cap still applies. Callers without a launch ticket,
+    of overage. RESEARCH.explain workers are subscription-only, including new follow-up inputs; a Manager is not
+    subject to that support rule. The unchanged global cap still applies. Callers without a launch ticket,
     such as quick preflight, observe a separate default admission and release it without starting work.
     ``records`` (a caller's own rows) answers both the quota and the cap with no host call. Otherwise a host that
     answers the questions gives the quota through quota_rows and the cap's population through busy_sessions; an
@@ -1420,8 +1421,14 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
         host, account=selected_account() if account is None else account, credential_binding=credential_binding,
         wait=None)
     annual = _is_annual(credential_binding)
+    support = role != "manager" and (labels or {}).get("row") == "RESEARCH.explain"
+    # The stored lane already reads this exact login's OAuth meter for extra-usage entitlement. Support must also
+    # see its current subscription windows, including when no native frame has arrived on that login yet.
+    meter_now = time.time() if now is None else now
+    meter = (_quota_usage(selected_account() if account is None else account, meter_now)
+             if support and not annual else None)
     snap = (_annual_guard_snapshot(rows, account or {}, credential_binding, now) if annual else
-            quota_snapshot(rows, now, account=account, include_extra_usage=True))
+            quota_snapshot(rows, now, account=account, include_extra_usage=True, usage_reading=meter))
     out(quota_line(snap))
     seven = settings["claude_quota_seven_day"]
     fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"
@@ -1435,14 +1442,32 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     util = (snap.get("windows") or {}).get("seven_day", {}).get("utilization")
     if isinstance(util, (int, float)) and util >= seven:
         problems.append(f"Max quota high: seven-day utilization {util:.0%} ≥ {seven:.0%}")
-    if snap.get("extra_usage_covers_limit"):
+    if support:
+        if meter and _frame_belongs_to(meter.get("account") or {}, snap.get("account") or {}):
+            from oc_usage import _current_claude_windows
+            current = _current_claude_windows(meter, meter_now)
+            if current.get("ok") and not current.get("stale"):
+                for window in current.get("windows") or []:
+                    kind, percent = window.get("kind"), window.get("percent")
+                    if (kind in ("weekly_all", "seven_day", "five_hour")
+                            and window.get("scope") in (None, "account") and window.get("model") is None
+                            and type(percent) in (int, float)
+                            and percent >= (100 if kind == "five_hour" else seven * 100)):
+                        problems.append(f"report support has no {kind} subscription room on the selected login "
+                                        f"({percent:g}% from its current usage meter)")
+        if snap.get("using_overage"):
+            problems.append("report support cannot use paid extra usage; that allowance is for Managers")
+        five = (snap.get("windows") or {}).get("five_hour", {}).get("utilization")
+        if isinstance(five, (int, float)) and five >= 1:
+            problems.append("report support has no five-hour subscription room")
+    if snap.get("extra_usage_covers_limit") and not support:
         problems = []
     elif (snap.get("using_overage") or problems) and snap.get("extra_usage_state") in ("disabled", "exhausted"):
         journal_guard_refusal("quota", f"Max quota guard: extra usage unavailable ({snap.get('extra_usage_reason')})",
                               role=role, account=account, follow_up=follow_up)
         raise SeatError("❌ Max quota guard: extra usage unavailable (" + str(snap.get("extra_usage_reason"))
                         + f"); no {'follow-up' if follow_up else 'new Claude seat'}. " + fallback, EXIT_QUOTA)
-    if problems and follow_up:
+    if problems and follow_up and not support:
         out(f"⚠️  {'; '.join(problems)}: a follow-up to a running seat is never refused for quota "
             "(a capacity error is continued automatically after the reset)")
     elif problems:

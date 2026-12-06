@@ -365,6 +365,39 @@ def test_start_guards_launches_announces_waits_ready_sends_and_confirms(tmp_path
     assert lines[1].startswith("🚀 CLAUDE WORKER cc-") and "quick-opus55-high (claude-opus-5-5 · high)" in lines[1]
 
 
+def test_report_writer_row_reaches_the_captured_account_quota_guard_before_launch(tmp_path, monkeypatch):
+    seen = []
+
+    def guard(host, **kw):
+        seen.append(kw)
+        raise SeatError("Report support has no subscription room.", oc_backend.EXIT_QUOTA)
+
+    monkeypatch.setattr(oc_claude, "quota_guard", guard)
+    host = FakeHost(tmp_path)
+    with pytest.raises(SeatError, match="no subscription room"):
+        start(host, tmp_path, out=lambda _: None, labels={"row": "RESEARCH.explain", "kind": "seat"})
+    assert seen[0]["labels"]["row"] == "RESEARCH.explain"
+    assert "launch" not in host.methods() and "send" not in host.methods()
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_report_follow_up_keeps_subscription_only_admission_on_live_or_resumed_accounts(tmp_path, monkeypatch, gone):
+    seen = []
+
+    def guard(host, **kw):
+        seen.append(kw)
+        raise SeatError("Report support has no subscription room.", oc_backend.EXIT_QUOTA)
+
+    monkeypatch.setattr(oc_claude, "quota_guard", guard)
+    host = FakeHost(tmp_path, live(last_input_uuid="m", labels={"row": "RESEARCH.explain"},
+                                  **({"owner": "gone", "state": "exited"} if gone else {})))
+    with pytest.raises(SeatError, match="no subscription room"):
+        oc_claude.follow_up(eid_of(), "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep,
+                           poll=0, clock=Clock())
+    assert seen[0]["labels"]["row"] == "RESEARCH.explain" and seen[0]["follow_up"]
+    assert "resume" not in host.methods() and "send" not in host.methods() and "close_input" not in host.methods()
+
+
 def test_start_runs_the_precheck_inside_the_start_lock_before_the_quota_guard(tmp_path, monkeypatch):
     """UnitSpec P4: the caller's admission check is counted where a burst cannot overrun it; a refusal launches
     nothing."""
