@@ -1343,7 +1343,7 @@ class _Projector:
     #   id=opc@projector._Projector.seed,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Seed one conversation that has no set in the rows file: copy its legacy set whole (all six tables, same epoch and built_through) in primary-key order within the pass budget, row_sets last so the set appears at once; no legacy set means an empty set (append_rows creates it). Answers True when the set is whole.,
+    #   comment=Seed one conversation that has no set in the rows file: copy its frozen legacy set whole from host.sqlite3 (all six tables, same epoch and built_through) in primary-key order within the pass budget, row_sets last so the set appears at once, without deleting the legacy copy (retained for fallback answer/ready, rebuild seeding and return to inline via Store.migrate_rows); no legacy set starts empty. Answers True when whole.,
     # ]
     def seed(self, sid, deadline, now=time.monotonic):
         if self.only is not None:

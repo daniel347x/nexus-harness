@@ -352,9 +352,9 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.incident,
-    #   slice_labels=opc-basic,opc-claude-restart,
+    #   slice_labels=opc-basic,opc-claude-restart,opc-rows,
     #   kind=ast,
-    #   comment=The single incident feed and stable-key dedupe; attention updates a real session only. An unreadable UUID uses record=None plus sid, keeps generation unknown, alerts Dan, and can never save a stand-in over damaged bytes.,
+    #   comment=Single incident producer with stable-key dedupe: dual-writes the full incident body (including permission request_raw) into both events.detail via Store.event and keyed incidents.body; attention updates a real session only, and an unreadable UUID uses record=None plus sid with unknown generation and never saves a stand-in over damaged bytes.,
     # ]
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None, *, sid=None):
