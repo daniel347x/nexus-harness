@@ -20,12 +20,27 @@ No credential API, restart, signal, store write, or production change is used.
 Raw measurements belong outside Git. Shared process changes are not attributed
 to the probe: only an exact OPENCODE_SESSION_ID environment value identifies a
 tool process as belonging to the measured session.
+
+L2 of [ap:E7O4O0] rev 1, section 8.2:
+  python3 scripts/lifecycle_probes/opencode_probe.py run --assert \
+    --repo /absolute/path/to/opencode-companion --out /absolute/scratch/L2 \
+    --program '[ap:PROGRAM]' --first-socket '[ap:FIRST]' \
+    --second-socket '[ap:SECOND]' --archive-socket '[ap:ARCHIVE]'
+
+The first two sockets finish short turns without writing reports. The archive
+socket runs a foreground sleep of 120 seconds before finishing, leaving time to
+observe an archived execution. Assertion mode starts two ordinary GPT seats,
+creates one native background shell on the first, and writes verdict.json.
+It deletes every allocated session in finally, including on a failed run, and
+checks GET 404 and zero native rows. It records retained usage, proxy summaries,
+receipts and shell files separately; these are not a conversation archive.
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -240,6 +255,7 @@ class Probe:
         self.request = oc_request
         self.shells = oc_running_shells
         self.sid = None
+        self.owned_ids = []
         self.tracked = {}
         self.parents = {}
         self.shell_ids = set()
@@ -276,8 +292,14 @@ class Probe:
     def command(self, *args, timeout=90):
         start = time.monotonic()
         command = ["bash", str(self.args.repo / "scripts/oc.sh"), *args]
+        env = None
+        if getattr(self.args, "assert_mode", False):
+            # The launcher's existing pre-create receipt pins an ID even if its
+            # HTTP reply is lost. Keep this run's receipts in its own evidence.
+            env = {**os.environ, "OC_FIRST_INPUT_DIR": str(self.out / "first-inputs")}
         try:
-            result = subprocess.run(command, cwd=self.args.repo, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(command, cwd=self.args.repo, env=env,
+                                    capture_output=True, text=True, timeout=timeout)
             value = {"argv": command, "exit": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
         except subprocess.TimeoutExpired as error:
             def text(value):
@@ -287,6 +309,17 @@ class Probe:
         value["duration_s"] = round(time.monotonic() - start, 3)
         self.record("command", value)
         return value
+
+    def owned_inputs(self):
+        """Recover only IDs recorded by this run's launcher before native create."""
+        if getattr(self.args, "assert_mode", False):
+            for path in sorted((self.out / "first-inputs").glob("*.json")):
+                row = json.loads(path.read_text(encoding="utf-8"))
+                if row.get("backend") == "opencode" and row.get("socket") == self.args.first_socket:
+                    sid = row["session"]
+                    if sid not in self.owned_ids:
+                        self.owned_ids.append(sid)
+                    self.external_paths.add(path)
 
     def proxy(self):
         query = "?session=" + urllib.parse.quote(self.sid) if self.sid else ""
@@ -373,6 +406,10 @@ class Probe:
             except ValueError:
                 pass
         receipt = receipts[-1] if receipts else {}
+        # Allocation receipts can precede a failed ignition or observer timeout.
+        # Assertion mode must also close those exact owned sessions.
+        self.owned_ids = list(dict.fromkeys(
+            [*self.owned_ids, *(r["session"] for r in receipts if r.get("session"))]))
         self.sid = receipt.get("session")
         save(self.out / "launch.json", {"command": result, "receipt": receipt})
         if not self.sid or receipt.get("outcome") != "ok":
@@ -434,6 +471,202 @@ def run_probe(probe):
     return 0 if code in (200, 204) else 1
 
 
+def retained_artifacts(probes):
+    """List target diagnostic remnants without copying unrelated log contents."""
+    sessions = {sid for probe in probes for sid in probe.owned_ids}
+    state = Path.home() / ".local/state"
+    paths = [state / "opencode-companion/openai-usage.jsonl",
+             *sorted((state / "opencode-payload-proxy").glob("requests.jsonl*"))]
+    logs = []
+    for path in paths:
+        row = {**file_size(path), "attribution": "exact session ID bytes in a retained log line",
+               "sessions": {sid: {"rows": 0, "bytes": 0} for sid in sorted(sessions)}}
+        if path.exists():
+            with path.open("rb") as stream:
+                for line in stream:
+                    for sid in sessions:
+                        if sid.encode() in line:
+                            row["sessions"][sid]["rows"] += 1
+                            row["sessions"][sid]["bytes"] += len(line)
+        logs.append(row)
+    paths = {path for probe in probes for path in probe.external_paths}
+    paths.update(state / "opencode-companion/first-inputs" / f"{sid}.json" for sid in sessions)
+    return {"logs": logs, "files": [file_size(path) for path in sorted(paths)]}
+
+
+# @beacon[
+#   id=opc-lifecycle-probes@assert_opencode_truth,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Measure L2 on two owned GPT sessions: distinguish two typed idle turns, background-shell waiting and archived active versus adapter gone; always DELETE allocated sessions, verify 404 and zero rows, and write one verdict with retained diagnostic artifacts.,
+# ]
+def run_assertions(probe):
+    """Execute the L2 frontier, asserting today's archive mismatch rather than fixing it."""
+    from copy import copy
+
+    verdict = {"measurement": "L2", "contract": "[ap:E7O4O0] rev 1, section 8.2",
+               "started_at": utc(), "status": "failed", "checks": [], "sessions": [],
+               "cleanup": [], "retained_artifacts": None, "error": None,
+               "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    probes = [probe]
+    closed = set()
+
+    def check(name, passed, evidence):
+        verdict["checks"].append({"name": name, "passed": bool(passed), "evidence": evidence})
+        if not passed:
+            raise AssertionError(name)
+
+    def belief(sample):
+        result = sample["belief"]
+        if result["exit"] != 0:
+            raise RuntimeError("The canonical seat state command failed: " + str(result))
+        # The command's --json mode emits a single typed seat-state/1 object.
+        return json.loads(result["stdout"])
+
+    def idle(target, label, previous=None):
+        deadline = time.monotonic() + target.args.turn_timeout
+        while True:
+            native = target.native()
+            messages = target.messages(target.sid)
+            last = messages[-1] if messages else {}
+            if (native["session_http"] == 200 and native["active"] is None and not native["inbox"]
+                    and last.get("type") == "idle" and last.get("id") != previous):
+                save(target.out / f"{label}.messages.json", messages)
+                target.record("typed idle", {"label": label, "session": target.sid, "idle": last})
+                check(label, last.get("outcome") == "succeeded", last)
+                return last
+            if time.monotonic() >= deadline:
+                raise TimeoutError("No fresh typed idle message for " + label)
+            time.sleep(target.args.poll)
+
+    def close(target):
+        try:
+            target.owned_inputs()
+        except Exception as error:
+            verdict["error"] = {"type": type(error).__name__, "detail": str(error),
+                                "operation": "Read this run's pre-create receipts"}
+        for sid in target.owned_ids:
+            if sid in closed:
+                continue
+            row = {"session": sid}
+            verdict["cleanup"].append(row)
+            try:
+                http, _ = target.request("GET", f"/api/session/{sid}", timeout=15)
+                if http != 404:
+                    row["delete_http"], row["delete_reply"] = target.delete(sid)
+                row["session_http"], _ = target.request("GET", f"/api/session/{sid}", timeout=15)
+                row["target_rows"] = store_sample(
+                    target.args.data_root / "opencode.db", sid)["target_rows"]
+                row["gone"] = (row["session_http"] == 404 and
+                               all(item["rows"] == 0 for item in row["target_rows"].values()))
+                target.record("assertion cleanup", row)
+                if row["gone"]:
+                    closed.add(sid)
+            except Exception as error:
+                row["gone"] = False
+                row["error"] = {"type": type(error).__name__, "detail": str(error)}
+
+    try:
+        if probe.args.not_before is not None:
+            time.sleep(max(0, probe.args.not_before - time.time()))
+        service = probe.get("/api/info", timeout=15)
+        probe.service_pid = service["pid"]
+        verdict["service_before"] = service
+        probe.record("assertion service", service)
+        probe.launch()
+        first = idle(probe, "first turn")
+        sample = probe.observe("first typed idle")
+        check("First turn is done without deleting its session",
+              belief(sample)["phase"] == "done" and sample["native_after"]["session_http"] == 200,
+              {"idle": first, "belief": belief(sample)})
+
+        directory = sample["native_after"]["session"]["location"]["directory"]
+        query = "?" + urllib.parse.urlencode({"location[directory]": directory})
+        # This is the native shell registry used by OpenCode's background tool.
+        # It owns only a finite sleep and carries this probe session's exact ID.
+        code, shell = probe.request("POST", "/api/shell" + query,
+                                    {"command": "sleep 120", "cwd": directory,
+                                     "metadata": {"sessionID": probe.sid}}, timeout=20)
+        probe.record("background shell created", {"http": code, "shell": shell})
+        check("Native background shell was created", code == 200 and shell.get("status") == "running", shell)
+        probe.shell_ids.add(shell["id"])
+        probe.external_paths.add(Path(shell["file"]))
+        sample = probe.observe("idle with owned background shell")
+        check("Owned background shell keeps the idle seat waiting",
+              belief(sample)["phase"] == "waiting" and
+              all(sample[key]["active"] is None and any(
+                  item["id"] == shell["id"] for item in sample[key]["own_running_shells"])
+                  for key in ("native_before", "native_after")),
+              {"belief": belief(sample), "native_before": sample["native_before"],
+               "native_after": sample["native_after"]})
+        code, answer = probe.request("DELETE", f"/api/shell/{shell['id']}" + query, timeout=20)
+        probe.record("background shell closed", {"http": code, "answer": answer, "shell": shell["id"]})
+        check("Owned background shell was closed", code == 204, {"http": code})
+
+        resumed = probe.command("seat", "resume", probe.sid, "--socket", probe.args.second_socket,
+                                "--no-wait", "--json", timeout=180)
+        save(probe.out / "resume.json", resumed)
+        check("Second input was accepted", resumed["exit"] == 0, resumed)
+        second = idle(probe, "second turn", previous=first["id"])
+        sample = probe.observe("second typed idle")
+        check("Two different native idle messages closed two turns",
+              first["id"] != second["id"] and belief(sample)["phase"] == "done",
+              {"first_idle": first, "second_idle": second, "belief": belief(sample)})
+        # Release the first socket before the second owned launch.
+        close(probe)
+        check("Two-turn session is gone after DELETE", probe.sid in closed, verdict["cleanup"])
+
+        args = copy(probe.args)
+        args.out = probe.out / "archive"
+        args.first_socket = args.archive_socket
+        archived = Probe(args)
+        archived.service_pid = probe.service_pid
+        probes.append(archived)
+        archived.launch()
+        active = archived.get("/api/session/active", timeout=15)
+        check("Archive target has a native execution", archived.sid in active,
+              {"session": archived.sid, "active": active.get(archived.sid)})
+        code, answer = archived.request("PATCH", f"/api/session/{archived.sid}",
+                                        {"archived": True}, timeout=20)
+        archived.record("archive while active", {"session": archived.sid, "http": code, "answer": answer})
+        check("Native archive was accepted", code == 200, {"http": code})
+        sample = archived.observe("archived while running")
+        check("Archive is native active but the current adapter says gone",
+              belief(sample)["phase"] == "gone" and
+              all(sample[key]["session_http"] == 200 and
+                  sample[key]["session"]["time"].get("archived") and
+                  sample[key]["active"] is not None for key in ("native_before", "native_after")),
+              {"belief": belief(sample), "native_before": sample["native_before"],
+               "native_after": sample["native_after"],
+               "change_in_study": "Section 2.2 and section 2.3, text path 10"})
+        save(archived.out / "before delete.messages.json", archived.messages(archived.sid))
+        close(archived)
+        check("Archived running session is gone after DELETE", archived.sid in closed, verdict["cleanup"])
+        verdict["service_after"] = probe.get("/api/info", timeout=15)
+        check("Native active observations share the same service process",
+              service["pid"] == verdict["service_after"]["pid"],
+              {"before": service, "after": verdict["service_after"]})
+    except BaseException as error:
+        verdict["error"] = {"type": type(error).__name__, "detail": str(error)}
+    finally:
+        # Discarded runs owe the same cleanup proof as successful measurements.
+        for target in probes:
+            close(target)
+        verdict["sessions"] = [sid for target in probes for sid in target.owned_ids]
+        try:
+            verdict["retained_artifacts"] = retained_artifacts(probes)
+            verdict["retained_proxy_status"] = {
+                target.sid: target.proxy() for target in probes if target.sid}
+        except Exception as error:
+            verdict["artifact_error"] = {"type": type(error).__name__, "detail": str(error)}
+        verdict["finished_at"] = utc()
+        verdict["elapsed_s"] = round(time.monotonic() - probe.started, 3)
+        verdict["status"] = ("passed" if verdict["error"] is None and "artifact_error" not in verdict and
+                             len(verdict["sessions"]) == 2 and set(verdict["sessions"]) <= closed else "failed")
+        save(probe.out / "verdict.json", verdict)
+    return 0 if verdict["status"] == "passed" else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("run", "census"))
@@ -446,6 +679,9 @@ def main():
     parser.add_argument("--program")
     parser.add_argument("--first-socket")
     parser.add_argument("--second-socket")
+    parser.add_argument("--archive-socket", help="L2 socket: a foreground sleep of 120 seconds, then finish")
+    parser.add_argument("--assert", dest="assert_mode", action="store_true",
+                        help="Run L2 on two owned sessions and write verdict.json, including cleanup on failure")
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
     parser.add_argument("--turn-timeout", type=int, default=300)
@@ -459,8 +695,12 @@ def main():
         return 0
     if not all((args.program, args.first_socket, args.second_socket)):
         parser.error("run needs a program and both probe sockets")
+    if args.assert_mode and not args.archive_socket:
+        parser.error("run --assert also needs its archive probe socket")
     probe = Probe(args)
     try:
+        if args.assert_mode:
+            return run_assertions(probe)
         return run_probe(probe)
     except Exception as error:
         probe.record("measurement stopped", {"session": probe.sid, "error": type(error).__name__,
