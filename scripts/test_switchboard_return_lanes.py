@@ -1260,3 +1260,100 @@ def test_one_item_per_clock_rule_across_fanout_and_rearm(lanes_board):
         then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0 + 320)
     items = clock_items(store)
     assert len(items) == 1 and items[key]["state"] == "fired"
+
+
+# ---------------------------------------------------------------- them: every U2 queue line carries its source key (C4)
+
+def _not_live_view(handle, *, shape=False, fresh=False):
+    """Meta's answer for a program whose newest bound Conductor is proved not live: nobody is home (not UNKNOWN)."""
+    return NS(handle=handle, conductor=None, lifecycle={},
+              tenures=({"number": 2, "session": COND, "state": None, "live": False},),
+              coverage={"claude": coverage_entry("ok")}, records={"quick": None, "card": None, "why": []})
+
+
+def test_every_u2_queue_line_carries_its_deterministic_source_key(lanes_board, child_on_lanes_board, monkeypatch):
+    """Contract §5.2, §6.8 (C4): every U2 line enters sb_digest through ``digest.add`` with a deterministic source
+    key — a completed rule, a COMMITMENT outcome and a relay recovery pointer alike. A replay of the same source
+    adopts the first line (its id, never a second paid line), and the enqueue receipt keeps the returned id."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    # a completed rule (lane 1 `none`): keyed by its route child and rule; a replayed route child adopts the line
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda session: done_turn())
+    sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [matching_rule()]}), by=COND, now=T0)
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    action_row = return_actions._row(store, spawns[0]["id"], by_id=True)
+    route_child(store, action_row, turn=done_turn())
+    line, = digest.queued(store, P)
+    assert line["source_key"] == f"u2:route:{action_row['id']}:rule:record it"
+    receipt = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (action_row["id"],))[0]["receipt"])
+    assert receipt["digest_id"] == line["id"]                 # the enqueue receipt keeps the returned id
+    route_child(store, action_row, turn=done_turn())          # a lost reply replayed: the same line, never a second
+    assert [r["id"] for r in digest.queued(store, P)] == [line["id"]]
+
+    # a COMMITMENT outcome: the started line keyed by its commitment; a held line by commitment, state and cause
+    S5, S6 = "[ap:WORK05]", "[ap:WORK06]"
+
+    def commitment(socket):
+        return commitments.make(store, program=P, socket=socket, watch=None, agent="quick-opus55-max",
+                                command=["quick", "--agent", "quick-opus55-max", "--socket", socket, "--program", P,
+                                         "--no-wait"], made_by=COND, rule="return_start",
+                                body={"after": "ses_x", "author_socket": None}, now=T0)
+    c = commitment(S5)
+    said = sb.returns._handoff_return(c, {"state": "done", "evidence": {}}, T0 + 70)
+    started, = [d for d in digest.queued(store, P) if S5 in d["text"]]
+    assert started["source_key"] == f"u2:commitment:{c['id']}:started"
+    assert f"digest {started['id']}" in " ".join(said)        # the pass's receipt names the line's id
+    c2 = commitment(S6)
+    for at in (T0 + 80, T0 + 81):                             # the same source told twice: one line
+        sb.returns._not_started(commitments.get(store, c2["id"]), "held", "report_says_clear: no clear line",
+                                "the held line of C2", {"id": 77}, at)
+    held = [d for d in digest.queued(store, P) if d["text"] == "the held line of C2"]
+    assert len(held) == 1 and held[0]["source_key"] == f"u2:commitment:{c2['id']}:held:77"
+
+    # a relay recovery pointer: keyed by its watch and stop generation; the told-once mark keeps its id, and a lost
+    # mark (a crash between the line and the mark) replays into the same line
+    SERIES = "[ap:SERIES09]"
+    sb.world["series_state"] = lambda series: {"outcome": None, "ended": None, "stop_generation": "g-1"}
+    sb.world["series_owner_alive"] = lambda state: False
+    sb.returns.arm(arm_request(operation="op-relay", input_sha256="9" * 64,
+                               targets=[{"job": "main", "label": "job:main", "kind": "relay", "series": SERIES,
+                                         "max_s": 6900}]), by=COND, now=T0 + 90)
+    sb.step(T0 + 95)
+    w, = [w for w in watches.live(store) if w.get("target") == SERIES]
+    pointer, = [d for d in digest.queued(store, P) if "not started again" in d["text"]]
+    assert pointer["source_key"] == f"u2:relay-recovery:{w['id']}:g-1"
+    assert w["mark"]["relay_recovery_digest"] == pointer["id"]
+    watches.update(store, w["id"], mark={})
+    sb.step(T0 + 100)
+    assert [d["id"] for d in digest.queued(store, P) if "not started again" in d["text"]] == [pointer["id"]]
+
+
+def test_a_lane2_notice_held_for_nobody_is_one_keyed_line(lanes_board):
+    """Contract §6.7, §6.8 (C4): a lane-2 notice with nobody to receive it (the newest Conductor proved not live) is
+    held as exactly one keyed line for the successor — a scheduled item that cannot run (Leg 10's notice) and a U2
+    start whose check failed alike — never the delivery's held line plus the caller's own second copy; the item's
+    receipt keeps the line's id, and nothing is sent."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    sb.returns.arm(arm_request(), by=COND, now=T0)            # the watch the schedule lives on
+    meta.program = _not_live_view
+    sb.returns.schedule(P, "at-nobody", {"at": T0 + 100, "at_text": "2026-12-05T08:00:00Z",
+                                         "action": {"kind": "start", "socket": S}, "operation": "op-1",
+                                         "rule_id": "nobody", "commitment": 424242, "target": S}, now=T0)
+    sb.returns.clock(None, P, 9001, T0 + 110, sb.world)
+    held = [d for d in digest.queued(store, P) if "at-nobody" in d["text"]]
+    assert len(held) == 1 and held[0]["held"] == 1 and str(held[0]["source_key"]).startswith("u2:")
+    item = clock_items(store)["at-nobody"]
+    assert item["state"] == "failed" and item["digest_id"] == held[0]["id"]
+    sb.returns.clock(None, P, 9002, T0 + 120, sb.world)       # later passes add nothing
+    assert len([d for d in digest.queued(store, P) if "at-nobody" in d["text"]]) == 1
+
+    S9 = "[ap:WORK09]"                                        # its socket holds no prompt: prepared_target_ready fails
+    c = commitments.make(store, program=P, socket=S9, watch=None, agent="quick-opus55-max",
+                         command=["quick", "--agent", "quick-opus55-max", "--socket", S9, "--program", P,
+                                  "--no-wait"], made_by=COND, rule="return_start",
+                         body={"after": "ses_x", "author_socket": None}, now=T0)
+    sb.returns.fire_start(c, {"id": 501, "kind": "seat.ended"}, {"id": 501}, T0 + 130, sb.world)
+    failed = [d for d in digest.queued(store, P) if S9 in d["text"]]
+    assert len(failed) == 1 and failed[0]["held"] == 1
+    assert failed[0]["source_key"] == f"u2:commitment:{c['id']}:failed:501"
+    assert adapter.sent == []
