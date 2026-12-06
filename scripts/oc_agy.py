@@ -340,6 +340,12 @@ def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.
         sleep(poll)
 
 
+# @beacon[
+#   id=oc-agy@_turn_end,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Antigravity adapter for seat_turn.turn_end: reads live Runtime.state unless a record is supplied, maps missing record to gone, and projects record phase verbatim without _live_work (so mid-turn compaction attention still masks running or waiting).,
+# ]
 def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
     """Project the host phase verbatim; never infer lifecycle from a socket or silence."""
     try:
@@ -537,6 +543,12 @@ def _result_not_required(record: dict) -> bool:
     return value is False or (isinstance(value, str) and value.strip().lower() == "false")
 
 
+# @beacon[
+#   id=oc-agy@_live_work,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Private wait-only workaround checking owner==owned with no terminal error and live own_turn, active_response, wake_pending, fully_idle==False, or tasks.items. Keeps oc_agy.wait and wait_turn alive when antigravity.phase masks live work as attention, but is invisible to seat_turn, oc_agy.info, and Meta.,
+# ]
 def _live_work(record: dict | None) -> bool:
     """True while an owned native session is still running a turn or background work with no terminal error."""
     if not isinstance(record, dict):
@@ -630,9 +642,9 @@ def read_result_attribution(note: str, heading_line: int) -> dict[str, str] | No
 
 # @beacon[
 #   id=oc-agy@collection,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Qualify native done with required delivery and a landed socket Result whose leading header attributes this execution_id and message_uuid via read_result_attribution against the target input's per-input receipt boundary (or launch label for one-shot); explicitly refuse sessions carrying result_required=false rather than reporting boundary unavailable.,
+#   comment=One-shot Antigravity socket collection gate shared by oc_agy.wait and Switchboard _native: qualifies native done with complete required delivery plus a landed Result/PARTIAL attributed to this execution_id and input_uuid via read_result_attribution; refuses result_required=false with EXIT_ERROR.,
 # ]
 def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple[int, str]:
     """Native done additionally needs this input's attributed Result; result_required=false sessions are refused explicitly."""
@@ -690,9 +702,9 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 
 # @beacon[
 #   id=oc-agy@wait,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Observe the host phase and attributed Result collection with unchanged outcomes; keep waiting while an owned turn or background work is still live even if attention was recorded mid-turn, emitting one bounded final settlement and retained detail pointers. Attention never certifies owner release and viewer expiry never stops native work.,
+#   comment=Antigravity blocking wait loop polling Runtime.state via _turn_end: overrides phase==attention with private _live_work so active turns/background waits keep running, runs collection on done, and prints bounded wait_summary (sibling wait_turn handles socketless forks via turn_reply).,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
@@ -838,6 +850,12 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
         sleep(max(0, min(poll, max_s - (clock() - start))))
 
 
+# @beacon[
+#   id=oc-agy@info,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Antigravity seat info handler: prints raw record phase plus raw JSON blobs for work (own_turn, tasks, wake_pending, fully_idle), delivery, hook_coverage, and context with no unified lifecycle verdict and no _live_work check.,
+# ]
 def info(execution_id: str, *, host=None, out=print, tail=1500) -> dict:
     host = host or connect(wait=False)
     eid = resolve_id(execution_id, host)

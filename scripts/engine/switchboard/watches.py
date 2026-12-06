@@ -572,9 +572,9 @@ class Watches:
 
     # @beacon[
     #   id=engine-sb@_facts,
-    #   slice_labels=opc-engine,
+    #   slice_labels=opc-engine,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records (U04 waits, stop, Seal; quick_state, the card) and its Result socket's marks (an agy- Conductor keeps its stored native facts for live-writer and pipe-closure rings without one-shot socket collection); a seat's own socket's marks. An agy- seat (Neon Piece 1) is checked as its own collection checks it (_native): its landing counts only on a done turn with required delivery complete and a newest Result or PARTIAL attributed to this execution and first input; else attention, and unreadable coverage or socket is doubt. What Meta cannot give is named in why (doubt rings).,
+    #   comment=Switchboard turn-end fact gatherer reading Meta program/socket views; for Antigravity seats, delegates to _native which re-runs oc_agy.collection over stored Meta facts so landings count only on done turns with complete delivery and attributed Result/PARTIAL.,
     # ]
     def _facts(self, w: dict, pending: dict | None = None) -> dict:
         """The facts a turn end is decided on (§15.3), from Meta's views (§19, R7): a Conductor watch's program records

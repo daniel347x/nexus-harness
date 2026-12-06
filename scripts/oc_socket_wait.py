@@ -298,9 +298,9 @@ def _first_prompt(sid: str) -> str:
 
 # @beacon[
 #   id=oc-socket-wait@watch,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Watch one socket on a single absolute observer budget inherited through read/reconnect and session handover; recovery expiry is UNKNOWN/rearm never done; unchanged two-read Result/PARTIAL and liveness rules.,
+#   comment=Case 3 socket doorbell for ID-less Claude manager-quick subagents: polls socket note every 90s under one observer budget, deciding done only when read_landing finds Result/PARTIAL unchanged across two reads and needs-attention via weak subagent_holders liveness.,
 # ]
 def watch(socket: str, max_s: float, *, read: Callable[[], str], holders: Callable[[], list[tuple[str, str]]],
           created: float | None = None, quota: Callable[[], str | None] | None = None,

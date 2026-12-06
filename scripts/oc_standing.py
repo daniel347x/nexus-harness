@@ -55,6 +55,12 @@ def one_line(value, limit=240) -> str:
     return " ".join(str(value).split())[:limit] or type(value).__name__
 
 
+# @beacon[
+#   id=oc-standing@read_session,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Standing-seat liveness reader checking Claude host state for cc- ids and falling through to OpenCode GET /api/session/{id} for everything else; has no Antigravity branch, so passing a live agy- id hits OpenCode 404 and falsely returns alive=False (gone).,
+# ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
     """One backend read for liveness and the seat actually in use, including pre-ladder registrations."""
     if session.startswith("cc-"):

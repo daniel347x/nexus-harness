@@ -120,9 +120,9 @@ def program_of(record):
 
 # @beacon[
 #   id=opc@rules.is_busy,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Whether one host record is live work: launching, accepted input, a native turn, background tasks or retry, a scheduled recovery (it will wake the seat) or unknown ownership; the socket guard and the seat cap both use it (oc_backend.seat_busy re-exports it).,
+#   comment=Claude host live-work predicate (re-exported as oc_backend.seat_busy): True on unknown ownership, launching/initializing, pending inputs or recovery, active native turn, background tasks/unsettled, native_retry_active, queued turns, or native_wake_pending. Drives card_of busy and _read_turn receipt checks.,
 # ]
 def is_busy(record):
     """True while a host record may still do work. Unknown ownership counts as busy; so does a pending recovery,

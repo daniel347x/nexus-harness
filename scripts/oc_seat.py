@@ -5610,6 +5610,12 @@ def shell_reason(shells: list[dict]) -> str:
     return f"idle, waiting on its own background shell{'s' if len(shells) > 1 else ''} {named}{more}"
 
 
+# @beacon[
+#   id=oc-seat@wait_phase,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=OpenCode lifecycle probe over /api/session/active, inbox, messages, own_shells and Switchboard owned_watches. Known gaps: an unreadable shell registry falls through to done instead of unknown, 0-message never-ignited sessions read running, and async child sessions are unchecked.,
+# ]
 def wait_phase(sid: str) -> tuple[str, list[dict], str]:
     """One lap of `wait` on an OpenCode session → (phase, messages, reason): `done` (oc_pack.run_ended: not running,
     inbox empty, the newest message the server's idle marker, and no background shell of its own still running) ·
@@ -5652,9 +5658,9 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 
 # @beacon[
 #   id=oc-seat@_turn_end,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=seat_turn.turn_end for an OpenCode session (and do_wait's and the fork base's each lap): one wait_phase read → TurnEnd; idle at its marker with a background shell of its own running, or owning stage-2 Switchboard watches (spec VXED27 §18), is waiting; a done turn that ended on an error its server recorded (_turn_error: the assistant message's, the idle marker's own, or its failed outcome) is attention, the error's line first, the category interrupted when OpenCode interrupted it. Never raises: an unreadable server is unknown, a 404 gone.,
+#   comment=OpenCode adapter for seat_turn.turn_end: converts wait_phase running-with-reason (background shells or owned Switchboard watches) into waiting, and maps recorded assistant or idle-marker errors via _turn_error into attention.,
 # ]
 def _turn_end(sid: str):
     """``seat_turn.turn_end`` for an OpenCode session (see that module), from one ``wait_phase`` read (the messages it
@@ -5675,9 +5681,9 @@ def _turn_end(sid: str):
 # @beacon[
 #   id=oc-seat@do_wait,
 #   role=do_wait,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Native active inbox and paged-idle wait through the OpenCode typed turn end. Preserve numeric codes own-spend fork accounting shell settle and optional final text; recorded errors need attention and Manager forks also require a final Result. One proxy read per lap and one relay marker before a turn end; no socket prompt-wording binding or wake.,
+#   comment=OpenCode blocking wait loop polling _turn_end with numeric exit codes (0/2/4/5/9), proxy retry/relay lines, and own-turn accounting. Holds a wait-only post-shell one-lap settle guard that is absent from non-blocking wait_phase.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None) -> int:
@@ -6328,9 +6334,9 @@ forklift_wait = fork_wait   # the older name
 
 # @beacon[
 #   id=oc-seat@cmd_wait,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Re-arm either runtime's SID socket or fork bell (--fork, alias --forklift) without forking: a Conductor fork's own bell (conductor_fork_wait, its account) or a Manager fork's (fork_wait); preserve claims handover exact re-arms and final result tails. A proven Manager gets an outcome-first notification and clean running or handed-over exits; every other caller and internal wait keeps raw codes. Attention and UNKNOWN remain non-zero. A session wait keeps stage 1's mirrored row (engine.switchboard.waiting) open while it waits, best-effort and quiet; the socket and fork waits keep their own.,
+#   comment=CLI entry point for oc.sh seat wait: dispatches cc- to oc_claude.wait, agy- to oc_agy.wait, ses_ to do_wait, --socket to socket_wait, and --fork to fork/conductor-fork bells, wrapping Manager doorbells and Switchboard waiting rows.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/fork bell. --tail applies to either backend (default 1500, a
@@ -6467,9 +6473,9 @@ def _socket_quota() -> str | None:
 
 # @beacon[
 #   id=oc-seat@socket_wait,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Recognizes a typed boom run before native-session routing, then keeps the existing session/subagent/note owners under one absolute observer recovery budget including initial metadata and handover; expiry is UNKNOWN with rearm, never completion. Stage 1's mirrored row on the socket (engine.switchboard.waiting) is open while it waits, best-effort and quiet.,
+#   comment=Socket doorbell router (--socket) under one observer budget and Switchboard waiting row: checks typed boom_wait first, then sessions on the socket (Case 1), then OpenCode manager-quick prompt matching (Case 2), else falls back to oc_socket_wait.watch note polling (Case 3).,
 # ]
 def socket_wait(socket: str, max_s: int, superseded=None) -> int:
     """Typed boom publication first, then the established socket cases under one absolute observer recovery budget."""
@@ -6523,9 +6529,9 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 # @beacon[
 #   id=oc-seat@cmd_info,
 #   role=cmd_info,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Explicit native ids keep their host owner and honest work/delivery report; existing OpenCode info retains its proxy-first status error and first-call accounting with a live-session doorbell line.,
+#   comment=CLI entry point for oc.sh seat info: dispatches agy- to oc_agy.info raw JSON dumps, cc- to oc_claude.info prose, and renders OpenCode BUSY/idle/? prose with own_shells and proxy lines. Produces three incompatible outputs with no unified typed lifecycle verdict.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,

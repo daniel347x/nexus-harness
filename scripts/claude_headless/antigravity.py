@@ -267,9 +267,9 @@ def _validate_result_boundary(boundary, execution_id, message_uuid):
 
 # @beacon[
 #   id=opc@agy_phase,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Keep one six-value native oracle with per-turn delivery scoping (earlier-turn compacted results stay visible history without latching attention): a gone owner is done only on positive settled facts and otherwise needs attention regardless of its historical own turn; pending observation never fabricates completion.,
+#   comment=Six-value Antigravity lifecycle oracle (starting, running, waiting, done, attention, unknown). Checks current-turn compacted/incomplete required delivery BEFORE own_turn and waiting, so mid-turn compaction masks live work as attention; tasks.items updates only on manage_task(list) and wake_pending is never set True.,
 # ]
 def phase(record, delivery):
     """One native oracle: a gone owner's stored turn is history, never live work."""
@@ -1457,6 +1457,12 @@ class Runtime:
                  'bytes': len(raw), 'sha256': sha(raw), 'frames': frames, 'named_frames': named})
             self.store.agy_put('execution', record['host_uuid'], record)
 
+    # @beacon[
+    #   id=opc@agy_state,
+    #   slice_labels=opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Live Antigravity host state read (used by oc_agy.wait, info, and _turn_end): observes transcript_full.jsonl, reconciles delivery and receipts, projects phase via work_status, and attaches work, delivery, context, and usage fields.,
+    # ]
     def state(self, execution_id):
         sid = host_id(execution_id)
         record = self.store.agy_get('execution', sid)
@@ -1500,9 +1506,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_card,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Build an AgyCard from the stored execution and Delivery.report only, including native version and record last-write freshness; call the shared phase and exact socket_occupied projection without context work, transcript access or reconciliation, even for live owners.,
+    #   comment=Stored-only Antigravity card projection for Meta (no transcript observe or receipt reconciliation): projects phase via work_status and occupancy via socket_occupied, setting busy only for starting/running (omitting waiting).,
     # ]
     def card(self, record, version, updated_at):
         """The compact stored projection, never state()'s observation or context path."""

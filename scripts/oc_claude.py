@@ -174,6 +174,12 @@ def undelivered_line(record: dict, receipt: dict) -> str:
             f"release it ({release})")
 
 
+# @beacon[
+#   id=oc-claude@_seat_phase_typed,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core Claude host-record phase decision tree (unknown on host fault or lost ownership, attention on quota_halt/launch failure/stuck inputs/escalations/unsent past grace, recovering on pending recovery, running on _busy_items or draining, else done) returning (phase, reasons, busy_kinds).,
+# ]
 def _seat_phase_typed(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                       now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str], tuple[str, ...]]:
     """Same as :func:`_seat_phase`, plus the typed busy kinds when ``phase == 'running'`` from active work markers."""
@@ -341,9 +347,9 @@ def _input_turn(receipt: dict):
 
 # @beacon[
 #   id=oc-claude@_read_turn,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The Claude adapter's reading (seat_turn.turn_end through _turn_end; status and wait directly): the host record (state, unless given) → gone when archived; through a host, its pending recovery and, while busy, its undelivered inputs, else its newest input's receipt; _seat_phase_typed over them; waiting when idle on its own background tasks (native idle, no pending input) or when typed busy_kinds consists solely of owned Switchboard watches (spec VXED27 §18: either wakes it); at done or attention, an error the host recorded on the newest result (a wake-up's when newest, else the receipt's: _turn_error) makes it attention with the error and its line. Raises when the host cannot be read (status and wait keep their own handling).,
+#   comment=Full Claude turn-end oracle for seat_turn, status and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle-with-background-tasks or watches-only to waiting, and escalates recorded result errors via _turn_error to attention.,
 # ]
 def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
     """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds
@@ -427,9 +433,9 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 
 # @beacon[
 #   id=oc-claude@status,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Data view for info/socket observers uses fast reads by default; required launch preflights opt into wait=True. Its phase and reasons are the Claude adapter's turn end (_read_turn: an error the host recorded is attention with its line; waiting reads running, archived gone); provenance, recovery and the receipt's last_result stay the same, and observers never hide a required wait. A host that cannot be read raises, as before.,
+#   comment=Claude-only JSON status view (oc.sh claude status and backing oc_claude.info): calls _read_turn with fast host reads by default, but projects TurnEnd.word so waiting is collapsed into running.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
     host, eid = _resolve(execution_id, host, wait=wait)
@@ -1424,9 +1430,9 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 
 # @beacon[
 #   id=oc-claude@wait,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Wait through the Claude typed turn end with running attention UNKNOWN and handover codes, bounded observations and generation evidence. Preserve final text for fork doorbells and attention for a missing fork Result or unanswerable pending input. Typed facts use seat_turn directly; no socket prompt-wording binding remains. Manager notification exits normalize outside this wait.,
+#   comment=Claude blocking wait loop polling _read_turn with TurnEnd.word (collapsing waiting into running), mapping phases to exit codes (0 done, 2 running, 4 attention, 5 unknown, 9 handed over) and checking fork final text.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,

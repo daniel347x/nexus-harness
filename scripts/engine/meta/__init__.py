@@ -1075,6 +1075,12 @@ class Meta:
 
     # ================================================================== the five questions (read-only)
 
+    # @beacon[
+    #   id=engine-meta@Meta.session,
+    #   slice_labels=opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Backing read for oc.sh meta session: reads the cached SQLite index by default (no --fresh flag), cold-reading the session's backend only on an index miss, and projects state through _state with typed coverage.,
+    # ]
     def session(self, id: str | None = None) -> SessionView:  # noqa: A002 — §3's name
         sid = id or calling_session()
         if not sid:
@@ -1134,6 +1140,12 @@ class Meta:
                 {**coverage, "index": coverage_entry("not_indexed", why=NOT_INDEXED)})
         return out
 
+    # @beacon[
+    #   id=engine-meta@Meta._busy_now,
+    #   slice_labels=opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Fresh backend refresh for Meta.sessions(fresh=True) returning typed per-backend coverage (ok/silent/not_offered). Checks OpenCode /api/session/active only (skipping own_shells and owned_watches), Claude card busy/archived, and Antigravity stored Runtime.card without transcript observation.,
+    # ]
     def _busy_now(self, ids, rows: dict) -> dict:
         """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place: an
         indexed one's busy (a Claude session its host no longer knows is gone), one the index lacks read whole by id
@@ -1817,6 +1829,12 @@ def _gone(sid: str, backend: str) -> dict:
     return {"id": sid, "backend": backend, "place": UNKNOWN, "busy": 0, "archived": 0, "phase": "gone", "facts": {}}
 
 
+# @beacon[
+#   id=engine-meta@_state,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Meta session state projection (UNKNOWN on silent/not_offered coverage or UNREAD phase, else ended, busy, waiting, or idle); delegates Antigravity rows to _agy_state.,
+# ]
 def _state(row: dict | None, coverage: dict | None = None) -> Reading:
     if not row:
         return Reading(UNKNOWN, None)
@@ -1837,6 +1855,12 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
     return Reading("idle", row.get("phase_at") or row.get("updated_at"))
 
 
+# @beacon[
+#   id=engine-meta@_agy_state,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Meta Antigravity state projection from stored card facts only: collapses all owner==gone (both cleanly done and crashed unsettled) plus phase==gone into ended, treats occupied attention as busy, and ignores raw own_turn, fully_idle, wake_pending, and tasks.,
+# ]
 def _agy_state(row: dict) -> Reading:
     """An Antigravity session's state from the host's stored facts on its row (Neon Piece 1): ended when the host no
     longer holds it, it is archived, or its owner is gone and it is not busy; busy while starting or running, and while

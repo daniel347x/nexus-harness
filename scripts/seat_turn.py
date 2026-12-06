@@ -50,6 +50,12 @@ from dataclasses import dataclass, field
 PHASES = ("starting", "running", "waiting", "recovering", "done", "attention", "gone", "unknown")
 
 
+# @beacon[
+#   id=seat-turn@TurnEnd,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Frozen cross-backend turn-end result (phase, error, reasons, evidence); its .word property silently collapses waiting into running for legacy status and wait callers.,
+# ]
 @dataclass(frozen=True)
 class TurnEnd:
     """How a session's newest turn ended (or that it has not): see the module's docstring."""
@@ -66,9 +72,9 @@ class TurnEnd:
 
 # @beacon[
 #   id=seat-turn@turn_end,
-#   slice_labels=opc-engine,opc-claude-seats,
+#   slice_labels=opc-engine,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The shared turn-end dispatch preserves existing backend error semantics and routes explicit Antigravity host ids to its own phase projection. Unreadable native evidence is unknown never done; held records can be passed without another read.,
+#   comment=Shared internal cross-backend lifecycle dispatcher: routes agy- to oc_agy._turn_end, cc- to oc_claude._turn_end, and everything else to oc_seat._turn_end. Never raises (unreadable backends return unknown); no Conductor CLI exposes it directly today.,
 # ]
 def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None) -> TurnEnd:
     """How ``session_id``'s newest turn ended (see the module's docstring for the shape and what may be passed)."""

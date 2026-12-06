@@ -133,9 +133,9 @@ def _cheap_activity(target: str) -> tuple[bool, float | None]:
 
 # @beacon[
 #   id=engine-sb@stalled,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The hang signal's reader (spec VXED27 §20, §30.1): a busy target whose newest activity is older than HANG_MINUTES (15, measured) is confirmed by the relay's own stall readers (claude_stall: the record's last_activity_at with no open tool or background task; opencode_stall: the newest session, message and tool clock, no running tool or shell); returns {stalled, why}, or None when unreadable (UNKNOWN decides nothing; an agy- target, which has no stall reader here, is None without an OpenCode read). It only tells.,
+#   comment=Switchboard hang/stall reader: confirms busy targets idle over HANG_MINUTES via RelayRuntime.stall for Claude and OpenCode (never calling an open tool or background wait a hang); explicitly returns None for Antigravity seats (no native stall reader).,
 # ]
 def stalled(target: str, now: float, world: dict | None = None) -> dict | None:
     if world and "stall" in world:
