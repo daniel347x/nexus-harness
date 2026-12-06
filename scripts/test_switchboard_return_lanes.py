@@ -84,10 +84,13 @@ def no_live_observation_file(tmp_path, monkeypatch):
 
 
 def owned_turn(last="an outcome no rule names"):
-    """A completed OpenCode-style turn whose idle marker and awaited input the identity fixtures mirror."""
+    """A completed OpenCode turn in its real message shape (the awaited user input, the assistant's text item, the
+    closing idle marker) whose idle marker and awaited input the identity fixtures mirror."""
     return TurnEnd("done", None, (), {"messages": [{"id": "u-owned", "type": "user", "text": "the awaited input"},
-                                                   {"id": "idle-owned", "type": None, "text": last}],
-                                      "idle": {"id": "idle-owned"}, "record": {}})
+                                                   {"id": "a-owned", "type": "assistant",
+                                                    "content": [{"type": "text", "text": last}]},
+                                                   {"id": "idle-owned", "type": "idle"}],
+                                      "idle": {"id": "idle-owned", "type": "idle"}, "record": {}})
 
 
 def patch_owned_identity(monkeypatch, *, completion_id="idle-owned"):
@@ -145,7 +148,12 @@ def route_child(store, action_row, *, now=T0 + 120, turn=None):
 
 
 def done_turn(last="done [ap:RETURNED]", *, phase="done"):
-    return TurnEnd(phase, None, (), {"messages": [{"text": last}], "record": {"last_input_uuid": "in-1"}})
+    """A turn whose messages carry OpenCode's real typed shape (the user prompt, then the assistant's text item): the
+    return reader reads the assistant's reply, never the prompt. No idle marker, as before: no completion witness."""
+    return TurnEnd(phase, None, (), {"messages": [{"id": "u-1", "type": "user", "text": "the awaited input"},
+                                                  {"id": "a-1", "type": "assistant",
+                                                   "content": [{"type": "text", "text": last}]}],
+                                     "record": {"last_input_uuid": "in-1"}})
 
 
 def arm_request(**over):
@@ -656,6 +664,12 @@ def run_child(store, action_row, **kw):
         return return_lanes.start_action(store, action_row, act, **kw)
 
 
+def route_newest(store, spawns, **kw):
+    """The newest claimed return's route child: a return_start fires only from its rule matched there (W1)."""
+    route = [s for s in spawns if s["kind"] == "route_return"][-1]
+    return route_child(store, return_actions._row(store, route["id"], by_id=True), **kw)
+
+
 def test_commitment_start_reuses_the_engine_owner(lanes_board, child_on_lanes_board, monkeypatch):
     sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
     monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn())
@@ -678,9 +692,12 @@ def test_commitment_start_reuses_the_engine_owner(lanes_board, child_on_lanes_bo
                        now=T0 + 2)
     assert conflict.value.code == "input_conflict"
 
-    # the after-session's turn end runs the checks in the pass and dispatches its own child; nothing starts there
+    # the after-session's turn end only claims the return in the pass (W1: never a raw firing); its route child
+    # matches the rule and runs the checks, dispatching the start's own child; nothing starts there
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
     sb.step(T0 + 61)
+    assert runs == [] and sorted(s["kind"] for s in spawns) == ["route_return"]
+    route_newest(store, spawns, now=T0 + 61)
     assert runs == [] and sorted(s["kind"] for s in spawns) == ["route_return", "run_return_start"]
     assert commitments.get(store, cid)["state"] == "armed"                 # fired only by its own child
 
@@ -707,8 +724,12 @@ def test_commitment_start_reuses_the_engine_owner(lanes_board, child_on_lanes_bo
     notes[S2] = "session_role: IMPLEMENTER\nBuild it."
     got2 = sb.returns.arm(start_request(operation="op-2", input_sha256="0" * 64, socket=S2), by=COND, now=T0 + 10)
     cid2, = got2["commitments"]
+    before = len(spawns)
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 80)
     sb.step(T0 + 81)
+    for s in spawns[before:]:          # op-2's own route child (the fixture's started job also sits on S)
+        if s["kind"] == "route_return" and s["rule"] == f"watch:{got2['watches'][0]}":
+            route_child(store, return_actions._row(store, s["id"], by_id=True), now=T0 + 81)
     child2, = [return_actions._row(store, s["id"], by_id=True) for s in spawns
                if s["kind"] == "run_return_start"
                and return_actions._row(store, s["id"], by_id=True).get("commitment") == cid2]
@@ -741,6 +762,7 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
     cid, = got["commitments"]
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
     sb.step(T0 + 61)
+    route_newest(store, spawns, now=T0 + 61)                        # W1: the matched rule fires it, in the child
     assert commitments.get(store, cid)["state"] == "failed"
     assert "socket_never_started" in adapter.sent[0][1] and [s for s, _ in adapter.sent] == [COND]
     assert runs == []                                                # P9 covers starts, never a resume: no guard ran
@@ -755,6 +777,7 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
     cid2, = got["commitments"]
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 70)
     sb.step(T0 + 71)
+    route_newest(store, spawns, now=T0 + 71)
     runs2: list = []
     start_children = [s for s in spawns if s["kind"] == "run_return_start"]
     run_child(store, return_actions._row(store, start_children[-1]["id"], by_id=True),
@@ -772,6 +795,7 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
     notes[S3] = "session_role: IMPLEMENTER\nBuild it, version two — changed since arming."
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
     sb.step(T0 + 91)
+    route_newest(store, spawns, now=T0 + 91)
     current_starts = [s for s in spawns if s["kind"] == "run_return_start"
                       and return_actions._row(store, s["id"], by_id=True).get("commitment") == cid3]
     assert [s["kind"] for s in current_starts] == ["run_return_start"]   # exactly this job, not incidental spawn order
@@ -783,6 +807,7 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
     cid4, = got["commitments"]
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 95)
     sb.step(T0 + 96)
+    route_newest(store, spawns, now=T0 + 96)
     assert commitments.get(store, cid4)["state"] == "failed" and "holds no prompt" in adapter.sent[-1][1]
 
 

@@ -441,8 +441,8 @@ def test_support_noop_does_not_disturb_primary_watch(tmp_path, switchboard, monk
     engine_base.ended(b.store, "cc-created-2", program=PROG, at=engine_base.T0 + 60)
     b.sb.step(engine_base.T0 + 61)
     spawned, = b.spawns
-    turn = TurnEnd("done", None, (), {"messages": [{"text": "done [ap:SUPPORT]"}],
-                                      "record": {"last_input_uuid": "in-1"}})
+    turn = TurnEnd("done", None, (), {"record": {"last_input_uuid": "in-1"},     # the Claude host's result shape
+                                      "result": {"origin": "user", "result": "done [ap:SUPPORT]", "cursor": "c-1"}})
     monkeypatch.setattr(return_lanes, "TURN_END", lambda session: turn)
     row = return_actions._row(b.store, spawned["id"], by_id=True)
     with b.store.once(row["key"]) as act:

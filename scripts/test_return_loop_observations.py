@@ -52,10 +52,11 @@ class Loop:
         self.spawns: list = []
         self.policy = {"conductor_fork": "off"}
         self.meta = Meta()
-        self.turn = TurnEnd("done", None, (), {
+        self.turn = TurnEnd("done", None, (), {     # OpenCode's real shape: input, assistant text item, idle marker
             "messages": [{"id": "u-obs", "type": "user", "text": "the awaited input"},
-                         {"id": "idle-obs", "type": None, "text": "done [ap:RETURNED]"}],
-            "idle": {"id": "idle-obs"}, "record": {}})
+                         {"id": "a-obs", "type": "assistant", "content": [{"type": "text", "text": "done [ap:RETURNED]"}]},
+                         {"id": "idle-obs", "type": "idle"}],
+            "idle": {"id": "idle-obs", "type": "idle"}, "record": {}})
         self.file = tmp_path / "returns.jsonl"
         monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
         monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(self.file))
@@ -273,10 +274,13 @@ def test_running_clock_warm_note_and_handoff_are_not_returns(loop):
     rearm_rule = {"id": "keep waiting", "after": "job:main",
                   "when": {"source": "native_last_line", "equals": "still working"},
                   "action": {"kind": "rearm"}}
-    loop.arm(targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": base.S, "session": session,
+    loop.arm(operation="op-rearm", input_sha256="f" * 64,      # its own identity: a retained watch keeps its arm
+             targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": base.S, "session": session,
                        "input_id": "u-obs"}],
              then={"schema_version": 1, "waits": [], "rules": [rearm_rule]})
-    turn = TurnEnd("done", None, (), {"messages": [{"text": "still working"}],
+    turn = TurnEnd("done", None, (), {"messages": [{"id": "u-obs", "type": "user", "text": "the awaited input"},
+                                                   {"id": "a-obs", "type": "assistant",
+                                                    "content": [{"type": "text", "text": "still working"}]}],
                                       "record": {"last_input_uuid": "u-obs"}})
     loop.mp.setattr(return_lanes, "TURN_END", lambda s: turn)
     loop.event_and_route(session)

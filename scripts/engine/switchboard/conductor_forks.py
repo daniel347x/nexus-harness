@@ -761,7 +761,7 @@ class ForkLane:
             return {"phase": "unknown", "final": "", "why": f"{type(error).__name__}"}
         phase = {"done": "ended", "attention": "ended", "failed": "failed", "running": "running",
                  "waiting": "running"}.get(turn.phase, "unknown")
-        return {"phase": phase, "final": "\n".join(lanes._final_messages(turn)[-1:])}
+        return {"phase": phase, "final": "\n".join(lanes._final_messages(turn, str(session))[-1:])}   # its own reply
 
     def _calls(self, session):
         try:
