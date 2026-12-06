@@ -1065,6 +1065,129 @@ def leg_status(note: str | None, title: str | None = None, *, started: bool = Fa
     return ("running" if started else "dispatched"), None
 
 
+# ------------------------------------------------------------------------------ the attributed landing (E7O4O0 §3.2)
+
+# The send-stamp kinds that carry an assignment (a launch, a follow-up that gives the session the next leg): an input of
+# one of these opens the episode a socket's Result is owed for. A question, a steer, a relay or a notice opens an
+# episode too, but assigns nothing, so it never makes a landed leg owe a new Result.
+ASSIGNMENT_KINDS = ("launch", "follow-up")
+_ATTR_FIELD = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9_ -]{0,31}):[ \t]*(\S.*)$")
+_ATTR_LINE = re.compile(r"^[ \t]*Result\s+execution:\s*(?P<sid>\S+?)\s*(?:[·|,;/—–-]+|\s)\s*"
+                        r"(?:(?:first[\s_-]+)?input|message[\s_-]+uuid)\s*:?\s*(?P<mid>\S+)\s*$", re.I)
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SESSION_FIELDS = ("execution_id", "execution", "session_id", "session")
+_INPUT_FIELDS = ("message_uuid", "input_uuid", "first_input", "input_id", "input")
+
+
+def _session_ref(value) -> str | None:
+    """A session id as an attribution names it, in its canonical form: ``cc-``/``agy-`` and a UUID, or ``ses_…``."""
+    text = str(value or "").strip().strip("`'\"")
+    low = text.lower()
+    for prefix in ("cc-", "agy-"):
+        if low.startswith(prefix) and _UUID.fullmatch(low[len(prefix):]):
+            return low
+    return text if re.fullmatch(r"ses_[A-Za-z0-9_]+", text) else None
+
+
+def _input_ref(value) -> str | None:
+    """An input id as an attribution names it: a UUID (lowercase) or an OpenCode message id (``msg_…``)."""
+    text = str(value or "").strip().strip("`'\"")
+    if _UUID.fullmatch(text.lower()):
+        return text.lower()
+    return text if re.fullmatch(r"msg_[A-Za-z0-9_]+", text) else None
+
+
+# @beacon[
+#   id=engine-meta@landing_attribution,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=The episode a socket's newest Result or PARTIAL names (E7O4O0 §3.2, all three runtimes): typed execution_id and message_uuid header lines right after the landed heading (outside fences), else Neon's one Result execution line (oc_agy.result_boundary's marker), for any session id (cc-, agy-, ses_) and input id (UUID, msg_). → {execution_id, message_uuid} or None. Never prose elsewhere in the note.,
+# ]
+def landing_attribution(note: str | None) -> dict | None:
+    """The episode the newest landing names → ``{execution_id, message_uuid}``; None when it names none (or names one
+    malformed). The grammar is ``oc_agy.read_result_attribution``'s, for every runtime's ids."""
+    from oc_landing import read_landing, scan_note
+    found = read_landing(note or "")
+    if found.state == "none" or found.line is None:
+        return None
+    lines, _blocks, hidden = scan_note(note or "")
+    at = found.line + 1
+    while at < len(lines) and not lines[at].strip():
+        at += 1
+    if at >= len(lines) or at in hidden:
+        return None
+    first, fields = lines[at], {}
+    while at < len(lines) and at not in hidden and lines[at].strip():
+        match = _ATTR_FIELD.match(lines[at])
+        if match is None:
+            break
+        key = re.sub(r"[\s-]+", "_", match.group(1).strip().lower())
+        if key in _SESSION_FIELDS or key in _INPUT_FIELDS:
+            name = "execution_id" if key in _SESSION_FIELDS else "message_uuid"
+            value = (_session_ref if name == "execution_id" else _input_ref)(match.group(2))
+            if value is None or fields.get(name, value) != value:
+                return None
+            fields[name] = value
+        elif key != "socket":
+            break
+        at += 1
+    if fields:
+        return fields if len(fields) == 2 else None
+    match = _ATTR_LINE.match(first)
+    sid, mid = (_session_ref(match["sid"]), _input_ref(match["mid"])) if match else (None, None)
+    return {"execution_id": sid, "message_uuid": mid} if sid and mid else None
+
+
+def note_revision(note: str | None) -> str | None:
+    """A socket note's revision as a leg row records it: the first 16 hex of its SHA-256 (None for no note)."""
+    if note is None:
+        return None
+    import hashlib
+    return hashlib.sha256(note.encode("utf-8")).hexdigest()[:16]
+
+
+def assigns(stamp) -> bool:
+    """Whether one input carried an assignment: its send stamp's kind is a launch or a follow-up (``ASSIGNMENT_KINDS``)."""
+    import oc_stamp
+    read = oc_stamp.read_send_stamp(stamp) if stamp else None
+    return bool(read) and read.get("kind") in ASSIGNMENT_KINDS
+
+
+def current_episode(sessions) -> tuple[str, str | None] | None:
+    """A socket's current episode, the one its Result is owed for: its newest session (by created) and that session's
+    newest assignment input (``assignment``, else its newest input). None with no session on the socket."""
+    rows = [s for s in sessions or () if s and s.get("id")]
+    if not rows:
+        return None
+    newest = max(rows, key=lambda s: (s.get("created") or 0, s["id"]))
+    facts = newest.get("facts") or {}
+    return newest["id"], newest.get("assignment") or newest.get("last_input") or facts.get("last_input_uuid")
+
+
+# @beacon[
+#   id=engine-meta@landing_counts,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Whether a socket's attributed landing is its current episode's (E7O4O0 §3.2): with no attribution or no session on the socket it counts (today's reading); another session's landing, or the same session's for an input other than its current assignment, is an earlier episode's and does not. Unknown current input counts.,
+# ]
+def landing_counts(attribution: dict | None, episode: tuple | None) -> bool:
+    if not attribution or not attribution.get("execution_id") or episode is None:
+        return True
+    sid, current = episode
+    if attribution["execution_id"] != sid:
+        return False
+    return current is None or attribution.get("message_uuid") in (None, current)
+
+
+def marker_status(marker: str | None) -> tuple[str | None, str | None]:
+    """A leg row's ``marker`` (``‹line›:‹heading›``) back as (status, heading): ``done`` or ``partial`` and the heading,
+    or (None, None) with no landing marker."""
+    if not marker or ":" not in str(marker):
+        return None, None
+    heading = str(marker).split(":", 1)[1].strip()
+    return ("partial" if heading.startswith("## PARTIAL") else "done"), heading
+
+
 def program_kind(root_note: str | None) -> str:
     """quick · full, from the root note's ``policy.profile`` (``oc_common.quick_policy``, the one test kept)."""
     from oc_common import quick_policy

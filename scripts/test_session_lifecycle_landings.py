@@ -1,8 +1,11 @@
 """U6 of [ap:E7O4O0] rev 1.1, sections 3.1–3.2 and 8.1.
 
-Pin the missing episode attribution in Program Core, not the proposed fix:
-Neon's collection rejects the previous input's Result on a reused socket;
-the real Program Core socket reader still calls that same note done.
+Neon's collection rejects the previous input's Result on a reused socket. The
+Program Core half pinned the missing attribution (the reader called that same
+note done after a new input); flipped on purpose by U05 ([ap:DJYJQ4]), it now
+asserts section 3.2's attributed landing: the leg row keeps the episode its
+Result names and the note's revision, and an earlier episode's Result no longer
+lands the socket once a newer input is its current episode.
 """
 import pytest
 
@@ -37,8 +40,8 @@ def test_u6_neon_collection_rejects_previous_input_result_on_same_socket():
     ("opencode", "ses_lifecycle_landing"),
     ("antigravity", AGY),
 ])
-def test_u6_program_core_keeps_old_result_done_after_new_input(backend, sid):
-    # Even an attributed old report is not compared with the indexed newest input.
+def test_u6_program_core_attributes_the_old_result_and_reopens_after_new_input(backend, sid):
+    # An attributed old report is compared with the socket's current episode (its newest input).
     note = ("The socket task.\n\n## Result\nexecution_id: " + sid +
             "\nmessage_uuid: " + OLD + "\n\nThe older assignment landed.\n")
     records = MemoryRecords()
@@ -58,14 +61,16 @@ def test_u6_program_core_keeps_old_result_done_after_new_input(backend, sid):
                 with store.write("meta") as tx:
                     index.put_leg(tx, plan.legs[SOCKET])
             leg = index.leg(store, SOCKET)
-            assert (leg["status"], leg["heading"], leg["worker"]) == ("done", "## Result", sid)
-            assert rules.leg_status(note, started=True) == ("done", "## Result")
+            # Section 3.2: OLD's Result lands OLD's episode; once NEW is current it is an earlier episode's.
+            expected = ("done", "## Result", sid) if mid == OLD else ("running", None, sid)
+            assert (leg["status"], leg["heading"], leg["worker"]) == expected
+            assert rules.leg_status(note, started=True) == ("done", "## Result")   # the heading grammar is unchanged
+            assert (leg["execution_id"], leg["message_uuid"], leg["attributed"]) == (sid, OLD, "named")
+            assert leg["note_revision"] == rules.note_revision(note)
         assert index.session(store, sid)["last_input"] == NEW
         assert records.sockets[SOCKET]["note"] == note
         assert records.reads == 2
-        # Section 3.2 proposes an episode and a note revision in the leg row.
-        # Today's persisted row keeps the heading observation, not either proof.
-        assert leg["landed_at"] == 1.0
-        assert "message_uuid" not in leg and "note_revision" not in leg
+        # The leg is open again: no landing time while its current episode's Result is owed.
+        assert leg["landed_at"] is None and leg["marker"] == "2:## Result"
     finally:
         store.close()

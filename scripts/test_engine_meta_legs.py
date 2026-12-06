@@ -99,7 +99,11 @@ def earlier_engine(store: Store, sockets=(STOP, DONE, LIVE)) -> Store:
     store.schema(index.SCHEMA_NAME, index.SCHEMA[:2])
     session = {**_claude_row(worker_card()), "program": PROG, "place": "PROGRAM", "tracked": 1, "problems": [],
                "conductor": None, "updated_at": T0 - 5}
-    columns, index.LEG_COLUMNS = index.LEG_COLUMNS, tuple(c for c in index.LEG_COLUMNS if c != "noted")
+    # schema 2's columns: a leg's through ``human`` (``noted`` is step 3, U05's attribution step 4), a session's through
+    # ``updated_at`` (U05's ``assignment`` is step 4)
+    columns = (index.LEG_COLUMNS, index.SESSION_COLUMNS)
+    index.LEG_COLUMNS = index.LEG_COLUMNS[:index.LEG_COLUMNS.index("human") + 1]
+    index.SESSION_COLUMNS = index.SESSION_COLUMNS[:index.SESSION_COLUMNS.index("updated_at") + 1]
     try:
         with store.write("meta") as tx:
             index.put_program(tx, {"handle": PROG, "core": "KAGHVA", "root_id": ROOT, "kind": "full",
@@ -113,7 +117,7 @@ def earlier_engine(store: Store, sockets=(STOP, DONE, LIVE)) -> Store:
             for feed in ("claude", "opencode", "workflowy"):
                 index.set_cursor(tx, feed, None, now=T0 - 5)
     finally:
-        index.LEG_COLUMNS = columns
+        index.LEG_COLUMNS, index.SESSION_COLUMNS = columns
     return store
 
 

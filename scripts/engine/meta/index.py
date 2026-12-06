@@ -36,15 +36,25 @@ SCHEMA = (
     # its title's (every row indexed before this step, node-less rows included, and every leg read from a listing).
     # The step reads the open ones a few a pass (Meta._rehydrate); until then an answer listing one says so
     ("ALTER TABLE meta_legs ADD COLUMN noted REAL",),
+    # 4 · U05 ([ap:E7O4O0] §3.2): a leg's attributed landing, the episode (session and input) its newest Result or
+    # PARTIAL belongs to (``attributed``: ``named``, by its own header; ``observed``, the socket's current episode when
+    # Program Core first saw it) and the note revision it was read from; a session's current assignment input (the
+    # newest input whose send stamp is a launch or a follow-up), the episode a socket's Result is owed for
+    ("ALTER TABLE meta_legs ADD COLUMN execution_id TEXT",
+     "ALTER TABLE meta_legs ADD COLUMN message_uuid TEXT",
+     "ALTER TABLE meta_legs ADD COLUMN attributed TEXT",
+     "ALTER TABLE meta_legs ADD COLUMN note_revision TEXT",
+     "ALTER TABLE meta_sessions ADD COLUMN assignment TEXT"),
 )
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
-                   "archived", "busy", "tracked", "problems", "facts", "updated_at")
+                   "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment")
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                    "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
-               "started_at", "landed_at", "worker", "read_at", "node", "marker", "human", "noted")
+               "started_at", "landed_at", "worker", "read_at", "node", "marker", "human", "noted", "execution_id",
+               "message_uuid", "attributed", "note_revision")
 _JSON = {"facts", "problems", "promoted", "registry", "records"}
 
 

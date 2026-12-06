@@ -112,6 +112,8 @@ BATCH = 500                  # ids a batch read (sessions()) asks the index for 
 NOT_INDEXED = "not indexed: the keeper's Meta step has not seen it (a batch never reads one cold)"
 # an answer's ``legs`` coverage (W6): open legs whose status was never taken from their socket's note (``noted``)
 UNNOTED = "not yet read from the socket's note"
+# a leg row's attributed landing ([ap:E7O4O0] §3.2): the episode its landing belongs to, how, and the note's revision
+ATTRIBUTION = ("execution_id", "message_uuid", "attributed", "note_revision")
 
 
 class NoSuchProgram(LookupError):
@@ -336,6 +338,7 @@ class Meta:
         plan.merge(self._first_seen_programs(plan, now, report, infer=infer_record))
         self._rehydrate(plan, now, report)
         self._rebind(plan, now)
+        self._reattribute(plan, now)
         plan.merge(self._turn_end_cards(plan, now))
         plan.merge(self._conductor_ended(plan, now))
 
@@ -578,7 +581,7 @@ class Meta:
             old = before.get(sid)
             _own(row, owners.owner(sid), holds.get(sid), watched)
             row["updated_at"] = now
-            for keep in ("phase", "phase_at", "line", "leg"):
+            for keep in ("phase", "phase_at", "line", "leg", "assignment"):
                 row.setdefault(keep, (old or {}).get(keep))
             if row.get("line") is None:      # §4: the line its start stamped first (a follow-up's replaces it below)
                 row["line"] = vocab.line_of(row.get("facts"))
@@ -630,6 +633,8 @@ class Meta:
                                                                **rules.stamp_who(item.get("stamp"))}))
                     if item.get("read") and (line := vocab.sent_line(item.get("stamp"))):
                         row["line"] = line   # §4: a follow-up that resumed it onto another line (the newest wins)
+                    if item.get("read") and rules.assigns(item.get("stamp")):
+                        row["assignment"] = item.get("id")   # E7O4O0 §3.2: the episode its socket's Result is owed for
                 if backend == "opencode" and taken:
                     row["last_input"], row["last_input_at"] = taken[-1].get("id"), now
                 took = bool(taken) or not complete
@@ -955,32 +960,33 @@ class Meta:
     #   id=engine-meta@_read_socket,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Read a socket note and project its newest literal report marker, human pointer, node identity and observation clocks into a leg row. Announce status changes only when requested; history reads invent no start or landing time. Heading-based landing is neither a note revision hash nor a native terminal receipt.,
+    #   comment=Read a socket note and project its newest literal report marker, human pointer, node identity, observation clocks and attributed landing (E7O4O0 §3.2 through _judge_landing: the episode the landing belongs to and the note revision) into a leg row; a landing of an earlier episode does not land the current one. Announce status changes only when requested, with the landing's episode on leg.changed; history reads invent no start or landing time.,
     # ]
     def _read_socket(self, socket: str, out: "_Plan", now: float, *, announce: bool = True) -> bool:
-        """One socket re-read (over the row this pass already holds, else the index's): its status and heading from its
-        real marker headings, its landing marks (R7), and its node as the read names it (W6: a row an earlier engine
-        indexed without one is matched by its writes again). The row moves when any of them changed, or when its status
-        was never taken from its note (``noted``); ``leg.changed`` only when its status moved (one meaning) and
-        ``announce`` (``_rehydrate``'s reads are history: never announced, and no start or landing time is invented for
-        them). → whether the records returned the socket (False: nothing learned)."""
+        """One socket re-read (over the row this pass already holds, else the index's): its status, heading and landing
+        marks (R7) and the episode its landing is attributed to with the note's revision (``_judge_landing``), and its
+        node as the read names it (W6: a row an earlier engine indexed without one is matched by its writes again). The
+        row moves when any of them changed, or when its status was never taken from its note (``noted``);
+        ``leg.changed`` only when its status moved (one meaning) and ``announce`` (``_rehydrate``'s reads are history:
+        never announced, and no start or landing time is invented for them). → whether the records returned the socket
+        (False: nothing learned)."""
         leg = out.legs.get(socket) or index.leg(self.store, socket) or {}
         found = self.feeds["records"].socket(socket)
         if found is None:
             return False
-        on = index.sessions(self.store, socket=_core(socket))
-        status, heading = rules.leg_status(found.get("note"), found.get("name"), started=bool(on))
-        marks = rules.socket_marks(found.get("note"))
+        on = self._on_socket(socket)
+        judged = self._judge_landing(found, on, leg)
+        status, heading = judged["status"], judged["heading"]
         node = found.get("id") or leg.get("node")
-        said = (status, marks["marker"], marks["human"])
+        said = (status, judged["marker"], judged["human"])
         if said == (leg.get("status"), leg.get("marker"), leg.get("human")) and node == leg.get("node") \
-                and leg.get("noted") is not None:
+                and leg.get("noted") is not None and all(judged[k] == leg.get(k) for k in ATTRIBUTION):
             return True
         moved = status != leg.get("status")
-        landed = moved or marks["marker"] != leg.get("marker")
+        landed = moved or judged["marker"] != leg.get("marker")
         row = {**leg, "socket": socket, "title": _name(found.get("name")) or leg.get("title"), "status": status,
-               "heading": heading, "marker": marks["marker"], "human": marks["human"], "node": node, "read_at": now,
-               "noted": now,
+               "heading": heading, "marker": judged["marker"], "human": judged["human"], "node": node, "read_at": now,
+               "noted": now, **{k: judged[k] for k in ATTRIBUTION},
                "started_at": leg.get("started_at") or (now if status != "dispatched" and announce else None),
                "landed_at": None if status in OPEN_LEGS else now if landed and announce else leg.get("landed_at"),
                "worker": leg.get("worker") or (on[-1]["id"] if on else None)}
@@ -989,10 +995,87 @@ class Meta:
             out.events.append(("leg.changed", now, {"program": row.get("program"), "subject": socket, "status": status,
                                                     "previous": leg.get("status"), "heading": heading,
                                                     "line": row.get("line"), "leg": row.get("leg"),
-                                                    "session": row.get("worker")}))
+                                                    "session": row.get("worker"), **_episode(row)}))
         if row.get("program") and said != (leg.get("status"), leg.get("marker"), leg.get("human")):
             out.touched.add(row["program"])
         return True
+
+    def _on_socket(self, socket: str) -> list[dict]:
+        """The sessions on one socket, newest first: the index's, with this pass's rows over them (a step's pending
+        sessions, so a socket read in the pass that saw a new input judges against it)."""
+        core = _core(socket)
+        if not core:
+            return []
+        rows = {r["id"]: r for r in index.sessions(self.store, socket=core)}
+        rows.update({sid: r for sid, r in (getattr(self, "_pending", None) or {}).items() if r.get("socket") == core})
+        return sorted(rows.values(), key=lambda r: (-(r.get("created") or 0), r["id"]))
+
+    # @beacon[
+    #   id=engine-meta@_judge_landing,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=One socket note's attributed landing (E7O4O0 §3.2), shared by the step's socket read, a cold socket read and the fresh program read: status and heading by the marker headings, the landing marks and the note revision, and the episode the newest landing belongs to (named by its own header; else the one recorded for the same marker; else the socket's current episode, observed). A landing of an earlier episode (another session, or an input before the current assignment) reads running once a session started.,
+    # ]
+    def _judge_landing(self, found: dict, on, leg: dict | None = None) -> dict:
+        """A socket read's leg fields: ``status`` and ``heading`` (``rules.leg_status`` over its marker headings), its
+        ``marker`` and ``human`` (``rules.socket_marks``), its ``note_revision``, and the landing's episode
+        (``execution_id``, ``message_uuid``, ``attributed``: ``named`` when its own header names it; the episode the leg
+        row recorded for this same marker; else ``observed``, the socket's current episode now). A landing that is not
+        the current episode's (``rules.landing_counts`` against ``rules.current_episode(on)``) leaves the leg open:
+        ``running`` once a session started, else ``dispatched``. With no landing the episode fields are None."""
+        leg = leg or {}
+        note = found.get("note")
+        status, heading = rules.leg_status(note, found.get("name"), started=bool(on))
+        marks = rules.socket_marks(note)
+        attribution = None
+        if status not in OPEN_LEGS:
+            episode = rules.current_episode(on)
+            named = rules.landing_attribution(note)
+            if named:
+                attribution = {**named, "attributed": "named"}
+            elif marks["marker"] == leg.get("marker") and leg.get("attributed"):
+                attribution = {k: leg.get(k) for k in ("execution_id", "message_uuid", "attributed")}
+            elif episode:
+                attribution = {"execution_id": episode[0], "message_uuid": episode[1], "attributed": "observed"}
+            if not rules.landing_counts(attribution, episode):
+                status, heading = ("running" if on else "dispatched"), None
+        return {"status": status, "heading": heading, "marker": marks["marker"], "human": marks["human"],
+                "note_revision": rules.note_revision(note),
+                **{k: (attribution or {}).get(k) for k in ("execution_id", "message_uuid", "attributed")}}
+
+    # @beacon[
+    #   id=engine-meta@_reattribute,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=E7O4O0 §3.2 without a note read: for each socket a session changed on this pass, an attributed landed leg is judged again against the socket's current episode (rules.landing_counts over current_episode); a newer assignment makes an earlier episode's landing read running (leg.changed), and the landing's own episode coming current restores done or partial from its marker. A leg read from its note this pass, or never attributed, is left alone.,
+    # ]
+    def _reattribute(self, plan: "_Plan", now: float) -> None:
+        """A reused socket never reads done on an older Result: each socket a session changed on this pass has its
+        landed, attributed leg judged again against its current episode, from the leg row alone (no note read)."""
+        for core in sorted({row["socket"] for row in plan.sessions.values() if row.get("socket")}):
+            socket = f"[ap:{core}]"
+            if socket in plan.legs:
+                continue
+            leg = index.leg(self.store, socket)
+            landed, heading = rules.marker_status((leg or {}).get("marker"))
+            if not leg or landed is None or not leg.get("attributed"):
+                continue
+            on = self._on_socket(socket)
+            if not rules.landing_counts({k: leg.get(k) for k in ("execution_id", "message_uuid")},
+                                        rules.current_episode(on)):
+                landed, heading = ("running" if on else "dispatched"), None
+            if landed == leg.get("status"):
+                continue
+            row = {**leg, "status": landed, "heading": heading, "read_at": now,
+                   "landed_at": None if landed in OPEN_LEGS else leg.get("landed_at") or now}
+            plan.legs[socket] = row
+            plan.events.append(("leg.changed", now, {"program": row.get("program"), "subject": socket,
+                                                     "status": landed, "previous": leg.get("status"),
+                                                     "heading": heading, "line": row.get("line"),
+                                                     "leg": row.get("leg"), "session": row.get("worker"),
+                                                     **_episode(row)}))
+            if row.get("program"):
+                plan.touched.add(row["program"])
 
     # @beacon[
     #   id=engine-meta@_rehydrate,
@@ -1345,15 +1428,15 @@ class Meta:
             coverage = {**coverage, **read}
             if found is None and not on and not _any_silent(read):
                 raise NoSuchSocket(f"no source has the socket {handle}")
-            status, heading = rules.leg_status((found or {}).get("note"), (found or {}).get("name"), started=bool(on))
+            judged = self._judge_landing(found or {}, on)     # its landing, attributed (§3.2 of [ap:E7O4O0])
+            status, heading = judged["status"], judged["heading"]
             if found is None and is_silent(read.get("workflowy")):
                 status, heading = UNKNOWN, None        # its note unread: never dispatched or running by default
-            marks = rules.socket_marks((found or {}).get("note"))
             line = next((r.get("line") or vocab.line_of(r.get("facts")) for r in on
                          if r.get("line") or vocab.line_of(r.get("facts"))), None)
             leg_n = next((r.get("leg") for r in on if r.get("leg") is not None), None)
             leg = {"socket": socket, "program": None, "line": line, "leg": leg_n, "status": status,
-                   "heading": heading, "marker": marks["marker"], "human": marks["human"]}
+                   "heading": heading, "marker": judged["marker"], "human": judged["human"]}
             coverage = {**coverage, "index": coverage_entry("not_indexed", why="read from its records now", fresh=True)}
         programs = {r.get("program") for r in on if r.get("program")}
         if leg.get("program"):
@@ -1738,9 +1821,9 @@ class Meta:
             if leg["status"] in OPEN_LEGS and notes < FRESH_NOTES:   # the title cannot say: its note decides
                 notes += 1
                 found = _quiet(self.feeds["records"].socket, leg["socket"])   # unread: its title's status stands
-                if found is not None:
-                    leg["status"], leg["heading"] = rules.leg_status(found.get("note"), found.get("name"),
-                                                                     started=bool(on))
+                if found is not None:     # its landing attributed against this read's sessions (§3.2 of [ap:E7O4O0])
+                    judged = self._judge_landing(found, on, leg)
+                    leg.update({k: judged[k] for k in ("status", "heading", *ATTRIBUTION)})
                     leg["noted"] = now       # this answer read it (nothing is written)
         # its Conductor is decided by the view (``_program_view``), over these members and this read's coverage
         legs = sorted(legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
@@ -1939,6 +2022,15 @@ def _row_of(backend: str, found: dict, active=()) -> dict:
     if backend == "antigravity":
         return _antigravity_row(found)
     return _opencode_row(found, set(active))
+
+
+def _episode(leg: dict) -> dict:
+    """A ``leg.changed`` event's coarse landing fact (§3.3 of [ap:E7O4O0]: a landing was attributed): the episode its
+    landing belongs to and how it was attributed; nothing while the leg has no attributed landing."""
+    if not leg.get("attributed") or leg.get("status") in OPEN_LEGS:
+        return {}
+    return {"episode": {"session": leg.get("execution_id"), "input": leg.get("message_uuid"),
+                        "attributed": leg.get("attributed"), "revision": leg.get("note_revision")}}
 
 
 def _record_kind(child: dict, program: str, known: str | None, *, judge: bool) -> str | None:

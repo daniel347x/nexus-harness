@@ -687,8 +687,9 @@ def test_reading_old_records_writes_nothing(tmp_path):
         assert set(meta.program(handle).records) >= {"waits", "milestones", "stop"}
         assert meta.program(handle, fresh=True).records["stop"] is None
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    # no step beyond the index's own declared schema (3 when U04 landed; U05's attributed landing is step 4)
     assert [dict(r) for r in store.read("SELECT name, version FROM engine_schema WHERE name=?",
-                                        (index.SCHEMA_NAME,))] == [{"name": "meta.index", "version": 3}]
+                                        (index.SCHEMA_NAME,))] == [{"name": "meta.index", "version": len(index.SCHEMA)}]
     row = index.program(store, P)                   # the index row as stored (its columns, records JSON parsed)
     assert list(row) == ["handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                          "conductor_n", "launched_by", "read_at", "version", "updated_at", "records"]
