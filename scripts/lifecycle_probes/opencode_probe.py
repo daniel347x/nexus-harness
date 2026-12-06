@@ -40,6 +40,10 @@ run --assert --assert-continue with the same output directory and sockets. This
 reads interrupted-verdict.json and starts only the remaining archive session.
 The original interruption remains a failed verdict; no turn is replayed and no
 unobserved canonical state is invented.
+
+Run --assert --assert-archive-only in a separate output directory to measure
+only the archive case on one newly allocated session. Earlier verdicts are not
+read or rewritten. Native session.update acknowledges archive with HTTP 204.
 """
 from __future__ import annotations
 
@@ -504,13 +508,15 @@ def retained_artifacts(probes):
 #   id=opc-lifecycle-probes@assert_opencode_truth,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Measure rev 1.1 L2 on two owned GPT sessions with native idle, shell waiting and archived-active evidence; an explicit interrupted-run continuation reuses the deleted first session's evidence and starts only the archive session, retaining the original failure and cleanup proofs.,
+#   comment=Measure L2 or its separately labelled one-session archive case: native archive acknowledges with 204 before active versus adapter-gone comparison and DELETE proof; interrupted-run continuation preserves the first session's evidence and original failure without replay.,
 # ]
 def run_assertions(probe):
-    """Execute L2, or finish its archive stage without replaying an interrupted first session."""
+    """Execute L2, continue its interrupted archive stage, or measure the archive case alone."""
     from copy import copy
 
+    archive_only = bool(getattr(probe.args, "assert_archive_only", False))
     verdict = {"measurement": "L2", "contract": "[ap:E7O4O0] rev 1.1, section 8.2",
+               "scenario": "archive case only" if archive_only else "full L2",
                "started_at": utc(), "status": "failed", "checks": [], "sessions": [],
                "cleanup": [], "retained_artifacts": None, "error": None,
                "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
@@ -611,7 +617,7 @@ def run_assertions(probe):
                   {"original": prior["service_before"], "current": service})
             probe.record("measurement continuation", {"session": probe.sid, "prior_verdict": str(prior_path),
                                                       "interruption": prior["error"]})
-        else:
+        elif not archive_only:
             probe.launch()
             first = idle(probe, "first turn")
             sample = probe.observe("first typed idle")
@@ -668,7 +674,7 @@ def run_assertions(probe):
         code, answer = archived.request("PATCH", f"/api/session/{archived.sid}",
                                         {"archived": True}, timeout=20)
         archived.record("archive while active", {"session": archived.sid, "http": code, "answer": answer})
-        check("Native archive was accepted", code == 200, {"http": code})
+        check("Native archive was accepted", code == 204, {"http": code})
         sample = archived.observe("archived while running")
         check("Archive is native active but the current adapter says gone",
               belief(sample)["phase"] == "gone" and
@@ -701,8 +707,10 @@ def run_assertions(probe):
         verdict["finished_at"] = utc()
         verdict["elapsed_s"] = round(
             (datetime.now(timezone.utc) - datetime.fromisoformat(verdict["started_at"])).total_seconds(), 3)
+        expected_sessions = 1 if archive_only else 2
         verdict["status"] = ("passed" if verdict["error"] is None and "artifact_error" not in verdict and
-                             len(verdict["sessions"]) == 2 and set(verdict["sessions"]) <= closed else "failed")
+                              len(verdict["sessions"]) == expected_sessions and
+                              set(verdict["sessions"]) <= closed else "failed")
         save(probe.out / "verdict.json", verdict)
     return 0 if verdict["status"] == "passed" else 1
 
@@ -724,6 +732,8 @@ def main():
                         help="Run L2 on two owned sessions and write verdict.json, including cleanup on failure")
     parser.add_argument("--assert-continue", action="store_true",
                         help="Finish only the archive stage from interrupted-verdict.json; retain its failure")
+    parser.add_argument("--assert-archive-only", action="store_true",
+                        help="Measure only the archive case on one new session in a separate output directory")
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
     parser.add_argument("--turn-timeout", type=int, default=300)
