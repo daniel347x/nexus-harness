@@ -77,10 +77,41 @@ def action_receipts(action_id: str):
         yield claims, save
 
 
+def _manual_action_arm(store, action_id: str) -> dict | None:
+    """Read-only arm lookup on ``sb_actions`` for a manual fork action's automatic retry (spec [ap:1AJIEE] §§6.3, 6.5):
+    the lane-2 watch was closed at delivery, so the engine writes the retry arm (``entry: manual``, attempt >= 2) into
+    the action's own evidence. Never admits an automatic action whose watch closed, never admits manual attempt 1 (which
+    launches through the manual door), and never treats a non-intended action as armed."""
+    if not str(action_id).isdigit():
+        return None
+    if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_actions'"):
+        return None
+    rows = store.read("SELECT id, kind, state, evidence FROM sb_actions WHERE id=? AND kind='fork_return'",
+                      (int(action_id),))
+    if not rows:
+        return None
+    row = rows[0]
+    try:
+        ev = json.loads(row["evidence"] or "{}")
+    except ValueError:
+        return None
+    if not isinstance(ev, dict) or ev.get("entry") != "manual":
+        return None
+    arm = ev.get("return_fork")
+    if not isinstance(arm, dict) or arm.get("action") != str(action_id):
+        return None
+    if not (isinstance(arm.get("attempt"), int) and not isinstance(arm.get("attempt"), bool) and arm["attempt"] >= 2):
+        return None
+    if row["state"] != "intended" and arm.get("phase") == ARMED:
+        return {**arm, "phase": "settled" if row["state"] == "done" else "cancelled"}
+    return arm
+
+
 def _engine_arm(action_id: str) -> dict | None:
-    """The live ``sb_watches`` row whose body carries this return-fork action, read-only from the engine's store
-    (OC_ENGINE_DIR names another folder, for tests and tools, exactly as the engine's own Store does). None when no
-    live arm names it; a loud refusal when the store or its watch table cannot be read."""
+    """The live ``sb_watches`` row whose body carries this return-fork action — or, for a manual fork action's
+    automatic retry whose lane-2 watch closed at delivery, the arm on its ``sb_actions`` row — read-only from the
+    engine's store (OC_ENGINE_DIR names another folder, for tests and tools, exactly as the engine's own Store does).
+    None when no live arm names it; a loud refusal when the store or its watch table cannot be read."""
     from engine.store import Store, StoreError
     try:
         store = Store.reader()
@@ -99,10 +130,10 @@ def _engine_arm(action_id: str) -> dict | None:
             arm = body.get("return_fork") if isinstance(body, dict) else None
             if isinstance(arm, dict) and arm.get("action") == action_id:
                 found.append(arm)
+        if not found:
+            return _manual_action_arm(store, action_id)
     finally:
         store.close()
-    if not found:
-        return None
     if len(found) > 1:
         raise refuse(f"{len(found)} live arms name this action: the engine's arm is ambiguous", action_id)
     return found[0]
@@ -112,7 +143,7 @@ def _engine_arm(action_id: str) -> dict | None:
 #   id=oc-seat@resolve_return_action,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The armed return-fork action's validated record, read read-only from the engine's store (its sb_watches.body arm, as [ap:1AJIEE] §5.2 places it; the engine's return-fork-proof verb lands with P3's chain and may replace this reader — the door interface stays). A cancelled, superseded or settled arm, an ambiguous or malformed record and an unreadable store all refuse with Nothing started; nothing here writes the engine's store.,
+#   comment=The armed return-fork action's validated record, read read-only from the engine's store: live sb_watches.body first ([ap:1AJIEE] §5.2), then sb_actions.evidence for a manual fork action's automatic retry (entry manual, attempt >= 2, whose lane-2 watch closed at delivery; never automatic closed watches or manual attempt 1). A cancelled, superseded or settled arm, an ambiguous or malformed record and an unreadable store all refuse with Nothing started; nothing here writes the engine's store (one state writer: engine writes, door reads).,
 # ]
 def resolve_return_action(action_id: str) -> dict:
     """The armed return-fork action's record, validated: the identity facts the doors and the native launches

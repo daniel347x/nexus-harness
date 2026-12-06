@@ -367,11 +367,26 @@ def _first_line(e) -> str:
     return (str(e) or type(e).__name__).splitlines()[0][:160]
 
 
+def _wake_input_id(me: str, entry: str) -> str | None:
+    """The OpenCode user message id that woke the turn holding assistant message ``entry`` (never a later user
+    message queued or delivered after ``entry``)."""
+    messages = list(reversed(oc_recent_messages(me, 20)))
+    idx = next((i for i, m in enumerate(messages) if m.get("id") == entry), None)
+    if idx is None or not any(m.get("type") == "user" for m in messages[:idx]):
+        if len(messages) == 20 or idx is None:
+            messages = oc_messages(me)
+            idx = next((i for i, m in enumerate(messages) if m.get("id") == entry), None)
+    if idx is None:
+        return None
+    return next((m.get("id") for m in reversed(messages[:idx])
+                 if m.get("type") == "user" and m.get("id")), None)
+
+
 # @beacon[
 #   id=oc-manager-fork@start_conductor,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=An OpenCode Conductor's fork --self (contract [ap:CCKOJZ] §9.2-§9.6), reached through oc_seat.start_conductor_fork only once CONDUCTOR_FORK_OPENCODE_RELEASED: admits only its program's live registry-bound Conductor (a Manager, fork, worker, helper or seat is refused, Nothing started), proves the call by shellID with conductor_fork_door's words, checks the room, then the Manager door's native transaction (start lock, one call one fork, no cap, Kimi gate, fork before the boundary, --variant by set_model, launch PATCH) with §9.4's metadata and title, its base's Conductor target (R6), the beside lines and §9.6's first message sent alone.,
+#   comment=An OpenCode Conductor's fork --self (contract [ap:CCKOJZ] §9.2-§9.6, [ap:1AJIEE] §6.3), reached through oc_seat.start_conductor_fork: admits only its program's live registry-bound Conductor (a Manager, fork, worker, helper or seat is refused, Nothing started), proves the call by shellID with conductor_fork_door's words, checks room and model guards, then transfers adopted wake episodes into the engine's serial handling action via oc_seat._manual_transfer/_wait_manual_turn (launching attempt 1 through the shared native transaction with the common page prompt and recording manual_launched) or, when unadopted/no delivered return, runs today's §9.6 fork unchanged.,
 # ]
 def start_conductor(*, returns, note, variant=None, allow_high_context=False, environ=None, seat=None):
     """Fork the calling OpenCode Conductor where it stands (oc_seat fork --self). The caller (OPENCODE_SESSION_ID) must
@@ -433,10 +448,6 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
                             who="Conductor")
     if used is None:
         print("⚠️ the Conductor's context reading is unknown (no measured model call); forking anyway", flush=True)
-    try:
-        quick = oc_seat.root_is_quick(program)
-    except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed
-        raise refuse(f"the root note of {program} could not be read for its policy.profile ({_first_line(e)})") from None
     model = dict(session.get("model") or {})
     if variant:
         model["variant"] = variant
@@ -460,6 +471,53 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
     metadata = {**oc_seat.launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
                                            default="CONDUCTOR.fork"), **metadata}
     title = f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}"
+    adopted = oc_seat._manual_transfer(
+        program, me, call=call,
+        choice={"effort": model.get("variant") or None, "model_ref": model_ref_str(model)},
+        n=n, input_id=lambda: _wake_input_id(me, entry))
+    if adopted is not None:   # spec [ap:1AJIEE] §6.3: an adopted return's self-call feeds the engine's serial lane
+        import conductor_fork_return
+        waited = oc_seat._wait_manual_turn(adopted, call=call, background=background)
+        if isinstance(waited, oc_seat.ConductorFork):
+            return waited
+        lane, action_record = waited
+        action = adopted["action"]
+        import oc_kimi_seats
+        allocated = None
+        with start_lock(me) as (claims, save):
+            try:
+                try:
+                    rows = oc_sessions()
+                except (OpenCodeError, OSError) as e:
+                    raise refuse(f"OpenCode's sessions could not be read ({_first_line(e)})") from None
+                one_call(me, call, claims, rows)
+                with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
+                    allocated = "starting"
+                    sid = allocate(me, call, entry, title, metadata, before, claims, save)
+                    allocated = sid
+                    lane.manual_launched(action, 1, sid, state="launching")
+                    print(f"🍴 CONDUCTOR FORK {sid} · fork of {me} (Conductor -{n:03d} of {program}) · "
+                          f"{model_ref_str(model)} · the engine's action {action}, attempt 1", flush=True)
+                    if variant:
+                        set_model(sid, model)
+                    prompt = conductor_fork_return.conductor_fork_return_prompt(
+                        sid=sid, base=me, n=n, program=program, record=action_record, runtime="opencode")
+                    mid = send_first(sid, prompt, oc_seat.send_stamp_for("launch", leg=1))
+                    settle_start(sid, call, mid, metadata, claims, save)
+                    lane.manual_launched(action, 1, sid, state="launched")
+            except oc_kimi_seats.SeatLimit as e:
+                lane.manual_launched(action, 1, "", state="refused", why=_first_line(e))
+                raise refuse("the Kimi Code plan has no open seat for the fork (above)") from None
+            except SystemExit as e:
+                if allocated is None:
+                    lane.manual_launched(action, 1, "", state="refused", why=_first_line(e))
+                raise
+        print(f"   first message {mid} · context {tokens:,}/{window:,} · boundary before {before}", flush=True)
+        return oc_seat.ConductorFork(sid, call, background)
+    try:
+        quick = oc_seat.root_is_quick(program)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed
+        raise refuse(f"the root note of {program} could not be read for its policy.profile ({_first_line(e)})") from None
     import oc_kimi_seats
     with start_lock(me) as (claims, save):
         try:
