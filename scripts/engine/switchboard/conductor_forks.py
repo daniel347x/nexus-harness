@@ -1103,9 +1103,14 @@ class ForkLane:
                "seats": [s for s in (target.get("role"), target.get("stands_for")) if isinstance(s, str)],
                "current": context.get("current") if isinstance(context.get("current"), dict) else {},
                "target_kind": target.get("kind"), "live_relay": self._live_relay(row["program"])}
-        material_context = (MATERIAL or self._material_context)(row["program"], act)
+        manifest = loads.load_manifest()
         inventory = self._base_inventory(row["program"], base, context)
-        return loads.packet_material(material_context, loads.load_manifest(), base_inventory=inventory), inventory
+        pages = {r["handle"] for r in manifest["sources"] if r["id"] in manifest["choices"]["init_model"]["one_of"]}
+        chosen = [e.get("handle") for e in (inventory or {}).get("entries") or [] if e.get("handle") in pages]
+        if len(chosen) == 1:                      # the base's own INIT model-rule result, as recorded; never a guess
+            act["init_model_page"] = chosen[0]
+        material_context = (MATERIAL or self._material_context)(row["program"], act)
+        return loads.packet_material(material_context, manifest, base_inventory=inventory), inventory
 
     def _state(self, program) -> dict:
         if STATE_READER is not None:

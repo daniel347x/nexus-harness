@@ -719,9 +719,10 @@ def test_packet_has_current_semantics_and_previous_job(env, monkeypatch):
 
     def material(program, act):
         current = {**docs, "[ap:STATE]": doc(env.notes["[ap:STATE]"], "[ap:STATE]", 100 + len(env.notes["[ap:STATE]"]))}
-        return {**deepcopy(POINTERS), **act, "sources": current}
+        recorded = {k: v for k, v in deepcopy(POINTERS).items() if k != "init_model_page"}   # U1 records no model page
+        return {**recorded, **act, "sources": current}
     monkeypatch.setattr(env.F, "MATERIAL", material)
-    startup = startup_material(material("[ap:PROG]", {}), manifest)["inventory"]
+    startup = startup_material(material("[ap:PROG]", {"init_model_page": "[ap:P7G3HA]"}), manifest)["inventory"]
     monkeypatch.setattr(env.F, "BASE_INVENTORY", lambda program, base: startup if base == "cc-conductor" else None)
     qualify(env, "ses_t3", at=1_900_000_000.0 + 600)
     third = fork_rows(env)[-1]
@@ -731,6 +732,7 @@ def test_packet_has_current_semantics_and_previous_job(env, monkeypatch):
     assert "Collect thread B." not in packet                                           # identified, not duplicated
     assert "core-marker" not in packet and "fixture-marker" not in packet             # standing bodies stay inherited
     assert "The generated card is inherited unchanged" in packet
+    assert "withdrawn:" not in packet and "new: " not in packet   # the base's own INIT model page, reused
     assert "Thread B: hold the audit" in packet and "Build the parser, then stop." in packet
     land(env, third["id"], "[ap:THREADC]", decided="Thread C: accept.")
     run_child(env, third["id"])
