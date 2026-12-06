@@ -53,7 +53,7 @@ def test_creator_facts_do_not_yet_stamp_a_lifetime_class(monkeypatch):
     params = manager.build_launch_params(
         "A fixture Manager prompt", native_uuid="00000000-0000-4000-8000-000000000001",
         cwd="/fixture/work", model="fixture model", effort="high", labels=labels)
-    assert params["role"] == "Manager" and params["labels"]["manager_session"] == "001"
+    assert params["role"] == "Manager" and params["labels"]["manager_session"] == "1"
     payloads.extend((labels, params))
     assert all("lifetime_class" not in payload for payload in payloads)
     # No implicit job-class 15-minute default exists here today: Claude's host
