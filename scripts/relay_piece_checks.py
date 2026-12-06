@@ -14,6 +14,8 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import yaml
 
@@ -492,7 +494,7 @@ def piece_check_rows(state: dict) -> dict:
                      "ruling": ruling, "socket": r.get("application"), "check_socket": r.get("socket")}
                     for r in records if r.get("application")]
     repairs = [{"series": series, "piece": r["piece"], "check": r.get("socket"), "ruling": ruling}
-               for r in records if r.get("action") == "reopen"]
+               for r in records if r.get("action") == "reopen" and not r.get("not_applied")]
     attempts = [{"series": series, "piece": r["piece"], "check": r["id"], "agent": a.get("agent"),
                  "session": a.get("session"), "status": a.get("status"),
                  "start": a.get("start"), "end": a.get("end")}
@@ -531,6 +533,160 @@ def _pending(store, reason: str = "") -> dict:
     return {"state": "pending", "checks": store.read().get("piece_checks", []), "reason": reason}
 
 
+def _stop(store, runtime, reason: str, problem: str = "", *, landing_stop="held", note: str = "") -> dict:
+    """Every stop of the check phase. The stop is journaled on the phase first, so a
+    re-entered owner, or a pass whose state moved, reaches the same stop; _finish_phase
+    then resolves the landing's checks together before the Conductor is woken."""
+    def edit(current):
+        phase = current.get("piece_check_phase") or {}
+        phase.setdefault("stop", {"reason": reason, "problem": problem or "",
+                                  "landing_stop": landing_stop, "note": note or reason})
+        current["piece_check_phase"] = phase
+    store.update(edit)
+    return _finish_phase(store, runtime, store.read())
+
+
+def _landing_records(state) -> list:
+    """This phase's landing's checks, with every earlier check of the same pieces
+    (a second check's stop carries both checks)."""
+    phase = state.get("piece_check_phase") or {}
+    records = state.get("piece_checks") or []
+    pieces = {c["piece"] for c in records
+              if c["leg"] == phase.get("leg") and c["evaluation"] == phase.get("evaluation")}
+    return [c for c in records if c["piece"] in pieces]
+
+
+def _unapplied_reopens(state) -> list:
+    """The landing's first cheap repairs already applied as a reopen whose piece the
+    series state does not yet hold in Re-opened under that check."""
+    phase = state.get("piece_check_phase") or {}
+    reopened = state.get("reopened") or {}
+    return [c for c in state.get("piece_checks") or []
+            if c["leg"] == phase.get("leg") and c["evaluation"] == phase.get("evaluation")
+            and c.get("action") == "reopen" and c.get("phase") == "applied" and c["number"] == 1
+            and (reopened.get(c["piece"]) or {}).get("check") != c.get("socket")]
+
+
+def _check_line(state, record) -> str:
+    ruling = (state.get("piece_check") or {}).get("ruling")
+    where = f" ({record['socket']})" if record.get("socket") else ""
+    text = (f"{record['piece']} check {record['number']}{where}: "
+            f"{record.get('line') or record.get('problem') or 'no check line'}")
+    if record.get("not_applied"):
+        return text + f" · not applied: {record['not_applied']}"
+    if record.get("action") == "reopen":
+        held = ((state.get("reopened") or {}).get(record["piece"]) or {}).get("check") == record.get("socket")
+        return text + (f" · re-opened under {ruling}" if held else "")
+    if record.get("action") == "release":
+        return text + f" · released under {ruling}"
+    return text
+
+
+def _stop_detail(state, stop: dict, extra: str = "") -> str:
+    """The stop's detail: the held causes, every check of the landing with its line and
+    what was applied, any piece left unchecked, then the stop's own problem."""
+    phase = state.get("piece_check_phase") or {}
+    lines = [phase.get("cause_detail", ""), *(_check_line(state, c) for c in _landing_records(state)),
+             *(f"{piece} · not checked" for piece in phase.get("queue") or [])]
+    problem = stop.get("problem") or ""
+    if problem and problem not in "\n".join(lines):
+        lines.append(problem)
+    return "\n".join(x for x in (*lines, extra) if x)
+
+
+def _stop_outcome(state, stop: dict, extra: str = "") -> dict:
+    return _escalate(state, stop["reason"], _stop_detail(state, stop, extra),
+                     landing_stop=stop["landing_stop"])
+
+
+def _not_applied(store, runtime, records: list, why: str) -> None:
+    """A landing's cheap reopen that no transition applied: its application node says so
+    and the series state records it, so no application claims a reopen the state does
+    not hold. The piece stays in done and the Conductor rules on it at the stop."""
+    for record in records:
+        if record.get("application"):
+            section = (f"## Not applied\n\n{record['piece']} was not re-opened: {why}. It stays in "
+                       f"done; the Conductor rules on it at the series stop.")
+            _, note = runtime.read(record["application"])
+            if section not in note:
+                runtime.append(record["application"], section)
+    def edit(current):
+        for record in records:
+            _record(current, record["id"]).update(not_applied=why, phase="escalated",
+                                                  problem=f"The reopen was not applied: {why}")
+    store.update(edit)
+
+
+OBSERVATION_BASIS = "The relay series owner's wait observation of the checker's done"
+
+
+def _observation_file(program) -> Path | None:
+    """The program's return projection, U1's OperationJournal convention
+    (``~/.local/state/opencode-companion/conductor-bookkeeping/<CORE>/returns.jsonl``,
+    as return_lanes.observation_file_for resolves it); a program with no [ap:…] core
+    keeps a named gap."""
+    match = re.search(r"\[ap:([A-Za-z0-9]+)\]", str(program or ""))
+    if match is None:
+        return None
+    return Path.home() / ".local/state/opencode-companion/conductor-bookkeeping" / match[1] / "returns.jsonl"
+
+
+def _observation_value(state, record) -> dict:
+    """One check as one return episode (contract §6.12): the checker's done and its
+    mechanical application together, the proved series and the actual checker session,
+    handled by script with no paid-call ids, its id stable across restarts and retries."""
+    program, series = state["program"], state["series"]
+    identity = json.dumps([program, series, record["id"]], ensure_ascii=False, separators=(",", ":"))
+    landed = record["landed"]
+    return {"program": program, "return_id": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
+            "returned_at": landed["at"].replace("+00:00", "Z"), "kind": "in_series_piece_check",
+            "series": series, "target_session": landed["session"], "handler": "script",
+            "handled_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "check": record["id"], "piece": record["piece"], "check_socket": record.get("socket"),
+            "verdict": (record.get("verdict") or {}).get("verdict"),
+            "application": record.get("application"), "completion_basis": OBSERVATION_BASIS}
+
+
+# @beacon[
+#   id=oc-relay@_observe,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Projects each resolved check whose checker's done was observed as one in_series_piece_check return through U1's observe_return: the value is stored in the series state first and published under the same id; a failed append keeps its error and is retried at the next resolution or phase end without gating any work.,
+# ]
+def _observe(store) -> None:
+    """Contract §6.12 for the relay's delegated checks: each check resolved by this owner
+    (applied, or stopped for the Conductor) is one ``in_series_piece_check`` episode in the
+    program's ``returns.jsonl``. The exact value is retained in the check record before it
+    is published; a projection failure keeps that value with its error, never undoes or
+    stops the phase, and is repaired under the same id."""
+    import conductor_bookkeeping
+    def due(record):
+        return (not record.get("observation") and record.get("phase") in RESOLVED_PHASES
+                and bool((record.get("landed") or {}).get("session")))
+    def stage(current):
+        for record in current.get("piece_checks") or []:
+            if due(record):
+                record["observation"] = {"value": _observation_value(current, record),
+                                         "published": False, "error": None}
+    state = store.read()
+    if any(due(record) for record in state.get("piece_checks") or []):
+        state = store.update(stage)
+    path = _observation_file(state.get("program"))
+    for record in state.get("piece_checks") or []:
+        observation = record.get("observation") or {}
+        if observation.get("published") is not False:
+            continue
+        error = "the program names no [ap:…] core; its projection path is unknown" if path is None else None
+        if path is not None:
+            try:
+                conductor_bookkeeping.observe_return(observation["value"], observation_file=str(path))
+            except Exception as exc:  # noqa: BLE001 — the pending value survives; work goes on
+                error = f"{type(exc).__name__}: {exc}"
+        def mark(current, check_id=record["id"], error=error):
+            _record(current, check_id)["observation"].update(published=error is None, error=error)
+        store.update(mark)
+
+
 RESOLVED_PHASES = ("applied", "escalated")
 
 
@@ -538,23 +694,25 @@ RESOLVED_PHASES = ("applied", "escalated")
 #   id=oc-relay@advance_piece_checks,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Advances the delegated check phase one journaled step at a time through capture start wait verdict application and the guarded reopen transition, escalating every non-plain outcome.,
+#   comment=Advances the delegated check phase one journaled step at a time through capture start wait verdict application and the guarded reopen transition; every stop is journaled and goes through the phase end so the landing's earlier cheap reopens are applied first (or recorded not applied) and the stop lists every check of the landing.,
 # ]
 def advance_piece_checks(store, runtime) -> dict:
     """One step of the relay's own check phase: pending belongs to this owner,
-    continued means the existing transition is durable, escalate carries the evidence."""
+    continued means the existing transition is durable, escalate carries the evidence.
+    A journaled stop is finished before anything else."""
     import oc_relay as R
     state = store.read()
     phase = state.get("piece_check_phase") or {}
     if not phase.get("active"):
         return {"state": "continued", "checks": state.get("piece_checks", []),
                 "reason": "The check phase is not active"}
+    if phase.get("stop"):
+        return _finish_phase(store, runtime, state)
     current = _record(state, phase["current"]) if phase.get("current") else None
     if state.get("cancel_requested") and (current is None or current.get("phase") in RESOLVED_PHASES):
-        _deactivate(store, "cancelled")
-        return _escalate(state, "cancelled",
-                         "The running check's result was collected; no repair or dependant was started",
-                         landing_stop=None)
+        return _stop(store, runtime, "cancelled",
+                     "The running check's result was collected; no repair or dependant was started",
+                     landing_stop=None, note="cancelled")
     if current is None:
         queue = phase.get("queue") or []
         if not queue:
@@ -571,13 +729,7 @@ def advance_piece_checks(store, runtime) -> dict:
     if current["phase"] == "resolved":
         return _resolve_verdict(store, runtime, current, current["verdict"])
     if current["phase"] == "escalated":
-        _deactivate(store, "escalated")
-        both = [c for c in state.get("piece_checks", []) if c["piece"] == current["piece"]]
-        lines = [f"{current['piece']} check {c['number']} ({c.get('socket')}): {c.get('line')}"
-                 for c in both if c.get("line")]
-        cause = (state.get("piece_check_phase") or {}).get("cause_detail", "")
-        return _escalate(state, "check_due", "\n".join(x for x in ([cause, *lines,
-                        current.get("problem") or ""]) if x))
+        return _stop(store, runtime, "check_due", current.get("problem") or "", note="escalated")
     return _pending(store, "The check is already applied")
 
 
@@ -626,9 +778,7 @@ def _capture_check(store, runtime, state, current) -> dict:
     try:
         packet = piece_check_packet(state, leg, current["piece"], current["number"])
     except ReturnRuleError as exc:
-        _deactivate(store, "packet")
-        detail = (state.get("piece_check_phase") or {}).get("cause_detail", "")
-        return _escalate(state, "check_due", "\n".join(x for x in (detail, str(exc)) if x))
+        return _stop(store, runtime, "check_due", str(exc), note="packet")
     title = (f"🔎 Piece check · {state['unit']} · S{state['n']} · {current['piece']} · {current['number']}")
     socket = None
     for child in runtime.children(state["series"]):
@@ -669,8 +819,7 @@ def _start_check(store, runtime, state, current) -> dict:
             record["unknown_since"] = (mapped.data or {}).get("unknown_since", record.get("unknown_since"))
         store.update(edit)
         if mapped.status == "stop":
-            _deactivate(store, "unknown start")
-            return _escalate(state, mapped.reason, mapped.detail)
+            return _stop(store, runtime, mapped.reason, mapped.detail, note="unknown start")
         time.sleep(1)
         return _pending(store, "The checker start cannot be observed yet")
     if found.value and found.value not in failed:
@@ -680,8 +829,7 @@ def _start_check(store, runtime, state, current) -> dict:
         return _pending(store, f"Adopted the checker session {found.value}")
     agents = (state.get("cast") or {}).get("piece_check") or []
     if not agents:
-        _deactivate(store, "no agent")
-        return _escalate(state, "start_refused", "No piece-check agent is armed")
+        return _stop(store, runtime, "start_refused", "No piece-check agent is armed", note="no agent")
     index = min(current.get("agent_index", 0), len(agents) - 1)
     agent = agents[index]
     output = io.StringIO()
@@ -700,8 +848,7 @@ def _start_check(store, runtime, state, current) -> dict:
                 record["agent_index"] = index + 1
         store.update(edit)
         if exhausted:
-            _deactivate(store, "start refused")
-            return _escalate(state, "start_refused", detail)
+            return _stop(store, runtime, "start_refused", detail, note="start refused")
         return _pending(store, f"The checker start was refused; trying {agents[index + 1]}")
     def edit(current_state):
         record = _record(current_state, current["id"])
@@ -724,7 +871,8 @@ def _wait_check(store, runtime, state, current) -> dict:
                     R.unavailable("start", first).record())
             store.update(flag)
         elif first.value:
-            return _record_failure(store, state, current, "provider_error", first.detail, advance_agent=True)
+            return _record_failure(store, state, current, "provider_error", first.detail, advance_agent=True,
+                                   runtime=runtime)
     mapped = R.wait_mapping(code, text=text, now=time.time(),
                             unknown_since=current.get("unknown_since"),
                             unknown_minutes=state["options"]["unknown_minutes"])
@@ -735,19 +883,24 @@ def _wait_check(store, runtime, state, current) -> dict:
         record["last_wait"] = {"code": code, "text": text, "check": mapped.record()}
     store.update(edit)
     if mapped.status == "stop":
-        return _record_failure(store, state, current, "failed", text or mapped.detail, advance_agent=False)
+        return _record_failure(store, state, current, "failed", text or mapped.detail, advance_agent=False,
+                               runtime=runtime)
     if code != 0:
         return _pending(store, "The checker is still running")
     def edit(current_state):
-        _record(current_state, current["id"]).update(phase="landed")
+        record = _record(current_state, current["id"])
+        record["phase"] = "landed"
+        # The actual checker's done as this owner observed it: the return clock of the
+        # check's one episode (§6.12). A follow-up on the same session keeps it.
+        if (record.get("landed") or {}).get("session") != record["session"]:
+            record["landed"] = {"session": record["session"], "at": R.utc_now()}
     store.update(edit)
     return _pending(store, "The checker landed")
 
 
-def _record_failure(store, state, current, status, detail, *, advance_agent) -> dict:
+def _record_failure(store, state, current, status, detail, *, advance_agent, runtime) -> dict:
     import oc_relay as R
     if current.get("restarted"):
-        _deactivate(store, status)
         problem = f"The piece checker {status} twice: {detail}"
         def edit(current_state):
             record = _record(current_state, current["id"])
@@ -755,8 +908,7 @@ def _record_failure(store, state, current, status, detail, *, advance_agent) -> 
                 record["attempts"][-1].update(status=status, detail=str(detail), end=R.utc_now())
             record.update(problem=problem, phase="escalated")
         store.update(edit)
-        cause = (state.get("piece_check_phase") or {}).get("cause_detail", "")
-        return _escalate(state, "check_due", "\n".join(x for x in (cause, problem) if x))
+        return _stop(store, runtime, "check_due", problem, note=status)
     def edit(current_state):
         record = _record(current_state, current["id"])
         if record.get("attempts"):
@@ -779,15 +931,13 @@ def _land_check(store, runtime, state, current) -> dict:
         has_report = read_landing(note).state != "none"
         if not has_report and not current.get("followup_sent"):
             return _record_failure(store, state, current, "no_report",
-                                   "The checker landed no report", advance_agent=False)
+                                   "The checker landed no report", advance_agent=False, runtime=runtime)
         if current.get("followup_sent"):
-            _deactivate(store, "line still unclear")
             problem = f"The check line is still unclear after one follow-up: {exc}"
             def edit(current_state):
                 _record(current_state, current["id"]).update(problem=problem, phase="escalated")
             store.update(edit)
-            cause = (state.get("piece_check_phase") or {}).get("cause_detail", "")
-            return _escalate(state, "check_due", "\n".join(x for x in (cause, problem) if x))
+            return _stop(store, runtime, "check_due", problem, note="line still unclear")
         message = (f"BACK from the relay\nPIECE CHECK line: {exc}\n"
                    f"End this note with exactly one line: PIECE CHECK · {current['piece']} · "
                    f"accept | repair: cheap | repair: frontier | contract · ‹your one-line reason›\n"
@@ -800,13 +950,11 @@ def _land_check(store, runtime, state, current) -> dict:
         result = runtime.resume_leg(leg_like, message, lambda scope: None, lambda observation: None,
                                     state["options"]["stall_minutes"])
         if result.get("guard_refused") or result.get("code") not in (0, 2):
-            _deactivate(store, "follow-up refused")
             problem = f"The checker follow-up was refused: {result.get('text', '')}"
             def edit(current_state):
                 _record(current_state, current["id"]).update(problem=problem, phase="escalated")
             store.update(edit)
-            cause = (state.get("piece_check_phase") or {}).get("cause_detail", "")
-            return _escalate(state, "check_due", "\n".join(x for x in (cause, problem) if x))
+            return _stop(store, runtime, "check_due", problem, note="follow-up refused")
         def edit(current_state):
             _record(current_state, current["id"]).update(
                 followup_sent=True, phase="followup" if result.get("code") == 2 else "landed")
@@ -838,8 +986,11 @@ def _resolve_verdict(store, runtime, current, verdict) -> dict:
             if current["id"] not in phase.setdefault("resolved", []):
                 phase["resolved"].append(current["id"])
         store.update(edit)
+        _observe(store)
         return _pending(store, f"{piece} accepted under {ruling}")
     if verdict["verdict"] == "repair: cheap" and current["number"] == 1:
+        # The reopen itself is the phase end's guarded transition, which also runs
+        # before any later stop of this landing (_finish_phase).
         application = _capture_application(store, runtime, state, current, "reopen",
                                            f"{piece} re-opened for repair under {ruling}; its check "
                                            f"{current['socket']} is kept in Re-opened")
@@ -851,18 +1002,12 @@ def _resolve_verdict(store, runtime, current, verdict) -> dict:
             if current["id"] not in phase.setdefault("resolved", []):
                 phase["resolved"].append(current["id"])
         store.update(edit)
+        _observe(store)
         return _pending(store, f"{piece} re-opened for repair under {ruling}")
-    _deactivate(store, f"{verdict['verdict']}")
-    both = [c for c in state.get("piece_checks", []) if c["piece"] == piece]
-    lines = [f"{piece} check {c['number']} ({c.get('socket')}): {c.get('line')}"
-             for c in both if c.get("line")]
-    if not lines:
-        lines = [f"{piece} check {current['number']}: {verdict['verdict']} · {verdict['reason']}"]
-    cause = (state.get("piece_check_phase") or {}).get("cause_detail", "")
     def edit(current_state):
         _record(current_state, current["id"]).update(problem=verdict["verdict"], phase="escalated")
     store.update(edit)
-    return _escalate(state, "check_due", "\n".join(x for x in ([cause, *lines]) if x))
+    return _stop(store, runtime, "check_due", note=verdict["verdict"])
 
 
 def _capture_application(store, runtime, state, current, action, outcome) -> str:
@@ -890,29 +1035,58 @@ def _capture_application(store, runtime, state, current, action, outcome) -> str
     return handle
 
 
+# @beacon[
+#   id=oc-relay@_finish_phase,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=The check phase's end and every stop: the landing's applied cheap reopens go through prepare_resume_inputs and resume_legs under the owner witness and revision recheck, then the owner continues or takes the journaled stop with every check of the landing; a reopen the transition refuses or a cancelled stop leaves is recorded not applied and its application says so.,
+# ]
 def _finish_phase(store, runtime, state) -> dict:
+    """The phase's end. The landing's applied cheap reopens go through the guarded resume
+    transition (prepare_resume_inputs, then resume_legs under the series lock with the
+    owner witness and revision rechecked). With no stop the owner continues; with a
+    journaled stop the series stops for the Conductor afterwards, the reopens already in
+    Re-opened, and the detail lists every check of the landing. A reopen the transition
+    refuses, or one a cancelled stop leaves, is recorded as not applied and its
+    application says so: no application claims a reopen the state does not hold."""
     import oc_relay as R
+    _observe(store)
+    state = store.read()
     checks = state.get("piece_checks") or []
     phase = state.get("piece_check_phase") or {}
+    stop = phase.get("stop")
     if phase.get("transitioned"):
-        _deactivate(store, "transitioned")
+        _deactivate(store, (stop or {}).get("note") or "transitioned")
+        if stop:
+            return _stop_outcome(store.read(), stop)
         return {"state": "continued", "checks": checks, "reason": "The delegated checks completed"}
-    resolved = phase.get("resolved") or []
-    applied = [c for c in checks if c["id"] in resolved and c.get("phase") == "applied"]
-    if not applied:
-        _deactivate(store, "nothing applied")
-        return {"state": "continued", "checks": checks, "reason": "No delegated check was applied"}
-    reopens = [(c["piece"], c["socket"]) for c in applied
-               if c.get("action") == "reopen" and c["number"] == 1]
+    if stop:
+        reopens = _unapplied_reopens(state)
+        if reopens and stop["landing_stop"] != "held":
+            # A cancelled series takes no transition past its landing.
+            _not_applied(store, runtime, reopens,
+                         f"the series stopped ({stop['reason']}) before the reopen transition")
+            reopens = []
+        if not reopens:
+            _deactivate(store, stop["note"])
+            return _stop_outcome(store.read(), stop)
+        detail = _stop_detail(state, stop)
+    else:
+        resolved = phase.get("resolved") or []
+        applied = [c for c in checks if c["id"] in resolved and c.get("phase") == "applied"]
+        if not applied:
+            _deactivate(store, "nothing applied")
+            return {"state": "continued", "checks": checks, "reason": "No delegated check was applied"}
+        reopens = [c for c in applied if c.get("action") == "reopen" and c["number"] == 1]
+        detail = "\n".join(x for x in [
+            phase.get("cause_detail", ""),
+            *[f"{c['piece']} check {c['number']}: {c.get('line')}" for c in applied]] if x)
     orders = []
-    for piece, socket in reopens:
-        orders.append(("--reopen", piece))
-        orders.append(("--check", socket))
+    for record in reopens:
+        orders.append(("--reopen", record["piece"]))
+        orders.append(("--check", record["socket"]))
     args = argparse.Namespace(orders=orders, ruling=state["piece_check"]["ruling"],
                               acceptance_changed=[], audit_deferred=False)
-    detail = "\n".join(x for x in [
-        phase.get("cause_detail", ""),
-        *[f"{c['piece']} check {c['number']}: {c.get('line')}" for c in applied]] if x)
     outcome = state.get("outcome") or {}
     if outcome.get("landing_stop") != "held":
         def save_outcome(current_state):
@@ -922,9 +1096,11 @@ def _finish_phase(store, runtime, state) -> dict:
     try:
         admitted = R.prepare_resume_inputs(store.read(), args, runtime)
     except R.FormError as exc:
+        if reopens:
+            _not_applied(store, runtime, reopens, f"the mechanical reopen was refused: {exc}")
         _deactivate(store, "transition refused")
-        return _escalate(store.read(), "check_due",
-                         "\n".join(x for x in (detail, f"The mechanical reopen was refused: {exc}") if x))
+        return _stop_outcome(store.read(), stop or {"reason": "check_due", "landing_stop": "held"},
+                             f"The mechanical reopen was refused: {exc}")
     revised = store.read()["revision"]
     with store.locked() as lock:
         current = store._load(lock)
@@ -935,8 +1111,14 @@ def _finish_phase(store, runtime, state) -> dict:
             return {"state": "pending", "checks": current.get("piece_checks", []),
                     "reason": "The state moved during the check transition"}
         R.resume_legs(current, args, admitted)
-        current["outcome"] = None
-        current["piece_check_phase"] = {**phase, "active": False, "transitioned": True}
+        current["piece_check_phase"] = {**current["piece_check_phase"], "active": False, "transitioned": True}
+        # A stop keeps its held outcome, so an owner lost before finish() still leaves
+        # the stop for the Conductor's ruled resume, never a silent continuation.
+        current["outcome"] = None if not stop else {
+            "code": 3, "reason": stop["reason"], "detail": _stop_outcome(current, stop)["detail"],
+            "landing_stop": stop["landing_stop"]}
         store._save(lock, current)
+    if stop:
+        return _stop_outcome(store.read(), stop)
     return {"state": "continued", "checks": store.read().get("piece_checks", []),
             "reason": "The delegated checks completed and the transition is durable"}
