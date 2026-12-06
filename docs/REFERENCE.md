@@ -1612,7 +1612,8 @@ would look at, starting and writing nothing.
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`store.EVENT_KINDS`, unit 2's spec [ap:VXED27] §7), each with one writer and one meaning.
 Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · waiting · gone), `steer.arrived`
-(with its cause), `leg.changed`, `conductor.seated`, `conductor.gone`. The Switchboard's verdicts and decisions:
+(with its cause), `leg.changed` (a landed leg's with the `episode` its landing is attributed to), `conductor.seated`,
+`conductor.gone`. The Switchboard's verdicts and decisions:
 `socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
 watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
 is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
@@ -1681,6 +1682,17 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   `shape.json`) takes each leg's status from the same leg rows as the program view, the journal giving only its times;
   a leg known only from the rows is listed in `unplaced`, never drawn, and `shape.journal` and the `coverage` sentence
   name where the program's journal begins (the store keeps 30 days) instead of claiming its first day.
+- **Session lifecycle** (U05, design [ap:E7O4O0] §2.5–3.3): a leg is a direct child whose stored record kind is
+  `socket` (no name tag decides; a leg row a stored kind contradicts leaves the views). A leg row records its landing's
+  episode (`execution_id`, `message_uuid`; `attributed` `named` by the Result's own header lines right after its
+  heading, else `observed`) and the note's `note_revision`; an earlier episode's Result does not land the socket, so a
+  follow-up (a send stamp `launch` or `follow-up`, the session's `assignment`) reopens it as `running` until its own
+  Result; a question does not. OpenCode's phase is one decision, `engine.meta.opencode.observe` (through
+  `oc_seat.wait_phase`): a pending inbox reads `waiting`, an unreadable work read `unknown`, archive is a fact and
+  only a 404 is `gone`; the step reads OpenCode before the Claude host and an idle session's inbox when it is updated
+  (CF-06). Session rows take a store-wide `version` under an index identity (`index.session_changes`). Each start
+  stamps `lifetime_class` (`vocab`; SessionView reads it, `unknown` unstamped); `Meta.claims(ids)` reads standing,
+  base and watch claims, none admitted as a hold; `engine.meta.holds.decider` is the typed decider.
 - **The files:** each program's diary (`events.jsonl`, its journal events, appended) and shape (`shape.json`) under
   `‹library_dir›/engine/programs/‹program›/`, written by the keeper's Program Core step. They are exports, rebuildable,
   never read to decide anything; backed up as group L ([backup](backup.md)).
