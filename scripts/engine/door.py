@@ -2,15 +2,16 @@
 
 What a caller learns:
 
-- ``door.send(session, text, *, key, label, when="now")`` → a ``Receipt``. ``session`` is an exact ``cc-…`` (Claude)
-  or ``ses_…`` (OpenCode) id; whom to send to is the caller's question (Seats and Meta resolve addresses), never the
+- ``door.send(session, text, *, key, label, when="now")`` → a ``Receipt``. ``session`` is an exact ``cc-…`` (Claude),
+  ``agy-…`` (Antigravity) or ``ses_…`` (OpenCode) id; whom to send to is the caller's question, never the
   Door's. ``key`` makes the send once-only: the same key never produces a second message, however often it is sent
   and whatever crashed in between. ``label`` is who speaks: a sender of the label grammar (``"Seat allocator"``,
   ``"Inbox-037"`` …), composed as that sender's own message, or a mapping of ``oc_steer.compose``'s voice
   (``sender``, ``rules``, ``nnn``, ``under``, ``reply``, ``via``, ``adds``, ``reminder``, ``worker_reminder``) plus
   ``who``, the send stamp's identity (default: the engine, a script). ``when="now"`` lands at the session's next tool
   step; ``when="idle"`` never enters a turn in progress (OpenCode holds it until the turn ends; a busy Claude session
-  refuses it, nothing sent, and the caller sends the same key again later).
+  refuses it, nothing sent, and the caller sends the same key again later). Antigravity is always idle-only:
+  a typed busy refusal follows that same existing retry path, even for ``now``.
 - ``door.receipt(key)`` → the key's ``Receipt`` (reconciled with the session's own record when the act had no final
   outcome), or ``None`` when nothing was ever intended under it.
 
@@ -21,8 +22,8 @@ A receipt's ``state``:
   uncertain  the session's record contradicts the intent, or the host could not confirm delivery: never replayed.
   refused    nothing was sent (the session refused it before anything was written): the key is free again.
 
-What it hides: the two adapters (Claude through the host: exact UUIDs, the Send gate, resume of an ended session, idle
-admission; OpenCode: a caller-chosen ``msg_`` id and its exact evidence), both reached through ``oc_steer``'s own
+What it hides: runtime adapters (native host exact UUIDs, Send gates, same-execution resume and idle admission;
+OpenCode caller-chosen ``msg_`` ids and exact evidence), reached through the existing send owners and ``oc_steer``'s
 exact-receipt sends, so labels and send stamps stay that one composer's (``oc_steer.compose``, ``steer_stamp``); the
 message id and recipient written through ``store.once(key)`` before the send; reconciliation by that exact id, so a
 retry never sends a second message.
@@ -417,11 +418,16 @@ def _agy_native(receipt: dict, session: str, message_id: str) -> Native:
         return Native("uncertain", "the native receipt names a different execution or message UUID; never replayed")
     text = receipt.get("submitted") if isinstance(receipt.get("submitted"), str) else None
     state = oc_agy.receipt_state(receipt)
+    if text is None or receipt.get("original") != text:
+        return Native("uncertain", "the native receipt has a different body or lacks exact input bytes; never acknowledged",
+                      text)
     if state in ("completed", "consumed"):
         return Native("delivered", f"Antigravity {state} this input", text)
     if state == "consumption_unknown" or state in ("uncertain", "cancelled", "withheld"):
         return Native("uncertain", f"native consumption is {state}; query only, never replayed", text)
-    return Native("pending", f"native receipt {state}: accepted input is not yet consumed", text)
+    if state in ("accepted", "admitted"):
+        return Native("pending", f"native receipt {state}: accepted input is not yet consumed", text)
+    return Native("uncertain", f"native receipt state {state} does not prove admission or consumption; never replayed", text)
 
 
 class OpenCodeAdapter:

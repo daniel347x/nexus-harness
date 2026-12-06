@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """List a Manager's background doorbells and still-running starts, without changing anything.
 
-    oc.sh doorbells                         # this conversation, from CC_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID
+    oc.sh doorbells                         # this conversation, from its runtime's own execution identity
     oc.sh doorbells --manager cc-12345678   # a Claude Manager conversation (a unique cc- prefix works)
     oc.sh doorbells --manager ses_e817ae9a  # an OpenCode Manager session (a unique ses_ prefix works)
+    oc.sh doorbells --manager agy-12345678  # a stored native Manager (a unique agy- prefix works)
     oc.sh doorbells --session 226           # Manager-Session label, possibly several conversations
     oc.sh doorbells --all
 
-Both Manager kinds are shown. A Claude Manager's bells are its host background tasks; an OpenCode
+All three Manager runtimes are shown. Native Neon Managers use the existing host's stored role selection,
+state task coverage and waiter registry; unexposed task commands do not invent a target. A Claude Manager's bells
+are its host background tasks; an OpenCode
 Manager's are its live native shells (`/api/shell` — version 2.0.24's ShellGroup, "List currently
 running shell commands", Location-scoped) whose command is a recognized doorbell (`seat wait`, a
 `--fork-self` call, a timer). `/api/job` is not a public route in that version: Job is a core

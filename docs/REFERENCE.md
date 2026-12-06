@@ -1042,6 +1042,11 @@ A Manager on **any OpenCode model**, or on Claude Code, forks its own conversati
 "engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool and the Universal Program tool, all mean
 this call: he never picks a tool.
 
+Native Neon Manager self-fork launch is still pending the invocation-bound shell witness in this trial checkpoint.
+Its shared worker prompt, stored fork inventory and socketless `turn_reply` bell are prepared, but a historical
+matching hook is not proof of the shell making the call. The existing native fork owner is reused when that
+interface is supplied; no second fork engine or Claude-style context refusal is added.
+
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row IMPL.repair --title 'fix X'
 # A sub-session's stamp goes before quick; --forklift is a hint that Dan asked for a program:

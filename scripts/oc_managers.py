@@ -8,10 +8,10 @@ conversation, backend, busy or idle); every 🟢 open and 🔚 closed (not yet f
 number, page handle and conversation (🔭 = the watch, a page tagged #mgr-watch); whom a program's question reaches now
 (`Programs ask:`, current_target); which sub-session runs the watch (`Watch:`, current_watch); the allocator agent
 (`Allocator:`) and the inbox agent (`Inbox:`); which of these the caller is (--session NNN[-x], else its own
-conversation, CC_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID: a Manager, or a Conductor, worker, lead seat, helper or
+conversation, CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID: a Manager, Conductor, worker, helper or
 other session, caller_identity); and whom the caller may steer. --json prints the same as one object. Read-only.
 
-A conversation is found by the Manager-Session number in its title or labels (oc_doorbells' readers, both backends).
+A conversation is found by its typed Manager-Session number (oc_doorbells' stored role and session readers).
 When several carry one number, the most recently active one is shown and the output says so.
 
 Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them with steer_rule, on this same state):

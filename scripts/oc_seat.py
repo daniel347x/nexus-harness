@@ -3766,11 +3766,24 @@ def fork_rows(host) -> list[dict]:
     return list_all(host.call, summary=True)
 
 
+# @beacon[
+#   id=oc-seat@live_manager_forks,
+#   slice_labels=opc-manager,opc-claude-seats,
+#   kind=ast,
+#   comment=The existing Manager fork count and inventory reader uses each runtime's own stored work evidence; native agy children come from parent selection and shared occupancy, never Claude failure markers or title inference.,
+# ]
 def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> list[dict]:
     """The Manager's busy forks, plus unsent starts within oc_claude.UNSENT_GRACE. Summary rows retain the input and
     launch fields; if either is absent, read state for this Manager's forks only (`rows`: already listed, else
     fork_rows). A definite unsent failure's exact-id marker releases its slot; accepted input overrides that marker.
-    Native OpenCode forks use their active/inbox/allocated-start facts, including the older socket route."""
+    Native OpenCode forks use their active/inbox/allocated-start facts; Antigravity uses its stored parent selector
+    and existing occupancy projection, never Claude input-failure markers or another lifecycle rule."""
+    if manager.startswith("agy-"):
+        if rows is None:
+            rows = (oc_agy.call(host, "select", by="parent", value=manager) or {}).get("rows") or []
+        return [r for r in rows if (
+            (r.get("forked_from") or (r.get("labels") or {}).get("forked_from")) == manager
+            and (r.get("occupied") if "occupied" in r else oc_agy.socket_occupied(r)))]
     if manager.startswith("ses_"):
         from oc_manager_fork import live_forks
         return live_forks(manager, rows)
@@ -3800,10 +3813,12 @@ def fork_precheck(me: str, call: str, *, cap: int | None, beside: list | None = 
     MAX_LIVE_MANAGER_FORKS; None for a Conductor's, whose one-at-a-time is doctrine, §14), and one fork per call (the
     proved call's tool id as a fork_call label). `beside` (a Conductor's door) is filled from the same read with the
     base's live Conductor forks, so two calls seconds apart cannot both miss each other; listing them never refuses.
-    Raises SystemExit, Nothing started."""
+    Raises SystemExit, Nothing started. Native agy callers use the same check over the stored parent selector,
+    inside their existing per-Manager start and claim lock."""
     def precheck(h) -> None:
         """Inside the start lock: one read (fork_rows) for live forks and one fork per call."""
-        rows = fork_rows(h)
+        rows = ((oc_agy.call(h, "select", by="parent", value=me) or {}).get("rows") or []
+                if me.startswith("agy-") else fork_rows(h))
         if beside is not None:   # §6: the door only tells the base and the new fork
             try:
                 beside[:] = [r for r in live_manager_forks(h, me, rows)
@@ -5903,7 +5918,7 @@ def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = Fa
 #   id=oc-seat@launched_conductors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Find a forklift's Conductors only by launched_by: inventory by launched_by under today's two-week bound on a host that answers the questions (its summaries carry the accepted input, so no per-hit state), else every default-window Claude summary page and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; fast Claude attempts preserve missing-backend evidence without gating an OpenCode forklift.,
+#   comment=Find a forklift's Conductors only by typed launched_by facts: retain existing Claude and OpenCode readers, and for a native Manager fork include stored native worker or Conductor role selections with standing_role conductor. Fast unavailable-source reads stay qualified; no registry mutation or successor inference.,
 # ]
 def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None]:
     """The Conductors whose `launched_by` names `fork` → ([{id, backend, root, quick, ignited}], why OpenCode could not
@@ -5913,7 +5928,8 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     last_input_uuid; OpenCode: a user message in its history or inbox); one that never was is a launch that failed
     after its record existed. Asks inventory by launched_by on a host that answers the questions and keeps today's
     two-week bound on those rows (the host's own default window, [ap:BQKQDF] item 59: all ages answered differently
-    on the live store), else exhausts the default-window Claude summary pages; reads no registry."""
+    on the live store), else exhausts the default-window Claude summary pages; reads no registry. A native fork
+    includes native launches by their stored role and exact launched_by label, never a title or report guess."""
     found = []
     claude_unknown = None
     asked = False
@@ -5928,7 +5944,7 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
         else:
             records = list_all(call, summary=True)
     except oc_backend.SeatError as e:
-        if not fork.startswith("ses_"):
+        if not fork.startswith(("ses_", "agy-")):
             raise
         records = []
         claude_unknown = "Claude host unavailable: " + str(e).splitlines()[0][:160]
@@ -5940,6 +5956,23 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
         state = r if asked else (host.call("state", execution_id=eid, wait=False) or {})
         found.append({"id": eid, "backend": "claude", "root": r.get("program") or labels.get("program_core") or "?",
                       "quick": bool(labels.get("quick_program")), "ignited": bool(state.get("last_input_uuid"))})
+    native_unknown = None
+    if fork.startswith("agy-"):
+        try:
+            native_host = oc_agy.connect(wait=False)
+            native_rows = []
+            for role in ("worker", "conductor"):
+                native_rows.extend((oc_agy.call(native_host, "select", by="role", value=role) or {}).get("rows") or [])
+            for record in native_rows:
+                labels = record.get("labels") or {}
+                if labels.get("launched_by") != fork or "conductor" not in (
+                        record.get("role"), labels.get("standing_role")):
+                    continue
+                found.append({"id": record["execution_id"], "backend": "antigravity",
+                              "root": record.get("program") or labels.get("program_core") or "?",
+                              "quick": bool(labels.get("quick_program")), "ignited": bool(record.get("last_input_uuid"))})
+        except (oc_backend.SeatError, OSError) as error:
+            native_unknown = "Antigravity host unavailable: " + str(error).splitlines()[0][:160]
     try:
         for s in oc_sessions():
             md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
@@ -5950,8 +5983,9 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
             found.append({"id": sid, "backend": "opencode", "root": md.get("program") or "?",
                           "quick": bool(md.get("quick_program")), "ignited": ignited})
     except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a Sol Conductor cannot be ruled out
-        return found, (str(e).splitlines()[0][:160] if str(e) else type(e).__name__)
-    return found, claude_unknown
+        return found, "; ".join(filter(None, [claude_unknown, native_unknown,
+                                               str(e).splitlines()[0][:160] if str(e) else type(e).__name__]))
+    return found, "; ".join(filter(None, [claude_unknown, native_unknown])) or None
 
 
 PENDING_OWNER = ("Pending moves no launch to you: an ordinary handover stays its Conductor's even late, and you launch "
@@ -6183,7 +6217,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 #   id=oc-seat@fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Manager fork's one bell (the call's own and `wait --fork`, alias --forklift), on either runtime, deciding after the fork ends by launched_conductors. Launched nothing: rings now with its final message, a clean outcome on any ROUTE (STEERED pending files one inbox item as before); no final Result, or a failed wait, needs attention. One full program rings at its launch; one quick program by the doorbell (auto reads its RING line: NOW rings now, AT END waits through the inbox's own watch (inbox_claim_wait, claim_identity) or rings now when none covers; program also waits on the Conductor without an inbox); a refused claim takes that no-inbox path (headline and the Conductor's re-arm) when nothing watches the program any more; two or more ring once with every launch line. Raw codes, exact re-arms, remaining budget and handover checks kept; a failed launch lookup rings now with a warning line. Manager CLI notification normalization is outside this owner. Stage 1's mirrored row on the fork (engine.switchboard.waiting) is open while it waits, best-effort and quiet.,
+#   comment=The existing Manager fork bell across runtimes: native socketless children use oc_agy.wait_turn and exact committed turn_reply rather than one-shot socket collection; retain typed launch lookup RING choices Result requirements handover and existing Inbox claim fallback without another wait owner.,
 # ]
 def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
               keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic,
@@ -6201,7 +6235,8 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     fork), else (explicit program, no inbox) its Conductor's first stop under the Conductor's Bell; a refused claim
     takes that no-inbox path when nothing watches its program any more (the engine silent, its watch closed: auto rings
     now with its Conductor's re-arm, program waits on its Conductor). Two or more programs ring once, now, with every launch line. Both waits print
-    FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
+    FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2. Native Manager forks
+    are socketless worker turns, so their existing wait_turn reader supplies the final account."""
     from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
     t0 = clock()
     doorbell = doorbell or DEFAULT_FORK_DOORBELL
@@ -6215,7 +6250,11 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             if bell.refused:
                 return oc_backend.EXIT_HANDED_OVER
         final: list[str] = []
-        code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL, result_text=final)
+        if oc_backend.is_agy_handle(fork):
+            code = oc_agy.wait_turn(fork, max_s=max_s, superseded=bell.handed_over if bell else None,
+                                    tail=FORK_RESULT_TAIL, result_text=final)
+        else:
+            code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL, result_text=final)
         if code == oc_backend.EXIT_HANDED_OVER:
             return code
         if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):

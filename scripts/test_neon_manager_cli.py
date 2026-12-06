@@ -105,6 +105,14 @@ def test_native_manager_gate_is_explicit_and_ask_still_never_asks_a_manager():
     assert not host.sent
 
 
+def test_outbound_question_from_typed_native_manager_uses_the_existing_relay_identity(monkeypatch):
+    who = oc_managers.identity_of({"conversation": EID, "backend": "antigravity", "manager": False}, manager_record())
+    monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "260"})
+    message = oc_ask.compose("Report the current state.", who)
+    assert "Dan's question (relayed by Manager-Session-260)" in message
+    assert "Question from session" not in message
+
+
 @pytest.mark.parametrize("handle", ["primary", EID, EID[:12]])
 def test_manager_steer_routes_through_native_sender_and_keeps_dispatch_identity(monkeypatch, handle):
     host = ManagerHost()
@@ -208,3 +216,18 @@ def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_ta
     assert code == 0 and EID in output
     assert "task-1" in output and "native task command is not exposed" in output
     assert not host.sent
+
+
+def test_desk_notice_reaches_native_manager_with_the_existing_fixed_sender_and_receipt_hooks(monkeypatch):
+    host = ManagerHost()
+    directory = state(convs={EID: conv(EID, "260", backend="antigravity")}, ok={"antigravity": True})
+    directory["caller"] = {"kind": "session", "conversation": "ses_desk_worker", "manager": False,
+                           "label": "session ses_desk_worker", "reply": None}
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(oc_steer, "manager_record_home", lambda *a: asyncio.sleep(0, result=("[ap:HOME99]", "fixture")))
+    monkeypatch.setattr(oc_steer, "record_delivered", lambda *a, **k: asyncio.sleep(0, result=0))
+    delivered = []
+    result = asyncio.run(oc_steer.run_manager(args(desk=241, on_delivered=delivered.append),
+                                             "A Desk finding.", "primary", state=directory))
+    assert result == 0 and host.sent[0]["submitted"].startswith("Desk-241 writes:")
+    assert delivered[0]["message_id"] == host.sent[0]["message_uuid"]

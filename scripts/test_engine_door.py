@@ -504,3 +504,11 @@ def test_a_gone_antigravity_manager_is_resumed_before_the_one_send(monkeypatch):
     assert "resume" in operations and operations.index("resume") < operations.index("send")
     assert [params.get("execution_id") for operation, params in host.calls if operation == "resume"] == [AGY]
     assert host.send_calls[0]["execution_id"] == AGY and host.send_calls[0]["generation"] == 4
+
+
+def test_native_receipt_unknown_state_or_missing_exact_body_is_uncertain_not_an_admission():
+    from engine.door import _agy_native
+    mid = str(uuid.uuid4())
+    exact = {"execution_id": AGY, "message_uuid": mid, "original": "Exact words", "submitted": "Exact words"}
+    assert _agy_native({**exact, "status": "unknown"}, AGY, mid).state == "uncertain"
+    assert _agy_native({"execution_id": AGY, "message_uuid": mid, "consumed": True}, AGY, mid).state == "uncertain"
