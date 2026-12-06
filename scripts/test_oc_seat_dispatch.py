@@ -134,7 +134,8 @@ def test_an_opencode_fresh_worker(host, opencode):
                              "context_target": 0.4,
                              # the launch stamp: the socket's declared IMPLEMENTER → IMPL.primary by role
                              "stamp_v": 1, "row": "IMPL.primary", "row_by": "role", "leg": 1,
-                             "launcher": "oc_seat.dispatch"}
+                             "launcher": "oc_seat.dispatch",
+                             "lifetime_class": "job"}                       # its class (E7O4O0 §3.1, vocab)
     assert "⚠️" not in out                                               # a normal launch prints nothing new
     assert opencode["validated"] == [({"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}, {})]
     assert opencode["sent"] == [("ses_fresh1", oc_seat.dispatch_prompt(sid="ses_fresh1", socket="[ap:SOCK]",

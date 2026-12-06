@@ -198,6 +198,9 @@ class SessionView:
     coverage: dict = field(default_factory=dict)
     # the registry number of its Conductor (its own for a program's Conductor), ``rules.conductor_number``; None unknown
     conductor_n: int | None = None
+    # its lifetime class ([ap:E7O4O0] §3.1, ``vocab.class_of``): job · conductor · manager · standing · base, as its start
+    # stamped it; ``unknown`` for a session born before the stamp or by a creator that passes none (held, never reaped)
+    lifetime_class: str = "unknown"
 
 
 @dataclass(frozen=True)

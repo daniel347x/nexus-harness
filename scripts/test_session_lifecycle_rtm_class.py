@@ -1,7 +1,13 @@
-"""R5 d of [ap:XO8SQZ]: today's creators have no lifetime-class stamp.
+"""R5 d of [ap:XO8SQZ], flipped on purpose by U05 ([ap:DJYJQ4]): the creators'
+lifetime-class stamp of [ap:E7O4O0] section 3.1.
 
-[ap:E7O4O0] section 3.1 adds the distinct job/conductor/manager/standing/base
-class. Existing kind, host role and standing_role are facts, not that stamp.
+Every start built through ``engine.meta.vocab`` now stamps its class beside the
+other launch facts, derived from typed facts (kind, standing_role, launcher):
+job, base, standing, conductor. It is a label or metadata key, never a host
+record field. The Manager's launch labels are built outside vocab
+(``claude_manager_headless``) and are still unstamped: Meta reads a Manager by
+its place. The host's one global collection threshold is unchanged: section
+4.2's grace per class is the host build's.
 The test invokes pure metadata/label builders only, never launch itself.
 """
 from dataclasses import fields
@@ -13,25 +19,28 @@ from claude_headless.host import Host
 from engine.meta import vocab
 
 
-def test_creator_facts_do_not_yet_stamp_a_lifetime_class(monkeypatch):
-    assert "lifetime_class" not in {field.name for field in fields(vocab.Start)}
-    assert "lifetime_class" not in vocab.SPELLINGS
-    payloads = []
-    # Existing quick/dispatch/helper and warm-base creator vocabulary. A later
-    # class derivation must preserve these identities rather than rename kind.
-    for kind in ("seat", "helper", "warm"):
+def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
+    assert "lifetime_class" in {field.name for field in fields(vocab.Start)}
+    assert vocab.SPELLINGS["lifetime_class"] == ("lifetime_class", "lifetime_class", None)   # never a record field
+    stamped, records = [], []
+    # Existing quick/dispatch/helper and warm-base creator vocabulary: the class
+    # derivation preserves these identities rather than renaming kind.
+    for kind, cls in (("seat", "job"), ("helper", "job"), ("warm", "base")):
         start = vocab.Start(kind, quick=True, program="[ap:FIXTURE]", socket="[ap:SOCKET]")
         metadata = vocab.opencode(start)
         labels, record = vocab.claude(start)
         native_labels, native_record = vocab.antigravity(start)
         assert (metadata["kind"], labels["kind"], native_labels["kind"]) == (kind, kind, kind)
         assert metadata["program"] == record["program"] == native_record["program"] == "[ap:FIXTURE]"
-        payloads.extend((metadata, labels, record, native_labels, native_record))
+        assert metadata["lifetime_class"] == labels["lifetime_class"] == native_labels["lifetime_class"] == cls
+        records.extend((record, native_record))
 
     standing, provenance = vocab.antigravity(
         vocab.Start("seat", quick=True), standing_role="watch", result_required="false")
     assert (standing["kind"], standing["standing_role"], standing["result_required"]) == ("seat", "watch", "false")
-    payloads.extend((standing, provenance))
+    assert standing["lifetime_class"] == "standing"
+    records.append(provenance)
+    payloads = []
 
     # Actual Conductor builders, with caller/config reads supplied in memory.
     monkeypatch.setattr(oc_launch, "load_config", lambda: {"manager_session": "001"})
@@ -47,7 +56,10 @@ def test_creator_facts_do_not_yet_stamp_a_lifetime_class(monkeypatch):
     assert metadata["kind"] == labels["kind"] == "conductor"
     assert labels["registry_n"] == native_labels["registry_n"] == 2
     assert native_labels["standing_role"] == "conductor" and "kind" not in native_labels
-    payloads.extend((metadata, labels, native_labels, native_record))
+    assert metadata["lifetime_class"] == labels["lifetime_class"] == native_labels["lifetime_class"] == "conductor"
+    records.append(native_record)
+    assert vocab.class_of(metadata) == vocab.class_of({"labels": labels}) == "conductor"
+    assert vocab.class_of({"metadata": {"kind": "seat"}}) == "unknown"          # an unstamped session (§3.1)
 
     labels = manager.launch_labels({"drifted": []}, "001")
     params = manager.build_launch_params(
@@ -55,7 +67,9 @@ def test_creator_facts_do_not_yet_stamp_a_lifetime_class(monkeypatch):
         cwd="/fixture/work", model="fixture model", effort="high", labels=labels)
     assert params["role"] == "Manager" and params["labels"]["manager_session"] == "1"
     payloads.extend((labels, params))
+    # Still unstamped: the Manager's launcher builds its labels outside vocab (named in U05's Result).
     assert all("lifetime_class" not in payload for payload in payloads)
+    assert all("lifetime_class" not in record for record in records)        # a label, never a host record field
     # No implicit job-class 15-minute default exists here today: Claude's host
-    # still has one global three-hour default. Section 3.1/4.2 changes that.
+    # still has one global three-hour default. Section 4.2's grace is the host build's.
     assert inspect.signature(Host.__init__).parameters["collection_threshold"].default == 10800

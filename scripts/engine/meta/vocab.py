@@ -62,7 +62,15 @@ SPELLINGS: dict[str, tuple[str | None, str | None, str | None]] = {
     "manager_session": ("manager_session", "manager_session", None),
     "launched_by": ("launched_by", "launched_by", None),
     "quick_program": ("quick_program", "quick_program", None),
+    "lifetime_class": ("lifetime_class", "lifetime_class", None),
 }
+# The lifetime class a start stamps ([ap:E7O4O0] §3.1): what holds its process once its episode is closed. job: a quick
+# worker, helper, dispatched worker or fork (nothing); conductor: a program's Conductor (its own waits and watches);
+# manager: a Manager conversation (Dan); standing: a standing role's holder (its tenure); base: a parked warm base (its
+# claims). A session with no stamp reads ``unknown`` (``class_of``): held, never given the shortest grace.
+LIFETIME_CLASSES = ("job", "conductor", "manager", "standing", "base")
+# a Conductor started as a fork of itself (its own launchers): a conductor, not a job
+CONDUCTOR_LAUNCHERS = ("oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")
 # The other names a fact goes by, which OpenCode metadata may still carry from a fork's base and four readers still read
 # (`conductor`, the oldest spelling of the Conductor's id): an OpenCode start clears them.
 ALSO_CLEARED = {"conductor": ("conductor_id", "conductor", "owning_conductor")}
@@ -105,6 +113,7 @@ class Start:
     warm_sid: str | None = None            # that base's parked session (OpenCode)
     launched_by: str | None = None         # the session that launched a Conductor
     quick_program: bool | None = None      # a Conductor whose program was launched quick
+    lifetime_class: str | None = None      # job · conductor · manager · standing · base; None: derived (lifetime_class)
 
 
 def _handle(value):
@@ -145,7 +154,42 @@ def socket_line(title=None, *, note: str | None = None) -> str | None:
     return None
 
 
-def _facts(start: Start) -> dict:
+# @beacon[
+#   id=engine-meta@lifetime_class,
+#   slice_labels=opc-engine,opc-program-core,
+#   kind=ast,
+#   comment=The lifetime class a start stamps (E7O4O0 §3.1), from typed launch facts only: the Start's own class when given, else conductor (kind conductor, a standing_role of conductor, or a Conductor's self-fork launcher), standing (any other standing_role), base (a parked warm base), job (seat, helper, fork); else None (unstamped: reads unknown). A manager is stamped by its own launcher, never derived here.,
+# ]
+def lifetime_class(start: Start, own: dict | None = None) -> str | None:
+    """A start's lifetime class (§3.1 of [ap:E7O4O0]): ``start.lifetime_class`` when it names one of
+    ``LIFETIME_CLASSES``, else derived from typed facts only (its kind, a ``standing_role`` given among ``own``, its
+    launcher); None when nothing says (a reader then reads ``unknown``)."""
+    if start.lifetime_class in LIFETIME_CLASSES:
+        return start.lifetime_class
+    standing = (own or {}).get("standing_role")
+    launcher = (start.stamp or {}).get("launcher")
+    if start.kind == "conductor" or standing == "conductor" or launcher in CONDUCTOR_LAUNCHERS:
+        return "conductor"
+    if standing:
+        return "standing"
+    if start.kind == "warm":
+        return "base"
+    if start.kind in ("seat", "helper", "fork"):
+        return "job"
+    return None
+
+
+def class_of(source) -> str:
+    """The lifetime class a session's start stamped (OpenCode metadata, Claude or Antigravity labels, or a host record
+    through ``metadata_of``), else ``unknown`` (§3.1: an unstamped session is held, never closed automatically)."""
+    if isinstance(source, dict):
+        for holder in (source.get("metadata"), source.get("labels"), source):
+            if isinstance(holder, dict) and holder.get("lifetime_class") in LIFETIME_CLASSES:
+                return holder["lifetime_class"]
+    return "unknown"
+
+
+def _facts(start: Start, own: dict | None = None) -> dict:
     """Each fact's value, in the form both spellings write."""
     cid, number = (tuple(start.conductor) + (None, None))[:2] if start.conductor else (None, None)
     return {"kind": start.kind, "quick": start.quick, "program": _handle(start.program), "socket": _handle(start.socket),
@@ -156,7 +200,7 @@ def _facts(start: Start) -> dict:
             "fork_call": start.fork_call, "fork_mode": start.fork_mode, "forklift": start.forklift,
             "before": start.before, "seat_base": start.seat_base, "warm_sid": start.warm_sid,
             "manager_session": start.manager_session, "launched_by": start.launched_by,
-            "quick_program": start.quick_program}
+            "quick_program": start.quick_program, "lifetime_class": lifetime_class(start, own)}
 
 
 # @beacon[
@@ -171,7 +215,7 @@ def opencode(start: Start, **own) -> dict:
     metadata = dict(start.stamp or {})
     for names in ALSO_CLEARED.values():
         metadata.update(dict.fromkeys(names))
-    for fact, value in _facts(start).items():
+    for fact, value in _facts(start, own).items():
         metadata[SPELLINGS[fact][0]] = value
     metadata.update(own)
     return metadata
@@ -186,7 +230,7 @@ def opencode(start: Start, **own) -> dict:
 def claude(start: Start, **own) -> tuple[dict, dict]:
     """(the launch labels, the record fields) of a session started on the Claude host: labels only for what is known,
     record fields always (None where unknown)."""
-    facts = _facts(start)
+    facts = _facts(start, own)
     labels = {}
     for fact, value in facts.items():
         key = SPELLINGS[fact][1]
@@ -234,6 +278,7 @@ def metadata_of(record: dict) -> dict:
         "standing_role": labels.get("standing_role"),
         "quick": labels.get("quick"),
         "quick_program": labels.get("quick_program"),
+        "lifetime_class": labels.get("lifetime_class"),
         "parent_seat": record.get("parent") or labels.get("parent_seat"),
         "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
         "conductor_n": n, "manager_session": labels.get("manager_session"),

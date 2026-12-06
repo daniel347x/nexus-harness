@@ -1576,7 +1576,8 @@ class Meta:
                            _state(row, coverage),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
-                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")))
+                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")),
+                           _lifetime(row))
 
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False) -> ProgramView:
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
@@ -2022,6 +2023,13 @@ def _row_of(backend: str, found: dict, active=()) -> dict:
     if backend == "antigravity":
         return _antigravity_row(found)
     return _opencode_row(found, set(active))
+
+
+def _lifetime(row: dict) -> str:
+    """A session's lifetime class (§3.1 of [ap:E7O4O0]): what its start stamped (``vocab.class_of``); a Manager its
+    launcher does not stamp reads ``manager`` by its place (Meta's own typed reading, never a title); else ``unknown``."""
+    found = vocab.class_of(rules.metadata(row.get("facts") or {}) or row.get("facts") or {})
+    return "manager" if found == "unknown" and row.get("place") == "MANAGER" else found
 
 
 def _episode(leg: dict) -> dict:

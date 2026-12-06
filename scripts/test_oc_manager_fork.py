@@ -486,7 +486,7 @@ def expected_metadata(**over):
             "fork_entry": ENTRY, "fork_call": CALL, "fork_mode": "background", "manager_session": "227",
             "composer": "manager", "fork_launch_pending": True,
             "model_ref": "openrouter/deepseek-v4.1-flash-1017#high", "variant": "high",
-            "context_target": 0.65}
+            "context_target": 0.65, "lifetime_class": "job"}     # a quick fork worker's class (E7O4O0 §3.1)
     meta.update(over)
     return meta
 
