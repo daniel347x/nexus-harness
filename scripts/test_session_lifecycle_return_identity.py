@@ -1,6 +1,6 @@
 """U4: pin today's return identity seam, not the proposed lifecycle card.
 
-Contract: [ap:E7O4O0] rev 1, sections 8.1 U4 and 3.3. Section 3.3's later
+Contract: [ap:E7O4O0] rev 1.1, sections 8.1 U4 and 3.3. Section 3.3's later
 build must deliberately replace the asserted Neon failure with native evidence.
 All runtime and Workflowy reads below are local fixtures; no session is started.
 """

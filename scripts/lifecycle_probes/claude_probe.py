@@ -22,7 +22,7 @@ Native stdout and transcript files are read only. Their compact observations car
 byte offsets and SHA-256 witnesses, not copies of prompts or tool-result bodies.
 The census subcommand is read only, including for sessions this probe did not start.
 
-Prepared measurements for [ap:E7O4O0] rev 1, section 8.2 (run only after the hold):
+Prepared measurements for [ap:E7O4O0] rev 1.1, section 8.2 (run on operator follow-up):
     python3 scripts/lifecycle_probes/claude_probe.py run --assert L1 \
         --output /absolute/scratch/L1 --program '[ap:PROGRAM]' \
         --socket '[ap:FIRST]' --resume-socket '[ap:SECOND]'
@@ -33,7 +33,8 @@ Prepared measurements for [ap:E7O4O0] rev 1, section 8.2 (run only after the hol
 L1 adds a post-close native resume and final close, and writes verdict.json.
 L5 alone starts and warm-replaces a throwaway host, with a unique state directory
 and OC_CLAUDE_HOST_SOCKET used by every child command. It never invokes a service
-restart command. Its only signals are SIGTERM to the host subprocess it owns;
+restart command. Its signals are SIGTERM for warm departure and SIGKILL for the
+second trial's abrupt end during an admitted close, to its own host subprocess only;
 native sessions are closed through their runtime's ordinary close. Both modes
 record owned IDs before follow-up work and attempt cleanup on a discarded run.
 """
@@ -225,6 +226,7 @@ class Sampler:
                       "source_commit": (health.get("source") or {}).get("commit")}
         self.tracked: dict[int, str] = {}
         self.extra_roots: dict[int, str] = {}
+        self.bound_sessions: set[str] = set()
         self.socket_inodes: set[str] = set()
         self.tape = NativeTape(output / "native_events.jsonl")
         self.lock = threading.RLock()
@@ -267,6 +269,23 @@ class Sampler:
                 if expanded == selected:
                     break
                 selected = expanded
+            ancestry = set(selected)
+            bindings = {}
+            bound_ids = self.bound_sessions | ({self.sid} if self.sid else set())
+            for pid in table:
+                try:
+                    entries = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                names = []
+                for entry in entries:
+                    key, _, value = entry.partition(b"=")
+                    if key in (b"CC_CONTEXT_EXECUTION_ID", b"OC_MEMORY_CLAUDE_ID",
+                               b"AGY_CONTEXT_EXECUTION_ID") and value.decode(errors="replace") in bound_ids:
+                        names.append(key.decode())
+                if names:
+                    bindings[pid] = names
+            selected |= set(bindings)
             processes = [process_details(table[pid]) for pid in sorted(selected)]
             for row in processes:
                 self.tracked[row["pid"]] = row["start_ticks"]
@@ -351,6 +370,12 @@ class Sampler:
                       "host_target_fds": host_target_fds, "files": files, "stores": stores,
                       "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock,
                       "epoch": dict(self.epoch),
+                      "ancestry_processes": sorted(ancestry),
+                      "environment_bound_processes": [
+                          {"pid": pid, "start_ticks": table[pid]["start_ticks"], "binding_names": names}
+                          for pid, names in bindings.items()],
+                      "census_comparison": {"environment_only": sorted(set(bindings) - ancestry),
+                                            "ancestry_only": sorted(ancestry - set(bindings))},
                       "host_defunct_children": [row for row in table.values()
                                                if row["ppid"] == self.health["host_pid"]
                                                and row["state"] == "Z"],
@@ -566,6 +591,8 @@ class Probe:
         return json.loads(row[0]) if row else {}
 
     def remember_owned(self, session: str, backend: str) -> None:
+        with self.sampler.lock:
+            self.sampler.bound_sessions.add(session)
         if not any(row["session"] == session for row in self.owned):
             self.owned.append({"session": session, "backend": backend, "started_at": utc()})
             write_json(self.output / "owned_sessions.json", self.owned)
@@ -698,7 +725,7 @@ class Probe:
     #   id=claude-probe@Probe.assert_close,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Prepare L1 with two native Claude turns normal close and exact tree drain descriptor lock and retained-row proofs; assert the installed launch is collectable and resume the same conversation as a new generation before final cleanup closes it again.,
+    #   comment=Prepare L1 with two native Claude turns normal close and compared ancestry and environment-binding censuses plus drain descriptor lock and retained-row proofs; assert the installed launch is collectable and resume the same conversation as a new generation before final cleanup closes it again.,
     # ]
     def assert_close(self) -> None:
         """L1: two turns, close, tree/drain/row proof, resume the retained conversation, close again."""
@@ -720,6 +747,17 @@ class Probe:
         transcript = Path(second["native_transcript_path_expected"])
         prefix = transcript.read_bytes()
         counts_before = self.row_counts()
+        before_close = self.sampler.sample()
+        self.check("Both process censuses were recorded before close",
+                   bool(before_close["ancestry_processes"]) and bool(before_close["environment_bound_processes"]),
+                   ancestry=before_close["ancestry_processes"],
+                   environment=before_close["environment_bound_processes"],
+                   comparison=before_close["census_comparison"])
+        self.check("The native Claude process and its context helper were observed",
+                   any(is_claude_print(row) for row in before_close["processes"])
+                   and any(Path(arg).name in ("context_mcp.py", "cc_context_mcp.py")
+                           for row in before_close["processes"] for arg in row["argv"]),
+                   processes=before_close["processes"])
         self.close_owned(session)
         self.assert_closed_tree("First close", baseline)
         events = self.replay_owned(session)
@@ -802,19 +840,23 @@ class Probe:
                 return health
         raise TimeoutError("The throwaway host did not publish its own health witness")
 
-    def stop_isolated_host(self) -> None:
+    def stop_isolated_host(self, *, abrupt=False) -> None:
         # Popen owns this child until wait reaps it; no PID search or service stop.
-        self.isolated_host.terminate()
+        if abrupt:
+            self.isolated_host.kill()
+        else:
+            self.isolated_host.terminate()
         self.isolated_host.wait(timeout=self.args.command_budget)
         append_json(self.output / "isolated_hosts.jsonl", {
-            "at": utc(), "action": "Graceful departure of the owned throwaway host",
+            "at": utc(), "action": ("Abrupt end of the owned throwaway host" if abrupt
+                                    else "Graceful departure of the owned throwaway host"),
             "pid": self.isolated_host.pid, "exit_code": self.isolated_host.returncode})
 
     # @beacon[
     #   id=claude-probe@Probe.assert_restart,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Prepare L5 on a uniquely isolated host socket and state directory: retain one owned Claude and Neon generation across graceful host departure and attachment, compare process witnesses settlement and semantic input hashes, then close only the owned sessions.,
+    #   comment=Prepare rev 1.1 L5 on an isolated host: retain one owned Claude and Neon generation across a real warm process replacement, then close and resume the same IDs for an abrupt host end during an admitted close; compare OS witnesses settlement and semantic input hashes before ordinary owned-session cleanup.,
     # ]
     def assert_restart(self) -> None:
         """L5: the same two native processes survive an owned warm host replacement without input replay."""
@@ -874,6 +916,91 @@ class Probe:
         write_json(self.output / "restart_evidence.json", {
             "before": before, "after": after, "semantic_inputs_before": inputs,
             "host_before": old_host, "host_after": health})
+        self.assert_abrupt_close((claude, neon), after)
+
+    # @beacon[
+    #   id=claude-probe@Probe.assert_abrupt_close,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Run L5 second trial on the same owned IDs after native resume: abruptly end only the isolated host while a Claude close is admitted and its native PID still exists, then reconstruct and compare OS owner-lock generation and semantic-input witnesses without replay.,
+    # ]
+    def assert_abrupt_close(self, sessions: tuple[str, str], prior_trial: dict) -> None:
+        """Second L5 trial, using the same owned IDs and new native generations."""
+        for session in sessions:
+            self.close_owned(session)
+        self.assert_closed_tree("Warm trial close", None)
+        for session, socket in zip(sessions, (self.args.socket, self.args.neon_socket)):
+            resumed = self.oc("Owned abrupt-trial native resume", "seat", "resume", session,
+                              "--socket", socket, "--no-wait")
+            record = self.wait_owned_turn(session)
+            with self.sampler.lock:
+                self.sampler.extra_roots[int(record["pid"])] = str(record["process_witness"]["start_ticks"])
+            self.check("The abrupt trial resumed the same ID in a new generation: " + session,
+                       resumed["command"]["returncode"] == 0
+                       and record.get("generation", 0) > prior_trial[session].get("generation", 0))
+        before = {session: self.owned_record(session) for session in sessions}
+        inputs = {session: self.semantic_inputs(record) for session, record in before.items()}
+        self.sampler.sample()
+        claude = sessions[0]
+        admitted = self.host("Abrupt-trial close admission", "close_input",
+                             execution_id=claude, generation=before[claude]["generation"])
+        # Read just the exact PID, not a slow census between admission and the
+        # abrupt end. A completed close does not satisfy the trial by accident.
+        pid = before[claude]["pid"]
+        try:
+            raw = (Path("/proc") / str(pid) / "stat").read_text()
+            fields = raw[raw.rfind(")") + 2:].split()
+            at_cut = {"pid": pid, "state": fields[0], "start_ticks": fields[19], "boot_id": BOOT_ID}
+        except OSError:
+            at_cut = {"pid": pid, "absent": True, "boot_id": BOOT_ID}
+        self.stop_isolated_host(abrupt=True)
+        self.check("The isolated host ended abruptly during an admitted close",
+                   (admitted["value"] or {}).get("status") == "input_close_queued"
+                   and at_cut.get("state") not in (None, "Z")
+                   and at_cut.get("start_ticks") == before[claude]["process_witness"]["start_ticks"]
+                   and self.isolated_host.returncode == -9,
+                   admission=admitted, process_at_cut=at_cut, host_exit_code=self.isolated_host.returncode)
+        prior_source = self.sampler.health.get("source") or {}
+        health = self.start_isolated_host()
+        with self.sampler.lock:
+            self.sampler.health = health
+            self.sampler.epoch = {"host_pid": health["host_pid"], "process_witness": health["process_witness"],
+                                  "metrics_since": (health.get("verbs") or {}).get("since"),
+                                  "source_commit": (health.get("source") or {}).get("commit")}
+        self.check("Abrupt recovery used the same published host source",
+                   bool(prior_source.get("commit"))
+                   and prior_source.get("commit") == (health.get("source") or {}).get("commit"),
+                   before=prior_source, after=health.get("source"))
+        self.wait_owned_turn(claude)
+        after = {session: self.owned_record(session) for session in sessions}
+        table = proc_table()
+        for session in sessions:
+            prior, current = before[session], after[session]
+            witness = prior["process_witness"]
+            observed = table.get(prior["pid"])
+            same = bool(observed and observed["start_ticks"] == witness["start_ticks"])
+            alive = same and observed["state"] != "Z" and witness["boot_id"] == BOOT_ID
+            absent = not same and witness["boot_id"] == BOOT_ID
+            lock = (self.sampler.root / session[3:] if session.startswith("cc-")
+                    else Path(current["run_dir"]))
+            lock_free = self.lock_is_free(lock / "owner.lock")
+            attached = current.get("owner") == ("host" if session.startswith("cc-") else "owned")
+            closed = current.get("owner") == "gone" and lock_free
+            self.check("After the abrupt end the new host proves closed or alive: " + session,
+                       current.get("generation") == prior.get("generation")
+                       and current.get("pid") == prior.get("pid") and current.get("process_witness") == witness
+                       and ((alive and attached) or (absent and closed)),
+                       os_alive=alive, os_absent=absent, os_process=observed,
+                       recorded_owner=current.get("owner"), lock_free=lock_free,
+                       process_witness=witness)
+            after_inputs = self.semantic_inputs(current)
+            self.check("Abrupt recovery replayed no semantic input: " + session,
+                       bool(inputs[session]["frames"]) and inputs[session] == after_inputs
+                       and prior.get("last_input_uuid") == current.get("last_input_uuid"),
+                       before=inputs[session], after=after_inputs)
+        write_json(self.output / "abrupt_close_evidence.json", {
+            "before": before, "after": after, "semantic_inputs_before": inputs,
+            "close_admission": admitted, "process_at_cut": at_cut, "replacement_host": health})
 
     # @beacon[
     #   id=claude-probe@Probe.run_assertions,
@@ -935,7 +1062,7 @@ class Probe:
                   and all(check["passed"] for check in self.assertion_checks)
                   and bool(cleanup) and all(item["gone"] for item in cleanup))
         verdict = {"schema": "session-lifecycle-verdict/1", "measurement": self.args.assertion,
-                   "contract": "[ap:E7O4O0] rev 1, section 8.2",
+                   "contract": "[ap:E7O4O0] rev 1.1, section 8.2",
                    "started_at": started, "finished_at": utc(), "status": "pass" if passed else "fail",
                    "checks": self.assertion_checks, "sessions": self.owned, "cleanup": cleanup, "errors": errors,
                    "isolation": {"socket": self.env.get("OC_CLAUDE_HOST_SOCKET"),

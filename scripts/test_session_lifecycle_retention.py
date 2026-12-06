@@ -1,6 +1,6 @@
 """U7: shared physical storage is not a shared retention policy.
 
-Contract: [ap:E7O4O0] rev 1, sections 8.1 U7, 4.3 and 5. Neon has no original,
+Contract: [ap:E7O4O0] rev 1.1, sections 8.1 U7, 4.3 and 5. Neon has no original,
 restore or forget today; section 5's adapter build must change this assertion
 deliberately. The real Store and forget worker use only this test's temp tree.
 """
