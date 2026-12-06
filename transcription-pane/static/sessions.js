@@ -3008,9 +3008,20 @@
     }
     // Called whenever view-on may have changed (the editor calls it after every pane toggle): View coming on screen loads
     // on first use, or a View already loaded picks up a history another desktop View changed (resume).
+    // @beacon[
+    //   id=opc-view@desktop-view-visibility,
+    //   slice_labels=opc-pane,opc-view,
+    //   kind=ast,
+    //   comment=Notifies the one shared View controller of current pane visibility on each toggle and late frame load; lazy loading and history resume retain their owners and no captured shown state render token or observer lives in this adapter.,
+    // ]
     function viewChanged(resume=true) {
       const on=viewShown(),was=!!state.viewOn,frame=$('desktop-view-frame');state.viewOn=on;
       $('pane-view')?.setAttribute('aria-pressed',String(on));
+      const notify=()=>viewApi()?.shown?.(viewShown());
+      if(frame && !frame._opcRefreshVisibility){
+        frame._opcRefreshVisibility=true;frame.addEventListener?.('load',notify);
+      }
+      notify();
       if(!on || was || sidebarOnly || !frame?.setAttribute)return;
       if(!frame.getAttribute('src'))frame.src='/glimpse.html';
       else if(resume)void viewApi()?.resume?.();
@@ -3019,7 +3030,7 @@
     //   id=opc-pane@desktopShowPane,
     //   slice_labels=opc-pane,opc-view,
     //   kind=ast,
-    //   comment=Show the desktop View column through its existing visibility owner: first show loads shared glimpse.html and a later show can resume changed desktop history. openView suppresses that resume because it renders its own root. Conversation stays beside View and the phone sidebar has no View column; this host owns neither render transport nor refresh status.,
+    //   comment=Shows the desktop View through its existing visibility owner and shared shown notification; first show loads glimpse.html and later show can resume changed history. openView suppresses duplicate resume; conversation and phone sidebar stay unchanged with no host-owned status observer.,
     // ]
     function showPane(pane,resume=true) {
       if(sidebarOnly || !$('desktop-view') || !$('desktop-view-frame')?.setAttribute)return false;

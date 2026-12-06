@@ -95,6 +95,30 @@
      };
      phoneFixture.runningDocument=inventoryDocument('sessions.html','runningHistory');
      if(RUNNING_ONLY)phoneFixture.programsDocument=inventoryDocument('m-programs.html','programsHistory');
+     phoneFixture.viewStatusReads=[];phoneFixture.viewHeld=[];phoneFixture.holdView=false;
+     const viewMock=`
+       const fx=top.phoneFixture,json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+       addEventListener('error',event=>fx.errors.push('View: '+event.message));
+       const originalFetch=fetch;
+       window.fetch=async(url,options={})=>{
+         const u=new URL(String(url),top.location.href);
+         if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
+         if(u.pathname==='/api/glimpse/refresh-activity'){fx.viewStatusReads.push(options.signal);return json(200,{
+           schemaVersion:1,brokerInstance:'fixture broker',availability:'recent',source:{producerInstance:'fixture producer',sequence:1,observedAt:'2026-12-06T09:00:00Z'},
+           receivedAt:'2026-12-06T09:00:00.100Z',ageMsUpperBound:100,freshForMs:5000,facts:{mapJobs:1,cache:'idle',finalCachePending:false}});}
+         if(u.pathname==='/api/glimpse/render'){
+           const body=JSON.parse(options.body);
+           if(fx.holdView)await new Promise(resolve=>fx.viewHeld.push(resolve));
+           return json(200,{schemaVersion:1,markdown:'# Phone fixture page\\n\\nExact held document.',bytes:42,renderedAt:'2026-12-06T09:00:00Z',request:body});
+         }
+         if(u.pathname.startsWith('/api/'))return json(404,{schemaVersion:1,status:'missing',error:'Optional fixture route unavailable'});
+         return originalFetch(url,options);
+       };`;
+     phoneFixture.viewDocument=(async()=>{
+       let page=await read('glimpse.html');
+       page=page.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script><script>');
+       return page.replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,attr,file)=>attr+'="/transcription-pane/static/'+file+'"');
+     })();
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -126,7 +150,7 @@
        Object.defineProperty(programsFrame,'src',{configurable:true,set(value){fixture.programLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');
          if(fixture.programsDocument)fixture.programsDocument.then(page=>this.srcdoc=page);}});
       const viewFrame=document.getElementById('m-glimpse-frame');
-      Object.defineProperty(viewFrame,'src',{configurable:true,set(value){fixture.viewLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');}});
+       Object.defineProperty(viewFrame,'src',{configurable:true,set(value){fixture.viewLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');fixture.viewDocument.then(page=>this.srcdoc=page);}});
       const runningFrame=document.getElementById('m-running-source');
       Object.defineProperty(runningFrame,'src',{configurable:true,set(value){fixture.runningLoads.push(String(value));this.setAttribute('src','about:blank');fixture.runningDocument.then(page=>this.srcdoc=page);}});
       Object.defineProperty(window,'localStorage',{value:{get length(){return fixture.store.size;},key:i=>[...fixture.store.keys()][i]??null,
@@ -1325,8 +1349,27 @@
       el('chat-view').hidden&&el('programs').hidden&&el('context').hidden&&!el('extras').hidden&&w.getComputedStyle(el('composer')).display!=='none'&&el('view-glimpse').getAttribute('aria-pressed')==='true'&&
       phoneFixture.viewLoads.join()==='/glimpse.html'&&!el('glimpse-frame').hasAttribute('sandbox')&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪');
     const viewFrame=el('glimpse-frame').getBoundingClientRect(),underView=el('composer').getBoundingClientRect();
-    check('the View frame fills the view between the tab row and the composer under it',viewFrame.top<el('top').getBoundingClientRect().bottom+12&&
-      Math.abs(underView.top-viewFrame.bottom-8)<=2&&underView.bottom<=w.innerHeight+1&&viewFrame.height>w.innerHeight-120-underView.height&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+     check('the View frame fills the view between the tab row and the composer under it',viewFrame.top<el('top').getBoundingClientRect().bottom+12&&
+       Math.abs(underView.top-viewFrame.bottom-8)<=2&&underView.bottom<=w.innerHeight+1&&viewFrame.height>w.innerHeight-120-underView.height&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+     await until(()=>el('glimpse-frame').contentWindow?.opcGlimpseView);
+     const vw=el('glimpse-frame').contentWindow,va=vw.opcGlimpseView,vg=id=>vw.document.getElementById('g-'+id);
+     phoneFixture.holdView=true;const coldView=va.openHandle('[ap:WAIT01]');
+     await until(()=>phoneFixture.viewHeld.length&&vg('refresh-status').textContent.includes('map refresh'));
+     check('Refresh status: cold phone View reports activity while the page waits and the composer stays usable',
+       va.state.busy&&!va.state.held&&vg('refresh-status').getClientRects().length>0&&!box.disabled&&box.value==='Maximize keeps this exact draft 雪');
+     phoneFixture.holdView=false;phoneFixture.viewHeld.shift()();await coldView;
+     const heldView=va.state.held;va.toggleMaximized(true);
+     phoneFixture.holdView=true;const warmView=va.openHandle('[ap:WAIT02]');
+     await until(()=>phoneFixture.viewHeld.length&&vg('refresh-status').textContent.includes('map refresh'));
+     check('Refresh status: Maximized phone View keeps the held page and composer with the same inline presenter',
+       va.state.held===heldView&&va.state.busy&&vg('refresh-status').getClientRects().length>0&&w.getComputedStyle(el('composer')).display!=='none');
+     el('view-chat').click();const hiddenStatusReads=phoneFixture.viewStatusReads.length;
+     el('glimpse-frame').dispatchEvent(new w.Event('load'));await sleep(20);
+     check('Refresh status: a late phone frame load after hiding View cannot restart its observer or cancel the render',
+       phoneFixture.viewStatusReads.length===hiddenStatusReads&&va.state.busy&&box.value==='Maximize keeps this exact draft 雪');
+     el('view-glimpse').click();await until(()=>phoneFixture.viewStatusReads.length>hiddenStatusReads);
+     phoneFixture.holdView=false;phoneFixture.viewHeld.shift()();await warmView;va.toggleMaximized(false);
+     check('Refresh status: phone render settles independently and clears only its refresh line',vg('refresh-status').hidden&&!va.state.busy);
     const viewReads=phoneFixture.requests.length;await api.poll();await api.poll();
     const hiddenWork=phoneFixture.requests.slice(viewReads).map(([u])=>u.split('?')[0]).filter(u=>!/\/api\/claude\/(receipt|control-receipt|state)$/.test(u));
     check('while View shows, the phone page polls only receipts, controls and the selected Manager\'s state (the composer under it): no conversation, list or daemon reads ['+hiddenWork.join(', ')+']',!hiddenWork.length);

@@ -4293,7 +4293,7 @@ function saveDraft() {
 //   id=opc-pane@desktopOpenInView,
 //   slice_labels=opc-pane,opc-view,
 //   kind=ast,
-//   comment=Desktop editor Open in View routes Claude mode to the sessions frame's View pane and OpenCode mode to its lazy sheet. Both load the same glimpse.html controller and pass a handle with its origin or resume the stored desktop history. Frame-load waits never create another renderer a new tab or a Send target.,
+//   comment=Routes desktop View to the sessions pane or lazy OpenCode sheet with unchanged handle and history ownership; sheet visibility and late frame loads notify the shared shown seam from current host state rather than capturing a render or status request.,
 // ]
 function desktopOpenInView(handle = null, origin = null) {
   if (document.body?.classList?.contains('claude-mode')) {
@@ -4310,6 +4310,10 @@ function desktopOpenInView(handle = null, origin = null) {
   const sheet = $('view-sheet'), frame = $('desktop-view-frame');
   if (!sheet || !frame?.setAttribute) return;
   const view = () => { try { return frame.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
+  if (!frame._opcRefreshVisibility) {
+    frame._opcRefreshVisibility = true;
+    frame.addEventListener('load', () => view()?.shown?.(!sheet.hidden));
+  }
   const open = () => void view()?.openHandle(handle, 'node', origin || { from: 'outside' });
   if (!frame.getAttribute('src')) {
     const query = new URLSearchParams(handle ? { handle } : {});
@@ -4318,8 +4322,14 @@ function desktopOpenInView(handle = null, origin = null) {
   } else if (handle) { if (view()) open(); else frame.addEventListener('load', open, { once: true }); }
   else if (sheet.hidden) void view()?.resume?.();
   sheet.hidden = false;
+  view()?.shown?.(true);
 }
-function closeViewSheet() { const sheet = $('view-sheet'); if (!sheet || sheet.hidden) return; sheet.hidden = true; $('transcript')?.focus?.(); }
+function closeViewSheet() {
+  const sheet = $('view-sheet'); if (!sheet || sheet.hidden) return;
+  sheet.hidden = true;
+  try { $('desktop-view-frame')?.contentWindow?.opcGlimpseView?.shown?.(false); } catch (_) { /* not loaded */ }
+  $('transcript')?.focus?.();
+}
 // Where a handle clicked in this page came from, for View's root widget: in the inspector, the held call's
 // conversation turn when the sessions frame knows it (opcDesktopView.turnOf), so View roots there as for a handle
 // clicked in the conversation, with Show in conversation; otherwise "tapped in the inspector" or "in the editor".

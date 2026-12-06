@@ -1,7 +1,7 @@
 'use strict';
 
 // The View page (glimpse.html, also /m's View tab): a NEXUS document through the pane's /api/glimpse routes,
-// painted by the extension's shared renderer (GlimpseMd, served at /nexus-md/). This page holds only the request,
+// painted by the extension's shared renderer (GlimpseMd, pinned under /src/nexus/<commit>/). This page holds the request,
 // the Markdown it got back, the daemon's rows and render spec with it, and the view/find state; it has no parser,
 // escaper, search compiler, row builder or row painter of its own (the row list is GlimpseMd.renderRowList).
 // What is shown is one entry of its history (view-history.js): a root from outside View or its pickers, then the
@@ -32,6 +32,150 @@ const glimpseView = (() => {
   // The page around this frame (/m, the desktop sessions page) answers where a socket sits and shows a session in its list.
   const around = (() => { try { return window.parent !== window ? window.parent : null; } catch (_) { return null; } })();
   const aroundFn = name => { try { return typeof around?.[name] === 'function' ? around[name].bind(around) : null; } catch (_) { return null; } };
+  let hostShown = !around, pageFrozen = false, pageDeparted = false, pendingRefresh = null;
+  const refreshVisible = () => hostShown && !document.hidden && !pageFrozen && !pageDeparted;
+  const refreshPoint = () => ({wall: Date.now(), mono: performance.now()});
+  function refreshElapsed(start, now = refreshPoint()) {
+    const values = [now.wall - start.wall, now.mono - start.mono];
+    return [...values, start.wall, start.mono, now.wall, now.mono].every(n => Number.isFinite(n) && n >= 0) ? Math.max(...values) : null;
+  }
+  const positiveRefresh = facts => facts && (facts.mapJobs > 0 || facts.cache !== 'idle' || facts.finalCachePending);
+  function refreshPayload(data) {
+    if (!data || data.schemaVersion !== 1 || data.freshForMs !== 5000 ||
+        !['recent', 'old', 'unavailable'].includes(data.availability) ||
+        !(data.brokerInstance === null || typeof data.brokerInstance === 'string')) return false;
+    if (data.availability === 'unavailable') return data.facts === null && data.source === null;
+    const f = data.facts, s = data.source;
+    return !!data.brokerInstance && s && typeof s.producerInstance === 'string' && !!s.producerInstance &&
+      Number.isSafeInteger(s.sequence) && s.sequence > 0 && typeof s.observedAt === 'string' &&
+      Number.isFinite(Date.parse(s.observedAt)) && typeof data.receivedAt === 'string' &&
+      Number.isFinite(Date.parse(data.receivedAt)) && f && Number.isSafeInteger(f.mapJobs) && f.mapJobs >= 0 &&
+      ['idle', 'queued', 'running'].includes(f.cache) && typeof f.finalCachePending === 'boolean' &&
+      typeof data.ageMsUpperBound === 'number' && Number.isFinite(data.ageMsUpperBound) && data.ageMsUpperBound >= 0;
+  }
+
+  // @beacon[
+  //   id=opc-view@watch-pending-refresh,
+  //   slice_labels=opc-pane,opc-view,
+  //   kind=ast,
+  //   comment=The sole pending-render observer owns one status GET visibility epochs sequence and incarnation fences original clocks and the per-sample conservative maximum; stale results and expiry cannot affect another request. It updates only shared inline status and can abort only status traffic never rendering.,
+  // ]
+  function watchPendingRefresh(seq) {
+    let epoch = 0, serial = 0, revision = 0, timer = null, expiry = null, controller = null;
+    let sample = null, lastPositive = null, available = false, needsRead = true, active = false;
+    let broker = null, producer = null;
+    const retiredBrokers = new Set(), retiredProducers = new Set();
+    const current = () => pendingRefresh === owner && state.seq === seq && state.busy;
+    const owns = (e, s = serial) => current() && active && refreshVisible() && epoch === e && serial === s;
+    const ageNow = record => {
+      if (!record) return null;
+      const elapsed = refreshElapsed(record.point);
+      if (elapsed === null) return null;
+      record.maximum = Math.max(record.maximum, record.age + elapsed);
+      return record.maximum;
+    };
+    const historic = () => lastPositive
+      ? 'NEXUS last reported refresh activity at ' + lastPositive.data.source.observedAt + '; current refresh status is unavailable. View is still waiting.'
+      : 'Refresh status is unavailable while View waits.';
+    const clearTimers = () => { clearTimeout(timer); clearTimeout(expiry); timer = expiry = null; };
+    function pauseRead() {
+      epoch++; serial++; revision++; active = false; needsRead = true; available = false;
+      clearTimers();
+      controller?.abort(); controller = null;
+    }
+    function armExpiry(e) {
+      clearTimeout(expiry); expiry = null;
+      const age = ageNow(sample), r = revision;
+      if (age === null || age > 5000) return;
+      expiry = setTimeout(() => {
+        if (!owns(e) || revision !== r) return;
+        // Recompute in showStatus, even if this callback was heavily delayed.
+        showStatus();
+      }, Math.max(1, 5001 - age));
+    }
+    function adopt(data, start) {
+      if (!refreshPayload(data)) { available = false; return; }
+      if (data.brokerInstance) {
+        if (retiredBrokers.has(data.brokerInstance)) return;
+        if (broker && broker !== data.brokerInstance) {
+          retiredBrokers.add(broker); producer = null; sample = lastPositive = null;
+        }
+        broker = data.brokerInstance;
+      }
+      if (data.availability === 'unavailable') { available = false; return; }
+      const identity = data.brokerInstance + '\0' + data.source.producerInstance;
+      if (retiredProducers.has(identity)) return;
+      if (producer && producer !== data.source.producerInstance) {
+        retiredProducers.add(broker + '\0' + producer); sample = lastPositive = null;
+      }
+      producer = data.source.producerInstance;
+      if (sample && data.source.sequence < sample.data.source.sequence) return;
+      const elapsed = refreshElapsed(start);
+      if (elapsed === null) { available = false; return; }
+      let age = data.ageMsUpperBound + elapsed;
+      if (sample && data.source.sequence === sample.data.source.sequence) {
+        const prior = ageNow(sample);
+        if (prior === null || data.source.observedAt !== sample.data.source.observedAt ||
+            data.receivedAt !== sample.data.receivedAt) { available = false; return; }
+        age = Math.max(age, prior);
+      }
+      if (!Number.isFinite(age)) { available = false; return; }
+      sample = {data, age, maximum: age, point: refreshPoint()};
+      if (positiveRefresh(data.facts)) lastPositive = sample;
+      available = true; needsRead = false; revision++;
+    }
+    async function poll() {
+      const e = epoch, s = ++serial, start = refreshPoint();
+      if (!owns(e, s) || controller) return;
+      controller = new AbortController();
+      const signal = controller.signal;
+      try {
+        const response = await fetch('/api/glimpse/refresh-activity', {signal});
+        const data = await response.json();
+        if (!owns(e, s)) return;
+        if (!response.ok) available = false; else adopt(data, start);
+      } catch (_) {
+        if (!owns(e, s)) return;
+        available = false;
+      } finally {
+        if (owns(e, s)) {
+          controller = null;
+          showStatus(); armExpiry(e);
+          const elapsed = refreshElapsed(start);
+          timer = setTimeout(() => { if (owns(e, s)) void poll(); }, elapsed === null ? 1000 : Math.max(0, 1000 - elapsed));
+        }
+      }
+    }
+    const owner = {
+      text() {
+        if (!current()) return '';
+        if (!available || needsRead || !refreshVisible()) return historic();
+        const age = ageNow(sample);
+        if (age === null || age > 5000) return historic();
+        const f = sample.data.facts;
+        if (f.mapJobs > 0) return 'NEXUS reports a map refresh in progress; View is still waiting.';
+        if (f.cache !== 'idle') return 'NEXUS reports cache refresh work ' + (f.cache === 'queued' ? 'queued' : 'running') + '; View is still waiting.';
+        if (f.finalCachePending) return 'NEXUS reports final cache work pending; View is still waiting.';
+        return '';
+      },
+      visibility(force = false) {
+        if (!current()) return;
+        const visible = refreshVisible();
+        if (force || visible !== active) {
+          pauseRead();
+          if (visible) { active = true; void poll(); }
+          showStatus();
+        }
+      },
+      stop() {
+        if (pendingRefresh !== owner) return;
+        pauseRead(); pendingRefresh = null;
+      },
+    };
+    pendingRefresh = owner;
+    owner.visibility(true);
+    return owner;
+  }
 
   // ---- the request: one of B2's {kind, value, options}; the daemon resolves and composes it
   // Order: Saved order sends nothing (the scope's own: a group's saved sort, else the outline); Document order sends
@@ -136,26 +280,31 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=Desktop and phone share this asynchronous render request: increment the sequence set busy and show Rendering before fetch; only the newest success or failure can settle it. Hold daemon Markdown rows spec notices archives and own-node dates together; retain the last document on failure. Named estates reuse this path and Refresh never refreshes the cache. No refresh-job observation accompanies the pending request.,
+  //   comment=Desktop and phone share the same render sequence and held document; start independent refresh observation alongside the POST and stop it on settlement or obsolescence without awaiting it. Latest success or failure alone settles rendering; named estates and Refresh retain their existing route and never refresh the cache.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     closeWriter();
+    pendingRefresh?.stop();
     const seq = ++state.seq;
     state.selection = selection; state.current = {selection, request}; state.busy = true;
     $('doc').dataset.busy = 'true'; $('rows').dataset.busy = 'true'; note('Rendering ' + selection.label + '…'); showStatus();
     let data;
     try {
-      const response = await fetch('/api/glimpse/render', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
+      const responsePromise = fetch('/api/glimpse/render', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
+      watchPendingRefresh(seq);
+      const response = await responsePromise;
       data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
       if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
       if (typeof data.markdown !== 'string') throw new Error('the reply carried no Markdown');
     } catch (e) {
       if (seq !== state.seq) return false;  // a newer choice is in flight or already shown
+      pendingRefresh?.stop();
       state.busy = false; state.error = {label: selection.label, message: e.message};
       $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false'; note(''); showStatus();
       return false;
     }
     if (seq !== state.seq) return false;
+    pendingRefresh?.stop();
     // One reply, held whole: its Markdown, its rows (absent from an old daemon: no list; [] is an empty list), its spec
     // and the daemon's own status lines for it (shown beside the document, never spliced into the Markdown).
     const held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request: data.request || request, label: selection.label, selection,
@@ -603,9 +752,12 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStatus,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=Shared held-document status on desktop and phone: size cache dates request render-completion time and compact error archive or estate notices. A failed render labels the retained document last successful. Reply notices arrive only after the render response; the pending Rendering note is separate and ordinary status lines hide in Maximized. No job lookup or extra date read.,
+  //   comment=Shared held-document and pending-refresh presenter: preserve size dates errors notices and last-successful semantics; one dedicated refresh line paints the current watcher's aged evidence in normal and Maximized modes without reparsing content changing focus or settling a render.,
   // ]
   function showStatus() {
+    const refresh = $('refresh-status'), refreshText = pendingRefresh?.text() || '';
+    if (refresh.textContent !== refreshText) refresh.textContent = refreshText;
+    refresh.hidden = !refreshText;
     const held = state.held, asof = $('asof');
     $('size').hidden = !held;
     $('size').textContent = held ? (held.bytes / 1024).toFixed(1) + ' KB' : '';
@@ -717,7 +869,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMaximized,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=View's remembered maximize switch keeps the header and document while glimpse.css hides the outline and ordinary status lines including Rendering; errors and writer notes remain eligible to show. Applied only with a held document. The phone host gives the shared View its extra screen room while keeping the composer; showing View or leaving the lightbox reapplies that ownership.,
+  //   comment=View's remembered maximize switch keeps the header document and dedicated refresh line while ordinary status and outline hide; errors and writer notes retain their exceptions. Applied with a held document; the phone host gives View extra room without moving the composer.,
   // ]
   function toggleMaximized(on = !maxed.on) {
     maxed.on = !!on;
@@ -727,7 +879,11 @@ const glimpseView = (() => {
     return maxed.on;
   }
   // /m shows the View tab again (its whole-screen frame may have been given back meanwhile): a maximized View asks again.
-  function shown() { maxed.shown = null; paintMax(); }
+  function shown(on = true) {
+    hostShown = !!on;
+    pendingRefresh?.visibility();
+    if (hostShown) { maxed.shown = null; paintMax(); }
+  }
 
   // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
   // away: where to go (Recent roots, Saved views, Boom, Desk decisions, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, find its writer, Find,
@@ -1094,7 +1250,10 @@ const glimpseView = (() => {
   }
   // Restore through the existing painters, not a new render request: Back works even while the daemon is unavailable.
   async function restorePoint(point) {
+    pendingRefresh?.stop();
     const seq = ++state.seq;
+    state.busy = false; state.error = null;
+    $('doc').dataset.busy = 'false'; $('rows').dataset.busy = 'false';
     history.restore(point.trail);
     state.held = point.held; state.selection = point.held?.selection || null;
     state.current = point.held ? {selection: point.held.selection, request: point.held.request} : null;
@@ -1472,7 +1631,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=Starts the same View page in every host: wire existing controls and history adapters then restore a report return point URL handle or stored entry. Initial render and Recent roots do not await the separately started catalog. Marks keep their shared cadence; this controller starts no refresh-status poll or cache refresh and preserves the existing sheets image and writer owners.,
+  //   comment=Starts the same View and existing history catalog and controls in each host; visibility freeze resume and page lifecycle invalidate only pending refresh callbacks. A framed observer waits for actual host shown state; render and catalog stay independent with no cache refresh or background sampler.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -1483,8 +1642,14 @@ const glimpseView = (() => {
     $('max').addEventListener('click', () => toggleMaximized());
     wireMenu();
     // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.
-    globalThis.addEventListener?.('pagehide', () => void history.flushOuter(true));
-    document.addEventListener?.('visibilitychange', () => { if (document.hidden) void history.flushOuter(true); });
+    globalThis.addEventListener?.('pagehide', () => { pageDeparted = true; pendingRefresh?.stop(); showStatus(); void history.flushOuter(true); });
+    globalThis.addEventListener?.('pageshow', () => {
+      pageDeparted = false;
+      if (state.busy && !pendingRefresh) watchPendingRefresh(state.seq); else pendingRefresh?.visibility(true);
+    });
+    document.addEventListener?.('visibilitychange', () => { pendingRefresh?.visibility(true); if (document.hidden) void history.flushOuter(true); });
+    document.addEventListener?.('freeze', () => { pageFrozen = true; pendingRefresh?.visibility(true); });
+    document.addEventListener?.('resume', () => { pageFrozen = false; pendingRefresh?.visibility(true); });
     $('rows-box').open = !phoneWidth();  // the outline: one line on a phone, open on the iPad and the desktop
     $('handle-form').addEventListener('submit', event => { event.preventDefault(); void renderHandle(); });
     $('handle-form').querySelector('.g-seg').addEventListener('click', event => {

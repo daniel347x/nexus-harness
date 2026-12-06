@@ -5,8 +5,10 @@ The pane server establishes the scripts import path before importing this module
 """
 from contextlib import contextmanager
 import contextvars
+from datetime import datetime
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -16,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 
 from oc_view import _mcp_url, _token
@@ -26,6 +29,80 @@ _VIEW_TRACE = contextvars.ContextVar("pane View timing", default=None)
 _VIEW_TIMINGS = queue.SimpleQueue()
 _VIEW_TIMING_LOCK = threading.Lock()
 _VIEW_TIMING_THREAD = None
+
+REFRESH_ACTIVITY_PATH = "/_nexus/refresh-activity"
+REFRESH_ACTIVITY_FRESH_FOR_MS = 5000
+
+
+def unavailable_refresh_activity(reason="read_failed", broker_instance=None):
+    """Unavailable is not idle; no connection input or private error is returned."""
+    return {"schemaVersion": 1, "brokerInstance": broker_instance, "availability": "unavailable",
+            "source": None, "receivedAt": None, "ageMsUpperBound": None,
+            "freshForMs": REFRESH_ACTIVITY_FRESH_FOR_MS, "facts": None, "reason": reason}
+
+
+def _refresh_activity_url(mcp_url):
+    """Use existing trusted dial inputs only; never discover or widen a binding."""
+    host = os.environ.get("WORKFLOWY_BROKER_DIAL_HOST") or urlsplit(mcp_url).hostname
+    port = int(os.environ.get("WORKFLOWY_BROKER_PORT") or "8765")
+    if (not host or any(c.isspace() or c in "/?#@" for c in host) or not 0 < port <= 65535):
+        raise ValueError("Invalid broker connection input")
+    host = host.strip("[]")
+    return f"http://{'[' + host + ']' if ':' in host else host}:{port}{REFRESH_ACTIVITY_PATH}"
+
+
+def _refresh_clock_point():
+    return time.time(), time.monotonic()
+
+
+def advance_refresh_activity(payload, point):
+    """Advance this one response through local handling; retain no cross-request state."""
+    now = _refresh_clock_point()
+    if payload["availability"] == "unavailable":
+        return payload, now
+    intervals = (now[0] - point[0], now[1] - point[1])
+    if not all(math.isfinite(v) and v >= 0 for v in (*point, *now, *intervals)):
+        return unavailable_refresh_activity("clock_unknown", payload["brokerInstance"]), now
+    age = payload["ageMsUpperBound"] + max(intervals) * 1000
+    if not math.isfinite(age):
+        return unavailable_refresh_activity("clock_unknown", payload["brokerInstance"]), now
+    return {**payload, "ageMsUpperBound": age,
+            "availability": "recent" if age <= REFRESH_ACTIVITY_FRESH_FOR_MS else "old"}, now
+
+
+def _refresh_activity_payload(value):
+    """Validate the external v1 envelope, without repeating producer or registry policy."""
+    if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
+            or value["schemaVersion"] != 1 or value.get("freshForMs") != REFRESH_ACTIVITY_FRESH_FOR_MS
+            or value.get("availability") not in ("recent", "old", "unavailable")
+            or not (value.get("brokerInstance") is None or isinstance(value["brokerInstance"], str))):
+        raise ValueError("Invalid observation envelope")
+    broker = value.get("brokerInstance")
+    if value["availability"] == "unavailable":
+        reason = value.get("reason")
+        if reason not in ("no_producer", "disconnected", "unsupported", "clock_unknown", "read_failed", "bad_payload"):
+            raise ValueError("Invalid observation availability")
+        return unavailable_refresh_activity(reason, broker)
+    source, facts, age = value.get("source"), value.get("facts"), value.get("ageMsUpperBound")
+    if (not broker or not isinstance(source, dict) or not isinstance(source.get("producerInstance"), str)
+            or not source["producerInstance"] or type(source.get("sequence")) is not int
+            or not 0 < source["sequence"] <= 2**53 - 1
+            or not isinstance(facts, dict) or type(facts.get("mapJobs")) is not int or facts["mapJobs"] < 0
+            or facts.get("cache") not in ("idle", "queued", "running")
+            or type(facts.get("finalCachePending")) is not bool
+            or type(age) not in (int, float) or not math.isfinite(age) or age < 0):
+        raise ValueError("Invalid observation sample")
+    for stamp in (source.get("observedAt"), value.get("receivedAt")):
+        if not isinstance(stamp, str):
+            raise ValueError("Missing observation clock")
+        clock = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if clock.utcoffset() is None or clock.utcoffset().total_seconds() != 0:
+            raise ValueError("Invalid observation clock")
+    return {"schemaVersion": 1, "brokerInstance": broker, "availability": value["availability"],
+            "source": {k: source[k] for k in ("producerInstance", "sequence", "observedAt")},
+            "receivedAt": value["receivedAt"], "ageMsUpperBound": age,
+            "freshForMs": REFRESH_ACTIVITY_FRESH_FOR_MS,
+            "facts": {k: facts[k] for k in ("mapJobs", "cache", "finalCachePending")}}
 
 
 def _write_view_timings(source):
@@ -119,10 +196,10 @@ class _SessionLost(Exception):
 #   id=opc-pane@GlimpseClient,
 #   slice_labels=opc-pane,opc-view,
 #   kind=ast,
-#   comment=Request-local stdlib MCP JSON/SSE client: each View request or catalog batch owns its session and serial initialize notification and tool calls. Exact replies session-loss replay and existing socket timeouts stay here; scalar timings use the off-thread diagnostic sink. No pool background MCP traffic or independent refresh-status reader.,
+#   comment=Request-local stdlib MCP client retains serial handshake exact replies replay and socket timeouts; read_refresh_activity independently reads the broker with server-only credentials and conservative response age. No pool background sampler or cross-request status cache.,
 # ]
 class GlimpseClient:
-    """Initialize once per explicit View request/batch; no pool, polling or background traffic."""
+    """Own one explicit request/batch; broker observation reads never initialize MCP."""
 
     def __init__(self, *, url=None, token=None, timeout=30):
         _view_timing_event("client construction start")
@@ -139,6 +216,34 @@ class GlimpseClient:
         self._ready = False
         self._id = 0
         _view_timing_event("client construction end")
+
+    # @beacon[
+    #   id=opc-view@read-refresh-activity,
+    #   slice_labels=opc-pane,opc-view,
+    #   kind=ast,
+    #   comment=Reads the broker observation directly with existing server-only token and dial inputs and socket timeout; validates the wire and advances age through the full GET. No MCP initialize replay fallback cache authority or cross-request state; failures mean unavailable.,
+    # ]
+    def read_refresh_activity(self):
+        """Return the v1 projection and a private last-age clock point for this route."""
+        start = _refresh_clock_point()
+        try:
+            request = urllib.request.Request(_refresh_activity_url(self.url), headers={
+                "Authorization": "Bearer " + self._secret, "Accept": "application/json",
+            }, method="GET")
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read(WIRE_LIMIT + 1)
+                if len(raw) > WIRE_LIMIT:
+                    raise ValueError("Invalid observation envelope")
+                payload = _refresh_activity_payload(json.loads(raw))
+            return advance_refresh_activity(payload, start)
+        except urllib.error.HTTPError as error:
+            status = error.code
+            error.close()
+            return unavailable_refresh_activity("unsupported" if status == 404 else "read_failed"), _refresh_clock_point()
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            return unavailable_refresh_activity(), _refresh_clock_point()
+        except (ValueError, TypeError, UnicodeError, OverflowError):
+            return unavailable_refresh_activity("bad_payload"), _refresh_clock_point()
 
     def safe_error(self, message):
         # Daemon errors can quote transport data. Never surface our bearer value.

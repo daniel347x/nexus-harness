@@ -4486,9 +4486,28 @@ do not restart the daemon, OpenCode, Claude host or extension for this bridge.
 extension's Markdown dock does, by the same code: `static/glimpse.html` loads the extension's own
 `/nexus-md/` files (marked 15, KaTeX and its initializer, `glimpse-md-render.js/.css`) and paints
 `GlimpseMd.toHtml`'s HTML straight into the page (raw note HTML stays live; no sanitizer, no frame
-around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
-rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
+around the document). `glimpse.js` holds the request, the returned Markdown with the daemon's
+rows and render spec, the view/find state and one pending refresh observer; it reads only the bridge routes above. No key, setup
 or model call.
+
+**Refresh activity while View waits:** desktop, `/m`, normal and Maximized View share one
+small inline line. It reads `GET /api/glimpse/refresh-activity` alongside a pending render,
+immediately and then on a one-second cadence with one status GET in flight, only while View
+and the browser document are visible. The App reads the existing separate broker directly,
+with its server-only token, without MCP initialization or a callback to the daemon. No App-wide
+sampler, cross-request status cache, setting, cache refresh or render timeout is added.
+Recent reports distinguish map work, queued/running cache work and final cache responsibility;
+recent quiet facts remove the explanation. Old positive evidence keeps its original date and
+says current status is unavailable. Unavailable never means idle or prevents reading. Each hop
+conservatively advances the observation's age; no read, hide/show or resume renews it.
+The held document, Source/Find/Copy and surrounding controls stay usable. Status settlement
+cannot settle, repeat or abort the render. Refresh activity is not proof of a wait's cause,
+and refresh completion does not promise delivery of that particular page.
+Older or unreachable brokers/producers yield unavailable status without changing ordinary View.
+Activation needs source integration/publication, the Manager's guarded App restart and desktop
+and `/m` reloads, plus attended daemon **and broker** loading; a warm daemon restart alone reuses
+the old broker. Existing-binding WSL reachability and loaded source identities still need their
+authorized release checks. See `docs/architecture/opc-view.md` and NEXUS `docs/REFRESH-ACTIVITY.md`.
 **Tables** follow the shared renderer, as in the dock (NEXUS `glimpse-md-render.css` and `installColumnGrips` in
 `glimpse-md-render.js`, 2026-11-11; `glimpse.css` adds no table rule): columns size by content (automatic layout), words
 stay whole while code and links may break anywhere, every cell keeps a 10ch floor (never a letter a line), and a table
@@ -5217,7 +5236,7 @@ short frame (the phone's keyboard up) the row folds away, as the strip did.
 
 **Two modes:** View as it is (the header row, the outline, the status lines, the document) and **Maximized**: the maximize
 button keeps only the header row (⋯ still reaching every control, an open Find bar kept) and the document, hiding the
-outline and the status lines (a render error still shows). In `/m` View also takes the room of the top bar and tabs and
+outline and ordinary status lines (a render error and the dedicated pending refresh line still show). In `/m` View also takes the room of the top bar and tabs and
 keeps the text box under it (`opcViewMaximized` → `phoneViewMaximized`: `body[data-view-max]`, not a panel maximize, so the
 dictation box and its keyboard shell stay as they are; the image lightbox still takes the whole screen, `opcViewImmersive`;
 asked again when the View tab is shown or the lightbox closes). The same button, in the same place, restores. Kept per
@@ -6548,6 +6567,13 @@ Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+Refresh observation checks are the `refresh_activity` selections in `test_glimpse_client.py`
+and `test_glimpse_routes.py`, plus `glimpse-view.test.cjs` and the existing `glimpse-view`,
+`desktop-view` and `phone-manager` browser suites. They use held inert initialization/render
+responses, controlled clocks and isolated peers; local Chrome phone widths are not physical
+iPhone/WebKit or production-latency acceptance. NEXUS producer/broker checks live in
+`tests/test_refresh_activity.py` and `tests/test_broker_refresh_activity.py` in that repository.
 
 The shared composer's pure reducer is `static/composer-core.js`. Its targeted Node checks are
 `composer-core.test.cjs` (ordering, ownership, real passage/structure application, snapshots and the bin)

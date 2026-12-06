@@ -19,6 +19,7 @@ import glimpse_client
 ROWS_FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "glimpse-rows"
 ENVELOPES = json.loads((ROWS_FIXTURES / "envelopes.json").read_text(encoding="utf-8"))["records"]
 PRE_S1 = json.loads((ROWS_FIXTURES / "pre_s1_forbidden.json").read_text(encoding="utf-8"))
+REFRESH_SAMPLE = json.loads((ROWS_FIXTURES.parent / "refresh-activity.json").read_text(encoding="utf-8"))
 
 
 def mcp_result(record):
@@ -35,6 +36,16 @@ class Stub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        self.server.seen.append(({"method": "GET", "path": self.path}, dict(self.headers)))
+        raw = getattr(self.server, "refresh_raw", None)
+        raw = json.dumps(getattr(self.server, "refresh_payload", REFRESH_SAMPLE)).encode() if raw is None else raw
+        self.send_response(getattr(self.server, "refresh_status", 200))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append((body, dict(self.headers)))
@@ -45,6 +56,9 @@ class Stub(BaseHTTPRequestHandler):
             return
         mode = self.server.mode
         if method == "initialize":
+            if getattr(self.server, "hold_initialize", None):
+                self.server.hold_initialize.set()
+                assert self.server.release_initialize.wait(10), "The fixture initialize was not released"
             result = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "stub", "version": "1"}}
             if mode == "init-error":
                 return self.reply({"id": body["id"], "error": {"message": "initialize refused"}})
@@ -152,6 +166,65 @@ class TimingWriterTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_refresh_activity_direct_get_without_any_mcp_initialization(self):
+        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
+                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}), \
+                patch.object(self.client, "_initialize", side_effect=AssertionError("MCP initialization is forbidden")):
+            data, point = self.client.read_refresh_activity()
+        self.assertEqual(data["source"], REFRESH_SAMPLE["source"])
+        self.assertEqual(data["receivedAt"], REFRESH_SAMPLE["receivedAt"])
+        self.assertGreaterEqual(data["ageMsUpperBound"], 100)
+        self.assertEqual(len(point), 2)
+        self.assertEqual([row[0] for row in self.stub.seen],
+                         [{"method": "GET", "path": "/_nexus/refresh-activity"}])
+        self.assertEqual(self.stub.seen[0][1]["Authorization"], "Bearer secret-stub")
+        self.assertFalse(self.client._ready)
+
+    def test_refresh_activity_full_hop_delay_and_route_handling_advance_original_age(self):
+        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
+                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}), \
+                patch.object(glimpse_client, "_refresh_clock_point", side_effect=[(100, 100), (120, 120), (125, 125)]):
+            data, point = self.client.read_refresh_activity()
+            self.assertEqual(data["ageMsUpperBound"], 20100)
+            data, point = glimpse_client.advance_refresh_activity(data, point)
+            self.assertEqual(data["ageMsUpperBound"], 25100)
+        self.assertEqual(data["availability"], "old")
+        self.assertEqual(data["source"], REFRESH_SAMPLE["source"])
+
+    def test_refresh_activity_invalid_clock_is_unavailable(self):
+        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
+                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}), \
+                patch.object(glimpse_client, "_refresh_clock_point", side_effect=[(100, 100), (99, 101)]):
+            data, _ = self.client.read_refresh_activity()
+        self.assertEqual(data["availability"], "unavailable")
+        self.assertEqual(data["reason"], "clock_unknown")
+        self.assertIsNone(data["facts"])
+
+    def test_refresh_activity_failures_are_unavailable_and_never_expose_errors(self):
+        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
+                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}):
+            for status in (404, 401, 500):
+                self.stub.refresh_status = status
+                data, _ = self.client.read_refresh_activity()
+                self.assertEqual(data["availability"], "unavailable")
+                self.assertNotIn("secret-stub", json.dumps(data))
+            self.stub.refresh_status = 200
+            for raw in (b"broken", b"null", json.dumps({**REFRESH_SAMPLE, "ageMsUpperBound": -1}).encode(),
+                        json.dumps({**REFRESH_SAMPLE, "source": None}).encode()):
+                self.stub.refresh_raw = raw
+                data, _ = self.client.read_refresh_activity()
+                self.assertEqual(data["reason"], "bad_payload")
+                self.assertIsNone(data["facts"])
+            with patch.object(glimpse_client.urllib.request, "urlopen", side_effect=OSError("secret-stub")):
+                self.assertEqual(self.client.read_refresh_activity()[0]["reason"], "read_failed")
+
+    def test_refresh_activity_endpoint_uses_existing_dial_inputs_and_ipv6(self):
+        with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "::1", "WORKFLOWY_BROKER_PORT": "8765"}):
+            self.assertEqual(glimpse_client._refresh_activity_url(self.client.url), "http://[::1]:8765/_nexus/refresh-activity")
+        with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "", "WORKFLOWY_BROKER_PORT": ""}):
+            self.assertEqual(glimpse_client._refresh_activity_url("http://fixture.invalid:8766/mcp"),
+                             "http://fixture.invalid:8765/_nexus/refresh-activity")
+
     def setUp(self):
         self.stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
         self.stub.mode, self.stub.seen, self.stub.lost, self.stub.result = "json", [], False, None

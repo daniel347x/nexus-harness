@@ -5039,7 +5039,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@showPhoneView,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=The phone's six views preserve the Manager and draft through this switch. View lazily mounts shared glimpse.html and later reapplies its shown state without awaiting its render; Programs and Running keep their existing visibility owners. Transient controls and keyboard keep their current behavior and no phone-specific renderer or refresh-status observer lives here.,
+  //   comment=The phone view switch preserves Manager draft and existing keyboard controls; lazy View loads and every hide or show notify the shared shown seam using current state even on late load. Programs and Running keep their owners and no phone-specific refresh observer or renderer is added.,
   // ]
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
@@ -5062,14 +5062,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } else if (view === 'glimpse') {
       // The View page loads once and stays mounted with its document scroll and choices. Its shared controller owns
       // startup catalog/history reads and renders; shown again, a maximized View takes the screen again.
-      const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
-      else { try { frame.contentWindow?.opcGlimpseView?.shown?.(); } catch (_) { /* not loaded yet: it asks by itself */ } }
+      const frame=$('glimpse-frame');
+      if (!frame._opcRefreshVisibility) {
+        frame._opcRefreshVisibility=true;
+        frame.addEventListener('load',()=>{try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}});
+      }
+      if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'starred') {
       starredList();
     } else if (view === 'context') {
       state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
+    try { $('glimpse-frame').contentWindow?.opcGlimpseView?.shown?.(view==='glimpse'); } catch (_) { /* lazy frame or report */ }
     try { $('programs-frame').contentWindow?.opcSidebar?.shown?.(view==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
     phoneRunningPane?.tick(true);
     stripLog?.record('view-shown:'+view);
