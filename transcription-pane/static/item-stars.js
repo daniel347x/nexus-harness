@@ -1665,8 +1665,8 @@
     // nothing here writes a star, a note, a mark or a round-read.
     const ownList = list;
     function starReadingKey(key) {
-      const m = /^item:(?:claude:cc-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:(ses_[A-Za-z0-9]{8,64}))@([A-Za-z0-9_-]{1,200})$/.exec(String(key));
-      return m ? {backend: m[1] ? 'claude' : 'opencode', conversation: m[1] || m[2], message: m[3], part: 'text'} : null;
+      const m = /^item:(?:claude:cc-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/agent-[A-Za-z0-9_-]{1,256})?|antigravity:agy-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|opencode:(ses_[A-Za-z0-9]{8,64}))@([A-Za-z0-9_-]{1,200})$/.exec(String(key));
+      return m ? {backend: m[1] ? 'claude' : m[2] ? 'antigravity' : 'opencode', conversation: m[1] || m[2] || m[3], message: m[4], part: 'text'} : null;
     }
     // The entry alone: a reading key, not a tool call, and not a partly kept saved copy (as kept() reads availability).
     function speakable(key, entry = adoptedEntry(key) || ownList.gone.get(key)) {

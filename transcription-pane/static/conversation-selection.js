@@ -101,7 +101,7 @@
     const values = new Set();
     if (!text(sessionKey)) return values;
     let body = sessionKey;
-    const marks = [['cc-', 3], ['ses_', 4]]
+    const marks = [['cc-', 3], ['agy-', 4], ['ses_', 4]]
       .map(([mark, width]) => [body.indexOf(mark), width])
       .filter(([at]) => at >= 0)
       .sort((a, b) => a[0] - b[0]);

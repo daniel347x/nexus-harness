@@ -28,9 +28,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // from Send's own hold), "delivered" a moment on its receipt. Absent with an older status-toast.js: no cue, as before.
   const sendCue = globalThis.opcStatusToast?.sendCue?.($('draft')) || null;
 
-  // A Manager row's backend and the one identity this page selects it by: a Claude executionId, an OpenCode ses_ id.
-  // Never an OpenCode id in Claude execution fields: every Claude-only adapter stays behind backend==='claude'.
-  function backendOf(row) { return row?.backend === 'opencode' || OC_SID.test(row?.sessionId || '') ? 'opencode' : 'claude'; }
+  // A Manager row's backend and the one identity this page selects it by: a host executionId (cc-/agy-) or an OpenCode ses_ id.
+  // Never an OpenCode id in host execution fields; Claude and Antigravity (Neon) share the host bridge with explicit backend.
+  function isHostBackend(b) { return b === 'claude' || b === 'antigravity'; }
+  function backendOf(row) {
+    return row?.backend === 'opencode' || OC_SID.test(row?.sessionId || '') ? 'opencode'
+      : row?.backend === 'antigravity' || (typeof row?.executionId === 'string' && row.executionId.startsWith('agy-')) ? 'antigravity'
+      : 'claude';
+  }
+  function isHost(row) { return isHostBackend(backendOf(row)); }
+  function launchExecutionId(launch) { return (launch?.runtime === 'antigravity' ? 'agy-' : 'cc-') + launch.uuid; }
   function mid(row) { return !row ? null : backendOf(row) === 'opencode' ? (row.sessionId || row.id || null) : row.executionId || null; }
   function ocTarget(t) { return t && backendOf(t) === 'opencode' ? {backend:'opencode',sessionId:t.sessionId,witness:t.witness} : null; }
   function ocReady(t) { return !!ocApi && !!t && backendOf(t) === 'opencode' && !!t.witness && ocApi.valid(ocTarget(t)) && t.capabilities?.send === true; }
@@ -41,7 +48,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return label + (model.variant ? ' · ' + model.variant : '');
   }
   function noContext() { return setting(KEYS.noContext,'false') === 'true'; }
-  function selectionToken(id) { return !id ? null : (OC_SID.test(id) ? 'opencode:' : 'claude:')+id; }
+  function selectionToken(id) { return !id ? null : (OC_SID.test(id) ? 'opencode:' : String(id).startsWith('agy-') ? 'antigravity:' : 'claude:')+id; }
   function createdMs(row) {
     const n=Number(row.createdAt);
     return n>0 ? (backendOf(row)==='opencode' && n<100000000000 ? n*1000 : n) : Date.parse(row.createdAt) || 0;
@@ -53,7 +60,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Claude host is down lists no Claude chip, yet the newest primary is usually a Claude Manager. Display names only,
   // never an identity or a target; written only when they change.
   function rememberClaudeNames(rows) {
-    const value=JSON.stringify(rows.filter(t=>backendOf(t) === 'claude').map(managerNames).slice(0,200));
+    const value=JSON.stringify(rows.filter(t=>isHost(t)).map(managerNames).slice(0,200));
     if (value === state.claudeNamesSaved) return;
     try { write(KEYS.claudeNames,value); state.claudeNamesSaved=value; } catch (_) { /* ↳ then names from the chips alone */ }
   }
@@ -161,7 +168,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!composer.storageError()) notice('Sending'+(t.liveState?.settings_unverified ? ' · host settings unverified' : '')+'.',false,'status',true);
       return t;
     },
-    claudeRequest:(url,body,context)=>{coreSendHolds(context);return request(url,body,{budget:body ? null : 12000});},
+    claudeRequest:(url,body,context)=>{coreSendHolds(context);return request(url,body,{budget:body ? null : 12000,backend:backendOf(context?.to || body)});},
     claudeReceipt:phoneApplyReceipt,
     busy,
     openCodeReady:async (target,context)=>{
@@ -443,12 +450,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     thumbStrip?.fit();  // keep the keyboard shell at home, including an iPad's growing box
   }
   function registered(t) {
-    return !!t && t.source === 'host' && t.role === 'Manager' && UUID.test(t.uuid) &&
-      t.executionId === 'cc-'+t.uuid && Number.isSafeInteger(t.generation) && t.generation > 0 && typeof t.targetRef === 'string' && !!t.targetRef;
+    if (!t || t.source !== 'host' || t.role !== 'Manager' || !UUID.test(t.uuid)) return false;
+    const prefix = backendOf(t) === 'antigravity' ? 'agy-' : 'cc-';
+    return t.executionId === prefix+t.uuid && Number.isSafeInteger(t.generation) && t.generation > 0 && typeof t.targetRef === 'string' && !!t.targetRef;
   }
-  function writable(t) { return registered(t) && t.capabilities?.nativeInput === true && t.capabilities?.controls === true; }
+  function writable(t) { return registered(t) && t.capabilities?.nativeInput === true && (backendOf(t) === 'antigravity' || t.capabilities?.controls === true); }
+  function hasControls(t) { return writable(t) && t.capabilities?.controls === true; }
   function reconnectable(t) { return registered(t) && ['sleeping','ended'].includes(t.lifecycle) && t.capabilities?.reconnect === true; }
-  function identity(t) { return {schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation}; }
+  function identity(t) { return {schemaVersion:1,backend:backendOf(t),targetRef:t.targetRef,executionId:t.executionId,generation:t.generation}; }
   function query(t, extra={}) {
     const {schemaVersion,backend,...fields} = identity(t);
     return new URLSearchParams({...fields,...extra}).toString();
@@ -472,14 +481,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const id=phoneIdentity(s), base={projection:id.projection,sessionKey:id.sessionKey,scope:'main'};
     if (s.backend === 'history') return {...base,backend:'history',source:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef};
     if (backendOf(s) === 'opencode') return {...base,backend:'opencode',source:'opencode',sessionRef:s.sessionRef || s.sessionId || s.id || mid(s),scopeRef:'main'};
-    return {...base,backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef || mainScope(s),...(s.executionId ? {executionId:s.executionId} : {})};
+    return {...base,backend:backendOf(s),sessionRef:s.sessionRef,scopeRef:s.scopeRef || mainScope(s),...(s.executionId ? {executionId:s.executionId} : {})};
   }
   // The model's renewal resolver. Transitional: it keeps today's acquisition (the Manager inventory, the same id, findClaudeSession's walk); U42 replaces it with the exact binding read.
   async function renewBinding(chat) {
     const v=state.viewing;
     if (chat.viewer) {
       if (!v || v.chat !== chat) return {outcome:'unavailable',error:'conversation left'};
-      if (v.backend !== 'claude') return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:chat.binding.scopeRef}};
+      if (!isHostBackend(v.backend)) return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:chat.binding.scopeRef}};
       if (Date.now() < (v.retryAt || 0)) return {outcome:'unavailable',error:v.title+' is not listed right now'};
       try {
         const row=await findClaudeSession(v);
@@ -492,7 +501,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (backendOf(state.target) === 'opencode') return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:'main'}};
     await phoneLoadManagers();
     const t=state.target;
-    if (state.chat !== chat || !t || backendOf(t) !== 'claude') return {outcome:'unavailable',error:'conversation left'};
+    if (state.chat !== chat || !t || !isHost(t)) return {outcome:'unavailable',error:'conversation left'};
     return {outcome:'ok',binding:{sessionRef:t.sessionRef,scopeRef:mainScope(t),executionId:t.executionId,generation:t.generation}};
   }
   // One shared C3 model per chat. The selection path keeps creating chats as today (U42 makes it attach).
@@ -524,13 +533,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return chat;
   }
   function dropViewerModel() { state.viewerChat?.model?.close(); state.viewerChat=null; }
-  function envelope(data, t=null, backend='claude') {
-    try { conversationReader().normalizePage(data, {backend, ...(t ? {targetRef: t.targetRef, executionId: t.executionId, generation: t.generation} : {})}); }
+  function envelope(data, t=null, backend=null) {
+    const expected = backend ?? (t ? backendOf(t) : 'claude');
+    try { conversationReader().normalizePage(data, {backend: expected, ...(t ? {targetRef: t.targetRef, executionId: t.executionId, generation: t.generation} : {})}); }
     catch (e) { throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: e.outcome}); }
     if (t && data.uuid !== t.uuid) throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: 'changedBinding'});
     return data;
   }
-  async function request(url, body, {signal, budget=12000, backend='claude', onTransport}={}) {
+  async function request(url, body, {signal, budget=12000, backend, onTransport}={}) {
+    const expectedBackend = backend ?? (body && (body.backend === 'claude' || body.backend === 'antigravity') ? body.backend : 'claude');
     let timedOut=false;
     // This observes HTTP, never cancels host work or permits a repeated Send.
     const controller = new AbortController(), cancel = () => controller.abort();
@@ -554,7 +565,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         e.status=classified.httpStatus; e.code=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome;
         throw e;
       }
-      envelope(data,null,backend);
+      envelope(data,null,expectedBackend);
       return data;
     } catch(e) {
       if(timedOut)throw Object.assign(new Error('the App did not answer in '+budget/1000+' s'),{name:'AbortError'});
@@ -562,22 +573,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
   }
   // Where a conversation's pages and tool bodies are read, and whose pages they must be: the selected
-  // Manager (exact execution and generation, unchanged), a viewed Claude session (its host execution,
-  // else the transcript handle it was opened with), a viewed OpenCode session (its ses_ id) or a 📦 History
-  // conversation (its archived key; read-only by nature, its tools a one-line preview with no body to read).
+  // Manager (exact execution and generation, Claude or Antigravity), a viewed Claude/Antigravity session,
+  // a viewed OpenCode session (its ses_ id) or a 📦 History conversation (its archived key).
   const claudeEvents=(chat,q)=>'/api/claude/events?'+new URLSearchParams({sessionRef:chat.sessionRef,scopeRef:chat.scopeRef,...q});
   const claudeTool=(chat,callRef,fileEpoch)=>'/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch});
   const READERS={
     manager:{backend:'claude',events:claudeEvents,tool:claudeTool,
       same:(chat,data)=>data.source === 'host' && data.role === 'Manager' && data.executionId === chat.executionId && data.generation === chat.generation},
+    agyManager:{backend:'antigravity',events:claudeEvents,tool:claudeTool,
+      same:(chat,data)=>data.source === 'host' && data.role === 'Manager' && data.executionId === chat.executionId && data.generation === chat.generation},
     claude:{backend:'claude',events:claudeEvents,tool:claudeTool,
       same:(chat,data)=>chat.executionId ? data.source === 'host' && data.executionId === chat.executionId : !data.executionId && data.sessionRef === chat.sessionRef},
+    antigravity:{backend:'antigravity',events:claudeEvents,tool:claudeTool,
+      same:(chat,data)=>data.source === 'host' && data.executionId === chat.executionId},
     opencode:{backend:'opencode',events:(chat,q)=>'/api/opencode/events?'+new URLSearchParams({id:chat.sessionRef,...q}),
       tool:(chat,callRef,fileEpoch)=>'/api/opencode/tool-record?'+new URLSearchParams({id:chat.sessionRef,callRef,fileEpoch}),
       same:(chat,data)=>data.source === 'opencode' && data.sessionRef === chat.sessionRef},
     history:{backend:'history',events:(chat,q)=>'/api/history/events?'+new URLSearchParams({key:chat.key,...q}),tool:null,
       same:(chat,data)=>data.source === 'history' && data.sessionRef === chat.sessionRef}};
-  const HISTORY_KEY=/^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
+  const HISTORY_KEY=/^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|antigravity:agy-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|opencode:ses_[A-Za-z0-9]{8,64})$/;
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
   // Catching up, one episode per conversation: silent until it has lasted CATCHING_UP_SHOW_MS, then the quiet line;
@@ -621,7 +635,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function stateThroughGap(t, check) {
     for (;;) {
       check();
-      try { return envelope(await request('/api/claude/state?'+query(t)),t); }
+      try { return envelope(await request('/api/claude/state?'+query(t),undefined,{backend:backendOf(t)}),t); }
       catch (e) { if (!conversationReader().classifyGap(e).wait) throw e; }
       notice('Waiting for the Claude host · nothing sent yet.');
       await delay(2000);
@@ -886,8 +900,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function renderState(data) {
     renderInterrupt(); renderTarget();
     // A viewed session owns Chat's title and state line; the composer still talks to the selected Manager (the target chip).
-    if (state.viewing) { renderViewerState(); $('recheck').disabled=state.checking || !writable(state.target); renderComposerSend(); return; }
-    const t=state.target, opencode=backendOf(t) === 'opencode';
+    if (state.viewing) { renderViewerState(); $('recheck').disabled=state.checking || !hasControls(state.target); renderComposerSend(); return; }
+    const t=state.target, opencode=backendOf(t) === 'opencode', agy=backendOf(t) === 'antigravity';
     $('title').textContent=t?.title || (state.selected ? 'Manager unavailable' : 'Choose a Manager');
     const live=data?.liveState || t?.liveState;
     const working=opencode ? openCodeLive().busy === true : !!t && t.lifecycle !== 'sleeping' && busy(live);
@@ -895,37 +909,39 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('state').textContent=!t ? (state.selected ? '' : 'Tap a Manager to read it') : opencode ?
       'OpenCode Manager · '+(working ? 'Working' : openCodeLive().busy === false ? 'idle' : 'activity unknown')+
         (t.model ? ' · '+ocName(t.model) : '') :
+      (agy ? 'Neon · ' : '')+
       (t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : working ? 'Working' :
-        t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
+        t.lifecycle === 'live' ? (live ? (agy ? 'Live · idle (idle Send only)' : 'Live · idle') : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
     renderHalt(opencode ? '' : t ? haltLine({...t,liveState:live},true) : '');
     const chip=t && $('managers').querySelector('[data-execution-id="'+mid(t)+'"]');
     const listed=chip && state.managers.find(row=>mid(row) === mid(t)); if (listed) markManager(chip,listed);
-    $('recheck').disabled=state.checking || !writable(t);
+    $('recheck').disabled=state.checking || !hasControls(t);
     renderComposerSend();
   }
   // @beacon[
   //   id=opc-pane@phoneBindManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Binds the selected Claude Manager. A deliberate rebind, another execution or the first bind makes a fresh chat at the newest; the same execution's own new generation or handles unforced renews in place through the shared model, keeping the same chat, every loaded row and Dan's reading place (or the end while Following) and creating no fresh chat.,
+  //   comment=Binds the selected host Manager (Claude or Antigravity/Neon). A deliberate rebind, another execution or the first bind makes a fresh chat at the newest; the same execution's own new generation or handles unforced renews in place through the shared model, keeping the same chat, every loaded row and Dan's reading place (or the end while Following) and creating no fresh chat.,
   // ]
   function bindManager(row, force=false) {
-    const old=state.target, prior=state.chat;
-    state.target={...row,backend:'claude',scope:'main'};
+    const old=state.target, prior=state.chat, rowBackend=backendOf(row);
+    state.target={...row,backend:rowBackend,scope:'main'};
     const changed=['targetRef','generation','sessionRef'].some(k=>old?.[k] !== row[k]);
-    const same=!force && !!old && !!prior?.model && backendOf(old) === 'claude' && old.executionId === row.executionId;
+    const same=!force && !!old && !!prior?.model && backendOf(old) === rowBackend && old.executionId === row.executionId;
     if (same) {
       if (changed) {
         Object.assign(prior,{sessionRef:row.sessionRef,scopeRef:mainScope(row),generation:row.generation});
         void prior.model.resync('generation');
       }
-    } else if (force || !old || backendOf(old) !== 'claude' || changed) {
+    } else if (force || !old || backendOf(old) !== rowBackend || changed) {
       prior?.model?.close();
-      state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
+      const targetReader=rowBackend === 'antigravity' ? READERS.agyManager : READERS.manager;
+      state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:targetReader,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
-        executionId:row.executionId,generation:row.generation,paging:false},row);
+        executionId:row.executionId,generation:row.generation,paging:false},state.target);
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
       if (!state.viewing) clearConversation();
     }
@@ -958,7 +974,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     let projection,sessionKey;
     if (s.backend === 'history') { projection='history'; sessionKey=s.key; }
     else if (backendOf(s) === 'opencode') { projection='opencode'; sessionKey='opencode:'+(s.sessionRef || s.id || mid(s)); }
-    else {
+    else if (backendOf(s) === 'antigravity') {
+      projection='host';
+      const id=mid(s),uuid=s.uuid || (typeof id === 'string' && id.startsWith('agy-') ? id.slice(4) : null);
+      sessionKey=uuid ? 'antigravity:agy-'+uuid : null;
+    } else {
       projection=s.source === 'host' || s.executionId ? 'host' : 'native';
       const id=mid(s),uuid=s.uuid || (typeof id === 'string' && id.startsWith('cc-') ? id.slice(3) : null);
       const parent=s.agentId ? s.parentUuid : uuid;
@@ -974,8 +994,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // ]
   function phoneChoose({target,selectionRevision}) {
     const row=target.session,executionId=mid(row);
-    if (state.launch && state.launch.runtime !== 'opencode' && executionId !== 'cc-'+state.launch.uuid) {
-      if (state.launch.opening) openingNotSent('cc-'+state.launch.uuid,state.launch.opening,'you chose another Manager first');
+    if (state.launch && state.launch.runtime !== 'opencode' && executionId !== launchExecutionId(state.launch)) {
+      if (state.launch.opening) openingNotSent(launchExecutionId(state.launch),state.launch.opening,'you chose another Manager first');
       delete state.launch.opening; // a readiness watcher must not hand the same text back again
       forgetNativeLaunch(state.launch); state.launch=null; renderNewManager();
     }
@@ -1013,7 +1033,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (state.listBusy) return;
     state.listBusy=true;
     try {
-      const rows=new Map(),previousClaude=state.managers.filter(row=>backendOf(row)==='claude');let cursor=null, claudeError=null,last=null;
+      const rows=new Map(),previousClaude=state.managers.filter(row=>backendOf(row)!=='opencode');let cursor=null, claudeError=null,last=null;
       const first=!state.claudeListAt;
       try {
         do {
@@ -1022,11 +1042,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           if (!Array.isArray(data.sessions)) throw new Error('Manager inventory missing');
           last=data;
           if(data.delta===true){
-            for(const row of state.managers)if(backendOf(row)==='claude')rows.set(mid(row),row);
+            for(const row of state.managers)if(backendOf(row)!=='opencode')rows.set(mid(row),row);
             for(const sid of data.removed || [])rows.delete(sid);
           } else state.claudeListVersion=null;
           for (const row of data.sessions) {
-            if (registered(row)) rows.set(row.executionId,{...row,backend:'claude'});
+            if (registered(row)) rows.set(row.executionId,{...row,backend:backendOf(row)});
             else if(row.executionId)rows.delete(row.executionId);
           }
           cursor=data.hasMore ? data.nextCursor : null;
@@ -1161,8 +1181,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // 📦 History: an archived conversation by its key and the handles its row carries; never promoted, never a Send target.
     if (s.backend === 'history') return HISTORY_KEY.test(s.key || '') && str(s.sessionRef) && str(s.scopeRef) ?
       {backend:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:null,title:title || s.key,label:label || 'History',program,...facts} : null;
-    if (s.backend !== 'claude' || !str(s.sessionRef) || !str(s.scopeRef)) return null;
-    return {backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:opt('executionId'),uuid:opt('uuid'),source:opt('source'),
+    if (!isHostBackend(s.backend) || !str(s.sessionRef) || !str(s.scopeRef)) return null;
+    return {backend:s.backend,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:opt('executionId'),uuid:opt('uuid'),source:opt('source'),
       parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session',program,...facts};
   }
   // Recorded role facts, never a label, title or Send capability. Unknown is not Manager.
@@ -1176,7 +1196,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function phoneOpenSession(message, {readOnly=false,intent=null}={}) {
     let s=viewerSession(message); if (!s) return;
     const manager=readOnly ? null : s.backend === 'opencode' ? state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === s.sessionRef) :
-      s.executionId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === s.executionId);
+      s.executionId && state.managers.find(t=>isHost(t) && mid(t) === s.executionId);
     showPhoneView('chat');
     if (manager) {
       if (mid(manager) === state.selected) { if (state.viewing) void leaveViewer(); return; }
@@ -1381,7 +1401,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const program=knownProgram(row);
     const session=backendOf(row) === 'opencode' ? {backend:'opencode',id:mid(row),title:row.title || mid(row),label:'Manager',program,
       kind:typeof row.kind === 'string' ? row.kind : null,role:typeof row.role === 'string' ? row.role : null,ocRole:typeof row.ocRole === 'string' ? row.ocRole : null} :
-      {backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.executionId,uuid:row.uuid,source:row.source || 'host',title:row.title || mid(row),label:'Manager',program,
+      {backend:backendOf(row),sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.executionId,uuid:row.uuid,source:row.source || 'host',title:row.title || mid(row),label:'Manager',program,
         role:typeof row.role === 'string' ? row.role : null,displayRole:typeof row.displayRole === 'string' ? row.displayRole : null,roleSource:typeof row.roleSource === 'string' ? row.roleSource : null};
     return {type:'open-session',schemaVersion:1,session};
   }
@@ -1393,6 +1413,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (chat.reader.backend === 'opencode') return OC_SID.test(chat.sessionRef || '') ? 'opencode:'+chat.sessionRef : null;
     const uuid=v ? (v.agentId ? v.parentUuid : v.uuid) : state.target?.uuid;
     if (!UUID.test(uuid || '') || (v?.agentId && !/^[A-Za-z0-9_-]{1,256}$/.test(v.agentId))) return null;
+    if (chat.reader.backend === 'antigravity') return 'antigravity:agy-'+uuid;
     return 'claude:cc-'+uuid+(v?.agentId ? '/agent-'+v.agentId : '');
   }
   // @beacon[
@@ -1426,7 +1447,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     };
     const view=descriptor=>show({kind:'viewer',descriptor},{backend:descriptor.backend,
       address:descriptor.backend === 'history' ? [descriptor.key] : descriptor.backend === 'opencode' ? [descriptor.id || descriptor.sessionRef] : [descriptor.sessionRef,descriptor.scopeRef]});
-    const manager=row=>show({kind:'manager',executionId:backendOf(row) === 'claude' ? mid(row) : null,
+    const manager=row=>show({kind:'manager',executionId:isHost(row) ? mid(row) : null,
       opencodeSessionId:backendOf(row) === 'opencode' ? mid(row) : null},{backend:backendOf(row),
       address:backendOf(row) === 'opencode' ? [mid(row)] : [row.sessionRef,mainScope(row)]});
     if (where.session && where.session === conversationKey() && (!where.trimmed || shown()?.reader.backend === 'history')) {
@@ -1443,16 +1464,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (await view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode',program:savedProgram}))return true;
       if (!selection.current(intent)) return false;
     }
-    if (live?.backend === 'claude') {
-      const listed=!live.agentId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === live.executionId);
+    if (live && isHostBackend(live.backend)) {
+      const isAgy=live.backend === 'antigravity';
+      const listed=!live.agentId && state.managers.find(t=>isHost(t) && mid(t) === live.executionId);
       if (listed && await manager(listed))return true;
       if (!selection.current(intent)) return false;
-      const r=await selection.resolveExact({projection: live.executionId ? 'host' : 'native',
-        sessionKey: 'claude:cc-' + live.uuid + (live.agentId ? '/agent-' + live.agentId : ''), scope: 'main'}, {intent});
+      const r=await selection.resolveExact({projection: isAgy || live.executionId ? 'host' : 'native',
+        sessionKey: isAgy ? 'antigravity:agy-' + live.uuid : 'claude:cc-' + live.uuid + (live.agentId ? '/agent-' + live.agentId : ''),
+        scope: 'main'}, {intent});
       if (!selection.current(intent)) return false;
-      if (r && r.outcome === 'ok' && await view({backend:'claude',sessionRef:r.binding.sessionRef,scopeRef:r.binding.scopeRef,
+      if (r && r.outcome === 'ok' && await view({backend:live.backend,sessionRef:r.binding.sessionRef,scopeRef:r.binding.scopeRef,
         executionId:r.binding.executionId ?? null,uuid:live.agentId ? null : live.uuid,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,
-        source:live.executionId ? 'host' : 'native',title:title || r.descriptor.title || live.uuid,label:label || 'Session',
+        source:isAgy || live.executionId ? 'host' : 'native',title:title || r.descriptor.title || live.uuid,label:label || 'Session',
         program:r.descriptor.program || savedProgram,role:r.descriptor.roleFacts.role === 'unknown' ? null : r.descriptor.roleFacts.role,
         roleSource:r.descriptor.roleFacts.provenance}))return true;
       if (!selection.current(intent)) return false;
@@ -1545,7 +1568,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const t=state.target, revision=state.selectionRevision; if (!t) return;
     if (backendOf(t) === 'opencode') return observeOpenCodeState(t,revision);
     try {
-      const data=envelope(await request('/api/claude/state?'+query(t)),t);
+      const data=envelope(await request('/api/claude/state?'+query(t),undefined,{backend:backendOf(t)}),t);
       if (revision !== state.selectionRevision || !sameManagerTarget(t)) return;
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('not a host Manager');
       state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState,liveStateAt:Date.now()}; renderState(data);
@@ -2257,12 +2280,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // settings is a thin delegate of the one resolution (model, thinking, history and budget). The API key stays this page's read.
   // Playback rate, Auto-play and spoken lead-ins are the player's own choices, not fields here.
   function readAloudSpec(chat, event) {
-    const oc=chat.reader.backend === 'opencode', who=chat.label || 'Manager';
-    const conversation=oc ? chat.sessionRef : ((chat.viewer ? state.viewing?.uuid : state.target?.uuid) || 'claude');
-    return {backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,time:event.time,
+    const oc=chat.reader.backend === 'opencode', hostBackend=oc ? 'opencode' : chat.reader.backend, who=chat.label || 'Manager';
+    const conversation=oc ? chat.sessionRef : ((chat.viewer ? state.viewing?.uuid : state.target?.uuid) || hostBackend);
+    return {backend:hostBackend,conversation,message:event.uuid,part:'text',text:event.text,time:event.time,
       speaker:event.kind === 'user' ? 'the user' : 'the assistant ('+who+')',
       title:[event.kind === 'user' ? (chat.you || 'You') : who,clockTime(event.time)].filter(Boolean).join(' · '),
-      contextQuery:oc ? {backend:'opencode',id:chat.sessionRef} : chat.targetRef ? {backend:'claude',targetRef:chat.targetRef} : null,
+      contextQuery:oc ? {backend:'opencode',id:chat.sessionRef} : chat.targetRef ? {backend:hostBackend,targetRef:chat.targetRef} : null,
       contextNote:'no conversation context (this view has no main conversation path)',
       settings:()=>{ const r=phoneResolved(); return {provider:r.provider,model:r.model,
         apiKey:(setting('refine_'+r.provider+'_api_key','') || '').trim(),
@@ -2409,7 +2432,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
       if (chat.reader.backend !== 'opencode') { state.viewing.liveState=data.liveState || null; if (Number.isSafeInteger(data.generation)) state.viewing.generation=data.generation; }
       renderViewerState();
-    } else if (chat.reader.backend === 'claude') rememberContext(chat.executionId,data.contextReadout);
+    } else if (isHostBackend(chat.reader.backend)) rememberContext(chat.executionId,data.contextReadout);
     if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
     chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
     if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
@@ -2637,7 +2660,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // with its archived backend's stored/inferred ends; all its rounds are seen, none under way.
   function chatRounds(chat) {
     if (!chat?.roundItems) { state.pillReads=false; return NO_ROUNDS; }
-    const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
+    const live=isHostBackend(chat.reader.backend) ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
     const key=thinkingMemory(chat).conversation, reads=roundReads(chat);
     state.pillReads=!!reads;  // the pill counts this conversation's unread rounds (pillUnread: its Programs row takes the total)
     // A live Manager conversation reads its outline in the background as it opens, so unread rounds older than the
@@ -2951,6 +2974,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function busy(live) {
     if (!live) return false;
+    if (live.backend === 'antigravity') {
+      return !!(live.pending_message_uuids?.length || live.own_turn === 'running' || live.own_turn === 'starting' ||
+        live.active_response || live.phase === 'running' || live.phase === 'starting' || live.ready === false ||
+        live.wake_pending === true);
+    }
     const native=live.native_session_state, closed=live.primary_turn_open === false;
     const ownPermission=live.pending_native_requests && Object.values(live.pending_native_requests).some(r=>!r || typeof r.agent_id !== 'string');
     return !!(live.pending_message_uuids?.length || live.native_retry_active ||
@@ -2960,7 +2988,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function reconnect(t, witness, original) {
     notice('Reconnecting to '+t.title+'…',false,'status',true);
     let record;
-    try { record=await request('/api/claude/reconnect',identity(t),{budget:null}); }
+    try { record=await request('/api/claude/reconnect',identity(t),{budget:null,backend:backendOf(t)}); }
     catch (e) {
       if (!REFUSED.has(e.status)) await phoneLoadManagers(); // Lost reconnect is not a Send. Rediscover; no automatic reconnect/Send retry.
       throw e;
@@ -2969,7 +2997,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (record.executionId !== t.executionId || record.uuid !== t.uuid || record.role !== 'Manager' || record.previousGeneration !== t.generation ||
         !Number.isSafeInteger(record.generation) || record.generation < t.generation || typeof record.targetRef !== 'string' || !record.targetRef)
       throw new Error('Reconnect identity/generation mismatch; message not sent');
-    return awaitReady({...t,...record,source:'host',capabilities:{...t.capabilities,...record.capabilities}},witness,original,'Connecting to '+t.title);
+    return awaitReady({...t,...record,source:'host',backend:backendOf(t),capabilities:{...t.capabilities,...record.capabilities}},witness,original,'Connecting to '+t.title);
   }
   // Observes the captured Send's Manager until its native input is ready:
   // after reconnect or during launch. Later words and selection do not retarget it.
@@ -2977,7 +3005,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (;;) {
       guard(witness,original);
       try {
-        const data=envelope(await request('/api/claude/state?'+query(live)),live);
+        const data=envelope(await request('/api/claude/state?'+query(live),undefined,{backend:backendOf(live)}),live);
         guard(witness,original);
         live={...live,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
         // Ready: the selection takes its new generation; a bound Send to another Manager leaves the selection alone,
@@ -3134,10 +3162,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!originHolds(t,revision)) throw new Error('Selected Manager changed; text kept');
       return ctx;
     }
-    // A Claude target the phone reads is a host one; anything else is refused before any read.
+    // A host target the phone reads is Claude or Antigravity; anything else is refused before any read.
     if (t?.source !== 'host') throw new Error('Selected Manager context mismatch; text kept');
     const mode=contextMode();
-    return contextService().readConversation({backend:'claude', target:t, targetRevision:revision}, {mode, budgetBytes:bytes}, {signal});
+    return contextService().readConversation({backend:backendOf(t), target:t, targetRevision:revision}, {mode, budgetBytes:bytes}, {signal});
   }
   // The shared history setting: whole conversation unless Budgeted history was explicitly chosen. Reads the one
   // resolver (U32's), so an invalid saved value reads as the default rather than blocking Refine.
@@ -3290,7 +3318,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   comment=One fresh get_settings request reads applied model/effort and clears a matching stale host hold, even busy or settings-held; no setters or Send, then ordinary state observation.,
   // ]
   async function phoneRecheck() {
-    const t=state.target; if (!writable(t) || state.checking) return;
+    const t=state.target; if (!hasControls(t) || state.checking) return;
     state.checking=true; renderState();
     try {
       const data=envelope(await request('/api/claude/control',{...identity(t),requestId:crypto.randomUUID(),operation:'get_settings'}),t), r=data.settingsReadback || {};
@@ -3503,6 +3531,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // The desktop badge's rule (app.js renderClaudeManager): applied only when the effective readback
   // and the host's control state agree; unverified when the host cannot confirm; else pending.
   function settingsReadback(live, error=false) {
+    if (live?.backend === 'antigravity') {
+      const verified=!error && live.choices?.verified === true;
+      const model=typeof live.actual_model === 'string' && live.actual_model ? live.actual_model :
+        typeof live.choices?.model === 'string' && live.choices.model ? live.choices.model :
+        typeof live.model === 'string' && live.model ? live.model : null;
+      const effort=typeof live.actual_effort === 'string' && live.actual_effort ? live.actual_effort :
+        typeof live.choices?.effort === 'string' && live.choices.effort ? live.choices.effort :
+        typeof live.effort === 'string' && live.effort ? live.effort : null;
+      return {model, effort, verdict:verified ? 'applied' : 'pending'};
+    }
     const a=live?.controls_effective;
     const verified=!error && !!a && typeof a.model === 'string' && !!a.model && typeof a.effort === 'string' && !!a.effort &&
       live.setting_control_state === 'applied' && !live.setting_control_pending && !live.settings_mismatch;
@@ -3635,27 +3673,29 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
   }
   function renderInterrupt() {
-    const t=state.target, opencode=backendOf(t) === 'opencode';
+    const t=state.target, opencode=backendOf(t) === 'opencode', agy=backendOf(t) === 'antigravity';
     const waiting=opencode ? ocPendingControl(t,'interrupt') : pendingControl(t,'interrupt'), working=opencode ? null : busy(t?.liveState);
     // An OpenCode Manager has no idle-only refusal: the native interrupt is available on a validated target.
     $('interrupt').disabled=state.interruptSending || !!waiting ||
-      (opencode ? !ocReady(t) : !writable(t) || !working);
+      (opencode ? !ocReady(t) : !hasControls(t) || !working);
     text($('interrupt-caption'),state.interruptSending ? 'Requesting Interrupt…' : waiting ? 'Interrupt requested · checking its receipt' :
       opencode ? (!ocReady(t) ? 'Choose a validated OpenCode Manager first' : "Stop the Manager's current turn now") :
-      !registered(t) ? 'Choose a Manager first' : !writable(t) ? 'Nothing to interrupt: the Manager is not running' :
+      !registered(t) ? 'Choose a Manager first' : agy && !hasControls(t) ? 'Interrupt is not supported for this Neon Manager' :
+      !writable(t) ? 'Nothing to interrupt: the Manager is not running' :
       !working ? 'Nothing to interrupt: the Manager is idle' : "Stop the Manager's current turn now");
   }
   // @beacon[
   //   id=opc-pane@phoneInterrupt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The composer menu's no-confirm emergency Interrupt for a Claude Manager: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent. A selected OpenCode Manager takes phoneInterruptOpenCode instead (one native interrupt, no idle gate). Its state preflight waits out a host gap (stateThroughGap); a POST is never repeated.,
+  //   comment=The composer menu's no-confirm emergency Interrupt for a Claude Manager: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent. A selected OpenCode Manager takes phoneInterruptOpenCode instead (one native interrupt, no idle gate); Neon Managers report controls unavailable. Its state preflight waits out a host gap (stateThroughGap); a POST is never repeated.,
   // ]
   async function phoneInterrupt() {
     setMoreMenu(false);
     const t=state.target && {...state.target}, revision=state.selectionRevision;
     if (backendOf(t) === 'opencode') return phoneInterruptOpenCode(t);
     if (!registered(t)) return notice('Choose a Manager to interrupt.');
+    if (!hasControls(t)) return notice('Interrupt is not supported for this Neon Manager.');
     if (state.interruptSending) return;
     const previous=pendingControl(t,'interrupt');
     if (previous) { notice(controlNote(previous),controlError(previous)); void pollControls(); return; }
@@ -3758,7 +3798,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (tune.backend === 'opencode') return readOcTune(tune);
     tune.reading=true;
     try {
-      const data=envelope(await request('/api/claude/state?'+query(row)),row);
+      const data=envelope(await request('/api/claude/state?'+query(row),undefined,{backend:backendOf(row)}),row);
       if (state.tune === tune) { tune.data=data; tune.readError=null; }
     } catch (e) { if (state.tune === tune) { tune.data=null; tune.readError=e.message; } }
     finally { tune.reading=false; tune.next=Date.now()+TUNE_READ_MS; }
@@ -3773,7 +3813,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       tune.busy ? '' :
       ['sleeping','ended'].includes(live.lifecycle) ? 'Sleeping: send it a message to wake it, then change its model or thinking.' :
       live.lifecycle === 'pending' ? 'Still starting: its model and thinking can be changed once it is ready.' :
-      !writable(live) ? 'Its controls are not available right now.' :
+      !hasControls(live) ? (backendOf(live) === 'antigravity' ? 'Runtime model/thinking controls are not supported for this Neon Manager; idle Send remains available.' : 'Its controls are not available right now.') :
       pendingControl(row) ? 'The last change is still waiting for its readback; it is checked, never repeated.' :
       state.sending ? 'A Send is in flight; try again in a moment.' :
       busy(live.liveState) ? 'Working on its own turn: try again when the turn finishes.' : '';
@@ -3830,7 +3870,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     open();
     if (data.source !== 'host' || data.role !== 'Manager') throw new Error('host Manager authority missing');
     tune.data=data;
-    if (!writable({...t,capabilities:data.capabilities})) throw new Error('its controls are not available ('+(data.lifecycle || 'not ready')+')');
+    if (!hasControls({...t,capabilities:data.capabilities})) throw new Error(backendOf(t) === 'antigravity' ? 'runtime controls are not supported for this Neon Manager' : 'its controls are not available ('+(data.lifecycle || 'not ready')+')');
     if (busy(data.liveState)) throw new Error('the Manager is busy with its own turn; try again when it finishes');
     if (pendingControl(t)) throw new Error('the previous change is still pending; it is checked, never repeated');
     const op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},requestId:crypto.randomUUID(),
@@ -3924,7 +3964,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const choices=$('new-choices'), home=$(slot);
     if (choices && home && choices.parentNode !== home) home.append(choices);
   }
-  function newRuntime() { return $('new-runtime')?.value === 'opencode' ? 'opencode' : 'claude'; }
+  function newRuntime() {
+    const v=$('new-runtime')?.value;
+    return v === 'opencode' ? 'opencode' : v === 'antigravity' ? 'antigravity' : 'claude';
+  }
   function ocLaunchModel() {
     const raw=$('new-oc-model')?.value, i=Number(raw);
     return raw !== '' && raw != null && Number.isInteger(i) ? ocLaunch.models[i] || null : null;
@@ -3934,18 +3977,37 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const variant=$('new-oc-variant')?.value || '';
     return {providerID:model.providerID,id:model.id,...(variant ? {variant} : {})};
   }
+  function applyPhoneNativeChoices(runtime) {
+    const modelEl=$('new-model'), effortEl=$('new-effort'), listEl=$('new-models');
+    const d=state.launchDefaults || {}, agy=runtime === 'antigravity';
+    const defModel=agy ? (d.antigravity?.model || 'gemini-4-neon') : (d.model || 'claude-opus-5-5');
+    const defEffort=agy ? (d.antigravity?.effort || 'xhigh') : (d.effort || 'xhigh');
+    const models=agy ? (d.antigravity?.models || ['gemini-4-neon']) : (d.models || ['claude-opus-5-5','claude-fable-5-1','claude-fable-5-2','claude-sonnet-5-5','claude-haiku-5-5']);
+    if (listEl && typeof listEl.replaceChildren === 'function') {
+      listEl.replaceChildren(...models.map(m=>{ const o=element('option',m); o.value=m; return o; }));
+    }
+    if (modelEl && modelEl.dataset.runtime !== runtime) {
+      modelEl.dataset.runtime=runtime; delete modelEl.dataset.chosen; modelEl.value=defModel;
+    }
+    if (effortEl && effortEl.dataset.runtime !== runtime) {
+      effortEl.dataset.runtime=runtime; delete effortEl.dataset.chosen; effortEl.value=defEffort;
+    }
+  }
   function newChoice() {
-    if (newRuntime() === 'opencode') {
+    const rt=newRuntime();
+    if (rt === 'opencode') {
       text($('new-choice'), ($('new-agent')?.value || ocLaunch.agent || 'manager')+' · '+(newRef() ? ocName(newRef()) : 'choose a model'));
       return;
     }
-    text($('new-choice'),($('new-model').value.trim() || 'claude-opus-5-5')+' · '+($('new-effort').value || 'xhigh'));
+    const defModel=rt === 'antigravity' ? 'gemini-4-neon' : 'claude-opus-5-5';
+    text($('new-choice'),($('new-model').value.trim() || defModel)+' · '+($('new-effort').value || 'xhigh'));
   }
-  // Runtime choice: the native Claude form fields or the real OpenCode catalog/persona fields, one at a time.
+  // Runtime choice: the native host form fields (Claude or Neon) or the real OpenCode catalog/persona fields, one at a time.
   function showRuntimePanels() {
-    const open=newRuntime() === 'opencode';
+    const rt=newRuntime(), open=rt === 'opencode';
     $('new-claude-fields').hidden=open; $('new-oc-fields').hidden=!open;
     if (open && !ocLaunch.loaded && !ocLaunch.reading) void loadOcLaunchDefaults();
+    else if (!open) applyPhoneNativeChoices(rt);
     if (state.launch) renderNewManager();
     newChoice();
   }
@@ -4010,7 +4072,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function renderNewManager() {
     const launching=state.launch?.phase === 'launching' &&
-      (state.launch.runtime === 'opencode' ? newRuntime() === 'opencode' : newRuntime() === 'claude');
+      (state.launch.runtime === 'opencode' ? newRuntime() === 'opencode' : newRuntime() !== 'opencode');
     // Native Claude keeps its original rule: only an in-flight native launch disables Start. An unresolved OC launch
     // holds Start only while the OpenCode runtime is the one shown; switching to Claude is never held by it.
     const ocHeld=state.launch?.runtime === 'opencode' && newRuntime() === 'opencode';
@@ -4029,6 +4091,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function saveNativeLaunch(launch) {
     try { write(KEYS.launch,JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase,
       selectionRevision:launch.selectionRevision,openingSendId:launch.openingSendId,
+      ...(launch.runtime === 'antigravity' ? {runtime:'antigravity'} : {}),
       ...(typeof launch.opening === 'string' ? {opening:launch.opening} : {})})); }
     catch (e) { notice('Launch first message is kept on this page but could not be saved: '+e.message,true); }
   }
@@ -4053,14 +4116,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
       const d=await request('/api/claude/launch-defaults');
+      state.launchDefaults=d;
       if (!$('new-name').value) {
         $('new-name').value=typeof d.name === 'string' ? d.name : '';
         if ($('new-form')?.dataset) $('new-form').dataset.managerSession=typeof d.managerSession === 'string' ? d.managerSession : '';
       } else if ($('new-form')?.dataset && !$('new-form').dataset.managerSession && typeof d.managerSession === 'string') {
         $('new-form').dataset.managerSession=d.managerSession;
       }
-      if (typeof d.model === 'string' && !$('new-model').dataset.chosen) $('new-model').value=d.model;
-      if (typeof d.effort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=d.effort;
+      const agy=newRuntime() === 'antigravity';
+      const defModel=agy ? (d.antigravity?.model || 'gemini-4-neon') : d.model;
+      const defEffort=agy ? (d.antigravity?.effort || 'xhigh') : d.effort;
+      if (typeof defModel === 'string' && !$('new-model').dataset.chosen) $('new-model').value=defModel;
+      if (typeof defEffort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=defEffort;
     } catch (e) { if (!$('new-name').value) newStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.',true); }
     newChoice();
   }
@@ -4068,19 +4135,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Native Start uses the core's captured name runtime model effort typed managerSession and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep the form's words and an immediate refusal also hands its unsent opening to a Sendable main pill without touching the current draft. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
+  //   comment=Native Start (Claude or Antigravity/Neon) uses the core's captured name runtime model effort typed managerSession and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep the form's words and an immediate refusal also hands its unsent opening to a Sendable main pill without touching the current draft. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
-    if ((given.runtime || newRuntime()) === 'opencode') return phoneLaunchOpenCode(given);
+    const runtime=given.runtime || newRuntime();
+    if (runtime === 'opencode') return phoneLaunchOpenCode(given);
+    const launchBackend=runtime === 'antigravity' ? 'antigravity' : 'claude';
     const setForm=given.sub ? setSubForm : setNewForm;
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
-    const name=String(given.name ?? $('new-name').value).trim(), model=given.model || $('new-model').value.trim() || 'claude-opus-5-5', effort=given.effort || $('new-effort').value || 'xhigh',
+    const name=String(given.name ?? $('new-name').value).trim(),
+      model=given.model || $('new-model').value.trim() || (launchBackend === 'antigravity' ? 'gemini-4-neon' : 'claude-opus-5-5'),
+      effort=given.effort || $('new-effort').value || 'xhigh',
       managerSession=String(('managerSession' in given ? given.managerSession : (given.sub ? $('sub-form') : $('new-form'))?.dataset?.managerSession) || '').trim() || undefined;
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     if (!globalThis.crypto?.randomUUID) { newStatus('This browser cannot allocate a session UUID; nothing was launched.',true); return false; }
     $('new-name').blur();
-    const launch={uuid:given.sendId || crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),
+    const launch={uuid:given.sendId || crypto.randomUUID(),runtime:launchBackend,name,model,effort,phase:'launching',started:Date.now(),
       openingSendId:given.openingSendId || crypto.randomUUID(),selectionRevision:state.selectionRevision};
     setForm(false);
     if (state.launch?.opening) {
@@ -4094,8 +4165,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     let accepted=false, held=false;
     try {
-      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort,...(managerSession ? {managerSession} : {})},{budget:null});
-      if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
+      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:launchBackend,nativeUuid:launch.uuid,name,model,effort,...(managerSession ? {managerSession} : {})},{budget:null,backend:launchBackend});
+      if (data.uuid !== launch.uuid || data.executionId !== launchExecutionId(launch)) throw new Error('the launch answered a different session; nothing selected');
       launch.phase='waiting'; accepted=true;
       newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
         (state.selectionRevision === launch.selectionRevision ? ' · selecting it…' : ' · not selected because you chose another Manager.'));
@@ -4329,10 +4400,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
    //   comment=Selects a native launch when its row appears under the existing selection rule. Its persisted accepted opening stays through readiness until a core pill owns the retained-id Send. Missing or failed launch and choosing away hand words to another core pill without replacing Dan's current one.,
   // ]
   function adoptLaunched(rows) {
-    const launch=state.launch, row=rows.get('cc-'+launch.uuid);
+    const launch=state.launch, launchId=launchExecutionId(launch), row=rows.get(launchId);
     if (launch.adopting) return;
     if (state.selectionRevision !== launch.selectionRevision) {
-      if (launch.opening) openingNotSent('cc-'+launch.uuid,launch.opening,'you chose another Manager first');
+      if (launch.opening) openingNotSent(launchId,launch.opening,'you chose another Manager first');
       forgetNativeLaunch(launch); state.launch=null; renderNewManager();
       return newStatus(launch.name+' was not selected because you chose another Manager.');
     }
@@ -4345,7 +4416,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       return;
     }
-    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state)) {
+    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup failed'].includes(row.state)) {
       if (launch.opening) openingNotSent(row.executionId,launch.opening,launch.name+' did not start ('+String(row.state)+')');
       forgetNativeLaunch(launch); state.launch=null; renderNewManager();
       return newStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and Manager are unchanged.',true);
@@ -4600,9 +4671,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       let t=state.target;
       if (registered(t) && t.executionId === executionId && !state.sending) {
         try {
-          const data=envelope(await request('/api/claude/state?'+query(t)),t);
+          const data=envelope(await request('/api/claude/state?'+query(t),undefined,{backend:backendOf(t)}),t);
           if (state.selected === executionId && !state.sending) {
-            if (data.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(data.liveState?.state))
+            if (data.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup failed'].includes(data.liveState?.state))
               return openingNotSent(executionId,text,'the new Manager ended before its first message');
             t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
             if (writable(t)) { state.target=t; renderState(data); return await postOpening(t,text,launch); }
