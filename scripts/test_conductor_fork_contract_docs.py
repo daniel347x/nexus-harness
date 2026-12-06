@@ -4,7 +4,7 @@ The docs are the operator reference; the Toolkit owns judgment. This test checks
 surgical references beside it against the real fork-lane constants and command parsers, and witnesses the captured
 inventory of the Toolkit passages applied so far (U1's `_witness`): evidence of each edit and its readback, not a
 second rule owner, and no claim that a live page still has its captured bytes. Every §10.2 destination is
-dispositioned there, the held entries listed as held.
+dispositioned there, any held entry listed as held.
 """
 import json
 import re
@@ -87,8 +87,8 @@ def test_runtime_surface_and_negative_postconditions(capsys):
     assert "return-fork-proof" in reference and "return-action --id" in reference and "conductor-forks.md" in reference
     assert "Operator reference: [conductor-forks.md](conductor-forks.md)." in host
 
-    # The Toolkit half: every applied passage witnessed, adopted-only in its own words; every draft item and every
-    # §10.2 destination dispositioned; the held ones listed as held.
+    # The Toolkit half: every applied passage witnessed, an adopted-path one adopted-only in its own words; every
+    # draft item and every §10.2 destination dispositioned; any held one listed as held.
     inventory = json.loads(INVENTORY.read_text(encoding="utf-8"))
     assert inventory["schema_version"] == 1 and inventory["contract"] == "[ap:1AJIEE]"
     items = []
@@ -96,7 +96,10 @@ def test_runtime_surface_and_negative_postconditions(capsys):
         _witness(row)
         items += row["draft_items"]
         for edit in row["edits"]:
-            assert "adopted" in edit["after"], (row["handle"], edit["after_lines"])
+            path = edit.get("path", row["path"])
+            assert path in ("adopted", "both"), (row["handle"], edit["after_lines"], path)
+            if path == "adopted":
+                assert "adopted" in edit["after"], (row["handle"], edit["after_lines"])
         _no_contrary_claim(row["handle"], _added(row))
     held = [row["draft_item"] for row in inventory["held"]]
     assert all(row["disposition"] == "Held, untouched." and row["why"] for row in inventory["held"])

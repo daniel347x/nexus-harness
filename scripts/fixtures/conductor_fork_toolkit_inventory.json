@@ -2,10 +2,13 @@
   "schema_version": 1,
   "contract": "[ap:1AJIEE]",
   "source_draft": "[ap:48QBBT]",
-  "source_result": "[ap:IUBYS3]",
-  "captured_at": "2026-12-06T18:35:00+00:00",
-  "integration_base": "e2814e7ad75cff06b2beca4f01933bde2eb5c74b",
-  "basis": "Exact live node.read output files before editing and after acknowledged edits; changed passages are evidence, not runtime instructions. Only passages that act solely in a program that has adopted the return loop, and say so in their own words, were applied; every other draft passage is held, untouched.",
+  "source_results": [
+    "[ap:IUBYS3]",
+    "[ap:1AWIIF]"
+  ],
+  "captured_at": "2026-12-06T20:06:05+00:00",
+  "integration_base": "97312959da0d1e43121b1a10d3e5a9cf51480e9b",
+  "basis": "Exact live node.read output files before editing and after acknowledged edits; changed passages are evidence, not runtime instructions. The passages that act solely in a program that has adopted the return loop were applied first ([ap:IUBYS3]); the passages every Conductor reads (items 4, 5, 9, 21, 22, path both) at U3's focused GO, with INIT's parts sentence and the Antigravity level sentence ([ap:1AWIIF]). A row's steps name each leg's readback.",
   "pages": [
     {
       "handle": "[ap:KBE3LV]",
@@ -20,8 +23,8 @@
         "note_bytes": 8952
       },
       "after": {
-        "sha256": "57e4fde21ae555e8001bdce479535aac229bf15bce57aa505e437c0fc2133a22",
-        "note_bytes": 12796
+        "sha256": "c0e97c0269ac45e41bfc276aaefa936ae081d8d358995256903378617efc5fda",
+        "note_bytes": 12873
       },
       "edits": [
         {
@@ -47,8 +50,36 @@
             37
           ],
           "before": "**When a fork fails.** It will not start (the quota, no host, no room): handle that return yourself, and say so. It ends with no account, or its call ends 4 or 5: `oc_seat.sh info ‹fork id›`; on 5, if it is still running, re-arm `oc_seat.sh wait --fork ‹id› --max 3000` and never fork again for that return; otherwise fork again with `--note` naming the dead fork: the new fork reconciles what the first wrote before it writes anything. A second failure: handle it yourself, or ask the Manager. Never hand off with a fork of yours running: its account is minutes away. Then fork for anything waiting, or name it in your handoff's `in_flight_note` (\"unhandled: [ap:…] landed HH:MMZ; first act: fork for it\"). A successor finds a predecessor's fork with `oc_seat.sh forks \"[ap:‹ROOT›]\" --live` and reads `next_step`.",
-          "after": "**When a fork fails.** It will not start (the quota, no host, no room): handle that return yourself, and say so. It ends with no account, or its call ends 4 or 5: `oc_seat.sh info ‹fork id›`; on 5, if it is still running, re-arm `oc_seat.sh wait --fork ‹id› --max 3000` and never fork again for that return; otherwise fork again with `--note` naming the dead fork: the new fork reconciles what the first wrote before it writes anything. A second failure: handle it yourself, or ask the Manager. Never hand off with a fork of yours running: its account is minutes away. Then fork for anything waiting, or name it in your handoff's `in_flight_note` (\"unhandled: [ap:…] landed HH:MMZ; first act: fork for it\"). A successor finds a predecessor's fork with `oc_seat.sh forks \"[ap:‹ROOT›]\" --live` and reads `next_step`.\n\n**In an adopted program: the engine forks for you.** In a program that has adopted the return loop, a return that no rule you armed in `then` handles reaches the fork lane before it reaches you (`docs/conductor-forks.md` in `opencode-companion`). *You, at a return* and the account above are the path of every other program, and of a return the lane leaves to you.\n- **The dial.** `conductor_fork: off` (or YAML `false`) never forks: the return comes to you. `heavy`, the default (absent, `on` and `true` read as heavy), forks a return when your measured context is below 45% and the return is heavy: your `on_return` hint says `route: fork`, its output with its children is 30,000 UTF-8 bytes or more, its record says blocked, contract or PARTIAL, or its verdict carries findings. `all` forks every return the lane may take. A `HANDOVER` act and a return with no established id stay yours. On Claude a hard return (blocked or contract, or a hint that counts a prior stop) forks one level above yours, never below `xhigh`; any other keeps your level.\n- **One action, one fork, one page.** The engine handles one return action per program at a time; later returns wait behind it. It forks you only when your turn is closed, and the fork's first message is a packet: the return, your ConductorState, the decisions queued since your last delivery, the previous job's *For the next seat* and the act's material (the chunk `oc.sh conductor_loads chunk` prints). The fork holds everything you had read: when your start recorded its reading (INIT §2), the packet leaves an unchanged ConductorState and unchanged standing pages with you and sends whole only what changed since; without that record it sends ConductorState whole and names standing pages by reference with their current versions. The fork judges as you would and writes one return page (`docs/conductor-bookkeeping.md`) with `producer: {kind: fork, base_session: ‹you›}` and, in *Decided*, one `conductor_fork_return` block: the action, the attempt, the returns in order, and `wake` (`none`, `halt`, `manager`, `dan`, `unit` or `wave`; a question with its recommendation and evidence only for `manager` or `dan`). It ends with `CONDUCTOR PAGE · [ap:PAGE]` and starts nothing. No account comes to you: the engine checks that the page is this action's and runs its one `oc.sh step` operation, which starts the next job and arms its waits.\n- **What wakes you.** The page's named wake; the settled fork pages queued for you reaching `fork_batch` (default 3); a return handed back. Otherwise each page's line waits in the queue and rides your next message: read it before you write your next page.\n- **When a fork fails.** A fork that fails, or ends without a page, is retried once, with a packet naming what the first attempt produced; a page that attempt had already landed is used instead. A refused start, a second failure, or a page whose operation is still not completed after one resume comes back to you as one notice naming the returns, the attempts and the failure: the return is then yours. A start whose outcome is unknown keeps its id and is never launched again.\n- **Your own `fork --self`.** On returns the engine has just delivered to you, the call hands them to the engine's handling action and launches the fork with the engine's packet when that action's turn comes; the fork writes the page and the engine settles it. With nothing delivered in your current input, the call forks as above.\n- **Chat stays yours**, as above: steers, questions and allocator lines reach you, never the lane.",
-          "after_sha256": "535d467713f25d1b492677836a7f849e819c9b45823791b190cf08c9b2092b86"
+          "after": "**When a fork fails.** It will not start (the quota, no host, no room): handle that return yourself, and say so. It ends with no account, or its call ends 4 or 5: `oc_seat.sh info ‹fork id›`; on 5, if it is still running, re-arm `oc_seat.sh wait --fork ‹id› --max 3000` and never fork again for that return; otherwise fork again with `--note` naming the dead fork: the new fork reconciles what the first wrote before it writes anything. A second failure: handle it yourself, or ask the Manager. Never hand off with a fork of yours running: its account is minutes away. Then fork for anything waiting, or name it in your handoff's `in_flight_note` (\"unhandled: [ap:…] landed HH:MMZ; first act: fork for it\"). A successor finds a predecessor's fork with `oc_seat.sh forks \"[ap:‹ROOT›]\" --live` and reads `next_step`.\n\n**In an adopted program: the engine forks for you.** In a program that has adopted the return loop, a return that no rule you armed in `then` handles reaches the fork lane before it reaches you (`docs/conductor-forks.md` in `opencode-companion`). *You, at a return* and the account above are the path of every other program, and of a return the lane leaves to you.\n- **The dial.** `conductor_fork: off` (or YAML `false`) never forks: the return comes to you. `heavy`, the default (absent, `on` and `true` read as heavy), forks a return when your measured context is below 45% and the return is heavy: your `on_return` hint says `route: fork`, its output with its children is 30,000 UTF-8 bytes or more, its record says blocked, contract or PARTIAL, or its verdict carries findings. `all` forks every return the lane may take. A `HANDOVER` act and a return with no established id stay yours. On Claude and on Antigravity a hard return (blocked or contract, or a hint that counts a prior stop) forks one supported level above yours, never below `xhigh` (at the highest supported level it keeps yours); any other keeps your level.\n- **One action, one fork, one page.** The engine handles one return action per program at a time; later returns wait behind it. It forks you only when your turn is closed, and the fork's first message is a packet: the return, your ConductorState, the decisions queued since your last delivery, the previous job's *For the next seat* and the act's material (the chunk `oc.sh conductor_loads chunk` prints). The fork holds everything you had read: when your start recorded its reading (INIT §2), the packet leaves an unchanged ConductorState and unchanged standing pages with you and sends whole only what changed since; without that record it sends ConductorState whole and names standing pages by reference with their current versions. The fork judges as you would and writes one return page (`docs/conductor-bookkeeping.md`) with `producer: {kind: fork, base_session: ‹you›}` and, in *Decided*, one `conductor_fork_return` block: the action, the attempt, the returns in order, and `wake` (`none`, `halt`, `manager`, `dan`, `unit` or `wave`; a question with its recommendation and evidence only for `manager` or `dan`). It ends with `CONDUCTOR PAGE · [ap:PAGE]` and starts nothing. No account comes to you: the engine checks that the page is this action's and runs its one `oc.sh step` operation, which starts the next job and arms its waits.\n- **What wakes you.** The page's named wake; the settled fork pages queued for you reaching `fork_batch` (default 3); a return handed back. Otherwise each page's line waits in the queue and rides your next message: read it before you write your next page.\n- **When a fork fails.** A fork that fails, or ends without a page, is retried once, with a packet naming what the first attempt produced; a page that attempt had already landed is used instead. A refused start, a second failure, or a page whose operation is still not completed after one resume comes back to you as one notice naming the returns, the attempts and the failure: the return is then yours. A start whose outcome is unknown keeps its id and is never launched again.\n- **Your own `fork --self`.** On returns the engine has just delivered to you, the call hands them to the engine's handling action and launches the fork with the engine's packet when that action's turn comes; the fork writes the page and the engine settles it. With nothing delivered in your current input, the call forks as above.\n- **Chat stays yours**, as above: steers, questions and allocator lines reach you, never the lane.",
+          "after_sha256": "6f33eafd6d78fdc706145c04f8e0e47fcf4e1e1f82992bad5da96ee8e6b7b947"
+        }
+      ],
+      "steps": [
+        {
+          "result": "[ap:IUBYS3]",
+          "draft_items": [
+            "1",
+            "2"
+          ],
+          "after": {
+            "sha256": "57e4fde21ae555e8001bdce479535aac229bf15bce57aa505e437c0fc2133a22",
+            "note_bytes": 12796
+          }
+        },
+        {
+          "result": "[ap:1AWIIF]",
+          "captured_at": "2026-12-06T20:06:05+00:00",
+          "changed": {
+            "2": "the level sentence names Antigravity (U3F-L5)"
+          },
+          "before": {
+            "sha256": "57e4fde21ae555e8001bdce479535aac229bf15bce57aa505e437c0fc2133a22",
+            "note_bytes": 12796
+          },
+          "after": {
+            "sha256": "c0e97c0269ac45e41bfc276aaefa936ae081d8d358995256903378617efc5fda",
+            "note_bytes": 12873
+          }
         }
       ]
     },
@@ -87,8 +118,10 @@
     {
       "handle": "[ap:QZHOPS]",
       "disposition": "Edited and read back.",
-      "path": "adopted",
+      "path": "adopted and both",
       "draft_items": [
+        "4",
+        "5",
         "6"
       ],
       "before": {
@@ -96,22 +129,82 @@
         "note_bytes": 46790
       },
       "after": {
-        "sha256": "31fca31d578791206606ce08399f838229267d3ab243115317d7bf28b190ab66",
-        "note_bytes": 46939
+        "sha256": "577174cd53ed60a4971bb32c157d1afbb18f4a359a7b51b483eb49940ab1c522",
+        "note_bytes": 47387
       },
       "edits": [
+        {
+          "before_lines": [
+            53,
+            53
+          ],
+          "after_lines": [
+            53,
+            54
+          ],
+          "before": "  conductor_fork: on                         # on = each return is handled by a fork of the Conductor itself, which reads it, rules and writes the next socket; the Conductor starts, waits and holds the chat · off = the Conductor reads every return itself · a scope may follow (\"on from U27\") · absent = on · home: CONDUCTOR FORK [ap:KBE3LV]\n",
+          "after": "  conductor_fork: heavy                      # heavy (absent, on and true read as heavy) = a heavy return is handled by a fork of the Conductor itself, which reads it, rules and writes the next job · all = every return a fork may take · off = the Conductor reads every return itself · a scope may follow (\"on from U27\") · in a program that has adopted the return loop the engine starts the fork; elsewhere the Conductor forks by its own call · home: CONDUCTOR FORK [ap:KBE3LV]\n  fork_batch: 3                              # OPTIONAL, used only once the program has adopted the return loop: settled fork pages queued before one batch wake of the Conductor · absent = 3 · home: CONDUCTOR FORK [ap:KBE3LV]\n",
+          "after_sha256": "d20a3c87765091c0358db00da7ba5e633300faa01a26471781e0a2eab872add0",
+          "draft_item": "4",
+          "path": "both"
+        },
         {
           "before_lines": [
             98,
             98
           ],
           "after_lines": [
-            98,
-            98
+            99,
+            99
           ],
           "before": "  required_conductor_worker_clauses:         # REQUIRED on every new seed (always including SEATS THROUGH THE PACKAGE MANAGER [ap:H7FOFB]); absence tolerated only for older programs. Worker clauses addressed to the CONDUCTOR itself, binding every Conductor session the program ever has: an entry the INDEX lists is read at its INDEX act (its start-time essentials are in the core), any other entry with the startup batch (INIT §2). Not a view field, never filtered into dispatches; entries may live outside the Toolkit. null or absent = none · home: Starting workers [ap:X87LXF]\n",
           "after": "  required_conductor_worker_clauses:         # REQUIRED on every new seed (always including SEATS THROUGH THE PACKAGE MANAGER [ap:H7FOFB]); absence tolerated only for older programs. Worker clauses addressed to the CONDUCTOR itself, binding every Conductor session the program ever has: an entry the INDEX lists is read at its INDEX act (its start-time essentials are in the core), any other entry with the startup batch (INIT §2); a minimal base (a fresh start in a program that has adopted the return loop) reads every entry and its paired guidance at startup, whole (INIT §2). Not a view field, never filtered into dispatches; entries may live outside the Toolkit. null or absent = none · home: Starting workers [ap:X87LXF]\n",
-          "after_sha256": "0937a74e2af4096e100e3f2cc656e5efa2474526e62792c8a4d4965a7723439c"
+          "after_sha256": "0937a74e2af4096e100e3f2cc656e5efa2474526e62792c8a4d4965a7723439c",
+          "draft_item": "6",
+          "path": "adopted"
+        },
+        {
+          "before_lines": [
+            174,
+            174
+          ],
+          "after_lines": [
+            175,
+            175
+          ],
+          "before": "| 3g | \"Shall I handle each return in a fork of myself, so that my own context stays small and I hand off rarely?\" | conductor_fork | every full program | on → forks · off → I read every return myself |\n",
+          "after": "| 3g | \"Shall I handle heavy returns in a fork of myself, so that my own context stays small and I hand off rarely?\" | conductor_fork | every full program | heavy (the default; `on` reads as heavy) → heavy returns fork · all → every return forks · off → I read every return myself |\n",
+          "after_sha256": "e05e0152bad9b3ace8ce08b94edc6f27b141cdcb98529dfebc8ceb0edafcf926",
+          "draft_item": "5",
+          "path": "both"
+        }
+      ],
+      "steps": [
+        {
+          "result": "[ap:IUBYS3]",
+          "draft_items": [
+            "6"
+          ],
+          "after": {
+            "sha256": "31fca31d578791206606ce08399f838229267d3ab243115317d7bf28b190ab66",
+            "note_bytes": 46939
+          }
+        },
+        {
+          "result": "[ap:1AWIIF]",
+          "captured_at": "2026-12-06T20:06:05+00:00",
+          "changed": {
+            "4": "applied at U3's focused GO",
+            "5": "applied at U3's focused GO"
+          },
+          "before": {
+            "sha256": "31fca31d578791206606ce08399f838229267d3ab243115317d7bf28b190ab66",
+            "note_bytes": 46939
+          },
+          "after": {
+            "sha256": "577174cd53ed60a4971bb32c157d1afbb18f4a359a7b51b483eb49940ab1c522",
+            "note_bytes": 47387
+          }
         }
       ]
     },
@@ -128,8 +221,8 @@
         "note_bytes": 18066
       },
       "after": {
-        "sha256": "4e9fba0d35dccc6b5d735aea08584218924c3a8115118b81fc7c25aaa1fffdc2",
-        "note_bytes": 20060
+        "sha256": "87d350e946747c30a65af85e74049c674dfb58e2b26088e74cfd935c9898e325",
+        "note_bytes": 20260
       },
       "edits": [
         {
@@ -142,25 +235,54 @@
             37
           ],
           "before": "",
-          "after": "\n**A minimal base: a fresh start in a program that has adopted the return loop.** Admission, start classification, registry binding, reconciliation, authority, purpose and status stay as this page says. Instead of the loading batches above, run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh conductor_loads summary \"[ap:ROOT]\" --record --init-model-page \"[ap:‹your model's Authority block›]\"` (with `--running-relay` while a relay target is armed or a stopped series is unresolved), read what it prints, and run the two titles-only peeks it names. It prints the retained profile once, in order: the core of call 2 with 🍴 CONDUCTOR FORK [ap:KBE3LV] and your model's Authority block; the program root, its policy, the Briefs on your registry row, the purpose the policy names and `standing_inputs` at their declared depth; every `required_conductor_worker_clauses` entry and its paired guidance, whole, even one the INDEX reads at a later act; the program's named audit bar; ConductorState whole; the current decisions; and the generated card of roles, clauses, recipes and act pages. `--running-relay` adds RELAY SERIES' sections *The safeties*, *Start once, then one background wait*, *When the relay exits: one action per reason*, *The piece check* and *Re-arming and seats*, and QUICK WORKER's *The socket, the start and the return*. Its output names each source it could not read; read those as the batches above say (today the decisions beyond `last_decision` and the policy's acceptance, and a purpose outside the policy's `purpose` or `skyview`). The card lists rows; it never waives a body whose read applies. Every other body is read at its act, as the INDEX says; `oc.sh conductor_loads chunk` prints an act's material. `--record` keeps what the command printed as this base's startup reading, so a fork's packet leaves unchanged standing pages with you instead of naming them by reference. A program that has not adopted loads exactly as above.\n",
-          "after_sha256": "f381c5515cf61c17c50fa756f2d41f2e1676b2a66f3c3498e98dc37abc252f4d"
+          "after": "\n**A minimal base: a fresh start in a program that has adopted the return loop.** Admission, start classification, registry binding, reconciliation, authority, purpose and status stay as this page says. Instead of the loading batches above, run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh conductor_loads summary \"[ap:ROOT]\" --record --init-model-page \"[ap:‹your model's Authority block›]\"` (with `--running-relay` while a relay target is armed or a stopped series is unresolved); it prints the material in parts, each whole in one result, and every part but the last ends with the exact command for the next (`--part N`): run each in turn and read each whole until one says the material is complete, then run the two titles-only peeks it names. It prints the retained profile once, in order: the core of call 2 with 🍴 CONDUCTOR FORK [ap:KBE3LV] and your model's Authority block; the program root, its policy, the Briefs on your registry row, the purpose the policy names and `standing_inputs` at their declared depth; every `required_conductor_worker_clauses` entry and its paired guidance, whole, even one the INDEX reads at a later act; the program's named audit bar; ConductorState whole; the current decisions; and the generated card of roles, clauses, recipes and act pages. `--running-relay` adds RELAY SERIES' sections *The safeties*, *Start once, then one background wait*, *When the relay exits: one action per reason*, *The piece check* and *Re-arming and seats*, and QUICK WORKER's *The socket, the start and the return*. Its output names each source it could not read; read those as the batches above say (today the decisions beyond `last_decision` and the policy's acceptance, and a purpose outside the policy's `purpose` or `skyview`). The card lists rows; it never waives a body whose read applies. Every other body is read at its act, as the INDEX says; `oc.sh conductor_loads chunk` prints an act's material. `--record` keeps what the command printed as this base's startup reading, so a fork's packet leaves unchanged standing pages with you instead of naming them by reference. A program that has not adopted loads exactly as above.\n",
+          "after_sha256": "77f3aba2a0d53d64bd1a812e7550e9a35109203987efd936df30fa90cea2327f"
+        }
+      ],
+      "steps": [
+        {
+          "result": "[ap:IUBYS3]",
+          "draft_items": [
+            "7",
+            "7b"
+          ],
+          "after": {
+            "sha256": "4e9fba0d35dccc6b5d735aea08584218924c3a8115118b81fc7c25aaa1fffdc2",
+            "note_bytes": 20060
+          }
+        },
+        {
+          "result": "[ap:1AWIIF]",
+          "captured_at": "2026-12-06T20:06:05+00:00",
+          "changed": {
+            "7": "the parts sentence (U3 fix leg [ap:88D9I7])"
+          },
+          "before": {
+            "sha256": "4e9fba0d35dccc6b5d735aea08584218924c3a8115118b81fc7c25aaa1fffdc2",
+            "note_bytes": 20060
+          },
+          "after": {
+            "sha256": "87d350e946747c30a65af85e74049c674dfb58e2b26088e74cfd935c9898e325",
+            "note_bytes": 20260
+          }
         }
       ]
     },
     {
       "handle": "[ap:93TLNH]",
       "disposition": "Edited and read back.",
-      "path": "adopted",
+      "path": "adopted and both",
       "draft_items": [
-        "8"
+        "8",
+        "9"
       ],
       "before": {
         "sha256": "2c9700469a0ebcc429847e94e133a5745021e56216e317d17dd6538a1f84135d",
         "note_bytes": 38850
       },
       "after": {
-        "sha256": "712d33c74553080f880acee1f5a7777f28d45f9a25165ec3e93357afe3f1c07b",
-        "note_bytes": 39145
+        "sha256": "fba5c956cee24ee37bdd4a1fbd84db688b3067a6b8e31319b76634222cfd23d8",
+        "note_bytes": 39190
       },
       "edits": [
         {
@@ -174,7 +296,51 @@
           ],
           "before": "- The conductor reads this page in full every session (INIT §2). It reads a recipe or act page by handle (`node.read`), in full, the first time in the session its act fires, in the same call as the act's own reads where it can, and keeps it for the rest of the session; where an entry says *§X by heading*, `node.search` the page for that heading and read that window. Whatever the entry says, a block's recipe is read before you create the first socket of that block in a session, run its gate, or rule on its output (a DECISION, an acceptance, a LOCK). Unsure whether an act has fired? Read the page: one page costs a few thousand tokens; a socket in the wrong place costs a program.\n",
           "after": "- The conductor reads this page in full every session (INIT §2). It reads a recipe or act page by handle (`node.read`), in full, the first time in the session its act fires, in the same call as the act's own reads where it can, and keeps it for the rest of the session; where an entry says *§X by heading*, `node.search` the page for that heading and read that window. Whatever the entry says, a block's recipe is read before you create the first socket of that block in a session, run its gate, or rule on its output (a DECISION, an acceptance, a LOCK). Unsure whether an act has fired? Read the page: one page costs a few thousand tokens; a socket in the wrong place costs a program. On a minimal base of a program that has adopted the return loop (INIT §2), a body already resident at its current version, or delivered with the act's material, is that read: do not fetch it again. A page owed whole that arrived only in part is read whole; no card or summary stands in for it.\n",
-          "after_sha256": "b2e3ae24f1988ef4fb05c0cc7aff0d70531e749b58b5e255ce56ace85ebb8999"
+          "after_sha256": "b2e3ae24f1988ef4fb05c0cc7aff0d70531e749b58b5e255ce56ace85ebb8999",
+          "draft_item": "8",
+          "path": "adopted"
+        },
+        {
+          "before_lines": [
+            83,
+            83
+          ],
+          "after_lines": [
+            83,
+            83
+          ],
+          "before": "| 🍴 CONDUCTOR FORK [ap:KBE3LV] · Brief Template CONDUCTOR FORK [ap:EH5XVV] (Dan's template) | Conductor fork · fork yourself · base · account · oc_seat.sh fork --self · conductor_fork | core, every start (INIT §2) |\n",
+          "after": "| 🍴 CONDUCTOR FORK [ap:KBE3LV] · Brief Template CONDUCTOR FORK [ap:EH5XVV] (Dan's template) | Conductor fork · fork yourself · base · account · oc_seat.sh fork --self · conductor_fork · fork lane · fork_batch · CONDUCTOR PAGE | core, every start (INIT §2) |\n",
+          "after_sha256": "41c0ffc5b7fe4ac6d985be052bfe27c67300c6c30bcebcbd5b810e883e3cdc43",
+          "draft_item": "9",
+          "path": "both"
+        }
+      ],
+      "steps": [
+        {
+          "result": "[ap:IUBYS3]",
+          "draft_items": [
+            "8"
+          ],
+          "after": {
+            "sha256": "712d33c74553080f880acee1f5a7777f28d45f9a25165ec3e93357afe3f1c07b",
+            "note_bytes": 39145
+          }
+        },
+        {
+          "result": "[ap:1AWIIF]",
+          "captured_at": "2026-12-06T20:06:05+00:00",
+          "changed": {
+            "9": "applied at U3's focused GO"
+          },
+          "before": {
+            "sha256": "712d33c74553080f880acee1f5a7777f28d45f9a25165ec3e93357afe3f1c07b",
+            "note_bytes": 39145
+          },
+          "after": {
+            "sha256": "fba5c956cee24ee37bdd4a1fbd84db688b3067a6b8e31319b76634222cfd23d8",
+            "note_bytes": 39190
+          }
         }
       ]
     },
@@ -578,40 +744,133 @@
           "after_sha256": "a3ce4c375d5b3d3e6e9693770db56062c94e7f54664788b6f72de61699b42205"
         }
       ]
-    }
-  ],
-  "held": [
-    {
-      "draft_item": "4",
-      "handle": "[ap:QZHOPS]",
-      "why": "the catalogue's dial line and its default ('heavy', 'all', fork_batch) changes what every Conductor reads, not only an adopted program's",
-      "disposition": "Held, untouched."
     },
     {
-      "draft_item": "5",
-      "handle": "[ap:QZHOPS]",
-      "why": "seed-round row 3g changes what every Conductor reads, not only an adopted program's",
-      "disposition": "Held, untouched."
-    },
-    {
-      "draft_item": "9",
-      "handle": "[ap:93TLNH]",
-      "why": "the CONDUCTOR FORK row's naming words changes what every Conductor reads, not only an adopted program's",
-      "disposition": "Held, untouched."
-    },
-    {
-      "draft_item": "21",
       "handle": "[ap:EH5XVV]",
-      "why": "the Brief Template's default and dial values changes what every Conductor reads, not only an adopted program's",
-      "disposition": "Held, untouched."
+      "disposition": "Edited and read back.",
+      "path": "both",
+      "draft_items": [
+        "21"
+      ],
+      "before": {
+        "sha256": "b655ef3696dc08aae0909f3a555e7d2e457e92c88b8f55b1ddf67edb7a27377a",
+        "note_bytes": 1175
+      },
+      "after": {
+        "sha256": "d61c044a9920f78ea27808a3e99877dbb7e3f84165e8f06b0268dc247efc44e5",
+        "note_bytes": 1691
+      },
+      "edits": [
+        {
+          "before_lines": [
+            5,
+            5
+          ],
+          "after_lines": [
+            5,
+            5
+          ],
+          "before": "In a full program you handle your returns through forks of yourself, as 🍴 CONDUCTOR FORK [ap:KBE3LV] says: that is the default, and it needs no Brief. At each return you fork; the fork reads what came back, rules, writes the next job (a prompt author's socket included) and edits ConductorState; you run what its account names, and wait. A Brief cites this template only to change that, and supplies which change:\n",
+          "after": "In a full program you handle your heavy returns through forks of yourself, as 🍴 CONDUCTOR FORK [ap:KBE3LV] says: `heavy` is the default (`on` reads as heavy), and it needs no Brief. In a program that has adopted the return loop the engine starts those forks; adopting is the program's own DECISION, never this template's. At each such return you fork; the fork reads what came back, rules, writes the next job (a prompt author's socket included) and edits ConductorState; you run what its account names, and wait. In an adopted program the fork writes one page and the engine runs it: no account comes to you. A Brief cites this template only to change that, and supplies which change:\n",
+          "after_sha256": "a88c0b26d8a49c1102b140e0c97ac1fee9ccf1b0c85b27895049d3f302e07fa6"
+        },
+        {
+          "before_lines": [
+            7,
+            6
+          ],
+          "after_lines": [
+            7,
+            7
+          ],
+          "before": "",
+          "after": "- Every return, not only heavy ones: `conductor_fork: all`.\n",
+          "after_sha256": "c5f68a4c5e697ebf69996885f020d79300c40909084c98acd3da2f660ee4fbd1"
+        },
+        {
+          "before_lines": [
+            10,
+            10
+          ],
+          "after_lines": [
+            11,
+            11
+          ],
+          "before": "Read 🍴 CONDUCTOR FORK before your first fork. Record the choice by DECISION, and in a full program as `conductor_fork: ‹on, with its scope, or off›` in your StageConfiguration.",
+          "after": "Read 🍴 CONDUCTOR FORK before your first fork. Record the choice by DECISION, and in a full program as `conductor_fork: ‹heavy, all or off, with its scope›` in your StageConfiguration (in an adopted program `fork_batch`, the number of settled fork pages before one batch wake, defaults to 3). Citing this template switches on nothing in another running program.",
+          "after_sha256": "a5f00ecc46233d2b7c92e08f675d411c7cb77075377f9ce7661a5f4a52c3a010"
+        }
+      ],
+      "steps": [
+        {
+          "result": "[ap:1AWIIF]",
+          "captured_at": "2026-12-06T20:06:05+00:00",
+          "changed": "applied at U3's focused GO; with the fourth sentence the Conductor approved ([ap:H6MNTQ])",
+          "before": {
+            "sha256": "b655ef3696dc08aae0909f3a555e7d2e457e92c88b8f55b1ddf67edb7a27377a",
+            "note_bytes": 1175
+          },
+          "after": {
+            "sha256": "d61c044a9920f78ea27808a3e99877dbb7e3f84165e8f06b0268dc247efc44e5",
+            "note_bytes": 1691
+          }
+        }
+      ],
+      "rationale": {
+        "disposition": "No Rationale child exists; none created."
+      }
     },
     {
-      "draft_item": "22",
       "handle": "5dbdc029",
-      "why": "ADD-ONS' Conductor fork line changes what every Conductor reads, not only an adopted program's",
-      "disposition": "Held, untouched."
+      "disposition": "Edited and read back.",
+      "path": "both",
+      "draft_items": [
+        "22"
+      ],
+      "before": {
+        "sha256": "5f83d9b8893c2e5a5a038c82ffaee909326ee1777a77f9a0d1417514f79c1ded",
+        "note_bytes": 14724
+      },
+      "after": {
+        "sha256": "ed4e6a4059a47aca8de472b933464aaabeea735b9c09fb9b8f8a82b99ba456ac",
+        "note_bytes": 14847
+      },
+      "edits": [
+        {
+          "before_lines": [
+            13,
+            13
+          ],
+          "after_lines": [
+            13,
+            13
+          ],
+          "before": "- **🍴 Conductor fork**: the Conductor handles each return in a fork of itself, which reads what came back and writes the next job, the prompt for the prompt author included; the Conductor's own context grows by a short account a return, so it hands off far less often. *Template:* [ap:EH5XVV]. The default in every full program; cite the template only to turn it off, to limit it, or to ask for it in a quick program.\n",
+          "after": "- **🍴 Conductor fork**: the Conductor handles each heavy return in a fork of itself, which reads what came back and writes the next job, the prompt for the prompt author included; the Conductor's own context grows by a short account a return, so it hands off far less often. *Template:* [ap:EH5XVV]. The default in every full program, at `heavy`; cite the template only to turn it off, to fork every return (`all`), to limit it, or to ask for it in a quick program. In a program that has adopted the return loop the engine starts the forks.\n",
+          "after_sha256": "e054b814806b165e117d2b6734434ea6861c203d927aec5eff268363a4b49c39"
+        }
+      ],
+      "steps": [
+        {
+          "result": "[ap:1AWIIF]",
+          "captured_at": "2026-12-06T20:06:05+00:00",
+          "changed": "applied at U3's focused GO",
+          "before": {
+            "sha256": "5f83d9b8893c2e5a5a038c82ffaee909326ee1777a77f9a0d1417514f79c1ded",
+            "note_bytes": 14724
+          },
+          "after": {
+            "sha256": "ed4e6a4059a47aca8de472b933464aaabeea735b9c09fb9b8f8a82b99ba456ac",
+            "note_bytes": 14847
+          }
+        }
+      ],
+      "rationale": {
+        "disposition": "No Rationale child exists; none created."
+      }
     }
   ],
+  "held": [],
   "destinations": [
     {
       "destination": "[ap:KBE3LV] CONDUCTOR FORK and 96ff434f",
@@ -619,11 +878,11 @@
     },
     {
       "destination": "[ap:QZHOPS] StageConfiguration and row 3g",
-      "disposition": "applied: item 6; held for GO: items 4, 5"
+      "disposition": "applied: items 4, 5, 6"
     },
     {
       "destination": "[ap:QE4RXD] INIT and [ap:93TLNH] INDEX",
-      "disposition": "applied: items 7, 7b, 8; held for GO: item 9"
+      "disposition": "applied: items 7, 7b, 8, 9"
     },
     {
       "destination": "f382b87e Toolkit root",
@@ -647,7 +906,7 @@
     },
     {
       "destination": "[ap:EH5XVV] Brief Template CONDUCTOR FORK and ADD-ONS 5dbdc029",
-      "disposition": "held for GO: items 21, 22"
+      "disposition": "applied: items 21, 22"
     },
     {
       "destination": "[ap:9SMN82] QUICK WORKER and [ap:XUWU84] QUICK PROGRAM",

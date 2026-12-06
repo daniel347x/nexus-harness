@@ -33,9 +33,10 @@ A return is heavy when at least one holds: the job's `on_return` hint says
 `route: fork`; the output's subtree is 30,000 UTF-8 bytes or more; its current
 record says blocked, contract or PARTIAL, or a verdict carries findings. A
 `HANDOVER` act, a return with no established return id, and a scoped dial whose
-selection the reader could not establish stay with the Conductor. On Claude, a
-blocked or contract outcome, or a hint counting a prior stop, raises the fork one
-supported level above the Conductor's, never below `xhigh`; otherwise the fork
+selection the reader could not establish stay with the Conductor. On Claude and
+on Antigravity, a blocked or contract outcome, or a hint counting a prior stop,
+raises the fork one supported level above the Conductor's, never below `xhigh`
+(at the highest supported level it keeps the Conductor's); otherwise the fork
 keeps the Conductor's level. `fork_batch` (a positive integer, default 3) is the
 number of settled fork pages queued before one batch wake.
 
@@ -76,8 +77,9 @@ the action pending for the existing settler:
    written into the return watch's body, the proof bound (`ForkLane.proof`).
 3. **Launch**: the return door forks the Conductor's live bound session with the
    proof. Claude: `oc_claude.start`'s `fork_return_proof`, the door's receipts
-   keeping the candidate and first-send ids. OpenCode:
-   `oc_manager_fork.start_conductor_return`. Both label the fork
+   keeping the candidate and first-send ids. Antigravity: `oc_agy.fork` of the
+   idle base (no self-call binding), the door's receipts keeping the allocated id.
+   OpenCode: `oc_manager_fork.start_conductor_return`. All three label the fork
    `fork_point: return` with its action, attempt, creation key and return ids, and send the
    same first message (`conductor_fork_return_prompt`).
 4. **Running**: one bounded observation (540 seconds) at a time.
