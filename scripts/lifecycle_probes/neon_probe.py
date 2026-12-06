@@ -345,6 +345,24 @@ class AssertionRun:
             "commit": command(["git", "-C", str(SCRIPTS.parent), "rev-parse", "HEAD"]),
             "tree": command(["git", "-C", str(SCRIPTS.parent), "rev-parse", "HEAD^{tree}"]),
         })
+        self.checkpoint()
+
+    def checkpoint(self):
+        """Keep one explicitly unfinished verdict alongside the raw evidence."""
+        pending = {
+            "schema": "neon-lifecycle-verdict/1",
+            "measurement": getattr(getattr(self, "args", None), "assertion", None),
+            "contract": "[ap:E7O4O0] rev 1.1, section 8.2",
+            "started_at": getattr(self, "started", None), "updated_at": utc(),
+            "status": "Running; the measurement has not returned a verdict.",
+            "passed": None, "error": None,
+            "sessions_started_or_registration_uncertain": getattr(self, "owned", [self.eid]),
+            "calls": self.calls, "checks": getattr(self, "checks", []),
+            "closes": getattr(self, "closes", []),
+        }
+        part = self.output / "verdict.part.json"
+        write_json(part, pending)
+        part.replace(self.output / "verdict.json")
 
     def store_version(self):
         with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True) as db:
@@ -362,9 +380,11 @@ class AssertionRun:
             entry["seconds"] = time.monotonic() - started
             self.calls.append(entry)
             write_json(self.output / "calls.json", self.calls)
+            self.checkpoint()
 
     def check(self, name, passed, evidence):
         self.checks.append({"name": name, "passed": bool(passed), "evidence": evidence})
+        self.checkpoint()
 
     def census(self, label):
         record, counts = execution_rows(self.eid)
