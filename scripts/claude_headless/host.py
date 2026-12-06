@@ -2858,7 +2858,7 @@ class Host:
     #   id=opc@Host.forget,
     #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,
     #   kind=ast,
-    #   comment=Admit exact proved-gone conversations by committing an archived tombstone and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
+    #   comment=Admit exact proved-gone Claude conversations by committing an archived tombstone stamped with final local working_store revision/conversation_forgotten loss metadata (advancing global forgotten_through) and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
     # ]
     async def forget(self, params):
         """Answer with admissions, not deletion completion; no cap on requested IDs.
@@ -2908,7 +2908,7 @@ class Host:
     #   id=opc@Host.reinstate,
     #   slice_labels=opc-basic,opc-history,
     #   kind=ast,
-    #   comment=Lift a completed forget tombstone or insert the original host record without state overlays; preserve ids/labels/cwd and rebase only run/transcript paths, seeding raw stream ends in the same batch so reconstruction never treats restored bytes as gaps. No file writes or derived-row rebuild.,
+    #   comment=Lift a completed forget tombstone or insert the original host record without state overlays, clearing any tombstone working_store metadata; preserve ids/labels/cwd and rebase only run/transcript paths, seeding raw stream ends in the same batch so reconstruction never treats restored bytes as gaps. No file writes or derived-row rebuild.,
     # ]
     def reinstate(self, params):
         """The host alone reinstates its record, after the caller has restored native files."""
@@ -2990,7 +2990,7 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,
     #   kind=ast,
-    #   comment=The single background forget worker: one measured exact-sid Store.batch, at most 2000 rows with a 3 ms adaptive transaction target, then eight zero-delay loop turns so socket accept/read/dispatch/write can finish before another slice; the per-session table list then executor files and clear forget_pending for a session, exactly six row tables and complete the meta marker for empty sid. Failures keep the durable pending marker for restart.,
+    #   comment=The single background forget worker: confirms file-mode Projector deletion first, then deletes FORGET_TABLES (16 per-session tables including working_store) in measured exact-sid Store.batch slices of at most 2000 rows with a 3 ms adaptive transaction target and eight zero-delay loop turns so socket I/O progresses, removes files in an executor and clears forget_pending; empty_sid removes only the six row tables and finishes its meta marker. Failures keep the durable pending marker for restart.,
     # ]
     async def run_forgets(self):
         """No transaction crosses a yield; both session and junk markers survive cancellation.
@@ -3319,7 +3319,7 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.maintain_working_store,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
     # ]
@@ -5049,7 +5049,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second channel free-space observation plus independent observer publication (every 10 s, only the operations the agenda names as due), every-live-process collection and the 60 s orphan recheck (the cards' ownership_unknown index): what is live and what is due only, never history (contract rev 1 §9); the start's selection notes (and any old-path inventory) are let go, with one malloc_trim, once the Catalog serves with no build or restage owed, which is also when the cards' settled is stamped once for the start by index (settled_stamp), and only live sessions' last writes stay kept (memory holds what is live); zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
+    #   comment=One-second core lifecycle pass: channel free-space observation, one bounded 20 ms cooperative Host.maintain_working_store slice (deferred under group sync), independent observer publication (every 10 s for due agenda operations), 60 s orphan recheck (ownership_unknown index) and every-live-process collection (default 180 s cadence). Releases startup selection notes and inventory with one malloc_trim and stamps settled cards once the Catalog serves; keeps only live sessions' last writes in memory; zero space pauses channel durability and positive space restores it automatically.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:

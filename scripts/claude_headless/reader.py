@@ -803,7 +803,7 @@ def _handoff_message(packet, context=None, took=None, flushed=None, via=None):
 #   id=opc@reader.ChildLink,
 #   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=A child of the fork parent the core keeps alive (each Reader process: the front, every query process, the bulk one; and item 69's second kind: R1's projector.main): forked on request running an entry already in memory, its own comm, one socket pair, ended by the core's end-of-file, restarted with its own 1 s to 30 s backoff, its messages read without waiting. start() waits a bounded time for its ready; send() never blocks.,
+#   comment=A child of the fork parent the core keeps alive (Reader front, query/bulk workers, door and Projector): forked on request running an entry already in memory with its own comm and socket pair, ended by core EOF, restarted with 1 s to 30 s backoff, reading non-blocking packets with recvmsg(65536) and failing visibly on MSG_TRUNC or malformed JSON/non-dict payloads. start() waits a bounded time for ready; send() never blocks.,
 # ]
 class ChildLink:
     """One child of the fork parent, kept alive by the core: forked on request running ``entry`` (``'reader'``, or a
@@ -1895,7 +1895,7 @@ class _Wake:
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket and off the door's channel alike (DECISION [ap:QEPPTB]; the door told how many it took; overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; times every answered request's stages (STAGES) into per-kind histograms it sends the core once a second (health.reader.stages), and on a scratch host writes each request's stamps to a trace; on the core's end-of-file finishes within the cut and exits.,
+#   comment=The Reader front loop (one thread, no SQLite queries of its own): accepts hand-offs from core and door (overflow past 256 answers ReaderUnavailable busy), dispatches to idle query workers (inventory by all to the bulk worker), streams replies non-blockingly (30 s slow-caller drop), and holds subscribe/since/wait callers on one data_version watcher whose wakes run ahead of the queue (subscribe records baseline subscribe_rev and wakes/replies on own-sid working_store revision advance or forget tombstone as well as new events). Tracks per-kind stage histograms sent once a second and exits cleanly on core EOF.,
 # ]
 class _Reader:
     """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds and status. It

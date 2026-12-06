@@ -1035,7 +1035,7 @@ class Supervisor:
     #   id=opc@Supervisor.tick,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=The one-second supervision pass over what is live and what is due only (contract rev 1 §9): the host's lifecycle tick, the notice and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (a recovery's row read by its key); a recovery whose attention was set and that is no longer due passes. Without an agenda (a stand-in host), every recovery row, as before.,
+    #   comment=The one-second supervision pass: runs Host.lifecycle_tick (live channel space, one bounded cooperative Host.maintain_working_store slice, due observer publication, 60 s orphan recheck and live-process collection), notice and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (or every recovery row on a stand-in host without an agenda).,
     # ]
     async def tick(self):
         """Observe coverage and live-host sign-in deadlines without holding this lifecycle loop."""
