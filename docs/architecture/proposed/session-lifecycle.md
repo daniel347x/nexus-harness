@@ -1,6 +1,6 @@
 # Proposed: session lifecycle for Claude Code, OpenCode and Neon
 
-**Proposed, not built.** These diagrams belong to the design study [ap:E7O4O0] (rev 1) of the program
+**Proposed, not built.** These diagrams belong to the design study [ap:E7O4O0] (rev 1.2) of the program
 [ap:RE7EUZ]. They describe a direction, not the code. The current architecture is in the maintained diagrams
 beside this folder: [opc-seat-lifecycle.md](../opc-seat-lifecycle.md), [opc-host-core.md](../opc-host-core.md),
 [opc-claude-host-sessions.md](../opc-claude-host-sessions.md), [opc-neon-host.md](../opc-neon-host.md),
@@ -38,17 +38,19 @@ flowchart TD
     Open --> Idle
     Idle --> Done
     Alive --> Closed
-    Idle -->|"R1: settled for the class's grace, no hold, fresh native proof under the Send gate"| Closed
+    Idle -->|"R1: settled for the class's grace, no hold, rechecked under the Send gate;<br/>safe only under the premise that a settled session starts no work by itself"| Closed
     Closed -->|"next input resumes: a new generation"| Open
     Live --> Captured
-    Captured -->|"R2: History's trim plan, and no open obligation needs its receipts"| Forgotten
+    Captured -->|"R2: History's trim plan; whoever depends on a record<br/>has taken its own copy first"| Forgotten
     Forgotten -->|"R3"| Space
 ```
 
 ## 2. One lifecycle card per session: who writes it, who reads it
 
-The owner of a runtime's evidence writes the card at native boundaries. Every reader gets the stored card or
-holds on its version. No read observes, reconciles or writes, and nothing polls live state.
+The owner of a runtime's evidence writes the card at native boundaries. A reader gets the stored card or holds
+on its version, and no read of a card observes, reconciles or writes. One observer per runtime keeps the card
+current. For OpenCode that observer is a poller, Program Core's existing reader, because the service offers no
+reliable event replay; a caller whose card is too old makes one fresh observation through the same code.
 
 ```mermaid
 flowchart LR
@@ -56,10 +58,10 @@ flowchart LR
         CF["Protocol frames and process exit"] --> CW["Host: NativeSession.project writes the card"]
     end
     subgraph Neon["Neon"]
-        NF["ACP frames, hooks and process exit"] --> NW["Host: Runtime boundary handlers write the card<br/>an owner-side observer covers any fact with no boundary"]
+        NF["ACP frames, hooks and process exit"] --> NW["Host: Runtime boundary handlers write the card<br/>an owner-side observer only if a measurement finds a fact with no boundary"]
     end
     subgraph OpenCode["OpenCode"]
-        OF["Active inventory, session record, typed events"] --> OW["Program Core's one OpenCode reader writes the card"]
+        OF["Active inventory, session record, typed events"] --> OW["Program Core's one OpenCode reader polls the service each keeper pass<br/>and writes the card: Meta's existing session row"]
     end
     CW --> HostStore["Host store: cards and versions"]
     NW --> HostStore
@@ -76,15 +78,17 @@ flowchart LR
 ## 3. Who decides, who acts, who judges
 
 The check and the close are code and need no agent. The runtime's owner closes its own process, because only
-it holds the Send gate and can take a fresh native proof at that instant. A standing seat judges what the
-rules do not settle, and acts only through existing verbs.
+it holds the Send gate and can recheck at that instant. The gate excludes our inputs and holds, not work the
+runtime starts by itself. Claude's close rests on its qualified envelope and a native readback. For Neon that
+premise is unproved, and no automatic Neon close is part of this direction until it is proved. A standing seat
+judges what the rules do not settle, and acts only through existing verbs.
 
 ```mermaid
 flowchart TD
     Card["Lifecycle card"] --> Collector["Runtime owner's collector:<br/>settled predicate, grace by seat class, holds"]
     Holds["Holds: a standing tenure, a retained base,<br/>an armed watch, an open wait the session owns"] --> Collector
-    Collector -->|"under the Send gate: fresh native proof,<br/>then the runtime's own close"| Close["Close"]
-    Close --> Proof["Proof: exit witnessed, output drained,<br/>owner lock free, process-tree census empty"]
+    Collector -->|"under the Send gate: a final recheck<br/>(Claude: a native readback), then the runtime's own close"| Close["Close"]
+    Close --> Proof["Witnessed afterwards: exit, output drained, owner lock free,<br/>census by the generation's environment binding<br/>(it detects harm; it does not justify the close)"]
     Proof --> Card
     Card --> Keeper["Keeper pass: facts to Program Core and the state machine"]
     Keeper --> Items["Items that need judgment:<br/>a refused or unjudgeable process, unknown too long,<br/>a zombie found by census, a store that grows"]
