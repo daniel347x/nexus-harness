@@ -184,6 +184,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     oc export run
     oc export timer --install
     oc mem timers --install
+    oc vitals --install
     ```
 
     Backup setup includes History's 15-minute capture. For that pair alone
@@ -213,12 +214,15 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     saved OpenCode OpenRouter credential, and the claim writer uses the
     Claude host. After the first fill, `oc mem timers --on` enables both;
     `--off` stops both. See [Manager memory](memory.md#the-two-timers).
+    `oc vitals --install` starts `oc-vitals.timer`: one record a minute of the
+    machine, the Claude host, OpenCode and the Workflowy daemon, read with
+    `oc vitals` ([System vitals](vitals.md)).
     For HTML reports and phone links, also follow the separate
     [report server setup](nexus-data.md#report-server-one-time-setup);
     neither the export installer nor the reboot script installs that user unit.
     **Check:** `oc backup units`, `oc history status`,
     `oc archive_schedule --status`, `oc engine status`, `oc export status`,
-    `oc mem timers --status`, `systemctl --user list-timers --all` and
+    `oc mem timers --status`, `oc vitals --status`, `systemctl --user list-timers --all` and
     `systemctl --user is-active oc-phone-links`. On a fresh install, a registered
     timer can be healthy before its first run; check the run result once due
     (`oc backup status` for the backup).

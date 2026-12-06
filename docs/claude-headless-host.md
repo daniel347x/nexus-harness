@@ -1463,7 +1463,9 @@ Both dumps must use the same copy; they contain private previews and belong unde
 The rows source loads stored structure, parts, diagnostics and agent attribution through the same pane
 wire/body renderers, without replaying the projector. It refuses absent/building/behind row sets.
 
-Health also adds `load:{loop_lag_ms_max_60s,rows_behind_sets,rows_behind_events,startup,wal_bytes,free_bytes}`.
+Health also adds `load:{loop_lag_ms_max_60s,rows_behind_sets,rows_behind_events,startup,wal_bytes,free_bytes,sessions_held,sessions_running}`.
+`sessions_held` counts the sessions the core holds in memory and `sessions_running` those whose native process has
+not exited (no store read); the minute vitals log (`oc.sh vitals`, `docs/vitals.md`) records them.
 `rows_behind_sets` counts queued/running sets only, never unreadable sets; `rows_behind_events` is the
 exact number of their session events after each set's watermark. It counts indexed per-session suffixes
 once at open, then updates over newly appended or projected ranges and bounded forget deletions, never

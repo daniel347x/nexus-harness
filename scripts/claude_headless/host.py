@@ -3672,10 +3672,13 @@ class Host:
     #   id=opc@Host.load_health,
     #   slice_labels=opc-basic,opc-rows,opc-host-core,
     #   kind=ast,
-    #   comment=Additive cheap load facts: committed queued/running set and exact event debt (in file mode the Projector's own, projector.health, R1.10), 60-second ticker lag maximum, this start's timings, walk and counts (startup) and existing bound-receipt instant, plus WAL stat and available filesystem bytes; unreadable sets are not perpetual catch-up debt.,
+    #   comment=Additive cheap load facts: committed queued/running set and exact event debt (in file mode the Projector's own, projector.health, R1.10), 60-second ticker lag maximum, this start's timings, walk and counts (startup) and existing bound-receipt instant, plus WAL stat, available filesystem bytes and the sessions this core holds and of those whose native process still runs (in memory, no store read; the minute vitals log reads them); unreadable sets are not perpetual catch-up debt.,
     # ]
     def load_health(self):
         """Small counters and filesystem facts; unknown stat failures stay unknown, never gate health."""
+        held = list(self.sessions.values())
+        running = sum(1 for session in held
+                      if getattr(getattr(session, 'process', None), 'returncode', 0) is None)
         now = self.monotonic()
         while self.loop_lag_samples and self.loop_lag_samples[0][0] < now - LOOP_LAG_WINDOW_SECONDS:
             self.loop_lag_samples.popleft()
@@ -3698,7 +3701,8 @@ class Host:
             free_bytes = None
         return {'loop_lag_ms_max_60s': round(max((lag for _, lag in self.loop_lag_samples), default=0), 3),
                 'rows_behind_sets': behind_sets, 'rows_behind_events': behind_events,
-                'startup': dict(self.startup), 'wal_bytes': wal_bytes, 'free_bytes': free_bytes}
+                'startup': dict(self.startup), 'wal_bytes': wal_bytes, 'free_bytes': free_bytes,
+                'sessions_held': len(held), 'sessions_running': running}
 
     def row_state(self, execution_id):
         return projector.answer(self.store, 'row_state', {'execution_id': execution_id})

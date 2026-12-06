@@ -1,0 +1,12 @@
+[Unit]
+Description=System vitals every minute at :30 (oc.sh vitals --sample; read with oc.sh vitals)
+
+[Timer]
+# Keep in sync with SLOT_SECOND in oc_vitals.py and --slot in oc-vitals.service. Half past the minute, away from the
+# :00 ticks of the engine check and the export, so the instrument does not time its neighbours.
+OnCalendar=*-*-* *:*:30
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
