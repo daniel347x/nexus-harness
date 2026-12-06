@@ -1759,7 +1759,10 @@ class _History:
     "covers a child without its accepted FINAL" in the parent's frame, and the absorption chain
     itself (coverage()), whose findings refuse at open scopes for every account, wherever the
     account sits in its scope's order ([ap:7HAQOY] item 1), and are Ledger notes inside a frozen
-    scope like every finding there."""
+    scope like every finding there. An open scope's owed handoff is advanced past only by a
+    dispatch that reads its FINAL (past_owed; DR-20261206-081, [ap:Q0E8CY]): a later sibling
+    scope with rows, unless it is a unit already open at the exit witness (open_beside), or a
+    whole-scope or closure audit created after the witness — never a leg."""
     def __init__(self, tree, assignment, policy):
         self.t, self.assignment, self.policy = tree, assignment, _canonical_running_policy(policy)
         self.diagnostics, self.frontiers, self.barriers = [], [], []
@@ -1970,6 +1973,74 @@ class _History:
             return any(self._root_final_witness(child, scope, rows)
                        for child in self.t.children[node["id"]])
         return False
+
+    def exit_clock(self, scope):
+        """When the scope reached its exit (DR-20261206-081, [ap:Q0E8CY]): the
+        earliest creation clock among its exit witnesses — an audit dock that
+        witnesses through its GO verdict reads the verdict's own clock, never the
+        dock's earlier one. None when no witness carries a usable clock: a missing
+        or unreadable clock never witnesses anything."""
+        def clock(node):
+            if self.t.audit_row(node):
+                inner = [clock(child) for child in self.t.children[node["id"]] if self.exit_witness(child, scope)]
+                inner = [c for c in inner if c is not None]
+                if inner:
+                    return min(inner)
+            return _clock_seconds(node.get("created_at"))
+        clocks = [clock(n) for n in self.t.rows(scope) if self.exit_witness(n, scope)]
+        clocks = [c for c in clocks if c is not None]
+        return min(clocks) if clocks else None
+
+    def open_beside(self, sibling, scope):
+        """Whether a later sibling unit was already open when `scope` reached its
+        exit (DR-20261206-081, [ap:Q0E8CY]): it holds a dispatched activity row — a
+        RESULT, landed or in flight, an audit, a consolidation, or one inside one of
+        its chains — created before exit_clock(scope). Its legs, its integration
+        and its own audits then go on beside the owed handoff, reading the last
+        accepted frontier. A unit with no such row at the witness stays held, a
+        chain or a wave is never open beside, and an unreadable clock opens
+        nothing: the reader never judges independence."""
+        at = self.exit_clock(scope)
+        if at is None or self._scope_kind(sibling) != "unit":
+            return False
+
+        def opened(container):
+            for row in self.t.rows(container):
+                if self.t.is_scope(row):
+                    if opened(row):
+                        return True
+                elif self.t.result(row) or self.t.row_in_flight(row) or self.t.audit_row(row) \
+                        or self.t.consolidation(row):
+                    created = _clock_seconds(row.get("created_at"))
+                    if created is not None and created < at:
+                        return True
+            return False
+        return opened(sibling)
+
+    def past_owed(self, node, scope):
+        """Whether a later row at an open scope's parent was dispatched past the
+        scope's owed handoff ([ap:IABDLR] §5; DR-20261206-081, [ap:Q0E8CY]): only a
+        dispatch that reads the closing scope's FINAL. A later sibling scope with
+        rows is past it (the next chain, a later wave, a dependent unit's first
+        dispatch) unless it is a unit already open at the exit witness
+        (open_beside). An audit dock is past it when it is a whole-scope or closure
+        audit created after the witness (a missing clock on either side keeps it
+        past): its own typed role first, else its canonical title, names no focused
+        or fidelity audit — those review one leg or one account. A RESULT, landed
+        or in flight, is a leg and never past it by itself."""
+        if self.t.is_scope(node):
+            return bool(self.t.rows(node)) and not self.open_beside(node, scope)
+        if not self.t.audit_row(node):
+            return False
+        at, created = self.exit_clock(scope), _clock_seconds(node.get("created_at"))
+        if at is not None and created is not None and created < at:
+            return False
+        role = self.t.record_role(node)
+        if role:
+            return role not in ("FOCUSED_AUDITOR", "CONSOLIDATION_AUDITOR")
+        lead, *fields = [field.strip() for field in node["title"].split(" · ")]
+        return not (re.search(r"\b(?:Focused|Fidelity)\s+audit\b", lead, re.I)
+                    or any(field.lower() in ("focused", "fidelity") for field in fields))
 
     def final(self, scope):
         finals = [n for n in self.t.rows(scope) if self.t.accepted(n) and
@@ -2259,18 +2330,17 @@ class _History:
                     leaves += self.reads(child_final, row)
                 elif any(self.exit_witness(n, row) for n in self.t.rows(row)):
                     later = rows[rows.index(row) + 1:]
-                    if any(self.t.result(n) or self.t.row_in_flight(n) or
-                           self.t.is_scope(n) and self.t.rows(n) or
-                           self.t.audit_row(n) for n in later):
+                    if self.is_frozen(row):
                         # Reading 2 ([ap:4KJOJA] §3; DR-20261205-111): a frozen scope's
-                        # owed handoff that execution has already advanced past is a
-                        # Ledger note, judged in the frozen child's frame, and the
+                        # owed handoff that execution has already moved past — any later
+                        # leg, in-flight socket, scope with rows or audit at its parent —
+                        # is a Ledger note, judged in the frozen child's frame, and the
                         # child's own owed barrier lifts; its message names the scope
                         # and the missing final account in words a Conductor can copy
-                        # into a Ledger row. An open scope keeps today's refusal and
-                        # its barrier, and is never turned into a note here.
-                        frozen_child = self.is_frozen(row)
-                        if frozen_child:
+                        # into a Ledger row. With nothing after it, the barrier stands.
+                        if any(self.t.result(n) or self.t.row_in_flight(n) or
+                               self.t.is_scope(n) and self.t.rows(n) or
+                               self.t.audit_row(n) for n in later):
                             keep, self.frozen = self.frozen, True
                             self.invalid(scope, f"Frozen scope {self.t.ref(row)} closed without "
                                                 "its final account; execution has moved past it: "
@@ -2278,8 +2348,13 @@ class _History:
                             self.frozen = keep
                             self.barriers = [b for b in self.barriers
                                              if not (b[0] == "owed" and b[1]["id"] == row["id"])]
-                        else:
-                            self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
+                    elif any(self.past_owed(n, row) for n in later):
+                        # An open scope's owed handoff is advanced past only by a
+                        # dispatch that reads its FINAL (past_owed; DR-20261206-081,
+                        # [ap:Q0E8CY]): a sibling unit already open at the exit
+                        # witness, a leg, and a focused or fidelity audit go on beside
+                        # it, and its owed barrier stands. Never turned into a note here.
+                        self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
                 # An open active child is read by placement, never exported as an invented handoff.
         self.frontiers.append({"scope": self.t.ref(scope), "prefix": self.t.ref(prefix) if prefix else None,
                                "covered": [self.t.ref(self.t.index.rows[i]) for i in self.t.index.rows if i in covered],
@@ -2340,7 +2415,7 @@ def _core_mismatch(supplied: list, expected: list) -> str:
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket pending of its kind — named by its typed record, else its dispatch block, else its canonical socket title, never by where the kind sits (a light PREFIX socket is pending, a light FINAL socket keeps its chain's owed barrier); preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its frozen SELECT FINAL read again from an open parent frame (scope()'s child loop, validate_consolidation's SELECT branch) keeps the note label there too, reads() labelling by the account's own scope's frozen state, so finished history is never judged twice, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; exits are the shared predicate — an exit DECISION's own act (a typed ruling stating the act first, then the anchored DECISION head's exit form), exits by scope kind (a chain's focused GO or R6-placed exit DECISION, a unit only a certification act, a wave only its certification, the program root never — no title, act, ruling or GO makes it owed, while its accepted FINAL's evidence keeps the root's explicit-act acceptance) and R6 placement (after the exit its scope's FINAL in any status, that FINAL's review lineage, or the review lineage of a consolidation placed before the exit — a running PREFIX commissioned before the exit and accepted after the ruling keeps the exit, its acceptance DECISION landing there because a pending running PREFIX holds back the scope's FINAL, while a PREFIX or other consolidation account placed after the exit other than the FINAL still means the scope continues — so an in-place re-charter followed by work is not an exit); a unit's authoring phase is spec lineage — a ruling placed at unit level before the Implementation dock is never a row an account's span must cover, whatever its typed on or target names, and an account that names one is not refused for naming it, while inside the dock a typed on naming a spec-class artifact anywhere in its value is authoring and a target contract citation stays activity; an accepted account is judged by the activity rows that existed when it was accepted — a landed row whose clock postdates the account's acceptance clock is a later-filled socket, neither a skipped row nor a span fault, until a later account covers it; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket pending of its kind — named by its typed record, else its dispatch block, else its canonical socket title, never by where the kind sits (a light PREFIX socket is pending, a light FINAL socket keeps its chain's owed barrier); preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone, except a later sibling unit already open at the exit witness (a dispatched activity row created before the witness's creation clock), whose legs, integration and own audits go on beside it reading the last accepted frontier, while a unit with no rows at the witness, a later chain and a later wave stay held; an open scope's owed handoff is advanced past, history_invalid, only by what reads its FINAL — a later sibling scope with rows other than such an open unit, or a whole-scope or closure audit created after the witness (its typed role first, then its canonical title, naming no focused or fidelity audit), never a leg; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its frozen SELECT FINAL read again from an open parent frame (scope()'s child loop, validate_consolidation's SELECT branch) keeps the note label there too, reads() labelling by the account's own scope's frozen state, so finished history is never judged twice, and its owed handoff that any later work at its parent has moved past lifts the owed barrier with a note that names the scope for the Ledger, while nothing after it keeps the barrier; exits are the shared predicate — an exit DECISION's own act (a typed ruling stating the act first, then the anchored DECISION head's exit form), exits by scope kind (a chain's focused GO or R6-placed exit DECISION, a unit only a certification act, a wave only its certification, the program root never — no title, act, ruling or GO makes it owed, while its accepted FINAL's evidence keeps the root's explicit-act acceptance) and R6 placement (after the exit its scope's FINAL in any status, that FINAL's review lineage, or the review lineage of a consolidation placed before the exit — a running PREFIX commissioned before the exit and accepted after the ruling keeps the exit, its acceptance DECISION landing there because a pending running PREFIX holds back the scope's FINAL, while a PREFIX or other consolidation account placed after the exit other than the FINAL still means the scope continues — so an in-place re-charter followed by work is not an exit); a unit's authoring phase is spec lineage — a ruling placed at unit level before the Implementation dock is never a row an account's span must cover, whatever its typed on or target names, and an account that names one is not refused for naming it, while inside the dock a typed on naming a spec-class artifact anywhere in its value is authoring and a target contract citation stays activity; an accepted account is judged by the activity rows that existed when it was accepted — a landed row whose clock postdates the account's acceptance clock is a later-filled socket, neither a skipped row nor a span fault, until a later account covers it; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -2440,12 +2515,18 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
             # children ([ap:IABDLR] §5), and a pending running PREFIX only its
             # scope's next PREFIX and FINAL (UnitSpec §6.5; Chain 3 O2 of
             # [ap:7F81NT]) — the checkpoint's own scope is already in_scope,
-            # and a sibling scope's dispatch is never past it.
+            # and a sibling scope's dispatch is never past it. A later sibling
+            # unit already open at the exit witness is not reached either
+            # (open_beside; DR-20261206-081, [ap:Q0E8CY]): its legs, its
+            # integration and its own audits go on beside the owed handoff,
+            # while a unit with no rows at the witness, a later chain and a
+            # later wave stay held — the classifier's past_owed, no stricter.
             for ancestor in path[:-1]:
                 rows = t.rows(ancestor)
                 if scope in rows:
                     active = next((r for r in rows if t.is_scope(r) and t.below(path[-1], r)), None)
-                    in_scope |= bool(active and rows.index(scope) < rows.index(active))
+                    in_scope |= bool(active and rows.index(scope) < rows.index(active)
+                                     and not history.open_beside(active, scope))
         if not in_scope:
             continue
         own_checkpoint = False
