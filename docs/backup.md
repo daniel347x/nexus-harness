@@ -168,6 +168,12 @@ priority.
 systemd marks both failed. One lock: a 15-minute run that lands while an hourly, 6-hour, daily, Library or verify run
 works is an expected, recorded skip (it fails only past that holder's limit, `busy_fail_minutes`), and while such a
 run is marked in `receipts\current-run.json` neither `status` nor the watchdog counts the 15-minute copies as stale.
+The hourly, 6-hour, daily, Library and verify runs first wait up to 15 minutes for the lock
+(`daily_lock_wait_seconds`), then skip the same way. A skipped verify exits 0 and is not tried again until the next
+Sunday: `status` shows it as *last attempt … skipped* and turns red only once no verify has passed for 8 days.
+Each unit's `TimeoutStartSec` bounds its whole run, the Library step included (10 minutes for the 15-minute run,
+1 hour for the hourly and daily runs, 90 minutes for the 6-hour run and verify). systemd stops a run past it
+(*timeout*), and a Library set it was writing is left without its `receipt.json`.
 
 - **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.
