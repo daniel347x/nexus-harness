@@ -155,6 +155,24 @@ def record(store, ap) -> dict | None:
     return rows[0] if rows else None
 
 
+def kinds_of(store, aps) -> dict | None:
+    """``{ap: kind}`` for the stored rows among ``aps`` (canonical handles), in one read per 500; an AP with no row is
+    absent. None when no stored answer is available (no store, no table, or an unreadable one): the caller then keeps its
+    own reading. Never a write, never a judgment."""
+    try:
+        if store is None or not present(store):
+            return None
+        wanted = [ap for ap in dict.fromkeys(canonical_ap(a) for a in aps or ()) if ap]
+        out = {}
+        for at in range(0, len(wanted), 500):
+            chunk = wanted[at:at + 500]
+            out.update((row["ap"], row["kind"]) for row in store.read(
+                f"SELECT ap, kind FROM meta_records WHERE ap IN ({','.join('?' * len(chunk))})", tuple(chunk)))
+        return out
+    except (StoreError, sqlite3.Error, OSError, ValueError, KeyError):
+        return None
+
+
 # @beacon[
 #   id=engine-meta-records@records,
 #   slice_labels=opc-engine,opc-record-kinds,

@@ -185,10 +185,10 @@ def shape_of(meta, handle: str, *, row: dict | None = None, legs: list | None = 
     The journal gives the times; a row the journal lacks is listed in ``unplaced``, never drawn; ``journal`` names the
     program's first event and the store's oldest, and ``coverage`` says so in words. Programs before unit 2 have no
     journal of their own: their shape is coarse, and ``coverage`` says that too."""
-    from . import OPEN_LEGS, index, rules
+    from . import OPEN_LEGS, _socket_legs, index, rules
     events = meta.store.events(program=handle)
     row = row or {}
-    rows = index.legs(meta.store, handle) if legs is None else list(legs)
+    rows = _socket_legs(meta.store, index.legs(meta.store, handle)) if legs is None else list(legs)
     first = min((e["at"] for e in events), default=None)
     opened = [{"t": first or meta.clock(), "k": "program.opened", "program": handle, "name": row.get("name"),
                "kind": "quick" if row.get("promoted") or row.get("kind") == "quick" else row.get("kind")}]

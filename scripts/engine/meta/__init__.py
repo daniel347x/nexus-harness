@@ -202,23 +202,25 @@ class Meta:
         typing_failed = False
 
         # First-sight kinds belong to this step, not to a cold reader. The callback runs inside the existing
-        # children loop; no second inventory pass or Workflowy read, and never a new judgment of a stored AP.
+        # children loop; no second inventory pass or Workflowy read, and never a new judgment of a stored AP. It answers
+        # the child's kind (the stored one, else this judgment; None when it could not be judged), which the children
+        # loop finds legs by (piece 6), so nothing is judged twice.
         def infer_record(child, program, ap):
             nonlocal typed, typing_failed
             key = (program, ap, child.get("id"))
             if key in attempted:
-                return
+                return (typed or {}).get(ap) or (inferred.get(ap) or {}).get("kind")
             attempted.add(key)
             try:
                 if typed is None:
                     record_kinds.ensure(self.store)
-                    typed = {row["ap"] for row in self.store.read("SELECT ap FROM meta_records")}
+                    typed = {row["ap"]: row["kind"] for row in self.store.read("SELECT ap, kind FROM meta_records")}
                 if ap in typed:
-                    return
+                    return typed[ap]
                 inputs[key] = (dict(child), program, ap)
                 if ap in failed_aps:
                     self._kind_retry[key] = inputs[key]
-                    return
+                    return None
                 nodes = carriers.setdefault(ap, set())
                 if child.get("id"):
                     nodes.add(child["id"])
@@ -230,11 +232,12 @@ class Meta:
                         inferred[ap].update(kind="unknown", program=None, rule=None)
                     if inferred[ap]["created_at"] != _epoch(child.get("created")):
                         inferred[ap]["created_at"] = None
-                    return
+                    return answer["kind"]
                 inferred[ap] = {"ap": ap, **answer, "list_version": catalog.list_version,
                                 "node": next(iter(nodes)) if len(nodes) == 1 else None, "carriers": len(nodes),
                                 "source": "inferred", "typed_at": now, "created_at": _epoch(child.get("created")),
                                 "seen_at": now}
+                return answer["kind"]
             except Exception as error:  # noqa: BLE001 — typing is Overlay information, never a failed keeper pass
                 typing_failed = True
                 failed_aps.add(ap)
@@ -243,6 +246,7 @@ class Meta:
                 self._kind_retry[key] = (dict(child), program, ap)
                 report["errors"].append(f"record kinds {ap}: {type(error).__name__}: "
                                         f"{' '.join(str(error).split())[:200]}")
+                return None
 
         # Only failed facts are replayed: a first-seen program is already indexed next pass, so retaining just its
         # journal cursor would not revisit its children. This is not another inventory pass or a Workflowy read.
@@ -900,24 +904,29 @@ class Meta:
     #   id=engine-meta@_read_children,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Discover AP-bearing direct root children with prog-result in their names as initially dispatched legs, retaining indexed status for known rows. Optionally infer absent AP kinds in the same loop. This is not recursive nested-socket discovery, and title status words never establish completion.,
+    #   comment=Discover direct root children whose own AP the stored record kinds type as socket (piece 6 of 7R7RDY, E7O4O0 §2.3 item 8; one read of meta_records for the listing), else, for an AP not typed yet, kinds.classify's one-time judgment in memory, as initially dispatched legs; a tag or title word in the name no longer decides. Indexed rows keep their status; the keeper's infer callback types absent APs in the same loop. Not recursive nested-socket discovery; title status words never establish completion.,
     # ]
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
                        every: bool = False, infer=None) -> None:
-        """A root's children by title: a child with its own leading AP and ``#prog-result`` is a leg (its title's
-        status, else dispatched), never a citation of another page's AP;
-        never read from its note here (``noted`` None: ``_rehydrate`` reads it); ``announce=False`` (a program first
+        """A root's children: a child whose own leading AP is a ``socket`` record is a leg (dispatched until its note
+        says more), never a citation of another page's AP. The kind is the stored one (``meta_records``, typed at birth,
+        by the step's inference or by a retype), read once for the listing; an AP not typed yet takes the one-time
+        judge's answer (``kinds.classify``, the step's own inference) in memory. A name's tag or title words decide
+        nothing here (§2.3 item 8 of [ap:E7O4O0]: legs found by stored kind).
+        Never read from its note here (``noted`` None: ``_rehydrate`` reads it); ``announce=False`` (a program first
         seen) indexes them without a ``leg.changed``. A leg already indexed is the journal's to re-read, but a row an
         earlier engine indexed without its node takes it from this listing (W6: its writes are matched again);
-        ``every`` (the fresh read) gives every listed leg over its index row instead: its title's status, else the
-        index's. The keeper's optional ``infer`` callback sees each AP-bearing child in this same loop; a cold read
+        ``every`` (the fresh read) gives every listed leg over its index row instead: the index's status, else
+        dispatched. The keeper's optional ``infer`` callback sees each AP-bearing child in this same loop; a cold read
         has no callback and never types records."""
-        for child in self.feeds["records"].children(handle):
+        listed = [(child, own_ap(str(child.get("name") or ""))) for child in self.feeds["records"].children(handle)]
+        stored = record_kinds.kinds_of(self.store, [ap for _, ap in listed if ap]) or {}
+        for child, socket in listed:
             name = str(child.get("name") or "")
-            socket = own_ap(name)
-            if socket and infer is not None:
-                infer(child, handle, socket)
-            if not socket or "#prog-result" not in name:
+            if not socket:
+                continue
+            judged = infer(child, handle, socket) if infer is not None else None
+            if _record_kind(child, handle, stored.get(socket) or judged, judge=infer is None) != "socket":
                 continue
             known = out.legs.get(socket) or index.leg(self.store, socket)
             if known is not None:
@@ -1375,8 +1384,8 @@ class Meta:
                    coverage_entry("not_indexed", why="read fresh from its sources now", fresh=True))
             coverage = {**coverage, **snapshot["read"], "index": idx, "linked": self._linked(coverage)}
         else:
-            snapshot = {"row": row, "legs": index.legs(self.store, p), "tenures": index.tenures(self.store, p),
-                        "members": index.sessions(self.store, program=p)}
+            snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
+                        "tenures": index.tenures(self.store, p), "members": index.sessions(self.store, program=p)}
         # its members come from the index on both paths (a fresh read joins the index's to those stamped now), and the
         # sessions History pruned from their backends (no backend lists them any more)
         pruned = self._pruned(p, snapshot)
@@ -1424,7 +1433,9 @@ class Meta:
         coverage = self._listing(self._coverage())
         cards = []
         for row in index.programs(self.store):
-            view = self._program_view(row["handle"], {"row": row, "legs": index.legs(self.store, row["handle"]),
+            view = self._program_view(row["handle"], {"row": row,
+                                                      "legs": _socket_legs(self.store, index.legs(self.store,
+                                                                                                  row["handle"])),
                                                       "members": index.sessions(self.store, program=row["handle"]),
                                                       "tenures": index.tenures(self.store, row["handle"])},
                                       coverage)
@@ -1714,9 +1725,10 @@ class Meta:
         members = {sid: _own(r, owners.owner(sid)) for sid, r in rows.items()}
         members = {sid: r for sid, r in members.items() if r["program"] == handle}
         # its legs (W6): every leg the listing gave now over its index row, and the index's legs the listing no longer
-        # has (all of them while the records are silent); an open leg's note decides its status, at most FRESH_NOTES
-        # read, the ones whose status is still their title's first; one left unread is never presented as read
-        legs = {leg["socket"]: leg for leg in index.legs(self.store, handle)}
+        # has (all of them while the records are silent) that are legs by stored kind (piece 6: a row whose page no
+        # stored kind calls a socket is not one); an open leg's note decides its status, at most FRESH_NOTES read, the
+        # ones whose status is still their title's first; one left unread is never presented as read
+        legs = {leg["socket"]: leg for leg in _socket_legs(self.store, index.legs(self.store, handle))}
         legs.update(plan.legs)
         notes = 0 if not is_silent(read.get("workflowy")) else FRESH_NOTES   # silent: none is asked
         for leg in sorted(legs.values(), key=lambda leg: (bool(leg.get("noted")), -(leg.get("dispatched_at") or 0))):
@@ -1927,6 +1939,41 @@ def _row_of(backend: str, found: dict, active=()) -> dict:
     if backend == "antigravity":
         return _antigravity_row(found)
     return _opencode_row(found, set(active))
+
+
+def _record_kind(child: dict, program: str, known: str | None, *, judge: bool) -> str | None:
+    """One listed child's record kind: ``known`` (the stored kind, else the step's judgment this pass), else with
+    ``judge`` (a cold read) the one-time judge's (``kinds.classify`` under its program's root, the inference the step
+    stores), in memory and never written. A kind that cannot be read at all (the judgment failed: the step names it and
+    retries) keeps the earlier reading, the ``#prog-result`` tag, for this pass only: an unreadable kind never loses a
+    leg (records doctrine: no stored answer, the caller's own reading)."""
+    if known:
+        return known
+    if judge:
+        try:
+            return kinds.classify(child, ({"name": f"{program} #prog-root"},), catalog=kinds.load_kinds())["kind"]
+        except Exception:  # noqa: BLE001 — the judge failed: the earlier reading, below
+            pass
+    return "socket" if "#prog-result" in str(child.get("name") or "") else None
+
+
+# @beacon[
+#   id=engine-meta@_socket_legs,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Piece 6 of 7R7RDY for the views: the index's leg rows less those whose page a stored record kind types as something other than socket (a retype, a page indexed by an earlier title rule), one meta_records read per call. A row with no stored kind stays (records doctrine: no stored answer, the caller's own reading), so a deleted page never typed, such as IXYTQC, is still listed.,
+# ]
+def _socket_legs(store: Store, legs) -> list[dict]:
+    """The index's legs that stored kinds do not contradict (§2.3 item 8 of [ap:E7O4O0]): a row whose AP the durable
+    record kinds type as anything but a ``socket`` is left out of an answer; a row with no stored kind, or with no stored
+    answer available (``kinds_of`` None), stays."""
+    legs = list(legs or ())
+    if not legs:
+        return legs
+    stored = record_kinds.kinds_of(store, [leg["socket"] for leg in legs])
+    if not stored:
+        return legs
+    return [leg for leg in legs if stored.get(leg["socket"], "socket") == "socket"]
 
 
 def _backend(row: dict | None) -> str:
