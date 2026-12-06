@@ -920,6 +920,8 @@ def test_fleet_dry_run_and_halt_start_nothing(fleet_env, state, monkeypatch):
 def test_the_doctrine_opens_the_once_overs_prompt():
     doctrine = O.FLEET_DOCTRINE.read_text(encoding="utf-8")
     assert doctrine.startswith("# The wall-clock once-over across programs") and "report.md" in doctrine
+    assert "casual guesses" in doctrine and "reward-to-risk" in doctrine
+    assert "Dan's own quoted words are the one thing you send to the Desk" not in doctrine
 
 
 def test_install_writes_both_units_then_enables_the_timer(capsys):
@@ -1228,6 +1230,8 @@ def test_clock_mode_explicit_and_updated_prompt_wording(start_env, state):
     prompt = start_env["content"]
     assert "accept no rule as fixed" not in prompt
     assert "specific doubts" in prompt and "L1/L2" in prompt
+    assert "program-shape cuts viciously" in prompt and "reward-to-risk" in prompt
+    assert "oc.sh steer --manager --asks --file F" in prompt and "encouraged, never required" in prompt
 
 
 def test_digest_reports_neon_background_test_runs():

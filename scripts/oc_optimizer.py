@@ -975,7 +975,11 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
         "session_role: WALLCLOCK_OPTIMIZER",
         (f"You are this program's wall-clock optimizer (clock mode). Read your manual first: {MANUAL}. "
          "Press its specific doubts against Dan's L1/L2 words in the memory, weigh every non-L1/L2 rule by level "
-         "(ordering ruled-out records deleted from Workflowy), and write your Act-now items as rulings."),
+         "(ordering ruled-out records deleted from Workflowy), and propose program-shape cuts viciously: Dan's shape "
+         "words are often casual guesses, so make clear reward-to-risk cuts as Act-now rulings and send real "
+         "quality/risk trade-offs on his shape words to the Desk through the inbox "
+         "(`oc.sh steer --manager --asks --file F`; encouraged, never required; best effort). "
+         "Substantive product and safety words stay protected."),
         "",
         f"Program: {program} · {'quick' if records.get('quick') else 'full'} · {title}",
         f"Window: since {_iso(since) or 'the first worker'} (the last pass, or the first worker's start) until {_iso(until)}",
