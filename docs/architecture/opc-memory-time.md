@@ -17,16 +17,22 @@ flowchart TD
     dates["date_bound: Eastern dates and naive timestamps; explicit offsets honored"]
     retrieval["Current FTS and meaning lists: at most 200 candidates per list"]
     filter["passes: event_ts window; undated notes bypass it; other search filters"]
-    rank["Up to 50 passing candidates; context expansion; copies; fusion and recency"]
+    fusion["Accumulate RRF on up to 50 passing candidates per list"]
+    expansion["Named context and canonical substitution reuse passes"]
+    rank["Collapse copies; current copy boost; recency and stale state"]
     live["--for decide / --live: current Manager transcripts"]
+    livefilter["Keyword-match transient hits; apply passes"]
+    merge["Merge transient hits after indexed scoring; select level blocks"]
     enrich["attach_context: climbs_to, carried_into, newer_than; no date window"]
     output["Labelled results; ages, claim validity and index footer use today's state"]
     show["mem show: current indexed context, edges and History source"]
     walk["mem walk: current edge traversal"]
     sources --> ingest --> index
     cli --> dates --> filter
-    index --> retrieval --> filter --> rank --> enrich --> output
-    live --> filter
+    index --> retrieval --> filter --> fusion --> expansion --> rank --> merge
+    live --> livefilter --> merge
+    dates --> livefilter
+    merge --> enrich --> output
     index --> enrich
     index --> show
     index --> walk
@@ -61,10 +67,13 @@ replacement, not a first-seen ledger. No index version history is retained.
   (`14d`, `6h`, `2w`) are measured from the search clock.
 - Naive timestamps are interpreted as America/New_York. A UTC cut must carry
   `Z` or an explicit offset.
+- Parsing is lazy: a malformed search bound fails when a candidate reaches
+  `passes`, but an empty candidate set can finish without parsing it.
 - Candidate limits precede the date filter. Many newer matches can crowd older
   matches out before filtering; the result is not exhaustive.
 - Named source expansion and canonical-copy substitution use `passes`, as do
-  transient live hits. Evidence climbs, incoming carry links, freshness
+  transient live hits. Live hits enter after indexed copy and recency scoring,
+  not through the ordinary RRF lists. Evidence climbs, incoming carry links, freshness
   signposts and copy counts do not share the date window.
 - `show` and `walk` accept no date bounds. `show` may also resolve a named source
   through current History. Search's footer is the current index watermark;
