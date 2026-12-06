@@ -181,7 +181,10 @@ operation `kind` remains the write kind. `assign_id` can emit a birth for an
 existing node. Missing kinds can warn or be required under a program root.
 
 NEXUS does not store the kind as a node field and provides no stored-kind getter
-through ordinary node / Anchor Point reads. Ask Program Core:
+through ordinary node / Anchor Point reads. Its `node.activity` reader can return
+the original program-scoped journal lines, including `births`, subject to its
+newest-lines limit and explicit `truncated` count. That is birth-history evidence,
+not the current kind after a companion retype. For the stored judgment, ask Program Core:
 `oc.sh meta kind "[ap:X]" --json`, or `meta kinds "[ap:P]" --json`.
 Stored rows carry AP, kind, vocabulary version, program, node / carrier count,
 refs, source / rule, typing actor and clocks. No row contains a Result-body hash,
@@ -195,12 +198,24 @@ must remain visible: a typed column populated by text matching is not a native
 typed creation fact. An explicit retype is a separate audited database act.
 Unavailable storage supplies no stored answer, not an invented classification.
 
+<!-- record-kind-creator-census:start -->
 At the grounded companion baseline, production script creators do not yet pass
 `record_kind`; birth transport and ingestion are implemented, while creator
 rollout is separate. This does not imply that direct MCP callers omit it.
+**Unmerged, as read from `2e9c21ea`, not yet on `origin/main`:** the piece 5 creator
+rollout adds kind arguments in eighteen concrete creator files and their shared
+call paths. These cover program / job / Brief birth, card creation, worker and
+Manager-fork sockets, bookkeeping logs and reports, human accounts, steers and
+Q&A, registry archive parts, relay records, earlier-record Docks, optimizer and
+boom sockets, role handovers, Switchboard logs and supporting notes. In particular,
+`conductor_bookkeeping.capture_artifact` gains a caller-supplied kind with a `log`
+default, and `oc_registry` archive captures gain `log`. These pending creator
+changes are not part of the current-main claim above and do not add a Result
+completion receipt. Refresh this paragraph after the rollout lands.
+<!-- record-kind-creator-census:end -->
 
 NEXUS sources, relative to `workflowy-nexus-mcp-tools`:
-`src/workflowy_mcp/freeze_state.py:validate_birth_metadata,record_birth,_frame_line,journal_append`;
+`src/workflowy_mcp/freeze_state.py:validate_birth_metadata,record_birth,_frame_line,journal_append,read_activity`;
 `src/workflowy_mcp/client/api_client_etch.py` at the acknowledged create;
 `server.py` at capture, dock create, etch, extract, assign ID and derivative promote.
 Companion sources:
