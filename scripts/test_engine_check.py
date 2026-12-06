@@ -1728,6 +1728,17 @@ def test_a_retelling_in_the_brief_form_still_names_the_rise():
     assert f"- claude-host: DOWN since {hhmm(T)}, risen again to 60 Claude leaks (20 above 40)" in brief
 
 
+def test_the_vitals_samplers_minute_timer_is_watched_beside_the_export(world):
+    """Desk-331 [desk:DR-20261206-148] (telemetry [ap:R6A7AS], recommendation 1): its row of ✅ A HEALTHY SYSTEM
+    [ap:813C0E] is watched, so a vitals sampler whose runs fail or stop is told; a system timer, every minute."""
+    units = [job.unit for job in oc_engine.JOBS]
+    assert "oc-vitals" in units and units.index("oc-vitals") == units.index("oc-export") + 1
+    job = watchdog("oc-vitals")
+    assert job.every == M and not job.user and not job.answers and not job.bookmark
+    world.jobs = {"oc-vitals": {"service": {"installed": False}, "timer": {"installed": False}}}
+    assert watch(world, T)["jobs"]["oc-vitals"] == "off" and world.sent == []
+
+
 def test_the_wall_clock_optimizers_timer_is_watched_and_quiet_until_it_is_installed(world):
     """Agreed by the engine's Conductor (Q&A [ap:6O2682]): one row after the daily pass. Its timer is absent until
     `oc.sh optimizer install` (the Manager's or the Desk's word), and an absent timer reads off, never told."""

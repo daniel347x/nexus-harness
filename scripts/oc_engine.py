@@ -377,6 +377,7 @@ CLAUDE_HEALTH = "claude-host-health"
 # processes against its live sessions, plus owners overdue under its collection policy ([ap:827QN4]).
 JOBS = (
     Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
+    Job("oc-vitals", "the once-a-minute system vitals log, every minute", MINUTE),   # oc.sh vitals --install
     Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
     Job("oc-mem-ingest", "the Manager memory ingest, every 15 minutes", 15 * MINUTE),
     Job("oc-mem-claims", "the Manager memory claim writer, daily", DAY),
