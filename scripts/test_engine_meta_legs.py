@@ -327,3 +327,70 @@ def test_the_released_keepers_first_pass_upgrades_the_earlier_rows_through_the_p
         sock = k.meta.socket(socket)
         assert (sock.status, sock.marker, sock.human) == ("done", marker, human)   # the daemon's text: line 1 is blank
         assert index.leg(s.store, socket)["node"] == NODES[socket]
+
+
+def test_never_ignited_sockets_leave_running_while_ignited_unknown_turn_stays_running(tmp_path):
+    """B2: a socket whose seat never received its first input (native last_input_uuid null, not busy) is not a
+    running line in ProgramView.running / `oc.sh meta program --now`, decided from that typed ignition fact rather
+    than titles or tags; an ignited socket whose turn is unknown still stays running, and a silent backend never
+    drops open legs."""
+    import oc_meta
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity
+
+    dead_closed = "[ap:DEAD01]"
+    dead_ready = "[ap:DEAD02]"
+    ignited_unknown = "[ap:IGNU01]"
+    ignited_busy = "[ap:IGNB01]"
+    retried = "[ap:RETR01]"
+    sockets = (dead_closed, dead_ready, ignited_unknown, ignited_busy, retried)
+    titles = {s: f"{s} ⚖️ DISPATCHED · RESULT · Demo · line {i} · Leg 1 · quick-neon-xhigh #prog-result"
+              for i, s in enumerate(sockets, 1)}
+    notes = {s: note(None) for s in sockets}
+    recs = records(sockets, notes=notes, titles=titles)
+    host = MemoryAntigravity(feed=True)
+
+    def put_agy(suffix: int, socket: str, **kw):
+        eid = f"agy-00000000-0000-4000-8000-{suffix:012d}"
+        host.put(eid, program=PROG, socket=socket, created=T0 - 60, recency=T0 - 30,
+                 labels={"program": PROG, "socket": socket, "kind": "seat", "row": "IMPL.primary"}, **kw)
+        return eid
+
+    put_agy(1, dead_closed, state="closed", phase="attention", own_turn="idle", last_input_uuid=None)
+    put_agy(2, dead_ready, state="ready", phase="unknown", own_turn="idle", last_input_uuid=None)
+    e_unk = put_agy(3, ignited_unknown, state="ready", phase="unknown", own_turn="running")
+    host.take_input(e_unk, "u-ignited-unk", at=T0 - 50)
+    host.put(e_unk, state="ready", phase="unknown", own_turn="running")
+    e_busy = put_agy(4, ignited_busy, state="ready", phase="running", own_turn="running")
+    host.take_input(e_busy, "u-ignited-busy", at=T0 - 40)
+    host.put(e_busy, state="ready", phase="running", own_turn="running")
+    put_agy(5, retried, state="closed", phase="attention", own_turn="idle", last_input_uuid=None)
+    e_retry2 = put_agy(6, retried, state="ready", phase="unknown", own_turn="running")
+    host.take_input(e_retry2, "u-ignited-retry", at=T0 - 20)
+    host.put(e_retry2, state="ready", phase="unknown", own_turn="running")
+
+    f = {**feeds(recs), "antigravity": HostAntigravity(host)}
+    meta = Meta(Store.open(tmp_path / FILE_NAME), None, feeds=f, clock=lambda: T0, library=tmp_path / "library")
+    assert meta.step(T0)["errors"] == []
+    view = meta.program(PROG)
+    assert set(running(view)) == {ignited_unknown, ignited_busy, retried}
+    assert dead_closed not in running(view) and dead_ready not in running(view)
+
+    # Rehydrate all 5 notes so every open leg has noted set (and status='running' for legs with sessions);
+    # the never-ignited sockets must STILL stay excluded from Running (and from `meta program --now`).
+    assert meta.step(T0 + 5)["errors"] == []
+    assert meta.step(T0 + 10)["errors"] == []
+    view = meta.program(PROG)
+    assert set(running(view)) == {ignited_unknown, ignited_busy, retried}
+    assert "legs" not in view.coverage
+
+    shown = oc_meta.show_program(view, now=True)
+    assert "Running (3):" in shown
+    for s in (ignited_unknown, ignited_busy, retried):
+        assert s in shown
+    assert dead_closed not in shown and dead_ready not in shown
+
+    # When the antigravity feed is silent, never drop open legs on unverified state.
+    host.down = True
+    meta.step(T0 + 15)
+    silent_view = meta.program(PROG)
+    assert set(running(silent_view)) == set(sockets)

@@ -1416,6 +1416,10 @@ class Meta:
         ordered = sorted(members, key=lambda m: m.get("created") or 0)
         stamped = {m["socket"]: m["line"] for m in ordered if m.get("socket") and m.get("line")}
         stamped_leg = {m["socket"]: m["leg"] for m in ordered if m.get("socket") and m.get("leg") is not None}
+        by_socket: dict[str, list[dict]] = {}
+        for m in ordered:
+            if m.get("socket"):
+                by_socket.setdefault(m["socket"], []).append(m)
         for leg in legs:
             core = _core(leg["socket"])
             line = stamped.get(core) or leg.get("line")
@@ -1424,7 +1428,7 @@ class Meta:
                 {"socket": leg["socket"], "leg": leg_n, "status": leg.get("status"),
                  "worker": leg.get("worker"), "dispatched": leg.get("dispatched_at"),
                  "started": leg.get("started_at"), "landed": leg.get("landed_at")})
-            if leg.get("status") in OPEN_LEGS:
+            if leg.get("status") in OPEN_LEGS and _leg_running(by_socket.get(core, ()), silent):
                 running.append(RunningLeg(line, leg_n, leg["socket"], leg.get("worker"),
                                           leg.get("started_at") or leg.get("dispatched_at")))
         # W6: an open leg whose status was never taken from its socket's note is still listed, and the answer says so
@@ -1798,6 +1802,29 @@ def _native(row: dict) -> dict:
             "boundary": facts.get("result_boundary"), "delivery": facts.get("delivery"),
             "occupied": facts.get("occupied"), "owner": facts.get("owner"),
             "agy_version": facts.get("agy_version"), "updated_at": facts.get("updated_at")}
+
+
+def _session_ignited(row: dict) -> bool:
+    """Whether a seat session ever received its first input (typed ignition fact, never title or tag).
+
+    Native ``last_input`` / ``facts.last_input_uuid`` is the primary typed proof across backends; an actively
+    starting or running session (``busy``) also counts so startup and minimal live cards stay running, while a
+    never-ignited seat (null ``last_input_uuid`` and not busy) does not.
+    """
+    facts = row.get("facts") or {}
+    return bool(row.get("last_input") or facts.get("last_input_uuid") or row.get("busy"))
+
+
+def _leg_running(sessions, silent) -> bool:
+    """Whether an open leg counts as a running line: a leg with no indexed session yet stays open, and a leg
+    whose sessions are on a silent backend stays open (never dropped on an outage); once sessions are known, at
+    least one must be ignited (so a never-ignited socket is not a running line, while an ignited one with an
+    unknown turn still is)."""
+    if not sessions:
+        return True
+    if any(_backend(m) in silent for m in sessions):
+        return True
+    return any(_session_ignited(m) for m in sessions)
 
 
 def _not_offered(why) -> bool:
