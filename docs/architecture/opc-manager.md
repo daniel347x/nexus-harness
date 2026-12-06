@@ -33,6 +33,8 @@ flowchart TD
     OCFork["Existing OpenCode Manager fork"]
     UIFork["Manager asks to fork its own conversation"]
     Call["Runtime.pre_tool and bound fork_call: current invocation, original shell words"]
+    Cut["snapshot_fork_provenance: qualified delivery inside the committed prefix"]
+    Unknown["Child-local required unresolved delivery: never manufactured as delivered"]
 
     UI --> Route --> Launch --> Prompt --> CC
     Launch --> NeonPrompt --> Native
@@ -54,6 +56,9 @@ flowchart TD
     View -->|"Explicit idle Send or same-execution reconnect"| Bridge
     Bridge -->|"Existing send, receipt and resume operations"| ACP
     Fork -->|"Existing native fork operation"| ACP
+    Store --> Cut
+    Cut -->|"Proved parent delivery stays provenance-only"| ACP
+    Cut -->|"Unproved, compacted or lost continuity"| Unknown
 ```
 
 ## Owners and interfaces
@@ -97,6 +102,15 @@ binding alone are not current-call proof. One official-native carriage check
 established foreground and background overwrite behavior before this extension.
 No wrapper file, process registry, timestamp rule or foreground-only restriction
 is introduced.
+
+At the fork cut, historical delivery, current residency and fresh child delivery
+are separate facts. An uncommitted native frontier keeps the parent's observation
+pending; it does not revoke an already proved consuming invocation inside the
+same intact prefix and context epoch. The existing snapshot owner records that
+qualified parent delivery as provenance only, without re-injection or a fabricated
+child delivery receipt. Genuine unknown, incomplete, compacted, in-flight and
+lost-continuity cases remain child-local required unresolved records. The child's
+own task still needs its actual delivery, Result and clean lifecycle settlement.
 
 The combined branch is not production activation or live acceptance. Guarded
 Host and App activation and the bounded addressed Manager proof remain separate

@@ -33,7 +33,8 @@ def pending_delivery(tmp_path, store, route):
     if route == 'injected':
         insertion = owner.prepare({'initialNumSteps': 2}, 'fixture batch',
                                   continuity=source, watermark=1)
-        rows.extend({'step_index': len(rows) + i, 'type': 'USER_INPUT',
+        first_step = len(rows)
+        rows.extend({'step_index': first_step + i, 'type': 'USER_INPUT',
                      'source': 'SYSTEM_SDK', 'status': 'DONE', 'content': item['userMessage']}
                     for i, item in enumerate(insertion['injectSteps']))
     rows.append(model_row(len(rows)))

@@ -114,6 +114,11 @@ Host's actual PreToolUse overwrite, not a historical identical command. Original
 and kind words remain the correspondence authority, and a lost reply keeps the one-call
 claim. Use native non-daemon background execution for the wait; its initial return does
 not invalidate the still-running invocation.
+Fork provenance distinguishes pending current residency from delivery already
+proved inside the intact native prefix and epoch. Those proved parent results
+stay provenance-only; genuinely unknown, compacted or uncommitted delivery stays
+required unresolved evidence in the child. A durable child Result alone does not
+prove a successful wait or bell.
 
 The trial interaction is idle-Send and explicit same-conversation reconnect; reading and
 Refine do not wake the Manager. Native interrupt, mid-turn injection and live model switching

@@ -130,15 +130,39 @@ def _latest_planner_invocation(store, sid: str, generation: int) -> dict | None:
 #   id=opc@snapshot_fork_provenance,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture read-only parent provenance and build distinct child-local unresolved delivery records at fork time under §3.5.5: fully delivered parent results stay provenance-only (never re-injected), while any incomplete, unknown, compacted or in-flight parent required results get child-local records keeping their source keys and stable order without copying parent pending flags or batches.,
+#   comment=Snapshot parent delivery at the exact native fork cut: a pending frontier does not revoke delivery proved inside its intact committed prefix and epoch; retain that qualified provenance without re-injection while unknown compacted in-flight and lost-continuity results remain child-local required evidence. Never copy parent pending flags or batches.,
 # ]
 def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -> tuple[dict, list[dict]]:
-    """Return (fork_provenance_dict, child_local_unresolved_results) without mutating parent records."""
+    """Separate historical delivery inside the fork prefix from pending current residency.
+
+    The delivery owner reconciles before this snapshot. Its delivered state and
+    exact consuming receipt can remain proved while a later mutable frontier
+    qualifies current residency. Only a matching invocation in this generation's
+    committed prefix, in the same native conversation and epoch, qualifies that
+    pending case. This neither promotes unknown results nor mutates the parent.
+    """
     source_sid = source_record['host_uuid']
     source_gen = source_record['generation']
     source_meta = store.agy_get('source', source_sid, source_gen) or {}
     source_last_step = source_meta.get('last_step') if type(source_meta.get('last_step')) is int else None
     source_continuity_ok = bool(source_meta.get('ok') and not source_meta.get('continuity_lost'))
+    pending_prefix = bool(
+        source_meta.get('pending') and source_meta.get('prefix_ok') and
+        not source_meta.get('continuity_lost') and
+        source_meta.get('native_session_id') == source_record.get('native_session_id'))
+    committed_invocations = set()
+    if pending_prefix and source_last_step is not None:
+        for entry in store.agy_records('native', source_sid):
+            row = entry.get('normalized') or {}
+            cursor = row.get('cursor')
+            step = row.get('step_index')
+            if (entry.get('generation') == source_gen and row.get('type') == 'PLANNER_RESPONSE'
+                    and row.get('source') == 'MODEL' and entry.get('status') == 'DONE'
+                    and type(step) is int and step <= source_last_step
+                    and isinstance(cursor, str) and ':' in cursor):
+                # Resume reobserves the same native bytes under a new generation.
+                # The native byte span and digest, not that host generation, identify the receipt.
+                committed_invocations.add((step, cursor.partition(':')[2], row.get('model')))
     parent_results = sorted(
         store.agy_records('result', source_sid),
         key=lambda r: (r.get('completion_cursor', -1), str(r.get('tool_call_id') or ''), str(r.get('result_id') or '')),
@@ -147,7 +171,15 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
     child_unresolved: list[dict] = []
     for res in parent_results:
         state = res.get('state')
-        if state == 'delivered' and not res.get('observation_pending'):
+        receipt = res.get('delivered_at_invocation') or {}
+        cursor = receipt.get('cursor')
+        prefix_delivery = bool(
+            pending_prefix and res.get('native_session_id') == source_record.get('native_session_id')
+            and res.get('context_epoch') == source_meta.get('context_epoch') == source_record.get('context_epoch', 0)
+            and isinstance(cursor, str) and ':' in cursor
+            and (receipt.get('step_index'), cursor.partition(':')[2], receipt.get('model'))
+            in committed_invocations)
+        if state == 'delivered' and (not res.get('observation_pending') or prefix_delivery):
             delivered_summaries.append({
                 'result_id': res.get('result_id'),
                 'tool_call_id': res.get('tool_call_id'),
@@ -156,6 +188,10 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
                 'source_sha256': res.get('source_sha256'),
                 'state': 'delivered',
                 'delivered_at_invocation': copy.deepcopy(res.get('delivered_at_invocation')),
+                'observation_pending_at_fork': bool(res.get('observation_pending')),
+                'residency_at_fork': res.get('residency'),
+                'inheritance_basis': ('delivery proved inside the committed native prefix' if prefix_delivery else
+                                      'completed parent delivery without pending observation'),
             })
             continue
         if not res.get('required'):
@@ -233,6 +269,10 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
         'source_last_step': source_last_step,
         'source_prefix_sha256': source_meta.get('prefix_sha256'),
         'source_continuity_ok': source_continuity_ok,
+        'source_prefix_ok': bool(source_meta.get('prefix_ok') and not source_meta.get('continuity_lost')),
+        'source_observation_pending': bool(source_meta.get('pending')),
+        'source_continuity_lost': bool(source_meta.get('continuity_lost')),
+        'source_observation_reason': source_meta.get('reason'),
         'source_last_invocation': _latest_planner_invocation(store, source_sid, source_gen),
         'inherited_delivered_count': len(delivered_summaries),
         'inherited_delivered_results': delivered_summaries,

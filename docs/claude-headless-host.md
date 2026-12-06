@@ -1890,6 +1890,12 @@ progress can join the pinned prefix, or a complete native `SYSTEM_MESSAGE` match
 finished or canceled. Later steps without the marker, or the start alone, are not that evidence.
 Every admitted byte still participates in strict prefix SHA-256 continuity. This frontier correction does not settle native
 turns, input receipts, tasks or wakes; the existing phase and required-delivery checks still do that.
+At native fork, `snapshot_fork_provenance` also checks the exact completed consuming
+invocation inside that prefix. A later pending frontier can qualify current
+residency without turning that proved parent delivery into an inherited unknown.
+The snapshot retains prefix, pending and lost-continuity facts separately;
+unknown, incomplete, compacted and in-flight required results are not promoted,
+and fresh child delivery remains independently required.
 
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
