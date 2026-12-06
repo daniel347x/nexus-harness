@@ -190,6 +190,14 @@ def _private_engine_store(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_allocator_state(tmp_path, monkeypatch):
+    """No test may read or write the live allocator state folder (oc_allocator_compile.state_dir): a live read a test
+    fakes would otherwise be kept there as the last reading of a program's line or the ladders page
+    (oc_seat_posture's last-read copies); a test that needs its own folder sets OC_ALLOCATOR_STATE again."""
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path / "allocator-state"))
+
+
+@pytest.fixture(autouse=True)
 def _no_live_seat_posture(monkeypatch):
     """No quick launch under test reads the live allocator posture or ladders (oc_seat_posture); its own tests opt in."""
     monkeypatch.setenv("OC_SEAT_POSTURE", "off")
