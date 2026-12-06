@@ -917,11 +917,11 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock warn when the existing root reading has no usable identity block before publishing its card; legacy cards remain writable. Preserve raw prior clocks, the resume stamp and its kind, the local-only typed sections (U04: stop, waits, milestones) and report creation metadata from existing children or local items, without changing note grammar. replace_parts retains ten newest reports and the existing done Progress fallback, and writes or withdraws the typed Seal part (seal_request). Unchanged progress heals only its projection; quick done transitions retain their queue remover. HTML report and seal-request inputs are validated before mutation and live Reports are reread or repaired.,
+    #   comment=Under the WSL program flock warn when the existing root reading has no usable identity block before publishing its card; new cards carry ap_id auto and record_kind card, while existing card updates stay unchanged. Preserve raw prior clocks, the resume stamp and its kind, the local-only typed sections (U04: stop, waits, milestones) and report creation metadata from existing children or local items, without changing note grammar. replace_parts retains ten newest reports and the existing done Progress fallback, and writes or withdraws the typed Seal part (seal_request). Unchanged progress heals only its projection; quick done transitions retain their queue remover. HTML report and seal-request inputs are validated before mutation and live Reports are reread or repaired.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None):
-        """Plumbing for oc.sh card, oc.sh html and births; errors leave the last local card.
+        """Plumbing for oc.sh card, oc.sh html and births; new cards carry an AP-ID and record_kind card.
 
         A strict previous-card read precedes all Workflowy mutation. A failure
         after a Workflowy acknowledgement is healed by sync, never by
@@ -1025,7 +1025,7 @@ class ProgramCards:
             else:
                 reply = await _call(wf, 'anchor', 'point.capture', {'parent_handle': identity['id'],
                                     'name': f'📇 Card · {program_title(identity["name"])}',
-                                    'content': note, 'tags': [CARD_TAG]})  # NO ap_id
+                                    'content': note, 'tags': [CARD_TAG], 'ap_id': 'auto', 'record_kind': 'card'})
                 ids = (reply.get('detail') or {}).get('root_node_ids') or []
                 if not ids:
                     raise RuntimeError('card capture acknowledged without its node id')

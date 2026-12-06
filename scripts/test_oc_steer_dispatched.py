@@ -320,6 +320,8 @@ def test_delivered_steer_recovers_only_the_lost_record(env, adapter, monkeypatch
     captures = [r for r in peer.requests if r['params']['arguments']['verb'] == 'point.capture']
     assert len(captures) == 2
     first, second = [r['params']['arguments']['params'] for r in captures]
+    assert first["record_kind"] == second["record_kind"] == "steer"
+    assert first["ap_id"] == second["ap_id"] == "auto"
     assert first['_nexus']['invocation_id'] == second['_nexus']['invocation_id']
     assert second['_nexus']['intent'] == 'recover'
     assert len([e for e in peer.effects if e[:2] == ('anchor', 'point.capture')]) == 1

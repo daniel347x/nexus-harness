@@ -995,7 +995,7 @@ async def _capture(parent: str, name: str, content: str, tags=("prog-recon",)) -
     from oc_common import WorkflowyHTTP, note_json
     async with WorkflowyHTTP() as wf:
         reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name, "content": content,
-                                                          "ap_id": "auto", "tags": list(tags)})
+                                                          "ap_id": "auto", "tags": list(tags), "record_kind": "socket"})
     j = note_json(reply) or {}
     ap = (j.get("detail") or {}).get("ap_id") or j.get("ap_id")
     if j.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):

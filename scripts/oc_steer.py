@@ -1774,18 +1774,18 @@ async def freeze_record(handle: str, *, by: str | None = None) -> str | None:
 #   role=record_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Record an already delivered steer under the worker socket or the parent its caller names (a Conductor steer: the program's 📁 Working notes, else the root; a Manager target: from a worker, lead seat or helper its own socket, from a Conductor its program's 📁 Working notes else the root, otherwise the target session's Dock); name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
+#   comment=Record an already delivered steer under the worker socket or the caller's parent, passing record_kind steer by default; oc_ask passes qa with its name and body overrides. A Conductor uses Working notes else the root; a Manager target uses the caller's record home. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
 # ]
 async def record_steer(program: str | None, short: str, row: dict | None, sid: str, message: str, status: str,
                        delivered: str, *, worker_socket: str | None = None, is_worker: bool = False,
                        name: str | None = None, body: str | None = None, parent: str | None = None,
-                       kind: str | None = None) -> str:
+                       kind: str | None = None, record_kind: str = "steer") -> str:
     """Capture the steer as an AP. Conductor steer → `parent` (its caller passes the program's 📁 Working notes,
     program_record_home), else the program root, `for -NNN`.
     Worker steer → under the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
     `name`/`body` replace the composed title and note (oc_ask's `💬 Q&A · …`, question and answer); `parent`/`kind`
     replace the placement and the kind line (a Manager target).
-    Returns the tool's reply text (JSON). Delivery is outside this record-only recovery path."""
+    `record_kind` stamps steer or the caller's qa. Delivery is outside this record-only recovery path."""
     if is_worker:
         for_whom = f"for worker {worker_socket}" if worker_socket else f"for worker {sid[:12]}"
         parent = parent or worker_socket or program
@@ -1803,6 +1803,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
     async with Workflowy() as wf:
         txt = await wf.call("anchor", "point.capture", {
             "parent_handle": parent, "name": name, "content": body, "ap_id": "auto", "tags": [STEER_TAG],
+            "record_kind": record_kind,
         })
     return txt
 
