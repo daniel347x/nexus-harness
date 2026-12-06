@@ -3008,18 +3008,29 @@
     }
     // Called whenever view-on may have changed (the editor calls it after every pane toggle): View coming on screen loads
     // on first use, or a View already loaded picks up a history another desktop View changed (resume).
+    // @beacon[
+    //   id=opc-view@desktop-view-visibility,
+    //   slice_labels=opc-pane,opc-view,
+    //   kind=ast,
+    //   comment=Notifies the one shared View controller of current pane visibility on each toggle and late frame load; lazy loading and history resume retain their owners and no captured shown state render token or observer lives in this adapter.,
+    // ]
     function viewChanged(resume=true) {
       const on=viewShown(),was=!!state.viewOn,frame=$('desktop-view-frame');state.viewOn=on;
       $('pane-view')?.setAttribute('aria-pressed',String(on));
+      const notify=()=>viewApi()?.shown?.(viewShown());
+      if(frame && !frame._opcRefreshVisibility){
+        frame._opcRefreshVisibility=true;frame.addEventListener?.('load',notify);
+      }
+      notify();
       if(!on || was || sidebarOnly || !frame?.setAttribute)return;
       if(!frame.getAttribute('src'))frame.src='/glimpse.html';
       else if(resume)void viewApi()?.resume?.();
     }
     // @beacon[
     //   id=opc-pane@desktopShowPane,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-view,
     //   kind=ast,
-    //   comment=The desktop View pane, a column of its own right of the conversation: 'view' shows it (through the editor's 📄 View pane toggle, revealPane, or on a page on its own by its own view-on mark), glimpse.html in desktop-view-frame loading on first use and a View already loaded picking up a history another desktop View changed (viewChanged, resume; not when openView renders its own root). 'conversation' changes nothing now: View never covers the conversation, so the sidebar's deliberate opens leave the columns as they are. A no-op on the phone's sidebar page.,
+    //   comment=Shows the desktop View through its existing visibility owner and shared shown notification; first show loads glimpse.html and later show can resume changed history. openView suppresses duplicate resume; conversation and phone sidebar stay unchanged with no host-owned status observer.,
     // ]
     function showPane(pane,resume=true) {
       if(sidebarOnly || !$('desktop-view') || !$('desktop-view-frame')?.setAttribute)return false;
@@ -3031,6 +3042,12 @@
     // A handle for View (this page's own taps, or the editor around this frame): a fresh root in the View pane, which is
     // shown. A frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…&turn=…, a loaded one gets
     // opcGlimpseView.openHandle, one still loading gets it on load.
+    // @beacon[
+    //   id=opc-pane@desktopOpenView,
+    //   slice_labels=opc-pane,opc-view,
+    //   kind=ast,
+    //   comment=Desktop conversation and sidebar handle ingress: lazily load the shared View URL with its origin or pass it to the mounted controller then reveal that column without a second history resume. The shared controller owns the pending render and latest-reply fence; conversation and Send stay separate.,
+    // ]
     function openView(handle,origin={from:'outside'}) {
       const frame=$('desktop-view-frame');if(sidebarOnly || !frame?.setAttribute || !$('desktop-view'))return false;
       if(!frame.getAttribute('src')) {

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "brokerInstance": "fixture broker",
+  "availability": "recent",
+  "source": {
+    "producerInstance": "fixture producer",
+    "sequence": 1,
+    "observedAt": "2026-12-06T09:00:00.000000Z"
+  },
+  "receivedAt": "2026-12-06T09:00:00.100000Z",
+  "ageMsUpperBound": 100,
+  "freshForMs": 5000,
+  "facts": {"mapJobs": 1, "cache": "running", "finalCachePending": true}
+}

@@ -5193,20 +5193,21 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._glimpse_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-view,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the typed forbidden_parameter extra.parameters include_rows fallback. The writer route lists candidates or accepts one candidate id and optional writing-call key through the existing resolver and History reader. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured read and write guards stay unchanged.,
+    #   comment=Retains guarded finite render catalog ancestors and writer dispatch; the independent refresh-activity GET reads broker-local observation without MCP initialization and advances only this response age. All origin method and query guards precede client construction; no status cache or rendering gate.,
     # ]
     def _glimpse_route(self, path, query):
-        """Read-only browser boundary, including writer selection; no tab-health prerequisite or local row builder."""
-        from glimpse_client import view_timing
+        """Guarded reads, with independent broker observation and unchanged render ownership."""
+        from glimpse_client import view_timing, advance_refresh_activity, unavailable_refresh_activity
 
         timing = view_timing(path)
         self._view_timing_trace = timing.__enter__()
         try:
             self._claude_origin()
             methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST",
-                       "/api/glimpse/docks": "POST", "/api/glimpse/ancestors": "POST", "/api/glimpse/writer": "POST"}
+                       "/api/glimpse/docks": "POST", "/api/glimpse/ancestors": "POST", "/api/glimpse/writer": "POST",
+                       "/api/glimpse/refresh-activity": "GET"}
             if path not in methods:
                 raise ToolError(404, "unknown glimpse route")
             if self.command != methods[path]:
@@ -5214,6 +5215,13 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 raise ToolError(400, "glimpse routes take no query parameters")
             factory = getattr(self.server, "glimpse_client_factory", GlimpseClient)
+            if path == "/api/glimpse/refresh-activity":
+                try:
+                    response, point = factory().read_refresh_activity()
+                    response, _ = advance_refresh_activity(response, point)
+                except (GlimpseError, OSError, ValueError, TypeError):
+                    response = unavailable_refresh_activity()
+                return self._glimpse_json(200, response)
             now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
             if path.endswith("catalog"):
                 response = {"schemaVersion": 1, "groups": [], "docks": [], "errors": []}
@@ -5862,9 +5870,9 @@ class Handler(BaseHTTPRequestHandler):
 
 # @beacon[
 #   id=opc-pane@main,
-#   slice_labels=opc-runtime-code,
+#   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts the App HTTP server from the bound companion snapshot and pins the published NEXUS renderer commit once at startup (honoring --nexus-commit from restart); exposes both commits on /api/pane-quiet with zero checkout fallback.,
+#   comment=Starts ThreadingHTTPServer and resident readers from the bound companion snapshot; each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup (honoring --nexus-commit) and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")

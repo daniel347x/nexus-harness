@@ -40,10 +40,11 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,nexusCommit,list,roots=viewRootsFake(),viewEmbed=null,boom=null}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,nexusCommit,list,roots=viewRootsFake(),viewEmbed=null,boom=null,refreshClock=null}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;el('g-roots-panel').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[]},pending=[];
+  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[],status:[]},pending=[],statusPending=[];
+  let statusReply=()=>({status:200,body:{schemaVersion:1,brokerInstance:null,availability:'unavailable',source:null,receivedAt:null,ageMsUpperBound:null,freshForMs:5000,facts:null,reason:'read_failed'}});
   let writerReply=()=>({status:200,body:{found:false,message:'No writing conversation found.'}});
   // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
   let docksReply=body=>({status:200,body:{schemaVersion:1,...body,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock',favorite:true,local:false,depth:0},
@@ -56,6 +57,8 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/glimpse/catalog')return catalog?respond(...catalog):respond(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock'}],groups:[{handle:'grp-1',name:'opc pane'}],errors:[]});
     if(url==='/api/glimpse/render'){const body=JSON.parse(options.body);log.renders.push(body);
       const reply=await renderReply(body);if(reply==='defer')return new Promise(resolve=>pending.push(r=>resolve(respond(r.status,r.body))));return respond(reply.status,reply.body);}
+    if(url==='/api/glimpse/refresh-activity'){log.status.push(options);
+      const r=await statusReply();if(r==='defer')return new Promise(resolve=>statusPending.push(reply=>resolve(respond(reply.status,reply.body))));return respond(r.status,r.body);}
     if(url==='/api/glimpse/cache-refresh')return respond(200,{schemaVersion:1,attemptedAt:'a',completedAt:'2026-10-22T07:50:03Z'});
     if(url==='/api/glimpse/docks'){const body=JSON.parse(options.body);log.docks.push(body);const r=await docksReply(body);return respond(r.status,r.body);}
     if(url==='/api/glimpse/ancestors'){const body=JSON.parse(options.body);log.ancestors.push(body);const r=await ancestorsReply(body);return respond(r.status,r.body);}
@@ -79,15 +82,22 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
         const el=new El(null);el.rowIndex=i;el.click=()=>{opts.onClick(i,{type:'click'});container.focus();};row._rowEl=el;container.children.push(el);});}}:{})});
   const document={getElementById:el,createElement:tag=>new El(null,tag),createDocumentFragment:()=>Object.assign(new El(null),{fragment:true}),
     body:new El('body'),execCommand:()=>false,documentElement:{clientHeight:800,dataset:viewEmbed?{viewEmbed}:{}},
-    querySelector:sel=>sel==='meta[name="opc-nexus-commit"]'&&nexusCommit?{content:nexusCommit}:null};
-  const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
+      querySelector:sel=>sel==='meta[name="opc-nexus-commit"]'&&nexusCommit?{content:nexusCommit}:null};
+  const events={},docEvents={};
+  document.addEventListener=(name,fn)=>(docEvents[name]??=[]).push(fn);
+  const fixtureDate=refreshClock?class extends Date{static now(){return refreshClock.wall;}}:Date;
+  const win={document,fetch,console,setTimeout:refreshClock?.setTimeout||((fn,ms)=>{const t=setTimeout(fn,ms);t.unref?.();return t;}),clearTimeout:refreshClock?.clearTimeout||clearTimeout,
+    performance:refreshClock?{now:()=>refreshClock.mono}:performance,Promise,JSON,Number,Math,Date:fixtureDate,Object,String,Array,RegExp,Error,Set,Map,AbortController,
+    addEventListener:(name,fn)=>(events[name]??=[]).push(fn),
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
     marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{}),...(lightbox?{GlimpseLightbox:lightbox(log)}:{}),...(boom?{opcBoom:boom(log)}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?(around||{}):win;
   prep?.(el);
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
-  return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},setWriter:f=>{writerReply=f;},
+  return {api:win.opcGlimpseView,el,log,win,pending,statusPending,setStatus:f=>{statusReply=f;},
+    event:(name,documentEvent=false)=>{for(const fn of (documentEvent?docEvents:events)[name]||[])fn({type:name});},
+    setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},setWriter:f=>{writerReply=f;},
     settle:()=>new Promise(r=>setTimeout(r,5)),
     // A tap on catalog entry i's row on its picker's sheet (⋯ → Docks / Slice groups; view-pickers.js paints one button per
     // entry; every slice-group section opened first), and a sheet's rows.
@@ -97,6 +107,137 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     rows:id=>{win.opcGlimpseView.openSheet(id);const out=el('g-psheet-list').children[0]?.children||[];win.opcGlimpseView.closeSheet();return out;}};
 }
 const flush=()=>new Promise(r=>setTimeout(r,5));
+function activityClock() {
+  const tasks=new Map();let id=0;
+  const clock={wall:1800000000000,mono:0,
+    setTimeout:(fn,ms)=>{tasks.set(++id,{fn,at:clock.mono+ms});return id;},clearTimeout:id=>tasks.delete(id),
+    advance(ms,{wall=ms,mono=ms,callbacks=true}={}) {
+      clock.wall+=wall;clock.mono+=mono;
+      if(callbacks)for(const [key,task] of [...tasks])if(task.at<=clock.mono){tasks.delete(key);task.fn();}
+    },tasks};
+  return clock;
+}
+const activity=(sequence=1,facts={},extra={})=>({status:200,body:{schemaVersion:1,brokerInstance:'broker-a',
+  availability:'recent',source:{producerInstance:'producer-a',sequence,observedAt:'2026-12-06T09:00:00Z'},
+  receivedAt:'2026-12-06T09:00:00.100Z',ageMsUpperBound:100,freshForMs:5000,
+  facts:{mapJobs:1,cache:'idle',finalCachePending:false,...facts},...extra}});
+
+test('refresh status: independent pending read preserves held content and settles only with render',async()=>{
+  const clock=activityClock(),p=page({narrow:false,refreshClock:clock});await flush();
+  await p.api.openHandle('[ap:HELD01]');const held=p.api.state.held,paints=p.log.toHtml.length;
+  p.setReply(()=> 'defer');p.setStatus(()=>activity());
+  const render=p.api.openHandle('[ap:WAIT01]');await flush();
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh/);
+  assert.equal(p.api.state.held,held);assert.equal(p.log.toHtml.length,paints);assert.equal(p.api.state.busy,true);
+  p.api.toggleMaximized(true);assert.equal(p.win.document.documentElement.dataset.viewMax,'true');
+  p.api.copy();assert.equal(p.log.clipboard.at(-1),held.markdown);
+  for(const [sequence,facts,words] of [[2,{mapJobs:0,cache:'queued'},/work queued/],[3,{mapJobs:0,cache:'running'},/work running/],
+    [4,{mapJobs:0,finalCachePending:true},/final cache work pending/],[5,{mapJobs:0},/^$/]]) {
+    p.setStatus(()=>activity(sequence,facts));clock.advance(1000);await flush();
+    assert.match(p.el('g-refresh-status').textContent,words);assert.equal(p.api.state.busy,true);
+  }
+  assert.equal(p.el('g-refresh-status').hidden,true);
+  p.pending[0]({status:200,body:{markdown:'# New page',bytes:10,renderedAt:'2026-12-06T09:00:00Z'}});
+  await render;assert.equal(p.api.state.busy,false);assert.equal(p.el('g-refresh-status').hidden,true);
+  const reads=p.log.status.length;clock.advance(30000);await flush();assert.equal(p.log.status.length,reads);
+  assert.equal(p.log.fetches.some(([url])=>url.includes('cache-refresh')),false);
+});
+
+test('refresh status: full downstream delay and residence age cannot renew the same sample',async()=>{
+  const clock=activityClock(),p=page({refreshClock:clock});await flush();
+  await p.api.openHandle('[ap:HELD01]');
+  const priorReads=p.log.status.length;
+  p.setReply(()=> 'defer');p.setStatus(()=> 'defer');void p.api.openHandle('[ap:WAIT01]');await flush();
+  clock.advance(20000);await flush();
+  assert.equal(p.log.status.length,priorReads+1,'one GET stays in flight');
+  p.statusPending[0](activity());await flush();
+  assert.match(p.el('g-refresh-status').textContent,/last reported.*2026-12-06T09:00:00Z/);
+  assert.doesNotMatch(p.el('g-refresh-status').textContent,/in progress/);
+  p.setStatus(()=>activity(1,{}, {ageMsUpperBound:0}));
+  clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/current refresh status is unavailable/);
+  p.setStatus(()=>activity(2));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/in progress/);
+  // A visible delayed expiry must age by wall time even if monotonic pauses.
+  clock.advance(6000,{mono:0,callbacks:false});p.api.setView('source');
+  assert.match(p.el('g-refresh-status').textContent,/last reported/);
+  p.api.shown(false);
+});
+
+test('refresh status: hide show suspension and late pre-resume results cannot revive current evidence',async()=>{
+  const clock=activityClock(),p=page({refreshClock:clock,embedded:true});await flush();
+  p.setReply(()=> 'defer');p.setStatus(()=>activity());void p.api.openHandle('[ap:WAIT01]');await flush();
+  assert.equal(p.log.status.length,0,'framed first open waits for host shown state');
+  p.api.shown(true);await flush();assert.match(p.el('g-refresh-status').textContent,/in progress/);
+  p.setStatus(()=> 'defer');clock.advance(1000);await flush();const old=p.statusPending[0],signal=p.log.status.at(-1).signal;
+  p.api.shown(false);assert.equal(signal.aborted,true);assert.equal(p.api.state.busy,true);
+  p.api.shown(true);await flush();assert.match(p.el('g-refresh-status').textContent,/last reported/);
+  old(activity(99));await flush();assert.match(p.el('g-refresh-status').textContent,/last reported/);
+  p.statusPending[1](activity(2));await flush();assert.match(p.el('g-refresh-status').textContent,/in progress/);
+  p.event('freeze',true);assert.match(p.el('g-refresh-status').textContent,/last reported/);
+  clock.advance(20000,{mono:0});p.event('resume',true);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/last reported/);
+  p.statusPending[2](activity(2));await flush();
+  assert.match(p.el('g-refresh-status').textContent,/last reported/,'same sample stays aged across suspension');
+  p.api.shown(false);
+});
+
+test('refresh status: stale A/B orders incarnation fences failure and pagehide only retire the observer',async()=>{
+  const clock=activityClock(),p=page({refreshClock:clock});await flush();
+  await p.api.openHandle('[ap:HELD01]');const point=p.api.returnPoint();
+  p.setReply(()=> 'defer');p.setStatus(()=> 'defer');
+  const a=p.api.openHandle('[ap:AAAAAA]');await flush();
+  const b=p.api.openHandle('[ap:BBBBBB]');await flush();
+  p.statusPending[1](activity(99));await flush();
+  p.statusPending[0](activity(999,{mapJobs:0}));await flush();
+  assert.match(p.el('g-refresh-status').textContent,/in progress/);
+  p.pending[0]({status:500,body:{error:'Old A failed'}});await a;
+  assert.equal(p.api.state.busy,true);assert.equal(p.api.state.error,null);
+  p.setStatus(()=>activity(1,{mapJobs:0,cache:'queued'},{brokerInstance:'broker-b'}));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/queued/);
+  p.setStatus(()=>activity(100));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/queued/,'retired broker A cannot restore its running claim');
+  p.pending[1]({status:500,body:{error:'Current B failed'}});await b;
+  assert.equal(p.el('g-refresh-status').hidden,true);assert.equal(p.api.state.held.markdown,point.held.markdown);
+  p.setStatus(()=> 'defer');const c=p.api.openHandle('[ap:CCCCCC]');await flush();
+  await p.api.restorePoint(point);
+  p.statusPending.at(-1)(activity());await flush();
+  assert.equal(p.api.state.busy,false);assert.equal(p.el('g-refresh-status').hidden,true);
+  p.pending.at(-1)({status:200,body:{markdown:'# stale C',bytes:9}});await c;
+  assert.equal(p.api.state.held.markdown,point.held.markdown);
+  void p.api.openHandle('[ap:DDDDDD]');await flush();const signal=p.log.status.at(-1).signal;
+  p.event('pagehide');assert.equal(signal.aborted,true);assert.equal(p.api.state.busy,true);
+  const reads=p.log.status.length;p.event('pageshow');await flush();assert.equal(p.log.status.length,reads+1);
+  p.api.shown(false);
+});
+
+test('refresh status: backward clocks become unavailable without failing or aborting render',async()=>{
+  const clock=activityClock(),p=page({refreshClock:clock});await flush();
+  p.setReply(()=> 'defer');p.setStatus(()=> 'defer');void p.api.openHandle('[ap:WAIT01]');await flush();
+  clock.advance(-1000,{mono:0});p.statusPending[0](activity());await flush();
+  assert.match(p.el('g-refresh-status').textContent,/unavailable/);assert.equal(p.api.state.busy,true);
+  assert.equal(p.log.fetches.find(([url])=>url==='/api/glimpse/render')[1],'POST');
+  p.api.shown(false);
+});
+
+test('refresh status: expiry remains live during a newer GET but an old revision cannot repaint a new sample',async()=>{
+  const clock=activityClock(),p=page({refreshClock:clock});await flush();
+  p.setReply(()=> 'defer');p.setStatus(()=>activity());void p.api.openHandle('[ap:WAIT01]');await flush();
+  const oldExpiry=[...clock.tasks.values()].find(task=>task.at>4000).fn;
+  p.setStatus(()=> 'defer');clock.advance(1000);await flush();
+  assert.equal(p.statusPending.length,1);
+  clock.advance(5000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/last reported/,'expiry is not invalidated merely by a newer GET');
+  p.statusPending[0](activity(2,{mapJobs:0,cache:'queued'}));await flush();
+  p.setStatus(()=>activity(3,{mapJobs:0,cache:'queued'}));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/work queued/);
+  const size=p.el('g-size');let writes=0,text=size.textContent;
+  Object.defineProperty(size,'textContent',{configurable:true,get:()=>text,set:value=>{writes++;text=String(value);}});
+  oldExpiry();
+  assert.equal(writes,0,'a stale observation revision cannot perform any status repaint');
+  assert.match(p.el('g-refresh-status').textContent,/work queued/);
+  p.api.shown(false);
+});
 const descendant=(el,cls)=>{
   if(String(el.className||'').split(' ').includes(cls))return el;
   for(const child of el.children||[]){const found=descendant(child,cls);if(found)return found;}
@@ -302,7 +443,7 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
   // The phone's ★ Starred and Running tabs joined Programs and View in the pane polls (dce2f10, the later strip),
   // and the away boundary runs with them (51a7085): these views never start a conversation poll.
-  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ await pollReceipts\(\); pollControls\(\); observeAway\(\); return; \}/);
+  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ pollControls\(\); observeAway\(\); return; \}/);
   // The desktop: the header's 📄 View is the sixth (last) pane toggle, a button (no link, no new tab), starting hidden; OpenCode
   // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
   // history as the desktop's.

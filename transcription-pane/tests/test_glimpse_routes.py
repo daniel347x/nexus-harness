@@ -82,6 +82,64 @@ class RouteTests(unittest.TestCase):
     NEXUS_COMMIT = "a" * 40
     RETAINED_COMMIT = "b" * 40
 
+    def test_refresh_activity_guard_method_and_query_precede_client_construction(self):
+        path = "/api/glimpse/refresh-activity"
+        with patch.object(self.httpd, "glimpse_client_factory", side_effect=AssertionError("Must not construct client")):
+            self.assertEqual(self.request(path, method="POST", data={})[0], 405)
+            self.assertEqual(self.request(path + "?x=1", method="GET")[0], 400)
+            self.assertEqual(self.request(path, method="GET", headers={"Origin": "https://foreign.invalid"})[0], 403)
+            code, headers, _ = self.request(path, method="OPTIONS")
+            self.assertEqual(code, 403)
+            self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    def test_refresh_activity_route_is_stateless_and_construction_failure_is_unavailable(self):
+        import glimpse_client
+        from test_glimpse_client import REFRESH_SAMPLE
+        with patch.object(self.client, "read_refresh_activity", create=True,
+                          side_effect=lambda: (dict(REFRESH_SAMPLE), glimpse_client._refresh_clock_point())):
+            first = self.request("/api/glimpse/refresh-activity", method="GET")
+            second = self.request("/api/glimpse/refresh-activity", method="GET")
+        self.assertEqual(first[0], 200)
+        self.assertEqual(first[2]["source"], REFRESH_SAMPLE["source"])
+        self.assertEqual(second[2]["source"], REFRESH_SAMPLE["source"])
+        self.assertEqual(self.client.calls, [])
+        with patch.object(self.httpd, "glimpse_client_factory", side_effect=GlimpseError("Private settings unavailable")):
+            data = self.request("/api/glimpse/refresh-activity", method="GET")[2]
+        self.assertEqual(data["availability"], "unavailable")
+        self.assertNotIn("Private", json.dumps(data))
+
+    def test_refresh_activity_real_app_response_precedes_release_of_inert_mcp_initialize(self):
+        """Two actual App request threads, one held initialize and one direct broker GET."""
+        from test_glimpse_client import Stub
+        from glimpse_client import GlimpseClient
+        stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        stub.mode, stub.seen, stub.markdown, stub.result, stub.lost = "json", [], "# Fixture page", None, False
+        stub.hold_initialize, stub.release_initialize = threading.Event(), threading.Event()
+        peer = threading.Thread(target=stub.serve_forever, daemon=True)
+        peer.start()
+        result = []
+        try:
+            with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1",
+                                          "WORKFLOWY_BROKER_PORT": str(stub.server_port)}), \
+                    patch.object(self.httpd, "glimpse_client_factory", side_effect=lambda: GlimpseClient(
+                        url=f"http://127.0.0.1:{stub.server_port}/mcp", token="fixture-token", timeout=10)):
+                render = threading.Thread(target=lambda: result.append(self.render({"node": "abcd1234"})), daemon=True)
+                render.start()
+                self.assertTrue(stub.hold_initialize.wait(5))
+                code, _, data = self.request("/api/glimpse/refresh-activity", method="GET")
+                self.assertEqual(code, 200)
+                self.assertEqual(data["facts"]["mapJobs"], 1)
+                self.assertEqual(result, [])
+                self.assertFalse(stub.release_initialize.is_set())
+                self.assertEqual([row[0]["method"] for row in stub.seen], ["initialize", "GET"])
+                stub.release_initialize.set()
+                render.join(5)
+                self.assertEqual(result[0][0], 200)
+                self.assertEqual(result[0][2]["markdown"], "# Fixture page")
+        finally:
+            stub.release_initialize.set()
+            stub.shutdown(); stub.server_close(); peer.join(5)
+
     def setUp(self):
         # Unique snapshot fixtures outside every checkout and separate from live config.
         self.temp = tempfile.TemporaryDirectory(dir=scratch_dir('fixtures/glimpse-routes'))

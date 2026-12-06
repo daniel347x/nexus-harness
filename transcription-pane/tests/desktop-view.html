@@ -17,7 +17,7 @@
     window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};
     document.body.dataset.testPassed=String(testResults.failed===0&&checks.length>0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
   }
-    const fx=window.fx={requests:[],markWrites:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
+    const fx=window.fx={requests:[],markWrites:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[],statusReads:[],heldRenders:[]};
     fx.writerTurn=(await (await fetch('fixtures/view-writer-turns.json')).json()).desktop;
   fx.roots=viewRootsFake();
   // ?shot=turn|view-open|popup|socket|reveal|sheet stops the run there, leaving that state on screen for a Chrome screenshot
@@ -64,8 +64,8 @@
         const work=q.account==='work',now=Date.now()/1000;
         if(!['personal','work'].includes(q.account))throw new Error('account quota must be explicitly labelled');
         d={schemaVersion:1,backend:'usage',ageSeconds:42,now,refreshing:false,claude:{ok:true,account:{label:q.account},windows:[
-          {label:'weekly',percent:work?81:45,resets_at:now+(work?172800:50400)},
-          {label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}};
+          {kind:'weekly_all',label:'weekly',percent:work?81:45,resets_at:now+(work?172800:50400)},
+          {kind:'weekly_scoped',label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}};
       }
       else if(u.pathname==='/api/claude/account-switch'&&opts.method==='POST'){
         fx.accountPosts.push(body);d=env({operation:fx.accountOperation={id:body.operationId,account:body.account,phase:fx.accountPhase,canCancel:fx.accountPhase==='waiting'}});
@@ -117,12 +117,16 @@
         const u=new URL(String(url),top.location.href);
         if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
          if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
+         if(u.pathname==='/api/glimpse/refresh-activity'){fx.statusReads.push({owner:window.frameElement?.id,signal:options.signal});return json(200,{
+           schemaVersion:1,brokerInstance:'fixture broker',availability:'recent',source:{producerInstance:'fixture producer',sequence:1,observedAt:'2026-12-06T09:00:00Z'},
+           receivedAt:'2026-12-06T09:00:00.100Z',ageMsUpperBound:100,freshForMs:5000,facts:{mapJobs:1,cache:'idle',finalCachePending:false}});}
          if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
          // The page's Recent roots go through the marks layer (marks.js, the view-roots kind); saved views stay off here (an older server's 404).
          if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
           if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
          if(u.pathname==='/api/glimpse/writer'){const body=JSON.parse(options.body);(fx.writers||=[]).push(body);return json(200,{found:true,turn:fx.writerTurn,message:'Opened the writing conversation for '+body.handle+' at its newest row.'});}
-        if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';
+         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';
+           if(fx.holdRender)await new Promise(resolve=>fx.heldRenders.push(resolve));
           const markdown='# '+h+' 📋 The node called '+h+'\\n\\nBody of '+h+' links [ap:LINKA1].\\n';
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-23T09:00:00Z',request:body});}
         throw new Error('No real transport permitted: '+url);
@@ -132,7 +136,7 @@
       let out=glimpseHTML.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJS.replace("globalThis.location?.search || ''",()=>JSON.stringify(search));if(js===glimpseJS)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      return out.replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     };
     // ---- the editor page in Claude mode, then the sidebar page in its frame
     const frame=document.getElementById('pane');
@@ -140,6 +144,7 @@
       .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(r=>frame.onload=r);await sleep(80);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    if(!w.fixture.api)throw new Error('The editor fixture did not initialize: '+w.fixture.errors.join('; '));
     w.fixture.api.setBackend('claude');
     async function initSessionsFrame() {
       const inner=el('claude-sessions-frame');
@@ -316,7 +321,7 @@
       const details=a('[data-account-details]'),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
       const quotas=()=>[...a('[data-account-quotas]').querySelectorAll('.account-quota')],accountApi=w.OCAccounts.get(root);
       // The account widgets sit behind the header's Usage, collapsed by default (still mounted and reading underneath).
-      await until(()=>quotas().length===2,'initial account quota');
+      await until(()=>quotas().length===2,'initial account quota · '+w.fixture.errors.join('; '));
       check('desktop: Usage starts collapsed, the account widgets hidden but mounted and reading; Usage shows them',el('account-usage').hidden&&!root.getClientRects().length&&
         (el('usage-toggle').click(),!el('account-usage').hidden&&root.getClientRects().length>0&&el('usage-toggle').getAttribute('aria-pressed')==='true'));
       const ring=w.getComputedStyle(personal).outlineColor;
@@ -628,7 +633,20 @@
     viewToggle.click();await sleep(20);viewToggle.click();await sleep(20);
     check('the header\'s 📄 View toggle hides and shows the View pane in Claude mode, never reloading it, no sheet',viewToggle.tagName==='BUTTON'&&viewOn()&&
       viewToggle.getAttribute('aria-pressed')==='true'&&el('view-sheet').hidden&&fx.viewSrcs.length===1&&!el('glimpse-link'));
-    // ---- OpenCode mode: no conversation column, View is a sheet over the editor page, with Close
+     fx.holdRender=true;
+     const panePoint=view.returnPoint(),heldPane=view.state.held,panePending=view.openHandle('[ap:WAIT01]');await until(()=>g('refresh-status').textContent.includes('map refresh'),'pane pending observation');
+     const paneMarkCount=fx.markWrites.length;
+     view.toggleMaximized(true);
+     check('Refresh status: Maximized desktop pane shows observation while retaining the held document and composer',
+       g('refresh-status').getClientRects().length>0&&view.state.held===heldPane&&view.state.busy&&!el('transcript').disabled);
+     viewToggle.click();const afterHide=fx.statusReads.length;
+     he('desktop-view-frame').dispatchEvent(new hw.Event('load'));await sleep(20);
+     check('Refresh status: a late desktop pane load while hidden starts no observer',fx.statusReads.length===afterHide&&view.state.busy);
+     viewToggle.click();await until(()=>fx.statusReads.length>afterHide,'pane status resume');
+     fx.holdRender=false;fx.heldRenders.shift()();await panePending;view.toggleMaximized(false);
+     check('Refresh status: desktop pane render settles independently with no mark writes',g('refresh-status').hidden&&fx.markWrites.length===paneMarkCount);
+     await view.restorePoint(panePoint);
+     // ---- OpenCode mode: no conversation column, View is a sheet over the editor page, with Close
     w.fixture.api.setBackend('opencode');await sleep(40);
     viewToggle.click();
     const sheetFrame=()=>el('desktop-view-frame');
@@ -642,10 +660,18 @@
     await until(()=>sview.history().root()?.handle==='[ap:OCMODE]'&&!sview.state.busy,'the sheet root');
     check('a handle clicked in OpenCode mode reroots the sheet\'s View ("tapped in the editor"), the frame told, not reloaded',
       !el('view-sheet').hidden&&sview.history().root().where==='the editor'&&fx.viewSrcs.length===2);
-    shot('sheet');
-    el('view-sheet-close').click();
-    check('Close takes the sheet away and gives dictation its focus back',el('view-sheet').hidden&&d.activeElement===el('transcript'));
-    viewToggle.click();await sleep(10);
+     shot('sheet');
+     fx.holdRender=true;const sheetPoint=sview.returnPoint(),sheetHeld=sview.state.held,sheetPending=sview.openHandle('[ap:WAIT02]');
+     const sg=id=>sw.document.getElementById('g-'+id);
+     await until(()=>sg('refresh-status').textContent.includes('map refresh'),'sheet pending observation');
+     check('Refresh status: OpenCode sheet has the same shared presenter and held content',sview.state.busy&&sview.state.held===sheetHeld&&sg('refresh-status').getClientRects().length>0);
+     el('view-sheet-close').click();
+     const sheetHiddenReads=fx.statusReads.length;sheetFrame().dispatchEvent(new w.Event('load'));await sleep(20);
+     check('Refresh status: late sheet load after Close cannot resume status or cancel rendering',fx.statusReads.length===sheetHiddenReads&&sview.state.busy);
+     check('Close takes the sheet away and gives dictation its focus back',el('view-sheet').hidden&&d.activeElement===el('transcript'));
+     viewToggle.click();await sleep(10);
+     fx.holdRender=false;fx.heldRenders.shift()();await sheetPending;
+     await sview.restorePoint(sheetPoint);
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
     check('Escape closes the sheet too',el('view-sheet').hidden);
     // ---- back in Claude mode: the View pane, on screen again, takes up the history the sheet changed

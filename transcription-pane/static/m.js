@@ -1241,9 +1241,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@phoneOpenInView,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=A handle tapped anywhere on /m (handle-links.js; the Programs frame calls it through its parent with where the tap came from) opens in the View tab as Node, a fresh root of View's history: origin {from:'programs', active, position} for a session row's socket, else {from:'outside', where:'Chat'}. A View frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…, a loaded one gets opcGlimpseView.openHandle, one still loading gets it on load. Chat, the draft and the Manager stay as they are.,
+  //   comment=Phone handle ingress opens the View tab through the same glimpse.html controller as desktop: load a lazy frame with handle and origin or call its mounted openHandle. Programs and conversation provenance travel with that root. The phone host starts no render RPC of its own and keeps Chat draft and Manager selection intact.,
   // ]
   function phoneOpenInView(handle,origin={from:'outside',where:'Chat'}) {
     const frame=$('glimpse-frame'), view=()=>{ try { return frame.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
@@ -5037,9 +5037,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Programs stays mounted: tell its shared fold owner when it leaves/returns, never refold it here.
   // @beacon[
   //   id=opc-pane@showPhoneView,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=The phone's six view buttons share this switch: preserves the Manager/draft, closes transient controls and lowers the keyboard on a different view. Programs and View stay lazy and mounted; Running mounts the shared desktop list and pauses its reads on exit, taking the area below the view bar while its composer/extras are hidden only by CSS. Returning to any original view restores the same composer and behavior. The existing Programs visibility owner still receives its own shown state.,
+  //   comment=The phone view switch preserves Manager draft and existing keyboard controls; lazy View loads and every hide or show notify the shared shown seam using current state even on late load. Programs and Running keep their owners and no phone-specific refresh observer or renderer is added.,
   // ]
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
@@ -5060,16 +5060,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } else if (view === 'running') {
       mountPhoneRunning();
     } else if (view === 'glimpse') {
-      // The View page loads once, on the first tap, and stays mounted (its document, scroll and choices kept); it reads
-      // nothing until Dan chooses, and nothing at all while hidden. Shown again, a maximized View takes the screen again.
-      const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
-      else { try { frame.contentWindow?.opcGlimpseView?.shown?.(); } catch (_) { /* not loaded yet: it asks by itself */ } }
+      // The View page loads once and stays mounted with its document scroll and choices. Its shared controller owns
+      // startup catalog/history reads and renders; shown again, a maximized View takes the screen again.
+      const frame=$('glimpse-frame');
+      if (!frame._opcRefreshVisibility) {
+        frame._opcRefreshVisibility=true;
+        frame.addEventListener('load',()=>{try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}});
+      }
+      if (!frame.getAttribute('src')) frame.src='/glimpse.html';
     } else if (view === 'starred') {
       starredList();
     } else if (view === 'context') {
       state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
+    try { $('glimpse-frame').contentWindow?.opcGlimpseView?.shown?.(view==='glimpse'); } catch (_) { /* lazy frame or report */ }
     try { $('programs-frame').contentWindow?.opcSidebar?.shown?.(view==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
     phoneRunningPane?.tick(true);
     stripLog?.record('view-shown:'+view);

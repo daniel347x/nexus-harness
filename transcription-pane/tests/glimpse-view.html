@@ -24,7 +24,7 @@
   const fx=window.glimpseFixture={requests:[],renders:[],rowCalls:[],cacheRefreshes:0,catalogReads:0,clipboard:[],errors:[],storage:[],glare:false,
     catalog:{status:200,body:{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views · program Dock #prog-dock'}],
       groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group'}],errors:[],readAt:'2026-10-22T07:00:00Z'}},
-    markdown:()=>md,renderReply:null,cacheReply:null,assetReply:null};
+    markdown:()=>md,renderReply:null,cacheReply:null,assetReply:null,statusReads:[],statusReply:null};
   window.opcGlare=Object.freeze({on:()=>fx.glare});  // the page around the frame (/m's role)
   const mock=`
     const fx=parent.glimpseFixture;
@@ -42,7 +42,8 @@
     const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
     window.fetch=async(url,options={})=>{
       const u=new URL(String(url),parent.location.href);fx.requests.push([u.pathname,options.method||'GET']);
-      if(u.pathname.startsWith('/nexus-md/'))return fx.assetReply?.(u.pathname)||realFetch(url,options);
+      if(u.pathname.startsWith('/nexus-md/')||u.pathname.startsWith('/src/nexus/'))return fx.assetReply?.(u.pathname)||realFetch(url,options);
+      if(u.pathname==='/api/glimpse/refresh-activity'){fx.statusReads.push(options.signal);return json(200,fx.statusReply||{schemaVersion:1,brokerInstance:null,availability:'unavailable',source:null,receivedAt:null,ageMsUpperBound:null,freshForMs:5000,facts:null,reason:'read_failed'});}
       if(u.pathname==='/api/glimpse/catalog'){fx.catalogReads++;return json(fx.catalog.status,fx.catalog.body);}
       if(u.pathname==='/api/glimpse/render'){
         const body=JSON.parse(options.body);fx.renders.push(body);
@@ -64,10 +65,10 @@
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     // The page's own pane files from transcription-pane/static (the fixture serves the repository, not the pane's routes).
     const page=(rewrite=t=>t)=>rewrite(html).replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|boom|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/(?!nexus-md\/|src\/nexus\/)([^"]+)"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.getElementById('page');
     const load=async(rewrite)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(rewrite);await loaded;w=frame.contentWindow;d=w.document;
-      api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&api.state.catalog,'catalog');};
+       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&api.state.catalog,'catalog');api.shown(true);};
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     const last=()=>fx.renders.at(-1),settled=()=>until(()=>!api.state.busy,'render');
     // A tap on catalog entry i's row on its picker's sheet (⋯ → Docks / Slice groups; view-pickers.js: one button per entry,
@@ -252,7 +253,7 @@
     check('at 390 px: 🕘 has no room on the header row (⋯ leads with Recent roots)',cs('#g-roots-open','display')==='none'&&g('menu').querySelector('[role^="menuitem"]')===g('menu-roots'));
     frameEl.style.width='1280px';frameEl.style.height='900px';await sleep(30);
     const tops=[...g('hist-nav').children].filter(n=>n.getClientRects().length).map(n=>n.getBoundingClientRect().top);
-    check('wide: the same, the header row one line with 🕘 beside ⋯ ['+tops.map(Math.round).join(',')+']',noSideways()&&tops.length===6&&Math.max(...tops)-Math.min(...tops)<2&&
+    check('wide: the same, the header row one line with Saved and 🕘 beside ⋯ ['+tops.map(Math.round).join(',')+']',noSideways()&&tops.length===7&&Math.max(...tops)-Math.min(...tops)<2&&
       cs('#g-roots-open','display')!=='none'&&g('roots-open').getBoundingClientRect().right<=g('menu-open').getBoundingClientRect().left+1);
     frameEl.style.width='390px';frameEl.style.height='844px';await sleep(30);
     // --- glare: the page follows the page around it, before and after it loads, with no storage of its own
@@ -450,14 +451,48 @@
     await load();
     check('a failed catalog read is a line, not a blocker',g('catalog-errors').textContent==='Docks and slice groups unavailable (a pasted handle still works) · daemon unreachable');
     // --- a missing renderer file: named, with the pane's own diagnostic; no substitute renderer
-    fx.assetReply=p=>p.includes('MISSING')?new Response(JSON.stringify({schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render-MISSING.js in checkout /x; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane'}),{status:404}):null;
-    await load(t=>t.replace('/nexus-md/glimpse-md-render.js','/nexus-md/glimpse-md-render-MISSING.js'));
+    const missingPath='/src/nexus/'+'f'.repeat(40)+'/glimpse-md-render-MISSING.js';
+    fx.assetReply=p=>p.includes('MISSING')?new Response(JSON.stringify({schemaVersion:1,status:'request',error:'Missing NEXUS asset glimpse-md-render-MISSING.js in commit '+'f'.repeat(40)}),{status:404}):null;
+    await load(t=>t.replace('/nexus-md/glimpse-md-render.js',missingPath));
     await until(()=>g('assets').textContent.includes('Missing NEXUS asset'),'asset diagnostic');
-    check('a missing renderer file is named on a plain line with the setting and the pane\'s diagnostic; GlimpseMd absent, no fallback',!g('assets').hidden&&
-      g('assets').textContent.includes('/nexus-md/glimpse-md-render-MISSING.js')&&g('assets').textContent.includes('pane-glimpse.json')&&!w.GlimpseMd);
+    check('a missing renderer file names its published asset and diagnostic; GlimpseMd absent, no checkout fallback',!g('assets').hidden&&
+      g('assets').textContent.includes(missingPath)&&g('assets').textContent.includes('published NEXUS origin/main')&&!w.GlimpseMd);
     g('empty-paste').click();g('handle').value='3f3754e2';g('handle-render').click();await settled();
     check('a render still holds the Markdown (Copy MD works) but nothing paints it',api.state.held?.markdown===md&&g('doc').textContent.startsWith('Cannot paint: the shared renderer did not load'));
     check('no page error anywhere ['+fx.errors.filter(e=>!/no-such-image|MISSING/.test(e)).join('; ')+']',!fx.errors.filter(e=>!/no-such-image|MISSING|resource error/.test(e)).length);
+    // The actual shared presenter, not a second renderer: cold then held pages
+    // at both phone widths and desktop, normal and Maximized.
+    fx.assetReply=null;fx.catalog={status:200,body:{schemaVersion:1,docks:[],groups:[],errors:[]}};
+    fx.markdown=()=>'# Refresh fixture\n\nExact held document.';
+    for(const width of [375,390,1280]){
+      frameEl.style.width=width+'px';frameEl.style.height='844px';await load();
+      fx.statusReply={schemaVersion:1,brokerInstance:'fixture broker',availability:'recent',
+        source:{producerInstance:'fixture producer',sequence:1,observedAt:'2026-12-06T09:00:00Z'},
+        receivedAt:'2026-12-06T09:00:00.100Z',ageMsUpperBound:100,freshForMs:5000,
+        facts:{mapJobs:1,cache:'idle',finalCachePending:false}};
+      let release;fx.renderReply=()=>new Promise(r=>release=r);
+      const cold=api.openHandle('[ap:WAIT01]');await until(()=>release&&g('refresh-status').textContent.includes('map refresh'),'cold pending status');
+      check('Refresh status: cold first open at '+width+' px has visible non-blocking status without a held document',
+        !api.state.held&&api.state.busy&&g('refresh-status').getClientRects().length&&g('scroll').getBoundingClientRect().height>64&&
+        d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+      release(null);await cold;const held=api.state.held,painted=g('doc').innerHTML;
+      for(const maximized of [false,true]){
+        api.toggleMaximized(maximized);release=null;const pending=api.openHandle('[ap:WAIT02]');
+        await until(()=>release&&g('refresh-status').textContent.includes('map refresh'),'held status');
+        const r=g('refresh-status').getBoundingClientRect();
+        check('Refresh status: '+(maximized?'Maximized':'normal')+' held document at '+width+' px remains readable with status contained',
+          r.height>0&&r.left>=0&&r.right<=width+1&&api.state.held===held&&g('doc').innerHTML===painted&&
+          g('scroll').getBoundingClientRect().height>64&&!g('menu-open').disabled);
+        api.shown(false);const reads=fx.statusReads.length;await sleep(20);
+        api.shown(true);await until(()=>fx.statusReads.length>reads,'post-show observation');
+        check('Refresh status: hide and show at '+width+' px keeps the same pending render and held bytes',
+          api.state.busy&&api.state.held===held&&g('doc').innerHTML===painted);
+        release({status:502,body:{error:'Fixture render failed'}});await pending;
+        check('Refresh status: failure at '+width+' px clears only status and retains content',
+          g('refresh-status').hidden&&api.state.held===held&&g('doc').innerHTML===painted);
+      }
+    }
+    fx.renderReply=null;api.shown(false);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
