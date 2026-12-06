@@ -678,9 +678,9 @@ class AccountUsage(ReadingCache):
                 'monthly': {'source': cls.MONTHLY_SOURCE, 'status': 'stale' if retained else 'unknown',
                             'stale': retained, **clock(month), **clock(month, 'reset_credits_'),
                             'windows': fable if retained else [], 'extra_usage': money if retained else None,
-                             'reset_credits': credits, 'reset_credits_stale': month.get('reset_credits_stale') is True,
-                             'reset_credits_rate_limited': month.get('reset_credits_rate_limited') is True,
-                             'reset_credits_retry_at': number(month.get('reset_credits_retry_at'))},
+                            'reset_credits': credits, 'reset_credits_stale': month.get('reset_credits_stale') is True,
+                            'reset_credits_rate_limited': month.get('reset_credits_rate_limited') is True,
+                            'reset_credits_retry_at': number(month.get('reset_credits_retry_at'))},
                 'extra_usage': None, 'reset_credits': None}
 
     @classmethod

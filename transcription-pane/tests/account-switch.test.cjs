@@ -1089,6 +1089,8 @@ test('every viewed Claude account shows its own monthly banked count, next expir
   }});
   await tick();
   const control = page.api.get(page.ui.root);
+  const preloaded = page.requests.filter(r => r.url.startsWith('/api/usage')).length;
+  assert.equal(preloaded, 3, 'the existing preload reads every enrolled label');
   const stamp = seconds => new Date(seconds * 1000).toLocaleString([],
     {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'});
   const expiry = new Date((meterNow + 7200) * 1000).toLocaleString([],
@@ -1104,7 +1106,8 @@ test('every viewed Claude account shows its own monthly banked count, next expir
   const reads = page.requests.length;
   control.paintQuota();
   assert.equal(page.requests.length, reads, 'painting banked detail never polls');
-  assert.equal(page.requests.filter(r => r.url.startsWith('/api/usage')).length, 3, 'reuse the existing per-label preload');
+  assert.equal(page.requests.filter(r => r.url.startsWith('/api/usage')).length, preloaded + 3,
+    'only the existing preload and three account taps read quota');
   assert.ok(page.requests.every(r => r.method === 'GET' && !/refresh=1|renew=1/.test(r.url)));
   for (const file of ['index.html', 'm.html']) {
     const html = fs.readFileSync(path.join(__dirname, '../static', file), 'utf8');

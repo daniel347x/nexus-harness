@@ -82,7 +82,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-    //   comment=One ordered status reader feeds account controls and each viewed Claude login's banked resets plus the read-only Neon block from existing usage responses. Keep the existing pending-read cadence without another poll owner or account action.,
+  //   comment=One ordered status reader feeds account controls and each viewed Claude login's banked resets plus the read-only Neon block from existing usage responses. Keep the existing pending-read cadence without another poll owner or account action.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
