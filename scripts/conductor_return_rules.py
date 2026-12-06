@@ -140,7 +140,7 @@ def _last_line_outside_fences(text):
 
 # @beacon[
 #   id=conductor-return-rules@parse_then,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
 #   comment=Normalize the v1 then grammar with its job wait and rule references and the five action kinds; malformed syntax references or duplicate labels are refused before any effect.,
 # ]
@@ -367,7 +367,7 @@ def _unavailable(source, reason):
 
 # @beacon[
 #   id=conductor-return-rules@extract_outcome,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
 #   comment=Read only the fixed evidence a rule asks for from the awaited episode; absence fences PARTIAL stale messages and ambiguous records report unavailable never a successful empty value.,
 # ]
@@ -477,7 +477,7 @@ def _matches(when, outcome):
 
 # @beacon[
 #   id=conductor-return-rules@match_rule,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
 #   comment=Return the first authored match with its ledger of every other matching id; no match or an unavailable source matches nothing and names lane 2 with its reason.,
 # ]

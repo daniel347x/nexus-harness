@@ -62,7 +62,7 @@ def _core(handle) -> str | None:
 #   id=engine-sb@add,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Queues one line for a program's Conductor: no key, today's plain insert; with key, the first write wins — a keyed repeat (also when a concurrent insert wins the unique non-null index on sb_digest.source_key) returns the existing row's id and never overwrites its text, held, at or taken state (contract YTGG90 §5.2: every U2 line still enters here; no caller passes a key yet).,
+#   comment=Queues one line for a program's Conductor: no key, today's plain insert; with key, the first write wins — a keyed repeat (also when a concurrent insert wins the unique non-null index on sb_digest.source_key) returns the existing row's id and never overwrites its text, held, at or taken state (contract YTGG90 §5.2). Every return-loop line passes its deterministic source key (return_lanes._line_key, u2:…) and each fork-lane delta its fork:ID:delta key; the engine's own lines stay unkeyed.,
 # ]
 def add(store: Store, program: str, text: str, *, held: bool = False, now: float | None = None,
         key: str | None = None) -> int:
