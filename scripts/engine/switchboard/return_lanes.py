@@ -597,7 +597,7 @@ def _warm(sb, program, *, now=None) -> None:
 #   id=engine-sb@ReturnLanes,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.7, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction; each target (a job, a then.waits entry, or the worker a rule:ID start or PAGE produced, armed once that start is established on its native session) commits only the starts authored on its own return, $event_session bound to its session; each page rule's target page is planned at arming (its operation id, input digest and jobs stored); an authored after:{at} rule is stored once per rule as a waiting schedule item on its own arm's watch (a page that starts no worker arms a clock holder for it; a start's commitment armed with no after-session, never in the arm record's commitments map; suspended or held at its firing, confirm or resume fires it once under the same key). A return_start commitment fires only from its matched rule (route_action) or, re-armed, after that match (rearmed) — never on a raw turn end. event() keeps a mirrored watch to its would-have record and records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Every U2 queue line enters digest.add with its deterministic source key (_line_key), its id kept on the receipt. note, prepare_message and take_message are the message surface's verbs. Native and Workflowy I/O stay outside custody transactions.,
+#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.7, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction; each target (a job, a then.waits entry, or the worker a rule:ID start or PAGE produced, armed once that start is established on its native session) commits only the starts authored on its own return, $event_session bound to its session; each page rule's target page is planned at arming (its operation id, input digest and jobs stored); an authored after:{at} rule is stored once per rule as a waiting schedule item on its own arm's watch (a page that starts no worker arms a clock holder for it; a start's commitment armed with no after-session, never in the arm record's commitments map; suspended or held at its firing, confirm or resume fires it once under the same key). A start (matched or scheduled) or a scheduled PAGE suspended at its firing by a Manager's or Dan's word wakes its Conductor once through the qualified delivery (_tell, keyed by its commitment or item, state and cause), as the engine's own suspension does; while off its line is queued. A return_start commitment fires only from its matched rule (route_action) or, re-armed, after that match (rearmed) — never on a raw turn end. event() keeps a mirrored watch to its would-have record and records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Every U2 queue line enters digest.add with its deterministic source key (_line_key), its id kept on the receipt. note, prepare_message and take_message are the message surface's verbs. Native and Workflowy I/O stay outside custody transactions.,
 # ]
 class ReturnLanes:
     """The return lanes on one board. ``world`` (tests) is the board's own: ``alive`` replaces a claimant-liveness
@@ -927,8 +927,10 @@ class ReturnLanes:
     # -- the armed-start firing (the pass; the start itself runs in the child)
 
     def fire_start(self, c: dict, ended: dict, cause: dict, now: float, world: dict) -> list[str]:
-        """A U2 commitment on its after-session's turn end (contract §6.11): its own checks, then its start dispatched
-        to its detached ``run_return_start`` child — the pass never starts a seat."""
+        """A U2 commitment at its firing (its matched rule, its scheduled instant, or re-armed after either; contract
+        §§6.8, 6.11): its own checks, then its start dispatched to its detached ``run_return_start`` child — the pass
+        never starts a seat. A Manager's or Dan's word since arming suspends it and wakes its Conductor once, as the
+        engine's own suspension does (§7); switched off, it is suspended with its line queued."""
         rule = self.sb.rules.rules.get(c["rule"])
         failed, check = checks.run(rule.require, checks.Ctx(self.store, self.meta, now, ended, c, c["program"],
                                                             world))
@@ -955,10 +957,10 @@ class ReturnLanes:
             return_actions.intend_once(self.store, row)
             self._spawn(row, now=now)
             return [f"{c['label']}: its start dispatched to its own child"]
-        if failed == "no_manager_steer_since":
+        if failed == "no_manager_steer_since":    # the engine's own suspension wakes its Conductor (§7): so does U2's
             return self._not_started(c, "suspended", f"{failed}: {check.found}", self.sb.rules.text(
                 "suspended", commitment=c["label"], n=c["id"], why=f"a Manager's word reached the program "
-                                                                  f"({check.found})"), cause, now)
+                                                                  f"({check.found})"), cause, now, wake=True)
         return self._not_started(c, "held" if failed == "report_says_clear" else "failed", f"{failed}: {check.found}",
                                  self.sb.rules.text(rule.fail_text, author=c.get("author_socket") or c.get("after"),
                                                     target=target, check=failed, found=check.found), cause, now)
@@ -1137,27 +1139,45 @@ class ReturnLanes:
                 said.append(f"{key}: its chained start could not be armed ({why}; digest {did})")
         return said
 
-    def _not_started(self, c: dict, state: str, reason: str, text: str, cause: dict, now: float) -> list[str]:
+    def _not_started(self, c: dict, state: str, reason: str, text: str, cause: dict, now: float, *,
+                     wake: bool = False) -> list[str]:
         """A U2 commitment that did not start: its new state and its line, keyed by the commitment, that state and
-        its cause (contract §6.8). A definite failure tells its Conductor once, through the qualified delivery (the
-        engine's current address, resolved at the send — never a bare _resolve wake), its held line for nobody the
-        same keyed line; held and suspended stay live, their line queued for the Conductor's next message, as is a
-        failure's while the Switchboard is off for the program."""
+        its cause (contract §§6.8, 7). A definite failure, and a suspension by a Manager's or Dan's word since arming
+        (``wake``, as the engine's own suspension wakes), tell its Conductor once through ``_tell`` — the qualified
+        delivery, its held line for nobody the same keyed line; while the Switchboard is off for the program that same
+        line is queued for the Conductor's next message instead. Held, and a suspension because the Switchboard is off,
+        stay live with their line queued."""
         commitments.change(self.store, c["id"], state, reason=reason, now=now)
         if state in commitments.ENDED:
             self.sb._release(c, now)
         key = _line_key("commitment", c["id"], state, (cause or {}).get("id"))
-        if state == "failed" and self.sb.live(c["program"]):    # off: its line waits for the next message instead
-            got = deliver(self.sb, c["program"], text, event=(cause or {}).get("id"),
-                          rule=f"return:{c['label']}", now=now, fresh=False,   # the pass's own notice: the indexed
-                          line_key=key)                                        # view, never a fresh read in it
+        if state == "failed" or wake:
+            got = self._tell(c["program"], text, event=(cause or {}).get("id"), rule=f"return:{c['label']}",
+                             key=key, now=now)
             if "delivered" in got:
                 return [f"{c['label']}: {state} ({reason}); its Conductor {got.get('delivered')} told"]
-            did = got.get("digest_id") or digest.add(self.store, c["program"], text, held=True, now=now,
-                                                      key=key)   # never a lost notice: the successor's first message
-            return [f"{c['label']}: {state} ({reason}); its notice held ({got.get('held')}; digest {did})"]
+            if "queued" in got:
+                return [f"{c['label']}: {state} ({reason}; digest {got['queued']})"]
+            return [f"{c['label']}: {state} ({reason}); its notice held ({got.get('held')}; digest "
+                    f"{got.get('digest_id')})"]
         did = digest.add(self.store, c["program"], text, now=now, key=key)
         return [f"{c['label']}: {state} ({reason}; digest {did})"]
+
+    def _tell(self, program: str, text: str, *, event, rule: str, key: str, now: float) -> dict:
+        """One U2 line its Conductor must act on now — a start that did not start (``_not_started``), a scheduled
+        PAGE suspended at its instant (``clock``) — through lane 2's qualified delivery while the Switchboard is live
+        for the program (``deliver``: the engine's current address on the pass's indexed view, never a fresh read in
+        it nor a bare _resolve wake; once per ``event`` and ``rule``); undelivered, the same line held under ``key`` for
+        the next message or the successor. Off, that keyed line is queued for the Conductor's next message and nobody
+        is woken. → the delivery's receipt (``delivered``), ``held``/``refused`` with ``digest_id``, or ``queued``."""
+        if not self.sb.live(program):            # off: its line waits for the next message instead
+            return {"queued": digest.add(self.store, program, text, now=now, key=key)}
+        got = deliver(self.sb, program, text, event=event, rule=rule, now=now, fresh=False, line_key=key)
+        if "delivered" in got:
+            return got
+        did = got.get("digest_id") or digest.add(self.store, program, text, held=True, now=now,
+                                                  key=key)   # never a lost notice: the successor's first message
+        return {**got, "digest_id": did}
 
     # -- the message surface (contract §§5.1, 6.7; called from oc.sh switchboard note · return-message ·
     #    return-message-receipt in the caller's own process, never from the keeper's pass)
@@ -1451,10 +1471,11 @@ class ReturnLanes:
         fires through its stored commitment's own checks (an admission, cap or P9 failure reaches lane 2 with the
         failed check and receipt); an item that cannot run sends one lane-2 notice from the pass, exactly once —
         never a silent failed close and never the old queued line alone. A Manager's word since arming suspends the
-        item here, at its firing, never by hiding it (W5): a start through its commitment's own checks (suspended, its
-        line queued for the Conductor; ``confirm`` fires it once under the same key), a PAGE by the same
-        suspending-steer reading (suspended, its line queued, naming the page to step). The item's state says what
-        became of it: fired, suspended, held or failed. No due item means no action child."""
+        item here, at its firing, never by hiding it (W5), and wakes its Conductor once, as the engine's own
+        suspension does (contract §7; ``_tell``, its line queued instead while off): a start through its commitment's
+        own checks (suspended, the engine's ``confirm N`` / ``cancel N`` line; ``confirm`` fires it once under the same
+        key), a PAGE by the same suspending-steer reading (suspended, its line naming the page to step). The item's
+        state says what became of it: fired, suspended, held or failed. No due item means no action child."""
         said = []
         for item in due_items(self.store, program, now):
             action = item.get("action") or {}
@@ -1483,14 +1504,17 @@ class ReturnLanes:
                 steer = checks.no_manager_steer_since(checks.Ctx(
                     self.store, self.meta, now, None, {"program": item.get("program"), "state": "waiting",
                                                        "made_at": float(item.get("armed_at") or 0)}, program, world))
-                if not steer.ok:                  # a Manager's word since arming: suspended visibly, never hidden
-                    if self._mark_scheduled(item, "suspended", now=now, why=steer.found):
-                        did = digest.add(self.store, program, (
+                if not steer.ok:                  # a Manager's word since arming: suspended visibly, never hidden,
+                    if self._mark_scheduled(item, "suspended", now=now, why=steer.found):   # its Conductor woken once
+                        got = self._tell(program, (
                             f"{program}'s scheduled PAGE {action.get('page')} (rule {rule_id}, due {at_text}) is "
                             f"suspended: a Manager's word reached the program ({steer.found}). Nothing was started; "
-                            f"to run it, step the page (oc.sh step \"{action.get('page')}\")."), now=now,
-                            key=_line_key("clock", _core(program), key, "suspended"))
-                        said.append(f"{program}: scheduled item {key} suspended (digest {did})")
+                            f"to run it, step the page (oc.sh step \"{action.get('page')}\")."),
+                            event=fired, rule=f"return:clock:{key}:suspended",
+                            key=_line_key("clock", _core(program), key, "suspended"), now=now)
+                        said.append(f"{program}: scheduled item {key} suspended ("
+                                    + (f"its Conductor {got['delivered']} told" if "delivered" in got else
+                                       f"digest {got.get('queued') or got.get('digest_id')}") + ")")
                     continue
                 row = actions.intend(self.store, "run_page", event=None, rule=f"clock:{key}", program=program,
                                      target=str(item.get("target") or ""), now=now)
@@ -2261,7 +2285,7 @@ def _gate_records(note: str) -> list[dict]:
 #   id=engine-sb@return_route_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run, for the returning target only, the rules whose after names it (first authored match wins; an attention or failed end matches none) or the current-policy boundary with the no-match reason, storing each episode's projection value with its transition and publishing through the one repair entry. A matched start is the only way a return_start commitment fires. While the Switchboard is off nothing is started or woken: the line waits for the Conductor's next message. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
+#   comment=The detached return router (contract YTGG90 §§6.1, 6.10, 6.12): persist the claimed witness and original clock before U1's unchanged identity lookup — keeping the evidence owner's clock beside the id, or a named coverage gap when there is none — compare a newly armed candidate without erasing the prior owner, then run, for the returning target only, the rules whose after names it (first authored match wins; an attention or failed end matches none) or the current-policy boundary with the no-match reason, storing each episode's projection value with its transition and publishing through the one repair entry. A matched start is the only way a return_start commitment fires; its return is recorded as handled by script only when its start was dispatched (suspended or failed, the Conductor's). While the Switchboard is off nothing is started or woken: the line waits for the Conductor's next message. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
 # ]
 def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     """Persist the claimed witness and original clock before U1's identity lookup, then match or route.
@@ -2392,7 +2416,8 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
     """The matched rule's exact action (contract §6.2): none records and queues; rearm retains the open row; wake is
     lane 2; page and start fire their own child under the armed identity. While the Switchboard is off for the
     program, a page or wake runs nothing and its line waits for the Conductor's next message, and a start's commitment
-    is suspended by its own checks (confirm or cancel), never started; a matched start settles its source watch."""
+    is suspended by its own checks (confirm or cancel), never started; live, a start its checks suspend for a
+    Manager's or Dan's word wakes the Conductor once (``fire_start``). A matched start settles its source watch."""
     now = time.time() if now is None else now
     rule_id = got["rule"]["id"]
     action = got["rule"]["action"]
@@ -2463,8 +2488,13 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
         sb_returns = sb.returns if getattr(sb, "returns", None) is not None else ReturnLanes(sb)
         said = sb_returns.fire_start(c, {"id": row.get("event"), "kind": "route_return", "session": None},
                                      {"id": row.get("event")}, now, sb.world)
+        # handled by script only when its start was dispatched: a start its checks suspended (confirm or cancel) or
+        # failed is the Conductor's to handle, and is recorded so (contract §6.12)
+        decided = (commitments.get(store, c["id"]) or {}).get("state")
         _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
-                                       **_observe_patch(w, episode, "script", now=now)})
+                                       **_observe_patch(w, episode, "Conductor" if decided in ("suspended", "held",
+                                                                                               "failed") else "script",
+                                                        now=now)})
         _finish_delivery(store, w, episode, now=now, state="fired", handled_at=now)   # its source watch settled
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: its armed start dispatched ({'; '.join(said)})"
