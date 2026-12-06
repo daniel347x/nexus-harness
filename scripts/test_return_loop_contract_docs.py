@@ -4,9 +4,9 @@ The docs are the operator reference; the Toolkit owns judgment. This test reads 
 §10.2, parses their examples with the real owners (the `then` grammar, U1's next-descriptor and start compilers, the
 switchboard and steer parsers) and checks that no destination introduces a mandatory Conductor acceptance per
 delegated check, a whole-page support read, a fork, a second loop or sender, a cap, or an override of `off`.
-The Toolkit half of the §9.1 row is the captured inventory of the Toolkit pages applied so far, checked with U1's
-`_witness`: evidence of each edit and its readback, not a second rule owner, and no claim that a live page still has
-its captured bytes.
+The Toolkit half of the §9.1 row is the captured inventory of the Toolkit pages applied, with their extant
+Rationales, checked with U1's `_witness`: evidence of each edit and its readback, not a second rule owner, and no
+claim that a live page still has its captured bytes.
 """
 import json
 import re
@@ -178,16 +178,39 @@ def test_runtime_forms_and_prohibitions_inventory(capsys):
         for pattern in FORBIDDEN:
             assert not re.search(pattern, text), (name, pattern)
 
-    # The Toolkit half: each applied page's captured edits and readback, witnessed as U1's are. Every applied
-    # passage names the adopted path in its own words; every other item of the draft is listed as held.
+    # The Toolkit half: each applied page's captured edits and readback, witnessed as U1's are, and each destination's
+    # extant Rationale edited, read unchanged with its reason, or absent. A passage on the adopted path names it in its
+    # own words, one on the delegated path names the delegation; none makes a contrary claim. Every draft item is
+    # applied (13, 15 and 16 in two parts) or listed as held, and §10.2's six Toolkit destinations are all covered.
     inventory = json.loads(INVENTORY.read_text(encoding="utf-8"))
     assert inventory["schema_version"] == 1 and inventory["contract"] == "[ap:YTGG90]"
-    items = []
+    items, added = [], {}
     for row in inventory["pages"]:
-        for page in (row, row["rationale"]):
+        rationale = row["rationale"]
+        pages = [row] + ([rationale] if rationale["disposition"] == "Edited and read back." else [])
+        if rationale["disposition"] == "Read, unchanged.":
+            assert rationale["why"] and re.fullmatch(r"[0-9a-f]{64}", rationale["read"]["sha256"])
+        elif rationale["disposition"] != "Edited and read back.":
+            assert rationale == {"disposition": "No Rationale child exists; none created."}, row["handle"]
+        for page in pages:
             _witness(page)
             items += page["draft_items"]
             for edit in page["edits"]:
-                assert "adopted" in edit["after"], (page["handle"], edit["after_lines"])
+                path = edit.get("path", page["path"])
+                if path == "adopted":
+                    assert "adopted" in edit["after"], (page["handle"], edit["after_lines"])
+                if path == "delegated":
+                    assert "delegation" in edit["after"], (page["handle"], edit["after_lines"])
+                for pattern in FORBIDDEN:
+                    assert not re.search(pattern, edit["after"]), (page["handle"], edit["after_lines"], pattern)
+                for item in edit.get("draft_items", page["draft_items"]):
+                    added[item] = added.get(item, "") + edit["after"]
     held = [row["draft_item"] for row in inventory["held"]]
-    assert sorted(items + held, key=int) == [str(n) for n in range(1, 23)]
+    assert sorted(set(items + held), key=int) == [str(n) for n in range(1, 23)] and not set(items) & set(held)
+    assert all(items.count(item) == 1 for item in set(items) - {"13", "15", "16"})
+    assert {"[ap:24ZVP5]", "[ap:45ZM0P]", "[ap:IULRU4]", "[ap:IFLO88]", "[ap:X87LXF]", "[ap:RIXJ62]"} <= {
+        row["handle"] for row in inventory["pages"]}
+    # The focused check's corrections are the ones applied: W7's earlier cheap repair and the digest's adoption gate.
+    assert "already applied" in added["6"] and "needs no `--reopen` of yours" in added["7"]
+    assert "In an adopted program a question carries the queued lines" in added["17"]
+    assert "goes exactly as before" in added["17"] and "`digest_adopted`" in added["18"]
