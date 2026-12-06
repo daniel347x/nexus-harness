@@ -12,12 +12,12 @@ no alarms, no actions, never a session list through the Claude host.
   day gzips every closed day (`.jsonl.gz`) and deletes days older than 120. About 2.4 KB a record (3.4 MB a day
   raw, about 0.4 MB gzipped). `state.json` beside it holds the previous sample's counters (the delta basis).
   Backed up by WSL backup group A (`.local/state/opencode-companion`: every 15 minutes, daily, and the Library set).
-- **Cost:** one sample is about 0.1–0.16 s of WSL CPU in the sampler (Python, a /proc scan of every process, the
-  probes; the top of the range on a freshly published snapshot, whose bytecode it compiles once) plus the launcher and
-  systemd's own start, about 0.2–0.25 s in all by systemd's count, and about 0.08 s of Windows CPU for `tasklist`:
-  under 0.5% of one core. It imports no project module but `oc_client`, so a busy `origin/main` does not make it
-  dearer. Wall time is about 1.3 s, most of it the Workflowy read. Each source has its own timeout (3 s local, 10 s
-  Workflowy, 5 s `tasklist`); after 12 s the sampler writes what it has and ends.
+- **Cost (measured):** about 0.17 s of WSL CPU a sample, launcher included (`sampler.cpu_ms`), 0.19 s by systemd's
+  count with its own start, plus about 0.08 s of Windows CPU for `tasklist`: about 0.3% of one core in WSL, under
+  0.5% with Windows. The first tick after `origin/main` moves pays once for the new published snapshot (its
+  materialization and bytecode: up to about 0.5 s). It imports no project module but `oc_client`. Wall time is about
+  1.25 s, most of it the Workflowy read. Each source has its own timeout (3 s local, 10 s Workflowy, 5 s `tasklist`);
+  after 12 s the sampler writes what it has and ends.
 
 ## Reading
 
@@ -78,5 +78,6 @@ or after a gap of an hour or more.
 | `sessions.opencode_active` | count | entries of `GET /api/session/active` (OpenCode sessions with a turn running) |
 | **`sampler`** `source` | commit | the published snapshot the sample ran from |
 | `sampler.start_lag_ms` | ms | from the timer's :30 slot to the sampler's first line of Python, launcher included (normally about 0.3 s) |
-| `sampler.wall_ms`, `cpu_ms` | ms | the sampler process from its first line, its CPU with its waited children (`tasklist`'s Windows CPU is not in it) |
+| `sampler.wall_ms` | ms | from the sampler's first line of Python to the record |
+| `sampler.cpu_ms` | ms | CPU of the whole launched process, launcher included (CPU time carries across its `exec`s: the git lookups, and a snapshot materialization when `origin/main` has just moved), with its waited children; `tasklist`'s Windows CPU and systemd's own start are not in it |
 | **`missing`** | `{path: reason}` | every null above |

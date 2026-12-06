@@ -107,6 +107,13 @@ def test_four_verbs_equal_inline_on_the_golden_fixtures(tmp_path, case):
         close(filed)
 
 
+# Temporary containment (Desk-327 [ap:T6673F], decision [ap:NX46DG]): opt-in only while the reported loop is diagnosed.
+@pytest.mark.skipif(
+    os.environ.get('OC_RUN_PROJECTOR_IO_HAZARD_TESTS') != '1',
+    reason='machine I/O hazard: reported to loop in broad runs, writing ~248 GB of temp SQLite (120M write() calls) '
+           'and stalling the live Claude host on the ext4 journal; set OC_RUN_PROJECTOR_IO_HAZARD_TESTS=1 to run it, '
+           'only under a timeout and a scratch-size cap',
+)
 def test_every_page_cut_by_the_pass_budget_still_equals_inline_and_never_leaves_complete(tmp_path, monkeypatch):
     """R1.4's bound, enforced inside a first page too: with no budget at all every append is cut after one event, the
     set stays complete a few events behind and its conversation is read again next pass. The rows still equal inline

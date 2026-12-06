@@ -674,7 +674,8 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
 
 
 def finish(rec):
-    """The sampler's own cost, set last: wall from its first line of Python and CPU of it and its children."""
+    """The sampler's own cost, set last: wall from its first line of Python; CPU of the whole launched process, which
+    carries across the launcher's execs (its git lookups, a snapshot materialization), with its waited children."""
     spent = os.times()
     rec.data.setdefault("sampler", {})
     rec.data["sampler"]["wall_ms"] = round((time.time() - STARTED) * 1000)
