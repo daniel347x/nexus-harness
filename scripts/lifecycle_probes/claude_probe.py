@@ -260,6 +260,18 @@ class Sampler:
                 except OSError:
                     pass
             files = file_inventory(self.root / uuid) if uuid else []
+            owner_lock = None
+            if uuid:
+                path = self.root / uuid / "owner.lock"
+                try:
+                    info = path.stat()
+                    key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+                    held = [line for line in Path("/proc/locks").read_text().splitlines()
+                            if key in line.split()]
+                    owner_lock = {"path": str(path), "device_inode": key,
+                                  "held": bool(held), "kernel_locks": held}
+                except OSError as error:
+                    owner_lock = {"path": str(path), "unavailable": str(error)}
             for entry in files:
                 if Path(entry["path"]).name == "stdout.bin":
                     self.tape.observe(Path(entry["path"]), "native stdout")
@@ -288,7 +300,7 @@ class Sampler:
             result = {"at": utc(), "epoch": time.time(), "phase": self.phase, "session": self.sid,
                       "roots": sorted(roots), "processes": processes, "missing": missing, "host": host,
                       "host_target_fds": host_target_fds, "files": files, "stores": stores,
-                      "native_counts": dict(self.tape.counts), "sockets": sockets}
+                      "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock}
             if self.transcript:
                 try:
                     info = self.transcript.stat()
