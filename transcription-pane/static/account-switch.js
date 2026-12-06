@@ -239,7 +239,7 @@
     }
 
     function paintNeon() {
-      // Desktop only: the Neon block is a sibling of the Claude/GPT widgets and is painted from
+      // Desktop only: the Neon pop-up is a sibling of the Claude/GPT widgets and is painted from
       // the newest already-fetched named Claude quota response; no request of its own.
       const block = typeof document.querySelector === 'function' ? document.querySelector('[data-neon-accounts]') : null;
       if (!block) return;
@@ -671,7 +671,7 @@
   //   id=opc-pane@neonRows,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Build the read-only Neon room-left rows shared by desktop Usage and phone Context: native last reading, hand reading, pooled estimate, historical or unknown per account, with percent left, source age, reset, the next hourly read, the operator-declared attribution (label, time, never native identity verification), and the last observed percentage for historical or passed-reset windows. No button, fetch or account action.,
+  //   comment=Build every read-only Neon detail row for the desktop Usage pop-up and the unchanged expanded phone Context: native last reading, hand reading, pooled estimate, historical or unknown per account, with percent left, source age, reset, the next hourly read, operator-declared attribution (label, time, never native identity verification), and the last observed percentage for historical or passed-reset windows. No button, fetch or account action.,
   // ]
   function neonRows(neon, now) {
     const rows = [];

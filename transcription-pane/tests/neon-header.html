@@ -30,6 +30,11 @@
     window.keyRequest = {key: 'Escape', code: 'Escape', token};
     await until(() => window.keyApplied === token);
   };
+  const shot = async name => {
+    const token = Math.random().toString();
+    window.shotRequest = {name, token};
+    await until(() => window.shotApplied === token);
+  };
   const now = Date.now() / 1000;
   const windows = (weekly, short) => [
     {id: 'five_hour', label: 'Five-hour window', kind: 'rolling_5h', unit: 'percent', used: short,
@@ -87,7 +92,8 @@
       const rect = node => node.getBoundingClientRect();
       const height = rect(header).height, paneTop = rect(d.getElementById('panes')).top;
       measurements.push({width, headerHeight: height, paneTop,
-        neonRows: rows.children.length, detailText: rows.textContent});
+        neonRows: rows.children.length, detailRows: [...rows.children].map(node => node.children.length ?
+          [...node.children].map(child => child.textContent).join(' · ') : node.textContent)});
       check(width + ' px: both meters and every shared detail row are present', rows.textContent ===
         w.OCAccounts.neonRows(neon, now).map(node => node.textContent).join(''));
       if (measureOnly) continue;
@@ -97,6 +103,7 @@
       check(width + ' px: title, toggles, account widgets and Help share one row',
         ['.title', '#pane-toggles', '#usage-toggle', '#account-usage', '#help-open']
           .every(selector => rect(d.querySelector(selector)).top < rect(header).top + 12));
+      if (width !== 2560) await shot('closed-' + width);
       const before = headerFixture.requests.length;
       await click(chip);
       check(width + ' px: click opens all Neon details without moving the panes', popup.matches(':popover-open') &&
@@ -104,6 +111,7 @@
       const box = rect(popup);
       check(width + ' px: pop-up is contained and its long details scroll', box.left >= 0 && box.right <= width &&
         box.top >= 0 && box.bottom <= w.innerHeight && w.getComputedStyle(popup).overflowY === 'auto');
+      if (width !== 2560) await shot('open-' + width);
       await click(d.getElementById('panes'));
       check(width + ' px: outside click closes the pop-up', !popup.matches(':popover-open'));
       await click(chip); await escape();

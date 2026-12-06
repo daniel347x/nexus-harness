@@ -12,7 +12,7 @@ body {
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
   display: flex; flex-direction: column; gap: 6px;
 }
-header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .title { font-weight: 700; font-size: 15px; }
 .dim { color: var(--dim); }
 .small { font-size: 12px; }
@@ -237,10 +237,9 @@ body.claude-mode.hide-dictation.hide-tool #pane-editor, body.claude-mode.hide-di
 body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view.hide-stars #claude-viewer, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view.hide-stars #main-divider { display: none; }
 body.claude-mode.hide-dictation #tool-column { flex: 1 1 0; }
 body.claude-mode.hide-dictation.hide-tool #pane-layout, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view.hide-stars #pane-layout { grid-template-columns: minmax(0, 1fr); }
-/* Usage (app.js usageToggle) shows or hides the account widgets after it as a group (index.html #account-usage): shown,
-   they sit in the header as before but wrap to a new line together, so a widget's right-anchored Quota & switching
-   sheet never opens past the left edge. Hidden, a Claude account switch in progress marks the button. */
-.account-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; min-width: 0; max-width: 100%; }
+/* Usage (app.js usageToggle) keeps the compact account widgets together. Detail and account comparisons open in
+   their own sheets, not in header flow. A narrow split still wraps; a hidden group's Claude switch marks Usage. */
+.account-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; min-width: 0; max-width: 100%; }
 .account-usage[hidden] { display: none; }
 body:has(#account-usage[hidden] #claude-account[data-busy="true"]) #usage-toggle::after { content: " · switching…"; color: var(--blue); }
 /* The details over the box (index.html #dictation-details; app.js paintDetailsSummary): closed, a disclosure arrow and two lines

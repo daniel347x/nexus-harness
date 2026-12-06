@@ -46,26 +46,28 @@
     <div id="claude-account" class="account-switch" data-oc-accounts role="group" aria-label="Claude account">
       <span class="account-label">Claude · active</span>
       <span class="pill" data-account-current>—</span>
-      <span class="account-identity" data-account-identity></span>
-      <button type="button" class="mini" data-account="personal">Personal</button>
-      <button type="button" class="mini" data-account="work">Work</button>
       <details class="account-details" data-account-details>
-        <summary>Quota &amp; switching</summary>
+        <summary title="Claude quota and account switching">Quota</summary>
         <div class="account-sheet">
+          <span class="account-identity" data-account-identity></span>
+          <div class="account-buttons">
+            <button type="button" class="mini" data-account="personal">Personal</button>
+            <button type="button" class="mini" data-account="work">Work</button>
+          </div>
           <strong data-account-viewing></strong>
           <div data-account-quotas></div>
           <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="mini" data-account-refresh>Refresh quota</button></div>
           <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
           <div class="account-hint">Switch restarts the Claude host after running work finishes, then resumes the Manager. Account names only view quota.</div>
           <div class="claude-renewal-controls" data-account-renewal-controls hidden></div>
+          <span class="account-status" data-account-status role="status"></span>
         </div>
       </details>
-      <span class="account-status" data-account-status role="status"></span>
     </div>
     <div id="chatgpt-account" class="account-switch" data-chatgpt-accounts role="group" aria-label="GPT account">
       <span class="account-label">GPT · active</span><span class="pill" data-gpt-current>—</span>
       <details class="account-details" data-gpt-details>
-        <summary>Quota &amp; switching · GPT</summary>
+        <summary title="GPT quota and account switching">Quota</summary>
         <div class="account-sheet">
           <div class="gpt-account-buttons" data-gpt-accounts></div>
           <strong data-gpt-viewing></strong>
@@ -89,11 +91,15 @@
         </div>
       </details>
     </div>
-    <!-- Neon: read-only room left from the same cached usage responses (no poll, no switch). Rows are painted by
-         account-switch.js neonRows: native last reading, hand reading, pooled estimate, historical or unknown. -->
+    <!-- Neon: one compact desktop chip; native popover gives click-outside / Escape closing without changing layout.
+         Every detail row still comes from account-switch.js neonRows and the same cached usage responses (no new
+         poll or switch). The shared phone Context renderer remains expanded and unchanged. -->
     <div id="neon-account" class="account-switch" data-neon-accounts role="group" aria-label="Neon accounts">
-      <span class="account-label">Neon · room left</span>
-      <div data-neon-rows></div>
+      <button type="button" class="mini" popovertarget="neon-usage" aria-haspopup="dialog" title="Neon room left: every reading, source and reset">Neon ▾</button>
+      <div id="neon-usage" class="neon-sheet" popover role="dialog" aria-labelledby="neon-usage-title">
+        <strong id="neon-usage-title">Neon · room left</strong>
+        <div data-neon-rows></div>
+      </div>
     </div>
     </div>
     <!-- ❓ Help (help.js; content in help-content.js): the header's last button, a modal with tabs. -->

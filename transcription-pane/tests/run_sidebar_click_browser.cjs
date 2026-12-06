@@ -7,7 +7,8 @@
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=8400+Math.floor(Math.random()*500);
 const chrome=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
-  '--user-data-dir='+profile,'--remote-debugging-port='+debug,'--window-size=1400,1000','about:blank'],{stdio:'ignore'});
+  '--user-data-dir='+profile,'--remote-debugging-port='+debug,
+  '--window-size='+(suite.startsWith('neon-header')?'3600,1200':'1400,1000'),'about:blank'],{stdio:'ignore'});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));let ws,seq=0;const pending=new Map();
 async function until(test){const end=Date.now()+30000;while(Date.now()<end){const value=await test();if(value)return value;await sleep(50);}throw Error('fixture observer timeout');}
 function call(method,params={}){return new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});}
