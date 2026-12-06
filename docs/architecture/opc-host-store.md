@@ -188,7 +188,7 @@ flowchart TD
     Plan["History trim_plan / verified / prune<br/>native ended evidence, structural holds,<br/>fresh witness and current backup"]
     Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record<br/>or OpenCode session and all message parts"]
     Forget["Claude Host.forget<br/>proved-gone owner only<br/>archived tombstone and forget_pending"]
-    Delete["OpenCode native DELETE<br/>children first"]
+    Delete["OpenCode native DELETE<br/>History outer plan orders children first<br/>(oc_history._trim_descendants); native<br/>Session.remove removes parent before children"]
     Worker["Claude run_forgets<br/>file projection first, then indexed table slices,<br/>run folder and native transcript files"]
     Done["Observed completed deletion<br/>stamp History pruned_at and export again"]
     Exempt["Neon live copy retained<br/>no full original or native restore implementation"]
@@ -300,7 +300,7 @@ What is now true on `main` after the working-store cleanup:
 | Logical working-store retirement & v2 slimming | Yes: closed-stream delta retirement, thinking-token coalescing, `row_parts` & legacy-set deletion, canonical v2 permissions/incidents (`Store.retire_stream_batch`, `Host.maintain_working_store`) | **No:** zero logical retirement, slimming or `working_store` tracking of `agy_records`, `agy_events`, `agy_versions`, `agy_meta` or `antigravity/` artifacts | **No** (separate store; no host event-row cleanup) |
 | Idle process reaping | Yes: `collection.collect_session` (180 s cadence, 10,800 s settled threshold) | **No:** explicit close only, no idle reaper | Service-owned execution; no idle reaper in host |
 | Permanent compact History | Yes (`reduce_claude`) | Yes (`reduce_antigravity`) | Yes (`reduce_opencode`) |
-| Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **No:** trim-exempt in `oc_history.py`; no full original, no native restore, no `forget` / `agy_*` deletion | Yes: verified full originals, native `DELETE` (children first), restore |
+| Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **No:** trim-exempt in `oc_history.py`; no full original, no native restore, no `forget` / `agy_*` deletion | Yes: verified full originals, restore, and native `DELETE` — History's outer plan orders removals children first (`oc_history._trim_descendants`), whereas native `Session.remove` removes the parent aggregate before recursively removing its native children (see [opc-opencode-sessions.md](opc-opencode-sessions.md)) |
 
 Claude and Neon therefore share `host.sqlite3`'s physical durability and
 page-reclamation/compaction infrastructure, **but still do not share one
