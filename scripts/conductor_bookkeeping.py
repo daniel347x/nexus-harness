@@ -1724,6 +1724,41 @@ def _input(value):
 
 
 # @beacon[
+#   id=conductor-bookkeeping@_core_mismatch,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Builds the ordered-core diagnostic detail shared by all three DISPATCH SCHEMA check 4 refusals: the first differing index with both entries' metadata keys, and the required core entries missing from the end.,
+# ]
+def _core_mismatch(supplied: list, expected: list) -> str:
+    """The ordered-core diagnostic that follows a DISPATCH SCHEMA check 4 lead: the
+    first index where the supplied inputs and the derived core differ, both entries
+    shown by their ap, how, version, rev, sections and depth keys (only those
+    present), and the required core entries missing from the end when the supplied
+    list is shorter. Metadata only; a note body never appears."""
+    def show(item):
+        fields = []
+        for key in ("ap", "how", "version", "rev", "sections", "depth"):
+            if key in item:
+                value = item[key]
+                text = value if isinstance(value, str) else repr(value)
+                fields.append(f"{key}: {text}")
+        return "{" + ", ".join(fields) + "}"
+    parts = []
+    for index in range(min(len(supplied), len(expected))):
+        if supplied[index] != expected[index]:
+            parts.append(f"first difference at index {index}: "
+                         f"expected {show(expected[index])}, supplied {show(supplied[index])}")
+            break
+    if len(supplied) < len(expected):
+        count = len(expected) - len(supplied)
+        missing = ", ".join(f"index {position} {show(expected[position])}"
+                            for position in range(len(supplied), len(expected)))
+        parts.append(f"{count} required core "
+                     f"{'entry is' if count == 1 else 'entries are'} missing from the end: {missing}")
+    return "; ".join(parts) or "the supplied list and the derived core differ"
+
+
+# @beacon[
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
@@ -2404,7 +2439,8 @@ async def _check_owed_core(runtime, prompt_for, tree, policy, scope):
              code=derived["history_status"])
     supplied = [_input(v) for v in prompt_for["inputs"]]
     _require(supplied[:len(derived["inputs"])] == derived["inputs"],
-             "DISPATCH SCHEMA check 4: the prompt_for's inputs do not preserve the derived ordered core.",
+             "DISPATCH SCHEMA check 4: the prompt_for's inputs do not preserve the derived ordered "
+             f"core: {_core_mismatch(supplied, derived['inputs'])}",
              code="dispatch_invalid")
     await _check_write_destinations(runtime, prompt_for, tree)
 
@@ -2433,7 +2469,7 @@ def _check_start_agent(compiled, dispatch, policy):
 #   id=conductor-bookkeeping@plan_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects.,
+#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects, each ordered-core refusal naming the first input that differs from the derived core.,
 # ]
 async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Read-only preflight, including exact per-job instruction projections; no effects."""
@@ -2512,7 +2548,8 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 supplied = [_input(v) for v in existing_dispatch["inputs"]]
                 expected = derived["inputs"]
                 _require(supplied[:len(expected)] == expected,
-                         "DISPATCH SCHEMA check 4: the existing socket's inputs do not preserve the derived ordered core.")
+                         "DISPATCH SCHEMA check 4: the existing socket's inputs do not preserve the "
+                         f"derived ordered core: {_core_mismatch(supplied, expected)}")
                 if existing_dispatch.get("prompt_for"):
                     await _check_owed_core(runtime, existing_dispatch["prompt_for"], tree, policy, run["scope"])
                 await _check_write_destinations(runtime, existing_dispatch, tree)
@@ -2575,7 +2612,9 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                      code=derived["history_status"])
             supplied = [_input(v) for v in dispatch["inputs"]]
             expected = derived["inputs"]
-            _require(supplied[:len(expected)] == expected, "DISPATCH SCHEMA check 4: the supplied inputs do not preserve the derived ordered core.")
+            _require(supplied[:len(expected)] == expected,
+                     "DISPATCH SCHEMA check 4: the supplied inputs do not preserve the derived "
+                     f"ordered core: {_core_mismatch(supplied, expected)}")
             if dispatch.get("prompt_for"):
                 await _check_owed_core(runtime, dispatch["prompt_for"], tree, policy, run["scope"])
             await _check_write_destinations(runtime, dispatch, tree)
