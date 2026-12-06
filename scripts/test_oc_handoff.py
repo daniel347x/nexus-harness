@@ -62,8 +62,8 @@ class HandoffRuntime(EffectRuntime):
                     self.notes[handle] = name + " #frozen", note
         return reply
 
-    async def plan_self_resume(self, program):
-        self.events.append(("launch dry run", {}))
+    async def plan_self_resume(self, program, successor=None):
+        self.events.append(("launch dry run", copy.deepcopy(successor)))
         return {"raw_exit": 0, "output": "DRY RUN — existing launch owner; no session created."}
 
     async def check_records(self, plan, *, journal):
@@ -939,6 +939,93 @@ def test_production_self_resume_adapter_keeps_its_exact_command_and_raw_result(t
     assert argv[:4] == ["launch", "[ap:PROG]", "--self-resume", "--handoff-facts-file"]
     assert json.loads(Path(argv[4]).read_text()) == plan["startup_facts"]
     assert "raw exit " + str(raw_exit) in journal.process_log.read_text()
+
+
+SUCCESSOR_SEAT = {"model": "zai-coding-plan/glm-5.3-flash", "variant": "max"}
+
+
+def seat_words(seat):
+    return [word for key in ("model", "variant") if key in seat for word in ("--" + key, seat[key])]
+
+
+def recorded_self_resume(tmp_path, successor=None):
+    """Plan the stop, then run the production self-resume adapter against a launcher that logs every argv."""
+    fake = HandoffRuntime(tmp_path / "journal")
+    request = request_for(fake, **({"successor": dict(successor)} if successor else {}))
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", request, runtime=fake))
+    journal = B.OperationJournal(plan, directory=tmp_path / "journal")
+    journal.initialize()
+    journal.data["successor"] = {"status": "in progress", "phase": "intent", "number": 4}
+    journal.save()
+    import oc_receipt
+    dry_rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "dry_run", agent="conductor", root="[ap:PROG]", row=4,
+        predecessor={"row": 3, "session": "cc-conductor"}))
+    log, script = tmp_path / "argv.log", tmp_path / "owner.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$@\" '---' >> \"" + str(log) + "\"\n"
+        "case \" $* \" in\n"
+        "  *' --dry-run '*) printf '%s\\n' '" + dry_rec + "'; exit 0;;\n"
+        "esac\n"
+        "echo 'CREATED ses_successor4'\n")
+    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path / "journal")
+    runtime.launcher = str(script)
+
+    async def reconcile(*, journal, receipt):
+        return {**receipt, "status": "unknown", "target": "ses_successor4", "phase": "created"}
+    runtime.reconcile_handoff = reconcile
+    result = asyncio.run(runtime.launch_handoff(journal=journal, facts=plan["startup_facts"]))
+    words = [block.splitlines() for block in log.read_text().split("---\n") if block]
+    return fake, plan, words, result
+
+
+@pytest.mark.parametrize("seat", [SUCCESSOR_SEAT, {"model": SUCCESSOR_SEAT["model"]}, {"variant": "xhigh"}])
+def test_successor_seat_reaches_both_launch_words_and_the_preview(tmp_path, seat):
+    fake, plan, words, result = recorded_self_resume(tmp_path, seat)
+    assert [payload for name, payload in fake.events if name == "launch dry run"] == [seat]
+    assert plan["self_resume"]["successor"] == seat
+    assert len(words) == 2
+    assert words[0] == ["launch", "[ap:PROG]", "--self-resume", "--dry-run", "--json", *seat_words(seat)]
+    assert words[1] == ["launch", "[ap:PROG]", "--self-resume", "--handoff-facts-file", words[1][4], "--json",
+                        *seat_words(seat)]
+    assert json.loads(Path(words[1][4]).read_text()) == plan["startup_facts"]
+    assert result["argv"] == words[1]
+
+
+def test_absent_successor_seat_keeps_todays_exact_launch_words(tmp_path):
+    fake, plan, words, result = recorded_self_resume(tmp_path)
+    assert [payload for name, payload in fake.events if name == "launch dry run"] == [None]
+    assert "successor" not in plan["self_resume"]
+    assert words == [["launch", "[ap:PROG]", "--self-resume", "--dry-run", "--json"],
+                     ["launch", "[ap:PROG]", "--self-resume", "--handoff-facts-file", words[1][4], "--json"]]
+    assert result["argv"] == words[1]
+
+
+def test_handoff_successor_record_carries_the_requested_seat(tmp_path):
+    plain = HandoffRuntime(tmp_path / "plain")
+    today = execute(plain, request_for(plain))["successor"]
+    runtime = HandoffRuntime(tmp_path / "seat")
+    result = execute(runtime, request_for(runtime, successor=dict(SUCCESSOR_SEAT)))
+    assert result["outcome"] == "completed" and len(runtime.launched) == 1
+    assert result["successor"].keys() == today.keys() | SUCCESSOR_SEAT.keys()
+    assert {k: result["successor"][k] for k in ("model", "variant")} == SUCCESSOR_SEAT
+    published = B._record(runtime.notes[result["produce"]["receipt"]][1], "conductor_run")
+    assert {k: published["successor"][k] for k in ("model", "variant")} == SUCCESSOR_SEAT
+    final = state(runtime)["handoff"]["successor"]
+    assert list(final) == ["number", "session_id", "seated_at", "by", "backend", "model", "variant", "execution"]
+    assert {k: final[k] for k in ("model", "variant")} == SUCCESSOR_SEAT
+
+
+def test_handoff_without_a_successor_seat_writes_todays_record(tmp_path):
+    runtime = HandoffRuntime(tmp_path)
+    result = execute(runtime, request_for(runtime))
+    assert result["outcome"] == "completed"
+    assert "model" not in result["successor"] and "variant" not in result["successor"]
+    final = state(runtime)["handoff"]["successor"]
+    assert list(final) == ["number", "session_id", "seated_at", "by", "backend", "execution"]
+    published = B._record(runtime.notes[result["produce"]["receipt"]][1], "conductor_run")
+    assert "model" not in published["successor"] and "variant" not in published["successor"]
 
 
 def test_dry_run_can_render_existing_registry_yaml_clocks(tmp_path):

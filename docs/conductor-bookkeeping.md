@@ -308,7 +308,7 @@ first scripted update, and does not add full fixtures, audits or consolidations.
 ## The small hand-over file
 
 The file is UTF-8 YAML, one `handoff_request` mapping. It is not a root-note dump,
-reading set or manually chosen successor. Supply the facts only this session
+reading set or manually chosen successor session. Supply the facts only this session
 knows; the command derives the state and measurements.
 
 This is an invented form illustration, not a record, starting point or default
@@ -322,6 +322,7 @@ handoff_request:
   id: "handoff-003"
   session_number: 3
   occasion: handoff
+  successor: {model: "anthropic/claude-opus-5-5", variant: xhigh}
   reason: "Context target reached."
   stopped_at: "[ap:LAST] · The fixture return was recorded."
   next_step: "Collect the existing follow-up, then read its Result."
@@ -353,7 +354,11 @@ successor. Other occasions report an already-decided stop, not certification or
 creation of a Program Seal. `report.observed_state` is `in_progress`, `blocked`
 or `work_complete`. Terminal stops also require `card.result` and `card.owed`;
 a done stop requires exactly one of `card.report` and `card.no_report`.
-Context hand-over writes only the supplied Progress.
+Context hand-over writes only the supplied Progress. The optional `successor`
+mapping (`model`, `variant` or both; `handoff` only) passes the allocator's
+Conductor seat to the self-resume dry run and launch as `--model`/`--variant` and
+is recorded in the preview, run receipt and baton; without it the successor
+inherits its predecessor's model and level.
 
 Optional lists:
 
