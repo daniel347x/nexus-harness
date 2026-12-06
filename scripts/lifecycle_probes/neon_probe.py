@@ -50,7 +50,12 @@ state comparison before close/resume/close. L4 uses the Conductor's corrected
 fixture: two sleep-90 turns on one owned seat, one sixty-second window with zero
 waiters and one with three. The idle finding is source-derived: ordinary waiters
 exit immediately on done, so idle waiters have no sustained polling cost.
-Shared host counters cannot isolate a state read's core CPU time.
+Shared host counters cannot isolate a state read's core CPU time. Rev 1.1 makes
+L3 a measurement with two valid outcomes: boundary evidence suffices, or named
+differences require an observer or narrower rule. Only inability to decide is a
+measurement failure; process release still has its own pass/fail checks. Each
+Stop's fullyIdle is retained beside native task text, and process censuses use
+both private environment bindings and ancestry.
 """
 from __future__ import annotations
 
@@ -82,6 +87,7 @@ RECORD_KEYS = (
     "created_at", "exited_at", "exit_code", "exit_code_unknown", "close_requested_at",
     "close_timed_out", "run_dir", "last_hook_reference", "acp_offsets",
     "binary_version", "mcp_preload", "start_failure",
+    "context_binding_hash",
 )
 
 
@@ -326,6 +332,8 @@ class AssertionRun:
         self.owned = [self.eid]
         self.calls, self.checks, self.samples, self.closes = [], [], [], []
         self.known, self.folders, self.card = {}, set(), None
+        self.ancestry_known, self.bindings = {}, {}
+        self.l3_checkpoint_error = None
         self.deadline = time.monotonic() + args.duration
         self.started = utc()
         self.cursor = self.store_version()
@@ -364,12 +372,40 @@ class AssertionRun:
         if run_dir:
             self.folders.add(str(Path(run_dir).parent))
         table = process_table()
+        if record.get("context_binding_hash"):
+            self.bindings[str(record["generation"])] = record["context_binding_hash"]
+        bound, unreadable = set(), []
+        for pid in table:
+            try:
+                fields = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+                env = dict(field.split(b"=", 1) for field in fields if b"=" in field)
+            except OSError:
+                unreadable.append(pid)
+                continue
+            # Inspect only these three keys and retain no raw environment or
+            # private binding. The execution and generation alone are not proof.
+            generation = env.get(b"AGY_CONTEXT_GENERATION", b"").decode(errors="replace")
+            binding = env.get(b"AGY_CONTEXT_BINDING")
+            if (env.get(b"AGY_CONTEXT_EXECUTION_ID") == self.eid.encode() and binding
+                    and hashlib.sha256(binding).hexdigest() == self.bindings.get(generation)):
+                bound.add(pid)
         selected = {pid for pid, row in table.items()
                     if any(folder in row["cmdline"] for folder in self.folders)}
+        ancestry = set()
         witness = record.get("process_witness") or {}
         pid = witness.get("pid")
         if pid in table and str(table[pid]["start_ticks"]) == str(witness.get("start_ticks")):
             selected.add(pid)
+            ancestry.add(pid)
+        ancestry.update(pid for pid, ticks in self.ancestry_known.items()
+                        if pid in table and table[pid]["start_ticks"] == ticks)
+        while True:
+            children = {pid for pid, row in table.items() if row["ppid"] in ancestry}
+            if children.issubset(ancestry):
+                break
+            ancestry.update(children)
+        self.ancestry_known.update({pid: table[pid]["start_ticks"] for pid in ancestry})
+        selected.update(bound | ancestry)
         selected.update(pid for pid, ticks in self.known.items()
                         if pid in table and table[pid]["start_ticks"] == ticks)
         while True:
@@ -387,6 +423,11 @@ class AssertionRun:
             "record": record, "store_counts": counts,
             "processes": [process_detail(table[pid], list(self.folders)) for pid in sorted(selected)],
             "known_witnesses": dict(self.known), "host_process": detail,
+            "binding_processes": [table[pid] for pid in sorted(bound)],
+            "ancestry_processes": [table[pid] for pid in sorted(ancestry)],
+            "binding_census_unreadable_pids": unreadable,
+            "binding_hashes_by_generation": dict(self.bindings),
+            "stop_and_task_evidence": self.stop_task_evidence(),
             "host_zombies": [row for row in table.values()
                              if row["ppid"] == host_pid and row["state"] == "Z"],
             "host_identity": {key: health.get(key) for key in (
@@ -395,6 +436,50 @@ class AssertionRun:
         self.samples.append(sample)
         write_json(self.output / "census.json", self.samples)
         return sample
+
+    def stop_task_evidence(self):
+        """Pair each Stop with the retained native task text in its hook interval."""
+        with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True) as db:
+            hooks = [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=? ORDER BY rowid", (self.eid[4:],))]
+            native = [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM agy_records WHERE kind='native' AND host_uuid=? ORDER BY rowid", (self.eid[4:],))]
+            times = dict(db.execute(
+                "SELECT seq,time FROM agy_events WHERE host_uuid=? AND kind='native hook'", (self.eid[4:],)))
+        hooks.sort(key=lambda hook: hook["cursor"])
+        answer = []
+        for index, hook in enumerate(hooks):
+            if hook.get("event") != "Stop":
+                continue
+            upper = times.get(hooks[index + 1]["cursor"]) if index + 1 < len(hooks) else None
+            entries = [entry for entry in native if entry.get("generation") == hook["generation"]
+                       and (upper is None or entry.get("arrival_at", 0) < upper)]
+            texts, started, finished = [], set(), set()
+            for entry in sorted(entries, key=lambda row: row.get("normalized", {}).get("step_index", -1)):
+                settlement, completion = entry.get("background_settlement") or {}, entry.get("task_completion") or {}
+                if settlement or completion:
+                    normalized = entry.get("normalized") or {}
+                    texts.append({"cursor": normalized.get("cursor"), "step": normalized.get("step_index"),
+                                  "text": normalized.get("content_texts"), "settlement": settlement,
+                                  "completion": completion})
+                if settlement.get("task_id"):
+                    started.add(settlement["task_id"])
+                    if settlement.get("kind") == "matching task completion":
+                        finished.add(settlement["task_id"])
+                if completion.get("task_id"):
+                    finished.add(completion["task_id"])
+            fully_idle = (hook.get("payload") or {}).get("fullyIdle")
+            active = sorted(started - finished)
+            answer.append({
+                "callback_id": hook["callback_id"], "generation": hook["generation"],
+                "hook_cursor": hook["cursor"], "hook_at": times.get(hook["cursor"]),
+                "fullyIdle": fully_idle, "task_text": texts, "active_task_ids_from_text": active,
+                "task_text_decidable": bool(entries) and type(fully_idle) is bool,
+                "agrees_with_task_text": fully_idle == (not active) if type(fully_idle) is bool else None,
+                "frontier_basis": "Retained native arrivals before the next hook; the latest interval is open. "
+                                  "This is a measured comparison, not proof that an unrelated client never observed it.",
+            })
+        return answer
 
     def changes(self, label):
         while True:
@@ -464,7 +549,7 @@ class AssertionRun:
         result = {"label": label, "reply": answer, "before": before, "after": after}
         self.closes.append(result)
         write_json(self.output / "closes.json", self.closes)
-        absent = not after["processes"]
+        absent = not after["processes"] and not after["binding_processes"] and not after["ancestry_processes"]
         released = bool(after["host_process"]) and "fd_error" not in after["host_process"] and (
             after["host_process"].get("fds") == [])
         cmdlines = [row["cmdline"] for row in before["processes"]]
@@ -473,6 +558,9 @@ class AssertionRun:
                        for token in ("--process-per-session", "--worker", "/context_mcp.py")),
                    before["processes"])
         self.check(label + " process tree absent", answer.get("closed") and absent, result)
+        self.check(label + " binding census readable for known live descendants",
+                   not (set(before["binding_census_unreadable_pids"]) &
+                        {row["pid"] for row in before["ancestry_processes"]}), before)
         self.check(label + " owned host descriptors released", released, after["host_process"])
         old_zombies = {(row["pid"], row["start_ticks"]) for row in before["host_zombies"]}
         new_zombies = [row for row in after["host_zombies"]
@@ -500,11 +588,12 @@ class AssertionRun:
             final = self.observe(
                 "background completion and wake settled",
                 lambda card: card.get("phase") == "done" and card.get("last_input_uuid") == mid)
-            self.check("background work kept the idle turn waiting", waiting["phase"] == "waiting", waiting)
-            self.check("background completion settled through changes", final["phase"] == "done", final)
+            self.l3_checkpoint_error = (
+                None if waiting["phase"] == "waiting" and final["phase"] == "done"
+                else "The stored phase did not match the named background-work checkpoints.")
         except AssertionError as failure:
             checkpoint_error = str(failure)
-            self.check("all changes-only checkpoints arrived", False, checkpoint_error)
+            self.l3_checkpoint_error = checkpoint_error
         finally:
             # Even a stale feed must reach the decisive comparison: the purpose
             # is to list what only this final state read supplies, not to abandon
@@ -544,9 +633,21 @@ class AssertionRun:
                       "delivery_after": {key: (state.get("delivery") or {}).get(key) for key in (
                           "complete", "required_incomplete", "observation_pending", "hook_coverage_known")},
                       "observer_needed_if_changed": "Design section 2.4, commitment 1"}
+        stops = after_state["stop_and_task_evidence"]
+        task_rows = [row for stop in stops for row in stop["task_text"]]
+        task_started = any((row["settlement"] or {}).get("task_id") for row in task_rows)
+        task_finished = any((row["completion"] or {}).get("task_id") or
+                            (row["settlement"] or {}).get("kind") == "matching task completion" for row in task_rows)
+        decisive = bool(mid and final and state and stops and task_started and task_finished
+                        and all(stop["task_text_decidable"] for stop in stops))
+        matches = (bool(final) and final["phase"] == state.get("phase") and not read_supplied
+                   and not self.l3_checkpoint_error and all(stop["agrees_with_task_text"] for stop in stops))
+        comparison.update(
+            outcome=("boundary evidence suffices in this case" if matches and decisive else
+                     "an owner-side observer or a narrower rule is needed" if decisive else "cannot decide"),
+            checkpoint_difference=self.l3_checkpoint_error, stop_and_task_evidence=stops)
         write_json(self.output / "L3_comparison.json", comparison)
-        self.check("one final state matches stored phase",
-                   bool(final) and final["phase"] == state.get("phase") and not read_supplied, comparison)
+        self.check("L3 measurement decides between its two valid outcomes", decisive, comparison)
         self.check("exactly one explicit state observation",
                    sum(call["operation"] == "state" for call in self.calls) == 1, self.calls)
 
@@ -664,7 +765,7 @@ class AssertionRun:
 #   id=opc@neon_lifecycle_assertions,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Run one explicitly requested L3 stored-changes or L4 active-turn waiter measurement through existing native owner APIs; retain preallocated session identity and JSON checks and close every owned generation even on failure without touching another session.,
+#   comment=Run rev 1.1 L3 two-outcome boundary evidence with Stop task text and independent binding and ancestry censuses or L4 active-turn waiter cost; retain preallocated identity and JSON checks and close only owned generations including failed runs.,
 # ]
 def run_assertions(args):
     run, error, baseline = None, None, None
@@ -688,7 +789,7 @@ def run_assertions(args):
         passed = error is None and run is not None and bool(run.checks) and all(check["passed"] for check in run.checks)
         verdict = {
             "schema": "neon-lifecycle-verdict/1", "measurement": args.assertion,
-            "contract": "[ap:E7O4O0] rev 1, section 8.2", "started_at": run.started if run else None,
+            "contract": "[ap:E7O4O0] rev 1.1, section 8.2", "started_at": run.started if run else None,
             "ended_at": utc(), "passed": passed, "error": error,
             "sessions_started_or_registration_uncertain": run.owned if run else [], "calls": run.calls if run else [],
             "checks": run.checks if run else [], "closes": run.closes if run else [], "baseline": baseline,
@@ -697,7 +798,8 @@ def run_assertions(args):
                 "Launch, resume and close can call state internally outside that interval.",
                 "Other clients are not operation-labelled; their reads of this execution cannot be excluded.",
                 "L3 may need an owner-side observer if facts appear only after the final state read.",
-                "A direct child census and named descriptors distinguish process release from retained history.",
+                "Independent environment-binding and ancestry censuses, plus named descriptors, "
+                "distinguish process release from retained history.",
             ],
         }
         write_json(args.output / "verdict.json", verdict)
