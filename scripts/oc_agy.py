@@ -356,10 +356,10 @@ def _owned_watches(execution_id: str | None) -> int:
 #   id=oc-agy@_turn_end,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Antigravity adapter for seat_turn.turn_end: reads live Runtime.state unless a record is supplied, maps missing record to gone, checks Switchboard owned_watches on owned done seats (promoting to waiting), and propagates phase, owner, delivery_attention, and normalized {category, text} error.,
+#   comment=Antigravity adapter for seat_turn.turn_end: reads Runtime.state unless supplied, maps absence to gone, checks owned watches on owned done seats, and propagates phase owner delivery_attention and normalized errors. A gone owner with its retained native conversation and no start failure exposes same-execution resumability to existing callers, without another lifecycle reader.,
 # ]
 def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
-    """Project the host phase verbatim; never infer lifecycle from a socket or silence."""
+    """Project the host phase and retained native resume identity; never infer lifecycle from silence."""
     try:
         if record is None:
             host = host or connect(wait=False)
@@ -385,7 +385,9 @@ def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
                  if isinstance(raw_err, dict) else None)
         delivery_attention = bool(record.get("delivery_attention")) and phase in LIVE_PHASES
         return TurnEnd(phase, error, tuple(map(str, reasons)), {"record": record, "receipt": receipt},
-                       owner=owner, resumable=False, delivery_attention=delivery_attention)
+                       owner=owner, resumable=bool(owner == "gone" and record.get("native_session_id")
+                                                   and not record.get("start_failure")),
+                       delivery_attention=delivery_attention)
     except (SeatError, OSError) as error:
         from claude_headless.errors import EXECUTION_NOT_FOUND
         if isinstance(error, SeatError) and error.code == EXECUTION_NOT_FOUND and not error.lost:

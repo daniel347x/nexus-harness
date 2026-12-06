@@ -124,8 +124,14 @@ class FakeAgyHost:
 
 
 def agy_record(**fields) -> dict:
-    return {"execution_id": AGY_ID, "owner": "owned", "state": "ready", "role": "Manager", "generation": 3,
-            "durability": "verified", "native_session_id": "native-0001", "last_input_uuid": "u0", **fields}
+    record = {"execution_id": AGY_ID, "owner": "owned", "state": "ready", "role": "Manager", "generation": 3,
+              "durability": "verified", "native_session_id": "native-0001", "last_input_uuid": "u0", **fields}
+    # The real Runtime supplies its typed phase. This fixture now includes that
+    # existing wire field instead of asking standing's reader to reclassify state.
+    record.setdefault("phase", "unknown" if record["owner"] == "unknown" else
+                      "attention" if record["owner"] == "gone" else
+                      "done" if record["state"] == "ready" else "starting")
+    return record
 
 
 def agy_host(monkeypatch, record: dict | None = None, *, error: Exception | None = None) -> list:
@@ -164,7 +170,7 @@ def test_caller_session_follows_the_nearest_runtime(monkeypatch, runtime, variab
     assert standing.caller_session() == expected
 
 
-@pytest.mark.parametrize("state", ["ready", "launching", "initializing"])
+@pytest.mark.parametrize("state", ["ready", "starting", "initializing"])
 def test_an_antigravity_session_reads_alive_from_its_own_host_never_opencode(monkeypatch, state):
     looked = agy_host(monkeypatch, agy_record(state=state))
     assert standing.read_session(AGY_ID).alive is True
