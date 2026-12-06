@@ -6,4 +6,16 @@
 # operator SIGTERM, then a fresh host is started and health-confirmed. Stdlib only; never a Windows shim.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$HERE/../.published-source.json" ]; then
+  _cr_refresh=1
+  for _cr_arg in "$@"; do
+    case "$_cr_arg" in
+      -h|--help|--status|--status=*|--operations|--recover|--recover=*) _cr_refresh=0; break ;;
+    esac
+  done
+  if [ "$_cr_refresh" -eq 1 ]; then
+    exec /bin/bash "$HERE/source_entry.sh" --refresh scripts/claude_restart.sh -- "$@"
+  fi
+  exec /bin/bash "$HERE/source_entry.sh" scripts/claude_restart.sh -- "$@"
+fi
 exec env PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" python3 -m claude_headless.restart "$@"

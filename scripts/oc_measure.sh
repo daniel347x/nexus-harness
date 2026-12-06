@@ -8,5 +8,10 @@
 #
 # A full ~60-item manifest takes about 3 minutes (the daemon serves reads one at a time); pass the bash tool a timeout
 # of at least 600000 ms. Candidate symbols take ~5 s each.
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_oc_wsl_env.sh"
-exec "$PY" -X utf8 scripts/oc_measure.py "$@"
+set -euo pipefail
+_BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
+  exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_measure.sh -- "$@"
+fi
+source "$_BOUND_SCRIPTS/_oc_wsl_env.sh"
+exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_measure.py" "$@"

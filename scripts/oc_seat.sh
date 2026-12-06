@@ -19,5 +19,10 @@
 #
 # An unknown handle is refused: run the same `create` again and use the new handle. Nothing is kept warm.
 # Pass the bash tool an explicit timeout (≥ 600000 ms; create renders and warms, which may take a few minutes).
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_oc_wsl_env.sh"
-exec "$PY" -X utf8 scripts/oc_seat.py "$@"
+set -euo pipefail
+_BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
+  exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_seat.sh -- "$@"
+fi
+source "$_BOUND_SCRIPTS/_oc_wsl_env.sh"
+exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_seat.py" "$@"
