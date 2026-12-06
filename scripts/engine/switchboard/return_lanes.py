@@ -2240,6 +2240,8 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
     value = ((episode.get("snapshot") or {}).get("outcome") or {}).get("value")
     line = (f"{w.get('target')} returned: rule {rule_id} matched ({got['source']} = {value!r}); "
             f"{len(got.get('matched_ids') or [])} rule(s) matched, first chosen")
+    _save_episode(store, w["id"], {"route_action": episode.get("route_action"),   # the ledger: the chosen rule and
+                                   "matched_ids": list(got.get("matched_ids") or [])})   # every other that matched
     if kind in ("wake", "page") and not sb.live(w.get("program")):
         return _switched_off(sb, store, row, act, w, episode, "wake" if kind == "wake" else "run_page",
                              f"{line}; its {'PAGE ' + str(action.get('page')) if kind == 'page' else 'wake'} "

@@ -122,10 +122,18 @@ and the label: repeating the same request adopts the same watch and
 commitments, and a changed request under the same identity is an input
 conflict. The receipt lists the chosen rule and any other rule that matched.
 
+A rule acts only on the return of the target its `after` names, and only on a
+clean end: among the rules naming that target the first match wins, and an end
+in attention or failure (a crash, an error result) matches none and reaches lane
+2 with that reason. A `then.waits` entry is watched as a target of its own; a
+`rule:ID` rule is armed on the worker its `start` started, once that start is
+established. A `start` fires only from its matched rule, never from a bare turn
+end.
+
 | `when.source` | `equals` |
 |---|---|
 | `note_last_line` | One exact string: the last nonempty line of the current output note, outside fences and the preserved prompt. |
-| `native_last_line` | One exact string: the last line of the final native message of the awaited input's own episode. |
+| `native_last_line` | One exact string: the last line of the awaited input's own final reply (Claude's result, OpenCode's assistant text after the input, Antigravity's committed reply), never a prompt. |
 | `gate_record` | A nonempty mapping of exact typed equalities on `artifact`, `target`, `target_version`, `baseline_version`, `verdict`, `above_bar`, `below_bar`, `confidence`, `halt_flags`, `findings`, `work_order`, `ledger_items`, with `record: {target, target_version}` selecting the current record. Missing and null differ; an empty list matches only an empty list. |
 | `wait` | `still running`; its only action is `rearm`. |
 | `clock` | `due`, with `after: {at: …}`. |
@@ -147,7 +155,8 @@ seat or pre-pass base) or `seat.resume` (an explicit session), parsed by the rea
 seat parser; a relay start, or anything that needs a return page's effects, is a
 `page`. Whole tokens only: `$socket` (the action's own socket), `$program`,
 `$page`, and `$event_session`, which may stand only as `seat.fork`'s `--base`
-value and becomes the returning pre-pass's id. No shell text, `--self`,
+value and is bound at arming to the session of the job its `after` names: the
+returning pre-pass's id. No shell text, `--self`,
 `--fork-self` or `--force`. An existing `--then-start` commitment on the same
 socket, with the same program, after-session and command, is joined; a
 conflicting one cannot run and wakes the Conductor.
@@ -368,7 +377,8 @@ closes. OpenCode Conductors are `not applicable: native Claude sender`. Detail:
 | The keeper stops | Running workers and action children keep running; a restart reads the same watches and actions. The engine's own check tells the Manager. |
 | A PAGE starts one fan-out job, then fails | The step's receipt keeps each established id; settlement resumes the same operation once, never repeating a known start, and a job still unproved after that goes to lane 2 once. |
 | A Manager or Dan steer races a start | The engine's existing suspension and admission decide; an admitted effect is recorded, not undone. |
-| `off`, or the program not adopted | Armed rows stay; nothing is started or woken by the loop. Real steers and questions go through. |
+| `off` | Armed rows stay; nothing is started or woken by the loop: a return's PAGE or wake does not run, a matched start's commitment is suspended (`confirm` fires it once, `cancel` drops it), and the return's line is queued for the Conductor's next message. Switching on replays nothing. Real steers and questions go through. |
+| The program not adopted, or in stage 1 | Not adopted: nothing is armed. Stage 1: a return watch keeps only its would-have record; nothing is routed, started or woken. |
 | A quiet note's publication is incomplete | Exit 3: the same `--note-id` adopts the record and repairs the missing step. No wake, no duplicate. |
 | The question's digest is unavailable | The question goes unchanged; the lines stay queued. |
 | The observation projection fails | The pending value and its named gap stay (`return-status` `observations`); work and watches are untouched. |
@@ -406,3 +416,6 @@ waits, cast or fork policy.
   yet held warm. A watch opened in the keeper's pass gets its claim the same way.
 - **Clock rules of `none`, `wake` or `rearm`.** The grammar accepts them, and
   they are not scheduled; only `page` and `start` are.
+- **`rule:ID` after a `page` rule.** A `rule:ID` rule is armed only on the
+  worker a `start` started; one naming a `page` rule is never armed, and that
+  page's workers return through the page's own arming.
