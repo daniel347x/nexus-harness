@@ -29,11 +29,35 @@ STANDING_SECONDS = 20 * 3600     # a hold first seen at yesterday's slot counts 
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 SLOT_GRACE = timedelta(hours=3)  # a slot not claimed this long after 19:00 UTC was missed
 UNIT = "oc-archive-daily"
-# Holds that need a fix (alert every run): records that do not parse, a broken inventory, a register or journal the
-# daemon cannot read whole, a verify that failed. A daemon before the restart, or unread live sessions, wait instead.
-ERROR_HOLDS = ("quick program records", "parent-pointer cycle", "the freeze register", "the freeze facts cannot be read",
-               "freeze.verify failed")
+# Typed hold kinds and their alert class: 'error' holds need a fix (alert every run); 'record' holds wait until large
+# and standing. Producers attach hold_records = [{"kind", "class", "detail"}] alongside human-readable holds.
+HOLD_CLASSES = {
+    "parse_error": "error",
+    "parent_cycle": "error",
+    "freeze_register_malformed": "error",
+    "freeze_facts_unread": "error",
+    "verify_failed": "error",
+    "freeze_unavailable": "record",
+    "live_sessions_unclear": "record",
+    "live_socket_unclear": "record",
+    "offline": "record",
+    "recheck_kept_all": "record",
+}
 FENCE = re.compile(r"```(?:yaml|yml)?\s*\n(.*?)```", re.S)
+
+
+def hold_record(kind: str, detail: str, *, hold_class_: str | None = None) -> dict:
+    """One typed hold record emitted alongside the human-readable hold sentence."""
+    cls = hold_class_ or HOLD_CLASSES.get(kind, "record")
+    return {"kind": kind, "class": cls, "detail": detail}
+
+
+def _hold_records(row) -> list[dict]:
+    return [r for r in (row.get("hold_records") or ()) if isinstance(r, dict)]
+
+
+def _hold_kinds(row) -> set[str]:
+    return {str(r.get("kind")) for r in _hold_records(row) if r.get("kind")}
 
 
 def mib(n):
@@ -50,10 +74,9 @@ def yaml_errors(note, key):
 
 def quick_records_error(interface, root_note):
     """A quick program whose root policy/quick_state block does not parse reads as a full program: say why."""
+    from oc_seal_status import marked_quick
     text = html.unescape(root_note or "")
-    seed = (interface or {}).get("seed") if isinstance(interface, dict) else None
-    marked = str((seed or {}).get("kind") or "") == "quick" or re.search(r"^\s*profile\s*:\s*quick\b", text, re.M)
-    if not marked:
+    if not marked_quick(text, interface):
         return None
     from oc_common import quick_policy
     if quick_policy(text):
@@ -172,17 +195,19 @@ def owner_short(owner):
 
 def repair_text(row):
     """The ready-to-send instruction for the program's own Conductor: what is wrong, where, the repair, the check."""
-    holds = row.get("holds") or []
+    records = _hold_records(row)
+    items = ([(r.get("kind"), str(r.get("detail") or "")) for r in records] if records
+             else [(None, str(h)) for h in (row.get("holds") or ())])
     program, size = row.get("program"), mib(row.get("tree_bytes")) if row.get("tree_bytes") is not None else "?"
     lines = [f"The daily archive holds your program {row.get('title') or ''} {program} ({size} in Workflowy): "
              "its records need a repair only you, its Conductor, should make."]
-    for hold in holds:
+    for kind, hold in items:
         lines.append(f"What is wrong: {hold}.")
-        if "not parse" in hold:
+        if kind == "parse_error":
             lines.append(f'Repair: run oc.sh records_check "{program}" (read-only). It prints every error with its '
                          "note line and the exact replacement text; make each as one targeted node.edit (search → "
                          "replace), change nothing else, and run it again until it says the records parse.")
-        elif "parent-pointer cycle" in hold:
+        elif kind == "parent_cycle":
             lines.append("Repair: the program's tree has a node whose parent chain loops; read the plan's log in the "
                          "receipt and tell the Manager, who reports it to the NEXUS daemon's owner.")
         else:
@@ -200,23 +225,27 @@ def hold_class(row):
         return "error"
     if row.get("outcome") != "held":
         return None
-    return "error" if any(str(h).startswith(ERROR_HOLDS) for h in row.get("holds") or ()) else "record"
+    for rec in _hold_records(row):
+        cls = rec.get("class") or HOLD_CLASSES.get(rec.get("kind"))
+        if cls == "error":
+            return "error"
+    return "record"
 
 
 def clears(row):
-    """What would clear this hold, in a few words."""
-    text = " ".join(row.get("holds") or ()) or row.get("error") or ""
+    """What would clear this hold, in a few words, decided from typed hold kinds (never hold prose)."""
     if row.get("outcome") == "error":
         return "read the receipt; the next slot retries"
-    if "not parse" in text:
+    kinds = _hold_kinds(row)
+    if "parse_error" in kinds:
         return f'its Conductor makes the repairs oc.sh records_check "{row.get("program")}" prints'
-    if "Unit N is not live" in text:
+    if "freeze_unavailable" in kinds:
         return "Dan's attended daemon restart makes the freeze verbs live; until then nothing ripens"
-    if "live session" in text:
+    if kinds & {"live_sessions_unclear", "live_socket_unclear"}:
         return "the next slot reads the live sessions again (the Claude host and OpenCode must answer)"
-    if "parent-pointer cycle" in text:
+    if "parent_cycle" in kinds:
         return "the Manager reads the plan's log in the receipt; the program's tree has a parent loop"
-    if text:
+    if kinds or row.get("holds") or row.get("error"):
         return f'the Manager checks the daemon\'s freeze facts (oc.sh frozen "{row.get("program")}"); the next slot retries'
     if still_large(row):
         return ("read its plan (oc.sh archive_cut HANDLE, a dry run): its finished pages are not frozen yet (the sweep's "
@@ -343,9 +372,12 @@ def program_issue(row, extra=""):
     if category == "held_on_purpose" and row.get("paused"):
         from program_cards import since_day
         pause = row["paused"] if isinstance(row["paused"], dict) else {}
-        said = str(pause.get("why") or "paused since " + since_day(pause.get("since")))
-        if said.startswith("paused since"):     # Program Core's answer; a pause it could not tell is never his word
-            said = said.replace("paused", "paused by Dan", 1)
+        if pause.get("confirmed") is True:
+            who = pause.get("by") or "Dan"
+            day = since_day(pause.get("since"))
+            said = f"paused by {who} since {day}"
+        else:
+            said = str(pause.get("why") or "paused as far as can be told")
         return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
                 f"{said} · Release of its already-frozen pages stays his choice · no seal is offered")
     if category == "held_on_purpose":
@@ -360,7 +392,7 @@ def program_issue(row, extra=""):
         return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
                 " · no repair or release is requested")
     hint = clears(row)
-    certain = "not parse" in why and "records_check" in hint  # the helper's repairs are re-parsed, so certain
+    certain = "parse_error" in _hold_kinds(row)  # the helper's repairs are re-parsed, so certain
     return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
             + (f" · {owner}" if owner else "") + f" · Fix: {hint}" + ("" if certain else f" ({HINT})"))
 
@@ -388,11 +420,11 @@ def _sized(rows, what):
 
 
 def cause_class(row):
-    """The kind of fix a held program needs, in two or three words."""
-    text = " ".join(row.get("holds") or ())
+    """The kind of fix a held program needs, in two or three words, decided from typed hold kinds."""
     if row.get("outcome") == "error":
         return "failed run"
-    return ("parse error" if "not parse" in text else "parent cycle" if "cycle" in text else
+    kinds = _hold_kinds(row)
+    return ("parse error" if "parse_error" in kinds else "parent cycle" if "parent_cycle" in kinds else
             "freeze facts unread" if hold_class(row) == "error" else "record hold" if hold_class(row) else "still large")
 
 

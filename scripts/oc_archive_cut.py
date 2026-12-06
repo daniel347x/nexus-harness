@@ -388,28 +388,27 @@ def release_state(facts, frozen_at, now):
     return True, f"released {_date(at, zone)} by {release.get('by')}; grace of {grace:g} days passed"
 
 
-# @beacon[
-#   id=oc-archive-cut@ripeness,
-#   slice_labels=opc-basic,opc-archive,
-#   kind=ast,
-#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed since the later of the release and its freeze (§5.5); 3 freeze.verify answers equal; 4 no pin in its subtree, and no overlap with a live or unclear session's socket subtree in either direction (CF-21 rev 5, oc_freeze.socket_overlap): no socket at or inside it, none above it. Returns the ripe path or every reason it stays. The plan and the per-move recheck both call it on the facts they read.,
-# ]
-def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now, above=()):
-    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays]). `above` is the
-    candidate's ancestors within the program, the root included: a live socket there holds it (CF-21)."""
-    reasons, settings = [], facts["settings"]
+def ripeness_details(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now, above=()):
+    """(path 'window' | 'release' when ripe else None, why it is ripe, [reasons], [typed reason_codes]). `above` is
+    the candidate's ancestors within the program, the root included: a live socket there holds it (CF-21)."""
+    reasons, reason_codes, settings = [], [], facts["settings"]
+
+    def stay(code, text):
+        reason_codes.append(code)
+        reasons.append(text)
     need, zone = int(settings["window_work_days"]), settings["day_zone"]
     status = (entry or {}).get("status")
     if entry is None:
-        reasons.append("marked, but the register holds no freeze for it (a hand mark is adopted at the next refresh)")
+        stay("not_registered",
+             "marked, but the register holds no freeze for it (a hand mark is adopted at the next refresh)")
     elif status != "frozen":
-        reasons.append(f"marked, but the register holds it {status}")
+        stay("not_registered", f"marked, but the register holds it {status}")
     elif not marked or entry.get("unmarked"):
-        reasons.append("the register holds it frozen, but its mark is not on the page")
+        stay("mark_missing", "the register holds it frozen, but its mark is not on the page")
     if entry is not None and entry.get("contested"):
         contest = entry.get("contest") or {}
-        reasons.append(f"contested ({contest.get('event')} {contest.get('at')}"
-                       + (f", {contest['verb']}" if contest.get("verb") else "") + "): unfreeze or reaffirm settles it")
+        stay("contested", f"contested ({contest.get('event')} {contest.get('at')}"
+             + (f", {contest['verb']}" if contest.get("verb") else "") + "): unfreeze or reaffirm settles it")
     path, why = None, None
     frozen_at = oc_freeze._epoch((entry or {}).get("frozen_at"))
     if status == "frozen":
@@ -421,54 +420,79 @@ def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, veri
         elif released:
             path, why = "release", release_why
         else:
-            reasons.append(f"window {waited}/{need} work days" + (f"; {release_why}" if release_why else ""))
+            stay("window", f"window {waited}/{need} work days" + (f"; {release_why}" if release_why else ""))
     answer = (verified or {}).get(identifier)
     if answer != "equal":
-        reasons.append(f"verify: {answer or 'not verified'}")
+        stay("verify", f"verify: {answer or 'not verified'}")
     pins = sorted(set(pinned) & members)
     if pins:
-        reasons.append("pinned: " + ", ".join(p[:8] for p in pins))
+        stay("pinned", "pinned: " + ", ".join(p[:8] for p in pins))
     for where, _node, session in oc_freeze.socket_overlap(sockets, members, above):
-        reasons.append(f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}"
-                       + (", above this root" if where == "above" else ""))
-    return (None, None, reasons) if reasons else (path, why, [])
+        stay("live_socket", f"live session {session.get('id')} ({session.get('why')}) writes {session.get('socket')}"
+             + (", above this root" if where == "above" else ""))
+    return (None, None, reasons, reason_codes) if reasons else (path, why, [], [])
+
+
+# @beacon[
+#   id=oc-archive-cut@ripeness,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=§6.2 for one candidate, from facts only (A-2): 1 the register holds it frozen and uncontested with its mark on the page; 2 W complete work days after its freeze day (§5.4, oc_freeze.waited over the one work-day reader), or a recorded release whose grace has passed since the later of the release and its freeze (§5.5); 3 freeze.verify answers equal; 4 no pin in its subtree, and no overlap with a live or unclear session's socket subtree in either direction (CF-21 rev 5, oc_freeze.socket_overlap): no socket at or inside it, none above it. Delegates to ripeness_details which also emits typed reason_codes so callers never parse reason prose. The plan and the per-move recheck both call it on the facts they read.,
+# ]
+def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, verified, now, above=()):
+    """(path 'window' | 'release' when ripe else None, why it is ripe, [every reason it stays])."""
+    path, why, reasons, _codes = ripeness_details(
+        identifier, entry=entry, marked=marked, members=members, facts=facts,
+        pinned=pinned, sockets=sockets, verified=verified, now=now, above=above)
+    return path, why, reasons
 
 
 # @beacon[
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2, given its ancestors within the program so a live or unclear socket above it holds it, CF-21) or stays with its reasons (G7); every candidate piece records its original parent and its after/before order anchors from the document-order children, so a moved receipt can be reconstructed. It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unresolved live socket or a parent cycle hold the whole program (A-3).,
+#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness_details (§6.2, given its ancestors within the program so a live or unclear socket above it holds it, CF-21) or stays with its reasons and typed reason_codes (G7); every candidate piece records its original parent and its after/before order anchors from the document-order children, so a moved receipt can be reconstructed. It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unresolved live socket or a parent cycle hold the whole program with typed hold_records alongside holds (A-3).,
 # ]
 def plan_cut(root, rows, facts, *, interface=None, now=None):
-    """Pure row planner over the freeze facts → the plan (moves by lane, frozen roots that stay, holds, summary)."""
+    """Pure row planner over the freeze facts → the plan (moves by lane, frozen roots that stay, holds, hold_records, summary)."""
+    import oc_archive_alerts as alerts
     now = time.time() if now is None else now
     root, program, children = program_tree(root, rows)
     root_id = root["id"]
     bundle = facts or {}
     freeze = bundle.get("freeze")
-    holds, warnings = [], []
+    holds, hold_records, warnings = [], [], []
+
+    def add_hold(kind, text):
+        holds.append(text)
+        hold_records.append(alerts.hold_record(kind, text))
+
     if any(parent_cycles(list(program.values()))):
-        holds.append("parent-pointer cycle in the inventory")
+        add_hold("parent_cycle", "parent-pointer cycle in the inventory")
     readable = False
     if facts is None:
-        holds.append(OFFLINE)
+        add_hold("offline", OFFLINE)
     elif bundle.get("unavailable"):
-        holds.append(f"{bundle['unavailable']} (Unit N is not live): nothing ripens before Dan's attended daemon restart")
+        add_hold("freeze_unavailable",
+                 f"{bundle['unavailable']} (Unit N is not live): nothing ripens before Dan's attended daemon restart")
     elif freeze is None or not freeze.get("readable"):
-        holds.append("the freeze facts cannot be read: " + ("; ".join((freeze or {}).get("problems") or []) or "unknown"))
+        add_hold("freeze_facts_unread",
+                 "the freeze facts cannot be read: " + ("; ".join((freeze or {}).get("problems") or []) or "unknown"))
     else:
         readable = True
         register = (freeze.get("status") or {}).get("register") or {}
         if register.get("malformed"):
-            holds.append(f"the freeze register has {register['malformed']} malformed lines: a contest or a thaw may be unread")
+            add_hold("freeze_register_malformed",
+                     f"the freeze register has {register['malformed']} malformed lines: a contest or a thaw may be unread")
         live = bundle.get("live")
         if live is None or not live.get("readable"):
-            holds.append("live sessions unclear: " + ("; ".join((live or {}).get("notes") or []) or "not read"))
+            add_hold("live_sessions_unclear",
+                     "live sessions unclear: " + ("; ".join((live or {}).get("notes") or []) or "not read"))
         for gap in (bundle.get("sockets") or {}).get("unresolved") or ():
-            holds.append(f"live session {gap['session']}'s socket {gap['socket']} {gap['why']}: unclear, so every page stays")
+            add_hold("live_socket_unclear",
+                     f"live session {gap['session']}'s socket {gap['socket']} {gap['why']}: unclear, so every page stays")
         if bundle.get("verify_problem"):
-            holds.append(bundle["verify_problem"])
+            add_hold("verify_failed", bundle["verify_problem"])
         warnings.extend(f"journal: {p}" for p in freeze.get("problems") or ())
     settings = (freeze or {}).get("settings") or oc_freeze.window_settings()
     if settings.get("idle_release_after_days"):
@@ -510,17 +534,20 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
                  "marked": freeze_tag in oc_freeze._norm(row.get("tags")),
                  "frozen": {k: entry.get(k) for k in ("frozen_at", "basis", "basis_ref", "by", "status", "contested",
                                                       "fingerprint", "node_count")} if entry else None}
-        path, why, reasons = None, None, []
+        path, why, reasons, reason_codes = None, None, [], []
         if readable:
-            path, why, reasons = ripeness(identifier, entry=entry, marked=piece["marked"], members=members,
-                                          facts=freeze, pinned=pinned, sockets=bundle.get("sockets"),
-                                          verified=bundle.get("verified"), now=now, above=ancestors(identifier))
+            path, why, reasons, reason_codes = ripeness_details(
+                identifier, entry=entry, marked=piece["marked"], members=members,
+                facts=freeze, pinned=pinned, sockets=bundle.get("sockets"),
+                verified=bundle.get("verified"), now=now, above=ancestors(identifier))
         if holds:
-            path, reasons = None, [*reasons, "the program is held: " + holds[0]]
+            path = None
+            reasons = [*reasons, "the program is held: " + holds[0]]
+            reason_codes = [*reason_codes, "held"]
         if path:
             moves.append({**piece, "ripe": path, "why": why})
         else:
-            stays.append({**piece, "reasons": reasons})
+            stays.append({**piece, "reasons": reasons, "reason_codes": reason_codes})
     interface = registry_in_inventory(interface or {}, [*program.values()])
     sessions = interface.get("sessions") or []
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
@@ -541,8 +568,8 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
     live = bundle.get("live") or {}
     return {"program": [e for e in moves if e["level"] == "program"],
             "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays, "holds": holds,
-            "candidates": found, "number": int(newest.get("number") or 0), "registry": sessions,
-            "summary": summary, "warnings": list(dict.fromkeys(warnings)),
+            "hold_records": hold_records, "candidates": found, "number": int(newest.get("number") or 0),
+            "registry": sessions, "summary": summary, "warnings": list(dict.fromkeys(warnings)),
             "facts": {"window_work_days": settings.get("window_work_days"), "day_zone": settings.get("day_zone"),
                       "release_grace_days": settings.get("release_grace_days"),
                       "work_days": ((freeze or {}).get("work") or {}).get("days"),
@@ -559,7 +586,10 @@ def plan_from_snapshot(snapshot, program, dock_tags):
     interface = decode_record(root.get("note"), "program_interface") or {}  # the Dock's Conductor number only
     output = plan_cut(root, rows, None, interface=interface)
     if any(w.startswith("parent_pointer_cycle") for w in inventory["warnings"]):
-        output["holds"].append("parent-pointer cycle in the snapshot")
+        import oc_archive_alerts as alerts
+        msg = "parent-pointer cycle in the snapshot"
+        output["holds"].append(msg)
+        output.setdefault("hold_records", []).append(alerts.hold_record("parent_cycle", msg))
     output["warnings"] = list(dict.fromkeys(snapshot.get("read_warnings", []) + inventory["warnings"] + output["warnings"]))
     output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
     return output

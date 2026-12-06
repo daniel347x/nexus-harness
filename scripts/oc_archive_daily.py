@@ -82,17 +82,25 @@ def short(text, n=60):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
-WAIT_CLASSES = (("window", "window"), ("verify", "verify"), ("contested", "contested"), ("pinned", "pinned"),
-                ("live session", "live socket"), ("marked, but", "not registered"),
-                ("the register holds it frozen, but", "mark missing"), ("the program is held", "held"))
+WAIT_LABELS = {
+    "window": "window",
+    "verify": "verify",
+    "contested": "contested",
+    "pinned": "pinned",
+    "live_socket": "live socket",
+    "not_registered": "not registered",
+    "mark_missing": "mark missing",
+    "held": "held",
+}
 
 
 def waiting(plan):
-    """{'roots', 'bytes', 'by': {class: roots}} of the frozen roots that stay, by their first reason (G7)."""
+    """{'roots', 'bytes', 'by': {class: roots}} of the frozen roots that stay, by their first typed reason code (G7)."""
     by = {}
     for entry in plan.get("stays") or ():
-        first = (entry.get("reasons") or ["?"])[0]
-        word = next((w for prefix, w in WAIT_CLASSES if first.startswith(prefix)), first[:40])
+        codes = entry.get("reason_codes") or ()
+        code = codes[0] if codes else None
+        word = WAIT_LABELS.get(code, str(code) if code else "unknown")
         by[word] = by.get(word, 0) + 1
     return {"roots": len(plan.get("stays") or ()), "bytes": sum(e["bytes"] for e in plan.get("stays") or ()), "by": by}
 
@@ -157,7 +165,9 @@ async def one_program(wf, program, args):
         row["title"] = cut.title(root)
         misread = alerts.quick_records_error(interface, root.get("note"))
         if misread:
-            row.update(outcome="held", eligible=0, kept=0, holds=[misread], moves=0, owner=alerts.owner_probe(interface))
+            row.update(outcome="held", eligible=0, kept=0, holds=[misread],
+                       hold_records=[alerts.hold_record("parse_error", misread)], moves=0,
+                       owner=alerts.owner_probe(interface))
             raise _Held
         if quick_policy(html.unescape(root.get("note") or "")):
             row.update(outcome="quick", eligible=0, kept=0, holds=[], moves=0)  # sealed and archived whole, never cut
@@ -173,7 +183,8 @@ async def one_program(wf, program, args):
             plan["warnings"] = root.get("_read_warnings", []) + plan["warnings"]
             cut.print_plan(plan)
         row.update(eligible=plan["summary"]["eligible"]["bytes"], kept=plan["summary"]["kept"]["bytes"],
-                   holds=plan_holds(plan), moves=len(plan["program"]) + len(plan["working"]),
+                   holds=plan_holds(plan), hold_records=list(plan.get("hold_records") or []),
+                   moves=len(plan["program"]) + len(plan["working"]),
                    candidates=len(plan["candidates"]), waiting=waiting(plan), freeze_facts=plan.get("facts") or {})
         if row["holds"]:
             row["outcome"] = "held"
@@ -189,7 +200,9 @@ async def one_program(wf, program, args):
             if receipt:
                 row.update(outcome="cut", dock=receipt["dock_ap"] or receipt["dock"])
             else:
-                row.update(outcome="held", holds=["all planned frozen roots were kept by their recheck"])
+                msg = "all planned frozen roots were kept by their recheck"
+                row.update(outcome="held", holds=[msg],
+                           hold_records=[alerts.hold_record("recheck_kept_all", msg)])
         if row["outcome"] == "held":
             row["owner"] = alerts.owner_probe(interface)
     except _Held:

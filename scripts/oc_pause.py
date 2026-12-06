@@ -128,22 +128,61 @@ def render(core: str, record: dict) -> str:
     return "\n".join(lines)
 
 
+def _yaml_fence_spans(note: str) -> list[tuple[int, int]]:
+    """(body_start, body_end) char offsets of genuine fenced yaml/yml/plain code blocks in ``note``."""
+    spans: list[tuple[int, int]] = []
+    pos, open_start = 0, None
+    for raw in note.splitlines(keepends=True):
+        s = raw.strip()
+        end = pos + len(raw)
+        if open_start is None:
+            if s.startswith("```"):
+                info = s[3:].strip().lower()
+                if info in ("", "yaml", "yml"):
+                    open_start = end
+        elif s.startswith("```"):
+            spans.append((open_start, pos))
+            open_start = None
+        pos = end
+    return spans
+
+
 def mapping_span(note: str) -> tuple[int, int] | None:
-    """(start, end) offsets of the root note's ``program_pause`` mapping: its line and every line beneath it, up to
-    a fence or the next line at the left margin (trailing blank lines left out); None with no block."""
-    lines = note.split("\n")
-    first = next((i for i, line in enumerate(lines) if re.match(r"program_pause[ \t]*:", line)), None)
-    if first is None:
-        return None
-    last = first
-    for i in range(first + 1, len(lines)):
-        line = lines[i]
-        if re.match(r"[ \t]*```", line) or line[:1].strip():
-            break
-        if line.strip():
-            last = i
-    start = sum(len(line) + 1 for line in lines[:first])
-    return start, start + len("\n".join(lines[first:last + 1]))
+    """(start, end) offsets of the root note's ``program_pause`` YAML mapping inside a fenced YAML block, located
+    through PyYAML's AST (``yaml.compose``) rather than raw-line matching; None when no YAML fence holds it."""
+    import html
+    import yaml
+    for body_start, body_end in _yaml_fence_spans(note):
+        body = note[body_start:body_end]
+        unescaped = False
+        try:
+            doc = yaml.compose(body)
+        except yaml.YAMLError:
+            try:
+                doc = yaml.compose(html.unescape(body))
+                unescaped = True
+            except yaml.YAMLError:
+                continue
+        if not isinstance(doc, yaml.MappingNode):
+            continue
+        pairs = doc.value
+        for idx, (k_node, v_node) in enumerate(pairs):
+            if isinstance(k_node, yaml.ScalarNode) and k_node.value == "program_pause":
+                if unescaped:
+                    body_lines = body.splitlines(keepends=True)
+                    start_line = k_node.start_mark.line
+                    end_line = (pairs[idx + 1][0].start_mark.line if idx + 1 < len(pairs)
+                                else len(body_lines))
+                    while end_line > start_line + 1 and not body_lines[end_line - 1].strip():
+                        end_line -= 1
+                    start = body_start + sum(len(x) for x in body_lines[:start_line])
+                    chunk = "".join(body_lines[start_line:end_line]).rstrip("\r\n")
+                    return start, start + len(chunk)
+                rel_start = k_node.start_mark.index
+                rel_end = pairs[idx + 1][0].start_mark.index if idx + 1 < len(pairs) else v_node.end_mark.index
+                chunk = body[rel_start:rel_end].rstrip("\r\n")
+                return body_start + rel_start, body_start + rel_start + len(chunk)
+    return None
 
 
 def closing_lines(note: str) -> str:

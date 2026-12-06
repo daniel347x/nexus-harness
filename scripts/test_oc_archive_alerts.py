@@ -18,6 +18,9 @@ PARSE_HOLD = ("quick program records do not parse (root note policy/quick_state:
 RECORD_HOLD = ("the daemon has no node.freeze.status yet (Unit N is not live): nothing ripens before Dan's attended "
                "daemon restart")
 FACTS_HOLD = "the freeze facts cannot be read: the register and journal did not answer"
+PARSE_REC = alerts.hold_record("parse_error", PARSE_HOLD)
+RECORD_REC = alerts.hold_record("freeze_unavailable", RECORD_HOLD)
+FACTS_REC = alerts.hold_record("freeze_facts_unread", FACTS_HOLD)
 
 BAD_QUICK_ROOT = """⚡ Quick program.
 
@@ -54,13 +57,16 @@ def test_a_quick_root_whose_records_do_not_parse_is_named_not_read_as_full():
     assert alerts.quick_records_error({"seed": {"kind": "full"}}, "no policy here") is None
 
 
-def row(program, outcome="held", holds=(), size=0, title="Program"):
-    return {"program": program, "title": title, "outcome": outcome, "holds": list(holds), "tree_bytes": size}
+def row(program, outcome="held", holds=(), hold_records=None, size=0, title="Program"):
+    out = {"program": program, "title": title, "outcome": outcome, "holds": list(holds), "tree_bytes": size}
+    if hold_records is not None:
+        out["hold_records"] = list(hold_records)
+    return out
 
 
 def test_classes_summary_and_issue_lines():
-    rows = [row("[ap:ERR001]", holds=[PARSE_HOLD], size=13 * MIB),
-            row("[ap:REC001]", holds=[RECORD_HOLD], size=24 * MIB),
+    rows = [row("[ap:ERR001]", holds=[PARSE_HOLD], hold_records=[PARSE_REC], size=13 * MIB),
+            row("[ap:REC001]", holds=[RECORD_HOLD], hold_records=[RECORD_REC], size=24 * MIB),
             row("[ap:FAIL01]", outcome="error", size=None) | {"error": "RuntimeError: scry failed"},
             row("[ap:CLEAN1]", outcome="nothing_to_cut")]
     report = {"programs": rows}
@@ -75,9 +81,9 @@ def test_classes_summary_and_issue_lines():
 
 
 def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
-    report = {"programs": [row("[ap:BIG001]", holds=[RECORD_HOLD], size=23 * MIB),
-                           row("[ap:SMALL1]", holds=[RECORD_HOLD], size=1 * MIB),
-                           row("[ap:ERR001]", holds=[PARSE_HOLD], size=13 * MIB)]}
+    report = {"programs": [row("[ap:BIG001]", holds=[RECORD_HOLD], hold_records=[RECORD_REC], size=23 * MIB),
+                           row("[ap:SMALL1]", holds=[RECORD_HOLD], hold_records=[RECORD_REC], size=1 * MIB),
+                           row("[ap:ERR001]", holds=[PARSE_HOLD], hold_records=[PARSE_REC], size=13 * MIB)]}
     assert alerts.standing_holds(report, tmp_path, NOW - timedelta(days=1)) == []
     issues = alerts.standing_holds(report, tmp_path, NOW)
     assert len(issues) == 1 and "[ap:BIG001] has been held since" in issues[0] and "(1 day)" in issues[0]
@@ -89,8 +95,8 @@ def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
 
 def test_report_issues_name_every_held_program_errors_first():
     report = {"apply": True, "archives": [],
-              "programs": [row("[ap:ERR001]", holds=[PARSE_HOLD], size=4 * MIB, title="MCI"),
-                           row("[ap:REC001]", holds=[RECORD_HOLD], size=24 * MIB)]}
+              "programs": [row("[ap:ERR001]", holds=[PARSE_HOLD], hold_records=[PARSE_REC], size=4 * MIB, title="MCI"),
+                           row("[ap:REC001]", holds=[RECORD_HOLD], hold_records=[RECORD_REC], size=24 * MIB)]}
     issues = schedule.report_issues(report)
     assert len(issues) == 2 and issues[0].startswith("MCI [ap:ERR001] · archived 0.0 MiB · remaining 4.0 MiB")
     assert "[ap:REC001]" in issues[1] and alerts.HINT in issues[1]  # every held program is named (ruling 32YZXP)
@@ -241,17 +247,18 @@ def test_owner_probe_handles_antigravity_conductors_and_never_calls_unknown_gone
 
 
 def test_repair_text_is_a_ready_to_send_instruction_for_the_owning_conductor():
-    held = row("[ap:6MU3WV]", size=13 * MIB, title="Conversation view", holds=[
-        "quick program records do not parse (root note policy/quick_state: expected <block end>, but found "
-        "'<scalar>' at note line 71 (x…))",
-        FACTS_HOLD])
+    parse_msg = ("quick program records do not parse (root note policy/quick_state: expected <block end>, but found "
+                 "'<scalar>' at note line 71 (x…))")
+    held = row("[ap:6MU3WV]", size=13 * MIB, title="Conversation view", holds=[parse_msg, FACTS_HOLD],
+               hold_records=[alerts.hold_record("parse_error", parse_msg), FACTS_REC])
     text = alerts.repair_text(held)
     assert ("quick program records do not parse" in text and "note line 71" in text
             and 'oc.sh records_check "[ap:6MU3WV]"' in text)
     assert "nothing in your records" in text and 'oc.sh archive_daily --program "[ap:6MU3WV]"' in text
-    quick = alerts.repair_text(row("[ap:XBGJFE]", size=MIB // 4, holds=[
-        "quick program records do not parse (root note policy/quick_state: found unknown escape character 'w' "
-        "at note line 53 (record: …))"]))
+    quick_msg = ("quick program records do not parse (root note policy/quick_state: found unknown escape character 'w' "
+                 "at note line 53 (record: …))")
+    quick = alerts.repair_text(row("[ap:XBGJFE]", size=MIB // 4, holds=[quick_msg],
+                                   hold_records=[alerts.hold_record("parse_error", quick_msg)]))
     assert 'oc.sh records_check "[ap:XBGJFE]"' in quick and "exact replacement text" in quick
 
 
@@ -343,10 +350,11 @@ def test_a_dry_runs_would_cut_is_judged_by_what_it_would_move():
 
 
 def sized_report(sizes):
-    holds = [PARSE_HOLD, RECORD_HOLD, FACTS_HOLD]
+    holds = [(PARSE_HOLD, PARSE_REC), (RECORD_HOLD, RECORD_REC), (FACTS_HOLD, FACTS_REC)]
     rows = []
     for n, size in enumerate(sizes):
-        r = row(f"[ap:SZ{n:04}]", holds=[holds[n % 3]], size=size, title=f"Program {n}")
+        h, rec = holds[n % 3]
+        r = row(f"[ap:SZ{n:04}]", holds=[h], hold_records=[rec], size=size, title=f"Program {n}")
         if size == "absent":
             del r["tree_bytes"]  # a receipt from before sizes were recorded
         rows.append(r)
@@ -384,7 +392,7 @@ def test_five_programs_needing_a_fix_are_all_named_on_status_and_managers(tmp_pa
     report = sized_report([MIB * (n + 1) for n in range(15)])  # 10 of 15 need a fix (two of every three)
     state = status_for(tmp_path, report)
     assert len(state["fixes"]) == 10 and all(f"[ap:SZ{n:04}]" in " ".join(state["fixes"]) for n in range(15) if n % 3 != 1)
-    five = {"apply": True, "programs": [row(f"[ap:FX{n:04}]", holds=[PARSE_HOLD],
+    five = {"apply": True, "programs": [row(f"[ap:FX{n:04}]", holds=[PARSE_HOLD], hold_records=[PARSE_REC],
                                             size=(n + 1) * MIB) for n in range(5)]}
     folder = tmp_path / "daily" / "schedule"
     (tmp_path / "daily" / "daily-20261124T200000Z.json").write_text(json.dumps(five))
@@ -425,7 +433,8 @@ def paused_row(program="[ap:PAUSED]", **fields):
     return {"program": program, "title": "Program · Paused program", "outcome": "nothing_to_cut",
             "tree_bytes": 8 * MIB, "holds": [], "eligible": 0,
             "freeze_facts": {"work_days": [], "release": None, "live": []},
-            "paused": {"since": None, "why": "paused since Nov 24"}, **fields}
+            "paused": {"since": NOW.timestamp(), "by": "Dan", "confirmed": True, "why": "paused since Nov 24"},
+            **fields}
 
 
 def test_u03_a_quick_seal_held_on_dans_pause_is_silent_like_the_age_hold(tmp_path):
@@ -470,12 +479,12 @@ def test_u03_a_paused_program_whose_own_fault_still_needs_a_fix():
     """§6.5, A4: Dan's pause answers no repair question: the same paused row is held on purpose when whole and
     needs_a_fix when its hold is a fault, so the fault is named and repaired whatever Dan's word is."""
     assert alerts.notice_class(paused_row()) == "held_on_purpose"                 # whole: his own mark
-    row = paused_row(outcome="held", holds=["the freeze facts cannot be read: the register and journal did not answer"])
+    row = paused_row(outcome="held", holds=[FACTS_HOLD], hold_records=[FACTS_REC])
     assert alerts.notice_class(row) == "needs_a_fix" and alerts.hold_class(row) == "error"
     assert "Fix:" in alerts.program_issue(row)
     record = paused_row(outcome="held", holds=["no keep list recorded"])
     assert alerts.notice_class(record) == "needs_a_fix" and alerts.hold_class(record) == "record"
-    faulted = paused_row(outcome="held", holds=[PARSE_HOLD])
+    faulted = paused_row(outcome="held", holds=[PARSE_HOLD], hold_records=[PARSE_REC])
     assert alerts.notice_class(faulted) == "needs_a_fix" and "records_check" in alerts.program_issue(faulted)
 
 
@@ -597,3 +606,32 @@ def test_day_one_sweep_freeze_on_released_program_is_held_on_purpose():
     assert alerts.notice_class(fresh) == "held_on_purpose"
     line = alerts.program_issue(fresh)
     assert "sweep froze 196 pages this run" in line and "Fix:" not in line
+
+
+def test_typed_hold_records_and_wait_codes_ignore_prose_rewording():
+    """Typed holds, pause source, and waiting reason_codes decide classification even when prose is completely reworded."""
+    reworded_parse = row("[ap:RW0001]", holds=["completely different wording"],
+                         hold_records=[alerts.hold_record("parse_error", "completely different wording")],
+                         size=5 * MIB)
+    assert alerts.hold_class(reworded_parse) == "error"
+    assert alerts.cause_class(reworded_parse) == "parse error"
+    assert "records_check" in alerts.clears(reworded_parse)
+    assert alerts.HINT not in alerts.program_issue(reworded_parse)
+    reworded_rec = row("[ap:RW0002]", holds=["quick program records do not parse"],
+                       hold_records=[alerts.hold_record("live_sessions_unclear", "quick program records do not parse")],
+                       size=5 * MIB)
+    assert alerts.hold_class(reworded_rec) == "record"
+    assert alerts.cause_class(reworded_rec) == "record hold"
+    assert "live sessions again" in alerts.clears(reworded_rec)
+    # Pause source uses confirmed flag, never 'paused since' prefix matching.
+    confirmed = paused_row(paused={"since": NOW.timestamp(), "by": "Dan", "confirmed": True, "why": "reworded text"})
+    assert "paused by Dan since Nov 24" in alerts.program_issue(confirmed)
+    unconfirmed = paused_row(paused={"since": None, "by": None, "confirmed": False, "why": "paused since unconfirmed"})
+    assert "paused by Dan" not in alerts.program_issue(unconfirmed)
+    assert "paused since unconfirmed" in alerts.program_issue(unconfirmed)
+    # daily.waiting classifies strictly from reason_codes, never reasons text.
+    w = daily.waiting({"stays": [
+        {"bytes": 100, "reasons": ["window 0/2"], "reason_codes": ["live_socket"]},
+        {"bytes": 200, "reasons": ["completely custom text"], "reason_codes": ["window"]},
+    ]})
+    assert w == {"roots": 2, "bytes": 300, "by": {"live socket": 1, "window": 1}}

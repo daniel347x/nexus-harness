@@ -320,7 +320,8 @@ def test_u03_pause_hold_reads_program_core_fresh_and_counts_no_answer_as_in_forc
     note = paused_root()
     core_over(monkeypatch, note=note, indexed=False)
     held = asyncio.run(st.pause_hold('PROG01', note))
-    assert held['since'] == PAUSED and held['why'].startswith('paused since ')
+    assert held['since'] == PAUSED and held['confirmed'] is True and held['by'] == 'Dan'
+    assert held['why'].startswith('paused since ')
     lifted = paused_root(lifted=PAUSED + 60)
     core_over(monkeypatch, note=lifted, indexed=False)
     assert asyncio.run(st.pause_hold('PROG01', lifted)) is None
@@ -329,8 +330,8 @@ def test_u03_pause_hold_reads_program_core_fresh_and_counts_no_answer_as_in_forc
     assert asyncio.run(st.pause_hold('PROG01', note)) is None
     core_over(monkeypatch, note=quick_root('done'), indexed=False)         # its read did not see the block
     told = asyncio.run(st.pause_hold('PROG01', note))
-    assert told == {'since': None, 'why': 'paused as far as can be told: Program Core read no pause in a root that '
-                                          'holds one'}
+    assert told == {'since': None, 'by': None, 'confirmed': False,
+                    'why': 'paused as far as can be told: Program Core read no pause in a root that holds one'}
     doubled = paused_root() + pause_block()
     core_over(monkeypatch, note=doubled, indexed=False)
     unknown = asyncio.run(st.pause_hold('PROG01', doubled))
@@ -350,6 +351,8 @@ def test_accepts_and_session_star_counts(monkeypatch):
     card = {'result': {'state': 'done', 'at': 1}, 'owed': {'items': []}}
     row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': card}, latest={}))[0]
     assert row['accepts'] is True
+    assert st.marked_quick('```yaml\npolicy: {profile: quick}\nquick_state:\n  bad: "\\w"\n```\n') is True
+    assert st.marked_quick('Plain prose mentioning\nprofile: quick\noutside any YAML fence.\n') is False
     owing = {**card, 'owed': {'items': ['Dan: look']}}
     assert asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': owing}, latest={}))[0]['accepts'] is False
     import sqlite3

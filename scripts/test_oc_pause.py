@@ -517,3 +517,19 @@ def test_help_shows_the_three_forms():
                  'oc.sh pause "[ap:ROOT]" --undo --by Dan [--ref "[ap:…]"] [--via …] [--json] [--dry-run]',
                  'oc.sh pause "[ap:ROOT]" --status [--json]'):
         assert form in text
+
+
+def test_mapping_span_reads_yaml_fence_ast_and_ignores_prose():
+    prose_only = "Some notes:\nprogram_pause:\n  by: Dan\n"
+    assert oc_pause.mapping_span(prose_only) is None
+    with_prose_and_fence = (
+        "Prose mentioning\nprogram_pause: not a block\n\n"
+        "```yaml\n"
+        "program_pause:\n"
+        '  paused_at: "2026-12-05T00:00:00Z"\n'
+        "  by: Dan\n"
+        "```\n"
+    )
+    span = oc_pause.mapping_span(with_prose_and_fence)
+    assert span is not None
+    assert with_prose_and_fence[span[0]:span[1]] == 'program_pause:\n  paused_at: "2026-12-05T00:00:00Z"\n  by: Dan'

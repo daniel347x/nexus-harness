@@ -42,11 +42,65 @@ def unescape(note: str | None) -> str:
     return html.unescape(note or '')
 
 
+def _yaml_fence_bodies(text: str) -> list[str]:
+    """Bodies of genuine fenced yaml/yml/plain code blocks in ``text``."""
+    bodies, open_fence, buf = [], False, []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not open_fence:
+            if s.startswith("```"):
+                info = s[3:].strip().lower()
+                if info in ("", "yaml", "yml"):
+                    open_fence, buf = True, []
+        elif s.startswith("```"):
+            bodies.append("\n".join(buf))
+            open_fence, buf = False, []
+        else:
+            buf.append(line)
+    return bodies
+
+
+def _policy_profile_in_yaml(body: str) -> str | None:
+    """Parse ``policy.profile`` as YAML from a fenced block, isolating the ``policy:`` mapping if a sibling section
+    (such as a malformed ``quick_state:``) broke the whole block's YAML parse."""
+    import yaml
+    candidates = [body]
+    lines = body.splitlines()
+    for i, line in enumerate(lines):
+        if line and not line[0].isspace() and line.lstrip().startswith("policy:"):
+            end = next((j for j in range(i + 1, len(lines))
+                        if lines[j] and not lines[j][0].isspace() and not lines[j].startswith("#")), len(lines))
+            candidates.append("\n".join(lines[i:end]))
+            break
+    for chunk in candidates:
+        try:
+            doc = yaml.safe_load(chunk)
+        except yaml.YAMLError:
+            continue
+        if isinstance(doc, dict):
+            policy = doc.get("policy")
+            if isinstance(policy, dict) and policy.get("profile") is not None:
+                return str(policy.get("profile"))
+    return None
+
+
+def marked_quick(text: str, iface: dict | None = None) -> bool:
+    """Whether a root note declares a quick program via typed ``program_interface.seed.kind`` or YAML ``policy.profile``
+    inside a fenced YAML block (never raw-text regex outside YAML blocks)."""
+    seed = (iface or {}).get("seed") if isinstance(iface, dict) else None
+    if isinstance(seed, dict) and str(seed.get("kind") or "") == "quick":
+        return True
+    for body in _yaml_fence_bodies(text):
+        if _policy_profile_in_yaml(body) == "quick":
+            return True
+    return False
+
+
 # @beacon[
 #   id=oc-seal-status@parse_root,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus policy and quick_state determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
+#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus YAML-parsed policy and quick_state (and marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
 # ]
 def parse_root(note: str | None) -> dict:
     """Pure root identity and lifecycle, shared by pick, admission and seal.
@@ -73,7 +127,7 @@ def parse_root(note: str | None) -> dict:
     first = text.lstrip().partition("\n")[0].casefold()
     promoted = ("promot" in first and "full procedure" in first) or ("[ap:qe4rxd]" in first and "governs" in first)
     broken = records.summary(records.check_note(text, keys=["policy", "quick_state"])) if not quick else ""
-    marked = bool(re.search(r"^\s*profile\s*:\s*quick\b", text, re.M))
+    marked = marked_quick(text, iface)
     candidate = not promoted and bool((quick and quick[1].get("state") == "done") or (marked and broken))
     quick_error = (f"quick program records do not parse: {broken}" if marked and broken else
                    identity_error if candidate else None)
@@ -313,10 +367,11 @@ async def pause_hold(core: str, note: str | None) -> dict | None:
     except Exception as error:  # noqa: BLE001 — no answer: the pause counts as in force (§5.4)
         pause, why = {}, f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'
     if pause.get('in_force'):
-        return {'since': pause.get('since'), 'why': 'paused since ' + since_day(pause.get('since'))}
+        return {'since': pause.get('since'), 'by': pause.get('by') or 'Dan', 'confirmed': True,
+                'why': 'paused since ' + since_day(pause.get('since'))}
     if pause.get('in_force') is False:
         return None
-    return {'since': None, 'why': 'paused as far as can be told: ' + why}
+    return {'since': None, 'by': None, 'confirmed': False, 'why': 'paused as far as can be told: ' + why}
 
 
 def known_cores() -> set[str]:
