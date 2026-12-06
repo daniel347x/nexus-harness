@@ -871,7 +871,7 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
-#   comment=Assemble normalized Neon account evidence without counting pooled history as another allowance; unknown burn supplies neither a cold ratio nor a runaway comparison, and replay never imports today's native reading.,
+#   comment=Assemble normalized Neon evidence with named or explicitly unattributed scope, never another pooled allowance; unknown burn supplies neither a cold ratio nor a runaway comparison and replay imports no live reading.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
@@ -934,7 +934,10 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
                                                         for row in native_readings),
                              active_account=next(((row.get("account") or {}).get("label") for row in native_readings
                                                   if (row.get("account") or {}).get("active") is True), None),
-                             band_scope="pooled unattributed history" if pooled else "named account observations; pooled history excluded")
+                             band_scope=("pooled unattributed history" if pooled else
+                                         "current native observation; account identity unknown"
+                                         if (first.get("account") or {}).get("label") == "unattributed" else
+                                         "named account observations; pooled history excluded"))
         for window in native_family["windows"]:
             window["estimated"] = pooled
     # Current launch capability is not a historical meter observation.

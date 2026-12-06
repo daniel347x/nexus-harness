@@ -240,3 +240,23 @@ def test_cli_enrollment_and_declaration_are_metadata_only(capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["proof"]["kind"] == "operator_declared" and result["attempted"] is False
     assert neon.native_state().get("last_attempt_at") is None
+
+
+def test_unattributed_native_quota_is_not_described_as_a_named_account(tmp_path, monkeypatch):
+    import oc_posture as posture
+    import usage_db_store
+    import usage_db_quota as quota
+    reading = {"id": "neon:unattributed", "provider": "neon", "ok": True, "source": "native fixture",
+               "account": {"label": "unattributed", "origin": "discovered"},
+               "provider_data": {"measurement": "native"}, "windows": [
+                   {"id": "weekly", "kind": "weekly", "percent_used": 10, "resets_at": NOW + 86400}]}
+    monkeypatch.setattr(posture, "subscription_readings", lambda *a, **kw: [reading])
+    db = usage_db_store.connect(tmp_path / "unattributed.sqlite3")
+    quota.ensure_schema(db)
+    report = posture.build_posture(db, now=NOW, replay=False, queue=None, queue_source="fixture",
+                                   queue_error=None, view={}, view_error=None, cards={})
+    family = next(row for row in report["families"] if row["family"] == "neon")
+    assert family["enrolled_account_count"] == 0 and family["active_account"] is None
+    assert family["band_scope"] == "current native observation; account identity unknown"
+    assert family["band"] is None
+    db.close()
