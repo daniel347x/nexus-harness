@@ -3818,7 +3818,7 @@ def claimed_fork_calls(host) -> set:
 
 # @beacon[
 #   id=oc-seat@start_manager_fork,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
 #   comment=The one Manager fork entry: preserve runtime-bound role/call/context proofs and in-lock cap/claim; forward the GPT-6.2 replay override to the OpenCode starter. Claude passes --login into quota-account admission and OpenCode refuses that flag without touching Claude. Keep model/level inheritance cold-model warnings result AP cleanup opening doctrine and doorbells; gather held-back groups after Manager proof and save them without delaying the first message. The Claude fork's labels come from engine.meta.vocab (no socket, no line).,
 # ]

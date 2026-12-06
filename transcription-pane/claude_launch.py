@@ -368,7 +368,7 @@ def _reach_host(client, start_host, clock, sleep):
 
 # @beacon[
 #   id=opc-pane@launch_manager,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
 #   comment=New Manager: names the browser-allocated UUID (recording any typed manager_session in SessionNames and host launch labels), then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then the operator launcher's exact run_launch (compose, publish, one host launch with role Manager). A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
 # ]

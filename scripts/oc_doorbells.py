@@ -188,7 +188,7 @@ def manager_number(record, session_numbers=None):
 
 # @beacon[
 #   id=oc-doorbells@manager_scopes,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-manager,
 #   kind=ast,
 #   comment=Claude Manager scopes keyed by execution_id: host role Manager is authority; the Manager-Session number comes solely from manager_number (host labels.manager_session, record.manager_session, or typed SessionNames.manager_sessions()[native_uuid]), never from display titles or transcript prose.,
 # ]

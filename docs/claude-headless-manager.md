@@ -92,6 +92,34 @@ warning goes to stderr and the launch record (`drifted`, `drift`; the `prompt_dr
 `scripts/test_claude_doctrine_drift.py` fails on it, so whoever edits the doctrine sees it at edit time.
 Missing frontmatter still refuses (there is nothing to compose), as does any warning under `--strict`.
 
+### Native Neon Manager composition
+
+`claude_headless.manager.compose_agy_manager_prompt()` composes the same body-only
+`agents/agent/manager.md` doctrine for Antigravity's `systemPrompt.append` interface. Its
+opening explicitly overrides the native coding persona; it does not claim replace-mode
+support. The shared exact-anchor machinery adapts Workflowy discovery, context, large-result
+delivery and file-search mechanics. The closing native runtime uses `mcp_workflowy_*`,
+`mcp_context_context_status`, `run_command` and `manage_task`, absolute project paths from the
+isolated launch workspace, script-started workers and the existing Manager self-fork entry.
+It does not install a second persona file or use Claude's Agent definitions.
+
+The result includes the source and prompt hashes, byte count, applied overrides, drift
+warnings and `doctrine_source` for the existing native launch. Drift warns by default;
+`strict=True` is the explicit composition check. The native host stores `role: "Manager"`
+and the typed Manager-Session label, while a Manager fork remains a worker with inherited
+relay lineage. Host execution `agy-UUID` and native conversation identity stay separate.
+
+The trial interaction is idle-Send and explicit same-conversation reconnect; reading and
+Refine do not wake the Manager. Native interrupt, mid-turn injection and live model switching
+are not added here. Context keeps the native measured planning reference and advisory
+preparation guidance, currently 0.90 with strong concern at 0.95. An explicit target is
+echoed in both advisory fields; no context cutoff gates launch, Send or native self-fork.
+Native compaction's requested 100 percent override still has no verified effective readback.
+History archiving and Desk transcript-memory indexing remain outside this trial.
+
+Fresh launches compose from disk. Native host changes need its documented warm activation;
+App server changes use the App's guarded quiet restart, and browser assets need a page reload.
+
 After those replacements the composer also checks a short residual watchlist: `OpenCode's own`,
 `OpenCode gotcha`, the `subagent` tool, `manager-quick`, and `--fork-from`. New unsupported mechanics
 can appear outside the five exact anchors. Results include `warnings`; prepare/launch/restart print

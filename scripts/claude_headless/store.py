@@ -254,6 +254,9 @@ class Store:
           kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
           body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
         CREATE INDEX IF NOT EXISTS agy_records_by_owner ON agy_records(host_uuid,kind);
+        CREATE INDEX IF NOT EXISTS agy_records_by_role
+          ON agy_records(json_extract(body,'$.role'),host_uuid)
+          WHERE kind='execution' AND record_key='';
         CREATE TABLE IF NOT EXISTS agy_events(
           seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL,
@@ -680,15 +683,22 @@ class Store:
     #   id=opc@Store.agy_select,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Read native executions from their launch selector indexes or host primary key; program and parent compare verbatim, socket uses the existing Catalog socket_core rule, with no history scan or implicit row cap.,
+    #   comment=Read native executions by indexed stored role or launch identity; program and parent compare verbatim, socket uses Catalog normalization, and role selection reads only execution metadata without transcript scans or an implicit cap.,
     # ]
     def agy_select(self, by, value):
-        """Read exact indexed launch facts; socket uses the Catalog's normalization, parent never does."""
+        """Read indexed role or launch facts; role is stored authority, never a title or transcript inference."""
         from .catalog.rules import socket_core
-        if by not in ('program', 'socket', 'parent', 'execution_id'):
-            raise ValueError('select is by program, socket, parent or execution_id')
+        if by not in ('role', 'program', 'socket', 'parent', 'execution_id'):
+            raise ValueError('select is by role, program, socket, parent or execution_id')
         if not isinstance(value, str):
             raise ValueError('select value is text')
+        if by == 'role':
+            rows = self.db.execute(
+                "SELECT r.body, v.version, v.updated_at FROM agy_records AS r INDEXED BY agy_records_by_role "
+                "JOIN agy_versions AS v ON v.host_uuid=r.host_uuid "
+                "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? "
+                'ORDER BY r.host_uuid', (value,)).fetchall()
+            return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
         if by == 'execution_id':
             from .antigravity import host_id
             column, key = 'host_uuid', host_id(value)

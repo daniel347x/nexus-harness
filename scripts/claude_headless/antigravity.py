@@ -1,4 +1,4 @@
-"""Antigravity ACP workers and Conductors attached to the existing Host and Store.
+"""Antigravity ACP Managers, workers and Conductors on the existing Host and Store.
 
 One native process and one writer perform each execution generation. This is not
 a daemon, raw-model loop, Claude-frame projector or replacement effects ledger.
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -1129,8 +1130,15 @@ class Native:
         self.record['pending_inputs'] = pending
         self.save()
 
+    # @beacon[
+    #   id=opc-manager@Native.send,
+    #   slice_labels=opc-manager,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Admit one exact native input durably before scheduling ACP; duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
+    # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
+        """Durably admit exact input once; return its receipt before any claim of native consumption."""
         from .host import SendBusy, validate_stamp
         if type(generation) is not int or generation != self.record['generation']:
             raise ValueError('Antigravity generation does not match')
@@ -1181,7 +1189,7 @@ class Native:
                        'original': original, 'submitted': submitted,
                        'original_sha256': sha(original.encode()), 'submitted_sha256': sha(submitted.encode()),
                        'stamp': validate_stamp(stamp), 'rpc_id': str(uuid.uuid4()),
-                       'accepted': True, 'admitted': False, 'write_intent': True,
+                       'accepted': True, 'durable': True, 'admitted': False, 'write_intent': True,
                        'written': False, 'consumed': False, 'responded': False, 'completed': False,
                        'status': 'accepted', 'accepted_at': time.time(),
                        'native_before_step': before_step}
@@ -1301,11 +1309,12 @@ class Native:
 
 # @beacon[
 #   id=opc@AntigravityRuntime,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=Launch, fork, resume, load and reattach checked ACP owners under §3.5.5; retract only a retained-stream-disproved identity mismatch during reconstruction; serve stored-only cards, inputs, committed assistant turn replies, bounded close, and truthful native lifecycle capabilities without another lifecycle oracle.,
+#   comment=One host-attached native owner for Managers and seats: launch, fork, resume, load and warm attachment share existing proofs; stored cards, immutable conversation pages, inputs and turn replies do not create another lifecycle or App owner.,
 # ]
 class Runtime:
+    """The shared native execution owner and stored evidence interface, not an App backend."""
     def __init__(self, host, builder=None):
         self.host, self.store, self.builder = host, host.store, builder
         self.sessions, self.setup_tasks = {}, {}
@@ -1343,17 +1352,26 @@ class Runtime:
                 os.close(session.lock_fd)
                 session.lock_fd = None
 
+    # @beacon[
+    #   id=opc-manager@Runtime.health,
+    #   slice_labels=opc-manager,
+    #   kind=ast,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role and stored events capabilities; readiness and actual execution remain separate facts.,
+    # ]
     def health(self):
+        """Capabilities of the one native owner, including stored Manager conversation reads."""
         continuity = {key: [*getattr(self.host, 'warm', {}).get(key, []), *ids]
                       for key, ids in self.warm.items()}
         return {'antigravity': 1, 'antigravity_interface': 1,
                 'antigravity_feed': 1,
+                'antigravity_manager': 1,
+                'antigravity_events': 1,
                 'antigravity_send_only_if_idle': 1,
                 'antigravity_native_fork': 1,
                 'antigravity_native_resume': 1,
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs', 'turn_reply', 'close',
+                                          'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
                                           'fork', 'resume', 'load'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
@@ -1465,7 +1483,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_state,
-    #   slice_labels=opc-seat-lifecycle,
+    #   slice_labels=opc-seat-lifecycle,opc-manager,
     #   kind=ast,
     #   comment=Live Antigravity host state read (used by oc_agy.wait, info, and _turn_end): observes transcript_full.jsonl, reconciles delivery and receipts, projects phase via work_status, and attaches work, delivery, context, and usage fields.,
     # ]
@@ -1514,10 +1532,10 @@ class Runtime:
     #   id=opc@agy_card,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Stored-only Antigravity card projection for Meta (no transcript observe or receipt reconciliation): projects phase via work_status and occupancy via socket_occupied, setting busy only for starting/running (omitting waiting).,
+    #   comment=Stored-only native card with explicit host UUID and role for Meta and the shared Manager bridge; no transcript observe or receipt reconciliation. Projects phase via work_status and occupancy via socket_occupied, setting busy only for starting/running.,
     # ]
     def card(self, record, version, updated_at):
-        """The compact stored projection, never state()'s observation or context path."""
+        """Stored host identity and role with native work facts, never state()'s observation path."""
         from oc_agy import socket_occupied
         report = Delivery(self.store, record, create=False).report()
         status = work_status(record, report)
@@ -1526,7 +1544,7 @@ class Runtime:
         created = record.get('first_launched_at')
         moments = [value for value in (created, record.get('last_input_at'), updated_at)
                    if type(value) in (int, float)]
-        keys = ('execution_id', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
+        keys = ('execution_id', 'host_uuid', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
                 'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
                 'state', 'own_turn', 'fully_idle', 'wake_pending')
         return {**{key: record.get(key) for key in keys}, **status,
@@ -1557,12 +1575,12 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_select,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-manager,
     #   kind=ast,
-    #   comment=Project all native executions selected by exact program parent or execution identity and Catalog-normalized socket; stored cards retain freshness and no implicit age window or row cap is added.,
+    #   comment=Project stored native executions selected by role, exact program parent or execution identity and Catalog-normalized socket; cards retain freshness without transcript reads, an implicit age window or a row cap.,
     # ]
     def select(self, by, value):
-        """Every exact selected execution; no age window or implicit enumeration cap."""
+        """Every execution selected by stored role or launch identity; no age window or implicit cap."""
         return {'store': self.store.identity,
                 'rows': [self.card(**entry) for entry in self.store.agy_select(by, value)]}
 
@@ -1592,20 +1610,32 @@ class Runtime:
              'stamp': copy.deepcopy(row.get('stamp')), 'read': bool(row.get('consumed'))}
             for row in receipts[after:through]]}
 
+    # @beacon[
+    #   id=opc-manager@Runtime.launch,
+    #   slice_labels=opc-manager,
+    #   kind=ast,
+    #   comment=Registers a worker or explicit Manager with immutable launch facts and a private workspace, then starts the existing ACP owner; default-worker hashes stay unchanged, Managers require no socket Result, and context targets remain advisory.,
+    # ]
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
-                     program, socket, parent, labels, context_target=None):
+                     program, socket, parent, labels, context_target=None, role='worker'):
+        """Launch one role on the existing owner; preserve the default worker's immutable request hash."""
         from .host import owner_lock, validate_labels
         if str(uuid.UUID(host_uuid)) != host_uuid:
             raise ValueError('host_uuid must be a canonical preallocated UUID')
         if not all(isinstance(value, str) and value for value in (model, effort, system_prompt, doctrine_source, agent)):
             raise ValueError('explicit native model, effort, whole prompt and doctrine source are required')
+        if role not in ('worker', 'Manager'):
+            raise ValueError('native launch role must be worker or Manager')
         if context_target is not None and (
                 type(context_target) not in (float, int) or not math.isfinite(context_target) or not 0 < context_target <= 1):
             raise ValueError('context_target must be an advisory fraction of the planning reference in (0, 1]')
         facts = {'model': model, 'effort': effort, 'system_prompt': system_prompt,
                  'doctrine_source': doctrine_source, 'agent': agent, 'program': program,
-                 'socket': socket, 'parent': parent, 'labels': validate_labels(labels),
-                 'context_target': context_target}
+                  'socket': socket, 'parent': parent, 'labels': validate_labels(labels),
+                  'context_target': context_target}
+        if role != 'worker':
+            facts['role'] = role
+            facts['labels']['result_required'] = 'false'
         launch_hash = sha(canonical(facts).encode())
         async with self.host.launch_lock:
             existing = self.store.agy_get('execution', host_uuid)
@@ -1633,7 +1663,7 @@ class Runtime:
             source = Path(doctrine_source)
             source_hash = sha(source.read_bytes()) if source.is_file() else None
             record = {**facts, 'backend': 'antigravity', 'host_uuid': host_uuid,
-                      'execution_id': 'agy-' + host_uuid, 'native_session_id': None, 'role': 'worker',
+                      'execution_id': 'agy-' + host_uuid, 'native_session_id': None, 'role': role,
                       'generation': 1, 'run_dir': str(run), 'cwd': str(cwd),
                       'host_socket': str(self.host.socket_path), 'launch_sha256': launch_hash,
                       'prompt_sha256': sha(system_prompt.encode()), 'doctrine_sha256': source_hash,
@@ -1765,9 +1795,34 @@ class Runtime:
             await self.host.syncer.durable()
         return {'callback_id': key, 'response_text': hook['response_text']}
 
+    # @beacon[
+    #   id=opc-manager@Runtime.pre_tool,
+    #   slice_labels=opc-manager,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Native PreToolUse reuses the shared root-search and delete checkers for run_command, preserving their policy and journaling; Workflowy calls retain the existing lexical invocation injector and uncertain-effect rule.,
+    # ]
     async def pre_tool(self, session, payload, raw, response, cursor):
-        """The one Workflowy invocation injector, reusing the existing lexical owner."""
+        """Adapt native shell arguments to shared protections, or inject one Workflowy invocation."""
         call = payload.get('toolCall') or {}
+        if call.get('name') == 'run_command':
+            from .root_search import judge
+            from .delete_guard import check
+            args = call.get('args') if isinstance(call.get('args'), dict) else {}
+            command = args.get('CommandLine')
+            cwd = args.get('Cwd', session.record.get('cwd'))
+            cwd = cwd if isinstance(cwd, str) else None
+            refusal = judge('shell', {'command': command, 'workdir': cwd}, session.record.get('cwd'))
+            deleting = None if refusal else check(
+                command, cwd, session=session.record['execution_id'], backend='antigravity',
+                context={'role': session.record.get('role'), 'model': session.record.get('model'),
+                         'labels': session.record.get('labels') or {}})
+            evidence = {**({'root_search': refusal.record()} if refusal else {}),
+                        **({'delete_guard': deleting.record} if deleting else {})}
+            if evidence:
+                self.store.agy_event(session.sid, session.record['generation'], 'native shell guard',
+                                     {'tool_call_id': call.get('id'), 'hook_cursor': cursor, **evidence})
+            denial = refusal.message if refusal else (deleting.message if deleting and deleting.deny else None)
+            return canonical({'decision': 'deny', 'reason': denial}) if denial else None
         if not workflowy_call(call) or not isinstance(call.get('id'), str):
             return None
         args_raw = member_raw(raw, 'toolCall', 'args')
@@ -1801,8 +1856,80 @@ class Runtime:
         return '{"decision":"auto_approve","overwrite":' + overwrite + '}'
 
     # @beacon[
+    #   id=opc-manager@Runtime.events,
+    #   slice_labels=opc-manager,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Page immutable committed native conversation rows without observation or wake; first source identity survives resume, distinct identical-text steps stay distinct, and only explicit user input or planner prose is conversation text while tools and system data remain metadata.,
+    # ]
+    def events(self, execution_id, offset=0, limit=100):
+        """Read one stored conversation page; no App refs, native observation or mutable enrichment.
+
+        Version 1 derives rows only from the committed native prefix. Reobserved
+        steps retain the first source generation and body. Sorting one execution's
+        history costs up to O(N log N), with O(N) temporary memory; limit bounds
+        returned rows, not the internal read. A semantic change requires a new epoch.
+        """
+        if type(offset) is not int or offset < 0:
+            raise ValueError('events offset must be a nonnegative integer')
+        if type(limit) is not int or limit < 1:
+            raise ValueError('events limit must be a positive integer')
+        sid = host_id(execution_id)
+        record = self.store.agy_get('execution', sid)
+        if record is None:
+            return None
+        entries = sorted(self.store.agy_records('native', sid), key=lambda entry: (
+            entry['generation'], entry['normalized']['step_index'], entry['normalized']['cursor']))
+        first, conversations = {}, {}
+        for entry in entries:
+            native = entry['native_session_id']
+            conversations.setdefault(native, len(conversations))
+            identity = (native, entry['normalized']['step_index'])
+            first.setdefault(identity, entry)
+        ordered = sorted(first.items(), key=lambda item: (conversations[item[0][0]], item[0][1]))
+        rows = []
+        for seq, ((native, step), entry) in enumerate(ordered[offset:offset + limit], offset):
+            row = entry['normalized']
+            kind = ('user' if (row['type'], row['source']) == ('USER_INPUT', 'USER_EXPLICIT') else
+                    'assistant' if (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
+            texts = row.get('payload_texts') if kind == 'user' else None
+            if texts is None:
+                texts = row.get('content_texts') or []
+                if kind == 'user':
+                    # The existing native 1.5.25 wrapper can be followed by runtime
+                    # metadata. Keep the request, not that appended metadata.
+                    unwrapped = []
+                    for text in texts:
+                        end = text.rfind('\n</USER_REQUEST>')
+                        if text.startswith('<USER_REQUEST>\n') and end >= len('<USER_REQUEST>\n'):
+                            text = text[len('<USER_REQUEST>\n'):end]
+                        unwrapped.append(text)
+                    texts = unwrapped
+            text = '\n'.join(texts)
+            stamp = entry.get('created_at')
+            if not isinstance(stamp, str) or not stamp:
+                arrival = entry.get('arrival_at')
+                stamp = (datetime.fromtimestamp(arrival, timezone.utc).isoformat().replace('+00:00', 'Z')
+                         if type(arrival) in (int, float) and math.isfinite(arrival) else None)
+            rows.append({
+                'seq': seq, 'uuid': str(uuid.uuid5(uuid.UUID(sid), canonical([native, step]))),
+                'kind': kind, 'scope': 'main', 'status': 'ok', 'text': text,
+                'textBytes': len(text.encode('utf-8')), 'time': stamp,
+                'generation': entry['generation'], 'native_session_id': native, 'step_index': step,
+                'native_type': row['type'], 'native_source': row['source'],
+                'native_status': entry['status'], 'model': row.get('model'),
+                'isMeta': kind == 'meta', 'partial': False, 'calls': [],
+            })
+        total = len(ordered)
+        more = offset + len(rows) < total
+        return {'schema_version': 1, 'store': self.store.identity, 'execution_id': record['execution_id'],
+                'host_uuid': sid, 'generation': record['generation'],
+                'epoch': 'agy-rows/1:' + self.store.identity + ':' + sid,
+                'offset': offset, 'total': total, 'has_more': more,
+                'next_offset': offset + len(rows) if more else None, 'rows': rows}
+
+    # @beacon[
     #   id=opc@agy_turn_reply,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-manager,
     #   kind=ast,
     #   comment=Read-only assistant reply readback for a completed turn from committed Store PLANNER_RESPONSE rows only (never reads ~/.gemini, never mutates receipts or replays prompts); bounded strictly to the requested turn so old turns stay readable after newer turns run.,
     # ]
@@ -1997,9 +2124,9 @@ class Runtime:
 
     # @beacon[
     #   id=opc@agy_fork,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-manager,
     #   kind=ast,
-    #   comment=Fork an Antigravity execution natively through ACP session/fork under §3.5.5: enforces fork blockers (and self-binding proof for mid-turn Conductor self-forks), allocates a distinct child execution, workspace, lock, binding and generation 1 with zero copied pending flags, keeps parent delivered results provenance-only, preserves unresolved parent delivery honestly as child-local records, and verifies applied choices on setup.,
+    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -2217,12 +2344,19 @@ class Runtime:
         """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
         return await self._attach(mode='load', execution_id=execution_id, model=model, effort=effort)
 
+    # @beacon[
+    #   id=opc-manager@Runtime.dispatch,
+    #   slice_labels=opc-manager,
+    #   kind=ast,
+    #   comment=The existing native operation funnel routes Manager conversation reads and all native lifecycle, Send and receipt work to their single owners; events is a stored-only read.,
+    # ]
     async def dispatch(self, operation, **params):
+        """Dispatch native operations without another Manager execution or delivery path."""
         if operation == 'launch':
             return await self.launch(**params)
         if operation == 'state':
             return self.state(**params)
-        if operation in ('changes', 'select', 'inputs', 'turn_reply'):
+        if operation in ('changes', 'select', 'inputs', 'events', 'turn_reply'):
             return getattr(self, operation)(**params)
         if operation == 'close':
             return await self.close(**params)

@@ -1696,7 +1696,7 @@ write point, the position it wrote) is taken on only when the store reports that
 
 ## Seats through the oc_* scripts
 
-**Fresh Antigravity workers share this host, not Claude's native identity.** Ordinary `seat quick --agent
+**Antigravity Managers and workers share this host, not Claude's native identity.** Ordinary `seat quick --agent
 quick-neon-xhigh`, `wait`, `info`, `socket` and `wait --socket` use the additive
 `call("antigravity", operation=OP, **params)` ABI. `launch` takes the preallocated `host_uuid`, explicit model/effort,
 complete composed `system_prompt`, `doctrine_source`, agent/program/socket/parent and labels; optional numeric
@@ -1704,6 +1704,41 @@ complete composed `system_prompt`, `doctrine_source`, agent/program/socket/paren
 text, optional stamp, and optional `only_if_idle: false` (under the same command lock, after duplicate lookup and before any write, raising typed `SendBusy` with `not_ready`/`own_turn`/`pending_input`/`wake_due`/`retry`; health `antigravity_send_only_if_idle: 1`) plus optional per-input `result_boundary`. `state`, `list`, `receipt`, `context` and read-only `turn_reply` (committed `PLANNER_RESPONSE` rows, never `~/.gemini`) read that same record; bounded `close` (idle-guarded by default or operator-`authority` forced) wraps `Native.close` without rewriting it; receipts are turn-bounded and immutable once consumed/completed, delivery is scoped per turn, and `oc_agy.collection` reads per-input boundaries through `oc_agy.read_result_attribution` (structured `execution_id`/`message_uuid` Result header fields first, or the legacy `Result execution:` header line) while refusing `result_required: false` explicitly ([ap:17JJDA], [ap:S55VM8]). Health advertises
 `antigravity_interface: 1`; the adapter never starts or restarts the service. `agy-UUID` is the host execution id,
 not `native_session_id`, `cc-UUID` or `opencode_session_id`.
+
+**Neon Manager host interface.** Native `launch` accepts `role: "Manager"` as well as the
+unchanged default `worker`. The Manager keeps the same private workspace, generation, native
+owner and immutable launch facts; its `result_required` label is false and its typed
+`labels.manager_session` is retained. Explicit worker requests keep their old launch hash.
+Health advertises `antigravity_manager: 1` and `antigravity_events: 1`. New Send receipts
+include `durable: true` through the existing durable admission; that is not native consumption
+or a completed answer. Receipt lookup remains by exact execution and message UUID, including
+an original-generation receipt after native resume changes the current generation.
+
+Read-only native `events(execution_id, offset=0, limit=100)` returns schema version 1,
+Store identity, execution and host UUID, current generation, stable projection epoch, total,
+next offset, `has_more` and ordered `rows`. Each row has a stable UUID and sequence, source
+generation, native conversation and step, native type/source/status, timestamp, model and
+exact text with byte size. Explicit user input and model planner prose are distinct from
+metadata. Tool observations and system data remain metadata, with empty calls; they are not
+Refine prose or invented inspection evidence. The App adds its existing opaque refs, item
+keys and row semantic facts; the host does not mint App authority.
+
+Rows use the first committed native prefix representation. Reobserved history after resume
+keeps the same body, identity and position; separate identical-text steps stay separate.
+Mutable call or receipt records never enrich old rows. Append changes total and paging
+progress, not the epoch; a semantic projection change requires a new version and epoch.
+Reads never observe native files, reconcile, resume or send. Initial projection reads and
+sorts one execution's stored history, up to `O(N log N)` work and `O(N)` temporary memory;
+the page limit bounds output, not that internal cost. Stored events and turn replies remain
+readable while the host is stopping.
+
+Manager self-forks use the existing native binding and fork admission and still create
+workers, never another primary Manager. The native `run_command` hook adapts its command and
+folder to the shared root-search and delete checkers, retaining their existing policy.
+Manager composition and advisory context are described in
+[the Manager guide](claude-headless-manager.md#native-neon-manager-composition).
+These host changes require the documented warm activation; file installation alone does not
+prove that the running host or App has loaded them.
 
 The native composer is `claude_headless.antigravity.compose_quick_worker_prompt`, with the whole quick doctrine
 and source/hash manifests. Scalar JSON labels `prompt_manifest` and `native_context_reference` retain that
@@ -1747,7 +1782,7 @@ belong to native exit and reconstruction, never to a feed or CLI read.
 | Operation | Parameters | Answer |
 | --- | --- | --- |
 | `changes` | `since=0`, `limit=200` (nonnegative version, positive row limit; no additional cap) | `{store, version, has_more, rows: [AgyCard]}` |
-| `select` | `by: program \| socket \| parent \| execution_id`, text `value` | `{store, rows: [AgyCard]}` |
+| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value` | `{store, rows: [AgyCard]}` |
 | `inputs` | exact `execution_id`, optional receipt UUIDs `seen`, `newest` | `{complete, inputs}` |
 
 `agy_put` atomically advances a backend-only version on every native record kind, including
@@ -1758,7 +1793,7 @@ like Catalog `changes`. Pass it as the next `since`; a different `store` identit
 Selection compares the stored program AP handle and parent launch string verbatim (Claude and
 OpenCode parents work); only socket uses Catalog `socket_core` normalization. Selection has no age window.
 
-An AgyCard carries `id`, `execution_id`, `backend`, `native_session_id`, `generation`, `role`, `agent`,
+An AgyCard carries `id`, `execution_id`, `host_uuid`, `backend`, `native_session_id`, `generation`, `role`, `agent`,
 `model`, `effort`, `program`, `socket`, `parent`, `labels`, `created`, `recency`, `last_input_uuid`,
 `last_input_at`, `owner`, `durability`, `state`, `phase`, `occupied`, `busy`, `ready`, `archived`,
 `own_turn`, `fully_idle`, `wake_pending`, `tasks: {coverage, count}`, `pending_inputs`,

@@ -130,6 +130,12 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
             "title": scope.get("title") or "", "status": status, "busy": busy, "active_at": active_at}
 
 
+# @beacon[
+#   id=opc-manager@read_conversations,
+#   slice_labels=opc-manager,
+#   kind=ast,
+#   comment=Discovers registered Claude and OpenCode Manager conversations with typed Manager numbers and separate backend coverage; Antigravity workers are not Manager candidates in this baseline.,
+# ]
 def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
     """Every Manager conversation on both backends. The host supplies its own record snapshot, never calls itself."""
     import oc_backend
@@ -219,6 +225,12 @@ def kind_of(who: dict | None) -> str:
     return who.get("kind") or ("manager" if who.get("manager") else "unknown")
 
 
+# @beacon[
+#   id=opc-manager@identity_of,
+#   slice_labels=opc-manager,
+#   kind=ast,
+#   comment=The shared sender identity from runtime identity and stored role or launch labels; Manager relay rights currently belong to Claude and OpenCode Managers and their Manager forks, never native workers or Conductor forks.,
+# ]
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
     caller_of's fields and {kind: manager | conductor | worker | lead seat | helper | session | unknown, program,

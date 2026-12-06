@@ -2965,7 +2965,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_launch_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-manager,
     #   kind=ast,
     #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, typed managerSession number, model, thinking from host labels and SessionNames stamps), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
