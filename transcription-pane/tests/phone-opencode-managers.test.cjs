@@ -934,3 +934,52 @@ test('phoneLoadManagers passive inventory poll never downgrades a newer bound ge
   await f.api.loadManagers();
   assert.equal(f.api.state.target.generation, 3, 'newer generation 3 from inventory still advances forward');
 });
+
+test('quotaShade selects ChatGPT family from typed providerID only, never from model-string prefixes', () => {
+  const f = phoneRules(fakePane(), {dom: true});
+  const future = Date.now() / 1000 + 86400;
+  f.api.state.usage = {
+    now: Date.now() / 1000, receivedAt: Date.now(), ageSeconds: 5,
+    chatgpt: {ok: true, stale: false, windows: [{label: 'weekly', kind: 'weekly', scope: 'account', percent: 80, resets_at: future}]},
+  };
+  const sid = 'ses_' + 'q'.repeat(26);
+  const fromObject = f.api.quotaShade({backend: 'opencode', sessionId: sid, model: {providerID: 'openai', id: 'gpt-6.1'}});
+  assert.equal(fromObject?.family, 'chatgpt');
+  assert.equal(fromObject?.weekly, 0.5);
+  const fromProgramsRow = f.api.quotaShade({backend: 'opencode', sessionId: sid, model: 'openai/gpt-6.1-sol#xhigh', providerID: 'openai'});
+  assert.equal(fromProgramsRow?.family, 'chatgpt');
+  assert.equal(fromProgramsRow?.weekly, 0.5);
+  // Bare model string without typed providerID never matches via /^openai\//.
+  assert.equal(f.api.quotaShade({backend: 'opencode', sessionId: sid, model: 'openai/gpt-6.1-sol#xhigh'}), null);
+  // Model object providerID overrides any stale row-level providerID and never parses id prefixes.
+  assert.equal(f.api.quotaShade({backend: 'opencode', sessionId: sid, providerID: 'openai', model: {providerID: 'openrouter', id: 'openai/gpt-6.1'}}), null);
+  assert.equal(f.api.quotaShade({backend: 'opencode', sessionId: sid, model: 'deepseek/v4', providerID: 'deepseek'}), null);
+  assert.equal(f.api.quotaShade({backend: 'opencode', sessionId: sid}), null);
+});
+
+test('quotaShade matches the weekly window by typed kind and scope only, never by label prose', () => {
+  const f = phoneRules(fakePane(), {dom: true});
+  const now = Date.now() / 1000, future = now + 86400;
+  const claudeRow = {backend: 'claude', executionId: 'cc-11111111-1111-4111-8111-111111111111', account: {label: 'personal'}};
+  const gptRow = {backend: 'opencode', sessionId: 'ses_' + 'w'.repeat(26), providerID: 'openai'};
+
+  // Relabelled weekly_all and seven_day still shade Claude; unkinded or scoped "weekly" label does not.
+  for (const kind of ['weekly_all', 'seven_day']) {
+    f.api.state.usage = {now, receivedAt: Date.now(), ageSeconds: 5, claude: {ok: true, account: {label: 'personal'},
+      windows: [{label: 'Renamed allowance', kind, percent: 80, resets_at: future}]}};
+    assert.deepEqual({...f.api.quotaShade(claudeRow)}, {family: 'claude', weekly: 0.5});
+  }
+  f.api.state.usage = {now, receivedAt: Date.now(), ageSeconds: 5, claude: {ok: true, account: {label: 'personal'},
+    windows: [{label: 'weekly', percent: 90, resets_at: future}, {label: 'weekly', kind: 'weekly_scoped', scope: 'model', percent: 90, resets_at: future}]}};
+  assert.equal(f.api.quotaShade(claudeRow), null);
+
+  // Relabelled account-scoped ChatGPT weekly shades; model-scoped or unkinded "weekly" label does not.
+  f.api.state.usage = {now, receivedAt: Date.now(), ageSeconds: 5, chatgpt: {ok: true, stale: false,
+    windows: [{label: 'weekly', kind: 'weekly', scope: 'model', percent: 95, resets_at: future},
+              {label: 'Plan cap', kind: 'weekly', scope: 'account', percent: 80, resets_at: future}]}};
+  assert.deepEqual({...f.api.quotaShade(gptRow)}, {family: 'chatgpt', weekly: 0.5});
+
+  f.api.state.usage = {now, receivedAt: Date.now(), ageSeconds: 5, chatgpt: {ok: true, stale: false,
+    windows: [{label: 'weekly', percent: 90, resets_at: future}, {label: 'weekly', kind: 'weekly', scope: 'model', percent: 95, resets_at: future}]}};
+  assert.equal(f.api.quotaShade(gptRow), null);
+});

@@ -784,11 +784,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Display-only weekly quota shading for the actual generation login or ChatGPT model family. Native annual evidence expires on its own clock and must match the viewed label and revision. No per-chip read or change to measured context.,
+  //   comment=Display-only weekly quota shading for the actual generation login or typed openai provider (row.model.providerID or row.providerID), matching the account-wide weekly window by typed kind/scope. Native annual evidence expires on its own clock and must match the viewed label and revision. No per-chip read or change to measured context.,
   // ]
   function quotaShade(row) {
-    const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
-    const family=backendOf(row) === 'opencode' ? (/^openai\//.test(model) ? 'chatgpt' : null) : 'claude';
+    const provider=row?.model && typeof row.model === 'object' ? row.model.providerID : row?.providerID;
+    const family=backendOf(row) === 'opencode' ? (provider === 'openai' ? 'chatgpt' : null) : 'claude';
     const label=row?.account?.label;
     const accounts=family === 'claude' ? window.OCAccounts?.get($('account'))?.state : null;
     const cached=family === 'claude' && label ? accounts?.quotas.get(label) : null;
@@ -812,7 +812,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (Number.isFinite(resets) && resets <= now) return 0; // reset since the reading: nothing to show
       return Math.max(0,Math.min(1,(w.percent-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
     };
-    const weekly=level(windows.find(w=>w?.kind === 'weekly_all') || windows.find(w=>/^weekly$/i.test(String(w?.label || ''))));
+    const weekly=level(windows.find(w=>w?.kind === 'weekly_all' || w?.kind === 'seven_day' || (w?.kind === 'weekly' && w?.scope !== 'model')));
     return weekly === null ? null : {family,weekly};
   }
   // @beacon[
@@ -4516,7 +4516,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           return error ? 'Composer words remain on this page, but could not be saved for reload: '+error : p ? composer.status(p.id) : '';
         },
         notice:(message,error)=>addedSay(which,message,error)});
-      composer.subscribe(()=>{ if (!controls.microphone.title.includes('ElevenLabs')) controls.microphone.title+=' · ElevenLabs Scribe'; });
+      let micBaseTitle=null, micTitled=null;
+      composer.subscribe(()=>{
+        const current=controls.microphone.title ?? '';
+        const base=current === micTitled ? micBaseTitle : current;
+        micBaseTitle=base; micTitled=base+' · ElevenLabs Scribe';
+        controls.microphone.title=micTitled;
+      });
       const refine=after=>{
         setAddedMenu(which);
         const running=refiningPill(which);

@@ -138,6 +138,19 @@ class GptUsageTests(unittest.TestCase):
             self.assertNotIn(private, wire)
         self.assertIn('operator-configured', body['chatgpt']['account']['binding'])
 
+    def test_projection_preserves_typed_window_kind_and_scope(self):
+        projected = server.ChatGptUsage.public_reading({
+            'ok': True,
+            'windows': [
+                {'label': 'weekly', 'kind': 'weekly', 'scope': 'account', 'percent': 41, 'resets_at': 1792400000, 'token': 'SECRET'},
+                {'label': 'Astra weekly', 'kind': 'weekly', 'scope': 'model', 'percent': 12, 'resets_at': 1792400000, 'model': 'Astra'},
+            ],
+        })
+        self.assertEqual(projected['windows'], [
+            {'label': 'weekly', 'kind': 'weekly', 'scope': 'account', 'percent': 41, 'resets_at': 1792400000},
+            {'label': 'Astra weekly', 'kind': 'weekly', 'scope': 'model', 'percent': 12, 'resets_at': 1792400000},
+        ])
+
     def test_exception_path_is_not_in_browser_error(self):
         def run(label):
             raise RuntimeError('could not read /home/private/.codex/auth.json')

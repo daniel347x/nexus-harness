@@ -53,3 +53,41 @@ test('both launch forms show the real nonblocking snapshot error in their own ex
   }
   await c.destroy();
 });
+
+test('launch form microphone tooltip suffixes ElevenLabs Scribe once from remembered base title, never by word matching', async () => {
+  let serial = 0;
+  const saved = new Map(), doc = {activeElement: null, addEventListener() {}, createElement: tag => new Node(doc, tag)};
+  const nodes = new Map(), el = id => {
+    if (!nodes.has(id)) nodes.set(id, new Node(doc, id.endsWith('-added') ? 'TEXTAREA' : 'BUTTON'));
+    return nodes.get(id);
+  };
+  for (const which of ['sub', 'new']) el(which + '-form').append(el(which + '-added'));
+  const c = create({core, window: {}, uuid: () => 'launch-tip-' + ++serial,
+    storage: {getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value)}});
+  for (const which of ['sub', 'new']) c.openBox(which, which);
+  const subs = [];
+  const wrappedComposer = {...c, subscribe: fn => { subs.push(fn); return c.subscribe(fn); }};
+  vm.runInNewContext('(' + mount + ')()', {composer: wrappedComposer, document: doc, opcComposerView: view,
+    ADDED: {sub: {}, new: {}}, $: el, element: (tag, text, cls) => {const node = new Node(doc, tag); node.className = cls; return node;},
+    paintAdded() {}});
+  const mic = which => el(which + '-form').children.find(n => n.className === 'opc-dictation-controls').children[0];
+  const expectedBase = c.recorderLine();
+  for (const which of ['sub', 'new']) {
+    assert.equal(mic(which).title, expectedBase + ' · ElevenLabs Scribe');
+  }
+  // Subsequent composer updates repaint the base title and re-append the suffix once.
+  c.type(c.state().shown.sub, 'hello');
+  assert.equal(mic('sub').title, expectedBase + ' · ElevenLabs Scribe');
+  // Re-invoking the suffix subscriber directly without opcComposerView overwriting title never doubles the suffix.
+  const subTitleListener = subs[1];
+  subTitleListener(c.state());
+  subTitleListener(c.state());
+  assert.equal(mic('sub').title, expectedBase + ' · ElevenLabs Scribe');
+  // A reworded base title (even mentioning ElevenLabs) gets the suffix once, never skipped or doubled by prose checks.
+  mic('sub').title = 'Voice via ElevenLabs mic';
+  subTitleListener(c.state());
+  assert.equal(mic('sub').title, 'Voice via ElevenLabs mic · ElevenLabs Scribe');
+  subTitleListener(c.state());
+  assert.equal(mic('sub').title, 'Voice via ElevenLabs mic · ElevenLabs Scribe');
+  await c.destroy();
+});

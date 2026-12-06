@@ -105,8 +105,11 @@ class ManagerRows(unittest.TestCase):
                          ("Manager-Session-193", "manager",
                           "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions", True))
         self.assertEqual(row["model"], "openai/gpt-6.1-sol#high")
+        self.assertEqual(row["providerID"], "openai")
         self.assertEqual(row["createdAt"], NOW - 3600)       # seconds, like the Claude rows
         self.assertEqual(row["cost"], 0.0123)
+        no_model = rows_of([session("ses_manager0009", model=None)])["ses_manager0009"]
+        self.assertNotIn("providerID", no_model)
 
     def test_manager_gpt_and_kind_manager_metadata_are_genuine_managers(self):
         rows = rows_of([

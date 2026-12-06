@@ -114,6 +114,10 @@ def _model(value) -> str | None:
     return name[:200] or None
 
 
+def _model_provider(value) -> str | None:
+    return _text(value.get("providerID"), 80) if isinstance(value, dict) else None
+
+
 def _directory(session: dict) -> str | None:
     """The session's working folder (OpenCode's location.directory): what "Open in CodeNomad" matches a workspace tab on."""
     location = session.get("location") if isinstance(session.get("location"), dict) else {}
@@ -146,7 +150,7 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; typed model providerID travels beside display model; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
@@ -235,7 +239,7 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
     times = info.get("time") if isinstance(info.get("time"), dict) else {}
     cost = info.get("cost")
     row.update(title=_text(info.get("title"), None) or info["id"], agent=_text(info.get("agent"), 80),
-               model=_model(info.get("model")),
+               model=_model(info.get("model")), providerID=_model_provider(info.get("model")),
                cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
                createdAt=_ms(times.get("created")), updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
                outcome=_text(info.get("outcome"), 40) if isinstance(info.get("outcome"), str) else None,

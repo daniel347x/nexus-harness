@@ -467,7 +467,7 @@ def _usage_script(*args, timeout=ReadingCache.TIMEOUT):
 #   id=opc-pane@ChatGptUsage,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One ChatGPT binding's bounded quota cache using the existing named/default Codex reader; checks mapping before and after async reads and publishes only browser-safe quota/provenance. No foreign late answer paths or private cache keys; GPT reads never touch Claude.,
+#   comment=One ChatGPT binding's bounded quota cache using the existing named/default Codex reader; checks mapping before and after async reads and publishes only browser-safe quota/provenance (including typed window kind/scope). No foreign late answer paths or private cache keys; GPT reads never touch Claude.,
 # ]
 class ChatGptUsage(ReadingCache):
     def __init__(self, run=None, clock=time.time, start=None, account=None, binding_reader=None, binding_key=None):
@@ -490,7 +490,7 @@ class ChatGptUsage(ReadingCache):
                 return [text(v) for v in value if isinstance(v, str)]
             return value if value is None or isinstance(value, (bool, int, float)) else None
         result = {k: text(reading[k]) for k in fields if k in reading}
-        result['windows'] = [{k: text(w[k]) for k in ('label', 'percent', 'resets_at') if k in w}
+        result['windows'] = [{k: text(w[k]) for k in ('label', 'kind', 'scope', 'percent', 'resets_at') if k in w}
                              for w in reading.get('windows', []) if isinstance(w, dict)]
         result['models'] = {name: {k: text(m[k]) for k in ('available', 'available_at') if k in m}
                             for name, m in (reading.get('models') or {}).items() if isinstance(m, dict)}

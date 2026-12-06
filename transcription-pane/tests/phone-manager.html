@@ -2401,7 +2401,7 @@
     const shadeUsage=(claude,gpt)=>({...usageBefore,claude:{...usageBefore.claude,account:{label:'personal'},ok:true,stale:false,windows:claude},chatgpt:{...usageBefore.chatgpt,ok:true,stale:false,windows:gpt}});
     const shadeAt=s=>new Date(phoneFixture.now+s*1000).toISOString();
     phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:80,resets_at:shadeAt(86400)}],
-      [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
+      [{label:'weekly',kind:'weekly',scope:'account',percent:90,resets_at:phoneFixture.now/1000+86400}]);
     const shadeReads=phoneFixture.requests.filter(([url])=>url.startsWith('/api/usage')).length;await api.readUsage(true);
     check('quota shading: mid weekly (80%) shades halfway with no session window; one usage read, no per-chip request',
       shadeChip().dataset.quota==='claude'&&shadeChip().style.getPropertyValue('--quota-week')==='0.500'&&
@@ -2409,17 +2409,18 @@
     check('quota shading: every Claude chip, open or closed, carries the same shading',['01','03','06','07'].every(id=>strip(id).dataset.quota==='claude'&&strip(id).style.getPropertyValue('--quota-week')==='0.500'));
     check('quota shading: no retired lower-half color or level remains',shadeChip().style.getPropertyValue('--quota-five')===''&&cs(shadeChip()).getPropertyValue('--quota-five-color')==='');
     phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:97,resets_at:shadeAt(86400)}],
-      [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
+      [{label:'weekly',kind:'weekly',scope:'account',percent:90,resets_at:phoneFixture.now/1000+86400}]);
     await api.readUsage(true);const selectedChip=el('managers').querySelector('.m-manager[aria-pressed="true"]');
     check('quota shading: near the weekly limit the shade is full, and the selected chip keeps its own background, text and gauge',
       shadeChip().style.getPropertyValue('--quota-week')==='1.000'&&
       selectedChip?.dataset.quota==='claude'&&cs(selectedChip).backgroundColor==='rgb(40, 61, 91)'&&cs(selectedChip).backgroundImage.includes('linear-gradient')&&
       cs(selectedChip.querySelector('.m-name')).color===cs(strip('01').querySelector('.m-name')).color&&gaugeOf('05').checkVisibility());
-    const gpt=api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'openai/gpt-6.1-sol-fast#xhigh'});
-    check('quota shading: a GPT (openai/*) Manager takes the ChatGPT weekly reading; any other model none',
+    const gpt=api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'openai/gpt-6.1-sol-fast#xhigh',providerID:'openai'});
+    check('quota shading: a GPT (typed openai provider) Manager takes the ChatGPT weekly reading; any other or untyped row none',
       gpt?.family==='chatgpt'&&Math.abs(gpt.weekly-25/30)<1e-9&&Object.keys(gpt).sort().join('|')==='family|weekly'&&
       api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:{providerID:'openai',id:'gpt-6.1'}})?.family==='chatgpt'&&
-      api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'deepseek/deepseek-v4.1-flash'})===null&&
+      api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'openai/gpt-6.1-sol-fast#xhigh'})===null&&
+      api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'deepseek/deepseek-v4.1-flash',providerID:'deepseek'})===null&&
       api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26)})===null);
     phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:70,resets_at:shadeAt(86400)}],[]);await api.readUsage(true);
     check('quota shading: 70% weekly is a faint top',shadeChip().style.getPropertyValue('--quota-week')==='0.167');
