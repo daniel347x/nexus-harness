@@ -451,3 +451,37 @@ def test_summary_card_is_generated_not_parallel_doctrine():
     guarded = summary_card({**docs, "[ap:TDWESX]":{**docs["[ap:TDWESX]"],"complete":False}}, manifest)
     assert not any(entry["kind"] == "role" for entry in guarded["entries"])
     assert any(gap["source"] == "[ap:TDWESX]" for gap in guarded["unavailable"])
+
+
+# ---------------------------------------------------------------- U3 P3's half of the packet row ([ap:1AJIEE] §6.4)
+
+from test_switchboard_conductor_forks import env, fork_rows, land, qualify, run_child  # noqa: E402,F401
+
+
+def test_packet_has_current_semantics_and_previous_job(env):
+    """P3's half: two sequential fork pages while the base sleeps, the second on another thread. The second
+    packet carries the whole current baton (its timed steer and measurement dependency as semantic witnesses, by
+    its version witness), the first fork's pending decision, the return and the actual previous instruction; the
+    packet read takes nothing from the base's queue. P4 adds residency (unchanged standing bodies not re-sent)."""
+    from engine.switchboard import digest
+    _, first_return = qualify(env, "ses_t1")
+    first, = fork_rows(env)
+    run_child(env, first["id"])
+    land(env, first["id"], "[ap:THREADA]", decided="Thread A: accept the parser leg and keep the audit owed.")
+    run_child(env, first["id"])
+    env.notes["[ap:STATE]"] = ("```yaml\nconductor_state:\n  next_step: Collect thread B.\n"
+                               "  memory: {timed_steer: 'Manager: run the audit after 14:30 UTC',"
+                               " measurement: 'T2 depends on the leg-3 receipt'}\n```\n")
+    _, second_return = qualify(env, "ses_t2", at=1_900_000_000.0 + 300)
+    second = fork_rows(env)[-1]
+    run_child(env, second["id"])
+    packet = env.native.launched[-1]["packet"]
+    assert "Collect thread B." in packet and "run the audit after 14:30 UTC" in packet
+    assert "T2 depends on the leg-3 receipt" in packet
+    assert "Thread A: accept the parser leg" in packet and "[ap:THREADA]" in packet   # another thread's decision
+    assert "Build the parser, then stop." in packet                                   # the actual previous job
+    assert "The leg of ses_t2 landed." in packet and second_return in packet
+    witness = __import__("hashlib").sha256(env.notes["[ap:STATE]"].encode()).hexdigest()
+    assert witness in packet                                                          # the baton's version witness
+    assert [q["source_key"] for q in digest.queued(env.store, "[ap:PROG]")] == [f"fork:{first['id']}:delta"]
+    assert env.adapter.sent == []                                                     # the base slept throughout

@@ -35,9 +35,9 @@ What a caller learns:
   ``watch:ID`` wait claims on its current native Claude Conductor's base (``oc_base_warm.retain_wait`` /
   ``release_wait``), run after ``arm`` and at the end of a route child — never in the keeper's pass.
 - ``lane3_off`` — the complete off path (§6.10): exactly ``{"route": "conductor", "reason": "The fork lane is off."}``,
-  no side effects, before any provider is resolved or imported. ``LANE3_PROVIDER`` — the one code-owned slot, ``None``
-  until U3 installs its fork lane in its own reviewed commit; ``lane3_provider`` — its resolver, run only in the
-  action child, only at the no-rule boundary, only after explicit off is ruled out.
+  no side effects, before any provider is resolved or imported. ``LANE3_PROVIDER`` — the one code-owned slot, naming
+  U3's fork lane (``engine.switchboard.conductor_forks:ForkLane``, U3 P3); ``lane3_provider`` — its resolver, run only
+  in the action child, only at the no-rule boundary, only after explicit off is ruled out.
 
 The pass reads only the store and /proc; every fresh Workflowy read, native turn-end read and policy read runs in a
 child. No file outside ``engine/`` reaches the store; outside scripts use ``oc.sh switchboard``.
@@ -62,9 +62,10 @@ RETURN_COMMITMENT_RULES = tuple(return_actions.RETURN_COMMITMENT_RULES)   # U2's
 RETURN_TIMER_RULES = ("return_clock",)    # U2's scheduled-clock timer rule(s)
 EVENTS = ("seat.ended", "leg.changed", "conductor.seated", "action.done")   # the return_route rule's kinds (§6.11)
 
-LANE3_PROVIDER: str | None = None   # U3's slot (contract §6.10; U3 lock 1AJIEE §5.1): a "module:Class" path, None
-                                    # until U3 P3 installs its fork lane in its own reviewed commit. No config file,
-                                    # table, registry, daemon or adoption record of its own.
+LANE3_PROVIDER: str | None = "engine.switchboard.conductor_forks:ForkLane"
+                                    # U3's slot (contract §6.10; U3 lock 1AJIEE §5.1): the "module:Class" path U3 P3
+                                    # installs. No config file, table, registry, daemon or adoption record of its own;
+                                    # explicit off never resolves it, and only an adopted program's return reaches it.
 
 # Test seams (production leaves every one None): the child builds its own board and readers; a test monkeypatches the
 # module attribute, never an environment variable or a production switch.
@@ -1015,7 +1016,8 @@ class ReturnLanes:
         acts = [{k: r[k] for k in ("id", "kind", "event", "commitment", "rule", "program", "target", "key", "state",
                                    "would", "intended_at", "done_at")}
                 for r in self.store.read("SELECT * FROM sb_actions WHERE kind IN "
-                                         "('route_return','run_page','run_return_start','prepare_message') "
+                                         "('route_return','run_page','run_return_start','prepare_message',"
+                                         "'fork_return') "
                                          "ORDER BY id DESC LIMIT 50")]
         pending = [dict(r) for r in self.store.read("SELECT key, intent_at FROM engine_once WHERE outcome IS NULL "
                                                     "AND key LIKE 'sb:%' ORDER BY intent_at LIMIT 50")]
@@ -2199,8 +2201,9 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
     completion/input generation and returned-at provenance; target and output with the exact fixed fields already
     read; the source U1 operation/page/input digest and its start receipts; the exact stored ``then`` and opaque
     ``on_return``; live-row and previous-job references; a reference to the same engine digest, not a copy; available
-    output-size/context observations, each with its basis or unavailable reason; and the program's policy mapping as
-    data. The policy is read at the boundary, never stored."""
+    output-size/context observations, each with its basis or unavailable reason; the program's policy mapping as
+    data; and ``current``, the return's current outcome fields (``_current_fields``, additive for U3's heavy signal).
+    The policy is read at the boundary, never stored."""
     program = w.get("program")
     tenure, coverage = None, {}
     try:
@@ -2233,7 +2236,47 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
         "digest": {"owner": "engine sb_digest", "program": program},
         "observations": [{"basis": "unavailable: not measured in this piece"}],
         "policy": policy,
+        "current": _current_fields(snapshot),
     }
+
+
+def _current_fields(snapshot: dict) -> dict:
+    """The return's current outcome fields as data for an installed provider (U3 lock 1AJIEE §6.2's third signal),
+    read only from this episode's own snapshot with the established readers: the output note's current landing
+    (``oc_landing.read_landing``: PARTIAL, Result, or none after a later Continuation), a relay owner's terminal outcome
+    reason, and — under a current Result or PARTIAL — the note's last parsed gate record's ``verdict``, ``findings``
+    and an exact ``outcome`` field. No prompt, title or quoted text is searched; an empty mapping means unavailable,
+    never a plain outcome."""
+    if not isinstance(snapshot, dict):
+        return {}
+    out: dict = {}
+    note = snapshot.get("note")
+    landing = None
+    if isinstance(note, str) and note.strip():
+        from oc_landing import read_landing
+        landing = read_landing(note).state
+        out["landing"] = landing
+        if landing == "partial":
+            out["outcome"] = "PARTIAL"
+    identity = snapshot.get("identity") if isinstance(snapshot.get("identity"), dict) else {}
+    if identity.get("kind") == "relay":
+        outcome = identity.get("outcome")
+        reason = outcome.get("reason") if isinstance(outcome, dict) else None
+        if reason in ("blocked", "contract"):
+            out.setdefault("outcome", reason)
+    records = snapshot.get("gate_records")
+    if landing in ("result", "partial") and isinstance(records, list) and records:
+        last = records[-1]
+        fields = last.get("fields") if isinstance(last, dict) and not last.get("unparsed") else None
+        if isinstance(fields, dict):
+            for key in ("verdict", "findings"):
+                if key in fields:
+                    out[key] = fields[key]
+            if fields.get("outcome") in ("blocked", "contract", "PARTIAL"):
+                out.setdefault("outcome", fields["outcome"])
+    if out:
+        out["basis"] = "this episode's snapshot: oc_landing, the relay owner's outcome, the last gate record"
+    return out
 
 
 def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str:

@@ -246,6 +246,7 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
         return return_actions._row(store, row["id"], by_id=True)
 
     # no provider installed: every return routes to the current Conductor with its queue, whatever the policy says
+    monkeypatch.setattr(return_lanes, "LANE3_PROVIDER", None)
     monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: {"conductor_fork": "on"})
     said = route_child(store, arm_and_event(), turn=done_turn("an outcome no rule names"))
     assert "no fork provider is installed" in said and [s for s, _ in adapter.sent] == [COND]

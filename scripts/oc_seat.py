@@ -4334,7 +4334,7 @@ class ConductorFork(NamedTuple):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): supports Claude Code Conductors and native Antigravity (Neon) Conductors (via AGY_CONTEXT_EXECUTION_ID/AGY_CONTEXT_BINDING and host ACP session/fork under §3.5.5); OpenCode remains dark while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refuses in plain words (Nothing started) on missing env, older host (exit 8), non-Conductor/fork caller, unbound registry row, or past room; prints start and beside lines.,
+#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6): supports Claude Code Conductors and native Antigravity (Neon) Conductors (via AGY_CONTEXT_EXECUTION_ID/AGY_CONTEXT_BINDING and host ACP session/fork under §3.5.5); OpenCode remains dark while CONDUCTOR_FORK_OPENCODE_RELEASED is False. Refuses in plain words (Nothing started) on missing env, older host (exit 8), non-Conductor/fork caller, unbound registry row, or past room; prints start and beside lines. A Claude base whose current wake input delivered returns of an adopted program (spec 1AJIEE §6.3) transfers them, with this validated call's proof, into the engine's serial handling action and launches its attempt 1 at its turn (_manual_transfer, _start_adopted_manual_fork); with nothing delivered or no adoption, today's fork unchanged.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
@@ -4342,9 +4342,12 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
     is found from this process's environment (CC_CONTEXT_EXECUTION_ID / AGY_CONTEXT_EXECUTION_ID with its private
     binding proving the call comes from inside it); it must be its program's live bound Conductor
     (oc_common.current_conductor). Its program and number come from its own labels (program_core, registry_n), the
-    first message's variant from the root's policy.profile. No socket, no job text, no Workflowy write. Returns
-    ConductorFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 8 no usable host);
-    the seat cap (7) never applies to a Conductor fork."""
+    first message's variant from the root's policy.profile. No socket, no job text, no Workflowy write. On a Claude
+    base whose current wake delivered returns of an adopted program (spec [ap:1AJIEE] §6.3), the same validated call
+    transfers them into the engine's serial handling action and launches its attempt 1 when that action's turn comes
+    (_manual_transfer, _start_adopted_manual_fork); otherwise today's fork, unchanged. Returns ConductorFork. Raises
+    SystemExit, or oc_backend.SeatError (2 still queued at the wait's end, 5 unknown launch outcome, 6 quota, 8 no
+    usable host); the seat cap (7) never applies to a Conductor fork."""
     env = os.environ if environ is None else environ
     nearest = oc_doorbell.nearest_runtime(env)
     if env.get("AGY_CONTEXT_EXECUTION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or nearest == "antigravity"):
@@ -4411,17 +4414,22 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
     if not isinstance(used, (int, float)):
         print(f"⚠️  the Conductor's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
               flush=True)
+    target = record.get("context_target")
+    if not isinstance(target, (int, float)):   # R6: the base's Conductor target, 0.70 for Claude Opus
+        window = ctx.get("window_tokens") if ctx.get("ok") else None
+        target = profile_target(context_profile(choice["model"]),
+                                window if isinstance(window, int) and window > 0 else 1_000_000, role="conductor")
+    adopted = _manual_transfer(program, me, record, call=call, choice=choice, n=n)
+    if adopted is not None:   # spec [ap:1AJIEE] §6.3: an adopted return's self-call feeds the engine's serial lane
+        return _start_adopted_manual_fork(adopted, host=host, me=me, binding=binding, n=n, program=program,
+                                          core=core, choice=choice, call=call, background=background,
+                                          cwd=record["cwd"], target=target, words=returns)
     try:
         quick = root_is_quick(program)
     except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed
         raise conductor_fork_refusal(f"the root note of {program} could not be read for its policy.profile "
                                      f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
     beside: list[dict] = []   # filled inside the start lock (fork_precheck), read by the first message and announce
-    target = record.get("context_target")
-    if not isinstance(target, (int, float)):   # R6: the base's Conductor target, 0.70 for Claude Opus
-        window = ctx.get("window_tokens") if ctx.get("ok") else None
-        target = profile_target(context_profile(choice["model"]),
-                                window if isinstance(window, int) and window > 0 else 1_000_000, role="conductor")
     eid = oc_claude.new_execution_id()
     labels = {"title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
               "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call", "fork_call": call,
@@ -4466,6 +4474,123 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
     if not background:
         print("⚠️  this call runs in the foreground: its wait below is bounded by --max; run fork --self in the "
               "background (Bash run_in_background: true, timeout: 3600000) so that its end wakes you", flush=True)
+    return ConductorFork(eid, call, background)
+
+
+MANUAL_TURN_POLL_S = 2.0
+"""How often an adopted manual self-call reads its engine action while it waits for that action's turn."""
+
+
+def _turn_pause(seconds: float) -> None:
+    """One pause of the adopted manual self-call's wait for its action's turn (tests replace it)."""
+    time.sleep(seconds)
+
+
+def _manual_transfer(program: str, me: str, record: dict, *, call: str, choice: dict, n: int) -> dict | None:
+    """Spec [ap:1AJIEE] §6.3's transfer at call time: the episodes U2's lane 2 delivered into this base's current
+    native wake input (the host record's ``last_input_uuid``), when the program has adopted the return loop, go to the
+    engine's serial handling action with this call's captured proof (its tool-call id, the chosen variant and this
+    process's witness; the context binding stays in this process). None — today's manual fork — when the base's
+    input delivered none, the program is not adopted, or the engine cannot be read (a warning line)."""
+    input_id = record.get("last_input_uuid")
+    if not input_id:
+        return None
+    from engine.store import default_path
+    if not default_path().exists():
+        return None
+    try:
+        from engine.switchboard import Switchboard, return_actions, return_lanes
+        from engine.switchboard.conductor_forks import ForkLane
+        sb = Switchboard.open()
+        got = ForkLane(sb).manual_entry(
+            program, me, input_id, tenure={"session": me, "number": n},
+            proof={"call": call, "variant": choice["effort"], "model_ref": choice["model_ref"],
+                   "door": return_actions._witness(os.getpid())},
+            policy_reader=lambda p: return_lanes._policy_map(p)[0])
+    except Exception as e:  # noqa: BLE001 — the engine unreadable: the manual fork, exactly as before
+        print(f"⚠️  the engine's return actions could not be read ({_first_line(e)}); forking as a manual call",
+              flush=True)
+        return None
+    return None if got is None else {**got, "board": sb}
+
+
+# @beacon[
+#   id=oc-seat@_start_adopted_manual_fork,
+#   slice_labels=opc-claude-seats,opc-engine,
+#   kind=ast,
+#   comment=The adopted manual self-call's launch (spec 1AJIEE §6.3): its returns are already the engine's serial handling action (entry manual); this call waits, reading the action, until the chain has armed attempt 1, then forks through the existing manual native branch (its own context binding, the Conductor's chosen variant, fork_point call) with the engine's stored packet as the common page prompt, and records the native id on the action before and after the start (manual_launched). A repeated call joins and launches nothing; an action handed back or settled refuses; still queued at the wait's end exits 2 (the engine hands the returns back when their turn comes).,
+# ]
+def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n: int, program: str, core: str,
+                               choice: dict, call: str, background: bool, cwd: str, target,
+                               words: list[str]) -> ConductorFork:
+    """Launch attempt 1 of the engine's manual handling action from inside this call, when its turn comes."""
+    import conductor_fork_return
+    from engine.switchboard import conductor_forks
+    sb, action = adopted["board"], adopted["action"]
+    lane = conductor_forks.ForkLane(sb)
+    print(f"🍴 the engine's return action {action} now carries {', '.join(adopted.get('returns') or [])} "
+          f"(entry manual{', joined' if adopted.get('joined') else ''}"
+          + (f"; queued behind action {adopted['queued_behind']}" if adopted.get("queued_behind") else "")
+          + "): the engine settles its one page; this call launches its fork when its turn comes", flush=True)
+    deadline = time.monotonic() + FORK_WAIT_MAX
+    while True:
+        row = conductor_forks._row(sb.store, action) or {}
+        ev = row.get("evidence") or {}
+        launched = ev.get("manual_launch") or {}
+        if launched.get("native_id") and launched.get("state") != "refused":
+            print(f"   its attempt 1 is already {launched['native_id']}: nothing more is launched", flush=True)
+            return ConductorFork(launched["native_id"], call, background)
+        if row.get("state") != "intended":
+            raise SystemExit(f"❌ fork --self: the engine's action {action} for these returns is already "
+                             f"{row.get('state')}. Nothing started.")
+        if ev.get("phase") in ("launch", "launch_unknown") and int(ev.get("attempt") or 0) == 1:
+            break
+        if time.monotonic() >= deadline:
+            raise oc_backend.SeatError(f"⏳ the engine's action {action} is still waiting for its turn; this call "
+                                       "ends without launching, and the engine hands these returns back to you when "
+                                       "their turn comes. Nothing started.", oc_backend.EXIT_RUNNING)
+        _turn_pause(MANUAL_TURN_POLL_S)
+    record = lane.manual_record(action)
+    eid = oc_claude.new_execution_id()
+    labels = {"title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(words) if words else 'note'}",
+              "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call", "fork_call": call,
+              "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
+              "returns": " ".join(words), "variant": choice["effort"], "model_ref": choice["model_ref"]}
+    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                                          default="CONDUCTOR.fork")))
+    prompt = conductor_fork_return.conductor_fork_return_prompt(sid=eid, base=me, n=n, program=program,
+                                                                record=record)
+    beside: list[dict] = []
+    started = []
+
+    def announce(execution_id: str, _record: dict) -> None:
+        started.append(execution_id)
+        print(f"🍴 CONDUCTOR FORK {execution_id} · fork of {me} (Conductor -{n:03d} of {program}) · "
+              f"{choice['model_ref']} · the engine's action {action}, attempt 1", flush=True)
+
+    lane.manual_launched(action, 1, eid, state="launching")   # the id is the action's before the native start
+    try:
+        with claude_hints():
+            res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
+                                  role="worker", cwd=cwd, socket=None, program=program, context_target=target,
+                                  labels=labels, execution_id=eid, on_id=announce, fork_from=me,
+                                  fork_self_binding=binding, host=host,
+                                  precheck=fork_precheck(me, call, cap=None, beside=beside),
+                                  stamp=send_stamp_for("launch", leg=1))
+    except (SystemExit, oc_backend.SeatError) as e:
+        code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
+        if not started and code != oc_backend.EXIT_UNKNOWN:
+            lane.manual_launched(action, 1, eid, state="refused", why=_first_line(e))
+            if "Nothing started" not in str(e):
+                print("   Nothing started.", flush=True)
+        elif code == oc_backend.EXIT_UNKNOWN:
+            print(f"   ⚠️ the launch outcome is unknown: the engine's action {action} keeps {eid} and reconciles it.",
+                  flush=True)
+        raise
+    lane.manual_launched(action, 1, eid, state="launched")
+    print(f"   first message {res['message_uuid'][:8]} · "
+          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
+          flush=True)
     return ConductorFork(eid, call, background)
 
 

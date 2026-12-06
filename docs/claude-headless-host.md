@@ -2188,12 +2188,19 @@ in `check_launch`); the quota applies. Refused in plain words: a Manager, worker
 the registry does not bind live; an unproved call; a host without `conductor_fork` (exit 8); an OpenCode Conductor
 only while `CONDUCTOR_FORK_OPENCODE_RELEASED` is False (released with the return doors: U3 P2, spec [ap:1AJIEE]
 §6.3). `oc_seat forks "[ap:ROOT]" [--live]` lists a program's Conductor forks;
-`fork --base` still refuses a Conductor base.
+`fork --base` still refuses a Conductor base. When the base's current wake input is a lane-2 return of a program that
+has adopted the return loop (its policy's `return_loop: adopted` with stage 2 live), the same validated call instead
+transfers those delivered returns into the engine's serial handling action and, at that action's turn, launches its
+attempt 1 itself (the same binding, variant and labels) with the action's stored packet as the common page prompt; the
+engine then settles the fork's one page (`ForkLane.manual_entry`, `_start_adopted_manual_fork`). Otherwise the call
+is exactly as above.
 
 **A return-triggered Conductor fork (`oc_seat fork --return-action ‹id›`).** The internal launcher form of U3's
 return door (spec [ap:1AJIEE] §§5.2, 6.3): the engine's armed return-fork action, resolved read-only from the
-engine's store (`conductor_fork_return.resolve_return_action`; the arm lives in the watch's body, and the engine's
-`switchboard return-fork-proof` verb lands with P3's chain), launches one fork of the program's live bound Conductor
+engine's store (`conductor_fork_return.resolve_return_action`; the arm lives in the return watch's body, written by
+the engine's fork lane `engine/switchboard/conductor_forks.py`, whose detached action calls this door and binds
+each attempt's candidate with `ForkLane.proof`, for outside callers `oc.sh switchboard return-fork-proof --id A
+--attempt N --candidate K [--json]`), launches one fork of the program's live bound Conductor
 whose turn is completed — a Claude base through `oc_claude.start`'s `fork_return_proof` (the distinct proof: never a
 `fork_self_binding`, verified by `Host.verify_return_proof` outside the launch lock and by `fork_base`'s third
 branch under it, health `return_fork`), an OpenCode base through `oc_manager_fork.start_conductor_return` (the
