@@ -32,6 +32,8 @@ What a caller learns:
   the one sender stays ``oc_base_warm.tick_one``.
 - ``head`` / ``waiting_behind`` — program serialization: the program's oldest unfinished handling action is the only
   one with a running child; U2's settler leaves the others pending (``return_actions.settle``'s narrow fork case).
+- ``fork_cost_fields(evidence)`` — what a settled action adds to its episode's ``returns.jsonl`` record for T7 (§6.11):
+  its entry, every launched attempt with its paid-call join or gap, and the call-id union, on a base fallback too.
 
 What it keeps out: no private database, queue, poller, timer or starter. The store is the engine's (``sb_actions``
 evidence and the watch body), the queue is the one digest (``digest.add`` with a ``fork:ID:delta`` key), every wake is
@@ -212,6 +214,63 @@ def fork_calls(session) -> list[str] | None:
     except sqlite3.Error:
         return None
     return [r[0] for r in rows] or None
+
+
+# @beacon[
+#   id=engine-sb@fork_cost_fields,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=What a settled fork action adds to its episode's returns.jsonl record for T7 (contract 1AJIEE §§6.3, 6.11; Ledger U2U3-L11): entry (automatic or manual; a manual entry also keeps first_look_input_id, the base input lane 2 delivered it to), fork_attempts (each launched attempt's session, outcome and paid-call join or named gap), fork_call_ids (the union over every attempt, a retry's or a base fallback's failed attempts included) and fork_call_ids_gap when any attempt has no join. Read-only over the action evidence; what a fork does is unchanged.,
+# ]
+def fork_cost_fields(evidence: dict) -> dict:
+    """The fork cost a handling action's episode observation carries (contract 1AJIEE §§6.3, 6.11), from the action's
+    own evidence: its ``entry`` (``manual`` keeps the lane-2 first look's base input as ``first_look_input_id``), each
+    launched native attempt with its paid-call join or its named gap, the call-id union over every attempt, and
+    ``fork_call_ids_gap`` naming any attempt without a join — an unmeasured attempt, never a zero."""
+    ev = evidence or {}
+    out = {}
+    if ev.get("entry"):
+        out["entry"] = ev["entry"]
+    first = (ev.get("delivery") or {}).get("input_id") if ev.get("entry") == "manual" else None
+    if first:
+        out["first_look_input_id"] = first
+    launched = [a for a in ev.get("attempts") or [] if a.get("native_id")]
+    if not launched:
+        return out
+    rows, union, gaps = [], [], []
+    for a in launched:
+        one = {"attempt": a.get("attempt"), "session": a["native_id"]}
+        outcome = a.get("outcome") or ("page" if a.get("attempt") == ev.get("page_attempt") else None)
+        if outcome:
+            one["outcome"] = outcome
+        if a.get("call_ids") is not None:
+            one["call_ids"] = list(a["call_ids"])
+            union.extend(a["call_ids"])
+        else:
+            one["call_ids_gap"] = a.get("call_ids_gap") or "unavailable: no paid-call join was read for this attempt"
+            gaps.append(str(a.get("attempt")))
+        rows.append(one)
+    out["fork_attempts"] = rows
+    if len(gaps) < len(launched):
+        out["fork_call_ids"] = list(dict.fromkeys(union))
+    if gaps:
+        out["fork_call_ids_gap"] = (f"attempt {', '.join(gaps)} has no paid-call join: its calls are unmeasured, "
+                                    "never zero")
+    return out
+
+
+def _door_receipt(got: dict | None) -> dict | None:
+    """The hand-back's native identity for the base's observation: the wake row's own receipt when it took one, else
+    the Door's receipt ``_resume_notice`` reconciled after a restart (the row never took it; the delivered session
+    and the receipt's message id); None when neither proves one."""
+    got = got or {}
+    own = (got.get("wake") or {}).get("receipt") or {}
+    if own.get("session") and own.get("message_id"):
+        return own
+    door = got.get("receipt") or {}
+    if got.get("delivered") and door.get("message_id") and door.get("state") in ("delivered", "pending"):
+        return {"state": door["state"], "session": got["delivered"], "message_id": door["message_id"]}
+    return None
 
 
 def has_deliveries(store: Store, program, base) -> bool:
@@ -1033,12 +1092,15 @@ class ForkLane:
         return True, "its returns are settled"
 
     def _settle_returns(self, row, *, handler: str, wake=None) -> None:
-        """Each owned episode settles once: handled, its §6.12 value (fork or the base's receipt), its watch's
-        closure decided by U2's own rule."""
+        """Each owned episode settles once: handled, its §6.12 value (fork or the base's receipt) with the action's
+        whole fork cost (``fork_cost_fields``: entry, every attempt and the call-id union, on a base fallback too),
+        its watch's closure decided by U2's own rule. A hand-back's base identity is the wake row's receipt, or the
+        Door's receipt ``_resume_notice`` reconciled after a restart (``_door_receipt``)."""
         lanes = _lanes()
         ev = (_row(self.store, row["id"]) or row)["evidence"]
         attempt = int((ev.get("control") or {}).get("attempt") or ev.get("attempt") or 1)
         entry = next((a for a in ev.get("attempts") or [] if a.get("attempt") == attempt), {})
+        costs = fork_cost_fields(ev)
         self._set_arm_phase(row, "settled")
         now = time.time()
         for ret in ev.get("returns") or []:
@@ -1052,14 +1114,17 @@ class ForkLane:
                 continue
             view = lanes._route_watch(self.store, w, {"id": ep.get("route_action")})
             if handler == "fork":
-                updates = {"fork_session": entry.get("native_id"), "base_session": (ev.get("base") or {}).get("id")}
-                if entry.get("call_ids") is not None:
-                    updates["fork_call_ids"] = list(entry["call_ids"])
+                updates = {"fork_session": entry.get("native_id"), "base_session": (ev.get("base") or {}).get("id"),
+                           **costs}
                 patch = lanes._observe_patch(view, ep, "fork", handled_at=now, updates=updates, now=now)
                 lanes._save_episode(self.store, w["id"], {"route_action": ep.get("route_action"),
                                                          "owner": {"action": row["id"]}, **patch})
             else:
-                lanes._observe_receipt(self.store, view, ep, wake=(wake or {}).get("wake"), now=now)
+                # the base fallback keeps the same episode and every attempt's cost beside the base's own receipt
+                obs = ep.get("observation") or {}
+                costed = {**ep, "observation": {**obs, "value": {**(obs.get("value") or {}), **costs}}}
+                lanes._observe_receipt(self.store, view, costed, wake=(wake or {}).get("wake"),
+                                       receipt=_door_receipt(wake), now=now)
             lanes._finish_delivery(self.store, view, ep, now=now, handled_at=now)
         lanes.publish_observations(self.store, row["program"])
         lanes._warm(self.sb, row["program"], now=now)   # §6.10: U2's one reconciler; a closed watch's claim released
