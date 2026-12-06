@@ -117,9 +117,9 @@ class _SessionLost(Exception):
 
 # @beacon[
 #   id=opc-pane@GlimpseClient,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-view,
 #   kind=ast,
-#   comment=Request-local stdlib MCP JSON/SSE reads retain exact replies session-loss replay and existing timeouts. Real View route timing includes construction initialize notification headers first SSE line and complete body; scalar observations go to the off-thread diagnostic sink with no credentials bodies pooling or background MCP traffic.,
+#   comment=Request-local stdlib MCP JSON/SSE client: each View request or catalog batch owns its session and serial initialize notification and tool calls. Exact replies session-loss replay and existing socket timeouts stay here; scalar timings use the off-thread diagnostic sink. No pool background MCP traffic or independent refresh-status reader.,
 # ]
 class GlimpseClient:
     """Initialize once per explicit View request/batch; no pool, polling or background traffic."""
@@ -184,6 +184,12 @@ class GlimpseClient:
             message = message.get("message") if isinstance(message.get("message"), str) and message["message"].strip() else json.dumps(message)
         return GlimpseError(self.safe_error(message), structured)
 
+    # @beacon[
+    #   id=opc-pane@GlimpseClient._rpc,
+    #   slice_labels=opc-pane,opc-view,
+    #   kind=ast,
+    #   comment=One synchronous MCP HTTP request with server-only bearer and request-local session headers: await headers and the matching JSON or SSE reply under the existing socket timeout. Notifications still await their HTTP response; scalar timing and typed session-loss errors do not publish job status.,
+    # ]
     def _rpc(self, method, params, *, notification=False):
         self._id += 1
         request_id = self._id
@@ -288,6 +294,12 @@ class GlimpseClient:
         self._ready = True
         self._rpc("notifications/initialized", {}, notification=True)
 
+    # @beacon[
+    #   id=opc-pane@GlimpseClient.call,
+    #   slice_labels=opc-pane,opc-view,
+    #   kind=ast,
+    #   comment=Initialize this request-local session then return the chosen tool's exact text or requested row envelope. Preserve structured faults and one session-loss reinitialization; explicit cache refresh never replays. All calls still use the daemon serving path rather than an independent status channel.,
+    # ]
     def call(self, family, verb, params):
         """Return literal tool text or structured data; never JSON-quote Markdown.
 

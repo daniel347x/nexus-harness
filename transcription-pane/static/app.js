@@ -4291,9 +4291,9 @@ function saveDraft() {
 // OpenCode mode (CodeNomad's split, no conversation column), like the header's 📄 View there, as a sheet over this pane.
 // @beacon[
 //   id=opc-pane@desktopOpenInView,
-//   slice_labels=opc-pane,
+//   slice_labels=opc-pane,opc-view,
 //   kind=ast,
-//   comment=The desktop editor page's Open in View (handle-links.js through opcOpenInView; in OpenCode mode also the header's 📄 View, with no handle): Claude mode hands the handle (a fresh View root, from the editor, or from the inspector rooted at the held call's conversation turn when known: opcOpenInView, inspectorTurn) to the sessions frame's View pane, which shows itself when its 📄 View toggle hid it (opcRevealPane), waiting for that frame's load when it is not up yet; OpenCode mode opens the View sheet over the pane (glimpse.html in desktop-view-frame, loaded on first use with ?handle=…; a loaded one gets openHandle, or with no handle picks up the stored desktop history, resume). Never a new tab.,
+//   comment=Desktop editor Open in View routes Claude mode to the sessions frame's View pane and OpenCode mode to its lazy sheet. Both load the same glimpse.html controller and pass a handle with its origin or resume the stored desktop history. Frame-load waits never create another renderer a new tab or a Send target.,
 // ]
 function desktopOpenInView(handle = null, origin = null) {
   if (document.body?.classList?.contains('claude-mode')) {

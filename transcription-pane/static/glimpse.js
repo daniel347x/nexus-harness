@@ -134,9 +134,9 @@ const glimpseView = (() => {
   }
   // @beacon[
   //   id=opc-pane@glimpseRender,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=View's one render request: closes the writer sheet and invalidates its pending open; newest reply wins, preserving daemon Markdown/rows/spec/notices and archives with own-node date captions. Reuses root metadata in both histories, detects named estates and opens galleries. Refresh/options repeat the scope without cache refresh; failures retain the last document and its size/dates. Picker metadata stays authoritative; missing old-card metadata loads through the cache-only roots route.,
+  //   comment=Desktop and phone share this asynchronous render request: increment the sequence set busy and show Rendering before fetch; only the newest success or failure can settle it. Hold daemon Markdown rows spec notices archives and own-node dates together; retain the last document on failure. Named estates reuse this path and Refresh never refreshes the cache. No refresh-job observation accompanies the pending request.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     closeWriter();
@@ -594,9 +594,9 @@ const glimpseView = (() => {
   // ---- status: what is shown, from which request, and when (the as-of line, in Options); never a stale document passed off as new
   // @beacon[
   //   id=opc-pane@glimpseStatus,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=View's held-document status on desktop and phone: quiet KB from held.bytes and documentDates from the reply's cache timestamps above the outline (hidden by Maximized), the request and render-completion time in Options, and existing compact/error/archive/estate notices. A failed render keeps the previous document and its size/dates labelled last successful; no second size measurement or date lookup.,
+  //   comment=Shared held-document status on desktop and phone: size cache dates request render-completion time and compact error archive or estate notices. A failed render labels the retained document last successful. Reply notices arrive only after the render response; the pending Rendering note is separate and ordinary status lines hide in Maximized. No job lookup or extra date read.,
   // ]
   function showStatus() {
     const held = state.held, asof = $('asof');
@@ -708,9 +708,9 @@ const glimpseView = (() => {
   }
   // @beacon[
   //   id=opc-pane@glimpseToggleMaximized,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=View's maximize button (at the right of the header row, in every mode): Maximized hides the outline and the status lines (a render error still shows) so the document fills View under the header row, which keeps ‹ ›, the name, ⋯ (toggleMenu: every control still one tap away) and an open Find bar; the same button restores. Kept per device (pane_view_max_v1:‹embed›), applied while a document is shown; in /m the page around gives View its own screen (opcViewMaximized: top bar and tabs away, the text box under View kept), asked again when the View tab is shown (shown) and after the image lightbox gives the screen back.,
+  //   comment=View's remembered maximize switch keeps the header and document while glimpse.css hides the outline and ordinary status lines including Rendering; errors and writer notes remain eligible to show. Applied only with a held document. The phone host gives the shared View its extra screen room while keeping the composer; showing View or leaving the lightbox reapplies that ownership.,
   // ]
   function toggleMaximized(on = !maxed.on) {
     maxed.on = !!on;
@@ -896,6 +896,12 @@ const glimpseView = (() => {
   const dockList = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(DOCKS_KEY) || '{}'); return {all: v?.all === true, local: v?.local === true}; } catch (_) { return {all: false, local: false}; } })();
   state.docksShown = {all: false, local: false};  // what the Dock list on screen is (the catalog's: the favorites)
   const dockLabel = shown => (shown.all ? 'All' : 'Favorite') + (shown.local ? ' + local' : '') + ' Docks';
+  // @beacon[
+  //   id=opc-pane@glimpseReadCatalog,
+  //   slice_labels=opc-pane,opc-view,
+  //   kind=ast,
+  //   comment=Read the startup Dock and slice-group inventory through its own App request and paint picker errors without gating a pasted node render. Remembered Dock switches may then read Docks again. This is inventory metadata rather than refresh-job status and it owns no polling cadence.,
+  // ]
   async function readCatalog() {
     const errors = $('catalog-errors');
     try {
@@ -1044,9 +1050,9 @@ const glimpseView = (() => {
   }
   // @beacon[
   //   id=opc-pane@glimpseOpenHandle,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…, or Boom's or the Desk decisions' sheet): a fresh history rooted at it, read as Node unless told otherwise (a node whose note lists parcels then renders as that named estate), with the Boom and Desk decisions sheets closed so the document shows; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; where 'Boom' from Boom; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead. A Desk ruling id (the parser's DR-YYYYMMDD- and one or more digits, any case) is never a View root: it opens ⚖️ Desk decisions on that card (openDesk with the id, its reveal), whatever the how or origin.,
+  //   comment=One handle ingress for the desktop phone URL and View bridges: an outside handle roots the existing history as Node unless another read is requested; a View-origin handle adds an entry. renderEntry and choose reach the shared render owner while origins retain their Programs or conversation facts. Desk ruling ids open the existing Desk sheet instead of a Workflowy render.,
   // ]
   function openHandle(handle, how = 'node', origin = null) {
     const h = String(handle || '').trim();
@@ -1456,9 +1462,9 @@ const glimpseView = (() => {
 
   // @beacon[
   //   id=opc-pane@glimpseStart,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-    //   comment=Starts the View page: names shared renderer failures, reads the Dock/slice-group catalog once and creates view-history.js with the surrounding page's position/reveal/Show adapters. Recent roots and saved views use marks.js's shared cadence and note editor; changes flush on leaving. Wires the header and maximize, Boom and Desk sheets, picker sheets and switches, Paste and Options, ancestors, the kept writer-choice sheet with Find again and Close, Find/Source/Copy/Refresh, the empty View, outline and remembered divider, archive controls, Full/Show all, images and lightbox, and named estates. Escape closes the topmost sheet. Restores the host's report-return point first, else a URL handle or the stored entry. No polling of its own, extra automatic render or cache refresh.,
+  //   comment=Starts the same View page in every host: wire existing controls and history adapters then restore a report return point URL handle or stored entry. Initial render and Recent roots do not await the separately started catalog. Marks keep their shared cadence; this controller starts no refresh-status poll or cache refresh and preserves the existing sheets image and writer owners.,
   // ]
   function glimpseStart() {
     checkAssets();

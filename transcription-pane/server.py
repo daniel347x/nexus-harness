@@ -5189,9 +5189,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._glimpse_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-view,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the typed forbidden_parameter extra.parameters include_rows fallback. The writer route lists candidates or accepts one candidate id and optional writing-call key through the existing resolver and History reader. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured read and write guards stay unchanged.,
+    #   comment=Guarded finite NEXUS reads use a request-local MCP client and return only after its reply: parcel run explicit Dock and estate dispatch preserve Markdown rows specs notices archives and the typed include_rows fallback. Catalog ancestors and writer remain separate requests; no refresh-job status route exists here. Scalar timing spans the handshake and body waits without changing guards.,
     # ]
     def _glimpse_route(self, path, query):
         """Read-only browser boundary, including writer selection; no tab-health prerequisite or local row builder."""
@@ -5814,9 +5814,9 @@ class Handler(BaseHTTPRequestHandler):
 
 # @beacon[
 #   id=opc-pane@main,
-#   slice_labels=opc-runtime-code,
+#   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts the App HTTP server and its resident Python readers and workers from this checkout. Selects external renderer assets once; the server serves disk assets separately from imported code. A checkout merge does not reload this process; start.sh restart replaces it after the existing quiet check.,
+#   comment=Starts the App's ThreadingHTTPServer and resident Python readers from this checkout; a waiting View request owns one request thread rather than the whole App. Selects external renderer assets once and serves their disk bytes separately from imported code. A checkout merge does not reload this process; start.sh restart retains the quiet check.,
 # ]
 def main() -> int:
     nexus_checkout = None

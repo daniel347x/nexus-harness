@@ -3017,9 +3017,9 @@
     }
     // @beacon[
     //   id=opc-pane@desktopShowPane,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-view,
     //   kind=ast,
-    //   comment=The desktop View pane, a column of its own right of the conversation: 'view' shows it (through the editor's 📄 View pane toggle, revealPane, or on a page on its own by its own view-on mark), glimpse.html in desktop-view-frame loading on first use and a View already loaded picking up a history another desktop View changed (viewChanged, resume; not when openView renders its own root). 'conversation' changes nothing now: View never covers the conversation, so the sidebar's deliberate opens leave the columns as they are. A no-op on the phone's sidebar page.,
+    //   comment=Show the desktop View column through its existing visibility owner: first show loads shared glimpse.html and a later show can resume changed desktop history. openView suppresses that resume because it renders its own root. Conversation stays beside View and the phone sidebar has no View column; this host owns neither render transport nor refresh status.,
     // ]
     function showPane(pane,resume=true) {
       if(sidebarOnly || !$('desktop-view') || !$('desktop-view-frame')?.setAttribute)return false;
@@ -3031,6 +3031,12 @@
     // A handle for View (this page's own taps, or the editor around this frame): a fresh root in the View pane, which is
     // shown. A frame not loaded yet starts at /glimpse.html?handle=…&from=…&active=…&where=…&turn=…, a loaded one gets
     // opcGlimpseView.openHandle, one still loading gets it on load.
+    // @beacon[
+    //   id=opc-pane@desktopOpenView,
+    //   slice_labels=opc-pane,opc-view,
+    //   kind=ast,
+    //   comment=Desktop conversation and sidebar handle ingress: lazily load the shared View URL with its origin or pass it to the mounted controller then reveal that column without a second history resume. The shared controller owns the pending render and latest-reply fence; conversation and Send stay separate.,
+    // ]
     function openView(handle,origin={from:'outside'}) {
       const frame=$('desktop-view-frame');if(sidebarOnly || !frame?.setAttribute || !$('desktop-view'))return false;
       if(!frame.getAttribute('src')) {
