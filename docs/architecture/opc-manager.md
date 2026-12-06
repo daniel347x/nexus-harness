@@ -3,10 +3,10 @@
 Beacon topics: `opc-manager`, with the existing `opc-pane`, `opc-rows`,
 `opc-claude-seats` and `opc-seat-lifecycle` topics for their deeper concerns.
 
-This diagram describes the maintained implementation. The baseline is main
-`f082794c`, before the Neon Manager trial. It deliberately shows missing Neon
-Manager connections rather than implying that its working worker runtime is a
-working Manager.
+This diagram describes the host foundation and the Manager connections still
+being integrated. The one supervisor contains separate existing runtime owners.
+A host execution ID is not a native conversation ID. Stored conversation
+projection is not live observation or permission to wake a conversation.
 
 ```mermaid
 flowchart TD
@@ -16,9 +16,10 @@ flowchart TD
     Prompt["compose_manager_prompt: shared Manager doctrine and Claude overlay"]
     CC["Claude host: Manager, cc-UUID"]
     OC["OpenCodeManagers: Manager, ses_ID"]
-    Native["Antigravity Runtime: worker, agy-UUID"]
+    Native["Antigravity Runtime: Manager or worker, agy-UUID"]
     ACP["Existing ACP owner: launch, send, resume and native fork"]
     Store["Store: committed native rows, input receipts and execution facts"]
+    Rows["Runtime.events: immutable stored native conversation pages"]
     Bridge["ClaudeList and ClaudeFacade: shared host bridge"]
     View["Existing conversation rows and desktop or phone presenter"]
     Identity["oc_managers: discovery, typed Manager identity and primary"]
@@ -43,7 +44,8 @@ flowchart TD
     Fork --> CCFork
     Fork --> OCFork
     Native --> ACP --> Store
-    Store -. "No Manager role or conversation projection yet" .-> Bridge
+    Store --> Rows
+    Rows -. "App host identity and row conversion being integrated" .-> Bridge
     Native -. "Not discovered as a Manager" .-> Identity
     Fork -. "No Manager self-fork route yet" .-> ACP
 ```
@@ -64,12 +66,13 @@ flowchart TD
 - The Manager self-fork entry owns its call proof, result page, inherited-read
   packet and one doorbell. Native fork transport remains the runtime's job.
 
-## Baseline gaps
+## Remaining Manager connections
 
-The App's launch picker and launch route select Claude or OpenCode. Its host
-reader speaks Claude records and rows. Antigravity has a separate stored feed,
-committed native records, turn reply readback, idle-only Send and native
-fork/resume, but no Manager role or App conversation projection.
+The App's launch picker and host reader still need their native Manager
+connections. Antigravity now accepts a Manager role and exposes stored
+conversation pages alongside its existing feed, receipts, turn reply readback,
+idle-only Send and native fork/resume. The App retains ownership of opaque
+authority, permanent item keys and the existing semantic row contract.
 
 Manager discovery and authority omit `agy-` Managers. Manager routing,
 doorbell identity, Inbox reply readback and the Manager self-fork entry still

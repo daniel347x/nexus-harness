@@ -502,10 +502,10 @@ def clock(now):
 #   id=opc@agy_context_report,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Report one DONE model invocation with separate window and advisory references, pending native frontier or actual source failures and qualified delivery residency; no context policy blocks a launch or Send.,
+#   comment=Report one DONE native invocation with separate window and planning references, echoing the actual advisory target including preparation_fraction; native frontier, source failure and delivery qualifications remain visible without a launch or Send cutoff.,
 # ]
 def context_report(store, record, delivery, *, now=None):
-    """The private bound tool and operator use this exact same qualified report."""
+    """The bound tool and operator share one qualified report and the actual advisory preparation target."""
     now = time.time() if now is None else now
     transcript = Transcript(store, record)
     source = transcript.source()
@@ -573,7 +573,7 @@ def context_report(store, record, delivery, *, now=None):
                                'clean_recall': 498303, 'first_checkpoint': edge,
                                'source': reference_source, 'scope': 'measured planning evidence, not a capacity promise'},
         'advisory': {'target_fraction': target, 'target_tokens': int(reference * target),
-                     'preparation_fraction': .90, 'strong_landing_fraction': .95,
+                      'preparation_fraction': target, 'strong_landing_fraction': .95,
                      'basis': 'measured planning reference, not the reported native window',
                      'fraction_used': occupancy / reference if occupancy is not None else None,
                      'advice': 'Unknown until a qualified invocation is available' if occupancy is None else

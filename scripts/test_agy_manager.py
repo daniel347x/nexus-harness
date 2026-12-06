@@ -1,0 +1,301 @@
+"""Lean native Manager host contract, using the existing Store and synthetic ACP peer.
+
+No live account, Workflowy call, shared database, service restart or model turn.
+"""
+import asyncio
+import copy
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import uuid
+
+import pytest
+
+from claude_headless.agy_context import Transcript, context_report
+from claude_headless.agy_delivery import Delivery, canonical, sha
+from claude_headless.agy_lifecycle import agy_fork_blockers
+from claude_headless.antigravity import Runtime
+from claude_headless.client import HostError
+from claude_headless.delete_guard import Decision
+from claude_headless.host import Host
+from claude_headless.manager import (
+    AGY_MANAGER_OVERRIDES, BODY_OVERRIDES, MANAGER_PATH, compose_agy_manager_prompt,
+)
+from claude_headless.store import Store
+from test_agy_context import model_row, record_at, source_at
+from test_agy_feed import execution
+from test_agy_recurring import MultiTurnHarness
+from test_agy_runtime import until
+
+
+def test_manager_role_and_default_worker_launch_hash(tmp_path):
+    async def scenario():
+        rig = MultiTurnHarness(tmp_path)
+        await rig.start()
+        try:
+            facts, worker = await rig.launch()
+            legacy = {key: facts[key] for key in (
+                'model', 'effort', 'system_prompt', 'doctrine_source', 'agent',
+                'program', 'socket', 'parent', 'labels', 'context_target')}
+            assert worker.record['launch_sha256'] == sha(canonical(legacy).encode())
+            same = await rig.client.acall('antigravity', operation='launch', **facts, role='worker')
+            assert same['execution_id'] == worker.record['execution_id']
+            assert same['role'] == 'worker'
+
+            manager_facts, manager = await rig.launch(
+                role='Manager', socket=None, program=None, agent='manager',
+                labels={'manager_session': '364-a', 'title': 'Renamed native Manager'})
+            eid = manager.record['execution_id']
+            assert manager.record['role'] == 'Manager'
+            assert manager.record['labels']['manager_session'] == '364-a'
+            assert manager.record['labels']['result_required'] == 'false'
+            assert manager.record['cwd'] != str(MANAGER_PATH.parent)
+            again = await rig.client.acall('antigravity', operation='launch', **manager_facts)
+            assert again['execution_id'] == eid and again['generation'] == 1
+            selected = await rig.client.acall('antigravity', operation='select', by='role', value='Manager')
+            assert [row['execution_id'] for row in selected['rows']] == [eid]
+            assert selected['rows'][0]['host_uuid'] == manager.record['host_uuid']
+            assert selected['rows'][0]['role'] == 'Manager'
+            with pytest.raises(HostError, match='changed launch facts'):
+                await rig.client.acall('antigravity', operation='launch', **facts, role='Manager')
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeypatch):
+    async def scenario():
+        rig = MultiTurnHarness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch(role='Manager', socket=None, program=None, agent='manager')
+            eid = session.record['execution_id']
+            mid = str(uuid.uuid4())
+            args = dict(execution_id=eid, generation=1, message_uuid=mid,
+                        original='hold turn', submitted='hold turn', only_if_idle=True)
+            receipt = await rig.client.acall('antigravity', operation='send', **args)
+            assert receipt['durable'] is True
+            await until(lambda: Path(str(rig.turn_gate) + '.holding').exists())
+            duplicate = await rig.client.acall('antigravity', operation='send', **args)
+            assert duplicate['rpc_id'] == receipt['rpc_id']
+            assert duplicate['message_uuid'] == mid and duplicate['durable'] is True
+            with pytest.raises(HostError, match='SendBusy: busy: own_turn'):
+                await rig.client.acall('antigravity', operation='send', **{
+                    **args, 'message_uuid': str(uuid.uuid4())})
+            rig.turn_gate.touch()
+            await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
+            next_mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', **{**args, 'message_uuid': next_mid})
+            await until(lambda: rig.host.store.agy_get('receipt', session.sid, next_mid).get('completed'))
+
+            before = rig.host.store.agy_version()
+            monkeypatch.setattr(Transcript, 'observe', lambda *a, **k: pytest.fail('events observed native files'))
+            runtime = rig.host.antigravity
+            monkeypatch.setattr(runtime, 'state', lambda *a, **k: pytest.fail('events called live state'))
+            page = await rig.client.acall('antigravity', operation='events', execution_id=eid, limit=2)
+            tail = await rig.client.acall('antigravity', operation='events', execution_id=eid,
+                                         offset=page['next_offset'], limit=2)
+            rows = page['rows'] + tail['rows']
+            assert [row['kind'] for row in rows] == ['user', 'assistant', 'user', 'assistant']
+            assert [row['seq'] for row in rows] == list(range(4))
+            users = [row for row in rows if row['kind'] == 'user']
+            assert [row['text'] for row in users] == ['hold turn', 'hold turn']
+            assert users[0]['uuid'] != users[1]['uuid']
+            assert all(row['calls'] == [] and row['partial'] is False for row in rows)
+            assert not any('recordRef' in row or 'star' in row for row in rows)
+            assert page['total'] == 4 and page['has_more'] and not tail['has_more']
+            assert page['epoch'] == tail['epoch']
+            assert rig.host.store.agy_version() == before
+
+            # The ordinary host dispatcher admits stored reads during a stop.
+            host = SimpleNamespace(stopping=True, antigravity=runtime)
+            stopped_page = await Host.dispatch(host, {'method': 'antigravity', 'params': {
+                'operation': 'events', 'execution_id': eid, 'limit': 2}})
+            assert stopped_page == page
+            old = await rig.client.acall('antigravity', operation='receipt',
+                                        execution_id=eid, message_uuid=mid)
+            assert old['generation'] == 1 and old['message_uuid'] == mid
+            assert old['completed'] and old['durable']
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def _native(store, record, step, text, *, generation=1, kind='PLANNER_RESPONSE',
+            source='MODEL', payload=None):
+    native = record['native_session_id']
+    normalized = {'cursor': f'{generation}:{step}:fixture', 'step_index': step,
+                  'type': kind, 'source': source, 'status': 'DONE',
+                  'content_texts': [text], 'model': 'gemini-4-neon-xhigh'}
+    if payload is not None:
+        normalized['payload_texts'] = payload
+    store.agy_put('native', record['host_uuid'], {
+        'generation': generation, 'native_session_id': native, 'status': 'DONE',
+        'created_at': '2026-12-06T03:30:00Z', 'arrival_at': 100,
+        'normalized': normalized}, normalized['cursor'])
+
+
+def test_events_preserve_first_source_across_resume_without_mutable_enrichment(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        record = execution(role='Manager')
+        sid, eid = record['host_uuid'], record['execution_id']
+        store.agy_put('execution', sid, record)
+        runtime = Runtime(SimpleNamespace(store=store))
+        _native(store, record, 0, '<USER_REQUEST>\nExact request\n</USER_REQUEST>\nNative metadata',
+                kind='USER_INPUT', source='USER_EXPLICIT')
+        _native(store, record, 1, 'Same answer')
+        first = runtime.events(eid)
+        assert first['rows'][0]['text'] == 'Exact request'
+        assert first['rows'][0]['textBytes'] == len('Exact request'.encode())
+
+        record['generation'] = 2
+        store.agy_put('execution', sid, record)
+        _native(store, record, 0, 'A later copy cannot rewrite committed history', generation=2,
+                kind='USER_INPUT', source='USER_EXPLICIT')
+        _native(store, record, 1, 'Same answer', generation=2)
+        _native(store, record, 2, 'Same answer', generation=2)
+        _native(store, record, 3, 'BEGIN TOOL RESULT DATA', generation=2,
+                kind='USER_INPUT', source='SYSTEM_SDK')
+        _native(store, record, 4, 'Unknown native data', generation=2,
+                kind='FUTURE_KIND', source='MODEL')
+        _native(store, record, 5, 'Wrapped representation', generation=2,
+                kind='USER_INPUT', source='USER_EXPLICIT', payload=['Typed payload'])
+        store.agy_put('call', sid, {'tool_call_id': 'late call', 'native_step_index': 1,
+                                   'native_status': 'completed'}, 'late call')
+        second = runtime.events(eid)
+        assert second['rows'][:2] == first['rows']
+        assert second['epoch'] == first['epoch'] and second['generation'] == 2
+        assert second['rows'][1]['text'] == second['rows'][2]['text']
+        assert second['rows'][1]['uuid'] != second['rows'][2]['uuid']
+        assert [row['seq'] for row in second['rows']] == list(range(6))
+        assert all(row['isMeta'] and row['kind'] == 'meta' for row in second['rows'][3:5])
+        assert second['rows'][5]['text'] == 'Typed payload'
+        assert all(row['calls'] == [] for row in second['rows'])
+        assert runtime.events(eid, offset=50)['rows'] == []
+        assert runtime.events('agy-' + str(uuid.uuid4())) is None
+        for args in ({'offset': -1}, {'offset': True}, {'limit': 0}, {'limit': True}):
+            with pytest.raises(ValueError):
+                runtime.events(eid, **args)
+        version = store.agy_version()
+        assert runtime.events(eid) == second
+        assert store.agy_version() == version
+    finally:
+        store.db.close()
+
+
+def test_role_index_reopens_existing_records_without_rewriting_them(tmp_path):
+    root = tmp_path / 'store'
+    store = Store(root)
+    manager, worker = execution(role='Manager'), execution()
+    for record in (manager, worker):
+        store.agy_put('execution', record['host_uuid'], record)
+    before = list(store.db.execute('SELECT * FROM agy_records ORDER BY host_uuid'))
+    version = store.agy_version()
+    store.db.execute('DROP INDEX agy_records_by_role')
+    store.db.close()
+    reopened = Store(root)
+    try:
+        assert list(reopened.db.execute('SELECT * FROM agy_records ORDER BY host_uuid')) == before
+        assert reopened.agy_version() == version
+        assert [row['record']['host_uuid'] for row in reopened.agy_select('role', 'Manager')] == [
+            manager['host_uuid']]
+        assert reopened.agy_select('role', 'conductor') == []
+    finally:
+        reopened.db.close()
+
+
+def test_native_shell_hook_reuses_shared_root_and_delete_policy(tmp_path, monkeypatch):
+    from claude_headless import delete_guard
+    store = Store(tmp_path / 'store')
+    try:
+        record = execution(role='Manager', cwd=str(tmp_path / 'workspace'))
+        runtime = Runtime(SimpleNamespace(store=store))
+        session = SimpleNamespace(record=record, sid=record['host_uuid'])
+        repo = tmp_path / 'repository'
+        (repo / '.git').mkdir(parents=True)
+        seen = []
+
+        def check(command, cwd, **facts):
+            seen.append((command, cwd, facts))
+            return Decision(True, 'Shared delete decision', {'outcome': 'refused'})
+        monkeypatch.setattr(delete_guard, 'check', check)
+
+        def invoke(command):
+            return asyncio.run(runtime.pre_tool(session, {'toolCall': {
+                'id': str(uuid.uuid4()), 'name': 'run_command',
+                'args': {'CommandLine': command, 'Cwd': str(repo)}}}, '{}', {}, 3))
+        root_denial = json.loads(invoke('grep -r needle .'))
+        assert root_denial['decision'] == 'deny' and 'root' in root_denial['reason'].lower()
+        assert seen == []
+        deletion = json.loads(invoke('rm -rf nonexistent'))
+        assert deletion == {'decision': 'deny', 'reason': 'Shared delete decision'}
+        assert seen[0][1] == str(repo)
+        assert seen[0][2]['session'] == record['execution_id']
+        assert seen[0][2]['backend'] == 'antigravity'
+        assert seen[0][2]['context']['role'] == 'Manager'
+        monkeypatch.setattr(delete_guard, 'check', lambda *a, **k: Decision(
+            False, None, {'outcome': 'would_refuse'}))
+        assert invoke('rm -rf nonexistent') is None  # Shared shadow policy is not made enforcing.
+    finally:
+        store.db.close()
+
+
+def test_manager_self_fork_keeps_existing_native_proofs_and_no_context_cutoff():
+    record = execution(role='Manager', own_turn='running', context_target=.01,
+                       context={'occupancy': 999999})
+    assert agy_fork_blockers(record, self_call=True) == []
+    assert agy_fork_blockers({**record, 'role': 'worker'}, self_call=True)
+    assert agy_fork_blockers({**record, 'owner': 'unknown'}, self_call=True)
+    assert agy_fork_blockers({**record, 'labels': {'kind': 'fork'}}, self_call=True)
+    assert agy_fork_blockers({**record, 'role': 'worker', 'labels': {
+        'standing_role': 'conductor'}}, self_call=True) == []
+
+
+@pytest.mark.parametrize('target', [.80, .90])
+def test_context_echoes_actual_advisory_target(tmp_path, target):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        record['context_target'] = target
+        source = source_at(tmp_path, record, [model_row()])
+        assert Transcript(store, record).observe(source)['ok']
+        report = context_report(store, record, Delivery(store, record))
+        assert report['advisory']['target_fraction'] == target
+        assert report['advisory']['preparation_fraction'] == target
+        assert report['advisory']['strong_landing_fraction'] == .95
+        assert report['advisory']['enforcement'] == 'advisory only; no launch or Send refusal'
+    finally:
+        store.db.close()
+
+
+def test_manager_prompt_uses_shared_doctrine_and_native_mechanics():
+    result = compose_agy_manager_prompt(strict=True)
+    assert result == compose_agy_manager_prompt(strict=True)
+    text = result['text']
+    assert result['doctrine_source'] == str(MANAGER_PATH)
+    assert result['source_sha256'] == hashlib.sha256(MANAGER_PATH.read_bytes()).hexdigest()
+    assert result['prompt_sha256'] == hashlib.sha256(text.encode()).hexdigest()
+    assert result['bytes'] == len(text.encode())
+    assert result['overrides'] == [name for name, _, _ in AGY_MANAGER_OVERRIDES]
+    assert result['warnings'] == result['drifted'] == []
+    assert '# CONVERSATION CONTINUITY AGENT' in text
+    assert 'systemPrompt.append' in text and 'supersedes' in text
+    assert 'mcp_context_context_status' in text and 'mcp_workflowy_node' in text
+    assert 'mcp__workflowy__' not in text and 'mcp__context__' not in text
+    assert 'BEGIN TOOL RESULT DATA' in text
+    assert 'IsDaemon: false' in text and 'WaitMsBeforeAsync' in text
+    assert 'isolated launch workspace' in text and '--fork-self' in text
+    assert 'model: openai/' not in text and 'permissions:' not in text
+    assert 'never launch, Send or fork cutoffs' in text
+
+
+def test_manager_prompt_drift_warns_by_default_and_strict_is_explicit(tmp_path):
+    source = tmp_path / 'manager.md'
+    source.write_text(MANAGER_PATH.read_text().replace(BODY_OVERRIDES[0][1], 'Changed tool passage'))
+    result = compose_agy_manager_prompt(source=source)
+    assert result['drifted'] == ['native-workflowy-tools']
+    assert any('DOCTRINE DRIFT' in warning for warning in result['warnings'])
+    with pytest.raises(ValueError, match='DOCTRINE DRIFT'):
+        compose_agy_manager_prompt(source=source, strict=True)
