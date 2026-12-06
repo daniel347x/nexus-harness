@@ -115,8 +115,9 @@ def test_claim_states_bar_and_ruling_age(db):
 def test_program_session_dates_and_exact(db):
     add(db, "h:a#turn", "Put this live right now.", session="Manager-Session-351")
     add(db, "h:b#turn", "Put this live tomorrow.", session="Manager-Session-350")
+    add(db, "h:old#turn", "Put this live right now.", session="Manager-Session-351", age=10)
     answer = search.search(db, search.Query("live", levels=[1], session="351",
-        exact=["live right now"], since="1d", now_ms=NOW))
+        exact=["live right now"], event_since="1d", now_ms=NOW))
     assert [h["doc"] for h in answer.levels["1"]] == ["h:a#turn"]
     assert search.keyword_query('"hello world" OR foo', exact=["exact phrase"]).endswith('AND "exact phrase"')
 
@@ -301,7 +302,8 @@ def test_undated_note_keeps_null_dates_and_neutral_recency_in_every_view(db, tmp
                   [{"text": words, "class": "said"}])
     summary = add(db, "app-note:view:legacy#summary", "An agent summary of the remembered note.", level=3)
     db.add_edges([{"src": summary["ref"], "rel": "quotes", "dst": key + "¶0", "how": "verified"}])
-    answer = search.search(db, search.Query("remembered", levels=[1, 3], no_vectors=True, now_ms=NOW, since="7d"),
+    answer = search.search(db, search.Query("remembered", levels=[1, 3], no_vectors=True, now_ms=NOW,
+                                          event_since="7d"),
                            {**CFG, "half_life_days": {"1": 21, "3": 30}, "time_floor": 0.35})
     note = next(h for h in answer.levels["1"] if h["doc"] == key)
     assert note["date"] is None and note["age_days"] is None and note["time_weight"] == 1

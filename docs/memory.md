@@ -33,6 +33,29 @@ quote, goes in by file: `--question-file F`, or `--question-file -` with a quote
 recency weighting so old words are not discounted. For what he wants now, keep
 recency. This is guidance for choosing a search, not a change to search defaults.
 
+Search reads the indexed source versions, **not the memory as of a past
+moment**. There is no `mem search --until`, upper event-date filter or as-of
+mode. The search lower selector is `--event-since 14d` (not `--since`):
+it admits candidate hits whose known source `event_ts` is at or after that
+instant. Undated notes remain included and labelled `date unknown`.
+Dates and zone-less timestamps mean America/New_York; explicit offsets and
+`Z` are honored. Relative values accept days, hours and weeks (`14d`, `6h`,
+`2w`). This does not change the separate ingest and claim-writer `--since`.
+
+An event date is not when the memory learned the text: L1 uses turn/note time,
+L2/L6 page creation, L3 the source's creation or modification date, L4 `said_at`
+and L5 `written.at`. An old-created page can contain later edits, and a later
+claim can describe older words. Retrieval caps precede admission, so a short
+answer is not proof that no matching events exist. Related context, evidence
+links, `mem show` and `mem walk` remain current reads; live transcript
+acquisition, validity and ages are not rewound. The focused `opc-memory-time`
+slice and [time diagram](architecture/opc-memory-time.md) show these paths.
+
+A historical replay needs its own explicit frozen-source contract, including
+actual capture time, missing past versions and every live source it can read.
+An index backup alone does not make live transcripts or History resolution
+historical. Neither `--history` nor `--event-since` supplies that contract.
+
 Ingest updates every document and its keywords immediately. Levels 1 and 2
 embed on every run, as do first-seen documents. Levels 3 through 6 re-embed
 at most once per `embed.reembed_interval_minutes` (default 60), even when a

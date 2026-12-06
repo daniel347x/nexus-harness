@@ -1,41 +1,39 @@
-# Memory time bounds
+# Memory event dates and current reads
 
 Beacon tags: `opc-memory-time` (this focused slice), `opc-memory` (parent topic).
 
 ## Current read architecture
 
 The memory is a mutable index of the latest ingested source text, not a store
-of past versions. Search's `--since` and `--until` select documents by their
-stored `event_ts`. They do not reconstruct the memory available at that time.
+of past versions. Search's only date selector, `--event-since`, admits candidate
+hits by their stored `event_ts` lower bound. There is no upper event-date bound
+or historical as-of mode.
 
 ```mermaid
 flowchart TD
     sources["History, Workflowy pages, nexus-data, App notes"]
-    ingest["Source readers assign event_ts and current text"]
-    index["upsert_doc replaces the indexed document, chunks and owned edges"]
-    cli["mem search: Query.since / Query.until"]
-    dates["date_bound: Eastern dates and naive timestamps; explicit offsets honored"]
-    retrieval["Current FTS and meaning lists: at most 200 candidates per list"]
-    filter["passes: event_ts window; undated notes bypass it; other search filters"]
-    fusion["Accumulate RRF on up to 50 passing candidates per list"]
+    ingest["Existing source readers assign event_ts and current text"]
+    index["Existing replacement index: one ingested version per document"]
+    cli["mem search: event_since only; no upper bound or as-of mode"]
+    dates["Existing date_bound: lower date, offset or relative duration"]
+    retrieval["Current FTS and meaning: at most 200 candidates per list"]
+    filter["passes: inclusive event_since; undated notes stay included; other filters unchanged"]
+    fusion["RRF on up to 50 passing candidates per list"]
     expansion["Named context and canonical substitution reuse passes"]
-    rank["Collapse copies; current copy boost; recency and stale state"]
-    live["--for decide / --live: current Manager transcripts"]
+    scoring["Copy collapse and boost; recency and validity from search clock"]
+    live["Current recent Manager transcripts"]
     livefilter["Keyword-match transient hits; apply passes"]
-    merge["Merge transient hits after indexed scoring; select level blocks"]
-    enrich["attach_context: climbs_to, carried_into, newer_than; no date window"]
-    output["Labelled results; ages, claim validity and index footer use today's state"]
-    show["mem show: current indexed context, edges and History source"]
-    walk["mem walk: current edge traversal"]
-    sources --> ingest --> index
+    merge["Merge live hits after indexed scoring; select level blocks"]
+    enrich["Current context, climbs, carry links and freshness; no temporal snapshot"]
+    output["Labelled current-source answers, ages and index footer"]
+    direct["show and walk remain separate current reads"]
+    sources --> ingest --> index --> retrieval --> filter --> fusion
     cli --> dates --> filter
-    index --> retrieval --> filter --> fusion --> expansion --> rank --> merge
+    fusion --> expansion --> scoring --> merge --> enrich --> output
     live --> livefilter --> merge
     dates --> livefilter
-    merge --> enrich --> output
     index --> enrich
-    index --> show
-    index --> walk
+    index --> direct
 ```
 
 `search.search` owns retrieval and filtering. `date_bound` and `passes` are its
@@ -60,25 +58,27 @@ read surfaces. `l1_history.live_turns` shares `make_doc` with archived turns.
 `store.upsert_doc` replaces a changed document; `ingested_ts` is the last
 replacement, not a first-seen ledger. No index version history is retained.
 
-## Bounds and bypasses
+## Selection and current context
 
-- Lower bound is inclusive. Timestamp upper bound is exclusive. A date-only
-  upper bound includes the entire named Eastern calendar day. Relative values
+- `--event-since` is inclusive. A date-only value starts at Eastern midnight.
+  There is no upper selector or compatibility alias. Relative values
   (`14d`, `6h`, `2w`) are measured from the search clock.
-- Naive timestamps are interpreted as America/New_York. A UTC cut must carry
+- Naive timestamps are interpreted as America/New_York. A UTC instant must carry
   `Z` or an explicit offset.
-- Parsing is lazy: a malformed search bound fails when a candidate reaches
+- Parsing is lazy: a malformed lower bound fails when a candidate reaches
   `passes`, but an empty candidate set can finish without parsing it.
-- Candidate limits precede the date filter. Many newer matches can crowd older
+- Candidate limits precede the lower filter. Many older matches can crowd newer
   matches out before filtering; the result is not exhaustive.
 - Named source expansion and canonical-copy substitution use `passes`, as do
   transient live hits. Live hits enter after indexed copy and recency scoring,
   not through the ordinary RRF lists. Evidence climbs, incoming carry links, freshness
-  signposts and copy counts do not share the date window.
+  signposts and copy counts do not share the event lower bound.
 - `show` and `walk` accept no date bounds. `show` may also resolve a named source
   through current History. Search's footer is the current index watermark;
   recency, stale claims and displayed ages use the real search clock.
 
 A historical replay needs a separately selected, frozen memory source and an
-explicit account of its capture time and live reads. A date filter over today's
-index cannot supply missing past versions.
+explicit account of its actual capture time, missing versions and every live
+source it can read. A frozen index alone does not make History resolution or
+live transcripts historical. Neither the event selector nor `--history`
+supplies a historical-availability contract.

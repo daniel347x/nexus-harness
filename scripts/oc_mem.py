@@ -54,12 +54,15 @@ def numbers(value):
 #   id=opc-memory@build_parser,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Declares the memory CLI: search alone accepts event-date bounds; show and walk read current sources and edges without a date window.,
+#   comment=Declares current-memory search with an explicit event-since lower bound and no upper or as-of mode; show and walk remain current reads.,
 # ]
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("search", help="search evidence in labelled level blocks")
+    p = sub.add_parser("search", help="search current evidence in labelled level blocks",
+        description="Search indexed source versions, not memory as of a past moment.",
+        epilog="The event lower bound filters admitted hits only; related context, show and walk "
+               "remain current reads. There is no upper event-date bound or historical as-of mode.")
     prose_flag(p, "question", required=True, help="the words to look for")
     prose_flag(p, "--also", action="append", default=[],
                help="another phrase the hit may contain instead; repeatable")
@@ -68,9 +71,14 @@ def build_parser():
     p.add_argument("--levels", type=numbers)
     p.add_argument("--for", dest="for_", choices=("decide", "card", "precedent", "any"), default="any")
     p.add_argument("--bar", type=numbers)
-    for name in ("program", "session", "since", "until"):
+    for name in ("program", "session"):
         p.add_argument("--" + name)
-    p.add_argument("--history", action="store_true")
+    p.add_argument("--event-since", metavar="DATE_OR_AGE",
+        help="inclusive source-event lower bound, not when memory learned the text; "
+             "14d/6h/2w, an Eastern date or naive timestamp, or an ISO timestamp with an offset; "
+             "undated notes remain included")
+    p.add_argument("--history", action="store_true",
+        help="include old words without recency discount, not earlier memory versions")
     p.add_argument("--top", type=int)
     p.add_argument("--no-vectors", action="store_true")
     live = p.add_mutually_exclusive_group()

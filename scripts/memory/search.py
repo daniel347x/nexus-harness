@@ -7,7 +7,7 @@ source contract is in vectors.py; no caller has to change this file for piece B.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import re
 import sys
@@ -42,6 +42,8 @@ QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”')
 
 @dataclass
 class Query:
+    """Current-source selection; event dates never select earlier indexed versions."""
+
     question: str
     also: list[str] = field(default_factory=list)
     exact: list[str] = field(default_factory=list)
@@ -50,8 +52,7 @@ class Query:
     bar: list[int] | None = None
     program: str | None = None
     session: str | None = None
-    since: str | int | None = None
-    until: str | int | None = None
+    event_since: str | int | None = None
     history: bool = False
     top: int | None = None
     no_vectors: bool = False
@@ -116,7 +117,8 @@ def live_keyword_score(text: str, phrasings: list[str], exact=()) -> float:
     return best
 
 
-def date_bound(value, now_ms: int, *, end=False) -> int | None:
+def date_bound(value, now_ms: int) -> int | None:
+    """Parse a search lower bound, ingest cutoff or validity instant as epoch milliseconds."""
     if value is None:
         return None
     if isinstance(value, (int, float)):
@@ -127,8 +129,6 @@ def date_bound(value, now_ms: int, *, end=False) -> int | None:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=NY)
-    if end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-        parsed += timedelta(days=1)
     return int(parsed.timestamp() * 1000)
 
 
@@ -159,10 +159,10 @@ def is_stale(hit: dict, now_ms: int) -> bool:
 
 
 def passes(hit: dict, query: Query, cfg, now_ms: int) -> bool:
+    """Admit current-source hits by an optional event lower bound and the existing filters."""
     level, ts = hit["level"], hit["event_ts"]
-    since, until = date_bound(query.since, now_ms), date_bound(query.until, now_ms, end=True)
-    if not hit.get("meta", {}).get("date_unknown") and (
-            since is not None and ts < since or until is not None and ts >= until):
+    since = date_bound(query.event_since, now_ms)
+    if not hit.get("meta", {}).get("date_unknown") and since is not None and ts < since:
         return False
     if query.program and level in (3, 5) and hit.get("program") != query.program:
         return False
@@ -323,10 +323,10 @@ def attach_context(db, hit, now_ms):
 #   id=opc-memory@search,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Searches the current index with event-date filters after bounded retrieval then RRF copies recency live turns and evidence context; no historical snapshot or version selection.,
+#   comment=Searches indexed source versions with an event-since lower bound then RRF copies recency live turns and current evidence context; no upper bound or historical version selection.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
-    """Keyword search works even when piece B, its provider, or the live host is absent."""
+    """Search current indexed sources; event-since selection is not historical availability."""
     started = time.monotonic()
     if isinstance(query, dict):
         query = Query(**query)
