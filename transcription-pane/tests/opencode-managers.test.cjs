@@ -292,3 +292,58 @@ test('U52 a known pane launch with missing native evidence remains uncertain and
   const saved=api.entries('launch')[0];assert.equal(saved.receipt.state,'uncertain');assert.equal(saved.receiptMissingAt,undefined);
   assert.equal(saved.adopted,undefined);assert.equal(server.calls.length,2);assert.ok(server.calls.every(c=>!c.body));
 });
+
+test('desktop OpenCode launch forwards typed managerSession when present and omits it when absent',async()=>{
+  const {f,server}=setup();
+  let defaultSession={name:'Manager-Session-364',managerSession:'364'};
+  const origFetch=f.ctx.fetch;
+  f.ctx.fetch=async(url,opts={})=>{
+    const u=new URL(url,'http://fixture');
+    if(u.pathname==='/api/claude/launch-defaults'){
+      const raw=JSON.stringify({schemaVersion:1,backend:'claude',model:'claude-opus-5-5',effort:'xhigh',...defaultSession});
+      return {ok:true,status:200,json:async()=>JSON.parse(raw),text:async()=>raw};
+    }
+    if(u.pathname==='/api/claude/first-messages'){
+      const raw=JSON.stringify({schemaVersion:1,backend:'claude',manager:'',subSession:'',defaults:{},custom:{}});
+      return {ok:true,status:200,json:async()=>JSON.parse(raw),text:async()=>raw};
+    }
+    return origFetch(url,opts);
+  };
+  f.api.state.backend='claude';
+  f.el('manager-new-runtime').value='opencode';
+  f.el('claude-new-opening').checked=false;
+  // 1) Primary New Manager forwards form.dataset.managerSession even with a customized display name, and clears it on adoption.
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value,'Manager-Session-364');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession,'364');
+  f.el('claude-new-name').value='Custom OpenCode title';
+  assert.equal(await f.api.launchNewManager(),true);
+  await tick();
+  const intents=()=>server.calls.filter(c=>c.path==='/api/opencode/intent'&&c.body?.kind==='launch').map(c=>c.body);
+  assert.equal(intents().length,1);
+  assert.equal(intents()[0].name,'Custom OpenCode title');
+  assert.equal(intents()[0].managerSession,'364');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession,'');
+
+  // 2) Sub-session given.managerSession overrides the primary form's dataset without leaking.
+  f.el('claude-new-manager-form').dataset.managerSession='365';
+  assert.equal(await f.api.launchOpenCodeManager({name:'Manager-Session-363-a',opening:'',form:f.el('claude-new-sub-form'),managerSession:'363-a'}),true);
+  await tick();
+  assert.equal(intents().length,2);
+  assert.equal(intents()[1].name,'Manager-Session-363-a');
+  assert.equal(intents()[1].managerSession,'363-a');
+
+  // 3) Absent managerSession (empty dataset or empty given.managerSession) omits the field entirely.
+  f.el('claude-new-name').value='Ad-hoc OpenCode';
+  f.el('claude-new-manager-form').dataset.managerSession='';
+  assert.equal(await f.api.launchOpenCodeManager({opening:''}),true);
+  await tick();
+  assert.equal(intents().length,3);
+  assert.equal(Object.prototype.hasOwnProperty.call(intents()[2],'managerSession'),false);
+
+  f.el('claude-new-manager-form').dataset.managerSession='366';
+  assert.equal(await f.api.launchOpenCodeManager({name:'Explicit empty sub',opening:'',form:f.el('claude-new-sub-form'),managerSession:'   '}),true);
+  await tick();
+  assert.equal(intents().length,4);
+  assert.equal(Object.prototype.hasOwnProperty.call(intents()[3],'managerSession'),false);
+});

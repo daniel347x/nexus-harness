@@ -4126,7 +4126,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=OpenCode Start prepares and executes the captured launch with the core's retained operation id. Only a created exact receipt and held opening acknowledge the input pill. Failed or uncertain creation leaves its words on the core and an immediate failure or refusal also hands its unsent opening to a Sendable main pill without touching the current draft; query-only adoption later hands the opening and its separate retained Send id to the same page Send slot.,
+  //   comment=OpenCode Start prepares and executes the captured launch with the core's retained operation id, forwarding any typed managerSession from captureLaunch or the active launch form into begin('launch', ...). Only a created exact receipt and held opening acknowledge the input pill. Failed or uncertain creation leaves its words on the core and an immediate failure or refusal also hands its unsent opening to a Sendable main pill without touching the current draft; query-only adoption later hands the opening and its separate retained Send id to the same page Send slot.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
@@ -4145,7 +4145,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     if (!ocApi) { newStatus('OpenCode Manager support is not loaded on this page; reload it. Nothing was started.',true); return false; }
     const name=String(given.name ?? $('new-name').value).trim(), agent=given.agent || $('new-agent').value || 'manager',
-      ref=given.model === undefined ? newRef() : given.model;
+      ref=given.model === undefined ? newRef() : given.model,
+      managerSession=String(('managerSession' in given ? given.managerSession : (given.sub ? $('sub-form') : $('new-form'))?.dataset?.managerSession) || '').trim() || undefined;
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     if (!ref) { newStatus('Choose an available model from the catalog first; nothing is started.',true); return false; }
     const setForm=given.sub ? setSubForm : setNewForm;
@@ -4160,7 +4161,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     newStatus('Starting '+name+' · OpenCode · '+agent+' · '+ocName(ref)+'.'+(opening ? ' Its first message goes out once it is selected.' : ' No opening turn is sent.')+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     let pendingLaunch=null;
     try {
-      const record=await ocApi.begin('launch',{name,agent,model:ref},{
+      const record=await ocApi.begin('launch',{name,agent,model:ref,...(managerSession ? {managerSession} : {})},{
         page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:state.selected,
         selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,backend:'opencode',sessionId:null,
         openingSendId:given.openingSendId || crypto.randomUUID(),...(opening ? {opening} : {})},given.sendId);

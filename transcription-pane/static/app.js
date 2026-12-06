@@ -2423,20 +2423,21 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; its origin ticket and selection witnesses begin at the click before the opening read and follow the operation into the launch decision. A created receipt remembers the chosen model/thinking without holding adoption; refusals reopen and lost replies only query the same launch. given = {name, opening, form} from ↳.,
+//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; its origin ticket and selection witnesses begin at the click before the opening read and follow the operation into the launch decision. Forwards any typed managerSession from launch-defaults or ↳ into begin('launch', ...) without parsing display names. A created receipt remembers the chosen model/thinking without holding adoption; refusals reopen and lost replies only query the same launch. given = {name, opening, form, managerSession} from ↳.,
 // ]
 async function launchOpenCodeManager(given={}) {
   if (state.ocLaunching) return false;
   const form = given.form || nm('claude-new-manager-form');
   state.ocLaunching=true; renderNewManager();
   try {
-    const name=String(given.name ?? nm('claude-new-name').value ?? '').trim();
+    const name=String(given.name ?? nm('claude-new-name').value ?? '').trim(),
+      managerSession=String(('managerSession' in given ? given.managerSession : form?.dataset?.managerSession) || '').trim() || undefined;
     if (!name) throw new Error('Type a name first');
     const model=selectedOpenCodeModel(nm('opencode-new-model'),nm('opencode-new-variant'));
     if (form) form.hidden=true;
     const ticket=choiceTicket(state.targetRevision), launchSelection=ls.get(K.managerTarget), launchRevision=ticket.revision;
     const opening=given.opening ?? await newManagerOpening(name);
-    const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model},
+    const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model,...(managerSession ? {managerSession} : {})},
       {launchSelection,launchRevision,launchPage:state.pageEpoch,...(opening ? {opening} : {})});
     launchFence(record.operationId, ticket);
     const result=await openCodeManagerApi().execute(record);
@@ -2490,7 +2491,10 @@ async function adoptOpenCodeLaunch(given=null) {
     if (state.sending || state.refineAbort || state.targetValidationAbort) continue;
     await acceptOpenCodeManager(record.nativeId,ticket.revision,()=>record.launchSelection === ls.get(K.managerTarget),false,null,ticket);
     api.save({...record,adopted:true});
-    if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden=true;
+    if (nm('claude-new-manager-form')) {
+      nm('claude-new-manager-form').hidden=true;
+      if (nm('claude-new-manager-form').dataset) nm('claude-new-manager-form').dataset.managerSession='';
+    }
     notifySessions({type:'browse-opencode',sessionId:record.nativeId});
     newStatusDone();
     const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;

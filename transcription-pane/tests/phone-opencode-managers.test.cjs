@@ -983,3 +983,59 @@ test('quotaShade matches the weekly window by typed kind and scope only, never b
     windows: [{label: 'weekly', percent: 90, resets_at: future}, {label: 'weekly', kind: 'weekly', scope: 'model', percent: 95, resets_at: future}]}};
   assert.equal(f.api.quotaShade(gptRow), null);
 });
+
+test('phone OpenCode New Manager and ↳ Sub-session forward typed managerSession when present and omit it when absent', async () => {
+  const base = fakePane();
+  let launchDefaults = {name: 'Manager-Session-364', managerSession: '364', model: 'claude-opus-5-5', effort: 'xhigh'};
+  const response = (data, status = 200) => ({ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data});
+  const server = {...base, handle: async (url, options = {}) => {
+    if (url === '/api/claude/launch-defaults') return response({schemaVersion: 1, backend: 'claude', ...launchDefaults});
+    if (url === '/api/claude/first-messages') return response({schemaVersion: 1, backend: 'claude', manager: 'Hi Manager-Session-{N}', subSession: 'Hi sub-session {N}-{letter}', defaults: {}, custom: {}});
+    return base.handle(url, options);
+  }};
+  const f = phoneRules(server, {dom: true});
+  f.el('new-runtime').value = 'opencode';
+
+  // 1) Primary New Manager forwards typed managerSession even when Dan customizes the display title.
+  await f.api.openNewManager();
+  await until(() => f.el('new-oc-model').children.length > 0);
+  f.el('new-oc-model').value = '0';
+  f.el('new-opening').checked = false;
+  assert.equal(f.el('new-name').value, 'Manager-Session-364');
+  assert.equal(f.el('new-form').dataset.managerSession, '364');
+  f.el('new-name').value = 'Custom phone OpenCode';
+  f.composer.type(f.composer.state().shown.new, 'Primary opening words.');
+  await f.api.launchManager();
+  await until(() => f.api.state.launch === null);
+  const launchIntents = () => intentPosts(f).map(([, , body]) => body).filter(b => b.kind === 'launch');
+  assert.equal(launchIntents().length, 1);
+  assert.equal(launchIntents()[0].name, 'Custom phone OpenCode');
+  assert.equal(launchIntents()[0].managerSession, '364');
+  assert.equal(f.el('new-form').dataset.managerSession, '');
+
+  // 2) Opening ↳ Sub-session after New Manager forwards sub-session id ('363-a'), never primary's '364'.
+  await f.api.openNewManager();
+  assert.equal(f.el('new-form').dataset.managerSession, '364');
+  f.api.state.managers = [{id: SID_A, sessionId: SID_A, backend: 'opencode', kind: 'manager', manager: true, role: 'Manager', title: 'Manager-Session-363'}];
+  await f.api.openNewSub();
+  assert.equal(f.el('sub-form').dataset.managerSession, '363-a');
+  f.composer.type(f.composer.state().shown.sub, 'Sub-session reason.');
+  await f.api.launchNewSub();
+  await until(() => f.api.state.launch === null);
+  assert.equal(launchIntents().length, 2);
+  assert.equal(launchIntents()[1].name, 'Manager-Session-363-a');
+  assert.equal(launchIntents()[1].managerSession, '363-a');
+
+  // 3) Absent managerSession omits the field completely from begin('launch', ...).
+  launchDefaults = {name: 'Ad-hoc phone OpenCode', model: 'claude-opus-5-5', effort: 'xhigh'};
+  f.el('new-name').value = '';
+  f.el('new-form').dataset.managerSession = '';
+  await f.api.openNewManager();
+  f.el('new-opening').checked = false;
+  f.composer.type(f.composer.state().shown.new, 'No number opening.');
+  await f.api.launchManager();
+  await until(() => f.api.state.launch === null);
+  assert.equal(launchIntents().length, 3);
+  assert.equal(launchIntents()[2].name, 'Ad-hoc phone OpenCode');
+  assert.equal(Object.prototype.hasOwnProperty.call(launchIntents()[2], 'managerSession'), false);
+});
