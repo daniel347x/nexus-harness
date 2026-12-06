@@ -1,0 +1,138 @@
+<!doctype html><meta charset="utf-8"><title>Neon header: actual desktop markup and shared phone rows</title>
+<style>body{margin:0}iframe{display:block;height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual header with inert account readings"></iframe><pre id="results">Running…</pre>
+<script>
+(async () => {
+  const checks = [], measurements = [];
+  const check = (name, passed) => { checks.push({name, passed: !!passed}); if (!passed) throw Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async predicate => {
+    for (let n = 0; n < 100; n++) { if (predicate()) return; await sleep(20); }
+    throw Error('Fixture did not settle');
+  };
+  const measureOnly = new URLSearchParams(location.search).has('measure');
+  const base = new URL('../static/', location.href);
+  const read = name => fetch(new URL(name, base)).then(response => response.text());
+  const safe = text => text.replace(/<\/script/gi, '<\\/script');
+  const frame = document.getElementById('pane');
+  const mouse = async (action, x, y) => {
+    const token = Math.random().toString();
+    window.mouseRequest = {action, x, y, token};
+    await until(() => window.mouseApplied === token);
+  };
+  const click = async node => {
+    const f = frame.getBoundingClientRect(), r = node.getBoundingClientRect();
+    await mouse('press', f.left + r.left + r.width / 2, f.top + r.top + r.height / 2);
+    await mouse('release', f.left + r.left + r.width / 2, f.top + r.top + r.height / 2);
+  };
+  const escape = async () => {
+    const token = Math.random().toString();
+    window.keyRequest = {key: 'Escape', code: 'Escape', token};
+    await until(() => window.keyApplied === token);
+  };
+  const now = Date.now() / 1000;
+  const windows = (weekly, short) => [
+    {id: 'five_hour', label: 'Five-hour window', kind: 'rolling_5h', unit: 'percent', used: short,
+      limit: 100, percent_used: short, resets_at: now + 7200},
+    {id: 'weekly', label: 'Weekly window', kind: 'weekly', unit: 'percent', used: weekly,
+      limit: 100, percent_used: weekly, resets_at: now + 172800},
+  ];
+  const neon = {accounts: [
+    {id: 'neon:host', ok: true, source: 'local usage estimate', observed_at: now - 120,
+      account: {label: 'host'}, windows: windows(32, 24),
+      provider_data: {measurement: 'pooled_estimate', observation_state: 'pooled',
+        manual_reading: {taken_at: now - 86400, taken_by: 'operator'}}},
+    {id: 'neon:unattributed', ok: true, source: 'agy usage --json', observed_at: now - 900,
+      account: {label: 'Unattributed', binding: 'Account identity unknown'}, windows: windows(41, 18),
+      provider_data: {measurement: 'native', observation_state: 'current'}},
+  ], next_read_at: now + 2700};
+  const labels = ['personal', 'work', 'third'];
+  window.headerFixture = {requests: [], neon};
+  window.headerFixture.transport = async (url, options) => {
+    headerFixture.requests.push({url, method: options?.method || 'GET'});
+    let data;
+    if (url.startsWith('/api/claude/accounts')) data = {
+      available: true, labels, selected: {label: 'third', identity: {email: 'third@example.test', plan: 'max'}},
+      accounts: labels.map(label => ({label, enrolled: true, identity: {email: label + '@example.test'}})),
+      running_accounts: [], running_accounts_available: true,
+    };
+    else if (url.startsWith('/api/usage?account=')) data = {
+      schemaVersion: 1, backend: 'usage', now, neon,
+      claude: {ok: true, account: {label: new URL(url, 'http://fixture').searchParams.get('account')}, windows: []},
+    };
+    else throw Error('No live route allowed: ' + url);
+    return new Response(JSON.stringify(data));
+  };
+  const load = async (markup, scripts, width) => {
+    frame.style.width = width + 'px';
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    frame.srcdoc = '<!doctype html><html><head><base href="' + base.href + '">' + markup.head.innerHTML +
+      '</head><body class="claude-mode">' + markup.body.innerHTML +
+      scripts.map(script => '<script>' + safe(script) + '<\/script>').join('') + '</body></html>';
+    await loaded; await sleep(60);
+    return frame.contentDocument;
+  };
+  try {
+    const [html, controller, phone] = await Promise.all(['index.html', 'account-switch.js', 'm.html'].map(read));
+    const desktop = new DOMParser().parseFromString(html, 'text/html');
+    desktop.body.innerHTML = desktop.querySelector('header').outerHTML + '<main id="panes">The panes start here.</main>';
+    desktop.getElementById('status').remove(); // createStatusToast holds this node out of layout in the actual App.
+    desktop.getElementById('account-usage').hidden = false;
+    desktop.querySelector('[data-gpt-current]').textContent = 'Personal';
+    const mock = 'window.fetch = (...args) => top.headerFixture.transport(...args);';
+    for (const width of [3440, 2560, 1440]) {
+      const d = await load(desktop, [mock, controller], width), w = frame.contentWindow;
+      await until(() => d.querySelectorAll('[data-neon-rows] .account-quota').length === 6);
+      const header = d.querySelector('header'), rows = d.querySelector('[data-neon-rows]');
+      const rect = node => node.getBoundingClientRect();
+      const height = rect(header).height, paneTop = rect(d.getElementById('panes')).top;
+      measurements.push({width, headerHeight: height, paneTop,
+        neonRows: rows.children.length, detailText: rows.textContent});
+      check(width + ' px: both meters and every shared detail row are present', rows.textContent ===
+        w.OCAccounts.neonRows(neon, now).map(node => node.textContent).join(''));
+      if (measureOnly) continue;
+      const chip = d.querySelector('[popovertarget="neon-usage"]'), popup = d.getElementById('neon-usage');
+      check(width + ' px: one small Neon chip and no expanded header cards', chip && popup &&
+        !popup.matches(':popover-open') && rect(chip).width < 100 && height < 40);
+      check(width + ' px: title, toggles, account widgets and Help share one row',
+        ['.title', '#pane-toggles', '#usage-toggle', '#account-usage', '#help-open']
+          .every(selector => rect(d.querySelector(selector)).top < rect(header).top + 12));
+      const before = headerFixture.requests.length;
+      await click(chip);
+      check(width + ' px: click opens all Neon details without moving the panes', popup.matches(':popover-open') &&
+        rect(header).height === height && rect(d.getElementById('panes')).top === paneTop);
+      const box = rect(popup);
+      check(width + ' px: pop-up is contained and its long details scroll', box.left >= 0 && box.right <= width &&
+        box.top >= 0 && box.bottom <= w.innerHeight && w.getComputedStyle(popup).overflowY === 'auto');
+      await click(d.getElementById('panes'));
+      check(width + ' px: outside click closes the pop-up', !popup.matches(':popover-open'));
+      await click(chip); await escape();
+      check(width + ' px: Escape closes the pop-up and returns focus to Neon',
+        !popup.matches(':popover-open') && d.activeElement === chip);
+      check(width + ' px: opening and closing do not fetch or write', headerFixture.requests.length === before);
+      d.querySelector('#claude-account summary').click();
+      check(width + ' px: all three Claude logins, identity and existing actions remain in the account sheet',
+        [...d.querySelectorAll('button[data-account]')].length === 3 &&
+        [...d.querySelectorAll('button[data-account]')].every(node => node.closest('.account-sheet')) &&
+        d.querySelector('[data-account-identity]').textContent.includes('third@example.test') &&
+        !d.querySelector('[data-account-switch]').disabled);
+    }
+    const mobile = new DOMParser().parseFromString(phone, 'text/html');
+    mobile.body.innerHTML = mobile.getElementById('m-neon').outerHTML;
+    const d = await load(mobile, [controller], 390), host = d.querySelector('[data-neon-rows]') || d.getElementById('m-neon');
+    const expected = frame.contentWindow.OCAccounts.neonRows(neon, now);
+    host.replaceChildren(...expected);
+    check('Phone Context keeps all shared Neon rows visible without a pop-up',
+      expected.length === 9 && !d.querySelector('[popover]') && expected.every(node => node.getClientRects().length > 0));
+    check('Every account request is read-only and uses an existing route', headerFixture.requests.every(request =>
+      request.method === 'GET' && /^\/api\/(?:claude\/accounts|usage\?account=)/.test(request.url)));
+  } catch (error) {
+    checks.push({name: 'Fixture completed without an exception', passed: false, error: String(error.stack || error)});
+  }
+  document.getElementById('results').textContent = JSON.stringify({
+    passed: checks.filter(check => check.passed).length, failed: checks.filter(check => !check.passed).length,
+    checks, measurements,
+  }, null, 2);
+  document.body.dataset.testPassed = checks.every(check => check.passed) ? 'true' : 'false';
+})();
+</script>

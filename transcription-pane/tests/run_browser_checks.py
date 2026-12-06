@@ -75,6 +75,8 @@ SUITES += ('phone-first-dictated-send',)
 # typed launch, the adopted host identity, ordered conversation rows, no native runtime controls while idle Send is
 # available, and a busy Send that keeps its draft. Inert host/provider transport; never native execution or an iPhone.
 SUITES += ('neon-manager',)
+SUITES += ('neon-header',)
+MEASUREMENT_SUITES['neon-header-measure'] = 'neon-header.html?measure=1'
 FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
                         for case in ('index', 'mirror', 'visible', 'migration')})
 SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'visible', 'migration'))
@@ -189,6 +191,7 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # mouse drags: a scripted event never moves Chrome's resizer).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
 CDP_DRIVERS.update({'running-menu': 'run_sidebar_click_browser.cjs'})
+CDP_DRIVERS.update(dict.fromkeys(('neon-header', 'neon-header-measure'), 'run_sidebar_click_browser.cjs'))
 CDP_DRIVERS.update({'desk-conversation': 'run_sidebar_click_browser.cjs'})
 CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
 # U41 observes real click tasks and native same-origin frame messages.

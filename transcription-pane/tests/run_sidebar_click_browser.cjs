@@ -38,8 +38,8 @@ async function mouse({action,x,y}){
       }
       const key=await evaluate('window.keyRequest?JSON.stringify(window.keyRequest):""');
       if(key){
-        const {key:word,code,token}=JSON.parse(key),virtual=word==='Tab'?9:word==='Enter'?13:32;
-        await call('Input.dispatchKeyEvent',{type:'keyDown',key:word,code,windowsVirtualKeyCode:virtual,...(word==='Tab'?{}:{text:word==='Enter'?'\r':' '})});
+        const {key:word,code,token}=JSON.parse(key),virtual=word==='Tab'?9:word==='Enter'?13:word==='Escape'?27:32;
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:word,code,windowsVirtualKeyCode:virtual,...(['Tab','Escape'].includes(word)?{}:{text:word==='Enter'?'\r':' '})});
         await call('Input.dispatchKeyEvent',{type:'keyUp',key:word,code,windowsVirtualKeyCode:virtual});
         await evaluate('window.keyRequest=null;window.keyApplied='+JSON.stringify(token));
       }
