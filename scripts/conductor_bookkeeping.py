@@ -6240,7 +6240,7 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs; surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries expose future return ownership without adopting any program.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs; surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries hand an adopted program's waits (its own return_loop: adopted and stage 2 live) to the Switchboard through oc.sh switchboard, adopting no program themselves.,
 # ]
 class BookkeepingRuntime:
     """Reuse existing step and stop owners; preserve inventory refusals and doubtful-launch evidence."""
@@ -6334,22 +6334,73 @@ class BookkeepingRuntime:
             except SystemExit as error:
                 raise BookkeepingError(f"The existing seat preflight refused: {error}") from error
 
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.return_loop_enabled,
+    #   slice_labels=opc-basic,opc-engine,
+    #   kind=ast,
+    #   comment=U2 §6.3 adoption boundary (ruled 53GJN0): true only when the Switchboard has the program live in stage 2 (the switch field of oc.sh switchboard return-status --json, through oc_switchboard.run_verb) AND the program's own policy says return_loop: adopted (read through _context, where the conductor_fork dial lives). The switch alone never adopts; a missing or unreadable field, an unknown switch or a failed read is simply not adopted, with no refusal or warning. One answer per runtime and program, so the plan's then check and the wait's arming agree.,
+    # ]
     async def return_loop_enabled(self, program):
         """U2 §6.3 boundary: whether this program's return ownership is adopted.
 
-        No program is opted in by installation; the engine's integration (U2 P4/P5)
-        answers for an adopted program. Until then the default U1 path is unchanged.
+        Adoption is the program's own DECISION, written as its policy field ``return_loop: adopted``; the
+        existing stage-2 switch (``oc.sh switchboard on --program P``) must also have it live. The switch is
+        read first (a local verb child), so a program not in stage 2 costs no policy read; anything missing,
+        unreadable or unknown reads as not adopted. Installing this code adopts no program.
         """
-        return False
+        import oc_switchboard
+        cache = self.__dict__.setdefault("_return_loop", {})
+        if str(program) in cache:
+            return cache[str(program)]
+        adopted = False
+        try:
+            code, out = await asyncio.to_thread(oc_switchboard.run_verb,
+                                                ["return-status", "--program", str(program), "--json"])
+            switch = json.loads(out).get("switch") if code == 0 else None
+            if isinstance(switch, dict) and switch.get("stage") == 2 and switch.get("live") is True:
+                policy = (await _context(program, self)).get("policy")
+                value = policy.get("return_loop") if isinstance(policy, dict) else None
+                adopted = isinstance(value, str) and value.strip().lower() == "adopted"
+        except Exception:  # noqa: BLE001 — an unknown switch or unreadable policy is not adopted, never a refusal
+            adopted = False
+        cache[str(program)] = adopted
+        return adopted
 
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.arm_returns,
+    #   slice_labels=opc-basic,opc-engine,
+    #   kind=ast,
+    #   comment=U2 §6.3 wait hand-off for an adopted program: submits U1's exact arming request to oc.sh switchboard return-arm --file F --json through oc_switchboard.run_verb (never the engine store) and answers {armed, owner: Switchboard, watches} only when the Switchboard's receipts acknowledge every target; any other answer is armed False with its reason, so the caller keeps every bounded observer and its re-arm command.,
+    # ]
     async def arm_returns(self, request):
-        """U2 §6.3 boundary: arm U1's exact targets with the return loop's owner.
+        """U2 §6.3 boundary: arm U1's exact targets with the return loop's owner, the Switchboard.
 
-        Until that owner is released, arming is honestly unavailable; no custody
-        is faked and the caller keeps its existing bounded observers.
+        Custody is acknowledged only when the verb's receipts name every requested target
+        (``OPERATION:LABEL``, armed now or adopted from an earlier identical arming); otherwise
+        the answer is ``armed: False`` with the verb's own words, and U1 keeps its observers.
         """
-        return {"armed": False, "owner": "unavailable",
-                "reason": "The return loop's owner is not installed for this program."}
+        import oc_switchboard
+        handle, path = tempfile.mkstemp(prefix="oc-return-arm-", suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as out:
+                json.dump(request, out, ensure_ascii=False)
+            code, text = await asyncio.to_thread(oc_switchboard.run_verb, ["return-arm", "--file", path, "--json"])
+        finally:
+            Path(path).unlink(missing_ok=True)
+        try:
+            got = json.loads(text) if code == 0 else None
+        except ValueError:
+            got = None
+        operation = request.get("operation")
+        wanted = {f"{operation}:{t.get('label') or 'job:' + str(t.get('job'))}" for t in request.get("targets") or []}
+        named = {r.get("armed") or r.get("adopted") for r in (got or {}).get("receipts") or [] if isinstance(r, dict)}
+        if isinstance(got, dict) and wanted and wanted <= named and got.get("watches"):
+            return {"armed": True, "owner": "Switchboard", "watches": list(got["watches"]),
+                    "commitments": list(got.get("commitments") or []), "receipts": got.get("receipts")}
+        missing = sorted(wanted - named)
+        why = (f"oc.sh switchboard return-arm exit {code}: {' '.join(str(text).split())[-400:]}" if code != 0
+               else f"the Switchboard acknowledged no custody of {', '.join(missing) or 'its targets'}")
+        return {"armed": False, "owner": "Switchboard", "reason": why, **({"missing": missing} if missing else {})}
 
     async def _command(self, words, *, output_path=None):
         if output_path:

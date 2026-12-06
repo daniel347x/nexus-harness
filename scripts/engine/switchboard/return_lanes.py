@@ -917,9 +917,13 @@ class ReturnLanes:
 
     def status(self, program: str | None = None) -> dict:
         """``return-status`` (contract §5.3): the return watches with their arms, episodes and schedule, U2's actions,
-        the pending once keys, the program's queued lines, and the observation projection's unpublished values and
-        named gaps (§6.12)."""
+        the pending once keys, the program's queued lines, the observation projection's unpublished values and named
+        gaps (§6.12), and ``switch`` — the existing stage-2 switch as it reads for the program (``off``, ``opted_in``,
+        ``live`` and ``stage``: 2 when it is opted in and on, else 1; ``stage`` None with no program). The switch alone
+        never adopts: U1's ``return_loop_enabled`` also needs the program's own ``return_loop: adopted``."""
         core = _core(program)
+        live = bool(program) and self.sb.live(program)
+        switch = {**self.sb.switch(program), "live": live, "stage": (2 if live else 1) if program else None}
         rows = [w for w in watches.live(self.store)
                 if w.get("rule") == RETURN_WATCH_RULE and (not core or _core(w.get("program")) == core)]
         acts = [{k: r[k] for k in ("id", "kind", "event", "commitment", "rule", "program", "target", "key", "state",
@@ -931,7 +935,7 @@ class ReturnLanes:
                                                     "AND key LIKE 'sb:%' ORDER BY intent_at LIMIT 50")]
         return {"watches": rows, "actions": acts, "pending": pending, "digest": digest.queued(self.store, program),
                 "due": due_items(self.store, program, time.time()),
-                "observations": self._observation_status(core)}
+                "observations": self._observation_status(core), "switch": switch}
 
     def _observation_status(self, core) -> dict:
         """The observation projection's read-only view (contract §6.12): unpublished values and named gaps, over the
