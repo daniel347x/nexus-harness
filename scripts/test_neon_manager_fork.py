@@ -119,8 +119,8 @@ def native_manager_start(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_seat, "drop_fork_receipt", dropped.append)
     forks, sends = [], []
 
-    def fork(h, parent, **params):
-        forks.append((parent, params))
+    def fork(h, source_eid, **params):
+        forks.append((source_eid, params))
         return {"execution_id": "agy-" + params["host_uuid"]}
     monkeypatch.setattr(oc_agy, "fork", fork)
     monkeypatch.setattr(oc_agy, "wait_ready", lambda h, eid: {"generation": 1})
