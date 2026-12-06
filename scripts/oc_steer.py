@@ -5,6 +5,9 @@ labelled with its true sender: Dan's ruling relayed by the Manager, the Manager'
     oc.sh steer "[ap:PROG]" --file steer.md (--rules [--under "[ap:X]" | --adds-file adds.md] | --asks)
                                [--allocator] [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
+    oc.sh steer "[ap:PROG]" --note --note-id ID --file note.md   (record-only: queued for the Conductor's next real
+                               wake through `oc.sh switchboard note`, nothing sent; Dan's words, a ruling or a relayed
+                               question still go at once; exit 0 · 2 malformed · 3 incomplete, same --note-id · 4)
     oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current | primary] --file steer.md (--asks | --rules [--under …])
                                [--session NNN[-x]] [--record] [--queue] [--dry-run] [--tripwire]
 
@@ -1860,7 +1863,7 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
+#   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). A --note --note-id request goes to run_note before any of that (a record-only note, sent nowhere) unless it is Dan's words, a ruling or a relayed question, which take the send below. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
@@ -1929,6 +1932,10 @@ async def run(args: argparse.Namespace) -> int:
             print(f"⚠️ --session {args.session} ignored: {who['label']} is not a Manager, so the message is labelled "
                   "as yours")
 
+    if getattr(args, "note", False):   # the record-only note, before any native send selection (contract §6.7)
+        noted = await run_note(args, text, nnn, who=who, relay=relay, allocator=allocator)
+        if noted is not None:
+            return noted
     standing = standing_role(args.sid or args.program)   # a standing role's page or session: its holder NOW
     if standing is not None:
         return await run_standing(args, standing, text, nnn, who=who, allocator=allocator, relay=relay)
@@ -1960,6 +1967,84 @@ async def run(args: argparse.Namespace) -> int:
         print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({session.get('id')}); nothing sent.")
         return 1
     return await run_opencode(args, session, short, row, text, nnn, who=who)
+
+
+def note_immediate(args: argparse.Namespace, text: str, message: str, relay: dict | None) -> str | None:
+    """Why a ``--note`` request is not a quiet note (contract [ap:YTGG90] §6.7: a ruling, Dan's words or input that
+    needs its answer takes the existing immediate send, never filed in place of its delivery), read off the request's
+    own flags and the label this script composed, never a prose guess → the reason, or None (a record note)."""
+    if args.rules:
+        return "a ruling is never a quiet note"
+    if relay:
+        return "the inbox's relay of the primary's own words is delivered, never filed"
+    if dans_words(message):
+        return "Dan's own words are never a quiet note"
+    if RELAY_MARKER in (text or ""):
+        return "a relayed question needs its answer or its launch"
+    return None
+
+
+# @beacon[
+#   id=oc_steer@run_note,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The record-only note (contract YTGG90 §6.7; oc.sh steer P --note --note-id ID), before any native send selection: the message is composed under the caller's true label (identify, voice and compose: the identity owner, never a supplied label) and submitted as one record request through oc.sh switchboard note (oc_switchboard.run_verb, a child process: no store access here). A retry under the same id adopts the record and its line. Dan's words, a ruling, the inbox's relay or a relayed question (note_immediate) are never quiet: the note is set aside and the existing immediate send runs. A failed or incomplete publication is the sender's exit (3 or 4) and receipt, never a fallback wake.,
+# ]
+async def run_note(args: argparse.Namespace, text: str, nnn: str | None, *, who: dict | None,
+                   relay: dict | None = None, allocator: bool = False) -> int | None:
+    """→ the note verb's exit (0 recorded or adopted · 2 malformed · 3 incomplete: the same --note-id finishes it ·
+    4 refused), or None when the request is not a quiet note and takes the existing immediate send."""
+    v = voice(who, args.rules, nnn, getattr(args, "under", None), allocator=allocator, relay=relay)
+    message = compose(text, args.rules, nnn, sender=v["sender"], under=v["under"], reply=v["reply"],
+                      via=v.get("via"), adds=getattr(args, "adds", None))
+    why = note_immediate(args, text, message, relay)
+    if why:
+        print(f"📨 --note set aside: {why}, so it goes at once like any steer (never filed in place of its delivery).")
+        return None
+    request = {"schema_version": 1, "program": args.program, "id": args.note_id, "kind": "record",
+               "sender": {"session": (who or {}).get("conversation"), "label": v["sender"]}, "text": message}
+    print("=" * 96)
+    print(f"NOTE → {args.program}'s Conductor, read at its next real wake (record only: nothing is sent now)")
+    print(f"  note id: {args.note_id}  kind: {v['kind']}")
+    print("-" * 96)
+    print(message)
+    print("-" * 96)
+    if args.dry_run:
+        print("DRY RUN — nothing recorded, queued or sent. A real run records it in the program's 📁 Working notes "
+              "(else its root) and queues one line for its Conductor's next message.")
+        return 0
+    import os
+    import tempfile
+    import oc_switchboard
+    fd, path = tempfile.mkstemp(prefix="oc-note-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(request, fh, ensure_ascii=False)
+        code, out = await asyncio.to_thread(oc_switchboard.run_verb, ["note", "--program", args.program, "--id",
+                                                                      args.note_id, "--file", path, "--json"])
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    try:
+        receipt = json.loads(out) if (out or "").lstrip().startswith("{") else {}
+    except ValueError:
+        receipt = {}
+    if code == 0:
+        print(f"🗒️ note {receipt.get('note')} {receipt.get('state')} · queued as digest {receipt.get('digest_id')} · "
+              "frozen · no answer requested; nothing was sent")
+    elif code == 3:
+        print(f"INCOMPLETE: {receipt.get('incomplete') or out}. Nothing was sent; repeat the same command "
+              f"(--note-id {args.note_id}) to finish it.")
+    elif code == 4:
+        print(f"FAILED: {receipt.get('failed') or out}. Nothing was queued or sent.")
+    elif code == 2:
+        print(f"REFUSED: {receipt.get('refused') or out}. Nothing changed.")
+    else:
+        print(f"NOT CONFIRMED (exit {code}): {out}. Nothing was sent; repeat the same command "
+              f"(--note-id {args.note_id}).")
+    return code
 
 
 # @beacon[
@@ -2465,7 +2550,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "allocator's notices go to the inbox agent while it covers); Dan's steering rules decide "
                          "(`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
-    kind = ap.add_mutually_exclusive_group(required=True)
+    kind = ap.add_mutually_exclusive_group()   # one of them, or --note alone (main checks: a record note writes)
     kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager (or its fork), "
                                                            "relays Dan's as 'Dan rules:' (with --under, its own); from "
                                                            "a Conductor, its own, to its program's sessions only")
@@ -2473,6 +2558,12 @@ def build_parser() -> argparse.ArgumentParser:
                       help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
                            "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
                             "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
+    ap.add_argument("--note", action="store_true",
+                    help="a record-only note for the program's Conductor (contract YTGG90 §6.7): recorded in its 📁 "
+                         "Working notes and queued for its next real wake, never sent now and no answer requested; "
+                         "needs --note-id. Dan's words, a ruling or a relayed question still go at once")
+    ap.add_argument("--note-id", metavar="ID", help="with --note: the note's stable id (a retry reuses it and adopts "
+                                                    "the same record and line)")
     ap.add_argument("--adds-file", metavar="F",
                     help="with --rules alone (Dan's ruling relayed): UTF-8 file holding your own reading of it, sent "
                          "below his words in the same message under 'Manager-Session-‹yours› adds (its reading, not "
@@ -2525,6 +2616,13 @@ def main() -> None:
         ap.error("give a program root, or --manager (not both)")
     if args.manager and args.sid:
         ap.error("--manager names its own target: drop --sid")
+    if not (args.rules or args.asks or args.note):
+        ap.error("one of the arguments --rules --asks/--writes --note is required")
+    if bool(args.note) != bool(args.note_id):
+        ap.error("--note and --note-id go together: a record-only note names its stable id (a retry reuses it)")
+    if args.note and (args.sid or args.queue or args.model or args.variant):
+        ap.error("--note records a note for the program's Conductor and sends nothing: give the program root "
+                 "alone (no --sid, --queue, --model or --variant)")
     if args.adds_file and args.adds_file == args.file == "-":
         ap.error("--file and --adds-file cannot both read stdin: give one of them a file")
     if args.under:

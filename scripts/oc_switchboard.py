@@ -16,7 +16,9 @@ U2's verbs (contract [ap:YTGG90] §5.3) exit 0 acknowledged (or an existing iden
 conflicting input (nothing written) · 3 an incomplete or unknown effect, its receipt naming what exists and that the
 same request reconciles it · 4 a definite refusal. ``note`` records the note in the program's 📁 Working notes (else
 its root), queues one line for its Conductor's next message and freezes the record: it never sends, steers, prompts,
-resumes or asks. The two message verbs print JSON and send nothing natively.
+resumes or asks; a request whose sender label or text head is Dan's words or a ruling is not a note (2: those go at once
+with oc.sh steer). The two message verbs print JSON and send nothing natively. Outside scripts reach these verbs
+through ``run_verb`` (a child process), never the store itself.
 
 Every --why also takes --why-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and
 for any text holding $, a backtick or a quote.
@@ -49,6 +51,41 @@ def _since(text: str | None) -> float | None:
 
 def _caller() -> str | None:
     return os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID")
+
+
+VERB = None   # test seam: (argv) → (exit code, stdout); production None runs the verb as its own child process
+
+
+# @beacon[
+#   id=oc_switchboard@run_verb,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The outside scripts' one doorway to the engine store (contract YTGG90 §§5.1, 6.7): `bash oc.sh switchboard ARGV` as a child process, so an outside script (oc.sh steer --note, the ask sender, U1's adopted wait) never opens the store itself; returns (exit code, stdout, or stderr when stdout is empty). VERB (tests) replaces the child.,
+# ]
+def run_verb(argv) -> tuple[int, str]:
+    """``oc.sh switchboard ARGV`` from an outside script → (exit code, its stdout; its stderr when stdout is empty)."""
+    if VERB is not None:
+        return VERB(list(argv))
+    import subprocess
+    from pathlib import Path
+    done = subprocess.run(["bash", str(Path(__file__).with_name("oc.sh")), "switchboard", *map(str, argv)],
+                          capture_output=True, text=True)
+    return done.returncode, (done.stdout or "").strip() or (done.stderr or "").strip()
+
+
+def _claims_authority(request) -> str | None:
+    """Why a note request is not a quiet note at all (contract §6.7: Dan's words and rulings take the existing
+    immediate send, never filed as its substitute): its supplied sender label claims Dan, or its text's label head is
+    Dan's words or a ruling. None: a note. Read off the steer's own label grammar, never a prose guess."""
+    import oc_steer
+    sender = (request.get("sender") or {}) if isinstance(request, dict) else {}
+    label = " ".join(str(sender.get("label") or "").split())
+    if re.match(r"(?i)dan\b", label) or "relayed by" in label:
+        return f"the sender label {label!r} claims Dan's words"
+    head = oc_steer.LABEL_HEAD.match(str(request.get("text") or "") if isinstance(request, dict) else "")
+    if head and (head.group("dan") or head.group("kind") == "rules"):
+        return "its text is Dan's words or a ruling"
+    return None
 
 
 def _print_status(out: dict) -> None:
@@ -98,6 +135,10 @@ def _message_verb(a) -> int:
                     return_lanes._core(a.program) or request.get("id") != a.note_id:
                 raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
                                       code="malformed_rule", field="id")
+            if why := _claims_authority(request):
+                raise ReturnRuleError(f"Not a quiet note: {why}; Dan's words and rulings go at once with oc.sh steer "
+                                      "(never filed in place of their delivery).", code="malformed_rule",
+                                      field="sender.label")
             got = sb.returns.note(request, by=by)
             say(got, f"🗒️ note {got['note']} {got['state']} · queued as digest {got['digest_id']} · frozen")
         elif a.verb == "return-message":
