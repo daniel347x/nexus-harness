@@ -277,23 +277,31 @@ def kind_topic(kind: dict, topic: str | None) -> str:
     return f"{kind['topic']} · {topic}"
 
 
-def _newest_first(sid: str) -> tuple[int, str]:
-    nnn, letter = sid.split("-")
-    return int(nnn), letter
+async def current_watch_holder():
+    """The current open watch tenure from Seats (``engine.seats.tenures.holder(..., 'watch')``), or None when nobody
+    holds it or Seats is unavailable. Never scans Workflowy page names for tags."""
+    def work():
+        from engine.seats import Seats, tenures
+        s = Seats.open()
+        return tenures.holder(s.store, s.roles, "watch")
+    try:
+        return await asyncio.to_thread(work)
+    except Exception:  # noqa: BLE001 — diagnostic notice only; watch_tenure handles the real handover
+        return None
 
 
-def also_open(pages: list[dict], sid: str, tag: str) -> str:
-    """Pure. A new page `sid` carrying a kind tag beside other open pages that already carry it: which one acts (the
-    most recent, the rule of oc_managers.current_watch) and what the others do; '' when none."""
-    mark = re.compile(rf"(?:^|\s)#{re.escape(tag)}(?=\s|$)")
-    found = sorted((p["id"] for p in pages if p["state"] == LIVE and mark.search(p["name"]) and p["id"] != sid),
-                   key=_newest_first, reverse=True)
-    if not found:
+def also_open(holder, sid: str, tag: str = WATCH_TAG) -> str:
+    """Pure. A new watch page `sid` beside an existing typed Seats `watch` tenure holder: names the current holder
+    from Seats rather than parsing `#mgr-watch` out of Workflowy page names; '' when nobody else holds it."""
+    if holder is None or tag != WATCH_TAG:
         return ""
-    role, newer = TAG_ROLES[tag], [i for i in found if _newest_first(i) > _newest_first(sid)]
-    return (f"⚠️  also open with #{tag}: {', '.join(found)}. The most recent {role['first']}: "
-            + (f"{newer[0]}, not {sid}, until it closes or takes the tag off its page" if newer
-               else f"{sid}; the others {role['others']} until each closes or takes the tag off its page"))
+    title = (holder.get("title") if isinstance(holder, dict) else getattr(holder, "title", None)) or ""
+    session = (holder.get("session") if isinstance(holder, dict) else getattr(holder, "session", None)) or ""
+    who = title or session
+    if not who or title == f"Manager-Session-{sid}":
+        return ""
+    return (f"⚠️  watch tenure currently held by {who} (Seats); opening {sid} will hand the watch tenure to "
+            f"Manager-Session-{sid} (the previous holder stands down at its next wake)")
 
 
 # @beacon[
@@ -349,7 +357,8 @@ async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
         words = kind_topic(kind, a.topic) if kind else a.topic
         topic = f" — {words}" if words else ""
         tags = list(kind["tags"]) if kind else []
-        also = [n for n in (also_open(pages, sid, t) for t in tags if t in TAG_ROLES) if n]
+        holder = await current_watch_holder() if WATCH_TAG in tags else None
+        also = [n for n in (also_open(holder, sid, t) for t in tags if t in TAG_ROLES) if n]
         if a.dry_run:
             print(f"(dry run) would create sub-Dock Manager-Session-{sid}{topic} under {parent_uuid} and its page "
                   f"in {container}" + (f", the page tagged {' '.join('#' + t for t in tags)}" if tags else "")

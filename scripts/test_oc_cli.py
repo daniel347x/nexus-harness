@@ -618,7 +618,9 @@ class Common(unittest.TestCase):
 
     def test_resolve_sid_prefix(self):
         sessions = [{"id": "ses_abc123"}, {"id": "ses_abd999"}]
-        self.assertEqual(oc_common.resolve_sid_prefix("ses_abc", sessions)["id"], "ses_abc123")
+        self.assertEqual(oc_common.resolve_sid_prefix("ses_abc123", sessions)["id"], "ses_abc123")
+        with self.assertRaises(SystemExit):
+            oc_common.resolve_sid_prefix("ses_abc", sessions)
         with self.assertRaises(SystemExit):
             oc_common.resolve_sid_prefix("ses_ab", sessions)
         with self.assertRaises(SystemExit):
@@ -1330,10 +1332,11 @@ class SessionsView(unittest.TestCase):
         rest = [{"id": "ses_unattrib_1", "time": {}}]
         self.assertEqual(S.split_handles(["`ses_PRES01_c`, [ap:PRES01]", "ses_unattrib"]),
                          ["ses_PRES01_c", "[ap:PRES01]", "ses_unattrib"])
-        cores, sids, bad = S.resolve_handles(["ses_PRES01_w", "[ap:NOPE00]", "ses_unattrib", "ses_"], [p], rest)
-        self.assertEqual(cores, {"PRES01"})                               # a worker's sid finds its program
+        cores, sids, bad = S.resolve_handles(["ses_PRES01_w0", "[ap:NOPE00]", "ses_unattrib_1", "ses_PRES01_w", "ses_"],
+                                             [p], rest)
+        self.assertEqual(cores, {"PRES01"})                               # a worker's exact sid finds its program
         self.assertEqual(sids, {"ses_unattrib_1"})
-        self.assertEqual(bad, ["[ap:NOPE00]", "ses_"])                    # too-short prefixes never match
+        self.assertEqual(bad, ["[ap:NOPE00]", "ses_PRES01_w", "ses_"])    # prefixes never match
 
     def test_unattributed_plan(self):
         import oc_sessions as S
@@ -1377,7 +1380,7 @@ class SessionsView(unittest.TestCase):
         self.assertIn("conductor of live program", why["ses_PLIVE1_c"])
         self.assertIn("persisted", why["ses_PPERS1_c"])
         self.assertIn("busy", why["ses_busy00001"])
-        self.assertIn("ambiguous", why["ses_twin"])
+        self.assertIn("no session", why["ses_twin"])
         self.assertIn("too short", why["ses_"])
         self.assertIn("no session", why["ses_nothere"])
         plans, refused = S.delete_plan(["ses_PLIVE1_c", "ses_PPERS1_c"], sessions, [live, pers], states, force=True)

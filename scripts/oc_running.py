@@ -402,19 +402,23 @@ async def run_running(no_workflowy=False, verify_programs=False):
     return data["exit"]
 
 
+async def running_envelope(no_workflowy=False, verify_programs=False) -> dict:
+    """The structured ``view --running --json`` envelope from ``collect_running`` (shared by CLI JSON and callers)."""
+    from oc_running_accounts import build_running_json, error_envelope, resolve_pool_context
+    data = await collect_running(no_workflowy=no_workflowy, verify_programs=verify_programs)
+    if data.get("error"):
+        return error_envelope(data["error"])
+    return build_running_json(data["inventory"], data["active"], notes=data["notes"],
+                              context=resolve_pool_context())
+
+
 # @beacon[
 #   id=oc-running@run_running_json,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=view --running --json: the same collect_running observation projected as the seat allocator's envelope — every active session with its pool (Claude login from the host record; ChatGPT follows the active account), usage-ledger fields where the database has them, the accounts block by pool and seat role, Manager conversations included and counted; exit 2 on an unreadable active list with the explicit error envelope, no model call.,
+#   comment=view --running --json: the same collect_running observation projected as the seat allocator's envelope via running_envelope — every active session with its pool (Claude login from the host record; ChatGPT follows the active account), usage-ledger fields where the database has them, the accounts block by pool and seat role, Manager conversations included and counted; exit 2 on an unreadable active list with the explicit error envelope, no model call.,
 # ]
 async def run_running_json(no_workflowy=False, verify_programs=False):
-    from oc_running_accounts import build_running_json, error_envelope, resolve_pool_context
-    data = await collect_running(no_workflowy=no_workflowy, verify_programs=verify_programs)
-    if data.get("error"):
-        print(json.dumps(error_envelope(data["error"]), ensure_ascii=False, allow_nan=False))
-        return 2
-    envelope = build_running_json(data["inventory"], data["active"], notes=data["notes"],
-                                  context=resolve_pool_context())
+    envelope = await running_envelope(no_workflowy=no_workflowy, verify_programs=verify_programs)
     print(json.dumps(envelope, ensure_ascii=False, allow_nan=False))
     return 0 if envelope["status"] == "ok" else 2

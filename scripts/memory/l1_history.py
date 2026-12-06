@@ -116,6 +116,7 @@ class Verdict:
     text: str
     replies_to: str | None = None
     reply_sections: tuple[ReplySection, ...] = ()
+    sender: str | None = None
 
 
 # @beacon[
@@ -146,8 +147,8 @@ def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
             addition = ADDS.search(body)
             if addition:
                 body = body[:addition.start()]
-            return Verdict("relayed", "label:dan", body.strip())
-        return Verdict("drop", "label:" + head.group("sender"), "")
+            return Verdict("relayed", "label:dan", body.strip(), sender="dan")
+        return Verdict("drop", "label:" + head.group("sender"), "", sender=head.group("sender"))
     tail = LABEL_TAIL.search(text)
     if tail and tail.group("from"):
         return Verdict("drop", "tail:from", "")

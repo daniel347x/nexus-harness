@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
-import io
 import json
 from pathlib import Path
 import subprocess
@@ -65,19 +63,17 @@ async def sync_bounded(cores):
 
 
 async def fallback_cards(pins):
-    """Active stars in original timestamp/key order, with boom liveness; never infer death from age."""
-    from oc_running import run_running
-    from oc_view import PROGRAM_HEADER_RE
+    """Active stars in original timestamp/key order, reading the structured running envelope; never infer death from age."""
+    from oc_running import running_envelope
     from engine.meta import rules
-    buffer = io.StringIO()
     try:
-        with contextlib.redirect_stdout(buffer):
-            status = await run_running(no_workflowy=True, verify_programs=False)
+        envelope = await running_envelope(no_workflowy=True, verify_programs=False)
     except Exception as error:
-        status = 2
+        envelope = {'status': 'error', 'sessions': []}
         print(f'starred: liveness unavailable: {error}', file=sys.stderr)
-    active = {match.group(1) for line in buffer.getvalue().splitlines()
-              if (match := PROGRAM_HEADER_RE.match(line))}
+    complete = isinstance(envelope, dict) and envelope.get('status') == 'ok'
+    active = {row['program'] for row in (envelope.get('sessions') or ())
+              if isinstance(row, dict) and row.get('program')}
     cards, seals = ProgramCards(), oc_seal_ledger.read()
     # Program Core's pause for the starred programs it reads paused (one index read, on a thread: its reads may run
     # loops of their own): a paused program is in Paused, and --clear (only forgettable) leaves its star alone
@@ -90,7 +86,7 @@ async def fallback_cards(pins):
         core = core_of(key.split(':', 1)[1])
         card = cards.load(core)
         root = f'[ap:{core}]'
-        live = True if root in active else False if status == 0 else None
+        live = True if root in active else False if complete else None
         # The boom supplies no historical quiet-since evidence. Unknown is
         # deliberately None; a CLI invocation never invents a ten-minute death.
         # The lifecycle is Program Core's one reading: the seal's outcome and the card's typed seal request.

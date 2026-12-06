@@ -1175,13 +1175,8 @@ def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
 
 
 def proxy_answers(reply, round_, db, *, fresh_days=30, now_ms=None):
-    """Parse the last fenced YAML block; print only the verified view (§2.8)."""
-    fences = list(formats._fences(reply))
-    if not fences:
-        raise ValueError("proxy reply has no fenced YAML answer block")
-    data = formats._load(fences[-1][1])
-    if not isinstance(data, dict) or not isinstance(data.get("answers"), list):
-        raise ValueError("proxy answer block requires an answers list")
+    """Parse proxy answers through memory.formats.parse_proxy_answers; print only the verified view (§2.8)."""
+    data = formats.parse_proxy_answers(reply)
     answers = {str(a["n"]): a for a in data["answers"] if isinstance(a, dict) and "n" in a}
     view, verified = [], []
     for question in round_["questions"]:

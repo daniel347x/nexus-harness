@@ -23,11 +23,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.oc_seal_ledger, 'read', lambda: {})
     def down(): raise OSError('pane down/route missing')
     monkeypatch.setattr(cli, 'pane_cards', down)
-    async def running(**kwargs):
+    async def running_env(**kwargs):
         assert kwargs == {'no_workflowy': True, 'verify_programs': False}
-        print('RUNNING · 1 active sessions\nProgram [ap:RUN001] · Working (metadata)')
-        return 0
-    monkeypatch.setattr(oc_running, 'run_running', running)
+        return {'status': 'ok', 'sessions': [{'sid': 'ses_1', 'program': '[ap:RUN001]'}]}
+    monkeypatch.setattr(oc_running, 'running_envelope', running_env)
     e = SimpleNamespace(pins=pins, cards=cards)
     def seed(core, *, state=None, owed=None):
         pins.set('program:' + core)
@@ -68,6 +67,17 @@ def test_fallback_uses_shared_rule_including_tucked_stars(env, capsys):
     assert {core: row['group'] for core, row in found.items()} == {
         'RUN001': 'running', 'DONE01': 'forgettable', 'HALT01': 'needs_you', 'NOCARD': 'unjudged'}
     assert found['RUN001']['live'] is True and found['DONE01']['live'] is False
+
+
+def test_fallback_partial_running_envelope_marks_unlisted_unknown(env, monkeypatch, capsys):
+    async def partial(**kwargs):
+        return {'status': 'partial', 'sessions': [{'sid': 'ses_1', 'program': '[ap:RUN001]'}]}
+    monkeypatch.setattr(oc_running, 'running_envelope', partial)
+    env.seed('RUN001')
+    env.seed('DONE01', state='done', owed='none')
+    assert cli.main(['--json']) == 0
+    found = rows(json.loads(capsys.readouterr().out))
+    assert found['RUN001']['live'] is True and found['DONE01']['live'] is None
 
 
 def test_pane_first_preserves_its_envelope_and_never_calls_fallback(env, monkeypatch, capsys):

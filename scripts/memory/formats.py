@@ -45,11 +45,35 @@ def _record(value) -> dict:
     return value
 
 
+CLAIM_ID_RE = re.compile(r"CLM-\d{8}-\d+")
+_FENCE_YAML_RE = re.compile(r"^```(?:yaml|yml|json)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
+
+
 def _fences(text: str):
     """Yield each yaml fence with its preceding text and its ending offset."""
     pattern = re.compile(r"^```yaml[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
     for match in pattern.finditer(text):
         yield text[:match.start()], match.group(1), match.end()
+
+
+def parse_proxy_answers(reply: str) -> dict:
+    """One shared reader for proxy reply answer blocks: accepts a bare JSON/YAML mapping with an ``answers`` list
+    or the last fenced YAML/JSON block carrying an ``answers`` list."""
+    raw = (reply or "").strip()
+    if raw and not raw.startswith("```"):
+        try:
+            bare = _load(raw)
+        except yaml.YAMLError:
+            bare = None
+        if isinstance(bare, dict) and isinstance(bare.get("answers"), list):
+            return bare
+    fences = [m.group(1) for m in _FENCE_YAML_RE.finditer(reply or "")]
+    if not fences:
+        raise ValueError("proxy reply has no fenced YAML answer block")
+    data = _load(fences[-1])
+    if not isinstance(data, dict) or not isinstance(data.get("answers"), list):
+        raise ValueError("proxy answer block requires an answers list")
+    return data
 
 
 def _instant(value: str | int | float | datetime) -> datetime:
@@ -86,24 +110,45 @@ def render_topic_file(topic: Mapping[str, Any]) -> str:
 #   id=memory-formats@parse_topic_file,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads only YAML fences governed by claim headings and preserves the topic title thread header and every claim field.,
+#   comment=Identifies claims from parsed YAML id (CLM-YYYYMMDD-NNN) rather than Markdown heading format, treating any preceding heading as optional display metadata while preserving the topic title, blockquote header, and every claim field.,
 # ]
 def parse_topic_file(text: str) -> dict:
-    """Return {title, header, claims}, ignoring prose and unrelated YAML."""
+    """Return {title, header, claims}, recognizing claim blocks from their YAML ``id`` rather than heading text."""
     title = re.search(r"^# (.*)$", text, re.M)
-    first = re.search(r"^## CLM-", text, re.M)
-    prefix = text[:first.start()] if first else text
-    header = "\n".join(line for line in prefix.splitlines() if line.startswith(">"))
+    pattern = re.compile(r"^```yaml[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
     claims = []
-    for before, body, _ in _fences(text):
-        headings = list(re.finditer(r"^## (.*)$", before, re.M))
-        if not headings:
+    first_claim_pos = None
+    cursor = 0
+    for match in pattern.finditer(text):
+        segment = text[cursor:match.start()]
+        body = match.group(1)
+        cursor = match.end()
+        try:
+            loaded = _load(body)
+        except yaml.YAMLError:
             continue
-        match = re.fullmatch(r"(CLM-\d{8}-\d+) · (.*)", headings[-1].group(1))
-        if not match:
+        if not isinstance(loaded, dict):
             continue
-        record = _record(_load(body))
-        claims.append({**record, "heading": match.group(2)})
+        cid = loaded.get("id")
+        if not isinstance(cid, str) or not CLAIM_ID_RE.fullmatch(cid):
+            continue
+        record = _record(loaded)
+        headings = list(re.finditer(r"^#{2,6}\s+(.*)$", segment, re.M))
+        heading_text = ""
+        claim_start = match.start()
+        if headings:
+            last_h = headings[-1]
+            claim_start = (match.start() - len(segment)) + last_h.start()
+            raw_h = last_h.group(1).strip()
+            prefix = f"{cid} · "
+            heading_text = raw_h[len(prefix):] if raw_h.startswith(prefix) else raw_h
+        if first_claim_pos is None:
+            first_claim_pos = claim_start
+        if "heading" not in record:
+            record = {**record, "heading": heading_text}
+        claims.append(record)
+    prefix_text = text[:first_claim_pos] if first_claim_pos is not None else text
+    header = "\n".join(line for line in prefix_text.splitlines() if line.startswith(">"))
     return {"title": title.group(1) if title else "", "header": header, "claims": claims}
 
 

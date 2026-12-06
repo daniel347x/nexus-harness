@@ -402,10 +402,15 @@ def starred_text(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-REPO_README = """# nexus-data
+REPO_README_WRITERS_LINE = (
+    "make. Written only by `oc.sh export` (opencode-companion, `scripts/oc_export.py`) and, under `memory/` only, "
+    "by `oc.sh mem` and `oc.sh desk` (Dan's memory: claims, rulings, horizon); nobody edits it by hand"
+)
+
+REPO_README = f"""# nexus-data
 
 A readable history, in Git, of every program Dan's agents run in Workflowy, with the diagrams and reports they
-make. Written only by `oc.sh export` (opencode-companion, `scripts/oc_export.py`) and, under `memory/` only, by `oc.sh mem` and `oc.sh desk` (Dan's memory: claims, rulings, horizon); nobody edits it by hand
+{REPO_README_WRITERS_LINE}
 except under `artifacts/` and `reports/`. It is never mapped by Cartographer (`.nexusignore`). It is a copy to
 read and to go back in time with, not a restore: the JSON archives in the Manager Library restore.
 

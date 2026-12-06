@@ -763,10 +763,12 @@ def test_doorbell_exclusions(facts_over, state, words):
 
 
 def test_an_allocator_pause_halt_stop_or_zero_lines_holds_the_doorbell():
-    assert O.paused_by_line([("root", {"last_line": "🎛️ ALLOCATOR · pause · words [ap:ROOTAA] · why: hot"})])
+    assert O.paused_by_line([("root", {"state": "paused"})])
     assert O.paused_by_line([("root", {"state": "stopped"})])
-    assert O.paused_by_line([("root", {"last_line": "🎛️ ALLOCATOR · run · w [ap:ROOTAA] · lines 0 held by Dan"})])
-    assert O.paused_by_line([("root", {"last_line": "🎛️ ALLOCATOR · run · w [ap:ROOTAA] · lines 2 · closed: go"})]) is None
+    assert O.paused_by_line([("root", {"state": "halted"})])
+    assert O.paused_by_line([("root", {"state": "running", "lines": 0})])
+    assert O.paused_by_line([("root", {"state": "running", "lines": 2,
+                                       "last_line": "🎛️ ALLOCATOR · pause · words · lines 0"})]) is None
     assert O.paused_by_line([]) is None
 
 
@@ -780,11 +782,11 @@ def sweep_env(state, monkeypatch):
     return sent
 
 
-def stubs(sent, line=None):
+def stubs(sent, block=None):
     return dict(ring=lambda p, text: sent["ring"].append((p, text)) or (0, "delivered"),
                 inbox=lambda text: sent["inbox"].append(text) or (0, "delivered"),
                 start_fleet=lambda now: sent["fleet"].append(now) or {"state": "started", "run": "FO-x"},
-                lines=lambda p: ([("q", {"last_line": line})] if line else [], None))
+                lines=lambda p: ([("q", block)] if block else [], None))
 
 
 def test_sweep_rings_records_and_starts_the_once_over(sweep_env, state):
@@ -806,7 +808,7 @@ def test_sweep_dry_run_sends_nothing_and_writes_nothing(sweep_env, state):
 
 
 def test_sweep_holds_for_a_paused_line_the_tripwire_and_a_second_sweep(sweep_env, state, monkeypatch):
-    result = O.sweep(NOW, **stubs(sweep_env, line="🎛️ ALLOCATOR · pause · w · why: hot"))
+    result = O.sweep(NOW, **stubs(sweep_env, block={"state": "paused", "last_line": "🎛️ ALLOCATOR · pause · w"}))
     assert all(r["action"] == "none" and "pause" in r["why"] for r in result["programs"]) and not sweep_env["ring"]
     with O._Lock(state / "sweep.lock"):
         assert O.sweep(NOW, **stubs(sweep_env))["state"] == "busy"

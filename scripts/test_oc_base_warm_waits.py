@@ -237,3 +237,22 @@ def test_no_new_timer_sender_or_opencode_enrollment(tmp_path, monkeypatch, sende
     host.records[FORK] = record(execution_id=FORK)
     warm.arm(FORK, root=tmp_path, host=host, now=100)
     assert warm._read(tmp_path / (warm._key(FORK) + ".json"))["expires_at"] == 100 + warm.MAX_AGE
+
+
+def test_released_by_owner_flag_survives_reworded_reason_and_clears_on_explicit_arm(tmp_path):
+    host = Native()
+    warm.arm(B, host=host, root=tmp_path, now=100)
+    released = warm.release(B, root=tmp_path, now=200)
+    assert released["released_by_owner"] is True
+    # Rewording reason prose does not undo sticky release.
+    path = tmp_path / (warm._key(B) + ".json")
+    data = warm._read(path)
+    data["reason"] = "custom owner release wording"
+    warm._write(path, data)
+    auto = warm.arm(B, host=host, root=tmp_path, now=250, automatic=True)
+    assert auto["active"] is False and auto["released_by_owner"] is True
+    claimed = wait_retained(tmp_path, host, B, wait_id="w9", now=260)
+    assert claimed["active"] is False and claimed["released_by_owner"] is True
+    # Explicit arm re-enters and clears the typed flag.
+    rearmed = warm.arm(B, host=host, root=tmp_path, now=300, automatic=False)
+    assert rearmed["active"] is True and rearmed["released_by_owner"] is False

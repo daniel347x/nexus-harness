@@ -15,38 +15,33 @@ IDS = [REAL,
        "ses_eff4d315dffeMFhW46UB5R4Kgt"]
 
 
-@pytest.mark.parametrize("handle,how", [
-    (REAL, "exact"),
-    ("ses_f0179ef0", "prefix"),
-    ("f0179ef0", "prefix"),                                # bare segment, no ses_
-    ("ses_f0179ef0affe1pm5Pwok7XJND", "corrected"),        # the incident: one character dropped
-    ("ses_f0179ef0affe1pm5PwWok7XJNE", "corrected"),       # substitution
-    ("ses_f0179ef0affe1pm5PwWko7XJND", "corrected"),       # transposition
-    (f"`{REAL}`", "exact"),                                 # stray backticks
+@pytest.mark.parametrize("handle", [REAL, f"`{REAL}`", f" '{REAL}' "])
+def test_exact_id_resolves(handle):
+    sid, got, near = c.match_session_id(handle, IDS)
+    assert (sid, got, near) == (REAL, "exact", [])
+
+
+@pytest.mark.parametrize("handle", [
+    "ses_f0179ef0",                                        # prefix is no longer resolved
+    "f0179ef0",                                            # bare segment without ses_
+    "ses_f0179ef0affe1pm5Pwok7XJND",                       # dropped character typo
+    "ses_f0179ef0affe1pm5PwWok7XJNE",                      # substitution typo
+    "ses_f0179ef0affe1pm5PwWko7XJND",                      # transposition typo
+    "ses_f02f",                                            # family prefix
+    "ses_f02f70debffeZZZZZZZZZZZZZZ",                      # sibling prefix with different tail
 ])
-def test_resolves(handle, how):
-    sid, got, _ = c.match_session_id(handle, IDS)
-    assert (sid, got) == (REAL, how)
+def test_prefixes_and_typos_never_resolve_to_another_session(handle):
+    sid, how, near = c.match_session_id(handle, IDS)
+    assert (sid, how) == (None, "none")
+    assert near  # closest IDs returned only for human inspection
 
 
-def test_family_prefix_is_ambiguous():
-    assert c.match_session_id("ses_f02f", IDS)[1] == "ambiguous"
-
-
-def test_sibling_prefix_with_a_different_tail_is_never_guessed():
-    # a deleted session's id would share its siblings' timestamp prefix; it must NOT map onto a sibling
-    assert c.match_session_id("ses_f02f70debffeZZZZZZZZZZZZZZ", IDS)[:2] == (None, "none")
-
-
-def test_destructive_callers_get_a_suggestion_not_a_correction():
-    sid, how, near = c.match_session_id("ses_f0179ef0affe1pm5Pwok7XJND", IDS, fuzzy=False)
-    assert (sid, how, near) == (None, "suggest", [REAL])
-
-
-def test_resolve_session_id_messages(capsys):
+def test_resolve_session_id_messages():
     sessions = [{"id": i, "title": f"t{i[-4:]}"} for i in IDS]
-    assert c.resolve_sid("ses_f0179ef0affe1pm5Pwok7XJND", sessions) == REAL
-    assert "session id corrected" in capsys.readouterr().err
+    assert c.resolve_sid(REAL, sessions) == REAL
+    with pytest.raises(SystemExit) as e:
+        c.resolve_sid("ses_f0179ef0affe1pm5Pwok7XJND", sessions)
+    assert "Closest" in str(e.value) and REAL in str(e.value)
     with pytest.raises(SystemExit) as e:
         c.resolve_sid("ses_123456789012", sessions)
     assert "Closest" in str(e.value)

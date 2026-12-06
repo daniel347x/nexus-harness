@@ -1374,24 +1374,20 @@ ACTIVE_WITHIN_S = 30 * 60             # a program rung must have run work this r
 REMINDERS_BEFORE_INBOX = 2
 DOORBELL = "Wall-clock doorbell"      # the sender label of the sweep's steers: a script's, never Dan's or a Manager's
 AUTHORITY = "[ap:P7G3HA]"             # ⚖️ Authority, §🏎️ The wall-clock optimizer
-LINE_VERB = re.compile(r"🎛️?\s*ALLOCATOR\s*·\s*(run|pause|halt|stop)\b", re.I)
-LINES_ZERO = re.compile(r"·\s*lines\s+0\b", re.I)
+PAUSED_STATES = frozenset({"paused", "pause", "stopped", "stop", "halted", "halt"})
 
 
 def paused_by_line(blocks: list) -> str | None:
-    """Why the program's recorded allocator line keeps it from starting anything (a pause, halt or stop, its state
-    paused or stopped, or lines 0, Dan's hold included), else None. The newest block decides."""
+    """Why the program's recorded allocator block keeps it from starting anything (typed ``state`` paused/stopped/halted
+    or typed ``lines == 0``), else None. The newest block decides; prose ``last_line`` is never parsed."""
     newest = next((b for _where, b in reversed(blocks or []) if isinstance(b, dict)), None)
     if not newest:
         return None
-    state = str(newest.get("state") or "").lower()
-    line = str(newest.get("last_line") or "")
-    verb = LINE_VERB.search(line)
-    if state in ("paused", "stopped", "halted"):
+    state = str(newest.get("state") or "").strip().lower()
+    if state in PAUSED_STATES:
         return f"its allocator line's state is {state}"
-    if verb and verb[1].lower() != "run":
-        return f"its allocator line says {verb[1].lower()}"
-    if LINES_ZERO.search(line) or str(newest.get("lines")) == "0":
+    lines_val = newest.get("lines")
+    if (isinstance(lines_val, int) and not isinstance(lines_val, bool) and lines_val == 0) or str(lines_val) == "0":
         return "its allocator line allows 0 lines"
     return None
 

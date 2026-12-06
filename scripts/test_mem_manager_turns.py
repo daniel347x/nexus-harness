@@ -208,3 +208,11 @@ def test_desk_feed_never_raises_and_a_failed_program_stays_its_own(tmp_path):
     assert mt.settings({"desk_feed": {"recent_chars": 5}}, per_turn=None, recent_sessions=3) == {
         **mt.DEFAULTS, "recent_chars": 5, "recent_sessions": 3}
     assert mt.core_of("[ap:31RYU5]") == "31RYU5" and mt.core_of("role:allocator") is None
+
+
+def test_sender_of_reads_typed_verdict_sender_regardless_of_reason_prefix():
+    from memory.l1_history import Verdict, classify_turn
+    v = classify_turn({"role": "user", "text": "Inbox-054 writes: hello"})
+    assert v.sender == "Inbox-054" and mt.sender_of(v) == "Inbox-054"
+    reworded = Verdict("drop", "reworded-reason", "", sender="Inbox-054")
+    assert mt.sender_of(reworded) == "Inbox-054"

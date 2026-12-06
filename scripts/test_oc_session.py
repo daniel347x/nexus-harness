@@ -19,7 +19,10 @@ def watch_hooks(monkeypatch):
     calls = []
     async def tenure(action, sid, page):
         calls.append((action, sid, page))
+    async def holder():
+        return None
     monkeypatch.setattr(oc_session, 'watch_tenure', tenure)
+    monkeypatch.setattr(oc_session, 'current_watch_holder', holder)
     return calls
 
 
@@ -181,12 +184,14 @@ def test_the_watchs_topic_is_its_own_phrase(monkeypatch, topic, want):
     assert calls[1][2]["name"].endswith(f" — {want}")
 
 
-def test_another_open_watch_is_named_and_the_most_recent_runs(monkeypatch):
-    pages = [("260-b", "🟢", "🟢 Sub-session 260-b · Residue + Board — watch #mgr-watch"),
-             ("261-a", "🟢", "🟢 Sub-session 261-a · Residue + Board — audit #mgr-inbox")]   # a retired tag: no watch
+def test_another_open_watch_is_named_from_seats_tenure_not_page_tags(monkeypatch):
+    async def existing_holder():
+        return SimpleNamespace(title="Manager-Session-260-b", session="cc-260b", page="u-260b")
+    monkeypatch.setattr(oc_session, "current_watch_holder", existing_holder)
+    pages = [("261-a", "🟢", "🟢 Sub-session 261-a · Residue + Board — audit #mgr-inbox")]
     _, out, _ = sub(monkeypatch, kind="watch", pages=pages)
-    assert ("⚠️  also open with #mgr-watch: 260-b. The most recent runs the watch: 261-b; the others stand down at "
-            "their next wake until each closes or takes the tag off its page") in out
+    assert "watch tenure currently held by Manager-Session-260-b (Seats)" in out
+    assert "Manager-Session-261-b" in out
     assert "#mgr-inbox" not in out
 
 
@@ -204,7 +209,10 @@ def test_a_dry_run_writes_nothing_and_says_what_it_would_do(monkeypatch):
     assert f"the page tagged #mgr-watch, and print: {WATCH_LINE}" in out
 
 
-def test_also_open_orders_by_number_then_letter():
-    pages = [{"id": i, "state": "🟢", "name": f"🟢 Sub-session {i} #mgr-watch"} for i in ("999-c", "1000-a")]
-    assert "1000-a, not 999-d" in oc_session.also_open(pages, "999-d", "mgr-watch")
-    assert oc_session.also_open([], "261-b", "mgr-watch") == ""
+def test_also_open_reads_typed_seats_watch_tenure():
+    holder = SimpleNamespace(title="Manager-Session-1000-a", session="cc-1000a", page="u-1000a")
+    msg = oc_session.also_open(holder, "999-d", "mgr-watch")
+    assert "Manager-Session-1000-a" in msg and "Manager-Session-999-d" in msg
+    assert oc_session.also_open(None, "261-b", "mgr-watch") == ""
+    same = SimpleNamespace(title="Manager-Session-261-b", session="cc-261b", page="u-261b")
+    assert oc_session.also_open(same, "261-b", "mgr-watch") == ""

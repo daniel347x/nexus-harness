@@ -107,13 +107,13 @@ def arm(eid, *, host, program=None, owner=None, fork=None, root=None, now=None,
     with _locked(root, key):
         path = root / (key + ".json")
         old = _read(path)
-        if automatic and old.get("reason") == "released by owner":
+        if automatic and old.get("released_by_owner") is True:
             return old
         if automatic and old.get("max_age"):
             max_age = old["max_age"]
         row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
                "program": program or old.get("program"), "owner": owner or old.get("owner"),
-               "active": True, "reason": "retained for future forks", "used_at": now,
+               "active": True, "released_by_owner": False, "reason": "retained for future forks", "used_at": now,
                "expires_at": now + max_age, "max_age": max_age, "interval": INTERVAL}
         if fork:
             row["last_fork"] = fork
@@ -159,8 +159,8 @@ def release(eid, *, root=None, now=None):
     key = _key(eid)
     with _locked(root, key):
         path = root / (key + ".json")
-        row = {**_read(path), "base": "cc-" + key, "active": False, "reason": "released by owner",
-               "stopped_at": time.time() if now is None else now}
+        row = {**_read(path), "base": "cc-" + key, "active": False, "released_by_owner": True,
+               "reason": "released by owner", "stopped_at": time.time() if now is None else now}
         _write(path, row)
         return row
 
@@ -189,7 +189,7 @@ def retain_wait(eid, *, wait_id, host, program, owner, root=None, now=None):
         row = {**old, "base": "cc-" + key, "socket": str(host.socket_path),
                "program": program or old.get("program"), "owner": owner or old.get("owner"),
                "waits": waits, "interval": INTERVAL}
-        if old.get("reason") != "released by owner":
+        if old.get("released_by_owner") is not True:
             # A live claim keeps this exact base eligible even past an exhausted fork-use
             # horizon; the owner-release, program-terminal and ended-base stops still apply.
             row["active"] = True

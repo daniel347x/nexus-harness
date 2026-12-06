@@ -196,12 +196,12 @@ Next: the spec [ap:UPUFQU], the Desk's permission [ap:9CZAZP], and
 #   id=memory-units@write_nexus_files,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Seeds only absent HEAD desk modes then writes the memory README and the root README's one agreed line through MemoryWriter; takes the new line from REPO_README and makes no commit for unchanged bytes.,
+#   comment=Seeds only absent HEAD desk modes then writes the memory README and the root README's one agreed line through MemoryWriter; imports REPO_README_WRITERS_LINE directly from oc_export_layout and makes no commit for unchanged bytes.,
 # ]
 def write_nexus_files(cfg, *, writer=None):
     """Write the three piece E paths through S's writer, idempotently and in order."""
     from oc_export_git import Repo
-    from oc_export_layout import REPO_README
+    from oc_export_layout import REPO_README_WRITERS_LINE
     from memory.formats import write_modes
     from memory.gitwriter import MemoryWriter
 
@@ -222,8 +222,7 @@ def write_nexus_files(cfg, *, writer=None):
         )
 
     files = {"memory/README.md": MEMORY_README.encode("utf-8")}
-    new_line = next(line for line in REPO_README.splitlines()
-                    if line.startswith("make. Written only by `oc.sh export`"))
+    new_line = REPO_README_WRITERS_LINE
     current = repo.show("README.md")
     lines = current.splitlines(keepends=True) if current is not None else []
     if any(line.rstrip("\r\n") == OLD_README_LINE for line in lines):

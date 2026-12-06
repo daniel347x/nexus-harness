@@ -58,6 +58,25 @@ def test_topic_ignores_unrelated_yaml_and_never_writes_stale(claim):
     assert "\nstale:" not in formats.render_claim({**claim, "stale": True})
 
 
+def test_topic_recognizes_claim_from_yaml_id_even_when_heading_changes_or_is_absent(claim):
+    body = formats._dump({k: v for k, v in claim.items() if k != "heading"})
+    reheaded = f"# Thread\n\n> Header line.\n\n### Custom heading without CLM prefix\n\n```yaml\n{body}```\n"
+    parsed = formats.parse_topic_file(reheaded)
+    assert parsed["header"] == "> Header line."
+    assert len(parsed["claims"]) == 1
+    assert parsed["claims"][0]["id"] == claim["id"]
+    assert parsed["claims"][0]["heading"] == "Custom heading without CLM prefix"
+    bare = f"```yaml\n{body}```\n"
+    assert formats.parse_topic_file(bare)["claims"][0]["id"] == claim["id"]
+
+
+def test_parse_proxy_answers_accepts_bare_json_and_fenced_yaml():
+    bare_json = '{"answers": [{"n": 1, "status": "none", "leads": []}]}'
+    assert formats.parse_proxy_answers(bare_json) == {"answers": [{"n": 1, "status": "none", "leads": []}]}
+    fenced = 'Prose.\n```yaml\nanswers:\n  - n: 1\n    status: none\n```\n'
+    assert formats.parse_proxy_answers(fenced) == {"answers": [{"n": 1, "status": "none"}]}
+
+
 def test_unquoted_yaml_times_are_strings(claim):
     text = formats.render_claim(claim).replace("'2026-12-02T03:12:04Z'", "2026-12-02T03:12:04Z")
     text += "\n"

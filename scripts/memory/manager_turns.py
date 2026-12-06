@@ -167,10 +167,14 @@ OTHER = {"origin:task-notification": "task notification", "origin:synthetic": "n
          "message", "head:headsup": "a sub-session note", "head:recovery": "a recovery continue"}
 
 
-def sender_of(reason: str) -> str:
-    """A dropped user message's sender, from level 1's drop reason (label:Inbox-054 → Inbox-054)."""
-    if reason.startswith("label:"):
-        return reason.split(":", 1)[1]
+def sender_of(verdict: l1_history.Verdict | str) -> str:
+    """A dropped user message's sender, read from ``Verdict.sender`` (or ``OTHER`` map on non-label reasons)."""
+    if isinstance(verdict, l1_history.Verdict):
+        if verdict.sender:
+            return verdict.sender
+        reason = verdict.reason
+    else:
+        reason = str(verdict)
     return OTHER.get(reason) or reason.split(":", 1)[-1]
 
 
@@ -203,7 +207,7 @@ def entries(conversation: Conversation, reduced: list[dict], *, join_assistant: 
                                  label="relayed" if verdict.kind == "relayed" else "",
                                  ref=f"h:{conversation.key}#{ident}"))
             elif verdict.reason != "empty":
-                sender = sender_of(verdict.reason)
+                sender = sender_of(verdict)
                 if out and out[-1].who == "other":
                     marker = out[-1]
                     marker.count += 1

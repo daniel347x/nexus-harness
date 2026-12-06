@@ -397,6 +397,9 @@ def load_manifest(path) -> dict:
 
 
 # ------------------------------------------------------------------------------------ the account text
+# Family-J CLI parity helpers: `oc_seat wait` and `oc_seat info` have no `--json` mode (Contract C §4 keeps this
+# CLI-output parsing strictly for verifying wait/info printed parity, while lifecycle assertions in check_accounts
+# decide from expected_account()'s structured session/message facts).
 
 def _account_block(text: str) -> str:
     """The CLI's one fork-account line (or a wrapped one), never a per-turn `read=` line."""
@@ -1042,12 +1045,12 @@ class Smoke:
                                         "new_input_cached", "base_input_coverage", "reason")},
                           "copied_assistants": expected.get("copied_assistants")})
         if required_hit:
-            self.check(f"{job}.hit_observed", waited["state"] == STATE_HIT,
-                       f"required first-new-call observation: {waited['state'] or 'no state'}"
-                       + (f" — {waited['reason']}" if waited["reason"] else ""))
+            self.check(f"{job}.hit_observed", expected["state"] == STATE_HIT,
+                       f"required first-new-call observation: {expected['state'] or 'no state'}"
+                       + (f" — {expected['reason']}" if expected["reason"] else ""))
         else:
-            self.check(f"{job}.state_recorded", waited["state"] in STATES,
-                       f"changed-level fork state recorded: {waited['state'] or 'no state'} (a MISS is allowed)")
+            self.check(f"{job}.state_recorded", expected["state"] in STATES,
+                       f"changed-level fork state recorded: {expected['state'] or 'no state'} (a MISS is allowed)")
         observation = {"id": self.sid(job), "account": waited, "expected": expected, "wait_info_diffs": diffs}
         self.observations[job] = observation
         return observation
