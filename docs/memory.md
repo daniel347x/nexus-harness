@@ -131,7 +131,9 @@ his words (`settled`, `going-ahead`), the Desk has two more outcomes and one fla
   refused when all three gate-1 answers are true.
 - `to-manager`: a pass-up at the Desk's discretion. It goes at once to the
   current primary with a recommendation and stays open in `desk cards --open`
-  until closed. Dan sees it either way.
+  until closed. Dan sees it either way. Delivery uses the existing steer queue;
+  a Neon Manager receives it when its current turn ends, not an immediate busy
+  refusal. Desk rulings to native Conductors use the same queue.
 - `show_dan: true` on a ruling the Desk made itself puts it in the run's one
   finish notice to the primary.
 
@@ -155,6 +157,10 @@ show only who sent them. It also carries the Manager's recent turns naming each
 program in the batch. A copy is saved as `conversation.md` in the run folder.
 `oc.sh desk conversation [--program "[ap:X]"] [--chars N] [--sessions N]
 [--per-turn N] [--json]` reads more.
+
+A failed finish-card notice can be retried with `desk finish --run RUN`.
+Delivered, queued and logged notices are not sent again by that retry. An
+uncertain native Send remains query-only against its exact receipt, not a resend.
 
 The reader is `scripts/memory/manager_turns.py`. It reads History's archive,
 and a Claude Manager's live transcript when that is newer. Its budgets default

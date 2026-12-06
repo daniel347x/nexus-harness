@@ -324,6 +324,7 @@ def steer(argv):
 
 
 def steer_argv(item, label, outcome, path):
+    """Send a Desk ruling through the existing queue, including an idle-only native Conductor."""
     import oc_steer
     address = target_of(item)
     if address.get("role"):
@@ -334,7 +335,7 @@ def steer_argv(item, label, outcome, path):
         argv += ["--asks"] if outcome == "returned" else ["--rules", "--under", oc_steer.DESK_PERMISSION]
     else:
         argv += ["--asks"]
-    argv += ["--record", "--file", str(path)]
+    argv += ["--queue", "--record", "--file", str(path)]
     if address.get("sid"):
         argv += ["--sid", address["sid"], "--force"]
     if address.get("socket"):
@@ -343,11 +344,14 @@ def steer_argv(item, label, outcome, path):
 
 
 def manager_argv(label, path):
-    """A Desk message to the current primary, never through the inbox (so it never returns as a new item)."""
-    return ["--manager", "primary", "--desk", label.split("-")[1], "--asks", "--file", str(path)]
+    """Queue a Desk message to the primary, never through the Inbox or back as a new item."""
+    return ["--manager", "primary", "--desk", label.split("-")[1], "--asks", "--queue", "--file", str(path)]
 
 
 def send_state(rc, output):
+    """Keep a possible native Send query-only; an unsent failure remains retryable."""
+    if re.search(r"NOT confirmed|unknown Send outcome|receipt .* has state (?:consumption_)?unknown", output, re.I):
+        return "uncertain"
     if rc:
         return "failed"
     if re.search(r"log(?:ged)? only", output, re.I):
@@ -369,9 +373,10 @@ def ingest_level5(cfg):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Checks caller draft and evidence then stamps the injected information-attention signal before rendering and committing the ruling; sends through the unchanged outcome routing and saves receipt and best-effort ingest. Explicit dry run commits and sends nothing.,
+#   comment=Check caller draft and evidence, stamp attention, commit the ruling and send through its existing route; retain failed or uncertain delivery as a nonzero outcome with its receipt and best-effort ingest. Explicit dry run commits and sends nothing.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None, attention=None):
+    """Commit before delivery; retain both unsent failures and query-only uncertain Sends in the run receipt."""
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -449,7 +454,7 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
         run["level5_ingest"] = {"exit": 1, "output": str(error)}
     write_json(path / "run.json", run)
     emit({"ruling": rid, "outcome": draft["outcome"], "bar_met": evaluation.bar_met, "sent": state}, args)
-    return 1 if state == "failed" else 0
+    return 1 if state in ("failed", "uncertain") else 0
 
 
 def ruling_files(cfg):
@@ -515,9 +520,10 @@ def sync_receipts(cfg, path, run, *, writer=None):
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Finishes the run and sends its unchanged notice; only a newly finished configured run enrolls its reports and hands the backlog to a detached explain after the last run write without waiting for reports or changing the notice exit.,
+#   comment=Finish the run and queue its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None):
+    """Finish and sync; retry unsent notices without repeating confirmed or uncertain Sends or report enrollment."""
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -537,13 +543,19 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
     cards = [r for r in mine if r["id"] in card_ids and r["state"] == "active"]
     # What the Desk did itself that Dan should see; a card or a pass-up reaches the Manager on its own.
     shown = [r for r in mine if r.get("show_dan") is True and r["outcome"] not in records.CARDS]
-    if (cards or shown) and not run.get("card_notice"):
+    if (run.get("card_notice") or {}).get("state") == "failed":
+        run["card_notice"]["state"] = send_state(1, run["card_notice"].get("output") or "")
+    if (cards or shown) and (not run.get("card_notice") or run["card_notice"].get("state") == "failed"):
         notice = records.card_notice(run, cards, sum(i.get("outcome") in records.WITHOUT_DAN for i in run["items"]),
                                      shown)
         notice_path = path / "cards.message.txt"
         notice_path.write_text(notice, encoding="utf-8")
-        rc, output = (steer_fn or steer)(manager_argv(run["desk"], notice_path))
-        run["card_notice"] = {"state": send_state(rc, output), "output": output}
+        try:
+            rc, output = (steer_fn or steer)(manager_argv(run["desk"], notice_path))
+            run["card_notice"] = {"state": send_state(rc, output), "output": output}
+        except Exception as error:
+            output = str(error)
+            run["card_notice"] = {"state": "failed", "output": output}
         if re.search(r"log(?:ged)? only", output, re.I):
             print("The card notice was logged only; cards wait in oc.sh desk cards --open.")
     write_json(path / "run.json", run)
@@ -561,7 +573,7 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
             with contextlib.suppress(OSError):
                 _explain_log(cfg, f"{run['run']} · not started · {type(error).__name__}: {_explain_error(error)}")
     emit(run, args)
-    return 1 if (run.get("card_notice") or {}).get("state") == "failed" else 0
+    return 1 if (run.get("card_notice") or {}).get("state") in ("failed", "uncertain") else 0
 
 
 def cmd_cards(args, cfg):

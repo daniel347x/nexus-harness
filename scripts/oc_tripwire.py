@@ -1028,11 +1028,11 @@ def popup(cfg: Config, title: str, text: str) -> str:
 
 
 def steer_manager(cfg: Config, message_path: str) -> dict:
-    """The Manager on duty, through oc.sh steer as the user, labelled `Sentinel tripwire writes:`."""
+    """Notify the Manager on duty with the existing native queue allowed to finish its default 3000-second wait."""
     argv = ['bash', os.path.join(cfg.repo, 'scripts/oc.sh'), 'steer', '--manager', '--tripwire', '--asks',
             '--file', message_path]
     try:
-        r = run_as_user(cfg, argv, timeout=240)
+        r = run_as_user(cfg, argv, timeout=3060)
         return {'command': ' '.join(argv), 'exit': r.returncode, 'output': crop((r.stdout + r.stderr).strip(), 1500)}
     except (OSError, subprocess.SubprocessError) as error:
         return {'command': ' '.join(argv), 'error': crop(str(error), 300)}

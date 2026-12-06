@@ -73,7 +73,11 @@ flowchart TD
   Display names do not grant Manager authority.
 - `oc_managers` discovers Managers and supplies caller identity and primary
   selection. Steers, the Engine Door, Inbox replies and Desk delivery consume
-  those identities through their existing delivery owners.
+  those identities through their existing delivery owners. Native Manager steers
+  automatically use the existing `agy_queue` wait and typed busy retry, including
+  direct-primary and delivery-table at-once notices. At once bypasses Inbox
+  batching; it does not inject into an active ACP turn. The existing `--max`
+  deadline still reports an unsent message explicitly if the turn does not end.
 - The Manager self-fork entry owns its call proof, result page, inherited-read
   packet and one doorbell. Native fork transport remains the runtime's job.
 
