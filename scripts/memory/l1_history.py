@@ -336,7 +336,9 @@ def session_turns(row: dict) -> list[dict]:
     return fixture if isinstance(fixture, list) else decode_turns(row)
 
 
-def documents(session: dict, turns: list[dict], *, lookup=None):
+def documents(session: dict, turns: list[dict], *, lookup=None, since: int = 0):
+    """Dan's turn documents in source order; `since` keeps only turns at or after that epoch-ms clock (the turn's
+    own, never the session's), while the preceding Manager turn still supplies its context."""
     local = {refs.history_ref(session["key"], t.get("id") or "s" + str(t["seq"])): t for t in turns}
     def source(ref):
         return local.get(ref) or (lookup(ref) if lookup else None)
@@ -345,6 +347,8 @@ def documents(session: dict, turns: list[dict], *, lookup=None):
         if turn.get("role") == "assistant":
             previous = turn
         elif turn.get("role") == "user":
+            if since and int(turn.get("ts") or 0) < since:
+                continue
             doc = make_doc(session, turn, previous, lookup=source)
             if doc:
                 yield doc
@@ -364,8 +368,9 @@ class HistoryLookup:
         return self.sessions[session].get(message)
 
 
-def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
-    """Incremental archive ingest plus the bounded versioned Reply migration; History is never written."""
+def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
+    """Incremental archive ingest, the bounded versioned Reply migration, and the recent native (Neon) live turns
+    persisted into the index; History is never written. ``agy`` is the shared live Antigravity source."""
     from memory.l1_migration import remove_doc, replace_doc
     db = args.store
     full = bool(getattr(args, "full", False))
@@ -377,6 +382,7 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
     lookup = HistoryLookup(archive_path)
     counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {},
               "reply_turns": 0, "reply_sections": 0, "companions_changed": 0, "deleted": 0, "removed_turns": [],
+              "live_docs": 0, "live_changed": 0, "live_companions": 0,
               "migration": {"remapped": 0, "reverified": 0, "invalidated": 0, "copies_rebuilt": 0, "pending": []}}
     reasons = collections.Counter()
     watermark = after
@@ -424,6 +430,21 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
                     counts["migration"][field] += value
         watermark = max(watermark, int(session.get("archived_at") or 0))
         db.commit()
+    from memory import manager_turns
+    live = live_turns(db, hours=cfg.get("live_read_hours", 6), agy=agy)
+    for doc in live:
+        if not str(doc.get("key", "")).startswith("h:" + manager_turns.ANTIGRAVITY):
+            continue   # Claude live words stay transient until History archives them
+        counts["live_docs"] += 1
+        changed, migrated = replace_doc(db, doc)
+        counts["live_changed"] += changed
+        for field, value in migrated.items():
+            if field == "pending":
+                counts["migration"]["pending"].extend(value)
+            else:
+                counts["migration"][field] += value
+        for companion in doc.get("companions") or ():
+            counts["live_companions"] += db.upsert_doc(companion, companion["chunks"], companion["edges"])
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)
     set_meta(db, "l1_archived_at", watermark)
@@ -432,7 +453,6 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
     set_meta(db, "l1_reply_pending", json.dumps(counts["migration"]["pending"]))
     set_meta(db, "last_l1_ingest", json.dumps(counts))
     db.commit()
-    live_turns(db, hours=cfg.get("live_read_hours", 6))
     return counts
 
 
@@ -440,12 +460,16 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
 #   id=opc-memory@live_turns,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Reads current recent Manager transcripts through History's reducer and host role check into transient dated words and named Reply context; never reads a past transcript version.,
+#   comment=Reads current recent Manager transcripts through History's reducer and host role check, and live Neon Manager executions through the same shared Antigravity source, into transient dated words and named Reply context; every live source fails on its own, and a Neon turn enters only on its own clock inside the window; never reads a past transcript version.,
 # ]
-def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None) -> list[dict]:
-    """Read live Manager words without writing them; injectable external seams for tests."""
+def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None,
+               agy=None) -> list[dict]:
+    """Read live Manager words without writing them; each live source fails on its own. ``agy`` is the shared live
+    Antigravity source (None: oc_history-backed; False: not read; an object: conversations()/turns())."""
     now_ms = now_ms or int(time.time() * 1000)
-    result, names, mtimes = [], set(), []
+    cutoff = now_ms - hours * 3600000
+    result, names, stamps = [], set(), []
+    claude_error = None
     try:
         if sessions is None:
             sessions = history_rows(bodies=False)
@@ -457,11 +481,12 @@ def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=
             source = session.get("source_json") or {}
             source = json.loads(source) if isinstance(source, str) else source
             cwd = session.get("cwd") or source.get("cwd")
-            if cwd:
+            # Only a Claude session names a Claude project folder; a Neon cwd never pulls Claude transcripts in.
+            if cwd and str(session.get("id")).startswith("cc-"):
                 folders.add(root / re.sub(r"[^A-Za-z0-9]", "-", cwd))
         for folder in folders:
             for path in folder.glob("*.jsonl"):
-                if path.stat().st_mtime * 1000 >= now_ms - hours * 3600000:
+                if path.stat().st_mtime * 1000 >= cutoff:
                     candidates.append(path)
         if candidates and host is None:
             from oc_backend import connect
@@ -482,12 +507,49 @@ def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=
                     doc["live"] = True
                     result.append(doc)
                     names.add(doc["session"])
-                    mtimes.append(path.stat().st_mtime)
-        db.live_info = {"on": True, "turns": len(result), "sessions": sorted(n for n in names if n),
-                        "age_seconds": round(now_ms / 1000 - max(mtimes), 1) if mtimes else 0}
+                    stamps.append(path.stat().st_mtime)
     except Exception as error:
         # The observer is best effort; a failed live source never stops keyword search.
-        db.live_info = {"on": False, "reason": f"{type(error).__name__}: {str(error)[:180]}"}
+        claude_error = f"{type(error).__name__}: {str(error)[:180]}"
+    neon = None
+    if agy is not False:
+        try:
+            from memory import manager_turns
+            source = manager_turns.antigravity_live(agy)
+            fresh, seen, when = [], set(), []
+            for conv in source.conversations():
+                if conv.last_at and conv.last_at < cutoff:
+                    continue   # no turn in the window can be newer than its session's last activity
+                session = {"key": conv.key, "id": conv.id, "chosen_name": conv.name,
+                           "created_at": conv.last_at}
+                docs = [doc for doc in documents(session, source.turns(conv), lookup=HistoryLookup(),
+                                                 since=cutoff)
+                        if db.execute("SELECT 1 FROM docs WHERE key=?", (doc["key"],)).fetchone() is None]
+                if not docs:
+                    continue
+                for doc in docs:
+                    doc["live"] = True
+                fresh += docs
+                seen.add(doc["session"])
+                when.append(conv.last_at / 1000 if conv.last_at else now_ms / 1000)
+            result += fresh   # one source's partial failure adds nothing and reports itself
+            names |= seen
+            stamps += when
+            neon = {"on": True, "turns": len(fresh), "sessions": sorted(n for n in seen if n)}
+        except Exception as error:   # one live source's failure never hides another's
+            neon = {"on": False, "reason": f"{type(error).__name__}: {str(error)[:160]}"}
+    if claude_error is None:
+        info = {"on": True, "turns": len(result), "sessions": sorted(n for n in names if n),
+                "age_seconds": round(now_ms / 1000 - max(stamps), 1) if stamps else 0}
+    else:
+        info = {"on": False, "reason": claude_error}
+    if neon is not None:
+        info["agy"] = neon
+        if neon["on"] and claude_error is not None:
+            info = {"on": True, "turns": len(result), "sessions": sorted(n for n in names if n),
+                    "age_seconds": round(now_ms / 1000 - max(stamps), 1) if stamps else 0,
+                    "agy": neon, "claude": {"on": False, "reason": claude_error}}
+    db.live_info = info
     return result
 
 
