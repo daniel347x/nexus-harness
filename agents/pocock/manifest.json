@@ -1,31 +1,31 @@
 {
   "generated_by": "scripts/oc_pocock.py (oc.sh pocock); never hand-edited",
   "upstream": "https://github.com/mattpocock/skills",
-  "commit": "255351f0a1d3a3a1b6fcf87200c1110f5e8c5777",
+  "commit": "c31e1691f9d22911b0819d8bf8e4624fdf190a9f",
   "files": {
     "HTML-REPORT.md": {
       "source": "skills/engineering/improve-codebase-architecture/HTML-REPORT.md",
       "source_sha256": "581e8bb5a521e46bbda8ca7e19b15948bed882187108092ebb90c62513b77528",
       "changes": 8,
-      "sha256": "80dba093ca31896f7d265257a993bfa694a8900b6c60bf63971d788ca5c744ea"
+      "sha256": "719b2724db33d74f145486fd18027a01075d509580a431aba686568de2ef0672"
     },
     "ARCHITECTURE-REVIEW.md": {
       "source": "skills/engineering/improve-codebase-architecture/SKILL.md",
-      "source_sha256": "35b03a3db61e0f5aa333ea59b54963e45a3d2ace6649b2ef4f9576603e2582a6",
+      "source_sha256": "94c7082a62baa44c612e007c2f33d5a2b71a450ee80fe5d137c2bc69ef95fa26",
       "changes": 11,
-      "sha256": "ded822824179bd5a10ec1b7e286f5db8474901d6ce9bd2bb1b57e28cd7febf61"
+      "sha256": "c97c5f0de90c589131408de6246ef74275fe74c4b47a8682e25c65cafb06d8da"
     },
     "PR.md": {
       "source": "skills/engineering/pr/SKILL.md",
       "source_sha256": "ab63f1cf78647389edcd386c9427c5dfca27ed2836930c24773ffee834c19bcd",
       "changes": 1,
-      "sha256": "24883cff8ea23fe427cbf96553f03a12812f7f87d69d0fa74bd1c13d88453520"
+      "sha256": "ecba86e09dd2ffa0a5bb2936f7adb0f05cc5044c652beb7befd85cd5b2d9f3aa"
     },
     "CODEBASE-DESIGN.md": {
       "source": "skills/engineering/codebase-design/SKILL.md",
       "source_sha256": "2c20617f87ec8af6a434859f381b2f061a69b530444e74eb39e78bb016a6d1e2",
       "changes": 1,
-      "sha256": "09553edf9c0da946f2e7bb1f57117b6c3f7b9eeb3906b7db735c35b7598666d8"
+      "sha256": "81d0c4a96dfba0b4087e4e64992f18cbf7b60a2264c9145f3ef053ed717cb04b"
     },
     "LICENSE": {
       "source": "LICENSE",

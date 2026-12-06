@@ -159,7 +159,7 @@ FILES = {
                 '### 3. After the report\n\nStop here. Dan picks a candidate; working through it (its constraints, '
                 'what sits behind the seam, which tests survive) is a quick program of its own, started on his '
                 'word.\n',
-                'f00e88ecbcded77720cba4b55328215aaf90738f1d204136e6fa660af92782c2'),
+                '1afef5201c38fed0c7c7b9f3152e98e47aba02c1b3c40a63c7d75dad91611c6a'),
     },
     'PR.md': {
         'source': 'skills/engineering/pr/SKILL.md',
