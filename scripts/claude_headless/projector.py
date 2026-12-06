@@ -132,7 +132,7 @@ def _start_mode(host):
 
 # @beacon[
 #   id=opc@projector.attach,
-#   slice_labels=opc-rows,opc-claude-restart,
+#   slice_labels=opc-rows,opc-claude-restart,opc-host-store,
 #   kind=ast,
 #   comment=Host.__init__'s seam, before reconstruction and the public socket: read this start's rows mode once (key, or a scratch host's override) and write it to meta.rows_projection_running in both modes; inline answers None and the host is today's; file mode registers the Projector's link in serve_parts and health_parts.,
 # ]
@@ -1091,7 +1091,7 @@ class _Projector:
 
     # @beacon[
     #   id=opc@projector._Projector._make,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0, high_water and its mark, and the rebuild walk from its start: a new file is made whole again, Audit 2's F2).,
     # ]
@@ -1161,7 +1161,7 @@ class _Projector:
 
     # @beacon[
     #   id=opc@projector._Projector.run_pass,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=One bounded rows-file transaction: forget sets first, consume new event pages, continue queued conversations live first, then advance legacy and rebuild walks. Shared row interpretation isolates per-session failures; watermarks, in-memory consequences and forget confirmations become authoritative only after commit.,
     # ]
@@ -1341,7 +1341,7 @@ class _Projector:
 
     # @beacon[
     #   id=opc@projector._Projector.seed,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Seed one conversation that has no set in the rows file: copy its frozen legacy set whole from host.sqlite3 (all six tables, same epoch and built_through) in primary-key order within the pass budget, row_sets last so the set appears at once, without deleting the legacy copy (retained for fallback answer/ready, rebuild seeding and return to inline via Store.migrate_rows); no legacy set starts empty. Answers True when whole.,
     # ]

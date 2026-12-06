@@ -78,6 +78,10 @@ their derived tables separately. The six row tables are `rows`, `row_parts`,
 `row_keys`, `row_diagnostics`, `row_incidents` and `row_sets`; their file-mode
 schema is copied from the host's own `sqlite_master`, not maintained twice.
 `rows_meta` identifies the store, epoch and reconstruction progress.
+An older live store can also retain `watch_coverage` and `watch_notices`
+tables even though the current source does not create or reference them.
+Their presence is not proof of a current writer or an automatic cleanup
+path; published source and the resident host's source can differ.
 
 `events.detail` for a native frame is small metadata, not its entire body.
 That is not true of every event: incident bodies are also stored in
@@ -140,6 +144,7 @@ flowchart TD
     NS["Neon committed host conversation pages<br/>stored prefix, not state reconciliation"]
     Capture["oc_history.archive / write_session<br/>15-minute capture; also sweep and seal paths"]
     History["History archive.sqlite3<br/>sessions, bodies, units, facts, meta<br/>WAL, synchronous FULL"]
+    Remember["History host-rows.sqlite3<br/>host_rows and remembered<br/>droppable inventory token/version cache"]
     Images["Manager Library monthly JSONL gzip images<br/>reduced bodies and optional compact facts"]
     Viewer["HistoryArchive<br/>read-only lists, glance and events<br/>no live runtime authority"]
     Plan["History trim_plan / verified / prune<br/>native ended evidence, structural holds,<br/>fresh witness and current backup"]
@@ -153,6 +158,7 @@ flowchart TD
     CS --> Capture
     OS --> Capture
     NS --> Capture
+    CS --> Remember -->|"trim-only inventory summaries"| Plan
     Capture --> History --> Images
     History --> Viewer
     History --> Plan
@@ -169,6 +175,12 @@ hold a usage-ledger copy including full tool inputs and clocks, but missing
 facts do not block capture or trim verification. A compact archive can exist
 while its source is running; neither archive existence nor the History
 view's read-only presentation proves native termination.
+
+History's `host-rows.sqlite3` is a separate derived inventory cache, not
+another display-row database or permanent archive. The App's
+`conversation_rows` semantics and optional `lean_rows.lean_page` outline run
+after source readers; reducing wire bodies does not avoid their upstream
+raw reads or reclaim persistent storage.
 
 Claude forget retains the session tombstone and deletes exactly the
 per-session tables in `FORGET_TABLES`. It does not delete global
@@ -213,7 +225,10 @@ collection of superseded parts and obsolete legacy copies, explicit replay
 retention/completeness metadata, canonical permission/incident references
 and a `working_store` ledger. Its guarded compaction step is separate from
 ongoing maintenance. Raw source files still matter and are not deleted by
-stream-row retirement. This does not implement compaction of `agy_records`
+stream-row retirement. The physical database and common Host durability
+and reclamation infrastructure are shared by Claude and Neon; that does
+not make their logical retention paths identical. This does not implement
+compaction of `agy_records`
 or OpenCode's native messages, Neon full originals, or idle Neon process
 reaping. The same create → retain → compact → delete lifecycle therefore
 does not yet exist for all three runtimes.

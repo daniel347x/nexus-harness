@@ -432,9 +432,9 @@ def unsynced_acceptance(method, result):
 
 # @beacon[
 #   id=opc@syncer.reader_fence,
-#   slice_labels=opc-claude-restart,opc-basic,
+#   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Clarification 143, the Reader's fence, inside the answer's snapshot (a read-only store, no Syncer): None when the answer may go at once (no acceptance to fence, or no group run: meta.sync_run absent, every commit synced as made), else this run's sync_run text and the log position its snapshot can see (the WAL-index header read now, at or past the snapshot's own); wait_fence, after the snapshot ends, waits for the published boundary to cover it.,
+#   comment=Inside a read-only answer snapshot, identify acceptance that may precede group durability and capture this sync_run plus its visible WAL position. No group run or no acceptance needs no fence; wait_fence runs after the read transaction ends.,
 # ]
 def reader_fence(store, method, result):
     """Clarification 143, in the Reader, inside the answer's read snapshot: ``None`` when the answer may be sent at
@@ -473,9 +473,9 @@ def _covered(record, text, where):
 
 # @beacon[
 #   id=opc@syncer.wait_fence,
-#   slice_labels=opc-claude-restart,opc-basic,
+#   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Clarification 143, the Reader's wait after its snapshot ended: no read transaction is held, no deadline; it ends once this run's published boundary covers the snapshot's log position (or is marked inline: a fall back's last sync, a clean stop), or when meta.sync_run, read again every FENCE_RUN_POLLS polls as a statement of its own, no longer names this run (its clean stop synced everything first); a file of another run is never trusted. The core's death ends the Reader itself.,
+#   comment=After ending the snapshot, wait without a held read transaction until this run's published boundary covers its WAL position or becomes inline; a cleanly ended sync_run also releases it. Never trust another run's boundary; core death ends its Reader processes.,
 # ]
 def wait_fence(store, fence):
     """Clarification 143: wait, holding no read transaction and with no deadline, until the boundary this run's
@@ -525,9 +525,9 @@ def _machine_crash(host, run, epoch):
 
 # @beacon[
 #   id=opc@syncer.attach,
-#   slice_labels=opc-claude-restart,opc-basic,
+#   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Host.__init__'s seam, first of the attaches and before reconstruction: reads this start's sync mode once (key, or a scratch host's override); in either mode a sync_run left by another boot raises store_epoch, jumps seq_floor 1M and tells Dan, and any sync_run left behind makes reconstruction re-derive the volatile record keys; inline answers None and the host is today's (a boundary file left by a group run removed: clarification 143); group makes this run's boundary file (none can be made: the start is inline), then writes sync_run with an inline sync, sets synchronous=NORMAL and wal_autocheckpoint=0 on the core's connection only (read back), installs the store's sync and raw hooks, its record filter and the readers' gate (read as inline, no sync on the read path; when a sync_run was left behind, adopted channel files count as durable only once synced again), and registers the Syncer's serve and health parts.,
+#   comment=Attach before reconstruction: read this start's sync mode, reconcile an unclean prior run and machine-crash epoch, and remove stale boundaries inline. Group mode creates its boundary, journals sync_run durably, installs NORMAL WAL hooks and the record filter, and registers Syncer lifecycle and health; boundary creation failure leaves this start inline.,
 # ]
 def attach(host):
     """Answer the Syncer in group mode, else None (and the host is exactly today's)."""
@@ -660,9 +660,9 @@ def _volatile_only(record, last):
 
 # @beacon[
 #   id=opc@syncer._Records,
-#   slice_labels=opc-claude-restart,opc-basic,
+#   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, at most the count the measured cost of a write allows, and, clarification 129, a time check record by record as Store.batch asks this filter, so a step that runs slower than its estimate still ends at its budget, the rest held for the next step at once) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write. A held write never holds the card's live fields (clarification 137(5)): when the session's settled clock or collection check moved since the filter's last answer for it, Cards.touch writes them into the batch's own transaction, in that step.,
+#   comment=Coalesce Claude session-record changes only in volatile cursor and activity fields against their last committed write. Real changes write immediately; held records become due after 200 ms and flush in budgeted steps around 250 ms or at clean stop. Catalog live fields still commit with each deciding step; Neon records do not use this filter.,
 # ]
 class _Records:
     """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
@@ -1068,6 +1068,12 @@ class _Taken:
         self.files, self.created, self.synced = files, created, False
 
 
+# @beacon[
+#   id=opc@Syncer,
+#   slice_labels=opc-host-store,
+#   kind=ast,
+#   comment=Own group durability for one host: channel-tail wakeups and raw obligations, WAL sync rounds, acknowledgement barriers, Reader boundaries, checkpoints and fallback to inline. SQLite commit visibility alone is not proof that an external effect may be acknowledged.,
+# ]
 class Syncer:
     """Group sync for one host: the log's thread (also the channel files' tail), the checkpoints, the barrier, the
     record filter and the fall back."""
@@ -1530,6 +1536,12 @@ class Syncer:
                 hist = self.launch_ms[part] = _Hist()
             hist.add(ms)
 
+    # @beacon[
+    #   id=opc@Syncer._sync_hook,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=After each Store commit, defer only explicitly deferred work while running; every other commit calls _inline on the core thread. Then seal decision targets, finish the WAL tail and kick prepared work; Neon agy_put uses this non-deferred path even when called by state.,
+    # ]
     def _sync_hook(self, deferred):
         """After every commit of the two funnels: a deferred one is the next log round's; any other is synced here.
         Then the log's restart (item 94(a)). A record flush's commit notes when it ended, before that (clarification
@@ -1719,6 +1731,12 @@ class Syncer:
                 future.set_result(error)
         loop.call_soon_threadsafe(done)
 
+    # @beacon[
+    #   id=opc@Syncer._inline,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Synchronously cover a commit outside a deferred barrier: own and sync dirty raw and new files, required channels, then WAL; publish the durable boundary and release covered waiters. Waits for raw_lock and fsync on the calling thread, including Neon reconciliation reads that write.,
+    # ]
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files and a launch's new files and
         directories (clarification 134(2)(ii)), and the channel files a barrier outside a run needs, then the log, on
@@ -1764,9 +1782,9 @@ class Syncer:
 
     # @beacon[
     #   id=opc@syncer.Syncer.durable,
-    #   slice_labels=opc-claude-restart,opc-basic,
+    #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=The barrier: returns once the log sync covering the store's commit_seq at the call (or seq; for an input decided inside a read's batch, that batch's commit, which holds its event, decision and intent: clarification 123(1)) is done and, with a session, that session's channel files are synced through the bytes its input was decided from (clarification 105, at decision time: 121, the needs prepare kept for this intent; without one, what its readers have read now), never given up on a timer; kicks the log round. With a write (the writer's stdin bytes) the release itself makes it, on the loop's thread, under exactly that condition, and answers 'written', 'withheld' (the writer's own storage guard, checked at that write: Audit 3 F3) or the write's own error (121: one crossing of the loop fewer); with a reply (a Send's or steer's one-shot answer to its caller: clarification 125(b)) the release writes that the same way, so the caller is answered in that callback and its connection writes no second packet; met at the call, it answers None and the caller writes. A fall back answers every waiter OSError (its input withheld, its Send an error) and later calls return only once a FULL commit covered the earlier ones and every raw obligation the fall back left (pending, in flight or given back by a failed round: R2 leg 11) is synced, then the log: by the settle (one in progress is awaited, shielded; its failure is its waiters' current error) or, after a failed one, by the barrier's own inline sync, its own error while storage still fails (R2 leg 13); then a launch's new files or anything still owed (clarification 134(2)(ii)).,
+    #   comment=Wait for the deciding commit and required channel bytes to be durable before a CLI write, launch or accepted reply. The release may perform the exact write or reply on the loop thread, rechecking its storage guard. Fallback fails existing waiters and later barriers cover all remaining raw obligations before WAL; no timer substitutes for durability.,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
@@ -1954,9 +1972,9 @@ class Syncer:
 
     # @beacon[
     #   id=opc@syncer.Syncer._fall_back,
-    #   slice_labels=opc-claude-restart,opc-basic,
+    #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=R2.8 on the loop's thread, once: a sync error or a stalled cycle makes the rest of the run inline: every barrier waiter gets OSError, synchronous=FULL and wal_autocheckpoint restored and read back, the readers back to inline (Reader.retained syncs every read) and tail_tick restarted, the record filter removed and its held records written, the interpreter's switch interval restored, the wave's pool stopped (a wave already running finishes), one incident (its FULL commit covers every earlier commit), then a thread of its own syncs the files left unsynced (a failed round's, given back under raw_lock: R2 legs 11 and 13) and the log and marks the Reader's boundary inline (clarification 143; the loop never waits on a stalled round's raw_lock); the barriers after the fall back await a settle in progress, its failure their error, and after a failed one cover its work themselves (R2 leg 13). No session is lost; nothing was acknowledged early.,
+    #   comment=On sync failure or stalled work, make the rest of the run inline: fail pending barriers, restore FULL durability and channel reading, flush held Claude records and record one incident. A separate settle syncs remaining raw files before WAL and publishes the inline boundary; subsequent barriers await or complete that coverage without acknowledging early.,
     # ]
     def _fall_back(self, reason):
         if self.state in ('fallen_back', 'stopped'):
@@ -2464,6 +2482,12 @@ class Syncer:
             calls[4] += ms
         return errors
 
+    # @beacon[
+    #   id=opc@Syncer._log_round,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=On the Syncer thread capture the commit target before taking dirty raw and launch files, sync those and required channels, then WAL once; only successful coverage advances durable_seq and the Reader boundary. Failed rounds return unsynced obligations to their shared owner.,
+    # ]
     def _log_round(self, unmet=()):
         """Target first, then the host-appended files dirtied for it, a launch's new files and directories handed over
         for it (clarification 134(2)(ii): synced, never given a durable length) and the channel files waiting barriers
@@ -2547,6 +2571,12 @@ class Syncer:
             pass
         return read_at, ended
 
+    # @beacon[
+    #   id=opc@Syncer._checkpoints,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Copy WAL frames with PASSIVE checkpoints on a separate FULL-synchronous connection, while the core handles the final tail. This makes WAL space reusable; it neither deletes logical records nor VACUUMs the main database.,
+    # ]
     def _checkpoints(self):
         """PASSIVE checkpoints on a connection of its own (``synchronous=FULL``): once BULK_FRAMES frames are left to
         copy, or every 5 s while any frame is. Never RESTART or TRUNCATE (they stop the writer). The core's thread

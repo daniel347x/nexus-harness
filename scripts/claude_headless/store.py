@@ -162,9 +162,9 @@ class RowSetCounters:
 
 # @beacon[
 #   id=opc@ClaudeEventStore,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Private append-only bytes and exact Send receipts on one commit funnel; dedicated Antigravity records carry an atomic backend-only version and indexed launch selectors outside Claude Catalog and sessions. Raw fsync precedes projection and existing Claude inventory isolation remains unchanged.,
+#   comment=Own host.sqlite3 in WAL mode with inline FULL durability or installed group-sync hooks: Claude operating journals and raw-backed row structure, plus separate Neon records and versions on the same commit funnel. Catalog and agenda attach derived hooks; raw generation files remain separate from database rows.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -457,9 +457,9 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.batch,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes its record writes (the old path's inventory while one is held, each live session's last write under group sync) and the row-health counters (commit_hook True, then the agenda's journal_commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the inventory and the kept last writes and calls commit_hook False and journal_commit_hook False, and no later event reuses a rolled-back cursor.,
+    #   comment=Commit one outer transaction for events, effects, derived hooks and each dirty Claude record once; nested batches do not commit. Publish caches and counters only after commit, then call sync_hook with the explicit deferred flag. Non-deferred Neon writes therefore sync inline under group mode; a sync-hook failure is after commit, not a rollback.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -553,7 +553,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.forget_batch,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Delete one exact sid with indexed 64-rowid steps and rowid-only outer DELETEs, at most 2000 rows and a 2 ms work budget per committed batch; bounded deleted-event witnesses keep row-health debt exact until row_sets itself is forgotten, then the worker yields.,
     # ]
@@ -635,9 +635,9 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.agy_put,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Atomically commit any Antigravity record and advance its owner's backend-only change version; execution writes also retain last-write time and indexed exact launch facts. Rollback includes the version and no Claude table or Catalog hook is touched.,
+    #   comment=Write a Neon record and advance its backend-only owner version atomically, even for an unchanged body; execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
         """One transaction for the record, version and selectors; events are not the change cursor."""
@@ -716,6 +716,12 @@ class Store:
                               (kind, host_uuid, str(key))).fetchone()
         return json.loads(row[0]) if row else None
 
+    # @beacon[
+    #   id=opc@Store.agy_records,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Read and JSON-decode every matching Neon record in rowid order without paging; kind and optional owner constrain the query. Without host_uuid this walks the requested kind across executions; context_report requests one execution's retained native records before filtering its generation.,
+    # ]
     def agy_records(self, kind, host_uuid=None):
         """Complete matching records or an explicit decode error; never a cropped inventory."""
         sql, args = 'SELECT body FROM agy_records WHERE kind=?', (kind,)
@@ -724,6 +730,12 @@ class Store:
             args += (host_uuid,)
         return [json.loads(row[0]) for row in self.db.execute(sql + ' ORDER BY rowid', args)]
 
+    # @beacon[
+    #   id=opc@Store.agy_event,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Append an independent Neon event with owner, generation and clock, then use the ordinary commit funnel; an enclosing batch owns its commit. These cursors never enter Claude events, row projection or the Claude forget table list.,
+    # ]
     def agy_event(self, host_uuid, generation, kind, body=None, *, at=None):
         """Independent native cursors without feeding ACP frames to Claude's projector."""
         row = self.db.execute('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
@@ -732,6 +744,12 @@ class Store:
         self.commit()
         return row.lastrowid
 
+    # @beacon[
+    #   id=opc@Store.put,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Write one keyed Claude operating record: batch session writes coalesce, session record hooks derive Catalog cards, and other journal writes derive agenda work in the same transaction. Commit outside a batch uses the same durability hook; cache and journal publication follow the committed outcome.,
+    # ]
     def put(self, table, sid, body, key=None):
         if table == 'sessions' and self.depth:
             self.dirty[sid] = body  # written once, at the batch's commit
@@ -1070,6 +1088,12 @@ class Store:
         except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, RecursionError):
             return None  # index availability never changes a task answer into a new refusal or unknown
 
+    # @beacon[
+    #   id=opc@Store.append_bytes,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Append private generation stream bytes and return their offset; fsync the file before indexing unless the group raw hook takes ownership, and sync its directory once. Raw bodies live here, not in display-row structure.,
+    # ]
     def append_bytes(self, sid, generation, stream, data):
         path = self.path(sid, generation, stream)
         fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
@@ -1088,7 +1112,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.event,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Insert event metadata and raw byte coordinates, not frame bodies. Stream ends, task pointers, writer watermark and the optional inline row hook share the caller's batch; file mode projects separately. Commit publishes row debt, and rolled-back cursors are never reused.,
     # ]
@@ -1144,7 +1168,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.replay,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Read up to 500 event metadata records strictly after a store-identity cursor, optionally for one session. Global sequence gaps are allowed and the reply currently always reports gap false; raw bodies are fetched separately.,
     # ]
@@ -1168,7 +1192,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.raw,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Resolve one event cursor to an exact slice of its generation's raw file. Missing event coordinates refuse, missing files raise and short reads report ENODATA; no transcript or derived row substitutes for those bytes.,
     # ]

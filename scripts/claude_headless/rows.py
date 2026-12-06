@@ -53,7 +53,7 @@ def _row_json(value):
 
 # @beacon[
 #   id=opc@SqliteRows,
-#   slice_labels=opc-rows,
+#   slice_labels=opc-rows,opc-host-store,
 #   kind=ast,
 #   comment=Persist row structure, scoped positions, raw cursor/hash witnesses and the projection watermark in one batch. Append-only row_parts retain even superseded stream witnesses; decoding loads only active lists and verifies their counts. Projection failures persist an unreadable set.,
 # ]
@@ -391,7 +391,7 @@ class SqliteRows:
 #   id=opc@backfill_rows_page,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=One resumable background slice on the host connection: at most 250 events and the caller's elapsed-work budget, with at least one event of progress; a SAVEPOINT isolates failed projection and persists unreadable in the same batch, skipped thereafter; rows and watermark commit together.,
+#   comment=One resumable slice on the inline host or file Projector connection: at most 250 events and the caller's elapsed-work budget, with at least one event of progress; a savepoint isolates projection failure and persists unreadable, skipped thereafter; rows and watermark commit in the caller's outer batch.,
 # ]
 def backfill_rows_page(store, sid, backend=None, *, stop=None):
     """Commit one event-boundary slice, or roll its projection back and persist unreadable.
