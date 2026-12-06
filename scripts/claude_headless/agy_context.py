@@ -259,9 +259,9 @@ class Transcript:
 
     # @beacon[
     #   id=opc@agy_background_settlement,
-    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Lookahead parser over transcript_full.jsonl for task-matched native async starts (GENERIC/MODEL/RUNNING) alongside build_entry SYSTEM_MESSAGE task_completion extraction; both feed antigravity.Native.reconcile_background_tasks to maintain record.tasks and wake_pending deterministically.,
+    #   comment=Seal task-matched native async start bytes through contiguous transcript lookahead; task completion extraction feeds background reconciliation, with typed fields preferred and explicit native text fallbacks where fields are absent.,
     # ]
     def background_settlement(self, row, lines, position):
         """Prove immutable async start bytes, not background work settlement.
@@ -308,6 +308,12 @@ class Transcript:
             step, position = candidate['step_index'], end
         return None
 
+    # @beacon[
+    #   id=opc-neon-host@Transcript.observe,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Read the full native transcript, verify identity and committed-prefix hashes, and retain contiguous settled bytes and normalized rows; pending or lost continuity stays explicit, and unchanged successful observations still save source and execution facts.,
+    # ]
     def observe(self, payload, *, arrival=None):
         """Commit the exact settled prefix; seal async starts without settling their work."""
         source = self.source()
@@ -529,9 +535,9 @@ def clock(now):
 
 # @beacon[
 #   id=opc@agy_context_report,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Report one DONE native invocation with separate window and planning references, echoing the actual advisory target including preparation_fraction; native frontier, source failure and delivery qualifications remain visible without a launch or Send cutoff.,
+#   comment=Decode all execution native records to qualify one completed current-generation invocation for context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
 # ]
 def context_report(store, record, delivery, *, now=None):
     """The bound tool and operator share one qualified report and the actual advisory preparation target."""

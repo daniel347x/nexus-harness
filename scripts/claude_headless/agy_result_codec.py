@@ -180,9 +180,9 @@ def partition_utf8(raw: bytes, budget: int = DEFAULT_BUDGET) -> list[dict]:
 
 # @beacon[
 #   id=opc@agy_result_codec.render_chunks,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-host,
 #   kind=ast,
-#   comment=Render the section 3.5.2 tool-result-data envelope for every range of one identified native tool call; the origin and manifest must agree with the supplied text or ValueError names the mismatch and nothing is normalized or repaired; the error object is one compact UTF-8 JSON line in a pinned key order.,
+#   comment=Validate one tool result's origin and exact UTF-8 manifest, then render reversible identity-bound data frames without storage or delivery state; mismatched source bytes are neither normalized nor repaired.,
 # ]
 def render_chunks(origin: dict, chunks: list[dict]) -> list[str]:
     """Return one exact §3.5.2 frame per range, in order (``[]`` for an empty source).

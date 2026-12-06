@@ -481,9 +481,9 @@ def check_args(args) -> None:
 
 # @beacon[
 #   id=oc_pause@run,
-#   slice_labels=opc-basic,opc-history,
+#   slice_labels=opc-basic,opc-history,opc-program-core,
 #   kind=ast,
-#   comment=U03 oc.sh pause (2UPBBM §5.3, §6.3): one pause, unpause or status and the contract's reply. Usage first (--by Dan only); --status asks Program Core fresh with no lock; a pause or unpause runs under the seal's own per-program lock (oc_seal.program_lock), so it serializes with Seal and Unseal. Every answer is the seal's JSON envelope plus pause (Program Core's answer after the act); exit 0 done or no-op · 2 usage · 3 a precondition · 4 can't tell, transient, account or locked · 5 uncertain; an unexpected error is transient before a write, uncertain after, never a traceback in place of the reply.,
+#   comment=Route pause and unpause through the existing seal lock while status asks Program Core fresh without writing; return the program-level pause reading and typed reply without confusing pause with native session completion.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """One pause, unpause or status; the contract's reply and exit code. With --json exactly one JSON object reaches

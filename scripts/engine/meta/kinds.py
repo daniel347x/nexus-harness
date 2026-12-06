@@ -28,9 +28,9 @@ class KindList:
 
 # @beacon[
 #   id=engine-meta-kinds@load_kinds,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Load the shared record and Docket vocabularies and their list version; a word in both sections is an error.,
+#   comment=Load the versioned AP record vocabulary and the disjoint Docket entry vocabulary once per path; artifact kind is separate from session kind program mode and completion state.,
 # ]
 @lru_cache
 def load_kinds(path=None) -> KindList:
@@ -234,9 +234,9 @@ def evidence(node, catalog=None) -> dict:
 
 # @beacon[
 #   id=engine-meta-kinds@classify,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Classify one first-seen record in the shared fixed rule order: tag exact title gate first YAML key then position else unknown; gate facts do not require valid sibling YAML and explicit evidence survives outside live roots.,
+#   comment=Infer one absent AP's record kind in fixed tag title gate first-key and position order, else unknown; historical text evidence stays distinguishable from birth provenance and does not decide socket landing.,
 # ]
 def classify(node, ancestors=(), *, catalog=None) -> dict:
     """Return ``{kind, family, program, rule}``; ``ancestors`` are nearest first.

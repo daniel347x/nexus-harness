@@ -151,9 +151,9 @@ def _stored_kind(ap: str) -> str | None:
 
 # @beacon[
 #   id=opc-memory@kind_of_title,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-record-kinds,
 #   kind=ast,
-#   comment=Reads the shared own AP-ID's Program Core kind through one reused read-only Store handle and maps it to the Desk vocabulary; unavailable or unknown kinds and outside pages fall back to titles tags and paths with Results verdicts and FINALs ahead of scales.,
+#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
     """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""

@@ -194,9 +194,9 @@ def _invocation(row):
 
 # @beacon[
 #   id=opc@agy_delivery_evidence.verify_native_delivery,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-host,
 #   kind=ast,
-#   comment=Pure per-result proof over P1's normalized native rows after a step watermark; typed-first exact match on optional additive payload_texts with one flagged USER_REQUEST wrapper fallback over content_texts while native agy lacks a typed payload field; returns state accepted delivered reason per-range occurrences native order next invocation intervening checkpoint and the actually recovered prefix; malformed rows raise ValueError.,
+#   comment=Pure exact-range delivery proof over normalized native rows after a watermark; prefer typed payloads with a flagged USER_REQUEST wrapper fallback, distinguish acceptance from a later consuming invocation, and retain checkpoint and recovered-prefix evidence.,
 # ]
 def verify_native_delivery(origin: dict, chunks: list[dict], rows: list[dict], after_step: int) -> dict:
     """Return the ten-key proof described in the module docstring; never reads, waits or writes."""

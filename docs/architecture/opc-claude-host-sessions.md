@@ -131,6 +131,9 @@ it never replays a semantic input. Unwritten receipts are reconciled from
 their own intent evidence (`adoption.resolve_unwritten`). Pipe generations
 cannot be reattached; they stay uncertain until exit and lock absence are proved.
 `Host.recheck_orphans` runs every 60 s, not on every client read.
+`Host.reconnect` is the registered Manager-only convenience path; seat
+follow-ups use the same-UUID `resume_snapshot` owner rather than acquiring
+Manager reconnect authority.
 
 Warm restart drains admitted writer work and replaces only the host.
 `restart.RestartLifecycle` retains its operation ID and target source;
