@@ -294,7 +294,7 @@ class Keeper:
     def _detached_recovery(self) -> bool:
         """Whether the recovery look runs in its own child: a store on disk under its own name (the child opens the
         same file through OC_ENGINE_DIR) and no recovery world handed to this keeper (a child cannot be given one)."""
-        path = self.store.path
+        path = getattr(self.store, "path", None)   # a reader's stand-in store (engine status) has none: in the pass
         return (path is not None and Path(path).name == FILE_NAME
                 and "recover" not in (self.world.get("seats") or {}))
 
