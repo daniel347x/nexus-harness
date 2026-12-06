@@ -167,8 +167,9 @@ def test_w5_a_no_start_pages_clock_start_suspends_visibly_and_confirm_fires_it_o
                                                                                      child_on_lanes_board):
     """[ap:IQMLLR] F9(b)(c)'s probe: a page that starts no worker arms an ``after: {at}`` start (its scheduled item
     holds custody alone); a Manager's steer arrives before the instant. At the instant the item reaches its firing,
-    the commitment's own checks suspend it and its line is queued for the Conductor — never skipped silently; after
-    ``confirm`` the job starts once, under the same scheduled key."""
+    the commitment's own checks suspend it — never skipped silently — and (WorkOrder [ap:D8JDI1] U2F-W1) exactly one
+    Door send wakes the Conductor with the engine's ``confirm N`` line; after ``confirm`` the job starts once, under
+    the same scheduled key, with no further send."""
     sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
     NIGHT = "[ap:NIGHT1]"
     prepared(notes, NIGHT)
@@ -191,10 +192,13 @@ def test_w5_a_no_start_pages_clock_start_suspends_visibly_and_confirm_fires_it_o
     assert commitments.get(store, cid)["state"] == "suspended"
     assert watch(store, holder["id"])["scheduled"][key]["state"] == "suspended"   # visible, never skipped
     assert not of_kind(store, spawns, "run_return_start")
-    line, = [d["text"] for d in digest.queued(store, P) if commitments.get(store, cid)["label"] in d["text"]]
-    assert "suspended" in line and f"confirm {cid}" in line
-    assert line in sb.digest.prepare(COND, "The next message.", program=P)["message"]   # it reaches the Conductor
+    (to, text), = adapter.sent                                                    # the Conductor woken, once (F1)
+    assert to == COND and "is suspended because a Manager's word reached the program" in text
+    assert f"oc.sh switchboard confirm {cid}" in text and f"oc.sh switchboard cancel {cid}" in text
+    assert not [d for d in digest.queued(store, P) if f"confirm {cid}" in d["text"]]   # delivered, not left queued
     assert watch(store, holder["id"])["state"] == "closed"                        # nothing left waiting on it
+    sb.step(T0 + 320)
+    assert len(adapter.sent) == 1                                                 # a later pass sends nothing more
 
     sb.confirm(cid, by=COND, now=T0 + 400)
     sb.step(T0 + 401)
@@ -208,6 +212,7 @@ def test_w5_a_no_start_pages_clock_start_suspends_visibly_and_confirm_fires_it_o
     sb.step(T0 + 405)
     assert commitments.get(store, cid)["state"] == "fired"
     assert len(of_kind(store, spawns, "run_return_start")) == 1                   # once
+    assert len(adapter.sent) == 1                                                 # the start itself woke nobody
 
 
 # ================================================================ W6 · the lane-2 notice says what returned

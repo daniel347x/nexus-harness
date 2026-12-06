@@ -346,7 +346,9 @@ restart fires the same key once), through the same checks as any start of its
 kind: the switch, a Manager's suspension, admission, the one-commitment-per-socket
 guard and the cap. No Conductor timer, `oc_timer` or background sleep is
 involved. A Manager's or Dan's steer after arming never hides the item: at the
-instant it is suspended, and its line is queued for the Conductor.
+instant it is suspended and the Conductor is woken once with its line (`confirm
+N` or `cancel N` for a start, the page to step for a PAGE), as the engine's own
+suspension wakes it; while `off`, the line is queued for its next message.
 `oc.sh switchboard confirm` (or `resume` for a held one) then fires a suspended
 start once, under the same scheduled key; a suspended PAGE is run by stepping its
 page. An item that cannot start sends one lane-2 notice naming the failed check.
@@ -383,7 +385,7 @@ closes. OpenCode Conductors are `not applicable: native Claude sender`. Detail:
 | An action child dies | The same action is reconciled from its process witness and the existing receipts; known starts are adopted, never replayed. |
 | The keeper stops | Running workers and action children keep running; a restart reads the same watches and actions. The engine's own check tells the Manager. |
 | A PAGE starts one fan-out job, then fails | The step's receipt keeps each established id; settlement resumes the same operation once, never repeating a known start, and a job still unproved after that goes to lane 2 once. |
-| A Manager or Dan steer races a start | The engine's existing suspension and admission decide; an admitted effect is recorded, not undone. |
+| A Manager or Dan steer races a start | The engine's existing suspension and admission decide. A start (matched or scheduled) or a scheduled PAGE suspended at its firing wakes the Conductor once with its line (`confirm N` / `cancel N`, or the page to step), as the engine's own suspension does; while `off` the line is queued. An admitted effect is recorded, not undone. |
 | `off` | Armed rows stay; nothing is started or woken by the loop: a return's PAGE or wake does not run, a matched start's commitment is suspended (`confirm` fires it once, `cancel` drops it), and the return's line is queued for the Conductor's next message. Switching on replays nothing. Real steers and questions go through. |
 | The program not adopted, or in stage 1 | Not adopted: nothing is armed. Stage 1: a return watch keeps only its would-have record; nothing is routed, started or woken. |
 | A quiet note's publication is incomplete | Exit 3: the same `--note-id` adopts the record and repairs the missing step. No wake, no duplicate. |
