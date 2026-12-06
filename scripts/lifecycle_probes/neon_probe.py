@@ -33,6 +33,24 @@ replacement cannot leave descriptor measurements attached to an earlier PID.
 Write the output directory's stop file to end watch naturally. Raw observations
 are measurements, not test-suite receipts. Global health deltas include every
 client on the shared host and cannot by themselves attribute calls to this seat.
+
+Prepared first-frontier measurements, run only after the Conductor releases the
+hold, reopens Neon and clears L3's roughly fifteen-minute scenario:
+
+    python3 scripts/lifecycle_probes/neon_probe.py measure --assert L3 \
+        --output /absolute/scratch/L3 --program '[ap:PROGRAM]' --duration 900
+    python3 scripts/lifecycle_probes/neon_probe.py measure --assert L4 \
+        --output /absolute/scratch/L4 --program '[ap:PROGRAM]' --duration 300
+
+Each command preallocates and records its own execution ID, uses the existing
+host launch/send/resume/close ABI, and writes verdict.json even on failure. No
+existing session is accepted as an assertion target. L3 reads changes rather
+than state during its two inputs and background completion, then makes one final
+state comparison before close/resume/close. L4 uses the Conductor's corrected
+fixture: two sleep-90 turns on one owned seat, one sixty-second window with zero
+waiters and one with three. The idle finding is source-derived: ordinary waiters
+exit immediately on done, so idle waiters have no sustained polling cost.
+Shared host counters cannot isolate a state read's core CPU time.
 """
 from __future__ import annotations
 
@@ -48,6 +66,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -298,6 +317,393 @@ def host_deltas(previous: dict | None, current: dict, elapsed: float | None) -> 
     return {"elapsed_seconds": elapsed, "scope": "All clients on the shared host", "rows": rows}
 
 
+class AssertionRun:
+    """One owned measurement, reusing the probe's IPC, Store and process readers."""
+
+    def __init__(self, args):
+        self.args, self.output = args, args.output
+        self.eid = "agy-" + str(uuid.uuid4())
+        self.owned = [self.eid]
+        self.calls, self.checks, self.samples, self.closes = [], [], [], []
+        self.known, self.folders, self.card = {}, set(), None
+        self.deadline = time.monotonic() + args.duration
+        self.started = utc()
+        self.cursor = self.store_version()
+        # Retain the ID before the first possibly written launch, including a
+        # failed or discarded attempt. This run never launches a replacement.
+        write_json(self.output / "owned_sessions.json", {
+            "started_at": self.started, "sessions": self.owned, "inputs": [],
+            "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "commit": command(["git", "-C", str(SCRIPTS.parent), "rev-parse", "HEAD"]),
+            "tree": command(["git", "-C", str(SCRIPTS.parent), "rev-parse", "HEAD^{tree}"]),
+        })
+
+    def store_version(self):
+        with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True) as db:
+            return int(db.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0])
+
+    def call(self, method, **params):
+        entry = {"method": method, "operation": params.get("operation"), "at": utc()}
+        started = time.monotonic()
+        try:
+            return native_call(method, **params)
+        except Exception as error:
+            entry["error"] = type(error).__name__ + ": " + str(error)
+            raise
+        finally:
+            entry["seconds"] = time.monotonic() - started
+            self.calls.append(entry)
+            write_json(self.output / "calls.json", self.calls)
+
+    def check(self, name, passed, evidence):
+        self.checks.append({"name": name, "passed": bool(passed), "evidence": evidence})
+
+    def census(self, label):
+        record, counts = execution_rows(self.eid)
+        run_dir = record.get("run_dir")
+        if run_dir:
+            self.folders.add(str(Path(run_dir).parent))
+        table = process_table()
+        selected = {pid for pid, row in table.items()
+                    if any(folder in row["cmdline"] for folder in self.folders)}
+        witness = record.get("process_witness") or {}
+        pid = witness.get("pid")
+        if pid in table and str(table[pid]["start_ticks"]) == str(witness.get("start_ticks")):
+            selected.add(pid)
+        selected.update(pid for pid, ticks in self.known.items()
+                        if pid in table and table[pid]["start_ticks"] == ticks)
+        while True:
+            children = {pid for pid, row in table.items() if row["ppid"] in selected}
+            if children.issubset(selected):
+                break
+            selected.update(children)
+        self.known.update({pid: table[pid]["start_ticks"] for pid in selected})
+        health = self.call("health")
+        host_pid = health.get("host_pid") or health.get("pid")
+        detail = process_detail(table[host_pid], list(self.folders), host=True) if host_pid in table else {}
+        sample = {
+            "label": label, "at": utc(), "boot_id": Path(
+                "/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "record": record, "store_counts": counts,
+            "processes": [process_detail(table[pid], list(self.folders)) for pid in sorted(selected)],
+            "known_witnesses": dict(self.known), "host_process": detail,
+            "host_zombies": [row for row in table.values()
+                             if row["ppid"] == host_pid and row["state"] == "Z"],
+            "host_identity": {key: health.get(key) for key in (
+                "host_pid", "pid", "process_witness", "source", "runtime_code", "published_source")},
+        }
+        self.samples.append(sample)
+        write_json(self.output / "census.json", self.samples)
+        return sample
+
+    def changes(self, label):
+        while True:
+            page = self.call("antigravity", operation="changes", since=self.cursor, limit=200)
+            for card in page["rows"]:
+                if card["id"] == self.eid:
+                    self.card = card
+                    with (self.output / "changes.jsonl").open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"label": label, "at": utc(), "card": redacted(card)}) + "\n")
+            self.cursor = page["version"]
+            if not page["has_more"]:
+                return self.card
+
+    def observe(self, label, predicate):
+        # --duration bounds this measurement's observation, not native work.
+        # No state, context, list, wait or transcript reconciliation is called.
+        while time.monotonic() < self.deadline:
+            card = self.changes(label)
+            self.census(label)
+            if card and predicate(card):
+                return card
+            time.sleep(self.args.interval)
+        raise AssertionError("The requested observation span ended before " + label)
+
+    def send(self, text):
+        mid = str(uuid.uuid4())
+        manifest = json.loads((self.output / "owned_sessions.json").read_text())
+        manifest["inputs"].append({"session": self.eid, "message_uuid": mid, "text": text, "at": utc()})
+        write_json(self.output / "owned_sessions.json", manifest)
+        record, _ = execution_rows(self.eid)
+        answer = self.call("antigravity", operation="send", execution_id=self.eid,
+                           generation=record["generation"], message_uuid=mid,
+                           original=text, submitted=text, only_if_idle=True)
+        write_json(self.output / f"receipt_{mid}.json", answer)
+        return mid
+
+    def launch(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from claude_headless.antigravity import compose_quick_worker_prompt
+
+        composed = compose_quick_worker_prompt("quick-neon-xhigh")
+        # Same host owner and official pinned Neon alias as seat quick. A
+        # socketless measurement owes no Workflowy Result and creates no page.
+        answer = self.call(
+            "antigravity", operation="launch", host_uuid=self.eid[4:],
+            model="gemini-4-neon", effort="xhigh", agent="quick-neon-xhigh",
+            system_prompt=composed["text"], doctrine_source=composed["doctrine_source"],
+            role="worker", program=self.args.program, socket=None, parent=None,
+            labels={"kind": "seat", "quick": True, "result_required": "false",
+                    "lifecycle_probe": self.args.assertion})
+        write_json(self.output / "launch.json", answer)
+        self.observe("setup ready", lambda card: card.get("ready"))
+        self.send("This is an owned lifecycle measurement, not a repository job. "
+                  "Reply with one short sentence, use no tools and then finish your turn. "
+                  "No Workflowy Result is required.")
+        return self.observe("first turn settled", lambda card: card.get("phase") == "done")
+
+    def close(self, label, *, cleanup=False):
+        before = self.census(label + " before close")
+        record = before["record"]
+        answer = self.call(
+            "antigravity", operation="close", execution_id=self.eid,
+            only_if_idle=not cleanup, force=cleanup, timeout=30.0,
+            **({"authority": "This lifecycle probe owns this exact execution and is closing its failed run."}
+               if cleanup else {}))
+        after = self.census(label + " after close")
+        result = {"label": label, "reply": answer, "before": before, "after": after}
+        self.closes.append(result)
+        write_json(self.output / "closes.json", self.closes)
+        absent = not after["processes"]
+        released = bool(after["host_process"]) and "fd_error" not in after["host_process"] and (
+            after["host_process"].get("fds") == [])
+        cmdlines = [row["cmdline"] for row in before["processes"]]
+        self.check(label + " owned process roles observed",
+                   all(any(token in command for command in cmdlines)
+                       for token in ("--process-per-session", "--worker", "/context_mcp.py")),
+                   before["processes"])
+        self.check(label + " process tree absent", answer.get("closed") and absent, result)
+        self.check(label + " owned host descriptors released", released, after["host_process"])
+        old_zombies = {(row["pid"], row["start_ticks"]) for row in before["host_zombies"]}
+        new_zombies = [row for row in after["host_zombies"]
+                       if (row["pid"], row["start_ticks"]) not in old_zombies]
+        self.check(label + " no new defunct host child", not new_zombies, new_zombies)
+        self.check(label + " retained conversation identity",
+                   record.get("native_session_id") == after["record"].get("native_session_id"),
+                   {"before": record, "after": after["record"]})
+        return after
+
+    def l3(self):
+        task_ids, mid, checkpoint_error = [], None, None
+        try:
+            first = self.launch()
+            self.check("first turn settled through changes", first["phase"] == "done", first)
+            mid = self.send(
+                "Second lifecycle input: use the native run_command tool once to start sleep 30 "
+                "as a background task with WaitMsBeforeAsync set to 1000. Finish your own turn "
+                "while that task is still running. Do not poll or call manage_task. When the "
+                "native task completion wakes you, acknowledge it and finish. Do no other work.")
+            waiting = self.observe(
+                "idle agent with background work",
+                lambda card: card.get("own_turn") == "idle" and ((card.get("tasks") or {}).get("count") or 0) > 0)
+            task_ids = [item["id"] for item in (execution_rows(self.eid)[0].get("tasks") or {}).get("items", [])]
+            final = self.observe(
+                "background completion and wake settled",
+                lambda card: card.get("phase") == "done" and card.get("last_input_uuid") == mid)
+            self.check("background work kept the idle turn waiting", waiting["phase"] == "waiting", waiting)
+            self.check("background completion settled through changes", final["phase"] == "done", final)
+        except AssertionError as failure:
+            checkpoint_error = str(failure)
+            self.check("all changes-only checkpoints arrived", False, checkpoint_error)
+        finally:
+            # Even a stale feed must reach the decisive comparison: the purpose
+            # is to list what only this final state read supplies, not to abandon
+            # that evidence when a changes-only checkpoint fails to arrive.
+            self.l3_final_state(mid, task_ids)
+        record, _ = execution_rows(self.eid)
+        native_id, generation = record["native_session_id"], record["generation"]
+        self.close("first generation", cleanup=checkpoint_error is not None)
+        reply = self.call("antigravity", operation="resume", execution_id=self.eid)
+        write_json(self.output / "resume.json", reply)
+        resumed = self.observe("new generation ready", lambda card: card.get("ready")
+                               and card.get("generation", 0) > generation)
+        current, _ = execution_rows(self.eid)
+        self.check("resume keeps conversation and creates a new generation",
+                   current.get("native_session_id") == native_id and resumed["generation"] == generation + 1,
+                   {"before_generation": generation, "after": current})
+        # Resume alone is not positive settled-turn proof in the new generation.
+        # Release this owned attachment through the operator close, without a
+        # third prompt or an invented idle claim.
+        self.close("resumed generation", cleanup=True)
+
+    def l3_final_state(self, mid, task_ids):
+        final = self.changes("last stored card before final state")
+        before_state = self.census("before the single final state")
+        state = self.call("antigravity", operation="state", execution_id=self.eid)
+        after_state = self.census("after the single final state")
+        state = state or {}
+        fields = ("own_turn", "tasks", "wake_pending", "fully_idle", "active_response",
+                  "pending_inputs", "protocol_unknown_reason", "terminal_error")
+        read_supplied = {key: {"before": before_state["record"].get(key), "after": after_state["record"].get(key)}
+                         for key in fields
+                         if before_state["record"].get(key) != after_state["record"].get(key)}
+        comparison = {"stored": final, "state_phase": state.get("phase"),
+                      "facts_supplied_only_by_final_read": read_supplied,
+                      "task_ids": task_ids, "second_input": mid,
+                      "delivery_before": (final or {}).get("delivery"),
+                      "delivery_after": {key: (state.get("delivery") or {}).get(key) for key in (
+                          "complete", "required_incomplete", "observation_pending", "hook_coverage_known")},
+                      "observer_needed_if_changed": "Design section 2.4, commitment 1"}
+        write_json(self.output / "L3_comparison.json", comparison)
+        self.check("one final state matches stored phase",
+                   bool(final) and final["phase"] == state.get("phase") and not read_supplied, comparison)
+        self.check("exactly one explicit state observation",
+                   sum(call["operation"] == "state" for call in self.calls) == 1, self.calls)
+
+    def l4_window(self, label, waiters):
+        mid = self.send(
+            "This is a waiter-cost measurement. Use the native shell tool to run sleep 90 "
+            "in the foreground and wait for it to finish before ending your turn. "
+            "If the runtime makes it a background task, await that task's completion. "
+            "Do no other work and use no Workflowy tools.")
+        self.observe(label + " turn active",
+                     lambda card: card.get("last_input_uuid") == mid and card.get("phase") in ("running", "waiting"))
+        before = self.call("health")
+        started = time.monotonic()
+        processes, streams, status, lifecycle = [], [], [], []
+        try:
+            for index in range(waiters):
+                stream = (self.output / f"{label}_waiter_{index}.log").open("w")
+                streams.append(stream)
+                processes.append(subprocess.Popen(
+                    ["bash", str(self.args.launcher), "seat", "wait", self.eid, "--max", "60"],
+                    stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT))
+                status.append({"pid": processes[-1].pid, "started_at": utc(),
+                               "start_offset_s": time.monotonic() - started,
+                               "exit_code": None, "lifetime_s": None})
+            while time.monotonic() - started < 60:
+                elapsed = time.monotonic() - started
+                record, _ = execution_rows(self.eid)
+                lifecycle.append({"seconds": elapsed, "own_turn": record.get("own_turn"),
+                                  "tasks": record.get("tasks"), "fully_idle": record.get("fully_idle"),
+                                  "wake_pending": record.get("wake_pending"), "owner": record.get("owner")})
+                for process, row in zip(processes, status):
+                    if row["lifetime_s"] is None and process.poll() is not None:
+                        row.update(exit_code=process.returncode, ended_at=utc(),
+                                   lifetime_s=elapsed - row["start_offset_s"])
+                time.sleep(min(1, max(0, 60 - elapsed)))
+            after = self.call("health")
+            elapsed = time.monotonic() - started
+            for process, row in zip(processes, status):
+                row["active_at_window_end"] = process.poll() is None
+        finally:
+            # These are observer CLI children only, never native session PIDs.
+            for process, row in zip(processes, status):
+                if process.poll() is None:
+                    process.terminate()
+                process.wait()
+                row["exit_code"] = process.returncode
+                row["observer_cleanup_exit_code"] = process.returncode
+                if row["lifetime_s"] is None:
+                    row.update(ended_at=utc(), lifetime_s=time.monotonic() - started - row["start_offset_s"])
+            for stream in streams:
+                stream.close()
+        delta = host_deltas(before.get("verbs"), after.get("verbs") or {}, elapsed)
+        antigravity = next((row for row in delta.get("rows", []) if row["verb"] == "antigravity"), {})
+        old_steps, steps = before.get("slow_steps") or {}, after.get("slow_steps") or {}
+        slow = {key: steps.get(key, 0) - old_steps.get(key, 0)
+                for key in ("steps", "busy_s", "stalls", "stall_s")}
+        old_by = {row["step"]: row for row in old_steps.get("by_step", [])}
+        slow["by_step"] = [
+            {"step": row["step"], "count": row["count"] - old_by.get(row["step"], {}).get("count", 0),
+             "total_ms": row["total_ms"] - old_by.get(row["step"], {}).get("total_ms", 0)}
+            for row in steps.get("by_step", [])]
+        result = {"label": label, "seconds": elapsed, "waiter_count": waiters, "waiters": status,
+                  "before": before, "after": after, "verb_delta": delta,
+                  "antigravity": antigravity, "slow_step_delta": slow, "lifecycle": lifecycle,
+                  "waiter_lifetime_basis": "Observed process exit with one-second sampling; "
+                                           "a still-running observer is terminated after the measured window.",
+                  "aggregate_rpc_ms_per_antigravity_call": (
+                      antigravity["total_ms"] / antigravity["count"] if antigravity.get("count") else None)}
+        write_json(self.output / f"{label}.json", result)
+        self.check(label + " remained native work throughout the window",
+                   bool(lifecycle) and all(row["owner"] == "owned" and (
+                       row["own_turn"] == "running" or (row.get("tasks") or {}).get("items")
+                       or row["fully_idle"] is False or row["wake_pending"] is True) for row in lifecycle),
+                   lifecycle)
+        self.observe(label + " turn settled", lambda card: card.get("phase") == "done"
+                     and card.get("last_input_uuid") == mid)
+        return result
+
+    def l4(self):
+        self.launch()
+        baseline = self.l4_window("zero_waiters", 0)
+        loaded = self.l4_window("three_waiters", 3)
+        comparable = (baseline["before"].get("verbs", {}).get("since") is not None
+                      and baseline["before"].get("verbs", {}).get("since")
+                      == baseline["after"].get("verbs", {}).get("since")
+                      == loaded["before"].get("verbs", {}).get("since")
+                      == loaded["after"].get("verbs", {}).get("since"))
+        self.check("one host counter epoch", comparable, {
+            "zero": baseline["verb_delta"], "three": loaded["verb_delta"]})
+        rate0 = baseline["antigravity"].get("calls_per_second")
+        rate3 = loaded["antigravity"].get("calls_per_second")
+        rise = (rate3 - rate0) / 3 if rate0 is not None and rate3 is not None else None
+        self.check("approximately 0.2 extra calls per second per waiter",
+                   comparable and rise is not None and round(rise, 1) == 0.2,
+                   {"observed_per_waiter": rise, "expected_per_waiter": 0.2,
+                    "rounding": "One decimal place interprets about 0.2; all clients remain confounded.",
+                    "waiters": loaded["waiters"]})
+        self.check("three ordinary waiters remained active for the window",
+                   len(loaded["waiters"]) == 3 and all(row["lifetime_s"] >= 59 for row in loaded["waiters"]),
+                   loaded["waiters"])
+        write_json(self.output / "L4_cost.json", {
+            "zero_waiters": baseline, "three_waiters": loaded, "per_waiter_rate_rise": rise,
+            "idle_state_core_time_ms": None,
+            "qualification": "The host combines every Neon operation and every client. "
+                             "RPC duration is not core CPU time; slow steps are host-wide, "
+                             "and per-idle-state core time is not identifiable from these counters. "
+                             "Ordinary wait exits immediately on an idle done seat today. "
+                             "Per Conductor clarification [ap:J9CA7G], the live rate uses two "
+                             "matched sleep-90 turns, with zero then three waiters for 60 seconds each.",
+        })
+        self.close("waiter experiment")
+
+
+# @beacon[
+#   id=opc@neon_lifecycle_assertions,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Run one explicitly requested L3 stored-changes or L4 active-turn waiter measurement through existing native owner APIs; retain preallocated session identity and JSON checks and close every owned generation even on failure without touching another session.,
+# ]
+def run_assertions(args):
+    run, error, baseline = None, None, None
+    try:
+        run = AssertionRun(args)
+        baseline = run.census("baseline before launch")
+        getattr(run, args.assertion.lower())()
+    except (Exception, KeyboardInterrupt) as failure:
+        error = type(failure).__name__ + ": " + str(failure)
+    finally:
+        try:
+            record, _ = execution_rows(run.eid) if run else ({}, {})
+            # Also clean a registered failed launch or an exception in a live
+            # measurement. Retained IDs and close failures remain in the verdict.
+            last_generation = ((run.closes[-1].get("reply") or {}).get("generation") if run and run.closes else None)
+            if record and (record.get("generation") != last_generation or record.get("owner") != "gone"
+                           or run.census("final cleanup check")["processes"]):
+                run.close("failed or interrupted measurement cleanup", cleanup=True)
+        except Exception as failure:
+            error = (error + "; " if error else "") + "Cleanup: " + type(failure).__name__ + ": " + str(failure)
+        passed = error is None and run is not None and bool(run.checks) and all(check["passed"] for check in run.checks)
+        verdict = {
+            "schema": "neon-lifecycle-verdict/1", "measurement": args.assertion,
+            "contract": "[ap:E7O4O0] rev 1, section 8.2", "started_at": run.started if run else None,
+            "ended_at": utc(), "passed": passed, "error": error,
+            "sessions_started_or_registration_uncertain": run.owned if run else [], "calls": run.calls if run else [],
+            "checks": run.checks if run else [], "closes": run.closes if run else [], "baseline": baseline,
+            "qualifications": [
+                "This probe makes no state, context or list polls in L3's measured turns. "
+                "Launch, resume and close can call state internally outside that interval.",
+                "Other clients are not operation-labelled; their reads of this execution cannot be excluded.",
+                "L3 may need an owner-side observer if facts appear only after the final state read.",
+                "A direct child census and named descriptors distinguish process release from retained history.",
+            ],
+        }
+        write_json(args.output / "verdict.json", verdict)
+    return 0 if passed else 1
+
+
 class Observer:
     def __init__(self, args):
         self.args = args
@@ -446,11 +852,13 @@ class Observer:
 #   id=opc@neon_lifecycle_probe,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Measure operator-started Neon seats through read-only process and store samples plus existing CLI state info and health; refresh host incarnation evidence and retain execution-wide descriptor coverage across generations while bounded close invokes the existing owner once and never signals leftovers.,
+#   comment=Measure operator-started Neon seats or explicitly requested L3 and L4 assertions; retain host incarnation and descendant witnesses while existing bounded owner close releases only probe-owned sessions and JSON verdicts keep failures and measurement limits visible.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("operation", choices=("watch", "mark", "close"))
+    parser.add_argument("operation", choices=("watch", "mark", "close", "measure"))
+    parser.add_argument("--assert", dest="assertion", choices=("L3", "L4"))
+    parser.add_argument("--program")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--session", action="append", default=[])
     parser.add_argument("--launch-log", type=Path)
@@ -461,6 +869,12 @@ def main(argv=None) -> int:
     parser.add_argument("--label", default="Probe observation")
     args = parser.parse_args(argv)
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.operation == "measure":
+        if not args.assertion or args.duration <= 0:
+            parser.error("measure requires --assert L3 or L4 and a positive --duration observation span")
+        if args.session or args.launch_log:
+            parser.error("measure starts its own execution; --session and --launch-log belong to watch or close")
+        return run_assertions(args)
     if args.operation == "mark":
         write_json(args.output / "phase.json", {"label": args.label, "at": utc(), "epoch": time.time()})
         return 0
