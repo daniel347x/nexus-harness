@@ -244,15 +244,34 @@ class Probe:
         self.parents = {}
         self.shell_ids = set()
         self.external_paths = set()
+        self.current_epoch = None
         self.started = time.monotonic()
         self.sequence = 0
 
     def record(self, kind, value):
         row = {"at": utc(), "elapsed_s": round(time.monotonic() - self.started, 3),
-               "kind": kind, **value}
+               "kind": kind, "host_epoch": self.current_epoch, **value}
         with (self.out / "timeline.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row
+
+    def host_epoch(self):
+        """Read typed host identity and the metrics epoch; never infer either from prose."""
+        from oc_backend import HostConnection, host_socket
+        try:
+            health = HostConnection(host_socket()).call("health", wait=False)
+            self.current_epoch = {
+                "observed_at": utc(), "host_pid": health["host_pid"],
+                "metrics_since": health["verbs"]["since"],
+                "process_witness": health.get("process_witness"),
+                "source": health.get("source"), "verbs": health["verbs"],
+            }
+        except Exception as error:
+            self.current_epoch = {"observed_at": utc(), "error": type(error).__name__}
+        return self.current_epoch
+
+    def phase_epoch(self, phase):
+        return self.record("phase epoch", {"phase": phase, "epoch": self.host_epoch()})
 
     def command(self, *args, timeout=90):
         start = time.monotonic()
@@ -295,6 +314,7 @@ class Probe:
 
     def observe(self, label, info=False):
         self.sequence += 1
+        epoch_before = self.host_epoch()
         native = self.native() if self.sid else None
         proxy = self.proxy()
         processes = process_sample(self.service_pid, proxy.get("pid"), self.sid, self.tracked, self.parents)
@@ -307,13 +327,19 @@ class Probe:
                 Path.home() / ".local/state/opencode-companion/first-inputs" / f"{self.sid}.json")
         for shell_id in self.shell_ids:
             self.external_paths.update((self.args.data_root / "shell").glob(f"*/{shell_id}.*"))
+        epoch_after = self.host_epoch()
+        identity = lambda epoch: (epoch.get("host_pid"), epoch.get("metrics_since"))
         return self.record("sample", {
             "label": label, "native_before": native, "belief": state, "info": detail,
             "native_after": after, "processes": processes, "storage": storage, "proxy": proxy,
             "external_artifacts": [file_size(path) for path in sorted(self.external_paths)],
+            "host_epoch_before": epoch_before, "host_epoch_after": epoch_after,
+            "same_host_epoch": (identity(epoch_before) == identity(epoch_after)
+                                if "error" not in epoch_before and "error" not in epoch_after else None),
         })
 
     def wait_turn(self, label):
+        self.phase_epoch(label)
         wait_path = self.out / f"{label}.wait.txt"
         with wait_path.open("w", encoding="utf-8") as log:
             waiter = subprocess.Popen(
@@ -334,6 +360,7 @@ class Probe:
                 raise RuntimeError(f"The {label} wait returned {waiter.returncode}; retain the owned session for inspection")
 
     def launch(self):
+        self.phase_epoch("launch")
         result = self.command(
             "seat", "quick", "--agent", "quick-sol61-low", "--program", self.args.program,
             "--socket", self.args.first_socket, "--no-wait", "--json", timeout=180)
@@ -357,22 +384,29 @@ class Probe:
 #   id=opc-lifecycle-probes@run_opencode_probe,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Launch one owned ordinary GPT seat through oc.sh observe two turns and idle then use the existing OpenCode DELETE path and measure surviving rows target processes shared tool parents RAM fds and proxy state.,
+#   comment=Launch one owned ordinary GPT seat through oc.sh tag phases and samples with typed host PID and metrics epochs observe two turns and idle then DELETE through the existing API and measure surviving rows processes shared tool parents RAM fds and proxy state.,
 # ]
 def run_probe(probe):
     """Two real turns, an idle interval, explicit teardown, and timed aftercare."""
     args = probe.args
+    if args.not_before is not None:
+        time.sleep(max(0, args.not_before - time.time()))
+    probe.phase_epoch("before launch census")
     info = probe.get("/api/info", timeout=15)
     probe.service_pid = info["pid"]
     probe.record("service", info)
     probe.command("claude", "health", timeout=60)
-    save(probe.out / "census.before.json", census(args.data_root, args.history))
+    before = census(args.data_root, args.history)
+    before["host_epoch"] = probe.current_epoch
+    before["host_epoch_after"] = probe.host_epoch()
+    save(probe.out / "census.before.json", before)
     probe.observe("before launch")
     probe.launch()
     probe.observe("after launch", info=True)
     probe.wait_turn("first turn")
     time.sleep(args.idle_seconds)
     probe.observe("idle before resume", info=True)
+    probe.phase_epoch("resume")
     resume = probe.command("seat", "resume", probe.sid, "--socket", args.second_socket,
                            "--no-wait", "--json", timeout=180)
     save(probe.out / "resume.json", resume)
@@ -381,6 +415,7 @@ def run_probe(probe):
     probe.observe("after resume", info=True)
     probe.wait_turn("second turn")
     probe.observe("before explicit delete", info=True)
+    probe.phase_epoch("delete")
     # The allocated ID above is the only deletion target. No fleet prune is run.
     code, answer = probe.delete(probe.sid)
     closed = time.monotonic()
@@ -390,7 +425,11 @@ def run_probe(probe):
         time.sleep(max(0, closed + offset - time.monotonic()))
         probe.observe(f"after delete {offset} seconds", info=True)
     probe.command("claude", "health", timeout=60)
-    save(probe.out / "census.after.json", census(args.data_root, args.history))
+    probe.phase_epoch("aftercare census")
+    after = census(args.data_root, args.history)
+    after["host_epoch"] = probe.current_epoch
+    after["host_epoch_after"] = probe.host_epoch()
+    save(probe.out / "census.after.json", after)
     probe.record("finished", {"session": probe.sid, "delete_http": code})
     return 0 if code in (200, 204) else 1
 
@@ -410,6 +449,8 @@ def main():
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
     parser.add_argument("--turn-timeout", type=int, default=300)
+    parser.add_argument("--not-before", type=float,
+                        help="Earliest Unix seconds for this measurement window; no service behavior changes")
     parser.add_argument("--post-close", type=float, nargs="+", default=[0, 30, 120, 600])
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
