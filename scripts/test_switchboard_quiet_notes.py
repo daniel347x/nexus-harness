@@ -638,6 +638,7 @@ def test_question_wake_carries_digest_in_the_same_input(board, claude, tmp_path,
             return fail.pop(argv[0])
         return in_process_verb(argv)
     monkeypatch.setattr(oc_switchboard, "VERB", verb, raising=False)
+    monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: {"return_loop": "adopted"})
     question = "Which audit dock is ready for the adjudicator?"
     claude.question.write_text(question, encoding="utf-8")
 
@@ -662,7 +663,7 @@ def test_question_wake_carries_digest_in_the_same_input(board, claude, tmp_path,
     assert att["digest_ids"] == ids and att["acknowledged"] is True and att["message_key"] == "m1"
     prepared, = b.store.read("SELECT * FROM sb_actions WHERE kind='prepare_message' AND rule=?",
                              (f"message:{att['id']}",))
-    assert json.loads(prepared["receipt"])["digest_ids"] == ids and verbs == ["return-message",
+    assert json.loads(prepared["receipt"])["digest_ids"] == ids and verbs == ["return-status", "return-message",
                                                                              "return-message-receipt"]
     assert b.adapter.sent == []                               # the engine itself sent nothing
     assert "⚠️" not in out
@@ -703,3 +704,72 @@ def test_question_wake_carries_digest_in_the_same_input(board, claude, tmp_path,
     assert b.store.read("SELECT taken_key FROM sb_digest WHERE id=?", (late,))[0]["taken_key"] == "m1"
     assert oc_ask.ledger_entry(COND, "m1")["attachment"]["acknowledged"] is True
     assert b.adapter.sent == []
+
+
+@pytest.mark.parametrize("case, stage2, switch_off, status_reply, policy, expect_policy_read", [
+    ("stage1-not-opted-in", False, False, None, {"return_loop": "adopted"}, False),
+    ("stage2-no-policy-field", True, False, None, {}, True),
+    ("stage2-unknown-policy-value", True, False, None, {"return_loop": "maybe"}, True),
+    ("stage2-unreadable-policy", True, False, None, RuntimeError, True),
+    ("switch-off", True, True, None, {"return_loop": "adopted"}, False),
+    ("switch-unreported", True, False, (0, '{"watches": []}'), {"return_loop": "adopted"}, False),
+    ("switch-failed", True, False, (1, "switchboard unavailable"), {"return_loop": "adopted"}, False),
+])
+def test_unadopted_program_question_carries_no_digest(
+        claude, capsys, monkeypatch, case, stage2, switch_off, status_reply, policy, expect_policy_read):
+    """A question to an unadopted program's Conductor — stage 1, stage-2-only (no ``return_loop: adopted`` policy
+    field, e.g. a live ``--then-start`` program), unknown/unreadable policy, switch off or unreadable/missing
+    ``switch`` — carries no digest, takes nothing, writes no ledger ``attachment`` field and prints no ``⚠️`` line.
+    The switch is read first through ``oc.sh switchboard return-status``; the policy is read only when the switch is
+    live."""
+    import oc_ask
+    sb, store, meta, seats = base.board(note=lambda h: "", admission=lambda c: (True, "1 of 3"),
+                                        sessions_on=lambda s: [], runner=lambda argv, env: (0, "ses_worker"))
+    adapter = seats.door._adapters["claude"]
+    if stage2:
+        sb.on(by="test", why="stage 2 for --then-start", program=P)
+    if switch_off:
+        sb.off(by="test", why="paused", program=P)
+    monkeypatch.setattr(return_lanes, "BOARD", lambda s: sb)
+    monkeypatch.setattr(Switchboard, "open", classmethod(lambda cls, *a, **k: sb))
+
+    async def no_freeze(handle, *, by=None):
+        return None
+    monkeypatch.setattr(oc_steer, "freeze_record", no_freeze)
+
+    verbs, policy_reads = [], []
+
+    def verb(argv):
+        verbs.append(argv[0])
+        if argv[0] == "return-status" and status_reply is not None:
+            return status_reply
+        return in_process_verb(argv)
+
+    def read_policy(program):
+        policy_reads.append(program)
+        if policy is RuntimeError:
+            raise RuntimeError("Workflowy offline")
+        return policy
+
+    monkeypatch.setattr(oc_switchboard, "VERB", verb, raising=False)
+    monkeypatch.setattr(return_lanes, "POLICY_READER", read_policy)
+
+    question = "Which audit dock is ready for the adjudicator?"
+    claude.question.write_text(question, encoding="utf-8")
+    claude.record = {**ASK_IDLE, "execution_id": COND, "role": "conductor", "program": P, "socket": None}
+    claude.receipts["m1"] = ask_done("Reading B: the second dock.")
+    queued = [digest.add(store, P, f"waiting line {i} ({case})", now=T0 + i) for i in range(2)]
+
+    code = oc_ask.main([COND, "--file", str(claude.question), "--no-record"])
+    out = capsys.readouterr().out
+    assert code == 0 and "Reading B: the second dock." in out and "⚠️" not in out, (case, out)
+    (kind, text), = claude.sent
+    assert digest.HEADER not in text and text == oc_ask.compose(question, None), (case, text)
+    assert [r["id"] for r in digest.queued(store, P)] == queued, case
+    entry = oc_ask.ledger_entry(COND, "m1")
+    assert entry is not None and "attachment" not in entry, (case, entry)
+    assert [p.name for p in oc_ask.ask_dir().iterdir()] == ["m1.json"], case
+    assert verbs == ["return-status"], (case, verbs)
+    assert policy_reads == ([P] if expect_policy_read else []), (case, policy_reads)
+    assert store.read("SELECT * FROM sb_actions WHERE kind='prepare_message'") == [], case
+    assert adapter.sent == [], case

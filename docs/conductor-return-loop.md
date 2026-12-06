@@ -40,9 +40,9 @@ but the program's own DECISION.
 
 An unadopted program is unchanged: `then` and `on_return` are stored as given and
 not executed, and `oc.sh step` keeps the caller-owned background wait
-([conductor-bookkeeping.md](conductor-bookkeeping.md)). Two parts work for every
-program, adopted or not: the quiet note and the question that carries the queued
-lines (*The queue*, below).
+([conductor-bookkeeping.md](conductor-bookkeeping.md)). The quiet note works for
+every program, adopted or not (*The queue*, below); the question digest applies
+to an adopted program's Conductor.
 
 ## Commands
 

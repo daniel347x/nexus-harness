@@ -28,10 +28,13 @@
   context  before the send, the target's measured context against its profile (context_guard, [ap:1WSNYO]): at its
            handoff line one ⚠️ line, then it sends; at its land-by line refused (exit 4) unless --force-context.
   send     ONCE, never resent, never an interrupt.
-  digest   a question to a program's current Conductor carries its program's queued Switchboard lines inside that one
-           input (QuestionDigest, contract [ap:YTGG90] §6.7: `oc.sh switchboard return-message` just before the send,
-           `return-message-receipt` after it under the question's own receipt; a --wait-on repeats a lost one). Not
-           available: the question goes unchanged and its lines stay queued (the gap in the ledger only).
+  digest   a question to an adopted program's current Conductor (conductor_return_rules.return_loop_adopted: switch
+           stage 2 live first, then policy `return_loop: adopted`) carries its program's queued Switchboard lines inside
+           that one input (QuestionDigest, contract [ap:YTGG90] §6.7: `oc.sh switchboard return-message` just before the
+           send, `return-message-receipt` after it under the question's own receipt; a --wait-on repeats a lost one).
+           Unadopted, missing or unreadable: the question goes unchanged with no ledger `attachment` field and no ⚠️
+           line. Adopted but digest unavailable: the question goes unchanged and its lines stay queued (the gap in the
+           ledger only).
   answer   the window rule: from the question's own message (Claude: the receipt's message_uuid; OpenCode: its msg_
            in the history, never the send time) to the end of the turn it opened (Claude: the receipt's result;
            OpenCode: the next idle marker) or the next genuine prompt or steer, whichever comes first; a tool result or
@@ -197,28 +200,36 @@ def question_of(message: str) -> str:
 #   id=oc_ask@QuestionDigest,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The question boundary's digest (contract YTGG90 §6.7): a question to a program's current Conductor carries the program's queued Switchboard lines inside its one native input. prepare() runs once, immediately before the actual send (after the gate and the context guard): its stable attachment id is persisted in the ask ledger first, then oc.sh switchboard return-message (through oc_switchboard.run_verb) returns the engine's own prepared message; take() sends return-message-receipt with the actual native message key after the send, and a --wait-on repeats an unacknowledged one. Unavailable: the question goes unchanged and the gap stays in the ledger only; a worker's question gets no digest. No formatter, taken writer or second prompt here.,
+#   comment=The question boundary's digest (contract YTGG90 §6.7), gated on adoption by the one rule conductor_return_rules.return_loop_adopted (digest_adopted): a question to an adopted program's current Conductor carries the program's queued Switchboard lines inside its one native input. prepare() runs once, immediately before the actual send (after the gate and the context guard): it checks adoption switch-first (oc.sh switchboard return-status --program P --json via oc_switchboard.run_verb, reading policy through return_lanes._policy_map only when return_loop_live(switch)), and for an unadopted, missing or unreadable program leaves the message unchanged with no ledger attachment field and no ⚠️ line; for an adopted program its stable attachment id is persisted in the ask ledger first, then return-message returns the engine's own prepared message; take_digest sends return-message-receipt with the actual native message key after the send, and a --wait-on repeats an unacknowledged one. Adopted but unavailable: the question goes unchanged and the gap stays in the ledger only; a worker's question gets no digest and no verb. No formatter, taken writer or second prompt here.,
 # ]
 class QuestionDigest:
-    """One question attempt's digest attachment (contract [ap:YTGG90] §6.7). ``prepare(message, conductor=,
-    program=)`` → the message to send: the engine's prepared message when the target is a program's Conductor and
-    lines are queued, else ``message`` unchanged (no verb at all for a worker). A repeat (a busy look, then the send)
-    reuses the first answer. ``record()`` is what the ask ledger keeps; ``take(state, key)`` marks exactly the attached
-    snapshot through ``return-message-receipt`` once the native outcome is known."""
+    """One question attempt's digest attachment (contract [ap:YTGG90] §6.7), gated on adoption by
+    ``conductor_return_rules.return_loop_adopted`` (``digest_adopted``). ``prepare(message, conductor=, program=)`` →
+    the message to send: the engine's prepared message when the target is an adopted program's Conductor and lines are
+    queued, else ``message`` unchanged (no verb at all for a worker; no ledger ``attachment`` field or ``⚠️`` line for
+    an unadopted program). A repeat (a busy look, then the send) reuses the first answer. ``record()`` is what the ask
+    ledger keeps (None when no attachment was tried); ``take_digest`` marks exactly the attached snapshot through
+    ``return-message-receipt`` once the native outcome is known."""
 
     def __init__(self, sid: str, program: str | None = None):
         self.sid, self.hint = sid, program
         self.id = "ask-" + uuid.uuid4().hex
         self.program: str | None = None
+        self.adopted: bool | None = None
         self.receipt: dict | None = None
         self.gap: str | None = None
 
     def prepare(self, message: str, *, conductor: bool, program: str | None) -> str:
         if self.receipt is not None:
             return self.receipt["message"] if self.receipt.get("digest_ids") else message
-        self.program = program or self.hint
-        if self.gap is not None or not self.program or not (conductor or self.hint):
+        target_program = program or self.hint
+        if self.gap is not None or self.adopted is False or not target_program or not (conductor or self.hint):
             return message
+        if self.adopted is None:
+            self.adopted = digest_adopted(target_program)
+            if not self.adopted:
+                return message
+        self.program = target_program
         ledger_save({"sid": self.sid, "mid": self.id, "attachment": self.record()})   # persisted before the send
         code, got = digest_verb("return-message", {"schema_version": 1, "attachment_id": self.id,
                                                    "program": self.program, "session": self.sid, "text": message})
@@ -231,13 +242,36 @@ class QuestionDigest:
 
     def record(self) -> dict | None:
         """The ledger's view: the attachment id, its program, the attached ids and state, or the gap (None when no
-        attachment was tried: a worker, or no program)."""
+        attachment was tried: a worker, no program, or an unadopted program)."""
         if self.program is None:
             return None
         got = self.receipt or {}
         return {"id": self.id, "program": self.program, "digest_ids": list(got.get("digest_ids") or []),
                 "state": got.get("state") or ("unattached" if self.gap else "preparing"), "gap": self.gap,
                 "acknowledged": None}
+
+
+def digest_adopted(program: str) -> bool:
+    """Whether ``program`` has adopted the return loop (contract [ap:YTGG90] §6.3, ruled [ap:53GJN0]), by the one
+    rule ``conductor_return_rules.return_loop_adopted(policy, switch)``: read the switch first through
+    ``oc_switchboard.run_verb`` (``return-status --program P --json``), and read the program's policy (U1's own
+    lookup, ``return_lanes._policy_map``) only when ``return_loop_live(switch)`` holds. Anything missing, unreadable
+    or unknown reads as not adopted, with no refusal or warning."""
+    try:
+        import conductor_return_rules
+        import oc_switchboard
+        code, out = oc_switchboard.run_verb(["return-status", "--program", str(program), "--json"])
+        if code != 0:
+            return False
+        parsed = json.loads(out)
+        switch = parsed.get("switch") if isinstance(parsed, dict) else None
+        if not conductor_return_rules.return_loop_live(switch):
+            return False
+        from engine.switchboard import return_lanes
+        policy, _ = return_lanes._policy_map(str(program))
+        return conductor_return_rules.return_loop_adopted(policy, switch)
+    except Exception:  # noqa: BLE001 - anything missing, unreadable or unknown reads as not adopted
+        return False
 
 
 def digest_verb(name: str, request: dict) -> tuple[int | None, dict | str]:
