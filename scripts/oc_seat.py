@@ -2112,14 +2112,15 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   id=oc-seat@helper_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
+#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. A program line that cannot be read in time binds as last read live (closed_families last_known; the ladders page likewise), so a slow read never starts a helper on a family the line closes, and it never skips the by-room choice (no earlier reading: closes nothing, named in the one line). One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
 # ]
 def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
                 program: str | None = None) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a helper, with or without a program. Ordinary DeepSeek subscription names choose
     by room at start; --model is a deliberate pool choice, subject to the existing program closures. New helper bases
-    use the same choice with cast names, then keep their fixed model for forks. Unreadable posture warns and keeps
-    the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
+    use the same choice with cast names, then keep their fixed model for forks. A program line that cannot be read
+    binds as last read live and still takes the by-room choice, the warning in its one line. Unreadable posture warns
+    and keeps the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
     if posture.disabled():
         return agent, model, variant
@@ -2127,7 +2128,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     family = posture.family_of(model or posture.model_of_agent(agent), families)
     if not family:
         return agent, model, variant
-    closure = posture.closed_families(program) if program else posture.Closure()
+    closure = posture.closed_families(program, last_known=True) if program else posture.Closure()
     from oc_view_research import company_facing
     company = company_facing(program)
     deepseek = family in posture.DEEPSEEK_POOLS
@@ -2140,15 +2141,13 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
             print(f"🎛️ this helper starts on {agent} ({family}): explicit --model keeps this pool; "
                   "program closed families still bind.", flush=True)
         return agent, model, variant
-    warning = closure.warning
-    if warning and not closed and not company:
-        print(f"⚠️🎛️ {warning}: {agent} starts as asked.", flush=True)
-        return agent, model, variant
+    warning = closure.warning   # an unreadable line no longer skips the by-room choice: it rides the one line
     bands, at = None, None
     if deepseek and not company:
         bands, at, error = posture.read_bands()
         if not bands:
-            warning = f"posture unreadable ({error or 'no family bands'})"
+            unread = f"posture unreadable ({error or 'no family bands'})"
+            warning = f"{warning}; {unread}" if warning else unread
             if not closed:
                 print(f"⚠️🎛️ {warning}: {agent} starts as asked.", flush=True)
                 return agent, model, variant

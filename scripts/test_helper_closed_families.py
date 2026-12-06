@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 import oc_common
 import oc_posture
@@ -95,6 +96,53 @@ STATE = ('```yaml\nconductor_state:\n  version: 3\n  allocator: {state: running,
          'set_aside: ["20:00 · Manager · closed: claude"]}\n```\n')
 QUICK_ROOT = ('```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n  allocator: {last_line: "'
               + LINE + '"}\n```\n')
+
+
+class Unanswered(FakeWorkflowy):
+    """A Workflowy that does not answer in time: every read fails as the bounded read's timeout does."""
+
+    async def read_note(self, handle):
+        self.reads.append(handle)
+        raise TimeoutError("no reply within 10s")
+
+
+REAL_CLOSED = posture.closed_families          # before the start fixture replaces it
+LADDERS_NOTE = "```yaml\n" + yaml.safe_dump({"seat_ladders": LADDERS}, sort_keys=False) + "```\n"
+REOPENED = STATE.replace("closed: [go]", "closed: []")
+
+
+def test_a_failed_read_binds_a_helper_to_the_line_as_last_read_live(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: ROOT, "[ap:ST]": STATE}, []))
+    posture.recorded_blocks(PROG)                                             # an earlier start read the line live
+
+    def timed_out(program):
+        raise TimeoutError("no reply within 10s")
+    helper = REAL_CLOSED(PROG, recorded=timed_out, last_known=True)
+    assert helper.families == {"go"}
+    (source,) = helper.where["go"]
+    assert source.startswith("ConductorState [ap:ST], as last read ") and source.endswith(" UTC")
+    assert helper.warning.startswith(f"{PROG}'s allocator line in force could not be read (no reply within 10s); "
+                                     "its line as last read live, ")
+    worker = REAL_CLOSED(PROG, recorded=timed_out)                            # Desk-213: a worker's stays as it was
+    assert worker.families == frozenset()
+    assert worker.warning == f"{PROG}'s allocator line in force could not be read (no reply within 10s)"
+    never = REAL_CLOSED("[ap:OTHER]", recorded=timed_out, last_known=True)    # never read here: closes nothing, named
+    assert never.families == frozenset()
+    assert never.warning == "[ap:OTHER]'s allocator line in force could not be read (no reply within 10s)"
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: ROOT, "[ap:ST]": REOPENED}, []))
+    posture.recorded_blocks(PROG)                                             # the line reopens go, read live
+    assert REAL_CLOSED(PROG, recorded=timed_out, last_known=True).families == frozenset()
+
+
+def test_a_failed_ladder_read_uses_the_ladders_page_as_last_read_live(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))                   # no statements.json: no compile's copy
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({"[ap:UM3CSW]": LADDERS_NOTE}, []))
+    live, source = posture._read_ladders_block()
+    assert source == "[ap:UM3CSW]" and live["seat_ladders"] == LADDERS
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: Unanswered({}, []))
+    kept, source = posture._read_ladders_block()
+    assert kept == live and source.startswith("[ap:UM3CSW] (as last read live ") and source.endswith(" UTC)")
 
 
 def test_the_line_in_force_is_read_from_the_root_then_its_conductor_state(monkeypatch):
@@ -228,8 +276,9 @@ def start(monkeypatch):
             "bands": dict.fromkeys(posture.DEEPSEEK_POOLS, "cold")}
     monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)      # this file's own binding, with its reads faked below
 
-    def closed(program):
+    def closed(program, **how):
         seen["reads"].append(program)
+        seen.setdefault("how", []).append(how)
         return seen["closure"]
 
     def parent(handle):
@@ -299,13 +348,35 @@ def test_a_worker_is_never_retargeted(start, capsys):
     assert start["reads"] == [] and "🎛️" not in capsys.readouterr().out   # no closed-family read for a worker
 
 
-def test_an_unreadable_line_starts_the_helper_as_asked_with_one_warning(start, capsys):
+def test_an_unreadable_line_with_no_earlier_reading_still_takes_the_by_room_choice(start, capsys):
     start["closure"] = posture.Closure(warning=f"{PROG}'s allocator line in force could not be read (no reply within 10s)")
+    start["bands"].update(go="wall", ollama="on line", cmdcode="cold", opendesign="hot")
     oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
-    assert start["created"][0]["agent"] == "quick-ds41go-flash"
-    warnings = [line for line in capsys.readouterr().out.splitlines() if "⚠️🎛️" in line]
-    assert warnings == [f"⚠️🎛️ {PROG}'s allocator line in force could not be read (no reply within 10s): "
-                        "quick-ds41go-flash starts as asked."]
+    assert start["created"][0]["agent"] == "quick-ds41cmdcode-flash"
+    assert start["how"] == [{"last_known": True}]                             # a helper binds the line as last read
+    lines = [line for line in capsys.readouterr().out.splitlines() if "🎛️" in line]
+    assert len(lines) == 1 and lines[0].startswith("⚠️🎛️ this helper starts on quick-ds41cmdcode-flash (cmdcode cold)")
+    assert lines[0].endswith(f"; {PROG}'s allocator line in force could not be read (no reply within 10s).")
+
+
+def test_a_slow_read_never_starts_a_helper_on_a_family_its_line_closes(start, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    monkeypatch.setattr(posture, "closed_families", REAL_CLOSED)
+    monkeypatch.setattr(posture, "read_ladders", posture._DEFAULT_READ_LADDERS)
+    notes = {PROG: ROOT, "[ap:ST]": STATE, "[ap:UM3CSW]": LADDERS_NOTE}
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy(notes, []))
+    posture.recorded_blocks(PROG)                                             # earlier starts read both live
+    posture._read_ladders_block()
+    reads = []
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: Unanswered({}, reads))   # now Workflowy does not answer
+    oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-ds41ollama-flash"
+    assert reads == [PROG, "[ap:UM3CSW]"]                                     # each read tried once, bounded
+    lines = [line for line in capsys.readouterr().out.splitlines() if "🎛️" in line]
+    assert len(lines) == 1
+    assert lines[0].startswith(f"⚠️🎛️ {PROG}'s allocator line closes go (ConductorState [ap:ST], as last read ")
+    assert "this helper starts on quick-ds41ollama-flash (ollama cold)" in lines[0]
+    assert "on the helpers ladder [ap:UM3CSW] (as last read live " in lines[0]
 
 
 @pytest.mark.parametrize("how", [{"parent_seat": "ses_lead"}, {"helper": True}])

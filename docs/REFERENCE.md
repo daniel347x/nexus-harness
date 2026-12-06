@@ -2365,7 +2365,9 @@ An agent name alone does not pin a pool: fixed-pool starts, including live proof
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at
 creation and keep their model for forks. Non-DeepSeek requests and company-facing choices stay unchanged unless
 closed. One `🎛️` line names the choice and why; unreadable posture starts as asked with one warning while known
-closures still bind. Only a ladder with no open rung stops it. An `oc.sh seat quick` worker reads the same closed
+closures still bind. A line or ladders page that cannot be read in time (10 s and 8 s) binds as last read live on this
+machine (every live read is kept in `last-read/` beside the allocator's state), named with its time, and the by-room
+choice still runs; with no earlier reading the line closes nothing, named. Only a ladder with no open rung stops it. An `oc.sh seat quick` worker reads the same closed
 set once: its posture lines name a closed family and where it was read, and never suggest a closed family or unnamed
 OpenRouter cash; a DeepSeek pool its program closes moves by room as above, only to another open DeepSeek pool (none
 open: nothing starts; relay step-down implementers reuse `worker_seat` and the same closure read). An explicit

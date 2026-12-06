@@ -23,6 +23,10 @@ owns the by-room choice for DeepSeek subscription pools when given posture bands
 oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and never suggest a closed
 or unnamed-cash seat; a closed DeepSeek pool takes that by-room choice (including relay step-down implementers), and an
 explicit non-DeepSeek worker on a closed family steps down its role's ladder from the allocator's `roles:` map.
+
+Each live read of a program's line and of the ladders page is kept as its last live reading (`last-read/` beside the
+allocator's state). A helper start whose read fails in time binds those copies, named with when they were read, so a
+slow Workflowy never lets a recorded closure lapse; a worker start's unreadable line still closes nothing (Desk-213).
 """
 from __future__ import annotations
 
@@ -31,7 +35,9 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -105,7 +111,8 @@ def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None
 
 
 def _read_ladders_block() -> tuple[dict | None, str]:
-    """(the full seat-ladders/1 YAML block, where it came from): the page live, else the allocator's cached statements."""
+    """(the full seat-ladders/1 YAML block, where it came from): the page live (kept as its last live reading), else the
+    allocator's cached statements, else the page as last read live here (`_last_read`)."""
     try:
         from oc_common import WorkflowyHTTP, extract_yaml_block, run_bounded
 
@@ -114,6 +121,7 @@ def _read_ladders_block() -> tuple[dict | None, str]:
                 return (await wf.read_note(LADDERS_PAGE))[1]
         block = extract_yaml_block(run_bounded(read, LADDERS_READ_S) or "", "seat_ladders")
         if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
+            _remember("ladders", block)
             return block, LADDERS_PAGE
     except Exception:  # noqa: BLE001 — the cached compile below is the fallback
         pass
@@ -124,7 +132,39 @@ def _read_ladders_block() -> tuple[dict | None, str]:
             return block, f"{LADDERS_PAGE} (the allocator's cached copy)"
     except (OSError, ValueError, AttributeError):
         pass
+    block, at = _last_read("ladders")
+    if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
+        return block, f"{LADDERS_PAGE} (as last read live {at})"
     return None, LADDERS_PAGE
+
+
+def _last_read_path(name: str) -> Path:
+    from oc_allocator_compile import state_dir
+    return state_dir() / "last-read" / f"{re.sub(r'[^A-Za-z0-9_-]+', '', name)}.json"
+
+
+def _remember(name: str, value) -> None:
+    """Keep `value` as the last live reading of `name` (the ladders page, a program's line), one file each beside the
+    allocator's state, replaced atomically. A failed write never fails the read that made it."""
+    path = _last_read_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        spare = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        spare.write_text(json.dumps({"at": time.time(), "value": value}, ensure_ascii=False, default=str),
+                         encoding="utf-8")
+        os.replace(spare, path)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _last_read(name: str) -> tuple[object, str | None]:
+    """(the last live reading of `name`, when it was read, UTC) or (None, None) when none is kept or it cannot be read."""
+    try:
+        kept = json.loads(_last_read_path(name).read_text(encoding="utf-8"))
+        at = datetime.fromtimestamp(float(kept["at"]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return kept["value"], at
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return None, None
 
 
 def read_ladders() -> tuple[dict | None, str]:
@@ -458,9 +498,16 @@ async def _recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
 
 
 def recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
-    """_recorded_blocks, bounded by CLOSED_READ_S (a helper start never hangs on it)."""
+    """_recorded_blocks, bounded by CLOSED_READ_S (a helper start never hangs on it). What it reads is kept as the
+    program's line as last read live (`_remember`), which a helper start binds when a later read fails."""
     from oc_common import run_bounded
-    return run_bounded(lambda: _recorded_blocks(program), CLOSED_READ_S)
+    blocks = run_bounded(lambda: _recorded_blocks(program), CLOSED_READ_S)
+    _remember(_line_name(program), [[where, block] for where, block in blocks])
+    return blocks
+
+
+def _line_name(program: str) -> str:
+    return f"line-{program}"
 
 
 @dataclass(frozen=True)
@@ -491,11 +538,13 @@ class Closure:
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read the program's allocator overlay once: closed families are the union of the allocator's last look and its recorded line in force; retain that line's role seat defaults and multi-seat named routes (for program-named OpenRouter cash) too. Typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded and an unreadable record is named in the warning.,
+#   comment=Read the program's allocator overlay once: closed families are the union of the allocator's last look and its recorded line in force; retain that line's role seat defaults and multi-seat named routes (for program-named OpenRouter cash) too. Typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded and an unreadable record is named in the warning; every live read is kept as the line as last read, and with last_known (a helper start) a failed read binds that copy, each source marked as last read at its time, so a slow read never lets a recorded closure lapse. Without last_known, or with no earlier reading, a failed read closes nothing.,
 # ]
-def closed_families(program: str | None, *, recorded=None) -> Closure:
+def closed_families(program: str | None, *, recorded=None, last_known: bool = False) -> Closure:
     """The allocator's look and recorded line in force as one Closure, including role seat defaults and named seats.
-    A read that fails or times out adds no recorded restrictions and is named in `warning`."""
+    A read that fails or times out is named in `warning`; it adds no recorded restrictions, except that `last_known`
+    (a helper start) binds the program's line as last read live (recorded_blocks keeps each reading), its sources
+    marked with when it was read."""
     where: dict = {}
     for family in sorted(look_closed(program)):
         where.setdefault(family, []).append("the allocator's look")
@@ -506,6 +555,11 @@ def closed_families(program: str | None, *, recorded=None) -> Closure:
         warning = (f"{program}'s allocator line in force could not be read "
                    f"({' '.join(str(error).split())[:160] or type(error).__name__})")
         blocks = []
+        kept, at = _last_read(_line_name(program)) if last_known else (None, None)
+        if isinstance(kept, list):
+            blocks = [(f"{row[0]}, as last read {at}", row[1]) for row in kept
+                      if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)]
+            warning += f"; its line as last read live, {at}, binds"
     seats = {}
     extra: set[str] = set()
     for source, block in blocks:

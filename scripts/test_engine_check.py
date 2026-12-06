@@ -552,14 +552,20 @@ def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_t
 
 def test_unit_state_is_one_systemctl_reading(monkeypatch):
     shown = ("LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nFreezerState=frozen\n"
-             "NRestarts=3\nResult=success\nActiveEnterTimestamp=@1796094811\nMainPID=772125\n")
+             "NRestarts=3\nResult=success\nActiveEnterTimestamp=@1796094811\nExecMainExitTimestamp=\n"
+             "ExecMainStatus=0\nMainPID=772125\n")
     calls = []
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: calls.append(argv) or
                         subprocess.CompletedProcess(argv, 0, shown, ""))
     assert oc_engine.unit_state() == {"installed": True, "enabled": "enabled", "active": "active", "sub": "running",
                                       "frozen": True, "restarts": 3, "result": "success", "since": 1796094811.0,
-                                      "started": None, "main_pid": 772125}
+                                      "started": None, "exited": None, "status": None, "main_pid": 772125}
     assert calls[0][:4] == ["systemctl", "show", "oc-engine.service", "--timestamp=unix"]
+    assert {"ExecMainExitTimestamp", "ExecMainStatus", "Result"} <= set(calls[0][-1].split("=", 1)[1].split(","))
+    monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
+        argv, 0, "LoadState=loaded\nResult=exit-code\nExecMainExitTimestamp=@1796584292\nExecMainStatus=1\n", ""))
+    ended = oc_engine.unit_state("oc-vitals.service")                     # a oneshot's last run: when and how it ended
+    assert (ended["result"], ended["exited"], ended["status"]) == ("exit-code", 1796584292.0, 1)
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
         argv, 0, "LoadState=not-found\nActiveState=inactive\nNRestarts=0\nActiveEnterTimestamp=\nMainPID=0\n", ""))
     reading = oc_engine.unit_state("oc-engine-check.timer")
@@ -795,6 +801,37 @@ def test_job_runs_reads_systemds_own_records_by_their_catalogued_ids(monkeypatch
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
         argv, 1, "", "Failed to open journal"))
     assert oc_engine.job_runs("oc-export.service")["error"].startswith("unreadable (SubprocessError: Failed to open")
+
+
+def vitals_job(exited=None, *, result="success", status=0, running=None):
+    """oc-vitals as job_readings reads it: LogLevelMax=notice keeps systemd's catalogued run messages out of its
+    journal (job_runs finds none), while systemctl show still holds its last run's Result, exit time and status."""
+    seen = timer_job(running=running)
+    seen["service"].update(result=result, exited=exited, status=status if exited else None)
+    return seen
+
+
+def test_a_job_with_no_runs_in_its_journal_reads_systemds_own_last_result(world):
+    """Manager-Session-368's false alarm from fa261a6d: oc-vitals ran well every minute, but its unit's LogLevelMax=notice
+    keeps systemd's SUCCEEDED message out of the journal, so the check read 'no run has ended well' and told the
+    primary BACKGROUND JOB LATE. Where the journal holds no run of a unit, systemd's own last result (Result,
+    ExecMainExitTimestamp, ExecMainStatus) is its newest run; the journal stays the first source."""
+    world.jobs = {"oc-vitals": vitals_job(T - 30)}
+    result = watch(world, T)
+    assert result["jobs"]["oc-vitals"] == "ok" and world.sent == []
+    assert f"its last good run {oc_engine._when(T - 30, T)}" in oc_engine.recall()["jobs"]["oc-vitals"]["reason"]
+    world.jobs = {"oc-vitals": vitals_job(running=T + M - 1)}              # a look while a run goes: systemd cleared
+    assert watch(world, T + M)["jobs"]["oc-vitals"] == "ok" and world.sent == []   # it; the last good is remembered
+    world.jobs = {"oc-vitals": vitals_job(T + 2 * M - 28, result="exit-code", status=1)}
+    assert watch(world, T + 2 * M)["jobs"]["oc-vitals"] == "watching" and world.sent == []   # a failed run: watched
+    world.jobs = {"oc-vitals": vitals_job(T + 3 * M - 28)}
+    assert watch(world, T + 3 * M)["jobs"]["oc-vitals"] == "ok"           # passed again (systemd keeps its newest only)
+    later = T + 3 * M + oc_engine._late(oc_engine.JOBS[1]) + M             # no run ends after that one: late, told
+    world.jobs = {"oc-vitals": vitals_job()}
+    assert watch(world, later)["jobs"]["oc-vitals"] == "late" and "BACKGROUND JOB LATE: oc-vitals" in world.sent[0][1]
+    world.jobs = {"oc-export": timer_job(T - 3 * DAY, positions={"cursor": "a:1", "end": "a:1"})}
+    world.jobs["oc-export"]["service"].update(exited=later - 20)             # a journal record is read first: its runs
+    assert watch(world, later + M)["jobs"]["oc-export"] == "late"           # decide, never systemd's newest beside them
 
 
 def test_a_user_units_reading_reaches_its_own_manager_and_runs_are_read_only_while_a_timer_runs(monkeypatch):
@@ -1726,6 +1763,17 @@ def test_a_retelling_in_the_brief_form_still_names_the_rise():
         "leaks": 60, "processes": 68, "baseline": {"count": 40, "basis": "leaks", "at": T + 10 * M, "told": True}}}}
     brief = oc_engine._within_cap("x" * 5000, [("claude-host", due)], T + 20 * M)
     assert f"- claude-host: DOWN since {hhmm(T)}, risen again to 60 Claude leaks (20 above 40)" in brief
+
+
+def test_the_vitals_samplers_minute_timer_is_watched_beside_the_export(world):
+    """Desk-331 [desk:DR-20261206-148] (telemetry [ap:R6A7AS], recommendation 1): its row of ✅ A HEALTHY SYSTEM
+    [ap:813C0E] is watched, so a vitals sampler whose runs fail or stop is told; a system timer, every minute."""
+    units = [job.unit for job in oc_engine.JOBS]
+    assert "oc-vitals" in units and units.index("oc-vitals") == units.index("oc-export") + 1
+    job = watchdog("oc-vitals")
+    assert job.every == M and not job.user and not job.answers and not job.bookmark
+    world.jobs = {"oc-vitals": {"service": {"installed": False}, "timer": {"installed": False}}}
+    assert watch(world, T)["jobs"]["oc-vitals"] == "off" and world.sent == []
 
 
 def test_the_wall_clock_optimizers_timer_is_watched_and_quiet_until_it_is_installed(world):
