@@ -260,6 +260,12 @@ class Delivery:
     def results(self):
         return self.store.agy_records('result', self.sid)
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.put,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Persist a result through the ordinary Store transaction and durability hook; this thin boundary makes reconciliation from a status read advance versions and sync even when the result body is unchanged.,
+    # ]
     def put(self, result):
         self.store.agy_put('result', self.sid, result, result['result_id'])
 
@@ -341,6 +347,12 @@ class Delivery:
         self.put(result)
         return True
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.retain,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Retain exact tool-result bytes and identity before returning an optional pointer; large Workflowy results receive immutable chunk manifests, while native previews and conflicting sources keep their separate delivery qualifications.,
+    # ]
     def retain(self, payload, cursor, *, arguments_modified=None):
         """Retain exact original bytes and identity before returning any pointer."""
         call = payload.get('toolCall') or {}
@@ -438,6 +450,12 @@ class Delivery:
             raise ValueError('immutable result original is missing or changed')
         return partition_utf8(raw)
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.prepare,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=At a continuous PreInvocation boundary commit one ordered batch of retained result ranges before returning injectSteps; late results and pending frontiers stay queued, and prepared output is not native acceptance.,
+    # ]
     def prepare(self, payload, callback_id, *, continuity, watermark):
         """One batch at a complete boundary; late or pending-frontier results stay queued."""
         existing = self.store.agy_get('batch', self.sid, callback_id)
@@ -512,6 +530,12 @@ class Delivery:
                     result.update(state='emitted', reason='hook response emitted; native acceptance still unproved')
                     self.put(result)
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.reconcile,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Recheck every retained result and batch against completed native rows, preserving historical delivery through qualified later frontiers; rewrite observation, result and batch facts through ordinary commits even without new progress.,
+    # ]
     def reconcile(self, rows, continuity):
         """Use the stable prefix while qualifying a pending or failed observation.
 
@@ -693,6 +717,12 @@ class Delivery:
                               residency='summary only' if checkpoint else 'full original observed')
                 self.put(result)
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.report,
+    #   slice_labels=opc-neon-host,
+    #   kind=ast,
+    #   comment=Read all execution results and source coverage to project current-turn completeness plus historical evidence; compact output retains unresolved results but does not bound history decoding or proof inventory work, and performs no reconciliation.,
+    # ]
     def report(self, *, compact=False):
         """Every unresolved result remains visible; compact status is not a result-data cap.
 

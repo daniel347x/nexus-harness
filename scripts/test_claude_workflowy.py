@@ -167,7 +167,7 @@ def test_cached_permission_restores_original_association_before_enqueue_and_obse
     text = permission_text()
     try:
         old.permission(json.loads(text), text, 'evt:1', workflowy_capability=CAPABLE)
-        cached = store.permission(sid, 1, 'cached')
+        cached = store.permission(sid, 1, 'cached', view='decision')
         key = cached['workflowy_invocation']['invocation_id']
         current, events, sends = permission_session(store, sid, generation)
         unrelated = prepare_call(current.workflowy_invocations, 'unrelated', agent='other')
@@ -204,7 +204,7 @@ def test_cached_pending_decision_never_resets_newer_or_conclusive_observer(tmp_p
     text = permission_text()
     try:
         session.permission(json.loads(text), text, 'evt:1', workflowy_capability=CAPABLE)
-        key = store.permission(sid, 1, 'cached')['workflowy_invocation']['invocation_id']
+        key = store.permission(sid, 1, 'cached', view='decision')['workflowy_invocation']['invocation_id']
         project_loss(session)
         row = prepare_call(session.workflowy_invocations, 'newer', agent='original-agent')
         if state != 'live':
@@ -232,7 +232,7 @@ def test_redelivered_cached_association_survives_warm_adoption_without_old_gener
     try:
         cursor = store.event(sid, 1, 'fixture_request')
         old.permission(json.loads(text), text, cursor, workflowy_capability=CAPABLE)
-        original = store.permission(sid, 1, 'cached')
+        original = store.permission(sid, 1, 'cached', view='decision')
         key = original['workflowy_invocation']['invocation_id']
         unrelated = permission_text('unrelated-old-rid', 'unrelated-old-tool')
         old.permission(json.loads(unrelated), unrelated, store.event(sid, 1, 'fixture_request'), workflowy_capability=CAPABLE)
@@ -242,7 +242,7 @@ def test_redelivered_cached_association_survives_warm_adoption_without_old_gener
         current_text = permission_text('current-rid', 'current-tool', raw='{}')
         current.permission(json.loads(current_text), current_text, store.event(sid, 2, 'fixture_request'),
                            workflowy_capability=CAPABLE)
-        current_key = store.permission(sid, 2, 'current-rid')['workflowy_invocation']['invocation_id']
+        current_key = store.permission(sid, 2, 'current-rid', view='decision')['workflowy_invocation']['invocation_id']
         if outcome != 'pending':
             project_loss(current, content='done' if outcome == 'resolved' else 'lost', failed=outcome != 'resolved')
         restored = workflowy.WorkflowyInvocations()
@@ -381,15 +381,23 @@ def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged
         try:
             session.update(workflowy_readiness_required=True)
             session.record['launch']['workflowy_url'] = 'http://fixture.invalid/mcp'
+            from claude_headless.store import private_dir
+            def journal(frame_text):
+                raw = (frame_text + '\n').encode('utf-8')
+                private_dir(host.store.path(session.sid, 1, 'stdout').parent)
+                with host.store.batch():
+                    off = host.store.append_bytes(session.sid, 1, 'stdout', raw)
+                    return host.store.event(session.sid, 1, 'native_frame', {'type': 'control_request'},
+                                            'stdout', off, len(raw))
             raw_input = '{"verb":"append_note", "params":{"text":"\\u0061","wide":900719925474099312345,"n":1e309}}'
             def permission(rid, tool):
                 text = ('{"type":"control_request","request_id":' + json.dumps(rid) + ',"request":'
                         '{"subtype":"can_use_tool","tool_name":' + json.dumps(tool) +
                         ',"tool_use_id":"tool-a","input":' + raw_input + '}}')
-                session.permission(json.loads(text), text, 'test:permission')
+                session.permission(json.loads(text), text, journal(text))
                 return text
             text = permission('call-a', 'mcp__workflowy__node')
-            await until(lambda: host.store.permission(session.sid, 1, 'call-a'))
+            await until(lambda: host.store.permission(session.sid, 1, 'call-a', view='decision'))
             decision = host.store.permission(session.sid, 1, 'call-a')
             answer = json.loads(decision['response_raw'])['response']['response']['updatedInput']
             key = answer['params']['_nexus']['invocation_id']
@@ -397,7 +405,7 @@ def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged
             assert decision['workflowy_invocation']['invocation_id'] == key
             assert raw_input == decision['input_raw']
             assert '900719925474099312345' in decision['response_raw'] and '1e309' in decision['response_raw']
-            session.permission(json.loads(text), text, 'test:redelivery')
+            session.permission(json.loads(text), text, journal(text))
             assert host.store.permission(session.sid, 1, 'call-a')['response_raw'] == decision['response_raw']
             permission('other', 'mcp__other__node')
             other = host.store.permission(session.sid, 1, 'other')
@@ -408,8 +416,8 @@ def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged
                                                               'is_error': True, 'content': 'Connection closed'}]}}
             session.project(failed, json.dumps(failed), 'test:failed')
             retry = text.replace('call-a', 'call-retry').replace('tool-a', 'tool-retry')
-            session.permission(json.loads(retry), retry, 'test:retry')
-            await until(lambda: host.store.permission(session.sid, 1, 'call-retry'))
+            session.permission(json.loads(retry), retry, journal(retry))
+            await until(lambda: host.store.permission(session.sid, 1, 'call-retry', view='decision'))
             recovery = host.store.permission(session.sid, 1, 'call-retry')
             carrier = json.loads(recovery['updated_input_raw'])['params']['_nexus']
             assert carrier['invocation_id'] == key and carrier['intent'] == 'recover'
@@ -418,8 +426,8 @@ def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged
             session.project(failed, json.dumps(failed), 'test:lost-recovery')
             monkeypatch.setattr('claude_headless.host.probe_workflowy_invocation', lambda *args: {})
             rollback = text.replace('call-a', 'call-rollback').replace('tool-a', 'tool-rollback')
-            session.permission(json.loads(rollback), rollback, 'test:rollback')
-            await until(lambda: host.store.permission(session.sid, 1, 'call-rollback'))
+            session.permission(json.loads(rollback), rollback, journal(rollback))
+            await until(lambda: host.store.permission(session.sid, 1, 'call-rollback', view='decision'))
             stopped = host.store.permission(session.sid, 1, 'call-rollback')
             answer = json.loads(stopped['response_raw'])['response']['response']
             assert answer['behavior'] == 'deny' and 'updatedInput' not in answer

@@ -82,6 +82,12 @@ class Request:
         self.verb, self.started, self.task = verb, started, task
 
 
+# @beacon[
+#   id=opc@VerbCounters,
+#   slice_labels=opc-host-callers,
+#   kind=ast,
+#   comment=Aggregates host IPC timings by top-level method only; all Neon operations share antigravity and no peer PID or logical caller dimension is retained, so health deltas cannot establish per-caller rates.,
+# ]
 class VerbCounters:
     def __init__(self):
         self.verbs = {}
@@ -123,7 +129,7 @@ class VerbCounters:
 
 # @beacon[
 #   id=opc@StepRecorder,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
 #   comment=Times every step the host's event loop runs by wrapping asyncio's Handle._run once per process (only the installed loop's handles are timed); keeps the thread's busy time and every step of 50 ms or more with its coroutine, the verb its connection was answering and where it suspended; an unknown asyncio shape leaves it unavailable, never a host failure.,
 # ]
@@ -210,9 +216,9 @@ class StepRecorder:
 
 # @beacon[
 #   id=opc@metrics.Metrics,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=The core's one observation object (line F): per-verb count, errors, total/max time, latency buckets and reply sizes from K0's dispatch hook, plus the step recorder's slow steps; health gains verbs and slow_steps through health_parts, the serve part times every loop step. Observes only.,
+#   comment=Publishes core request duration and reply counters separately from callback wall-time occupancy and slow steps; Reader handoffs bypass the core verb timer, and accumulated request time is not core CPU time.,
 # ]
 class Metrics:
     """K0's metrics seam: begin/end/release around dispatch, one health part, one serve part."""

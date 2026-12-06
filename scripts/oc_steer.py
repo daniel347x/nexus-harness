@@ -586,8 +586,9 @@ def worker_agent(session: dict) -> str | None:
 # @beacon[
 #   id=auto-beacon@find_worker_socket-88kk,
 #   role=find_worker_socket,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
+#   comment=Place a worker steer by regex-reading canonical ConductorState in_flight sockets using its sole row or unique agent-name match; ambiguity falls back to root placement. This legacy placement heuristic is not typed session-to-socket identity.,
 # ]
 async def find_worker_socket(program: str, session: dict) -> tuple[str | None, str]:
     """Best-effort: the socket AP the worker is filling, from ConductorState `in_flight` rows.
@@ -2316,9 +2317,9 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 
 # @beacon[
 #   id=oc_steer@run_opencode,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=One exact OpenCode delivery with its true label and optional automated message identity. Delivered Conductor steers stamp halted cards and apply explicit queue words or resume releases (while Program Core reads the program paused, only a ruling or its follow-up line does: may_resume, U03 A2); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Standing-page steers still wake only their registered seat.,
+#   comment=Send one labelled OpenCode steer or next-turn queue item and confirm its exact msg_ in inbox or history, not by answer text. Foreground active state controls idle-worker admission; confirmed Conductor delivery updates allowed card and queue facts while Dan's words and Manager steers retain their existing recording policy. Sending arms no completion bell.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:

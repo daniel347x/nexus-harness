@@ -63,9 +63,9 @@ def start_readback(host, session, event_kind, **detail):
 
 # @beacon[
 #   id=opc@observe_readback,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The one native readback observation the collector and the restart settle share: (snapshot|late|malformed|work|held, reason); a fresh task snapshot after a valid initialize answer is the only success.,
+#   comment=Observes the collector or restart probe for at most 30 seconds: a correlated current-PID initialize response followed by a fresh ordered task level is proof; late or changed evidence abandons observation without cancelling native work.,
 # ]
 async def observe_readback(host, session, probe, *, tolerate_unknown_level, automatic=True):
     """Observe one readback until its fresh task snapshot, or name why it cannot settle.
@@ -105,7 +105,7 @@ def snapshot_refusal(probe):
 
 # @beacon[
 #   id=opc@collect_settled_process,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Under the Send gate reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input.,
 # ]
@@ -271,7 +271,7 @@ def command_line(argv, limit=400):
 
 # @beacon[
 #   id=opc@settle_for_restart,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
 #   comment=Guarded-restart settle for a session held only by an unknown task level: the collector's native readback first (settled = closable through close_input); only if it cannot answer, and allow_stop, the process-tree proof then one SIGTERM, reported by name. Never a blind kill.,
 # ]

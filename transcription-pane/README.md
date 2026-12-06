@@ -411,8 +411,12 @@ rows until their final replacements. A complete stored conversation opens at its
 scrolling up, Load earlier and ⤒ First still reach position zero. Its epoch survives a pane-server restart;
 process-local handles are renewed in place by the one model owner. Row bodies, tool witnesses,
 subagent groups and Refine exclusions use the same renderer as replay. Activity is observed through a
-throwaway shared-projector tail starting at the newest main row, within the existing two-second budget;
-a permission request predating that row, an older-generation seed or an unfinished tail may stay unknown.
+throwaway shared-projector tail starting at the newest main row under schema-1 activity replay coverage,
+within the existing two-second budget; a permission request predating that row, an older-generation seed,
+an uncovered gap or an unfinished tail may stay unknown. Finalized streams keep their starts/stops, finals
+and origins after tick collection; an obsolete partial-fragment request answers typed `event_not_retained`
+(`409 stale-epoch`) for ordinary reselect without fallback loops, missing raw surfaces `raw_unavailable`
+(`502`), and source-loss diagnostics expose `sourceComplete: false` alongside `status: 'complete'`.
 The fallback alone drains 500 raw events per host
 page within a two-second refresh budget; tail-only indexing continuations follow
 back to back with UI yields and a neutral loading/event-count label. They automatically
@@ -933,7 +937,9 @@ window, through the same `pane_stream_phases` funnel: **wait** is each attempt's
 input stop (a buffered burst can hide earlier generation, and is flagged rather than guessed), **tools** is
 permission-reply dispatch to result, with a flagged arguments-complete fallback when no dispatch witness exists—not
 tool-body-only. Helpers/idle/other and active time follow the GPT rules above. Where a clock is buffered, missing,
-or the native thinking duration disagrees with its host-arrival span, the hover/tap view names it rather
+collected (`stream_deltas_collected`: fragment stats unknown, boundary clocks and final tool-input
+classification preserved, cached by own-session `working_store` revision), or the native thinking
+duration disagrees with its host-arrival span, the hover/tap view names it rather
 than guessing, and a transcript-only run (no host recording) shows
 `phases unavailable · no host stream recording` in place of its line. Fork generations count only their own events;
 resume generations have individual phase lines even inside one job-context segment, each with its own CLI window.

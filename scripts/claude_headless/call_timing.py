@@ -27,7 +27,7 @@ def _ms(value):
 
 # @beacon[
 #   id=opc@CallTimings,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
 #   comment=Per-session request-start, first-output and stream-end clocks of each primary model call from frames the host already parsed, appended at message_stop to the call-timings sidecar usage_db reads; never raises, drops backlog-read calls and unwritable lines.,
 # ]

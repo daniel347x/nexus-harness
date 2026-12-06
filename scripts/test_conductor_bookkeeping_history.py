@@ -1,5 +1,6 @@
 """U1 P1: tree-derived frontiers and the existing owed/pending/invalid classifier."""
 import copy
+import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -3224,21 +3225,30 @@ def test_an_in_flight_canonical_socket_above_a_covered_leg_is_not_skipped():
 
 
 def test_an_in_flight_result_socket_after_an_owed_child_is_still_invalid():
-    # WO-2's control: an in-flight `⚖️ DISPATCHED · RESULT · …` socket after a child
-    # scope whose handoff is owed is still dispatched work — execution has advanced
-    # past the owed handoff.
-    nodes = [node("[ap:PROG]", "PROGRAM"),
-             node("[ap:CHILD]", "📁 Chain 1", "[ap:PROG]"),
-             result("[ap:R1]", "[ap:CHILD]"),
-             node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHILD]",
-                  {"artifact": "Decision", "decision": "Exit at the chain bound.",
-                   "target": "[ap:CHILD]"}),
-             node("[ap:SOCKET]", "⚖️ DISPATCHED · RESULT · stage 2 · contract [ap:SPEC] · a model",
-                  "[ap:PROG]"),
-             node("[ap:OWN]", "📁 Unit 2 · the next unit", "[ap:PROG]")]
-    got = probe_derive(nodes, "[ap:PROG]", role="IMPLEMENTER")
+    # WO-2's control: an in-flight `⚖️ DISPATCHED · RESULT · …` socket is still
+    # dispatched work for the advanced-past check, exactly as a landed RESULT. Since
+    # the owed barrier holds only what reads the owed FINAL (DR-20261206-081,
+    # [ap:Q0E8CY]), the socket advances past it as a dependent unit's first dispatch;
+    # the same unit with no rows is not past it, and a plain leg at the parent beside
+    # the owed handoff is not past it either.
+    def tree(socket_parent):
+        nodes = [node("[ap:PROG]", "PROGRAM"),
+                 node("[ap:CHILD]", "📁 Chain 1", "[ap:PROG]"),
+                 result("[ap:R1]", "[ap:CHILD]"),
+                 node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHILD]",
+                      {"artifact": "Decision", "decision": "Exit at the chain bound.",
+                       "target": "[ap:CHILD]"}),
+                 node("[ap:OWN]", "📁 Unit 2 · the next unit", "[ap:PROG]")]
+        if socket_parent:
+            nodes.append(node("[ap:SOCKET]", "⚖️ DISPATCHED · RESULT · stage 2 · contract [ap:SPEC] · a model",
+                              socket_parent))
+        return nodes
+    got = probe_derive(tree("[ap:OWN]"), "[ap:PROG]", role="IMPLEMENTER")
     assert got["history_status"] == "history_invalid", got
     assert any("advanced past the owed handoff" in d["message"] for d in got["diagnostics"]), got
+    for beside in (None, "[ap:PROG]"):
+        got = probe_derive(tree(beside), "[ap:PROG]", role="IMPLEMENTER")
+        assert got["history_status"] == "owed" and got["diagnostics"] == [], (beside, got)
 
 
 DISPATCH_SOCKET_NOTE = {
@@ -4702,3 +4712,348 @@ def test_a_select_on_the_exit_closed_chain_with_the_later_acceptance_refuses_as_
                           assignment(scope="[ap:CH1]", role="IMPLEMENTER"), {"running_prefix": "on"})
     assert any("cannot use SELECT" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
     assert not any("no exit witness" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+
+
+# --- The owed-FINAL barrier, narrowed (Desk-302 DR-20261206-081, [ap:Q0E8CY]; Ledger
+# U1-OWED1, [ap:SM7WLR]). The barrier holds only dispatches that read the closing
+# scope's FINAL: the next chain in that scope, a dependent unit's first dispatch, a
+# later wave, and a whole-scope or closure audit that covers it. The legs of a sibling
+# unit already open at the exit witness (it has a dispatched activity row created
+# before the witness), that unit's integration onto main and its own audits go on
+# beside it, reading the last accepted frontier, never the draft FINAL. A unit with no
+# rows at the exit witness stays held, so the reader never judges independence. Rows
+# dispatched while the scope was still open are never past it. Red first at b8ad04fd
+# (the fail-first log is in the leg's Result, [ap:BYWNQU]). ---
+
+OWED_WITNESS_AT = 200.0
+
+
+def clocked(row, at):
+    """A fixture row with its creation (and landing) clock, the clocks the history
+    reader already reads (C4-4's leading-edge window)."""
+    row["created_at"] = float(at)
+    row["modified_at"] = float(at)
+    return row
+
+
+def owed_beside_program(*extra, u2_open=True):
+    """PROGRAM › U1 certified at t=200, its FINAL still DRAFT (owed), and U2 beside it.
+    A program-scope leg and its focused audit landed while U1 was open (t=60, 70); U2
+    has a leg dispatched before the witness (t=150, unless u2_open=False) and two
+    after it (a landed leg at t=300, a socket in flight at t=310)."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             clocked(node("[ap:UN1]", "Unit U1 · the bookkeeping", "[ap:PROG]"), 10),
+             clocked(node("[ap:IM1]", "📁 Implementation", "[ap:UN1]"), 11),
+             clocked(result("[ap:LEG1]", "[ap:IM1]"), 50),
+             clocked(node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · U1 @1c75d1a5 · conductor", "[ap:IM1]",
+                          {"artifact": "Decision", "decision": "U1 is certified.",
+                           "target": "[ap:UN1] the unit"}), OWED_WITNESS_AT),
+             clocked(node("[ap:FIN]", "⚖️ CONSOLIDATION · DRAFT · FINAL · covers U1 · rev 1 · SYNTHESIZE",
+                          "[ap:IM1]",
+                          {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1,
+                           "status": "DRAFT",
+                           "covers": {"scope": "[ap:UN1]", "absorbs": [], "rows": ["[ap:LEG1]", "[ap:CERT]"]},
+                           "sources": ["[ap:LEG1]", "[ap:CERT]"], "evidence": ["[ap:CERT]"]}), 210),
+             clocked(result("[ap:PLEG]", "[ap:PROG]"), 60),
+             clocked(node("[ap:PAUD]", "📁 Focused audit · program leg · 25c090b2", "[ap:PROG]"), 70),
+             clocked(node("[ap:UN2]", "Unit U2 · the return loop", "[ap:PROG]"), 20),
+             clocked(node("[ap:IM2]", "📁 Implementation", "[ap:UN2]"), 21)]
+    if u2_open:
+        nodes.append(clocked(result("[ap:U2L1]", "[ap:IM2]"), 150))
+    nodes += [clocked(result("[ap:U2L2]", "[ap:IM2]"), 300),
+              clocked(node("[ap:U2L3]", "⚖️ DISPATCHED · RESULT · U2 Leg 3 · contract [ap:U2SPEC]", "[ap:IM2]"), 310)]
+    nodes += list(extra)
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+def owed_advanced(got):
+    return [d for d in got["diagnostics"] if "advanced past the owed handoff" in d["message"]]
+
+
+def test_owed_beside_a_sibling_unit_open_at_the_exit_witness_is_admitted():
+    # The ruling's own case: U1 certified, its FINAL owed, U2 already open at the
+    # witness. U2's next leg, its own audit (planned at U2) and its integration onto
+    # main (an existing program-scope RESULT after the witness) go on beside the owed
+    # FINAL; the program reads owed, with no diagnostic. Red at b8ad04fd: U2 with rows
+    # was "past" whenever it was dispatched, and so were the program-scope leg and
+    # its focused audit that landed while U1 was open.
+    B = engine()
+    tree = owed_beside_program(clocked(result("[ap:U2MAIN]", "[ap:PROG]"), 320))
+    for step in ({"scope": "[ap:UN2]", "role": "IMPLEMENTER"},
+                 {"scope": "[ap:UN2]", "role": "FOCUSED_AUDITOR"},
+                 {"scope": "[ap:UN2]", "role": "CLOSURE_AUDITOR"},
+                 {"scope": "[ap:PROG]", "role": "IMPLEMENTER"}):
+        got = B.derive_inputs(tree, step, {})
+        assert got["history_status"] == "owed" and got["permitted"], (step, got)
+        assert got["diagnostics"] == [], (step, got["diagnostics"])
+    # U1's own handoff lineage stays permitted beside it, exactly as before.
+    lineage = B.derive_inputs(tree, {"scope": "[ap:UN1]", "role": "CONSOLIDATOR", "kind": "FINAL"}, {})
+    assert lineage["history_status"] == "owed" and lineage["permitted"], lineage
+
+
+def test_owed_beside_inputs_come_from_the_last_accepted_frontier():
+    # A leg beside an owed FINAL reads the last accepted frontier, never the draft
+    # FINAL: nothing under U1 reaches U2's leg while U1's FINAL is owed (an open or
+    # closing sibling is read by placement, never exported as an invented handoff),
+    # and U1's material arrives only through its accepted FINAL.
+    B = engine()
+    got = B.derive_inputs(owed_beside_program(), {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:PLEG]"], got["inputs"]
+    accepted = [n for n in owed_beside_program()["nodes"] if n["id"] != "[ap:FIN]"]
+    accepted.insert(next(i for i, n in enumerate(accepted) if n["id"] == "[ap:CERT]") + 1,
+                    clocked(select_final("[ap:FIN]", "[ap:UN1]", ["[ap:LEG1]", "[ap:CERT]"],
+                                         "[ap:LEG1]", "[ap:CERT]"), 210))
+    for n in accepted:
+        if n["id"] == "[ap:FIN]":
+            n["parent"] = "[ap:IM1]"
+    closed = B.derive_inputs({"root": "[ap:PROG]", "nodes": accepted},
+                             {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert closed["history_status"] == "valid" and closed["permitted"], closed["diagnostics"]
+    assert [i["ap"] for i in closed["inputs"]] == ["[ap:LEG1]", "[ap:PLEG]"], closed["inputs"]
+
+
+def test_owed_holds_a_unit_with_no_rows_at_the_exit_witness():
+    # Held: a dependent unit's first dispatch. A unit with no dispatched row created
+    # before the witness stays held whether it is a new node or an older empty one, so
+    # the reader never judges independence; once it has a row after the witness, the
+    # history is advanced past the owed handoff.
+    B = engine()
+    new_unit = clocked(node("[ap:UN5]", "Unit U5 · the forks", "[ap:PROG]"), 400)
+    planned = B.derive_inputs(owed_beside_program(new_unit), {"scope": "[ap:UN5]", "role": "IMPLEMENTER"}, {})
+    assert planned["history_status"] == "owed" and not planned["permitted"], planned
+    assert planned["diagnostics"] == [], planned["diagnostics"]
+    late = B.derive_inputs(owed_beside_program(u2_open=False), {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert late["history_status"] == "history_invalid" and not late["permitted"], late
+    assert [d["message"] for d in owed_advanced(late)] == \
+        ["Execution advanced past the owed handoff of [ap:UN1]."], late["diagnostics"]
+    first = B.derive_inputs(owed_beside_program(new_unit, clocked(result("[ap:U5L1]", "[ap:UN5]"), 410)),
+                            {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert first["history_status"] == "history_invalid" and owed_advanced(first), first["diagnostics"]
+
+
+def test_owed_holds_the_next_chain_in_its_scope():
+    # Held: the next chain. A planned chain inside the certified unit stays held; a
+    # chain's owed FINAL still holds its unit's next chain, planned or existing, and
+    # the open-at-the-witness exemption is a sibling unit's alone — a later chain with
+    # a leg older than the GO is still past it.
+    B = engine()
+    chain6 = clocked(node("[ap:CH6]", "📁 Chain 6", "[ap:IM1]"), 400)
+    planned = B.derive_inputs(owed_beside_program(chain6), {"scope": "[ap:CH6]", "role": "IMPLEMENTER"}, {})
+    assert planned["history_status"] == "owed" and not planned["permitted"], planned
+    tree = chain3r2_owed_chain(closing="focused GO", sibling=True)
+    for n in tree["nodes"]:
+        clocked(n, {"[ap:GO]": 200, "[ap:FOCUSED]": 190}.get(n["id"], 100))
+    tree["nodes"].append(clocked(result("[ap:R2]", "[ap:CHAIN2]"), 150))
+    got = B.derive_inputs(tree, {"scope": "[ap:CHAIN2]", "role": "IMPLEMENTER"}, {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got
+    assert [d["message"] for d in owed_advanced(got)] == \
+        ["Execution advanced past the owed handoff of [ap:CHAIN]."], got["diagnostics"]
+
+
+def owed_wave_program(*, row_at=None):
+    """PROGRAM › Wave 1 certified at t=200 (its FINAL owed) › Wave 2, empty, or
+    holding Unit U3 with its first leg at `row_at`."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             clocked(node("[ap:WV1]", "Wave 1 · the bookkeeping", "[ap:PROG]"), 5),
+             clocked(node("[ap:WU1]", "Unit U1 · the bookkeeping", "[ap:WV1]"), 6),
+             clocked(result("[ap:WL1]", "[ap:WU1]"), 50),
+             clocked(node("[ap:WCERT]", "⚖️ DECISION · wave certified · Wave 1 · conductor", "[ap:WV1]",
+                          {"artifact": "Decision", "decision": "CERTIFIED: Wave 1."}), OWED_WITNESS_AT),
+             clocked(node("[ap:WV2]", "Wave 2 · the loop", "[ap:PROG]"), 7)]
+    if row_at is not None:
+        nodes += [clocked(node("[ap:WU3]", "Unit U3 · the loop", "[ap:WV2]"), 8),
+                  clocked(result("[ap:WL3]", "[ap:WU3]"), row_at)]
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+def test_owed_holds_a_later_wave():
+    # Held: a later wave, planned or existing — even one with a leg older than the
+    # witness (the exemption is a sibling unit's alone).
+    B = engine()
+    planned = B.derive_inputs(owed_wave_program(), {"scope": "[ap:WV2]", "role": "IMPLEMENTER"}, {})
+    assert planned["history_status"] == "owed" and not planned["permitted"], planned
+    for at in (300, 100):
+        got = B.derive_inputs(owed_wave_program(row_at=at), {"scope": "[ap:WU3]", "role": "IMPLEMENTER"}, {})
+        assert got["history_status"] == "history_invalid" and not got["permitted"], (at, got)
+        assert [d["message"] for d in owed_advanced(got)] == \
+            ["Execution advanced past the owed handoff of [ap:WV1]."], (at, got["diagnostics"])
+
+
+@pytest.mark.parametrize("closure", [
+    ("📁 Audit 1 · program build · clean-room closure · split", "ADJUDICATOR"),
+    ("📁 General audit 1 · whole program · 9b1c9659", None),
+    ("📁 Focused audit · whole program · 9b1c9659", "WHOLE_UNIT_AUDITOR"),
+], ids=["typed-closure", "title-only-general", "typed-whole-scope-under-a-focused-title"])
+def test_owed_holds_a_whole_scope_or_closure_audit(closure):
+    # Held: a whole-scope or closure audit that covers the owed scope — planned in U1
+    # itself, or existing at its parent after the witness. The audit's own typed role
+    # decides before its title words.
+    B = engine()
+    planned = B.derive_inputs(owed_beside_program(), {"scope": "[ap:UN1]", "role": "CLOSURE_AUDITOR"}, {})
+    assert planned["history_status"] == "owed" and not planned["permitted"], planned
+    title, role = closure
+    dock = node("[ap:PCLOS]", title, "[ap:PROG]", None,
+                note=block({"dispatch": {"role": role, "mode": "AUDIT"}}) if role else "")
+    got = B.derive_inputs(owed_beside_program(clocked(dock, 400)), {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got
+    assert [d["message"] for d in owed_advanced(got)] == \
+        ["Execution advanced past the owed handoff of [ap:UN1]."], got["diagnostics"]
+
+
+@pytest.mark.parametrize("audit", [
+    ("📁 Focused audit · U2 to main · b8ad04fd", None),
+    ("📁 Audit 2 · program leg · focused · 22981ebe", None),
+    ("📁 Audit 3 · program leg · 22981ebe", "FOCUSED_AUDITOR"),
+    ("📁 Fidelity audit 1 · a program PREFIX @rev 1", None),
+], ids=["focused-lead", "focused-field", "typed-focused", "fidelity-lead"])
+def test_owed_does_not_hold_a_focused_or_fidelity_audit(audit):
+    # A focused audit reviews one leg and a fidelity audit one account; neither is a
+    # whole-scope or closure audit, so one dispatched at the parent after the witness
+    # is not past the owed handoff (typed role first, then the canonical audit title).
+    B = engine()
+    title, role = audit
+    dock = node("[ap:PAUD2]", title, "[ap:PROG]", None,
+                note=block({"dispatch": {"role": role, "mode": "AUDIT"}}) if role else "")
+    got = B.derive_inputs(owed_beside_program(clocked(dock, 340)), {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert got["history_status"] == "owed" and got["permitted"], got
+    assert got["diagnostics"] == [], got["diagnostics"]
+
+
+def test_owed_without_a_usable_witness_clock_keeps_todays_reading():
+    # A missing or unreadable clock never witnesses anything: with no creation clock
+    # on the exit witness, no sibling unit can be shown open at it, so U2 still reads
+    # as past the owed handoff, as before the change.
+    B = engine()
+    tree = owed_beside_program()
+    for n in tree["nodes"]:
+        if n["id"] == "[ap:CERT]":
+            n.pop("created_at")
+            n.pop("modified_at")
+    got = B.derive_inputs(tree, {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got
+    assert owed_advanced(got), got["diagnostics"]
+
+
+def test_owed_frozen_child_keeps_its_lift_on_any_later_work():
+    # The frozen rule is unchanged: a frozen scope's owed FINAL that any later work
+    # at its parent has run past (here only a program-scope leg) is a Ledger note and
+    # its barrier lifts, exactly as before the change.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [d["code"] for d in got["diagnostics"]] == ["history_note"], got["diagnostics"]
+
+
+# The same on this program's real history ([ap:FEJ9TL] as it stood at 2026-12-06T11:58Z:
+# U1 certified by [ap:7D8G5N] at 11:15:01Z, its FINAL [ap:IZC04T] DRAFT under fidelity
+# review, U2 open with legs dispatched before and after that witness, and this leg's own
+# socket at the root). The snapshot is the reader's own inventory path (BookkeepingRuntime
+# through _context, the method of [ap:4KJOJA] §3's walk), pinned by its SHA-256; the
+# tests skip where it is absent.
+OWED_SNAPSHOT = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/"
+                     "cost-plan-046/owed-barrier/snap-FEJ9TL.json")
+OWED_SNAPSHOT_SHA256 = "ab14ecf954d5bba30e0f8ed216de8c7f41e1448c2f5d3c4c0b9bf65b37a07ca7"
+FEJ9TL_ROOT = "cd1826b1-3788-435e-afb8-258496c7c7a8"
+FEJ9TL_U1_IMPLEMENTATION = "ee50fbac-68fb-4987-9a17-1072587ad37d"
+FEJ9TL_AFTER_WITNESS = 1796560000.0  # 2026-12-06T12:26:40Z, after [ap:7D8G5N]'s 11:15:01Z
+FEJ9TL_U2_LEG_INPUTS = [
+    "[ap:GU2ROC]", "[ap:UQACUV]", "[ap:YTGG90]", "[ap:NJAP9I]", "[ap:18QH65]", "[ap:BK5CUZ]",
+    "[ap:OOILQQ]", "[ap:P7KIE9]", "[ap:TXXSIW]", "[ap:N7OKHK]", "[ap:CKV00X]", "[ap:7MDCHH]",
+    "[ap:GPTPC0]", "[ap:IH7NRH]", "[ap:5I0S0D]", "[ap:QKOMQ5]", "[ap:WGESOK]", "[ap:O9D14Q]",
+    "[ap:J22GHS]", "[ap:KVAY7M]", "[ap:BECJN7]", "[ap:85AAUC]", "[ap:ZUVHTH]", "[ap:9PCE8O]",
+    "[ap:NWAXOL]", "[ap:DJQOUH]", "[ap:URSBU2]", "[ap:B2PPIE]"]
+
+
+@pytest.fixture(scope="module")
+def fej9tl_owed():
+    if not OWED_SNAPSHOT.exists():
+        pytest.skip(f"the FEJ9TL owed-barrier snapshot is not present at {OWED_SNAPSHOT}")
+    raw = OWED_SNAPSHOT.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == OWED_SNAPSHOT_SHA256
+    return json.loads(raw)
+
+
+def fej9tl_node(handle, title, parent, note=""):
+    """One row added to the real snapshot, created after U1's exit witness."""
+    return {"id": "owed-barrier-" + handle[4:-1].lower(), "ap_id": handle, "parent_id": parent,
+            "name": f"{handle} {title}", "note": note, "completed": False, "tags": [],
+            "created_at": FEJ9TL_AFTER_WITNESS, "modified_at": FEJ9TL_AFTER_WITNESS}
+
+
+def fej9tl_with(value, *extra):
+    # The reader never mutates its input (inventory_row builds new rows), so a
+    # shallow copy with the extra rows appended last under their parents suffices.
+    return {**value["tree"], "nodes": list(value["tree"]["nodes"]) + list(extra)}
+
+
+def test_owed_real_fej9tl_admits_a_u2_leg_while_u1s_final_is_owed(fej9tl_owed):
+    # Red at b8ad04fd: "Execution advanced past the owed handoff of [ap:FZ89ON]."
+    # refused every scripted step — U2's next leg, and the certification page's own
+    # FINAL dispatch that Conductor -046 met (its run block's next.dispatch:
+    # CONSOLIDATOR at U1, kind FINAL). After the change both are permitted and the
+    # program reads owed; the only diagnostics left are the two frozen chains'
+    # Ledger notes (U1-OWED2).
+    B = engine()
+    tree, policy = fej9tl_owed["tree"], fej9tl_owed["policy"]
+    for step in ({"scope": "[ap:27CKV3]", "role": "IMPLEMENTER"},
+                 {"scope": "[ap:FZ89ON]", "role": "CONSOLIDATOR", "kind": "FINAL",
+                  "target": {"ap": "[ap:FZ89ON]", "version": "U1 FINAL, rev 1"}}):
+        got = B.derive_inputs(tree, step, policy)
+        assert not owed_advanced(got), (step, got["diagnostics"])
+        assert got["history_status"] == "owed" and got["permitted"], (step, got["diagnostics"])
+        assert {d["code"] for d in got["diagnostics"]} <= {"history_note"}, got["diagnostics"]
+
+
+def test_owed_real_fej9tl_u2_leg_reads_the_last_accepted_frontier(fej9tl_owed):
+    # A U2 leg beside U1's owed FINAL derives exactly the reading set it derived
+    # before the change: nothing under U1 — never the DRAFT FINAL [ap:IZC04T] —
+    # and the program's accepted frontier otherwise.
+    B = engine()
+    got = B.derive_inputs(fej9tl_owed["tree"], {"scope": "[ap:27CKV3]", "role": "IMPLEMENTER"},
+                          fej9tl_owed["policy"])
+    assert [i["ap"] for i in got["inputs"]] == FEJ9TL_U2_LEG_INPUTS, got["inputs"]
+    t = B._Tree(fej9tl_owed["tree"])
+    u1 = t.resolve("[ap:FZ89ON]")
+    inside = []
+    for item in got["inputs"]:
+        try:
+            found = t.resolve(item["ap"])
+        except B.BookkeepingError:
+            continue  # a standing input outside this program's tree
+        if t.below(found, u1):
+            inside.append(item["ap"])
+    assert inside == [], got["inputs"]
+
+
+def test_owed_real_fej9tl_still_holds_the_four_cases(fej9tl_owed):
+    # The four held cases on the real history, each refused: the next chain in U1, a
+    # new unit's first dispatch (and, once it has a row after the witness, history
+    # advanced past U1's owed handoff), a later wave, and a closure or whole-scope
+    # audit over U1 (planned in U1, or existing at the program root).
+    B = engine()
+    policy = fej9tl_owed["policy"]
+    chain = fej9tl_node("[ap:OWBCH6]", "📁 Chain 6 · after the certification", FEJ9TL_U1_IMPLEMENTATION)
+    got = B.derive_inputs(fej9tl_with(fej9tl_owed, chain), {"scope": "[ap:OWBCH6]", "role": "IMPLEMENTER"}, policy)
+    assert got["history_status"] == "owed" and not got["permitted"], got["diagnostics"]
+    unit = fej9tl_node("[ap:OWBU5]", "Unit U5 · a new unit after the certification", FEJ9TL_ROOT)
+    got = B.derive_inputs(fej9tl_with(fej9tl_owed, unit), {"scope": "[ap:OWBU5]", "role": "IMPLEMENTER"}, policy)
+    assert got["history_status"] == "owed" and not got["permitted"], got["diagnostics"]
+    first = fej9tl_node("[ap:OWBU5L]", "⚖️ DISPATCHED · RESULT · U5 Leg 1 · contract [ap:OWBU5]", "owed-barrier-owbu5")
+    wave = fej9tl_node("[ap:OWBW2]", "Wave 2 · a later wave", FEJ9TL_ROOT)
+    wave_unit = fej9tl_node("[ap:OWBW2U]", "Unit U6 · in the later wave", "owed-barrier-owbw2")
+    wave_leg = fej9tl_node("[ap:OWBW2L]", "⚖️ DISPATCHED · RESULT · U6 Leg 1 · contract [ap:OWBW2U]",
+                           "owed-barrier-owbw2u")
+    closure = fej9tl_node("[ap:OWBAUD]", "📁 Audit 1 · program build · clean-room closure · split", FEJ9TL_ROOT,
+                          note=block({"dispatch": {"role": "ADJUDICATOR", "mode": "AUDIT"}}))
+    for extra in ((unit, first), (wave, wave_unit, wave_leg), (closure,)):
+        got = B.derive_inputs(fej9tl_with(fej9tl_owed, *extra), {"scope": "[ap:27CKV3]", "role": "IMPLEMENTER"},
+                              policy)
+        assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+        assert [d["message"] for d in owed_advanced(got)] == \
+            ["Execution advanced past the owed handoff of [ap:FZ89ON]."], got["diagnostics"]
+    got = B.derive_inputs(fej9tl_owed["tree"], {"scope": "[ap:FZ89ON]", "role": "CLOSURE_AUDITOR"}, policy)
+    assert got["history_status"] == "owed" and not got["permitted"], got["diagnostics"]

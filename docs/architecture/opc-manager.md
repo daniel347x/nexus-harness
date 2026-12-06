@@ -20,6 +20,7 @@ flowchart TD
     OC["OpenCodeManagers: Manager, ses_ID"]
     Native["Antigravity Runtime: Manager or worker, agy-UUID"]
     ACP["Existing ACP owner: launch, send, resume and native fork"]
+    ClaudeControl["Claude Host.dispatch<br/>send, receipt and reconnect"]
     Store["Store: committed native rows, input receipts and execution facts"]
     Rows["Runtime.events: immutable stored native conversation pages"]
     NativeReduce["reduce_antigravity: one stored-prefix reducer and witness"]
@@ -61,7 +62,9 @@ flowchart TD
     Rows --> Bridge
     Native --> Identity
     View -->|"Explicit idle Send or same-execution reconnect"| Bridge
-    Bridge -->|"Existing send, receipt and resume operations"| ACP
+    Bridge -->|"Antigravity send, receipt and resume operations"| ACP
+    Bridge -->|"Claude Send, receipt and reconnect"| ClaudeControl
+    ClaudeControl -->|"NativeSession.send and Host.reconnect"| CC
     Fork -->|"Existing native fork operation"| ACP
     Store --> Cut
     Cut -->|"Proved parent delivery stays provenance-only"| ACP

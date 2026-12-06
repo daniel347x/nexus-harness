@@ -534,7 +534,7 @@ def _integer(value, name, low, high):
 #   id=opc-history@HistoryArchive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The /api/history/ reader (§3.8): opens the archive read-only on the first request (path from oc_history_settings at every request; absent = empty, never cached; unreadable or tableless = 503), one connection behind one lock, one read transaction per answer; rows from host_row_fields/opencode_row plus stored columns; bodies only for glance/events.,
+#   comment=Read stored History for all three runtimes through one locked read-only connection and one transaction per answer; absent archives are empty and unreadable or incomplete schemas return unavailable. Lists use stored columns and telemetry; glance and events decode reduced bodies without live reads or Send authority.,
 # ]
 class HistoryArchive:
     """The pane's one History reader. Nothing is opened until a /api/history/* request asks."""
@@ -740,7 +740,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.trimmed,
     #   slice_labels=opc-history,opc-pane,
     #   kind=ast,
-    #   comment=GET /api/history/trimmed: trimmed = {program core: count} of archived sessions whose live copy History's trim deleted (sessions.pruned_at set; both backends, any age; a restored session clears it), read from the program_core index; the Programs pane's '(N trimmed into 📦 History)' on each program row. No parameters, no body.,
+    #   comment=Count archived program members whose live copies History deleted, using sessions.pruned_at; restore clears the mark. Current trimming covers Claude and OpenCode while Neon stays exempt. Reads metadata only for the live Programs pane's trimmed count.,
     # ]
     def trimmed(self) -> dict:
         """How many of each program's conversations were trimmed from the live stores into History."""

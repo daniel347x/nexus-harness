@@ -285,9 +285,9 @@ def state_node(root, rows):
 
 # @beacon[
 #   id=oc-registry@state_record,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,opc-archive,opc-program-core,
 #   kind=ast,
-#   comment=MasterSpec §9.2, the one ConductorState every reader takes: the root's program_interface.state pointer resolved among the program's rows, else the one root child titled ⚙️ ConductorState ·. A pointer that resolves to no single node, two titled children, or a state that does not parse is an error naming the node; no reader falls through to another page.,
+#   comment=Read canonical ConductorState through program_interface.state or the one exact titled root child; ambiguous identity or unreadable YAML is an error rather than another state page or a native session verdict.,
 # ]
 def state_record(root, rows):
     """{'node', 'state', 'pointer', 'source', 'error'}: the program's one ConductorState, decoded (§9.2)."""
@@ -389,9 +389,9 @@ async def write_state_pointer(wf, program):
 
 # @beacon[
 #   id=oc-registry@read_registry,
-#   slice_labels=opc-basic,opc-boom,opc-claude-seats,
+#   slice_labels=opc-basic,opc-boom,opc-claude-seats,opc-program-core,
 #   kind=ast,
-#   comment=The shared full or live-only Conductor registry reader; follows every archive part in order (§9.1, archive_parts), resolving exact inventory handles before archive I/O, loads history only on demand, caches every part by root-published revision, preserves numeric order and root-authoritative copies, and reports unavailable history (any part) rather than returning a partial registry.,
+#   comment=Read live Conductor bindings or merge every archived part in numeric order using exact inventory then revision-cached history; root copies remain authoritative and an unreadable part never becomes a shorter registry.,
 # ]
 async def read_registry(wf, note, *, history=True, cache=True, inventory=None):
     """Full or live-only registry, using a supplied inventory before any archive I/O, across every part (§9.1)."""
@@ -751,9 +751,9 @@ async def _publish_rows(wf, program, parts, records):
 
 # @beacon[
 #   id=oc-registry@move_closed_rows,
-#   slice_labels=opc-basic,opc-claude-seats,opc-archive,
+#   slice_labels=opc-basic,opc-claude-seats,opc-archive,opc-program-core,
 #   kind=ast,
-#   comment=Moves closed Conductor rows to the untagged sessions archive's open part with exact row comments intact, closing a part that would pass PART_BYTES and starting the next (§9.1, close_part: frozen, never written again); archive acknowledgement and readback precede targeted root removal, interrupted copies converge by number, and the full reader retains numeric history across every part.,
+#   comment=Archive authored closed Conductor rows with exact comments and numeric identity; acknowledge and read back each copy before root removal and rotate full parts without deleting native sessions or interpreting closed as process death.,
 # ]
 async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason=None, close_all=False):
     """Close selected rows and compact all already-closed rows; never infer closure from idle.

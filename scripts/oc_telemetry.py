@@ -637,7 +637,7 @@ def load_claude(path: Path, cached: dict | None) -> tuple[dict, str]:
 #   id=oc-telemetry@ClaudePhaseParser,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Decodes own host frames into native request/block/dispatch clocks plus executed test/refresh/wait facts and explicit task joins; background identities use generation/task/run and retained receipts. Native durations survive; narration/children remain separate. No Store import or host writes.,
+#   comment=Decodes own host frames into native request/block/dispatch clocks plus executed test/refresh/wait facts and explicit task joins; background identities use generation/task/run and retained receipts. Collected block-stop working_store markers keep boundary clocks and final tool-input classification while setting fragment stats to None with stream_deltas_collected; repeated wrapper UUIDs stay scoped by frame kind/subtype. Native durations survive; narration/children remain separate. No Store import or host writes.,
 # ]
 class ClaudePhaseParser:
     """Compact, JSON-serializable host stream state, independent of copied native transcript history.
@@ -707,10 +707,16 @@ class ClaudePhaseParser:
             return
         identity = str(frame.get("uuid") or "")
         if identity and typ in ("stream_event", "assistant", "user", "system"):
-            key = gen + ":" + identity
-            if key in self.seen:
-                return
-            self.seen.add(key)
+            if typ == "stream_event":
+                ev = frame.get("event") if isinstance(frame.get("event"), dict) else {}
+                sub_ev = ev.get("type")
+                key = None if sub_ev == "content_block_delta" else f"{gen}:stream_event:{sub_ev}:{ev.get('index')}:{identity}"
+            else:
+                key = f"{gen}:{typ}:{identity}"
+            if key is not None:
+                if key in self.seen:
+                    return
+                self.seen.add(key)
         if typ == "system":
             sub = frame.get("subtype")
             if sub == "api_retry":
@@ -824,10 +830,21 @@ class ClaudePhaseParser:
                     if not part.get("final_received"):
                         part["input_json"] = part.get("input_json", "") + delta["partial_json"]
             elif sub == "content_block_stop" and part is not None:
+                ws = detail.get("working_store") if isinstance(detail, dict) else None
+                deltas_collected = (isinstance(ws, dict) and ws.get("schema") == 1
+                                    and ws.get("deltas_collected") is True)
+                if deltas_collected:
+                    part["delta_count"] = None
+                    part["input_chars"] = None
+                    part["deltas_collected"] = True
+                    part.pop("input_json", None)
+                    if "stream_deltas_collected" not in clock["flags"]:
+                        clock["flags"].append("stream_deltas_collected")
                 if part["type"] == "tool":
                     part["input_completed"] = at
                     part.setdefault("ran", part.get("final_at", at))
-                    self._input(step, part)
+                    if not deltas_collected:
+                        self._input(step, part)
                 else:
                     part["completed"] = at
             elif sub == "message_delta":
@@ -889,11 +906,25 @@ class ClaudePhaseParser:
             part.pop("input_json", None)
 
 
+def _working_store_revision(body) -> int:
+    """Own-sid working-store revision from working_store.body JSON, defaulting to 0 when absent."""
+    if not body:
+        return 0
+    try:
+        data = json.loads(body) if isinstance(body, str) else body
+    except ValueError:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    rev = data.get("revision")
+    return rev if type(rev) is int and rev >= 0 else 0
+
+
 # @beacon[
 #   id=oc-telemetry@claude_phase_steps,
 #   slice_labels=opc-basic,opc-pane,opc-rows,
 #   kind=ast,
-#   comment=Read native phase clocks from event arrival times and exact stdout frames, including stream boundaries and tool-input deltas. Cache parser state by host file identity and event head; absent recordings report unavailable. Compact History and the native transcript do not supply these clocks.,
+#   comment=Read native phase clocks from event arrival times and exact stdout frames, including stream boundaries, final tool inputs, and collected block-stop working_store markers (fragment stats unknown with stream_deltas_collected). Cache parser state by host file identity, own-sid working_store source_revision read in the same read-only snapshot, and event head; absent recordings report unavailable. Compact History and the native transcript do not supply these clocks.,
 # ]
 def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
     """(own host steps, unavailable reason); no host IPC/migration/configuration or token-rate inference."""
@@ -902,41 +933,95 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
         return [], "no host stream recording (native transcript alone has no argument/dispatch start clocks)"
     sid = (s.get("record") or {}).get("native_uuid") or s["sid"].removeprefix("cc-")
     cache_key = s["sid"] + "-claude-phases"
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as con:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
         con.row_factory = sqlite3.Row
-        head = con.execute("select coalesce(max(seq),0) from events where sid=?", (sid,)).fetchone()[0]
+        has_ws = con.execute(
+            "select 1 from sqlite_master where type='table' and name='working_store'"
+        ).fetchone() is not None
+        if has_ws:
+            head, ws_body = con.execute(
+                "select (select coalesce(max(seq),0) from events where sid=?), "
+                "(select body from working_store where sid=?)",
+                (sid, sid),
+            ).fetchone()
+            source_revision = _working_store_revision(ws_body)
+        else:
+            head = con.execute("select coalesce(max(seq),0) from events where sid=?", (sid,)).fetchone()[0]
+            source_revision = 0
         if not head:
             return [], "no host stream recording for this session (transcript-only history)"
         identity = [str(path), path.stat().st_ino]
         cached = cache_get(cache_key) if use_cache else None
-        valid = cached and cached.get("host_ident") == identity and cached.get("max_seq", 0) <= head
+        valid = bool(
+            cached and cached.get("host_ident") == identity
+            and cached.get("source_revision", 0) == source_revision
+            and cached.get("max_seq", 0) <= head
+        )
         if valid and cached["max_seq"] == head:
             return cached["steps"], None if cached.get("streams") else "host recording has no partial stream clocks"
-        parser = ClaudePhaseParser(cached if valid else None)
-        after = cached["max_seq"] if valid else 0
-        files = {}
-        try:
-            for row in con.execute("select seq,generation,time,kind,detail,offset,length,stream from events "
-                                   "where sid=? and seq>? and seq<=? order by seq", (sid, after, head)):
-                event = dict(row)
-                frame = None
-                if row["kind"] in ("native_frame", "unknown_frame") and row["stream"] == "stdout":
-                    gen = row["generation"]
-                    if gen not in files:
-                        files[gen] = (path.parent / sid / f"g{gen:06d}" / "stdout.bin").open("rb")
-                    files[gen].seek(row["offset"])
-                    raw = files[gen].read(row["length"])
-                    if len(raw) != row["length"]:
-                        raise OSError(f"incomplete host raw frame at event {row['seq']}")
-                    try:
-                        frame = json.loads(raw)
-                    except (ValueError, UnicodeError):
-                        event["kind"] = "malformed_frame"
-                parser.feed(event, frame)
-        finally:
-            for file in files.values():
-                file.close()
-    state = {**parser.state(), "host_ident": identity, "max_seq": head}
+
+        def scan(start_after: int, base_state: dict | None):
+            parser = ClaudePhaseParser(base_state)
+            snap_head, snap_rev = head, source_revision
+            files = {}
+            try:
+                if has_ws:
+                    rows_iter = con.execute(
+                        "with snap as ("
+                        "select (select coalesce(max(seq),0) from events where sid=?) as snap_head, "
+                        "(select body from working_store where sid=?) as snap_ws"
+                        ") "
+                        "select e.seq,e.generation,e.time,e.kind,e.detail,e.offset,e.length,e.stream,"
+                        "snap.snap_head,snap.snap_ws "
+                        "from snap left join events e on e.sid=? and e.seq>? and e.seq<=snap.snap_head "
+                        "order by e.seq",
+                        (sid, sid, sid, start_after),
+                    )
+                else:
+                    rows_iter = con.execute(
+                        "select seq,generation,time,kind,detail,offset,length,stream from events "
+                        "where sid=? and seq>? and seq<=? order by seq",
+                        (sid, start_after, head),
+                    )
+                first_row = True
+                for row in rows_iter:
+                    if has_ws and first_row:
+                        snap_head = row["snap_head"]
+                        snap_rev = _working_store_revision(row["snap_ws"])
+                        first_row = False
+                        if base_state is not None and (snap_rev != source_revision or snap_head < start_after):
+                            return None, snap_head, snap_rev
+                    if row["seq"] is None:
+                        continue
+                    event = {k: row[k] for k in ("seq", "generation", "time", "kind", "detail", "offset", "length", "stream")}
+                    frame = None
+                    if row["kind"] in ("native_frame", "unknown_frame") and row["stream"] == "stdout":
+                        gen = row["generation"]
+                        if gen not in files:
+                            files[gen] = (path.parent / sid / f"g{gen:06d}" / "stdout.bin").open("rb")
+                        files[gen].seek(row["offset"])
+                        raw = files[gen].read(row["length"])
+                        if len(raw) != row["length"]:
+                            raise OSError(f"incomplete host raw frame at event {row['seq']}")
+                        try:
+                            frame = json.loads(raw)
+                        except (ValueError, UnicodeError):
+                            event["kind"] = "malformed_frame"
+                    parser.feed(event, frame)
+            finally:
+                for file in files.values():
+                    file.close()
+            return parser, snap_head, snap_rev
+
+        if valid:
+            parser, head, source_revision = scan(cached["max_seq"], cached)
+            if parser is None:
+                parser, head, source_revision = scan(0, None)
+        else:
+            parser, head, source_revision = scan(0, None)
+    if not head:
+        return [], "no host stream recording for this session (transcript-only history)"
+    state = {**parser.state(), "host_ident": identity, "source_revision": source_revision, "max_seq": head}
     if use_cache:
         cache_put(cache_key, state)
     return parser.steps, None if parser.streams else "host recording has no partial stream clocks"
@@ -2913,6 +2998,7 @@ CLAUDE_PHASE_FLAGS = {
     "native_recording_gap": "host recording has missing/malformed/unsupported frames; missing time is not reconstructed",
     "native_unclosed_stream": "another response began before this stream closed; no duration extrapolated",
     "native_redacted_thinking": "redacted thinking block: only its observed window, never reconstructed content",
+    "stream_deltas_collected": "stream input deltas were collected after finalization; fragment counts/size and buffered-input detection are unknown, not zero",
 }
 CLAUDE_PHASE_NOTE = ("Claude: thinking = native thinking-block window, not pure compute; witnessed narration is excluded. "
                      "Writing = observed argument streaming, not hidden buffered generation. Tools = dispatch-to-result "
@@ -3407,7 +3493,7 @@ def phase_step(step: dict) -> dict:
 #   id=oc-telemetry@claude_phase_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Measures native TTFT/thinking excluding narration, observed arguments and dispatch-to-result tools; tests/refresh/other and helper waits use interval unions. Retries stay separate; buffering and clock disagreements remain flags, never compute-time claims.,
+#   comment=Measures native TTFT/thinking excluding narration, observed arguments and dispatch-to-result tools; tests/refresh/other and helper waits use interval unions. Retries stay separate; buffering, clock disagreements, and stream_deltas_collected remain explicit flags without fabricating collected fragment stats or compute-time claims.,
 # ]
 def claude_phase_step(step: dict) -> dict:
     """Native stream windows, not a claim of pure reasoning compute or tool-body duration.
@@ -3419,6 +3505,8 @@ def claude_phase_step(step: dict) -> dict:
     start, end = c.get("created"), c.get("completed")
     keys = {**STEP_PHASES, **CLAUDE_EXTRA_PHASES}
     flags = list(dict.fromkeys(c.get("flags", [])))
+    if any(p.get("deltas_collected") for p in c.get("parts", [])):
+        flags.append("stream_deltas_collected")
     spans = {key: [] for key in keys if key != "other"}
     tool_spans = {"tests": [], "refresh": [], "other": []}
     rec = {"idx": step["i"], "id": step.get("id"), "backend": "claude", "generation": c["generation"],

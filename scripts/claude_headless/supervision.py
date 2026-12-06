@@ -354,11 +354,12 @@ class Supervisor:
     #   id=opc@Supervisor.incident,
     #   slice_labels=opc-basic,opc-claude-restart,opc-rows,
     #   kind=ast,
-    #   comment=Single incident producer with stable-key dedupe: dual-writes the full incident body (including permission request_raw) into both events.detail via Store.event and keyed incidents.body; attention updates a real session only, and an unreadable UUID uses record=None plus sid with unknown generation and never saves a stand-in over damaged bytes.,
+    #   comment=Single incident producer with stable-key dedupe: atomically writes canonical v2 incidents.body (flat current SQL routing fields, immutable _event metadata, one immutable detail with request_ref on permission requests) and a tiny reference event in events.detail inside one Store.batch before the synchronous row hook runs; attention updates a real session only, and an unreadable UUID uses record=None plus sid with unknown generation and never saves a stand-in over damaged bytes.,
     # ]
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None, *, sid=None):
         """record=None names an undecodable row: persist the incident, never a replacement session."""
+        from .store import decode_incident, encode_incident
         if record is None:
             if sid is None:
                 raise ValueError('an incident without a record requires its UUID')
@@ -373,20 +374,24 @@ class Supervisor:
                 'generation': gen, 'time': self.clock(), 'category': category, 'handler': handler,
                 'source_cursor': source_cursor, 'message_uuids': mids or [], 'detail': detail or {},
                 'task_acceptance': 'unjudged', 'escalation': escalation(record, category) if attention else None}
-        # Store.event's host rows hook projects this incident in its append batch, including ended sessions.
-        cursor = self.store.event(sid, gen, 'incident', body)
-        body['cursor'] = cursor
-        self.store.put('incidents', sid, body, key)
-        if attention and record is not None:
-            ids = record.setdefault('pending_escalations', [])
-            if key not in ids:
-                ids.append(key)
-            self.store.put('sessions', sid, record)
-            session = self.host.sessions.get(sid)
-            if session is not None and session.record is not record:
-                session.update(pending_escalations=ids)
+        # Atomic canonical v2 insertion before the reference event so Store.replay and the synchronous
+        # row hook see original metadata in the same Store.batch without opening raw files.
+        with self.store.batch():
+            stored = encode_incident(body, cursor=None)
+            self.store.put('incidents', sid, stored, key)
+            cursor = self.store.event(sid, gen, 'incident', {'storage_version': 2, 'incident_id': key})
+            stored['cursor'] = cursor
+            self.store.put('incidents', sid, stored, key)
+            if attention and record is not None:
+                ids = record.setdefault('pending_escalations', [])
+                if key not in ids:
+                    ids.append(key)
+                self.store.put('sessions', sid, record)
+                session = self.host.sessions.get(sid)
+                if session is not None and session.record is not record:
+                    session.update(pending_escalations=ids)
         self.host.changed.set()
-        return body
+        return decode_incident(stored, view='current')
 
     # @beacon[
     #   id=opc@Supervisor.activity,
@@ -449,7 +454,7 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.result,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=Classifies terminal results from same-generation primary assistant and rate facts. Confirmed annual failure retains exact recovery and explicit zero-result proof for a never-reached input; unknown effects never replay and weekly lockout keeps its halt.,
     # ]
@@ -869,7 +874,7 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.proved_loss,
-    #   slice_labels=opc-basic,opc-claude-restart,
+    #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
     #   kind=ast,
     #   comment=The one proved-loss classifier: retain exact login expiry before the distinct quota, interruption and crash cases. An unconfirmed annual auth hint is retained rather than treated as either a login failure or a generic resume.,
     # ]
@@ -1028,7 +1033,7 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.tick,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
     #   comment=The one-second supervision pass over what is live and what is due only (contract rev 1 §9): the host's lifecycle tick, the notice and sign-in passes, silence and quota-close for each live session, then each recovery the agenda names as due (a recovery's row read by its key); a recovery whose attention was set and that is no longer due passes. Without an agenda (a stand-in host), every recovery row, as before.,
     # ]
@@ -1367,18 +1372,20 @@ class Supervisor:
         body = self.store.get('incidents', sid, incident_id)
         if body is None:
             raise ValueError('unknown incident')
+        # Mutate only flat current disposition and escalation status; _event and detail stay immutable.
         body['disposition'] = disposition
-        if body.get('escalation'):
-            body['escalation']['status'] = 'acknowledged'
-        self.store.put('incidents', sid, body, incident_id)
-        record = self.host.state(sid)
-        record['pending_escalations'] = [i for i in record.get('pending_escalations', []) if i != incident_id]
-        self.store.put('sessions', sid, record)
-        if sid in self.host.sessions:
-            self.host.sessions[sid].update(pending_escalations=record['pending_escalations'])
-        self.incident(record, 'incident_disposition', source_cursor=body['cursor'],
-                      detail={'incident_id': incident_id, 'disposition': disposition},
-                      key=incident_id + ':disposition:' + hashlib.sha256(disposition.encode()).hexdigest())
+        if isinstance(body.get('escalation'), dict):
+            body['escalation'] = {**body['escalation'], 'status': 'acknowledged'}
+        with self.store.batch():
+            self.store.put('incidents', sid, body, incident_id)
+            record = self.host.state(sid)
+            record['pending_escalations'] = [i for i in record.get('pending_escalations', []) if i != incident_id]
+            self.store.put('sessions', sid, record)
+            if sid in self.host.sessions:
+                self.host.sessions[sid].update(pending_escalations=record['pending_escalations'])
+            self.incident(record, 'incident_disposition', source_cursor=body['cursor'],
+                          detail={'incident_id': incident_id, 'disposition': disposition},
+                          key=incident_id + ':disposition:' + hashlib.sha256(disposition.encode()).hexdigest())
         return body
 
     def resolve_recovery(self, sid, recovery_id, disposition):

@@ -1006,9 +1006,9 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 
 # @beacon[
 #   id=claude-headless@build_launch,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Builds a native launch using bound snapshot settings, role policy and context helper, recording companion_source and quick-worker doctrine SHA-256 on fresh launches while preserving stored warm/fork/resume snapshots unchanged.,
+#   comment=Builds fixed native launches from bound settings and role policy; resumes retain primary snapshots with URL-only MCP migration, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance.,
 # ]
 def build_launch(
     run_dir: Path,

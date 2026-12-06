@@ -80,7 +80,7 @@ def _settlement_holds(record, *, require_native=None, ignore_control=None, autom
 
 # @beacon[
 #   id=opc@process_settlement_blockers,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Shared close/collector/restart holds via typed hold codes and advisory flags; durable escalations are review-only and survive collection. Automatic collection retains the other marker holds; operator close/restart reports advisory markers by their typed flag. Silence is never settlement.,
 # ]
@@ -130,7 +130,7 @@ def owner_proved_gone(record):
 
 # @beacon[
 #   id=opc@reconnect_blockers,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=The one reconnect rule for host and pane: plain-words reasons (each naming the way out) why Send cannot reconnect an ended Manager; dead-generation markers never block once the owner is proved gone.,
 # ]

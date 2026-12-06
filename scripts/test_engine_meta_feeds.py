@@ -191,10 +191,13 @@ class FakeHost:
     """A scratch Claude host on a Unix socket, spoken to over the real wire (an 8-byte length, then JSON) by the real
     client: ``health``, ``receipt`` and ``replay`` from an in-memory log, as the host's ``Store.replay`` answers (every
     session's events in one sequence; a page of one session's events after a cursor). ``refuse`` names verbs it
-    answers with an error."""
+    answers with an error. ``retentions`` gives a session's replay pages their schema-1 retention block (a list is
+    consumed page by page), ``gaps`` says which sessions answer ``gap: True``, and ``on_replay`` observes each page."""
 
     def __init__(self, path: str):
         self.path, self.events, self.receipts, self.calls, self.refuse = path, [], {}, [], set()
+        self.retentions, self.gaps, self.replays = {}, {}, {}
+        self.on_replay = None
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(path)
         self.server.listen(16)
@@ -218,13 +221,24 @@ class FakeHost:
         if method == "receipt":
             return self.receipts.get((params["execution_id"], params["message_uuid"]))
         if method == "replay":
+            sid = params["execution_id"]
             after = int(str(params.get("cursor") or "host-1:0").rpartition(":")[2])
-            mine = [e for e in self.events if e["seq"] > after and e["sid"] == params["execution_id"]]
+            mine = [e for e in self.events if e["seq"] > after and e["sid"] == sid]
             page = mine[:min(int(params.get("limit") or 100), 500)]
-            return {"events": [{"cursor": f"host-1:{e['seq']}", "kind": e["kind"], "time": e["time"],
-                                "detail": e["detail"]} for e in page],
-                    "cursor": f"host-1:{page[-1]['seq'] if page else after}", "has_more": len(mine) > len(page),
-                    "gap": False}
+            index = self.replays.get(sid, 0)
+            self.replays[sid] = index + 1
+            if self.on_replay:
+                self.on_replay(sid, index)
+            retention = self.retentions.get(sid)
+            if isinstance(retention, list):
+                retention = retention[min(index, len(retention) - 1)]
+            reply = {"events": [{"cursor": f"host-1:{e['seq']}", "kind": e["kind"], "time": e["time"],
+                                 "detail": e["detail"]} for e in page],
+                     "cursor": f"host-1:{page[-1]['seq'] if page else after}", "has_more": len(mine) > len(page),
+                     "gap": bool(self.gaps.get(sid, False))}
+            if retention is not None:
+                reply["retention"] = dict(retention)         # the page's own session's working-store metadata
+            return reply
         raise ValueError(f"no verb {method}")
 
     def _serve(self):
@@ -325,3 +339,99 @@ def test_claude_inputs_start_where_no_unseen_one_can_precede_and_doubt_what_the_
 
     taken, complete = host.inputs(sid, "b", "never-received", after=T0)     # no receipt: it reads unknown
     assert (taken, complete) == ([{"id": "never-received", "stamp": None, "read": False}], True)
+
+
+def test_claude_retention_coverage_and_revision_walk(fake_host, monkeypatch):
+    """§6: a recognized schema-1 retentive tick collection reads its inputs whole; a gap the host cannot classify, a
+    whole forget, an unknown coverage schema, and this session's own revision moving mid-walk are the doubt rule."""
+    monkeypatch.setattr(feeds, "REPLAY_LIMIT", 4)      # a small page: the walk really walks
+    monkeypatch.setattr(feeds, "REPLAY_STEP", 2)       # and probes back from the newest input, as a live walk does
+
+    def coverage(through, revision=3):
+        """One replay page's own-session retention: a schema-1 working-store stamp and inputs-complete coverage."""
+        return {"schema": 1, "revision": revision, "through": through, "reason": "finalized_stream_compaction",
+                "complete": {"rows": True, "activity": True, "inputs": True, "incidents": True, "raw_events": False}}
+
+    def newest_only(uid, cause, sender="manager"):
+        return [{"id": uid, "stamp": stamp(cause, sender), "read": True}]
+
+    # a) a finalized tick the host compacted (its streamed content deltas are gone) still lists every user input,
+    #    in order, through a permission answer that is not an input.
+    sid = "cc-33333333-0000-0000-0000-000000000003"
+    fake_host.take(sid, "u1", T0, stamp("launch", "manager"))
+    fake_host.add(sid, "native_frame", T0 + 0.1, type="assistant")           # what the compacted stream left behind
+    fake_host.add(sid, "stdin_intent", T0 + 0.2, intent_kind="permission", message_uuid="not-an-input", request_id="r1")
+    fake_host.take(sid, "u2", T0 + 0.3, stamp("steer", "manager"))
+    fake_host.add(sid, "native_frame", T0 + 0.4, type="assistant")
+    fake_host.take(sid, "u3", T0 + 0.5, stamp("follow-up", "conductor"))
+    fake_host.gaps[sid] = True
+    fake_host.retentions[sid] = coverage(len(fake_host.events))
+    taken, complete = HostClaude().inputs(sid, "u1", "u3", after=None)
+    assert ([t["id"] for t in taken], complete) == (["u2", "u3"], True)
+    assert taken[0]["stamp"] == stamp("steer", "manager") and taken[1]["stamp"] == stamp("follow-up", "conductor")
+    assert all(t["read"] for t in taken)
+
+    # b) another session's own revision moving while this one walks (probes and pages alike) never invalidates it.
+    sid1 = "cc-44444444-0000-0000-0000-000000000004"
+    sid2 = "cc-55555555-0000-0000-0000-000000000005"
+    fake_host.take(sid1, "s1-seen", T0 + 10, stamp("launch", "conductor"))
+    fake_host.take(sid2, "s2-own", T0 + 10, stamp("steer", "manager"))
+    order = ["s1-a", "s1-b", "s1-c", "s1-d", "s1-newest"]
+    for n, uid in enumerate(order):
+        fake_host.add(sid1, "native_frame", T0 + 11 + n, type="assistant")
+        fake_host.take(sid1, uid, T0 + 11.5 + n, stamp("steer", "manager"))
+    fake_host.retentions[sid1] = coverage(len(fake_host.events))
+    fake_host.retentions[sid2] = coverage(len(fake_host.events))
+    moved = []
+
+    def move_the_other_session(served, index):
+        if served == sid1 and index == 3 and not moved:     # after the probe pages, as the main walk starts
+            fake_host.retentions[sid2] = coverage(len(fake_host.events), revision=9)
+            moved.append(True)
+
+    fake_host.on_replay = move_the_other_session
+    taken, complete = HostClaude().inputs(sid1, "s1-seen", "s1-newest", after=T0 + 10.2)
+    fake_host.on_replay = None
+    assert ([t["id"] for t in taken], complete) == (order, True)
+    assert moved and fake_host.retentions[sid2]["revision"] == 9      # the other session really did move mid-walk
+
+    # c) a whole forget is never a complete read.
+    forgotten = "cc-66666666-0000-0000-0000-000000000006"
+    fake_host.take(forgotten, "f1", T0 + 20, stamp("launch", "conductor"))
+    fake_host.take(forgotten, "f2", T0 + 21, stamp("steer", "manager"))
+    fake_host.gaps[forgotten] = True
+    fake_host.retentions[forgotten] = {"schema": 1, "revision": 4, "through": len(fake_host.events),
+                                       "reason": "conversation_forgotten",
+                                       "complete": {"rows": False, "activity": False, "inputs": False,
+                                                    "incidents": False, "raw_events": False}}
+    assert HostClaude().inputs(forgotten, "f1", "f2", after=None) == (newest_only("f2", "steer"), False)
+
+    # d) an unclassified gap is not coverage.
+    unclassified = "cc-77777777-0000-0000-0000-000000000007"
+    fake_host.take(unclassified, "g1", T0 + 30, stamp("launch", "conductor"))
+    fake_host.take(unclassified, "g2", T0 + 31, stamp("ask", "worker"))
+    fake_host.gaps[unclassified] = True
+    assert HostClaude().inputs(unclassified, "g1", "g2", after=None) == (newest_only("g2", "ask", "worker"), False)
+
+    # e) an unknown coverage schema, and a schema-1 page that denies inputs, are both doubt.
+    unknown = "cc-88888888-0000-0000-0000-000000000008"
+    fake_host.take(unknown, "e1", T0 + 40, stamp("launch", "conductor"))
+    fake_host.take(unknown, "e2", T0 + 41, stamp("relay", "inbox"))
+    fake_host.gaps[unknown] = True
+    fake_host.retentions[unknown] = {"schema": 99, "revision": 3, "through": len(fake_host.events),
+                                     "complete": {"inputs": True}}
+    assert HostClaude().inputs(unknown, "e1", "e2", after=None) == (newest_only("e2", "relay", "inbox"), False)
+    fake_host.retentions[unknown] = {"schema": 1, "revision": 3, "through": len(fake_host.events),
+                                     "complete": {"rows": True, "activity": True, "inputs": False,
+                                                  "incidents": True, "raw_events": False}}
+    assert HostClaude().inputs(unknown, "e1", "e2", after=None) == (newest_only("e2", "relay", "inbox"), False)
+
+    # f) this session's own revision moving between two coverage pages is doubt, even with gap False.
+    moving = "cc-99999999-0000-0000-0000-000000000009"
+    fake_host.take(moving, "m-seen", T0 + 50, stamp("launch", "conductor"))
+    for n, uid in enumerate(["m-a", "m-b", "m-c", "m-d", "m-newest"]):
+        fake_host.add(moving, "native_frame", T0 + 51 + n, type="assistant")
+        fake_host.take(moving, uid, T0 + 51.5 + n, stamp("steer", "manager"))
+    fake_host.retentions[moving] = [coverage(len(fake_host.events), revision=3),
+                                    coverage(len(fake_host.events), revision=4)]
+    assert HostClaude().inputs(moving, "m-seen", "m-newest", after=None) == (newest_only("m-newest", "steer"), False)

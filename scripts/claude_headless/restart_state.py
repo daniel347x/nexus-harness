@@ -52,6 +52,7 @@ def transition_facts(transition):
         'account': service.get('account'), 'service': service,
         'manager': transition.get('manager'), 'effects': list(transition['effects'].values()),
         'errors': transition['errors'], 'phases': transition.get('phases', {}),
+        **({'compaction': transition['compaction']} if transition.get('compaction') is not None else {}),
         'failure': transition['errors'][0]['message'] if transition['errors'] else None})
 
 
@@ -214,6 +215,8 @@ def envelope(record, *, admitted=True, episode=None, public=False):
         result.update(mode='warm', warm=deepcopy((transition.get('service') or {}).get('warm')))
         if result['warm'] is not None:
             result['warm_counts'] = {key: len(ids) for key, ids in result['warm'].items()}
+    if transition.get('compaction') is not None or request.get('compact_store'):
+        result['compaction'] = deepcopy(transition.get('compaction'))
     target_source = (transition.get('recipe') or {}).get('target_source')
     if target_source is not None:
         result['target_source'] = deepcopy(target_source)

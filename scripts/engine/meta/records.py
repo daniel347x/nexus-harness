@@ -44,6 +44,12 @@ def present(store) -> bool:
     return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_records'"))
 
 
+# @beacon[
+#   id=engine-meta-records@put,
+#   slice_labels=opc-record-kinds,
+#   kind=ast,
+#   comment=Commit first AP kind judgments through the caller's meta transaction; explicit births replace only inference or backfill and never an earlier birth or deliberate retype, with duplicate births reported separately.,
+# ]
 def put(tx, rows, *, findings=None) -> int:
     """Insert first judgments; births replace guesses, never births or retypes.
 
@@ -70,9 +76,9 @@ def put(tx, rows, *, findings=None) -> int:
 
 # @beacon[
 #   id=engine-meta-records@birth_rows,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Read accepted journal births into durable kind rows in creation order using recorded landing ancestry when present; explicit words win and derivatives reuse the source's stored kind. Malformed facts leave inference alone; put owns replacement and duplicate findings.,
+#   comment=Project accepted journal birth metadata by AP and destination ancestry; known words or derivative source kinds retain birth provenance and unlisted words become unknown, without treating a socket birth as a later Result receipt.,
 # ]
 def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
     """Project birth facts only, with no source writes or Workflowy calls."""
@@ -138,7 +144,7 @@ def _read(store, where="", args=()) -> list[dict]:
 
 # @beacon[
 #   id=engine-meta-records@record,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
 #   comment=Read one stored kind by canonical AP with its family and provenance; missing or unreadable Overlay data returns no stored answer so the caller retains its own Workflowy reading.,
 # ]
@@ -151,7 +157,7 @@ def record(store, ap) -> dict | None:
 
 # @beacon[
 #   id=engine-meta-records@records,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
 #   comment=List a program's stored record kinds in AP order with an optional kind filter; no program lists all records and an unavailable store lists no stored answers without classifying or writing.,
 # ]
@@ -183,7 +189,7 @@ def unknown(store, program=None) -> list[dict]:
 
 # @beacon[
 #   id=engine-meta-records@retype,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
 #   comment=Intentionally type or retype one AP and append its actor reason and old and new kind in the same meta transaction; preserve placement references and carrier facts with no confirmation step.,
 # ]
@@ -308,7 +314,7 @@ def _epoch(value):
 
 # @beacon[
 #   id=engine-meta-records@backfill_kinds,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
 #   comment=Type absent APs once from a snapshot or already-read nodes and optional archives; agreeing carriers keep their kind and program with the earliest deciding rule but no chosen UUID; source is provenance only and dry runs never write.,
 # ]
@@ -462,7 +468,7 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
 
 # @beacon[
 #   id=engine-meta-records@reconcile_carriers,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
 #   comment=Recount every typed AP's live UUID carriers from the hourly pass's shared nodes snapshot in linear time; update only carriers node and seen_at through the meta writer with no chosen duplicate carrier and no new kind judgment.,
 # ]

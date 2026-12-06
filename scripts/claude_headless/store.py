@@ -1,7 +1,9 @@
 """Append-only bytes + FULL-synchronous SQLite index/projections, private to the host."""
 import base64
 from contextlib import ExitStack, contextmanager
+import copy
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,10 +12,383 @@ import sys
 import time
 import uuid
 
+from .errors import EVENT_NOT_RETAINED, RAW_UNAVAILABLE, coded, error_code
+from .lexical import parse_record
+from .wire import member_raw
+
 
 FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets', 'stream_ends', 'task_inputs')
+                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets',
+                 'stream_ends', 'task_inputs', 'working_store')
 JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+LEGACY_CHILD_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+
+
+def _validate_request_ref(ref):
+    if not isinstance(ref, dict):
+        raise ValueError('request_ref must be a dict')
+    cursor, path, sha = ref.get('cursor'), ref.get('path'), ref.get('sha256')
+    if not isinstance(cursor, str) or not cursor:
+        raise ValueError('request_ref.cursor must be a nonempty string')
+    if not isinstance(path, (list, tuple)) or not path:
+        raise ValueError('request_ref.path must be a nonempty sequence')
+    for step in path:
+        if not (type(step) is str or (type(step) is int and step >= 0)):
+            raise ValueError('request_ref.path components must be string keys or nonnegative integer indices')
+    if not isinstance(sha, str) or len(sha) != 64:
+        raise ValueError('request_ref.sha256 must be a 64-character hex digest')
+    return {'cursor': cursor, 'path': list(path), 'sha256': sha}
+
+
+def _walk_lexical_path(text, root, path):
+    node = root
+    for step in path:
+        if type(step) is str:
+            if node.kind != 'object':
+                raise ValueError('expected JSON object along request_ref path')
+            members = node.members()
+            if step not in members:
+                raise KeyError(step)
+            node = members[step]
+        elif type(step) is int and step >= 0:
+            if node.kind != 'array' or step >= len(node.children):
+                raise IndexError(step)
+            node = node.children[step]
+        else:
+            raise ValueError('invalid request_ref path component')
+    return text[node.start:node.end]
+
+
+def encode_permission(body, *, request_ref):
+    """Pure v2 permission encoder: validates request_ref SHA-256, strips duplicated lexical copies, keeps all other fields."""
+    if not isinstance(body, dict):
+        raise ValueError('permission body must be a dict')
+    ref = _validate_request_ref(request_ref)
+    raw = body.get('request_raw')
+    if not isinstance(raw, str):
+        raise ValueError('encode_permission requires exact request_raw string to validate request_ref')
+    actual_sha = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    if actual_sha != ref['sha256']:
+        raise ValueError('request_ref.sha256 does not match supplied request_raw')
+    receipt = {k: copy.deepcopy(v) for k, v in body.items()
+               if k not in ('request_raw', 'input_raw', 'updated_input_raw', 'workflowy_invocation')}
+    wf = body.get('workflowy_invocation')
+    association = None
+    if isinstance(wf, dict):
+        sig = list(wf.get('signature') or ())
+        if len(sig) < 2:
+            raise ValueError('workflowy_invocation.signature must carry [agent_id, tool_name, input_raw]')
+        assoc_input = wf['input_raw'] if 'input_raw' in wf else (sig[2] if len(sig) >= 3 else None)
+        facts = {k: copy.deepcopy(v) for k, v in wf.items() if k not in ('signature', 'input_raw')}
+        association = {'facts': facts, 'signature_prefix': copy.deepcopy(sig[:2]), 'input_raw': assoc_input}
+    return {'storage_version': 2, 'receipt': receipt, 'request_ref': ref, 'association': association}
+
+
+def decode_permission(stored, *, view='decision', request_raw=None):
+    """Pure v1/v2 permission decoder. view='decision' never reads raw files; view='receipt' hydrates lexical fields."""
+    if not isinstance(stored, dict):
+        raise ValueError('stored permission must be a dict')
+    if view not in ('decision', 'receipt'):
+        raise ValueError('permission view must be decision or receipt')
+    if stored.get('storage_version') != 2:
+        out = copy.deepcopy(stored)
+        if view == 'decision' and 'request_hash' not in out and isinstance(out.get('request_raw'), str):
+            out['request_hash'] = hashlib.sha256(out['request_raw'].encode('utf-8')).hexdigest()
+        return out
+    ref = stored['request_ref']
+    out = copy.deepcopy(stored['receipt'])
+    out['request_hash'] = ref['sha256']
+    out['request_ref'] = copy.deepcopy(ref)
+    assoc = stored.get('association')
+    wf = None
+    if isinstance(assoc, dict):
+        wf = copy.deepcopy(assoc['facts'])
+        wf['input_raw'] = assoc['input_raw']
+        wf['signature'] = [*copy.deepcopy(assoc['signature_prefix']), assoc['input_raw']]
+        out['workflowy_invocation'] = wf
+    if view == 'decision':
+        return out
+    if not isinstance(request_raw, str):
+        raise ValueError('view=receipt on v2 permission requires verified request_raw')
+    if hashlib.sha256(request_raw.encode('utf-8')).hexdigest() != ref['sha256']:
+        raise ValueError('supplied request_raw does not match stored request_ref.sha256')
+    out['request_raw'] = request_raw
+    if 'input_present' in out:
+        out['input_raw'] = member_raw(request_raw, 'input') if out.get('input_present') else None
+    if wf is not None:
+        if out.get('behavior') == 'allow':
+            out['updated_input_raw'] = member_raw(out['response_raw'], 'response', 'response', 'updatedInput')
+        else:
+            out['updated_input_raw'] = None
+    return out
+
+
+def _strip_incident_request_raw(detail):
+    if not isinstance(detail, dict):
+        return {}
+    cleaned = copy.deepcopy(detail)
+    if isinstance(cleaned.get('request_ref'), dict):
+        cleaned.pop('request_raw', None)
+    return cleaned
+
+
+def encode_incident(original, cursor, current=None):
+    """Pure v2 incident encoder: flat SQL routing root fields + immutable _event + one immutable detail."""
+    if not isinstance(original, dict):
+        raise ValueError('original incident must be a dict')
+    detail = _strip_incident_request_raw(original.get('detail'))
+    event_meta = {k: copy.deepcopy(v) for k, v in original.items()
+                  if k not in ('detail', 'cursor', 'storage_version', '_event')}
+    base = copy.deepcopy(current) if isinstance(current, dict) else copy.deepcopy(original)
+    base.pop('_event', None)
+    base['storage_version'] = 2
+    base['_event'] = event_meta
+    base['detail'] = detail
+    if cursor is not None:
+        base['cursor'] = cursor
+    return base
+
+
+def decode_incident(stored, *, view='current', cursor=None, request_raw=None):
+    """Pure v1/v2 incident decoder; zero raw reads unless verified request_raw is passed by the caller."""
+    if not isinstance(stored, dict):
+        raise ValueError('stored incident must be a dict')
+    if view not in ('current', 'original'):
+        raise ValueError('incident view must be current or original')
+    if stored.get('storage_version') == 2:
+        if view == 'original':
+            out = copy.deepcopy(stored.get('_event') or {})
+            out['detail'] = copy.deepcopy(stored.get('detail') or {})
+            eff_cursor = cursor if cursor is not None else stored.get('cursor')
+            if eff_cursor is not None:
+                out['cursor'] = eff_cursor
+        else:
+            out = {k: copy.deepcopy(v) for k, v in stored.items() if k not in ('storage_version', '_event')}
+            if cursor is not None and 'cursor' not in out:
+                out['cursor'] = cursor
+    else:
+        out = copy.deepcopy(stored)
+        if cursor is not None and 'cursor' not in out:
+            out['cursor'] = cursor
+    if request_raw is not None:
+        out['detail'] = dict(out.get('detail') or {})
+        out['detail']['request_raw'] = request_raw
+    return out
+
+
+def _default_working_store():
+    return {
+        'schema': 1,
+        'revision': 0,
+        'retired_through': 0,
+        'reason': None,
+        'complete': {'rows': True, 'activity': True, 'inputs': True, 'incidents': True, 'raw_events': True},
+        'counters': {
+            'events_removed': 0, 'deltas_removed': 0, 'thinking_coalesced': 0,
+            'stops_marked': 0, 'legacy_deleted': 0, 'parts_removed': 0, 'parts_rewritten': 0,
+        },
+        'continuations': {'stream': None, 'parts': None, 'legacy': None},
+        'in_progress': None,
+        'limitations': {},
+    }
+
+
+def _default_global_working_store():
+    return {
+        'schema': 1,
+        'revision': 0,
+        'compacted_through': 0,
+        'forgotten_through': 0,
+        'counters': {
+            'events_removed': 0, 'deltas_removed': 0, 'thinking_coalesced': 0,
+            'stops_marked': 0, 'legacy_deleted': 0, 'parts_removed': 0, 'parts_rewritten': 0,
+        },
+        'limitations': {},
+    }
+
+
+def _stream_retired(ws, origin_seq):
+    """True when origin_seq is already recorded as completed in ws['continuations']['stream']."""
+    if not isinstance(ws, dict) or type(origin_seq) is not int or origin_seq <= 0:
+        return False
+    cont = (ws.get('continuations') or {}).get('stream')
+    if not isinstance(cont, dict):
+        return False
+    through = cont.get('through')
+    if type(through) is int and origin_seq <= through:
+        return True
+    origins = cont.get('origins')
+    return isinstance(origins, list) and origin_seq in origins
+
+
+def _mark_stream_retired(ws, origin_seq):
+    """Record a completed stream origin_seq in ws['continuations']['stream']; returns True if changed."""
+    if type(origin_seq) is not int or origin_seq <= 0:
+        return False
+    conts = ws.setdefault('continuations', {'stream': None, 'parts': None, 'legacy': None})
+    st = conts.get('stream')
+    if not isinstance(st, dict):
+        st = {'through': 0, 'origins': []}
+        conts['stream'] = st
+    through = int(st.get('through', 0) or 0)
+    if origin_seq <= through:
+        return False
+    origins = [int(x) for x in (st.get('origins') or ()) if type(x) is int and x > through]
+    if origin_seq in origins:
+        st['through'] = through
+        st['origins'] = sorted(set(origins))
+        return False
+    origins.append(origin_seq)
+    st['through'] = through
+    st['origins'] = sorted(set(origins))
+    return True
+
+
+def _compact_stream_retired(ws, floor):
+    """Fold retired origin_seqs <= floor into the contiguous 'through' watermark; returns True if changed."""
+    if type(floor) is not int or floor <= 0 or not isinstance(ws, dict):
+        return False
+    conts = ws.get('continuations')
+    if not isinstance(conts, dict) or not isinstance(conts.get('stream'), dict):
+        return False
+    st = conts['stream']
+    old_through = int(st.get('through', 0) or 0)
+    new_through = max(old_through, floor)
+    old_origins = st.get('origins') or []
+    new_origins = sorted({int(x) for x in old_origins if type(x) is int and x > new_through})
+    if new_through == old_through and len(new_origins) == len(old_origins):
+        return False
+    st['through'] = new_through
+    st['origins'] = new_origins
+    return True
+
+
+def _stream_limited(ws, origin, row_epoch, scan_bound):
+    """True when origin already recorded an unavailable limitation for the same row_epoch and scan_bound."""
+    if not isinstance(ws, dict):
+        return False
+    lim = (ws.get('limitations') or {}).get(origin)
+    if not isinstance(lim, dict):
+        return False
+    return (lim.get('row_epoch') == str(row_epoch or '')
+            and lim.get('scan_bound') == int(scan_bound))
+
+
+def _parse_parts_cursor(raw):
+    """Decode persisted [sid, origin, after_part] cursor (JSON string or list/tuple) or None."""
+    if raw is None or raw == '':
+        return None
+    val = raw
+    if isinstance(raw, str):
+        try:
+            val = json.loads(raw)
+        except ValueError:
+            return None
+    if (isinstance(val, (list, tuple)) and len(val) == 3
+            and isinstance(val[0], str) and isinstance(val[1], str)
+            and (val[2] is None or type(val[2]) is int)):
+        return (val[0], val[1], val[2])
+    return None
+
+
+_CANDIDATE_END_OF_SID = (1 << 63) - 1
+_CANDIDATE_SET_BATCH = 64
+
+
+def _parse_candidate_after(after):
+    """Validate and normalize a [sid, changed, ordinal, origin] candidate-discovery key (or None)."""
+    if after is None:
+        return None
+    if (not isinstance(after, (list, tuple)) or len(after) != 4
+            or not isinstance(after[0], str) or type(after[1]) is not int
+            or type(after[2]) is not int or not isinstance(after[3], str)):
+        raise ValueError('after must be [sid, changed, ordinal, origin]')
+    return (after[0], after[1], after[2], after[3])
+
+
+def _is_end_of_sid_key(after_key):
+    """True when after_key marks completion of after_key[0] so discovery resumes strictly at sid > after_key[0]."""
+    return (after_key is not None
+            and after_key[1] >= _CANDIDATE_END_OF_SID
+            and after_key[2] >= _CANDIDATE_END_OF_SID
+            and after_key[3] == '')
+
+
+def _origin_seq(origin):
+    """Extract the positive integer event seq from a 'store:seq' cursor string, or None."""
+    if not isinstance(origin, str) or ':' not in origin:
+        return None
+    tail = origin.rsplit(':', 1)[1]
+    return int(tail) if tail.isdigit() else None
+
+
+def _retired_lookup(ws):
+    """Build (through, origins_frozenset) once per sid for O(1) retired-stream membership checks."""
+    if not isinstance(ws, dict):
+        return 0, frozenset()
+    cont = (ws.get('continuations') or {}).get('stream')
+    if not isinstance(cont, dict):
+        return 0, frozenset()
+    through = cont.get('through')
+    through_int = through if type(through) is int and through > 0 else 0
+    origins = cont.get('origins')
+    if isinstance(origins, list) and origins:
+        return through_int, frozenset(x for x in origins if type(x) is int and x > through_int)
+    return through_int, frozenset()
+
+
+def _seed_min_pending(state, ws):
+    """Extract (open_origins, min_pending_seq) from row-set open origins and working_store active/limited origins."""
+    open_origins = set()
+    min_pending = None
+    for scopes in (state.get('generations') or {}).values():
+        if isinstance(scopes, dict):
+            for sinfo in scopes.values():
+                open_orig = sinfo.get('open_origin') if isinstance(sinfo, dict) else None
+                if isinstance(open_orig, str) and open_orig:
+                    open_origins.add(open_orig)
+                    oseq = _origin_seq(open_orig)
+                    if oseq is not None:
+                        min_pending = oseq if min_pending is None else min(min_pending, oseq)
+    if isinstance(ws, dict):
+        prog = ws.get('in_progress')
+        if isinstance(prog, dict):
+            pseq = _origin_seq(prog.get('origin'))
+            if pseq is not None:
+                min_pending = pseq if min_pending is None else min(min_pending, pseq)
+        for lim_orig in (ws.get('limitations') or {}):
+            lseq = _origin_seq(lim_orig)
+            if lseq is not None:
+                min_pending = lseq if min_pending is None else min(min_pending, lseq)
+    return open_origins, min_pending
+
+
+def _row_pins_floor(raw_row, origin, open_origins):
+    """True when an unretired assistant row may still need retirement and must constrain the stream floor."""
+    if not isinstance(raw_row, dict):
+        return True
+    if (not raw_row.get('stream_types')
+            and raw_row.get('status') != 'partial'
+            and str(origin) not in open_origins):
+        return False
+    return True
+
+
+def _floor_compactable(ws, min_pending):
+    """Return a new retired stream floor > current through when >=32 origins lie strictly below min_pending, else None."""
+    if not isinstance(ws, dict):
+        return None
+    st_cont = (ws.get('continuations') or {}).get('stream')
+    if not isinstance(st_cont, dict):
+        return None
+    r_origins = [x for x in (st_cont.get('origins') or ()) if type(x) is int]
+    if len(r_origins) < 32:
+        return None
+    r_through = int(st_cont.get('through', 0) or 0)
+    compactable = [x for x in r_origins if min_pending is None or x < min_pending]
+    if compactable and max(compactable) > r_through:
+        return max(compactable)
+    return None
 
 
 def _task_run_key(task, run):
@@ -162,9 +537,9 @@ class RowSetCounters:
 
 # @beacon[
 #   id=opc@ClaudeEventStore,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Private append-only bytes and exact Send receipts on one commit funnel; dedicated Antigravity records carry an atomic backend-only version and indexed launch selectors outside Claude Catalog and sessions. Raw fsync precedes projection and existing Claude inventory isolation remains unchanged.,
+#   comment=Own host.sqlite3 in WAL mode with inline FULL durability or installed group-sync hooks: Claude operating journals and raw-backed row structure, plus separate Neon records and versions on the same commit funnel. Catalog and agenda attach derived hooks; raw generation files remain separate from database rows.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -188,6 +563,8 @@ class Store:
         self.db = sqlite3.connect(self.root / 'host.sqlite3')
         (self.root / 'host.sqlite3').chmod(0o600)
         self.db.row_factory = sqlite3.Row
+        if self.db.execute('PRAGMA page_count').fetchone()[0] == 0:
+            self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=FULL')
         indexed = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_by_session'").fetchone()
@@ -248,6 +625,7 @@ class Store:
           PRIMARY KEY(sid, scope, n));
         CREATE TABLE IF NOT EXISTS row_incidents(sid TEXT, n INTEGER, body TEXT NOT NULL, PRIMARY KEY(sid, n));
         CREATE TABLE IF NOT EXISTS row_sets(sid TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS working_store(sid TEXT PRIMARY KEY, body TEXT NOT NULL);
         -- Antigravity uses this same connection and commit funnel, never Claude's
         -- sessions, Catalog hooks, rows, account walks or effects receipts.
         CREATE TABLE IF NOT EXISTS agy_records(
@@ -391,38 +769,217 @@ class Store:
         self.db.commit()
         print(f'claude host store: one-time migration {json.dumps(done)}', file=sys.stderr, flush=True)
 
+    def event_head(self):
+        """Committed AUTOINCREMENT allocation high-water from sqlite_sequence (0 initially); never retreats on deletion."""
+        try:
+            row = self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+            seq = int(row[0]) if row and row[0] is not None else 0
+        except sqlite3.OperationalError:
+            seq = 0
+        if seq == 0:
+            mx = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+            return max(seq, int(mx or 0))
+        return seq
+
+    def _store_epoch(self):
+        row = self.db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
+        return str(row[0]) if row is not None and row[0] is not None else '0'
+
+    def _working_store_row(self, sid):
+        try:
+            row = self.db.execute('SELECT body FROM working_store WHERE sid=?', (sid,)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row is not None:
+            try:
+                parsed = json.loads(row[0])
+                if isinstance(parsed, dict) and parsed.get('schema') == 1:
+                    return parsed
+            except ValueError:
+                pass
+        return _default_working_store()
+
+    def _tombstone_working_store(self, sid):
+        try:
+            row = self.db.execute('SELECT CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
+            if row is None:
+                return None
+            record = self.decode_session(row[0])
+            archived = record.get('archived') if isinstance(record, dict) else None
+            if isinstance(archived, dict):
+                ws = record.get('working_store') or archived.get('working_store')
+                if isinstance(ws, dict) and ws.get('schema') == 1:
+                    return ws
+                return {'schema': 1, 'revision': 0, 'through': 0, 'reason': 'conversation_forgotten',
+                        'complete': {'rows': False, 'activity': False, 'inputs': False,
+                                     'incidents': False, 'raw_events': False}}
+        except (ValueError, TypeError, sqlite3.Error):
+            pass
+        return None
+
+    def _global_working_store(self):
+        data = _default_global_working_store()
+        try:
+            row = self.db.execute("SELECT value FROM meta WHERE key='working_store_global'").fetchone()
+            if row is not None and row[0]:
+                parsed = json.loads(row[0])
+                if isinstance(parsed, dict) and parsed.get('schema') == 1:
+                    data.update(parsed)
+            rev_row = self.db.execute("SELECT value FROM meta WHERE key='working_store_revision'").fetchone()
+            if rev_row is not None and str(rev_row[0]).isdigit():
+                data['revision'] = max(int(data.get('revision', 0)), int(rev_row[0]))
+        except (ValueError, sqlite3.Error):
+            pass
+        return data
+
+    def _save_global_working_store(self, data):
+        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                        ('working_store_revision', str(int(data['revision']))))
+        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                        ('working_store_global', json.dumps(data, ensure_ascii=False, separators=(',', ':'))))
+
+    def source_revision(self, sid=None):
+        """Local per-sid monotonic maintenance revision when sid is given, else global revision."""
+        if sid:
+            tomb = self._tombstone_working_store(sid)
+            if tomb is not None:
+                return int(tomb.get('revision', 0))
+            try:
+                row = self.db.execute('SELECT body FROM working_store WHERE sid=?', (sid,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            if row is not None:
+                try:
+                    return int(json.loads(row[0]).get('revision', 0))
+                except (ValueError, TypeError):
+                    return 0
+            return 0
+        return int(self._global_working_store().get('revision', 0))
+
+    def _retention_info(self, seq, sid=None):
+        """Compute (gap, retention_dict) for replay(cursor=seq, sid=sid)."""
+        if sid:
+            tomb = self._tombstone_working_store(sid)
+            if tomb is not None:
+                through = int(tomb.get('through', tomb.get('retired_through', 0)) or 0)
+                rev = int(tomb.get('revision', 0))
+                complete = {'rows': False, 'activity': False, 'inputs': False,
+                            'incidents': False, 'raw_events': False}
+                # Any forgotten session (including pre-upgrade tombstones with through=0 and tail cursors)
+                # signals gap=True so frozen replay_complete evaluates complete[domain] (all False).
+                return True, {'schema': 1, 'revision': rev, 'through': through,
+                              'reason': 'conversation_forgotten', 'complete': complete}
+            try:
+                row = self.db.execute('SELECT body FROM working_store WHERE sid=?', (sid,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            ws = None
+            if row is not None:
+                try:
+                    ws = json.loads(row[0])
+                except ValueError:
+                    ws = None
+            if ws is None:
+                return False, {'schema': 1, 'revision': 0, 'through': 0, 'reason': None,
+                               'complete': {'rows': True, 'activity': True, 'inputs': True,
+                                            'incidents': True, 'raw_events': False}}
+            rev = int(ws.get('revision', 0))
+            through = int(ws.get('retired_through', 0) or 0)
+            reason = ws.get('reason')
+            if reason == 'conversation_forgotten':
+                complete = {'rows': False, 'activity': False, 'inputs': False,
+                            'incidents': False, 'raw_events': False}
+                return True, {'schema': 1, 'revision': rev, 'through': through,
+                              'reason': 'conversation_forgotten', 'complete': complete}
+            if through > 0:
+                complete = {'rows': True, 'activity': True, 'inputs': True,
+                            'incidents': True, 'raw_events': False}
+                return seq < through, {'schema': 1, 'revision': rev, 'through': through,
+                                       'reason': reason or 'finalized_stream_compaction', 'complete': complete}
+            return False, {'schema': 1, 'revision': rev, 'through': 0, 'reason': None,
+                           'complete': {'rows': True, 'activity': True, 'inputs': True,
+                                        'incidents': True, 'raw_events': False}}
+        g = self._global_working_store()
+        rev = int(g.get('revision', 0))
+        compacted = int(g.get('compacted_through', 0) or 0)
+        forgotten = int(g.get('forgotten_through', 0) or 0)
+        through = max(compacted, forgotten)
+        gap = seq < through if through > 0 else False
+        if forgotten > 0 and seq < forgotten:
+            return True, {'schema': 1, 'revision': rev, 'through': through,
+                          'reason': 'conversation_forgotten',
+                          'complete': {'rows': False, 'activity': False, 'inputs': False,
+                                       'incidents': False, 'raw_events': False}}
+        if compacted > 0 and seq < compacted:
+            return True, {'schema': 1, 'revision': rev, 'through': through,
+                          'reason': 'finalized_stream_compaction',
+                          'complete': {'rows': True, 'activity': True, 'inputs': True,
+                                       'incidents': True, 'raw_events': False}}
+        if forgotten > 0:
+            return False, {'schema': 1, 'revision': rev, 'through': through,
+                           'reason': 'conversation_forgotten',
+                           'complete': {'rows': False, 'activity': False, 'inputs': False,
+                                        'incidents': False, 'raw_events': False}}
+        if compacted > 0:
+            return False, {'schema': 1, 'revision': rev, 'through': through,
+                           'reason': 'finalized_stream_compaction',
+                           'complete': {'rows': True, 'activity': True, 'inputs': True,
+                                        'incidents': True, 'raw_events': False}}
+        return False, {'schema': 1, 'revision': rev, 'through': 0, 'reason': None,
+                       'complete': {'rows': True, 'activity': True, 'inputs': True,
+                                    'incidents': True, 'raw_events': False}}
+
+    def record_forget_tombstone(self, sid, record):
+        """Inside Host.forget's batch: copy final local revision/loss fact onto the archived tombstone and advance global frontier."""
+        ws = self._working_store_row(sid)
+        max_sid_seq = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+        through = max(int(ws.get('retired_through', 0) or 0), int(max_sid_seq or 0))
+        rev = int(ws.get('revision', 0)) + 1
+        tomb_ws = {'schema': 1, 'revision': rev, 'through': through, 'reason': 'conversation_forgotten',
+                   'complete': {'rows': False, 'activity': False, 'inputs': False,
+                                'incidents': False, 'raw_events': False}}
+        if isinstance(record.get('archived'), dict):
+            record['working_store'] = tomb_ws
+        existing_ws = self.db.execute('SELECT 1 FROM working_store WHERE sid=?', (sid,)).fetchone()
+        if existing_ws is not None:
+            ws.update(revision=rev, retired_through=through, reason='conversation_forgotten',
+                      complete=tomb_ws['complete'], in_progress=None)
+            self.db.execute('UPDATE working_store SET body=? WHERE sid=?',
+                            (json.dumps(ws, ensure_ascii=False, separators=(',', ':')), sid))
+        g = self._global_working_store()
+        g['revision'] = int(g.get('revision', 0)) + 1
+        g['forgotten_through'] = max(int(g.get('forgotten_through', 0) or 0), through)
+        self._save_global_working_store(g)
+        return tomb_ws
+
     # @beacon[
     #   id=opc@Store.migrate_rows,
     #   slice_labels=opc-rows,opc-basic,
     #   kind=ast,
-    #   comment=Detect older event writers and invalidate only derived stream ends for lazy reseeding. Requeue legacy row sets only on inline activation, after an older writer or after file mode; ordinary opens and file-mode starts do not scan event history.,
+    #   comment=Detect older event writers via allocation high-water (event_head) and invalidate only derived stream ends for lazy reseeding. On inline return, finish any half-deleted legacy row sets before requeuing with a fresh epoch; ordinary opens and file-mode starts do not scan event history.,
     # ]
     def migrate_rows(self):
-        """Distrust stream ends after an older writer; requeue the legacy row sets only when they can be behind.
-
-        Every event from this version advances stream_ends_through in its own transaction. A larger
-        event head therefore proves a writer that did not maintain the cache. Drop only those derived
-        ends, never evidence: index_raw_gaps will seed each missing stream once. Deletion can lower the
-        event head, so a watermark beyond it is still valid (SQLite never reuses committed event seqs).
-
-        The requeue reads every known sid and one body each, so it runs only when a set can be behind its events
-        (line E, slice 8): inline, at the rows schema's first registration (the seed), after an older writer, or when
-        the previous run was in file mode (``meta.rows_projection_running``: its events never reached the legacy
-        sets), which keeps R1.6's way back to inline ([ap:BQKQDF] 87(6)). An inline run projects every event in its
-        own transaction, so after one nothing is behind. In file mode never (R1.10's first request): the legacy
-        tables are frozen and the Projector's legacy-debt pass reads them.
-        """
+        """Distrust stream ends after an older writer; requeue legacy row sets only when they can be behind."""
         from .rows import SqliteRows
         started = time.monotonic()
         registered = self.db.execute("SELECT value FROM meta WHERE key='row_schema'").fetchone()
         previous = self.db.execute("SELECT value FROM meta WHERE key='rows_projection_running'").fetchone()
         with self.batch():
-            newest = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+            newest = self.event_head()
             through = self.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone()
             if through is None or not str(through[0]).isdigit() or int(through[0]) < newest:
                 self.older_writer = True
                 self.db.execute('DELETE FROM stream_ends')
                 self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('stream_ends_through', str(newest)))
+            if self.rows_open_mode != 'file':
+                # Complete any half-deleted legacy row set so inline return starts a fresh epoch and backfills cleanly.
+                for (half_sid,) in self.db.execute(
+                        "SELECT sid FROM row_sets WHERE sid!='' AND json_valid(body) "
+                        "AND json_extract(body, '$.legacy_deleting') = 1").fetchall():
+                    for tbl in LEGACY_CHILD_TABLES:
+                        self.db.execute(f'DELETE FROM {tbl} WHERE sid=?', (half_sid,))
+                    self.db.execute('DELETE FROM row_sets WHERE sid=?', (half_sid,))
+                    self.rows_changed.add(half_sid)
             seeding = registered is None and self.rows_open_mode != 'file'
             if self.rows_open_mode != 'file' and (seeding or self.older_writer
                                                   or (previous is not None and previous[0] == 'file')):
@@ -457,9 +1014,9 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.batch,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=One SQLite transaction per native read or writer step: events, receipts, projections and ONE record write per session (under group sync only when line R2's record_filter says it changed beyond the volatile keys), each followed inside the transaction by the Catalog's record_hook; only a successful outer commit publishes its record writes (the old path's inventory while one is held, each live session's last write under group sync) and the row-health counters (commit_hook True, then the agenda's journal_commit_hook True), then counts commit_seq and calls line R2's sync_hook (deferred by defer_sync or an open deferred() scope; a hook error reaches the caller with no rollback); rollback discards row touches, drops the inventory and the kept last writes and calls commit_hook False and journal_commit_hook False, and no later event reuses a rolled-back cursor.,
+    #   comment=Commit one outer transaction for events, effects, derived hooks and each dirty Claude record once; nested batches do not commit. Publish caches and counters only after commit, then call sync_hook with the explicit deferred flag. Non-deferred Neon writes therefore sync inline under group mode; a sync-hook failure is after commit, not a rollback.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -553,7 +1110,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.forget_batch,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Delete one exact sid with indexed 64-rowid steps and rowid-only outer DELETEs, at most 2000 rows and a 2 ms work budget per committed batch; bounded deleted-event witnesses keep row-health debt exact until row_sets itself is forgotten, then the worker yields.,
     # ]
@@ -605,7 +1162,10 @@ class Store:
             column = 'mid' if table == 'receipts' else 'rid'
             row = self.db.execute(f'SELECT body FROM {table} WHERE sid=? AND {column}=?',
                                   (sid, key)).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        parsed = json.loads(row[0])
+        return decode_incident(parsed, view='current') if table == 'incidents' else parsed
 
     # @beacon[
     #   id=opc@Store.seed_agy_versions,
@@ -635,9 +1195,9 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.agy_put,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Atomically commit any Antigravity record and advance its owner's backend-only change version; execution writes also retain last-write time and indexed exact launch facts. Rollback includes the version and no Claude table or Catalog hook is touched.,
+    #   comment=Write a Neon record and advance its backend-only owner version atomically, even for an unchanged body; execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
         """One transaction for the record, version and selectors; events are not the change cursor."""
@@ -716,6 +1276,12 @@ class Store:
                               (kind, host_uuid, str(key))).fetchone()
         return json.loads(row[0]) if row else None
 
+    # @beacon[
+    #   id=opc@Store.agy_records,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Read and JSON-decode every matching Neon record in rowid order without paging; kind and optional owner constrain the query. Without host_uuid this walks the requested kind across executions; context_report requests one execution's retained native records before filtering its generation.,
+    # ]
     def agy_records(self, kind, host_uuid=None):
         """Complete matching records or an explicit decode error; never a cropped inventory."""
         sql, args = 'SELECT body FROM agy_records WHERE kind=?', (kind,)
@@ -724,6 +1290,12 @@ class Store:
             args += (host_uuid,)
         return [json.loads(row[0]) for row in self.db.execute(sql + ' ORDER BY rowid', args)]
 
+    # @beacon[
+    #   id=opc@Store.agy_event,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Append an independent Neon event with owner, generation and clock, then use the ordinary commit funnel; an enclosing batch owns its commit. These cursors never enter Claude events, row projection or the Claude forget table list.,
+    # ]
     def agy_event(self, host_uuid, generation, kind, body=None, *, at=None):
         """Independent native cursors without feeding ACP frames to Claude's projector."""
         row = self.db.execute('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
@@ -732,15 +1304,45 @@ class Store:
         self.commit()
         return row.lastrowid
 
+    # @beacon[
+    #   id=opc@Store.put,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Write one keyed Claude operating record: batch session writes coalesce, session record hooks derive Catalog cards, and other journal writes derive agenda work in the same transaction. Commit outside a batch uses the same durability hook; cache and journal publication follow the committed outcome.,
+    # ]
     def put(self, table, sid, body, key=None):
         if table == 'sessions' and self.depth:
             self.dirty[sid] = body  # written once, at the batch's commit
             return
-        data = json.dumps(body, ensure_ascii=False)
+        hook_body = body
+        if table == 'incidents' and isinstance(body, dict):
+            if body.get('storage_version') == 2 and '_event' in body:
+                stored = copy.deepcopy(body)
+                stored['detail'] = _strip_incident_request_raw(stored.get('detail'))
+            else:
+                existing_row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?', (sid, key)).fetchone()
+                existing = json.loads(existing_row[0]) if existing_row else None
+                if isinstance(existing, dict) and existing.get('storage_version') == 2 and '_event' in existing:
+                    # Preserve immutable _event and detail; only flat current routing/disposition fields update.
+                    stored = copy.deepcopy(existing)
+                    for k, v in body.items():
+                        if k not in ('_event', 'detail', 'storage_version'):
+                            stored[k] = copy.deepcopy(v)
+                    stored['detail'] = _strip_incident_request_raw(existing.get('detail'))
+                    stored['storage_version'] = 2
+                    stored['_event'] = existing['_event']
+                else:
+                    stored = copy.deepcopy(body)
+                    if isinstance(stored.get('detail'), dict) and isinstance(stored['detail'].get('request_ref'), dict):
+                        stored['detail'].pop('request_raw', None)
+            data = json.dumps(stored, ensure_ascii=False)
+            hook_body = decode_incident(stored, view='current')
+        else:
+            data = json.dumps(body, ensure_ascii=False)
         if table != 'sessions':
             written = self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
             if self.journal_hook is not None:
-                self.journal_hook(table, sid, key, body, written.lastrowid)  # the agenda's entry, in this transaction
+                self.journal_hook(table, sid, key, hook_body, written.lastrowid)  # the agenda's entry, in this transaction
             try:
                 self.commit()
             except BaseException:
@@ -939,33 +1541,111 @@ class Store:
         if where is not None:
             conditions.append(f'({where})')
         sql = f'SELECT body FROM {table}' + (' WHERE ' + ' AND '.join(conditions) if conditions else '')
-        return [json.loads(row[0]) for row in self.db.execute(sql, args)]
+        rows = [json.loads(row[0]) for row in self.db.execute(sql, args)]
+        return [decode_incident(item, view='current') for item in rows] if table == 'incidents' else rows
+
+    def _decode_event_incident(self, sid, detail, cursor):
+        """Hydrate original incident metadata for a v2 reference event without opening raw files."""
+        if isinstance(detail, dict) and detail.get('storage_version') == 2 and isinstance(detail.get('incident_id'), str):
+            row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?',
+                                  (sid, detail['incident_id'])).fetchone()
+            if row is not None:
+                return decode_incident(json.loads(row[0]), view='original', cursor=cursor)
+        return {**detail, 'cursor': cursor} if isinstance(detail, dict) else detail
+
+    def incident(self, sid, rid, *, include_request_raw=False):
+        """Read one incident; only explicit include_request_raw=True hydrates verified request_raw from raw files."""
+        row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?', (sid, rid)).fetchone()
+        if row is None:
+            return None
+        stored = json.loads(row[0])
+        raw = None
+        if include_request_raw:
+            detail = stored.get('detail') if isinstance(stored, dict) else None
+            if isinstance(detail, dict) and isinstance(detail.get('request_ref'), dict):
+                raw = self.request_raw(detail['request_ref'])
+        return decode_incident(stored, view='current', request_raw=raw)
 
     def incidents(self, cursor=None, sid=None, limit=100):
-        # The ONE feed uses ordinary durable cursors and therefore composes with replay/raw.
+        # The ONE feed uses ordinary durable cursors and therefore composes with replay/raw; metadata-only, zero raw reads.
         seq = self.parse_cursor(cursor)
         limit = min(max(int(limit), 1), 500)
         sql, args = "SELECT * FROM events WHERE seq>? AND kind='incident'", [seq]
         if sid is not None:
             sql, args = sql + ' AND sid=?', args + [sid]
         rows = self.db.execute(sql + ' ORDER BY seq LIMIT ?', (*args, limit + 1)).fetchall()
-        items = [{**json.loads(row['detail']), 'cursor': self.cursor(row['seq'])} for row in rows[:limit]]
+        items = []
+        for row in rows[:limit]:
+            cur = self.cursor(row['seq'])
+            detail = json.loads(row['detail'])
+            items.append(self._decode_event_incident(row['sid'], detail, cur))
+        gap, retention = self._retention_info(seq, sid)
+        incident_gap = bool(gap and not retention['complete'].get('incidents', False))
         return {'incidents': items, 'cursor': items[-1]['cursor'] if items else self.cursor(seq),
-                'has_more': len(rows) > limit, 'gap': False}
+                'has_more': len(rows) > limit, 'gap': incident_gap, 'retention': retention}
 
-    def permission(self, sid, generation, rid, body=None):
+    def request_raw(self, ref):
+        """Resolve a typed lexical request_ref from raw files and verify SHA-256 without float round-trip."""
+        ref = _validate_request_ref(ref)
+        cursor = ref['cursor']
+        chunks, start = [], 0
+        try:
+            while True:
+                page = self.raw(cursor=cursor, start=start, length=4 * 1024 * 1024)
+                chunk = base64.b64decode(page['base64'], validate=True)
+                chunks.append(chunk)
+                start += len(chunk)
+                if not page['has_more']:
+                    break
+                if not chunk:
+                    raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
+                                {'cursor': cursor, 'reason': 'short_read'})
+        except ValueError as err:
+            if error_code(err) == RAW_UNAVAILABLE:
+                raise
+            reason = 'event_not_retained' if error_code(err) == EVENT_NOT_RETAINED else 'cursor_unavailable'
+            raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
+                        {'cursor': cursor, 'reason': reason}) from err
+        except OSError as err:
+            reason = 'short_read' if err.errno == errno.ENODATA else 'io_error'
+            raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
+                        {'cursor': cursor, 'reason': reason}) from err
+        try:
+            text, root = parse_record(b''.join(chunks))
+            fragment = _walk_lexical_path(text, root, ref['path'])
+        except (ValueError, KeyError, IndexError, UnicodeError, RecursionError) as err:
+            raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
+                        {'cursor': cursor, 'reason': 'path_unavailable'}) from err
+        if hashlib.sha256(fragment.encode('utf-8')).hexdigest() != ref['sha256']:
+            raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
+                        {'cursor': cursor, 'reason': 'hash_mismatch'})
+        return fragment
+
+    def permission(self, sid, generation, rid, body=None, *, view='receipt', request_ref=None):
+        """Persist or read permission decisions; v2 writes pass request_ref, internal callers use view='decision'."""
         if body is not None:
+            stored = encode_permission(body, request_ref=request_ref) if request_ref is not None else body
             self.db.execute('INSERT INTO permissions VALUES (?,?,?,?)',
-                            (sid, generation, rid, json.dumps(body, ensure_ascii=False)))
+                            (sid, generation, rid, json.dumps(stored, ensure_ascii=False)))
             self.commit()
+            if request_ref is not None:
+                return decode_permission(stored, view=view,
+                                         request_raw=body['request_raw'] if view == 'receipt' else None)
+            return decode_permission(stored, view=view)
         row = self.db.execute('SELECT body FROM permissions WHERE sid=? AND generation=? AND rid=?',
                               (sid, generation, rid)).fetchone()
-        if row is None and body is None:
+        if row is None:
             # The same native request ID redelivered after resume gets its original
             # decision, not a second permission mutation in a new generation.
             row = self.db.execute('SELECT body FROM permissions WHERE sid=? AND rid=? '
                                   'ORDER BY generation DESC LIMIT 1', (sid, rid)).fetchone()
-        return json.loads(row[0]) if row else None
+        if row is None:
+            return None
+        stored = json.loads(row[0])
+        if view == 'decision' or stored.get('storage_version') != 2:
+            return decode_permission(stored, view=view)
+        raw = self.request_raw(stored['request_ref'])
+        return decode_permission(stored, view='receipt', request_raw=raw)
 
     def path(self, sid, generation, stream):
         if stream not in ('stdout', 'stderr', 'stdin'):
@@ -1070,6 +1750,12 @@ class Store:
         except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, RecursionError):
             return None  # index availability never changes a task answer into a new refusal or unknown
 
+    # @beacon[
+    #   id=opc@Store.append_bytes,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Append private generation stream bytes and return their offset; fsync the file before indexing unless the group raw hook takes ownership, and sync its directory once. Raw bodies live here, not in display-row structure.,
+    # ]
     def append_bytes(self, sid, generation, stream, data):
         path = self.path(sid, generation, stream)
         fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
@@ -1088,7 +1774,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.event,
-    #   slice_labels=opc-basic,opc-rows,
+    #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=Insert event metadata and raw byte coordinates, not frame bodies. Stream ends, task pointers, writer watermark and the optional inline row hook share the caller's batch; file mode projects separately. Commit publishes row debt, and rolled-back cursors are never reused.,
     # ]
@@ -1104,7 +1790,7 @@ class Store:
             if self.seq_floor:
                 # A rolled-back batch handed out cursors up to seq_floor: skip past them, so a cursor once handed out
                 # never names a different event.
-                if self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0] < self.seq_floor:
+                if self.event_head() < self.seq_floor:
                     seq = self.seq_floor + 1
                 self.seq_floor = 0
             cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
@@ -1137,16 +1823,16 @@ class Store:
         if identity != self.identity or not seq.isdigit():
             raise ValueError('foreign or invalid durable cursor')
         seq = int(seq)
-        last = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+        last = self.event_head()
         if seq > last:
             raise ValueError('cursor ahead of durable log (gap)')
         return seq
 
     # @beacon[
     #   id=opc@Store.replay,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Read up to 500 event metadata records strictly after a store-identity cursor, optionally for one session. Global sequence gaps are allowed and the reply currently always reports gap false; raw bodies are fetched separately.,
+    #   comment=Read up to 500 event metadata records strictly after a store-identity cursor, optionally for one session; hydrates canonical v2 incident references metadata-only without raw reads, and emits schema-1 retention coverage plus local/global revisions and explicit gap signaling.,
     # ]
     def replay(self, cursor=None, sid=None, limit=100):
         seq = self.parse_cursor(cursor)
@@ -1160,29 +1846,43 @@ class Store:
         result = []
         for row in rows[:limit]:
             item = dict(row)
-            item['detail'] = json.loads(item['detail'])
-            item['cursor'] = self.cursor(item.pop('seq'))
+            cur = self.cursor(item.pop('seq'))
+            detail = json.loads(item['detail'])
+            if item['kind'] == 'incident':
+                detail = self._decode_event_incident(item['sid'], detail, cur)
+            item['detail'] = detail
+            item['cursor'] = cur
             result.append(item)
+        gap, retention = self._retention_info(seq, sid)
         return {'events': result, 'cursor': result[-1]['cursor'] if result else self.cursor(seq),
-                'has_more': len(rows) > limit, 'gap': False}
+                'has_more': len(rows) > limit, 'gap': gap, 'retention': retention}
 
     # @beacon[
     #   id=opc@Store.raw,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Resolve one event cursor to an exact slice of its generation's raw file. Missing event coordinates refuse, missing files raise and short reads report ENODATA; no transcript or derived row substitutes for those bytes.,
+    #   comment=Resolve one event cursor to an exact slice of its generation's raw file. Valid allocated cursors with no retained event raise coded event_not_retained; missing raw files raise coded ValueError raw_unavailable; short reads keep OSError(ENODATA); non-public I/O errors stay generic without path leaks.,
     # ]
     def raw(self, cursor, start=0, length=1024*1024):
         seq = self.parse_cursor(cursor)
         row = self.db.execute('SELECT * FROM events WHERE seq=?', (seq,)).fetchone()
-        if not row or not row['stream']:
+        if not row:
+            if seq > 0:
+                raise coded(ValueError('event is no longer retained in working store'), EVENT_NOT_RETAINED,
+                            {'cursor': cursor, 'retained': False})
+            raise ValueError('event has no raw bytes')
+        if not row['stream']:
             raise ValueError('event has no raw bytes')
         start, length = int(start), min(max(int(length), 1), 4*1024*1024)
         if start < 0 or start > row['length']:
             raise ValueError('raw slice outside event')
-        with self.path(row['sid'], row['generation'], row['stream']).open('rb') as f:
-            f.seek(row['offset'] + start)
-            data = f.read(min(length, row['length'] - start))
+        try:
+            with self.path(row['sid'], row['generation'], row['stream']).open('rb') as f:
+                f.seek(row['offset'] + start)
+                data = f.read(min(length, row['length'] - start))
+        except FileNotFoundError as err:
+            raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
+                        {'cursor': cursor, 'reason': 'missing_file'}) from err
         if len(data) != min(length, row['length'] - start):
             # Line R2 (clarification 105): a file shorter than its event (a machine crash under group sync can leave
             # one) is a short read; ENODATA tells it apart, and it stays today's OSError.
@@ -1195,19 +1895,14 @@ class Store:
     #   id=opc@Store.raw_frames,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Read-only whole-frame batch: one log-head query and one open per stream; at most 4 MiB and 1000 cursors per call, with remaining continuations and explicit skips for the ordinary raw fallback.,
+    #   comment=Read-only whole-frame batch over allocation high-water (event_head): one open per stream, at most 4 MiB and 1000 cursors per call, reporting explicit skip reasons including event-not-retained, raw-unavailable and short-read without substituting bytes.,
     # ]
     def raw_frames(self, cursors, budget=4*1024*1024):
-        """Read one bounded slice of requested frames, never a limit on the caller's history.
-
-        `frames` maps served cursors to exact base64 bytes and total length. `remaining`
-        preserves the unprocessed suffix (byte/cursor budget); `skipped` names cursors
-        needing ordinary paged raw reads. No writes, transaction or intervening await.
-        """
+        """Read one bounded slice of requested frames, never a limit on the caller's history."""
         if not isinstance(cursors, list):
             raise ValueError('cursors must be a list')
         budget = min(max(int(budget), 1), 4*1024*1024)
-        last = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+        last = self.event_head()
         frames, skipped, remaining, streams, used = {}, [], cursors[1000:], {}, 0
         with ExitStack() as opened:
             for number, cursor in enumerate(cursors[:1000]):
@@ -1227,7 +1922,10 @@ class Store:
                     continue
                 row = self.db.execute('SELECT sid,generation,stream,offset,length FROM events WHERE seq=?',
                                       (seq,)).fetchone()
-                if not row or not row['stream']:
+                if not row:
+                    skipped.append({'cursor': cursor, 'reason': 'event-not-retained' if seq > 0 else 'no-raw'})
+                    continue
+                if not row['stream']:
                     skipped.append({'cursor': cursor, 'reason': 'no-raw'})
                     continue
                 total = row['length']
@@ -1255,3 +1953,460 @@ class Store:
                     continue
                 frames[cursor] = {'base64': base64.b64encode(data).decode('ascii'), 'total': total}
         return {'frames': frames, 'remaining': remaining, 'skipped': skipped}
+
+    # @beacon[
+    #   id=opc@Store.retire_stream_batch,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=One bounded atomic Store.batch (deferred under group sync) retiring content-block deltas and coalescing same-generation/scope system/thinking_tokens runs inside a proved closed stream: skips already-retired streams without reopening raw, protects another stream's in_progress on the same sid, distinguishes early stop callbacks from exhausted queries, refuses deletions on any unavailable/unclassifiable/out-of-closure slice with zero detail UPDATE on doomed deltas, marks only retained content_block_stop events whose input deltas left, advances local and global revisions together on mutations, and never lowers stream_ends or task coverage.,
+    # ]
+    def retire_stream_batch(self, candidate, *, after=None, limit=250, stop=None, defer_sync=True):
+        """Retire finalized content deltas and coalesce thinking_tokens runs in one bounded Store.batch."""
+        from .rows import BLOCK_INDEX_LIMIT, stream_header
+        started = time.monotonic()
+        if not isinstance(candidate, dict) or candidate.get('schema') != 1:
+            raise ValueError('invalid retirement candidate')
+        if candidate.get('store') != self.identity or str(candidate.get('store_epoch', '0')) != self._store_epoch():
+            return {'status': 'skipped', 'next': after, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': self.source_revision(candidate.get('sid')), 'reason': 'store_mismatch',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+        sid = candidate['sid']
+        target_gen = int(candidate['generation'])
+        target_scope = str(candidate['scope'])
+        origin = str(candidate['origin'])
+        origin_seq = self.parse_cursor(origin)
+        final_through = int(candidate['final_through'])
+        closed_through = candidate.get('closed_through')
+        if closed_through is not None:
+            closed_through = int(closed_through)
+        scan_bound = int(candidate['scan_bound'])
+        if self.depth:
+            raise RuntimeError('retire_stream_batch requires its own Store.batch')
+        if (origin_seq <= 0 or origin_seq > scan_bound or final_through > scan_bound
+                or (closed_through is not None and closed_through < final_through)):
+            return {'status': 'skipped', 'next': after, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': self.source_revision(sid), 'reason': 'invalid_bounds',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+        if self._tombstone_working_store(sid) is not None:
+            return {'status': 'skipped', 'next': None, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': self.source_revision(sid), 'reason': 'archived',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+        if self.rows_in_file():
+            has_legacy = self.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone()
+            if has_legacy is not None:
+                return {'status': 'deferred', 'next': after, 'events_removed': 0,
+                        'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                        'revision': self.source_revision(sid), 'reason': 'legacy_present',
+                        'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+
+        limit = min(max(int(limit), 1), 250)
+        ws = self._working_store_row(sid)
+        prog = ws.get('in_progress')
+        if isinstance(prog, dict) and prog.get('origin') and prog.get('origin') != origin:
+            return {'status': 'deferred', 'next': after, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': int(ws.get('revision', 0)), 'reason': 'other_stream_in_progress',
+                    'in_progress_origin': prog.get('origin'),
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+        if not (isinstance(prog, dict) and prog.get('origin') == origin) and _stream_retired(ws, origin_seq):
+            return {'status': 'complete', 'next': None, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': int(ws.get('revision', 0)), 'reason': 'already_retired',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+        if isinstance(prog, dict) and prog.get('origin') == origin:
+            last_seq = int(after) if after is not None else int(prog.get('last_seq', origin_seq - 1))
+            discovered_end = prog.get('discovered_end')
+            if discovered_end is None and closed_through is not None:
+                discovered_end = closed_through
+            last_thinking_seq = prog.get('last_thinking_seq')
+            input_delta_blocks = set(prog.get('input_delta_blocks') or ())
+        else:
+            last_seq = int(after) if after is not None else (origin_seq - 1)
+            discovered_end = closed_through
+            last_thinking_seq = None
+            input_delta_blocks = set()
+
+        effective_end = discovered_end if discovered_end is not None else scan_bound
+        if last_seq >= effective_end:
+            retired_changed = _mark_stream_retired(ws, origin_seq)
+            if (isinstance(prog, dict) and prog.get('origin') == origin) or retired_changed:
+                with self.batch(defer_sync=defer_sync):
+                    ws = self._working_store_row(sid)
+                    if isinstance(ws.get('in_progress'), dict) and ws['in_progress'].get('origin') == origin:
+                        ws['in_progress'] = None
+                    _mark_stream_retired(ws, origin_seq)
+                    ws.setdefault('limitations', {}).pop(origin, None)
+                    self.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                    (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+            return {'status': 'complete', 'next': None, 'events_removed': 0,
+                    'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
+                    'revision': int(ws.get('revision', 0)), 'reason': 'already_complete',
+                    'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
+
+        rows = self.db.execute(
+            'SELECT seq, generation, kind, detail, stream, offset, length FROM events '
+            'WHERE sid=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?',
+            (sid, last_seq, effective_end, limit)).fetchall()
+
+        to_delete = []
+        stops_to_mark = []
+        deltas_removed = 0
+        thinking_coalesced = 0
+        examined_seq = last_seq
+        status = 'in_progress'
+        reason = None
+        unavailable_info = None
+        hit_next_start = False
+        stopped_early = False
+
+        with ExitStack() as opened:
+            raw_streams = {}
+
+            def read_untagged_header(ev_row):
+                key = (ev_row['generation'], ev_row['stream'])
+                stream_file = raw_streams.get(key)
+                if key not in raw_streams:
+                    try:
+                        stream_file = opened.enter_context(self.path(sid, ev_row['generation'], ev_row['stream']).open('rb'))
+                    except OSError as err:
+                        raw_streams[key] = None
+                        return None, f'raw_unavailable:{type(err).__name__}'
+                    raw_streams[key] = stream_file
+                if stream_file is None:
+                    return None, 'raw_unavailable'
+                try:
+                    stream_file.seek(ev_row['offset'])
+                    data = stream_file.read(ev_row['length'])
+                except OSError as err:
+                    return None, f'raw_read_error:{type(err).__name__}'
+                if len(data) != ev_row['length']:
+                    return None, 'short_read'
+                try:
+                    text, root = parse_record(data)
+                    return stream_header(text, root), None
+                except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as err:
+                    return None, f'unclassifiable:{type(err).__name__}'
+
+            for idx_row, ev_row in enumerate(rows):
+                if idx_row > 0 and stop is not None and stop(ev_row):
+                    stopped_early = True
+                    break
+                seq = ev_row['seq']
+                if discovered_end is not None and seq > discovered_end:
+                    status = 'complete'
+                    break
+                try:
+                    detail = json.loads(ev_row['detail']) if ev_row['detail'] else {}
+                except ValueError:
+                    detail = {}
+                kind = ev_row['kind']
+                if kind == 'native_frame' and ev_row['stream'] == 'stdout':
+                    typ = detail.get('type')
+                    sub = detail.get('subtype')
+                    if typ == 'stream_event':
+                        if ev_row['generation'] != target_gen:
+                            last_thinking_seq = None
+                            examined_seq = seq
+                            continue
+                        si = detail.get('source_index')
+                        if isinstance(si, dict) and si.get('schema') == 1:
+                            ev_scope = si.get('scope')
+                            stream_type = si.get('stream_type')
+                            block = si.get('block')
+                            delta_type = si.get('delta_type')
+                        else:
+                            hdr, err_reason = read_untagged_header(ev_row)
+                            if hdr is None:
+                                status = 'unavailable'
+                                reason = err_reason
+                                unavailable_info = {'origin': origin, 'seq': seq, 'reason': err_reason}
+                                break
+                            ev_scope = hdr.get('scope')
+                            stream_type = hdr.get('stream_type')
+                            block = hdr.get('block')
+                            delta_type = hdr.get('delta_type')
+                        if ev_scope is None or stream_type is None:
+                            status = 'unavailable'
+                            reason = 'unclassifiable:stream_event'
+                            unavailable_info = {'origin': origin, 'seq': seq, 'reason': reason}
+                            break
+                        if ev_scope != target_scope:
+                            last_thinking_seq = None
+                            examined_seq = seq
+                            continue
+                        if stream_type == 'message_start':
+                            if seq > origin_seq:
+                                hit_next_start = True
+                                last_thinking_seq = None
+                                if discovered_end is None:
+                                    status = 'unavailable'
+                                    reason = 'stop_not_found_before_next_message'
+                                    unavailable_info = {'origin': origin, 'seq': seq, 'reason': reason}
+                                else:
+                                    status = 'complete'
+                                break
+                            last_thinking_seq = None
+                        elif stream_type == 'content_block_delta':
+                            if discovered_end is None and seq > final_through:
+                                # No finalized block delta can legitimately occur after final_through without a stop.
+                                status = 'unavailable'
+                                reason = 'unexpected_delta_after_final'
+                                unavailable_info = {'origin': origin, 'seq': seq, 'reason': reason}
+                                break
+                            if (delta_type in ('text_delta', 'thinking_delta', 'signature_delta', 'input_json_delta')
+                                    and type(block) is int and 0 <= block < BLOCK_INDEX_LIMIT):
+                                to_delete.append(seq)
+                                deltas_removed += 1
+                                if delta_type == 'input_json_delta':
+                                    input_delta_blocks.add(block)
+                            else:
+                                last_thinking_seq = None
+                        elif stream_type == 'content_block_stop':
+                            last_thinking_seq = None
+                            if type(block) is int and block in input_delta_blocks:
+                                if not (isinstance(detail.get('working_store'), dict)
+                                        and detail['working_store'].get('deltas_collected') is True):
+                                    new_detail = dict(detail)
+                                    new_detail['working_store'] = {'schema': 1, 'deltas_collected': True}
+                                    stops_to_mark.append((seq, new_detail))
+                                input_delta_blocks.discard(block)
+                        elif stream_type == 'message_stop':
+                            last_thinking_seq = None
+                            if discovered_end is None:
+                                discovered_end = max(seq, final_through)
+                                effective_end = discovered_end
+                        else:
+                            last_thinking_seq = None
+                    elif typ == 'system' and sub == 'thinking_tokens':
+                        si = detail.get('source_index')
+                        if isinstance(si, dict) and si.get('schema') == 1:
+                            ev_scope = si.get('scope')
+                        else:
+                            parent = detail.get('parent_tool_use_id')
+                            ev_scope = ('agent:' + parent if parent else 'main') if (
+                                parent is None or isinstance(parent, str)) else None
+                        if ev_row['generation'] == target_gen and ev_scope == target_scope:
+                            if discovered_end is None and seq > final_through:
+                                last_thinking_seq = None
+                            else:
+                                if last_thinking_seq is not None:
+                                    to_delete.append(last_thinking_seq)
+                                    thinking_coalesced += 1
+                                last_thinking_seq = seq
+                        else:
+                            last_thinking_seq = None
+                    else:
+                        last_thinking_seq = None
+                else:
+                    last_thinking_seq = None
+                examined_seq = seq
+                if discovered_end is not None and examined_seq >= discovered_end:
+                    status = 'complete'
+                    break
+
+        if status == 'in_progress' and not hit_next_start and not stopped_early:
+            if len(rows) < limit or examined_seq >= effective_end:
+                if discovered_end is None:
+                    status = 'unavailable'
+                    reason = 'stop_not_found'
+                    unavailable_info = {'origin': origin, 'seq': examined_seq, 'reason': reason}
+                else:
+                    status = 'complete'
+
+        mutated = bool(to_delete or stops_to_mark)
+        # Never commit partial deletions or stop markers from a slice that hit an unavailable/unverified boundary.
+        if status == 'unavailable':
+            to_delete.clear()
+            stops_to_mark.clear()
+            deltas_removed = 0
+            thinking_coalesced = 0
+            mutated = False
+
+        with self.batch(defer_sync=defer_sync):
+            if to_delete:
+                self.db.executemany('DELETE FROM events WHERE seq=?', [(s,) for s in to_delete])
+            if stops_to_mark:
+                self.db.executemany('UPDATE events SET detail=? WHERE seq=?',
+                                    [(json.dumps(d, ensure_ascii=False), s) for s, d in stops_to_mark])
+            ws = self._working_store_row(sid)
+            if mutated:
+                max_affected = max([*to_delete, *(s for s, _ in stops_to_mark)])
+                ws['revision'] = int(ws.get('revision', 0)) + 1
+                ws['retired_through'] = max(int(ws.get('retired_through', 0) or 0), max_affected)
+                ws['reason'] = 'finalized_stream_compaction'
+                ws['complete'] = {'rows': True, 'activity': True, 'inputs': True,
+                                  'incidents': True, 'raw_events': False}
+                c = ws.setdefault('counters', _default_working_store()['counters'])
+                c['events_removed'] = int(c.get('events_removed', 0)) + len(to_delete)
+                c['deltas_removed'] = int(c.get('deltas_removed', 0)) + deltas_removed
+                c['thinking_coalesced'] = int(c.get('thinking_coalesced', 0)) + thinking_coalesced
+                c['stops_marked'] = int(c.get('stops_marked', 0)) + len(stops_to_mark)
+                g = self._global_working_store()
+                g['revision'] = int(g.get('revision', 0)) + 1
+                g['compacted_through'] = max(int(g.get('compacted_through', 0) or 0), max_affected)
+                gc_ = g.setdefault('counters', _default_global_working_store()['counters'])
+                gc_['events_removed'] = int(gc_.get('events_removed', 0)) + len(to_delete)
+                gc_['deltas_removed'] = int(gc_.get('deltas_removed', 0)) + deltas_removed
+                gc_['thinking_coalesced'] = int(gc_.get('thinking_coalesced', 0)) + thinking_coalesced
+                gc_['stops_marked'] = int(gc_.get('stops_marked', 0)) + len(stops_to_mark)
+                self._save_global_working_store(g)
+            retired_changed = False
+            if status == 'complete':
+                ws['in_progress'] = None
+                ws.setdefault('limitations', {}).pop(origin, None)
+                retired_changed = _mark_stream_retired(ws, origin_seq)
+            elif status == 'unavailable':
+                ws['in_progress'] = None
+                lim_info = dict(unavailable_info or {'origin': origin, 'reason': reason})
+                lim_info['row_epoch'] = str(candidate.get('row_epoch') or '')
+                lim_info['scan_bound'] = scan_bound
+                if input_delta_blocks:
+                    lim_info['pending_input_delta_blocks'] = sorted(input_delta_blocks)
+                ws.setdefault('limitations', {})[origin] = lim_info
+            else:
+                ws['in_progress'] = {
+                    'origin': origin,
+                    'last_seq': examined_seq,
+                    'discovered_end': discovered_end,
+                    'last_thinking_seq': last_thinking_seq,
+                    'input_delta_blocks': sorted(input_delta_blocks),
+                }
+            if mutated or status != 'complete' or prog is not None or retired_changed:
+                self.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+
+        return {
+            'status': status,
+            'next': examined_seq if status == 'in_progress' else None,
+            'events_removed': len(to_delete),
+            'deltas_removed': deltas_removed,
+            'thinking_coalesced': thinking_coalesced,
+            'stops_marked': len(stops_to_mark),
+            'revision': int(ws.get('revision', 0)),
+            'reason': reason,
+            'elapsed_ms': round((time.monotonic() - started) * 1000, 3),
+        }
+
+    def working_store_status(self, sid=None):
+        """Plain read-only summary dict of local/global revision, committed counters, backlog summary and limitations."""
+        auto_vacuum = self.db.execute('PRAGMA auto_vacuum').fetchone()[0]
+        page_count = self.db.execute('PRAGMA page_count').fetchone()[0]
+        freelist_count = self.db.execute('PRAGMA freelist_count').fetchone()[0]
+        page_size = self.db.execute('PRAGMA page_size').fetchone()[0]
+        db_path = self.root / 'host.sqlite3'
+        wal_path = self.root / 'host.sqlite3-wal'
+        try:
+            main_bytes = db_path.stat().st_size
+        except OSError:
+            main_bytes = None
+        try:
+            wal_bytes = wal_path.stat().st_size
+        except FileNotFoundError:
+            wal_bytes = 0
+        except OSError:
+            wal_bytes = None
+        cg_row = self.db.execute("SELECT value FROM meta WHERE key='working_store_compaction_generation'").fetchone()
+        compaction_gen = int(cg_row[0]) if cg_row and str(cg_row[0]).isdigit() else 0
+        storage = {
+            'auto_vacuum': auto_vacuum,
+            'initial_compaction_pending': auto_vacuum != 2,
+            'page_count': page_count,
+            'freelist_count': freelist_count,
+            'page_size': page_size,
+            'main_bytes': main_bytes,
+            'wal_bytes': wal_bytes,
+            'checkpoint_pending': bool(wal_bytes and wal_bytes > 0),
+            'compaction_generation': compaction_gen,
+            'event_head': self.event_head(),
+        }
+        if sid is not None:
+            ws = self._working_store_row(sid)
+            tomb = self._tombstone_working_store(sid)
+            legacy_present = self.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is not None
+            return {
+                'schema': 1,
+                'sid': sid,
+                'revision': self.source_revision(sid),
+                'retired_through': int((tomb or ws).get('through', ws.get('retired_through', 0)) or 0),
+                'reason': (tomb or ws).get('reason'),
+                'counters': dict(ws.get('counters') or _default_working_store()['counters']),
+                'backlog': {'in_progress': ws.get('in_progress'), 'legacy_present': legacy_present},
+                'limitations': dict(ws.get('limitations') or {}),
+                'storage': storage,
+            }
+        g = self._global_working_store()
+        active_in_progress = 0
+        limitations = dict(g.get('limitations') or {})
+        try:
+            for row_sid, body in self.db.execute('SELECT sid, body FROM working_store'):
+                try:
+                    item = json.loads(body)
+                except ValueError:
+                    continue
+                if item.get('in_progress'):
+                    active_in_progress += 1
+                if item.get('limitations'):
+                    limitations[row_sid] = item['limitations']
+        except sqlite3.OperationalError:
+            pass
+        legacy_sets = self.db.execute("SELECT COUNT(*) FROM row_sets WHERE sid!=''").fetchone()[0]
+        return {
+            'schema': 1,
+            'revision': int(g.get('revision', 0)),
+            'compacted_through': int(g.get('compacted_through', 0) or 0),
+            'forgotten_through': int(g.get('forgotten_through', 0) or 0),
+            'counters': dict(g.get('counters') or _default_global_working_store()['counters']),
+            'backlog': {'in_progress_sessions': active_in_progress, 'legacy_sets': legacy_sets},
+            'limitations': limitations,
+            'storage': storage,
+        }
+
+    def reclaim_pages(self, pages=64, *, defer_sync=True):
+        """Bounded PRAGMA incremental_vacuum(pages) as an ordinary tracked commit (deferred under group sync); reports logical/WAL/main bytes separately."""
+        if self.depth or self.db.in_transaction:
+            raise RuntimeError('reclaim_pages requires no open transaction or Store.batch')
+        pages = max(1, int(pages))
+        auto_vacuum = self.db.execute('PRAGMA auto_vacuum').fetchone()[0]
+        page_size = self.db.execute('PRAGMA page_size').fetchone()[0]
+        page_count_before = self.db.execute('PRAGMA page_count').fetchone()[0]
+        freelist_before = self.db.execute('PRAGMA freelist_count').fetchone()[0]
+        reclaimed = 0
+        if auto_vacuum == 2 and freelist_before > 0:
+            self.db.execute(f'PRAGMA incremental_vacuum({pages})').fetchall()
+            self.commit_seq += 1
+            if self.sync_hook is not None:
+                self.sync_hook(defer_sync or self.defer > 0)
+        page_count_after = self.db.execute('PRAGMA page_count').fetchone()[0]
+        freelist_after = self.db.execute('PRAGMA freelist_count').fetchone()[0]
+        reclaimed = max(0, page_count_before - page_count_after)
+        db_path = self.root / 'host.sqlite3'
+        wal_path = self.root / 'host.sqlite3-wal'
+        try:
+            main_bytes = db_path.stat().st_size
+        except OSError:
+            main_bytes = None
+        try:
+            wal_bytes = wal_path.stat().st_size
+        except FileNotFoundError:
+            wal_bytes = 0
+        except OSError:
+            wal_bytes = None
+        checkpoint_pending = bool((wal_bytes is not None and wal_bytes > 0)
+                                  or (main_bytes is not None and main_bytes > page_count_after * page_size))
+        return {
+            'auto_vacuum': auto_vacuum,
+            'initial_compaction_pending': auto_vacuum != 2,
+            'requested_pages': pages,
+            'reclaimed_pages': reclaimed,
+            'freelist_before': freelist_before,
+            'freelist_after': freelist_after,
+            'page_count_before': page_count_before,
+            'page_count_after': page_count_after,
+            'page_size': page_size,
+            'main_bytes': main_bytes,
+            'wal_bytes': wal_bytes,
+            'checkpoint_pending': checkpoint_pending,
+        }

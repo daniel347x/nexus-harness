@@ -22,9 +22,9 @@ _UNSET = (None, "", "null", "~")
 
 # @beacon[
 #   id=oc_binding@row_binding,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-program-core,
 #   kind=ast,
-#   comment=D4: the ONE reader of a registry row's binding → ('claude', cc-…) or ('antigravity', agy-…) from the additive `execution`, ('opencode', ses_…) from the legacy opencode_session_id, None when unbound; a malformed, conflicting, or legacy `agy-` binding is ('invalid', …): never a reservation, never live.,
+#   comment=Read a Conductor registry binding from execution or legacy opencode_session_id across Claude OpenCode and Neon; preserve unbound versus invalid and conflicting bindings without treating row state as native liveness.,
 # ]
 def row_binding(row: dict) -> tuple[str, str] | None:
     """(backend, id) of the session a registry row is bound to, or None when it has no binding of either kind.

@@ -1086,7 +1086,7 @@ def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=
 
 # @beacon[
 #   id=opc@dispatch_control,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Correlates interrupt/model/effort/readback controls and exact-observation task stops plus native MCP status/reconnect through durable UUID receipts; an acknowledgement alone never proves tools or settlement. Its caller is answered only once every commit the control made is on disk (under group sync, line R2: the barrier first; clarification 134(2)(i)); verify_initial_settings answers no caller and passes answers=False.,
 # ]
@@ -1198,7 +1198,7 @@ def initialize_route_ready(record):
 
 # @beacon[
 #   id=opc@ensure_workflowy_ready,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
 #   comment=Keeps a fresh generation initializing until its own route and actual Workflowy catalog are ready. Reconnect failed tools on the same process without a health-probe model turn.,
 # ]

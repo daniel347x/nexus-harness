@@ -85,7 +85,8 @@ from .wire import write_packet
 QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'))
 READER_VERBS = QUESTIONS | frozenset((
     'list', 'state', 'program_activity', 'receipt', 'permission_receipt', 'replay', 'subscribe', 'raw', 'raw_frames',
-    'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incidents', 'incident', 'recoveries', 'quota_checks'))
+    'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incidents', 'incident', 'recoveries', 'quota_checks',
+    'working_store_status'))
 # Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 
@@ -495,7 +496,7 @@ def _preload():
 
 # @beacon[
 #   id=opc@reader.fork_parent,
-#   slice_labels=opc-claude-restart,opc-runtime-code,
+#   slice_labels=opc-claude-restart,opc-runtime-code,opc-host-core,
 #   kind=ast,
 #   comment=Preloads bound published-snapshot host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that fixed commit snapshot; descriptor cleanup and no-Reader fallback stay here.,
 # ]
@@ -800,7 +801,7 @@ def _handoff_message(packet, context=None, took=None, flushed=None, via=None):
 
 # @beacon[
 #   id=opc@reader.ChildLink,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=A child of the fork parent the core keeps alive (each Reader process: the front, every query process, the bulk one; and item 69's second kind: R1's projector.main): forked on request running an entry already in memory, its own comm, one socket pair, ended by the core's end-of-file, restarted with its own 1 s to 30 s backoff, its messages read without waiting. start() waits a bounded time for its ready; send() never blocks.,
 # ]
@@ -893,20 +894,32 @@ class ChildLink:
         sock = self.sock
         while sock is not None and sock is self.sock:
             try:
-                data = sock.recv(65536)
+                data, _anc, flags, _addr = sock.recvmsg(65536)
             except (BlockingIOError, InterruptedError):
                 return
             except OSError:
-                data = b''
+                data, flags = b'', 0
             if not data:
+                self._gone()
+                return
+            if flags & socket.MSG_TRUNC:
+                if self.on_message is not None:
+                    self.on_message({'op': 'failed', 'error': 'child link packet truncated (MSG_TRUNC)'})
                 self._gone()
                 return
             try:
                 message = json.loads(data)
             except ValueError:
-                continue
-            if isinstance(message, dict):
-                self.heard(message)
+                if self.on_message is not None:
+                    self.on_message({'op': 'failed', 'error': 'child link packet malformed'})
+                self._gone()
+                return
+            if not isinstance(message, dict):
+                if self.on_message is not None:
+                    self.on_message({'op': 'failed', 'error': 'child link packet malformed'})
+                self._gone()
+                return
+            self.heard(message)
 
     def heard(self, message):
         if message.get('op') == 'ready' and self.state == 'starting':
@@ -956,7 +969,7 @@ class ChildLink:
 
 # @beacon[
 #   id=opc@reader.ReaderLink,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=The core's side of the Reader, a ChildLink for its front plus one per query process, the bulk one and the door (DECISION [ap:QEPPTB]; each restarted with its own backoff): started by serve before the public socket binds while the switch is on, all of them awaited within the start bound; broker and broker_door hand each worker, and the door, and the current front the two ends of one socket pair, never waiting; numbers read from status messages and the door's page without waiting (the front's stage histograms among them, kept across its restarts for health.reader.stages; handed_off and refused count the core's hand-offs and the door's); hand_off is one non-blocking send_fds carrying the front door's stamps, refused at once while it cannot take one; watch_file names an extra database whose data_version wakes held callers (item 69, 3). Never awaited, never an automatic fallback onto the core.,
 # ]
@@ -1617,6 +1630,12 @@ def complete(work):
     raise RuntimeError('this verb needs the live core')
 
 
+# @beacon[
+#   id=opc@StatementBudget,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Interrupts each read-only SQLite statement after the calibrated VM-step budget; this is not a request wall-clock timeout and does not preempt Python, encoding or durability waits.,
+# ]
 class StatementBudget:
     """§6's cut on one read connection (item 69, 4: R1 applies it to the connection ``projector.open_read`` returns):
     200 ms of one statement's own SQLite work, ``STATEMENT_STEPS`` counted from each statement's start, never a clock
@@ -1723,7 +1742,7 @@ class _Conn:
     process's ``began`` and ``ended``)."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
                  'expired', 'timer', 'given', 'at', 'looked', 'kind', 'took', 'flushed', 'received', 'gave', 'began',
-                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via')
+                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via', 'subscribe_rev')
 
     def __init__(self, sock, text, method, given=None, at=None):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
@@ -1737,6 +1756,7 @@ class _Conn:
         self.took = self.flushed = self.received = self.gave = self.began = self.ended = None
         self.answered = self.written = self.size = self.peer = None
         self.was_held, self.via = False, 'core'
+        self.subscribe_rev = None
 
     def packet(self):
         """A fresh copy of the request's packet each run (dispatch consumes its params)."""
@@ -1772,7 +1792,7 @@ class _Job:
         packet = self.conn.packet()
         method = packet.get('method')
         if method == 'subscribe':
-            return _subscribe(reads, packet)
+            return _subscribe(reads, packet, initial_rev=getattr(self.conn, 'subscribe_rev', None))
         if method in HOLD_METHODS and catalog_waits() is not None:
             return _since(reads, packet, self.conn)
         return 'reply', reply_bytes(reads.answer(packet, self.conn.context()))
@@ -1811,15 +1831,19 @@ def _unchanged(method, result, since):
     return {'ok': True, 'result': {'changed': False, 'version': version}}
 
 
-def _subscribe(reads, packet):
-    """``subscribe`` is ``replay`` that waits for an event: the page if it has one, else a hold on the log's head."""
+def _subscribe(reads, packet, initial_rev=None):
+    """``subscribe`` is ``replay`` that waits for an event or own-sid revision/forget change."""
     params = packet.get('params', {})
     sid = params.get('execution_id') if isinstance(params, dict) else None
     response = reads.answer({**packet, 'method': 'replay'})
-    if not response['ok'] or response['result']['events']:
+    if not response['ok']:
         return 'reply', reply_bytes(response)
-    after = int(str(response['result']['cursor']).rpartition(':')[2])
-    return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after)
+    result = response['result']
+    rev = int(((result.get('retention') or {}).get('revision')) or 0)
+    if result['events'] or result.get('gap') or (initial_rev is not None and rev != initial_rev):
+        return 'reply', reply_bytes(response)
+    after = int(str(result['cursor']).rpartition(':')[2])
+    return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after, rev)
 
 
 class _Wake:
@@ -1835,16 +1859,20 @@ class _Wake:
         waits = catalog_waits()
 
         def ready():
-            heads, asked, found = {}, {}, []
+            heads, revs, tombs, asked, found = {}, {}, {}, {}, []
             for key, hold in self.entries:
                 if hold[0] == 'subscribe':
-                    _, sid, after = hold
+                    _, sid, after, rev = hold
                     if sid not in heads:
                         sql, args = 'SELECT COALESCE(MAX(seq),0) FROM events', ()
                         if sid is not None:
                             sql, args = sql + ' WHERE sid=?', (sid,)
                         heads[sid] = reads.db.execute(sql, args).fetchone()[0]
-                    if heads[sid] > after:
+                    if sid not in revs:
+                        revs[sid] = reads.store.source_revision(sid)
+                    if sid not in tombs:
+                        tombs[sid] = sid is not None and reads.store._tombstone_working_store(sid) is not None
+                    if heads[sid] > after or revs[sid] != rev or tombs[sid]:
                         found.append(key)
                 elif waits is not None:
                     _, method, params, since, _ = hold
@@ -1865,7 +1893,7 @@ class _Wake:
 
 # @beacon[
 #   id=opc@reader._Reader,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
 #   comment=The Reader's front, one thread and its loop, no reads of its own: takes hand-offs off its socket and off the door's channel alike (DECISION [ap:QEPPTB]; the door told how many it took; overflow past 256 answered ReaderUnavailable busy), gives each request to an idle query process (inventory by all to the bulk one) over the channel the core brokered, one at a time, and sends the bytes it answers with a non-blocking sender (a caller that stops reading is dropped after 30 s); holds held callers on one data_version watcher, its wakes ahead of the queue (one left unanswered 1 s goes to another process), and drops a hung-up one at once; a query process that ends mid-answer, or stays silent 30 s, costs that caller ReaderUnavailable and nobody else; times every answered request's stages (STAGES) into per-kind histograms it sends the core once a second (health.reader.stages), and on a scratch host writes each request's stamps to a trace; on the core's end-of-file finishes within the cut and exits.,
 # ]
@@ -2017,7 +2045,8 @@ class _Reader:
             else:
                 looked = job.conn.looked
                 data, fds = _pack({'op': 'job', 'id': job.id, 'context': job.conn.context(),
-                                   'expired': job.conn.expired}, job.conn.text)
+                                   'expired': job.conn.expired, 'subscribe_rev': job.conn.subscribe_rev},
+                                  job.conn.text)
             if fds:
                 socket.send_fds(worker.sock, [data], fds, socket.MSG_DONTWAIT)
             else:
@@ -2258,6 +2287,8 @@ class _Reader:
                 self._put(self.query_jobs, _Job(conn))
             return
         conn.hold, conn.phase = hold, 'held'
+        if hold[0] == 'subscribe' and conn.subscribe_rev is None:
+            conn.subscribe_rev = hold[3]
         if hold[0] == 'since':
             if conn.deadline is None:
                 conn.deadline = conn.arrived + hold[4]
@@ -2574,10 +2605,11 @@ class _Request:
     """A request as a worker process gets it from the front: the hand-off's text, the context for this look (the
     core's Catalog context, its clocks advanced for a held request's later looks: the front computes it), and whether
     its wait has run out. :class:`_Job` runs it exactly as it would the front's own connection."""
-    __slots__ = ('text', 'given', 'expired')
+    __slots__ = ('text', 'given', 'expired', 'subscribe_rev')
 
-    def __init__(self, text, given, expired):
+    def __init__(self, text, given, expired, subscribe_rev=None):
         self.text, self.given, self.expired = text, given if isinstance(given, dict) else None, bool(expired)
+        self.subscribe_rev = subscribe_rev
 
     def packet(self):
         return json.loads(self.text)['packet']
@@ -2588,9 +2620,9 @@ class _Request:
 
 # @beacon[
 #   id=opc@reader._worker_main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=One Reader worker process (a query process, or the bulk one), forked from the fork parent: exactly one worker in its interpreter (§6 as amended, DECISION [ap:SH1LT7]), with its own read-only autocommit query_only connection and the 200 ms StatementBudget cut; takes one request at a time from the front over the channel the core brokers, runs it in one snapshot ended before its reply is built (_Job.run and _Wake.run: the core's own code), sends the bytes back without blocking with its run's two stamps (began, ended: the front times the request's stages from them), reports its numbers to the core; exits on the core's end-of-file, outlives a front that goes and takes the next front's channel.,
+#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot before reply encoding, and any required durability fence waits without holding that snapshot.,
 # ]
 def _worker_main(sock, config):
     """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any
@@ -2695,8 +2727,8 @@ class _WorkerProcess:
             if header.get('op') == 'wake':
                 kind, value = _Wake(header.get('entries') or []).run(self.reads)
             elif header.get('op') == 'job':
-                kind, value = _Job(_Request(bytes(payload), header.get('context'), header.get('expired'))).run(
-                    self.reads)
+                kind, value = _Job(_Request(bytes(payload), header.get('context'), header.get('expired'),
+                                            header.get('subscribe_rev'))).run(self.reads)
             else:
                 kind, value = 'close', None
         except BaseException:

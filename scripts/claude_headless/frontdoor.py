@@ -103,7 +103,7 @@ def _drop(conn):
 
 # @beacon[
 #   id=opc@frontdoor.first_packet,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=The admission the core's one-pass accept and the door share (DECISION [ap:QEPPTB]), never waiting: the peer's uid checked as Host.connection checks it, then the first packet read exactly when it is all there (what follows stays in the socket for its own answer, and whether anything follows is said); else how much is there; what read_packet refuses (a foreign uid, an oversize length, a packet that is not a JSON object) is dropped unanswered, as today.,
 # ]
@@ -175,6 +175,12 @@ class FrontDoor:
             writer.write(answer)
         return True  # Host.connection's finally closes the core's copy; the Reader's stays connected
 
+    # @beacon[
+    #   id=opc@FrontDoor.route,
+    #   slice_labels=opc-host-core,
+    #   kind=ast,
+    #   comment=Chooses Reader handoff from the explicit verb set and Catalog readiness, answers the Reader switch locally, and leaves all other requests on the core; unavailable handoffs are refused rather than executed here.,
+    # ]
     def route(self, packet, trailing, fd, took):
         """The front door's one decision for a connection's first packet (``trailing``: bytes already sent after it;
         ``fd``: the connection; ``took``: when the decision began): None to let the core dispatch it, ``b''`` once it
@@ -216,7 +222,7 @@ class FrontDoor:
     # the one-pass accept ([ap:BQKQDF] 133) ----------------------------------------------------------------------
     # @beacon[
     #   id=opc@frontdoor.FrontDoor.listen,
-    #   slice_labels=opc-claude-restart,
+    #   slice_labels=opc-claude-restart,opc-host-core,
     #   kind=ast,
     #   comment=Clarification 133: the core accepts every connection in one pass of its loop. Takes over the reader of the core's asyncio listening socket (the server keeps its bind, close and serving): each connection accepted, its uid checked and, when its whole first packet is already there, that packet read exactly and routed in the same pass (handed off, answered at once, or Host.connection started with it read: a core verb dispatched next pass); a packet not there yet takes today's path. The bound socket is also what the door is sent (DECISION [ap:QEPPTB]), now and by every new door. An asyncio without these shapes keeps today's server untouched.,
     # ]
@@ -381,7 +387,7 @@ class FrontDoor:
 
 # @beacon[
 #   id=opc@frontdoor.door_main,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
 #   comment=The door process (claude-door; DECISION [ap:QEPPTB]), forked from the fork parent with the core's own code: accepts beside the core on the one listening socket the core sends it, admits each connection as the core's accept does (first_packet: the uid check, exactly one packet; one not all there waited for up to DOOR_WAIT), hands a Reader verb straight to the Reader's front over the channel the core brokers (the core's own hand-off format; a Catalog verb with the context computed from the core's anchors while its Catalog serves), passes every other verb to the core with one send_fds and its packet read, refuses one request per connection and ReaderUnavailable itself; runs no verb, awaits nothing, holds no session, lock or store; its numbers in a page of shared memory; closes its listener first at the core's end-of-file or stop.,
 # ]

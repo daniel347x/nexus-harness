@@ -619,9 +619,9 @@ def check_running_managers() -> None:
 
 # @beacon[
 #   id=oc-server@stop_service_warm,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Signal the exact service incarnation with SIGTERM through its pidfd and wait for exit without a deadline or SIGKILL; native service restart escalates after about five seconds and never hands shells over, so warm replacement and a guarded restart holding a PTY handoff ticket stop the service here instead.,
+#   comment=Stop the exact OpenCode service incarnation with pidfd SIGTERM and an unbounded exit wait; warm replacement and guarded PTY handoff use this instead of native restart escalation. Persistent conversations survive process exit and native boot owns suspended-turn recovery.,
 # ]
 def stop_service_warm(pid: int, label: str = 'Warm') -> None:
     """SIGTERM only, with an unbounded exit wait; a pidfd remains exact if the numeric PID is reused."""
@@ -649,9 +649,9 @@ def _is_handoff(value) -> bool:
 
 # @beacon[
 #   id=oc-server@request_pty_handoff,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Warm restart's capability check: ask the exact registered service to hand its process daemon and every shell it runs to the next server (POST /api/experimental/persistent-pty/handoff). Returns the ticket record to publish before the start, or None and the reason the warm restart takes today's path: no route (an older binary), a refusal, a timeout, a malformed or expired ticket, or no daemon running. Never a version check.,
+#   comment=Ask the exact registered service for a process-daemon PTY handoff and validate the returned source and ticket lifetime, not a version string. Return a ticket for publication after service settings or a qualified no-handoff reason; shell continuity is separate from session existence.,
 # ]
 def request_pty_handoff(pid: int, timeout: float = 15) -> tuple[dict | None, str]:
     """→ (record, why). The record is what OpenCode's own client publishes for its next start (client/src/
@@ -889,9 +889,9 @@ def sweep_strands(what: str) -> None:
 
 # @beacon[
 #   id=oc-server@replace_service,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Replaces the separately installed OpenCode binary in handoff order: bound-snapshot proxy restart (guarded only), PTY handoff ticket, exact stop, service settings and start outside the tools slice with stripped caller identity.,
+#   comment=Replace the service in proxy-before-handoff exact-stop settings ticket-publication and start order, stripping caller identity. Guarded mode replaces the proxy while warm keeps it; native boot resumes interrupted turns and PTY capability determines whether shells survive, not whether conversations persist.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int, set[str] | None]:
     """Stop the service (when one runs) and start it again; wait for the new server process. With a PTY handoff the
@@ -957,9 +957,9 @@ def _receipt_mod():
 
 # @beacon[
 #   id=auto-beacon@main-o7pk,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Runs OpenCode probe, install, reload or replacement from the bound published snapshot refreshed at entry (--check stays an isolated invoking-checkout candidate check with zero tracked writes) and verifies active plugin source via RPC.,
+#   comment=Own the candidate probe and published-source activate warm or guarded service path; activation reloads only changed config, warm checks genuine running Managers and guarded checks all active executions. Verify plugin HTTP and MCP readiness separately and run the strand sweep without deleting sessions.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
