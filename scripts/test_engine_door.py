@@ -351,7 +351,8 @@ class FakeAgyHost:
                        "antigravity_native_resume": True}
         self.record = dict(record or {"execution_id": AGY, "owner": "owned", "state": "ready", "role": "Manager",
                                       "generation": 3, "durability": "verified", "own_turn": "idle",
-                                      "ready": True, "last_input_uuid": "u0"})
+                                      "ready": True, "setup_complete": True, "choices": {"verified": True},
+                                      "last_input_uuid": "u0"})
         self.receipts: dict[str, dict] = {}     # message uuid → the host's exact receipt
         self.receipt_flags: dict = {"consumed": True}   # consumed · completed · consumption_unknown · status …
         self.receipt_submitted: str | None = None   # a body the host claims to hold, when it is not ours
@@ -371,6 +372,7 @@ class FakeAgyHost:
         if operation == "resume":
             assert params.get("execution_id") == self.record["execution_id"]
             self.record = {**self.record, "owner": "owned", "state": "ready", "own_turn": "idle", "ready": True,
+                           "setup_complete": True, "choices": {"verified": True},
                            "generation": self.record["generation"] + 1}
             return dict(self.record)
         if operation == "send":
@@ -414,7 +416,8 @@ def test_the_antigravity_adapter_sends_the_minted_uuid_through_the_idle_gate(mon
 @pytest.mark.parametrize("when", ["now", "idle"])
 def test_the_antigravity_adapter_never_sends_into_a_busy_turn_and_frees_the_first_key(monkeypatch, when):
     door, host = agy_door(monkeypatch, {"execution_id": AGY, "owner": "owned", "state": "ready", "role": "Manager",
-                                        "generation": 3, "durability": "verified", "own_turn": "running"})
+                                        "generation": 3, "durability": "verified", "own_turn": "running",
+                                        "setup_complete": True, "choices": {"verified": True}})
     refused = door.send(AGY, "x", key="k", label="Inbox-037", when=when)
     assert (refused.state, refused.message_id) == ("refused", None) and "busy" in refused.detail
     assert host.send_calls == [] and door.receipt("k") is None

@@ -155,20 +155,37 @@ class StandingSeat:
     detail: str
 
 
+LIVE_NATIVE_STANDING_REFUSED = frozenset(("inbox_agent", "allocator_agent", "inbox", "allocator"))
+
+
+def _host_supports_standing() -> tuple[bool, str]:
+    """Read-only check for Piece C's idle-only send capability (antigravity_send_only_if_idle)."""
+    import oc_agy
+    try:
+        host = oc_agy.connect(wait=False)
+    except Exception as exc:  # noqa: BLE001 — unreachable host skips Neon loudly
+        why = " ".join(str(exc).split())[:160] or type(exc).__name__
+        return False, f"Antigravity host unreachable ({why})"
+    if not oc_agy.supports_only_if_idle(host):
+        return False, "Antigravity host does not advertise antigravity_send_only_if_idle"
+    return True, ""
+
+
 # @beacon[
 #   id=oc-seat-posture@pick_standing,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Pick a standing role's launchable quick file by tier and room, naming skipped rungs. Native fresh-only aliases are skipped because standing registration and wake adoption do not support them; unknown families are not guessed and Kimi remains allowed on the allocator ladder.,
+#   comment=Pick a standing role's launchable quick file by tier and room, naming skipped rungs. Native quick aliases remain refused loudly on live roles (inbox_agent, allocator_agent, inbox, allocator) until the Manager's ladder line; on non-live roles they are accepted behind the host's advertised antigravity_send_only_if_idle capability (skipped loudly when absent or the host is unreachable); unknown families are not guessed and Kimi remains allowed on the allocator ladder.,
 # ]
 def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], families: dict[str, str], *,
-                  agents: Path = AGENTS) -> StandingSeat | None:
-    """Choose a standing holder, never a native fresh-only alias that its registrar cannot adopt."""
+                  agents: Path = AGENTS, native_standing=None) -> StandingSeat | None:
+    """Choose a standing holder; gate native aliases on antigravity_send_only_if_idle and refuse live roles."""
     from oc_backend import native_quick_worker
     ladder = ladders.get(role)
     if not isinstance(ladder, dict):
         return None
     checked = []
+    native_probe: tuple[bool, str] | None = None
     for tier in TIERS:
         seats = ladder.get(tier) or []
         # The compiler also accepts a single seat as a scalar.
@@ -181,8 +198,15 @@ def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], famili
                 raise ValueError(f"the {tier} tier has an unreadable seat name")
             agent = seat if seat.startswith("quick-") else f"quick-{seat}"
             if native_quick_worker(agent):
-                checked.append((seat, agent, None, "unknown", "native quick alias has no standing adoption"))
-                continue
+                if role in LIVE_NATIVE_STANDING_REFUSED:
+                    checked.append((seat, agent, None, "unknown",
+                                    "native quick alias refused on live role until the Manager's ladder line"))
+                    continue
+                if native_probe is None:
+                    native_probe = (native_standing or _host_supports_standing)()
+                if not native_probe[0]:
+                    checked.append((seat, agent, None, "unknown", native_probe[1]))
+                    continue
             try:
                 model = model_of_agent(agent, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", agent) else None
             except (OSError, UnicodeError):
