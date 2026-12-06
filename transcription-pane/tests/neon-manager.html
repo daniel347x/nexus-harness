@@ -295,7 +295,13 @@
     // 5 · the adopted conversation on the real sessions page: ordered genuine rows, named as a Neon host conversation.
     await until(()=>!sess.state.inventoryBusy,'the sessions inventory settles');
     await sess.list();
-    await until(()=>!sess.state.inventoryBusy&&hd.getElementById('sessions-list').textContent.includes(TITLE),'the adopted Manager in the inventory');
+    await until(()=>!sess.state.inventoryBusy,'the refreshed sessions inventory settles');
+    // The newest Manager family lives in the top section, not necessarily in
+    // sessions-list. Open the real collapsed sections as the retained fixture does.
+    for(let toggle;toggle=hd.querySelector('#sessions-pinned .section-toggle[aria-expanded="false"], #sessions-list .section-toggle[aria-expanded="false"]');)
+      toggle.closest('h3').click();
+    const inventoryText=()=>nm('sessions-pinned').textContent+' '+nm('sessions-list').textContent;
+    await until(()=>inventoryText().includes(TITLE),'the adopted Manager in either inventory section');
     await sess.browse(D.rows[0]);
     await until(()=>hd.querySelectorAll('#history-events article.history-event').length===3,'the Neon conversation rows');
     const articles=[...hd.querySelectorAll('#history-events article.history-event')];
@@ -307,8 +313,7 @@
       prose.length===3&&prose[0]===USER_TEXT&&prose[1]===ANSWER_ONE&&prose[2]===ANSWER_TWO&&
       articles[0].classList.contains('turn-user')&&articles[2].classList.contains('turn-final'));
     check('the real inventory lists the adopted Manager as a live host Manager ready for Send',
-      hd.getElementById('sessions-list').textContent.includes(TITLE)&&
-      /host · live · Send ready/.test(hd.getElementById('sessions-list').textContent));
+      inventoryText().includes(TITLE)&&/host · live · Send ready/.test(inventoryText()));
 
     // 6 · a busy Neon Manager refuses Send before transport; the draft is untouched and no steer exists.
     D.busy=true;await api.pollClaudeManager();
