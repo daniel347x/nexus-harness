@@ -22,6 +22,10 @@ flowchart TD
     ACP["Existing ACP owner: launch, send, resume and native fork"]
     Store["Store: committed native rows, input receipts and execution facts"]
     Rows["Runtime.events: immutable stored native conversation pages"]
+    NativeReduce["reduce_antigravity: one stored-prefix reducer and witness"]
+    Memory["Manager memory and Desk: exact L1 words, L3 prose and conversation feed"]
+    History["History capture, sweep, export and rebuild: native live copy kept"]
+    HistoryView["HistoryArchive: existing read-only viewer and permanent item keys"]
     Bridge["ClaudeList and ClaudeFacade: shared host bridge"]
     View["Existing conversation rows and desktop or phone presenter"]
     Identity["oc_managers: discovery, typed Manager identity and primary"]
@@ -51,6 +55,9 @@ flowchart TD
     Fork --> OCFork
     Native --> ACP --> Store
     Store --> Rows
+    Rows --> NativeReduce
+    NativeReduce --> Memory
+    NativeReduce --> History --> HistoryView
     Rows --> Bridge
     Native --> Identity
     View -->|"Explicit idle Send or same-execution reconnect"| Bridge
@@ -120,6 +127,12 @@ The combined branch is not production activation or live acceptance. Guarded
 Host and App activation and the bounded addressed Manager proof remain separate
 obligations; source-map refresh belongs to the program Conductor.
 
-History archiving and Desk transcript-memory indexing are outside the trial.
-The trial's interaction scope is idle-Send, not a new interrupt, mid-turn steer
-or model-switch engine.
+The essentials extension shares one `reduce_antigravity` over the Host's stored
+conversation classifier between live Desk/memory readers and History capture.
+Only explicit native user inputs and planner prose become turns; existing sender,
+scripted-input and Reply classification still decides Dan's L1 words. The exact
+native UUID refs and clocks survive archive export and rebuild. The existing
+History viewer reads Neon through its shared host-shaped lane, with no live Send
+authority. Native originals and restore remain unimplemented, so Neon is
+explicitly trim-exempt. No interrupt, ACP mid-turn injection or model-switch
+engine is added.

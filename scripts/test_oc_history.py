@@ -168,6 +168,9 @@ class FakeSources(h.Sources):
     def opencode_sessions(self):
         return copy.deepcopy(self.infos)
 
+    def antigravity_list(self, role=None):
+        return []
+
     def opencode_session(self, sid):
         self.info_reads.append(sid)
         info = next((r for r in self.infos if r['id'] == sid), None)

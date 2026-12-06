@@ -272,6 +272,93 @@ def add_turn(reduced, value):
     reduced.turns.append(value)
 
 
+# @beacon[
+#   id=opc-history@reduce_antigravity,
+#   slice_labels=opc-history,opc-memory,
+#   kind=ast,
+#   comment=Share the native host stored-events classifier between History and live memory; capture one committed prefix with exact row UUIDs and clocks, exclude meta bodies, retain positively stamped automation as synthetic and witness the same stored prefix without observing or waking native execution.,
+# ]
+def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
+    """Reduce stored host pages, never parse native transcripts or reinterpret native row types."""
+    record = record or {}
+    reduced = Reduced(cwd=record.get('cwd'), created_at=stamp_ms(record.get('first_launched_at')),
+                      last_at=stamp_ms(record.get('recency') or record.get('last_input_at') or
+                                       record.get('updated_at') or record.get('first_launched_at')))
+    first, rows, offset = None, [], 0
+    while True:
+        page = call('antigravity', operation='events', execution_id=execution_id,
+                    offset=offset, limit=page_size)
+        if page is None:
+            raise FileNotFoundError(execution_id)
+        if first is None:
+            first = page
+        if page.get('execution_id') != execution_id or page.get('epoch') != first.get('epoch'):
+            raise ValueError('native stored conversation changed identity during capture')
+        remaining = first['total'] - len(rows)
+        part = page['rows'][:remaining]
+        rows.extend(part)
+        if len(rows) >= first['total']:
+            break
+        if not part or page.get('next_offset') is None:
+            raise ValueError('native stored conversation prefix is incomplete')
+        offset = page['next_offset']
+    automated = set()
+    inputs = call('antigravity', operation='inputs', execution_id=execution_id)
+    for item in inputs.get('inputs', []):
+        stamp = item.get('stamp') or {}
+        if stamp.get('sender_kind') in ('script', 'engine', 'desk', 'inbox', 'allocator',
+                                        'worker', 'helper', 'conductor', 'seat'):
+            receipt = call('antigravity', operation='receipt', execution_id=execution_id, message_uuid=item['id'])
+            if receipt and receipt.get('consumed') and type(receipt.get('consumption_step')) is int:
+                automated.add((receipt['generation'], receipt['consumption_step']))
+    for row in rows:
+        if row.get('kind') not in ('user', 'assistant') or row.get('isMeta'):
+            continue
+        text = row.get('text') or ''
+        if not text:
+            continue
+        ts = stamp_ms(row.get('time'))
+        value = turn(row['kind'], ts, text, row['uuid'])
+        if row['kind'] == 'user' and (row.get('generation'), row.get('step_index')) in automated:
+            value['origin'] = 'synthetic'
+        if row['kind'] == 'assistant' and row.get('model'):
+            value['model'] = row['model']
+        add_turn(reduced, value)
+        reduced.raw_bytes += row.get('textBytes') or len(text.encode('utf-8'))
+        if ts is not None:
+            reduced.created_at = min(reduced.created_at, ts) if reduced.created_at is not None else ts
+            reduced.last_at = max(reduced.last_at, ts) if reduced.last_at is not None else ts
+    reduced.facts = {'status': 'complete', 'source': 'committed native conversation rows'}
+    reduced.witness = compact({
+        'kind': 'antigravity-native', 'store': first['store'], 'epoch': first['epoch'],
+        'execution': execution_id, 'generation': first['generation'], 'rows': len(rows),
+        'automation': sorted(automated),
+        'sha256': hashlib.sha256(compact([rows, sorted(automated)], sort_keys=True).encode('utf-8')).hexdigest(),
+    }, sort_keys=True)
+    return reduced
+
+
+def antigravity_session(record):
+    """One shared stored execution-to-session projection for History and live Manager memory."""
+    from claude_live import host_row_fields
+    fields = host_row_fields(record)
+    eid = record['execution_id']
+    key, core = 'antigravity:' + eid, _core(record.get('program'))
+    parent = record.get('parent')
+    labels = record.get('labels') or {}
+    return {'key': key, 'id': eid, 'backend': 'antigravity', 'native_uuid': record.get('host_uuid') or eid[4:],
+            'unit_key': 'program:' + core if core else 'session:' + key,
+            'program_core': core, 'parent_key': 'antigravity:' + parent if str(parent).startswith('agy-') else None,
+            'kind': 'session', 'role': record.get('role'), 'title': fields.get('title') or labels.get('title') or eid,
+            'chosen_name': fields.get('sessionLabel'), 'socket': fields.get('socket'),
+            'manager_session': fields.get('managerSession'), 'cwd': record.get('cwd'),
+            'created_at': stamp_ms(record.get('first_launched_at') or record.get('created')) or 0,
+            'last_at': stamp_ms(record.get('recency') or record.get('last_input_at') or record.get('updated_at') or
+                                record.get('first_launched_at') or record.get('created')) or 0,
+            'close_reason': record.get('close_reason'), 'outcome': record.get('outcome'),
+            'source_json': compact(record)}
+
+
 def native_id(value):
     """A native message or call id the archive keeps: a non-empty string of at most 256 characters."""
     return isinstance(value, str) and 0 < len(value) <= 256
@@ -840,6 +927,29 @@ class Sources:
             self.remembered = RememberedHostRows(path)
         return self.remembered
 
+    def _antigravity_call(self, method, **params):
+        """Stored native reads use the same fast host connection, never a state observation."""
+        if self._host is None:
+            from oc_backend import HostConnection, host_socket
+            self._host = HostConnection(host_socket())
+        return self._host.call(method, wait=False, **params)
+
+    def antigravity_list(self, role=None):
+        """List committed execution cards, optionally by typed role; drain the existing changes pages."""
+        if role is not None:
+            return self._antigravity_call('antigravity', operation='select', by='role', value=role)['rows']
+        rows, since = {}, 0
+        while True:
+            page = self._antigravity_call('antigravity', operation='changes', since=since, limit=200)
+            rows.update((row['execution_id'], row) for row in page['rows'])
+            if not page.get('has_more'):
+                return list(rows.values())
+            since = page['version']
+
+    def antigravity_reduce(self, record):
+        """The one reducer for both archival capture and memory's current live words."""
+        return reduce_antigravity(self._antigravity_call, record['execution_id'], record=record)
+
     def _oc(self, operation, *args):
         # Count actual GET pages, while keeping oc_client's one paging implementation.
         original = oc_client.oc_raw
@@ -872,6 +982,9 @@ class Sources:
         return self._oc(oc_client.oc_status)
 
     def live_witness(self, row):
+        """Recompute the source's own witness, including the exact stored native prefix."""
+        if row['backend'] == 'antigravity':
+            return self.antigravity_reduce(json.loads(row['source_json'])).witness
         if row['backend'] == 'opencode':
             info = self.opencode_session(row['id'])  # clocks BEFORE message read
             return opencode_witness(info, self.opencode_messages(row['id']))
@@ -1110,7 +1223,8 @@ def _older_capture(new, old):
     A transcript is append-only: the same inode with fewer bytes, or an older mtime_ns,
     is an earlier reading. OpenCode's clocks only advance: an older time_updated is
     earlier; at the same time_updated, fewer messages or an older idle marker is. A newer
-    time_updated with fewer messages is a revert, a later reading. Other kinds never compare.
+    time_updated with fewer messages is a revert, a later reading. Native stored
+    prefixes in the same epoch compare by row count and generation.
     """
     try:
         new, old = json.loads(new), json.loads(old)
@@ -1127,6 +1241,14 @@ def _older_capture(new, old):
     if new['kind'] == 'opencode-session':
         names = ('time_updated', 'messages', 'time_idle')
         return clocks(new, *names) < clocks(old, *names)
+    if new['kind'] == 'antigravity-native' and new.get('epoch') == old.get('epoch'):
+        if clocks(new, 'rows', 'generation') < clocks(old, 'rows', 'generation'):
+            return True
+        if clocks(new, 'rows', 'generation') == clocks(old, 'rows', 'generation'):
+            # Receipt reconciliation only adds proved automation to an immutable native prefix.
+            # An earlier overlapping read must not undo that authorship correction.
+            return not {tuple(item) for item in old.get('automation', [])}.issubset(
+                {tuple(item) for item in new.get('automation', [])})
     return False
 
 
@@ -1240,10 +1362,10 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; defer a publication-locked key without waiting and continue other keys. Source-census failures stay explicit for seal backfill. Record-only launches, older captures and trimmed rows cannot replace stored conversations; forgotten transcripts are never recaptured. Preserve each source's own clocks, using mtime only when wholly clockless. Equal witnesses read no histories/telemetry; session/body/unit changes commit together.,
+#   comment=Archive Claude transcripts, OpenCode messages and committed Antigravity conversation pages through their existing read owners; native memory shares the same reducer and stored-prefix witness. Defer locked keys without waiting, retain explicit source failures and source clocks, and atomically publish each session body and unit without replacing newer overlapping captures.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
-    """Archive selected sources; a trim defers only the keys it is removing."""
+    """Archive selected Claude, OpenCode and committed Neon sources; defer only publication-locked keys."""
     settings = settings or oc_history_settings.load()
     sources = sources or Sources()
     metrics, start = sources.metrics, time.perf_counter()
@@ -1287,6 +1409,12 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
         infos = []
         failed('opencode:*', error)
         report['source_failures'].append({'source': 'opencode', 'reason': str(error)})
+    try:
+        native_records = sources.antigravity_list()
+    except Exception as error:
+        native_records = []
+        failed('antigravity:*', error)
+        report['source_failures'].append({'source': 'antigravity', 'reason': str(error)})
     by_id = {s['id']: s for s in infos}
     attributed = programs_for_opencode(by_id)
     parents = {t.key: t.parent_key for t in transcripts.values()}
@@ -1295,6 +1423,10 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
         key = 'opencode:' + sid
         parents[key] = 'opencode:' + info['parentID'] if info.get('parentID') else None
         cores[key] = attributed[sid][0]
+    for record in native_records:
+        native_row = antigravity_session(record)
+        parents[native_row['key']] = native_row['parent_key']
+        cores[native_row['key']] = native_row['program_core']
     ledger = oc_seal_ledger.read()
     cutoff = now_ms() - selection.idle * 3600000 if selection.idle is not None else None
     from claude_launch import SessionNames
@@ -1444,8 +1576,24 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
                       'source_json': compact(info)}, reduced)
             except Exception as error:
                 failed(key, error)
+        for record in native_records:
+            row = antigravity_session(record)
+            key, core = row['key'], row['program_core']
+            if wanted and key not in wanted or selection.program and core != selection.program:
+                continue
+            report['source_counts']['antigravity'] = report['source_counts'].get('antigravity', 0) + 1
+            try:
+                reduced = sources.antigravity_reduce(record)
+                row['created_at'] = reduced.created_at if reduced.created_at is not None else row['created_at']
+                row['last_at'] = reduced.last_at if reduced.last_at is not None else row['last_at']
+                row['unit_key'] = unit_key(key, core, parents, cores)
+                row['chosen_name'] = names.get(row['native_uuid']) or row.get('chosen_name')
+                save(row, reduced)
+            except Exception as error:
+                failed(key, error)
         if wanted:
-            found = set(transcripts) | {'opencode:' + sid for sid in by_id}
+            found = (set(transcripts) | {'opencode:' + sid for sid in by_id} |
+                     {'antigravity:' + r['execution_id'] for r in native_records})
             for key in sorted(wanted - found):
                 failed(key, 'source-gone')
     finally:
@@ -1462,6 +1610,10 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
         if core:
             programs[core] = max(programs.get(core, 0), *(int((info.get('time') or {}).get(k) or 0)
                                                         for k in ('updated', 'idle')))
+    for record in native_records:
+        row = antigravity_session(record)
+        if row['program_core']:
+            programs[row['program_core']] = max(programs.get(row['program_core'], 0), row['last_at'])
     report['programs'] = programs
     report['metrics'] = vars(metrics)
     return report
@@ -2202,7 +2354,7 @@ def original_path(settings, row):
 
 
 def conversation_rows(con, *, sid=None, prefix=False):
-    """Main-conversation metadata, optionally narrowed before source records are fetched.
+    """Main-conversation metadata for Claude, OpenCode or Neon, narrowed before source records are fetched.
 
     Exact ids use the existing backend/id index; search prefixes keep Python's case-sensitive startswith
     rule without SQL wildcard interpretation. No body is read; Claude subagents remain outside the reader.
@@ -2217,7 +2369,7 @@ def conversation_rows(con, *, sid=None, prefix=False):
             params = (len(sid), sid)
         else:
             sql += ' AND backend=? AND id=?'
-            params = ('claude' if sid.startswith('cc-') else 'opencode', sid)
+            params = ('claude' if sid.startswith('cc-') else 'antigravity' if sid.startswith('agy-') else 'opencode', sid)
     return con.execute(sql + ' ORDER BY key', params)
 
 
@@ -2413,7 +2565,7 @@ def _publish_original(path, members):
 #   id=opc-history@write_originals,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Full originals before a trim deletes anything: one verified .tar.gz per conversation under originals_dir/YYYY-MM/ (the session's created_at month). OpenCode: fresh unfiltered info and messages GETs whose witness must equal the stored one. Claude: transcript and run files plus a fast host-state observation, never an inherited required wait. Temp, fsync, replace, read-back hashes; any failure or change raises so prune keeps the conversation live.,
+#   comment=Write and read back full Claude or OpenCode originals before deletion, preserving exact witnesses and hashes; native Antigravity originals are not implemented and its live copy stays exempt. Source changes or original failures keep the conversation live without limiting archival capture or verification.,
 # ]
 def write_originals(con, settings, row, removed, *, sources, host, state_root=None):
     """Everything one deletion removes, compressed beside the backups; returns the verified files.
@@ -2422,7 +2574,10 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
     the main conversation, holding its transcript, its folder and run folder, and host-record.json.
     Each file carries manifest.json (keys, stored witnesses, sources, sizes, SHA-256).
     The host-state observation stays fast even on a supplied required connection.
+    Neon is trim-exempt until its complete native original and restore path exist.
     """
+    if row['backend'] == 'antigravity':
+        raise OriginalChanged('Antigravity originals and native restore are not implemented; live copy kept')
     stored = {r['key']: dict(r) for r in con.execute(
         f"SELECT key,backend,id,program_core,title,created_at,witness FROM sessions WHERE key IN "
         f"({','.join('?' for _ in removed)})", tuple(removed))}
@@ -2719,12 +2874,12 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: sealed programs go together after their seal; unsealed members go after ended and idle trim_program_idle_days before program_newest, unless structurally needed (state, Conductor, pre-pass/fork base, relay, PARTIAL, wait or session star). Freestanding conversations go after ended and idle trim_freestanding_days unless kept; current Managers and automatic hand restores stay. Meta owns OpenCode attribution; unclear owners stay. Fresh membership/status/stars and whole-subtree R7 verification remain uncached. Root/seal/state/keep observations may be reused, relay extraction only after rereading identical bytes. Host reads stay fast through Sources.host_list and remembered changes, never whole-inventory list.,
+#   comment=The one R1-R7 trim rule retains its existing Claude and OpenCode eligibility and fresh verification; Antigravity rows are explicitly kept because native full originals and a verified restore round trip are not implemented. This exemption never blocks native archiving, verification or read-only History.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
               programs=None, automatic=False, keeps=None, program_states=None, relay_cache=None):
-    """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
+    """Plan R1..R7 without writes; keep Antigravity live until originals and native restore are proven.
 
     A freestanding conversation (no program) is judged here too: ended on its backend, idle at least
     trim_freestanding_days, not starred, and not one freestanding_keeps names (``keeps`` reuses the
@@ -3174,6 +3329,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
             else:
                 exclude(row, 'R7', reason)
+        for row in rows.values():
+            if row['backend'] == 'antigravity':
+                exclude(row, 'R7', 'Antigravity full originals and native restore are not implemented; live copy kept')
         for row in live.values():
             if row['key'] not in selected or not row.get('eligible'):
                 continue

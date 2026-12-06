@@ -36,6 +36,8 @@ MANAGER_COORDINATION = re.compile(r"Manager factual coordination\b[^\n]*\bnot a 
 # Each pattern is start-anchored after optional whitespace. Keep the sender here.
 SCRIPTED_HEADS = (
     ("opener", re.compile(r"Greetings! Please `?node\.read")),  # Manager opener, manager launch prompt
+    ("delivery-proof", re.compile(r"This is the authorized disposable Desk delivery proof for \[ap:[A-Z0-9]+\], "
+                                 r"not a daily Manager handover\.")),  # the bounded 6HPRR9 live proof, not Dan
     ("watch", re.compile(r"WATCH COVERAGE NOTICE")),  # scripts/engine/seats/health.py
     ("runon", re.compile(r"RUN-ON TAP (?:DETECTION|TEST)")),  # plugins/run-on safeguard
     ("upgrade", re.compile(r"UPGRADE WATCH:")),  # scripts/oc_upgrade_watch.py

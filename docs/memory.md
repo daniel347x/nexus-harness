@@ -84,7 +84,12 @@ the context block and to the exact source message, using the source conversation
 identity; the block links to the message it summarizes.
 Explicitly labelled Manager coordination stays out of level 1 even when the
 transport stored it as a user message.
-Neon/agy (Antigravity) sessions are excluded from memory ingest at every level until the admission proof in [ap:YRGZ4T] passes: their tool results arrive as injected user-message data, and `l1_history.classify_turn` treats unrecognised user text as Dan's.
+Neon (Antigravity) Manager conversations use History's shared `reduce_antigravity`
+over committed Host conversation rows. Only explicit native user inputs and
+planner prose reach the turn classifier; tool-result injections, system rows,
+thinking and tool bodies do not. Positive script stamps, scripted openers,
+Desk/Inbox messages and steer labels stay excluded from Dan's words. Exact
+native row UUIDs and clocks survive live reading, archiving and quotation checks.
 
 The Manager's assistant messages are also searchable at level 3 as
 `assistant-turn`, author `manager`, one document per native History message.
@@ -163,7 +168,10 @@ Delivered, queued and logged notices are not sent again by that retry. An
 uncertain native Send remains query-only against its exact receipt, not a resend.
 
 The reader is `scripts/memory/manager_turns.py`. It reads History's archive,
-and a Claude Manager's live transcript when that is newer. Its budgets default
+a Claude Manager's newer live transcript, and committed Neon Manager rows without
+waiting for History capture. Ordinary L1 ingest persists recent live Neon words,
+so the existing quote verifier can resolve their exact refs immediately after
+ingest. Claude live words retain their existing transient behavior. Its budgets default
 to 60,000 characters over two conversations, and 12,000 per program (48,000 for
 all programs); set `desk_feed` in the settings overlay to change them.
 

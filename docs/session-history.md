@@ -1,10 +1,23 @@
 # Session history
 
-`bash scripts/oc.sh history …` keeps Claude and OpenCode conversations together,
+`bash scripts/oc.sh history …` keeps Claude, OpenCode and Neon conversations together,
 independently of either live store. It saves prompts, answers and a 120-Unicode-
 character compact-JSON input preview for each tool call, with its status and any
 child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
+
+Neon keys are `antigravity:agy-<host UUID>`. The shared reducer reads committed
+Host conversation pages, also used by live Manager memory, rather than parsing
+native transcripts again. Exact row UUIDs, native clocks and first-source resume
+identity are retained; meta, thinking and injected tool-result bodies are omitted.
+The current native conversation projection carries no tool previews. Its witness
+identifies the Store, conversation epoch, generation and hashed committed prefix;
+an older overlapping capture cannot replace a longer prefix.
+
+Neon participates in capture, sweep, monthly export, rebuild, verification and
+the App's read-only History view. Its live copies are explicitly trim-exempt:
+full native originals and a verified native restore round trip are not implemented.
+This exemption does not restrict reading, archiving or verifying Neon history.
 
 Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
 sweep with trimming enabled, removes verified live copies, and only
@@ -84,6 +97,7 @@ bash scripts/oc.sh history archive --all
 bash scripts/oc.sh history archive --program ABC123
 bash scripts/oc.sh history archive --idle 24
 bash scripts/oc.sh history archive --session claude:cc-UUID opencode:ses_ID
+bash scripts/oc.sh history archive --session antigravity:agy-UUID
 bash scripts/oc.sh history archive --all --dry-run
 bash scripts/oc.sh history sweep
 bash scripts/oc.sh history capture      # what the 15-minute timer runs
