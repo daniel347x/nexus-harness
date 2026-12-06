@@ -27,7 +27,7 @@
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
-    const contextService = await read('refine-resolver.js')+'\n'+await read('context-service.js');
+    const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, inspector, reading, historyHTML, model, viewer, historyCSS, linksJS, glimpseHTML, glimpseJS, accountsJS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'handle-links.js', 'glimpse.html', 'glimpse.js', 'account-switch.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -144,6 +144,7 @@
       .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(r=>frame.onload=r);await sleep(80);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    if(!w.fixture.api)throw new Error('The editor fixture did not initialize: '+w.fixture.errors.join('; '));
     w.fixture.api.setBackend('claude');
     async function initSessionsFrame() {
       const inner=el('claude-sessions-frame');
@@ -320,7 +321,7 @@
       const details=a('[data-account-details]'),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
       const quotas=()=>[...a('[data-account-quotas]').querySelectorAll('.account-quota')],accountApi=w.OCAccounts.get(root);
       // The account widgets sit behind the header's Usage, collapsed by default (still mounted and reading underneath).
-      await until(()=>quotas().length===2,'initial account quota');
+      await until(()=>quotas().length===2,'initial account quota · '+w.fixture.errors.join('; '));
       check('desktop: Usage starts collapsed, the account widgets hidden but mounted and reading; Usage shows them',el('account-usage').hidden&&!root.getClientRects().length&&
         (el('usage-toggle').click(),!el('account-usage').hidden&&root.getClientRects().length>0&&el('usage-toggle').getAttribute('aria-pressed')==='true'));
       const ring=w.getComputedStyle(personal).outlineColor;

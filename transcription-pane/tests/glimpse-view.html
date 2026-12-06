@@ -253,7 +253,7 @@
     check('at 390 px: 🕘 has no room on the header row (⋯ leads with Recent roots)',cs('#g-roots-open','display')==='none'&&g('menu').querySelector('[role^="menuitem"]')===g('menu-roots'));
     frameEl.style.width='1280px';frameEl.style.height='900px';await sleep(30);
     const tops=[...g('hist-nav').children].filter(n=>n.getClientRects().length).map(n=>n.getBoundingClientRect().top);
-    check('wide: the same, the header row one line with 🕘 beside ⋯ ['+tops.map(Math.round).join(',')+']',noSideways()&&tops.length===6&&Math.max(...tops)-Math.min(...tops)<2&&
+    check('wide: the same, the header row one line with Saved and 🕘 beside ⋯ ['+tops.map(Math.round).join(',')+']',noSideways()&&tops.length===7&&Math.max(...tops)-Math.min(...tops)<2&&
       cs('#g-roots-open','display')!=='none'&&g('roots-open').getBoundingClientRect().right<=g('menu-open').getBoundingClientRect().left+1);
     frameEl.style.width='390px';frameEl.style.height='844px';await sleep(30);
     // --- glare: the page follows the page around it, before and after it loads, with no storage of its own
