@@ -82,7 +82,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-  //   comment=One ordered status reader feeds both private login warnings and named account controls. The shared quota view checks an annual fallback against the displayed label and revision, shows expiring native evidence beside separately dated monthly details, never selects or renews on a passive read, and paints the read-only Neon block from the newest fetched usage response.,
+  //   comment=One ordered status reader feeds account controls and the read-only Neon block from existing usage responses; the existing pending-read cadence also waits for the shared Neon batch, without another poll owner or account action.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -416,7 +416,7 @@
         view.quotas.set(label, { ...data, receivedAt: Date.now() }); view.quotaErrors.delete(label);
         clearTimeout(view.quotaTimers.get(label));
         const retry = quotaRetryAt(label);
-        if (data.refreshing) view.quotaTimers.set(label, setTimeout(() => readQuota(label), POLL_MS));
+        if (data.refreshing || data.neon?.refreshing) view.quotaTimers.set(label, setTimeout(() => readQuota(label), POLL_MS));
         // A provider backoff is a schedule, not a failure: read again when its gate ends, never before.
         else if (retry) view.quotaTimers.set(label, setTimeout(() => readQuota(label), Math.max(1000, retry - Date.now())));
       } catch (error) { view.quotaErrors.set(label, error.message); }
