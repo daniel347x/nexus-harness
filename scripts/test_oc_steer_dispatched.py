@@ -423,29 +423,38 @@ def test_u03_a_paused_opencode_conductor_takes_no_resume_from_a_question_or_allo
     assert not env.resumed and steer_events == [(PROG, False), (PROG, False)]
 
 
-def test_u03_a_ruling_stamps_a_paused_opencode_conductor_and_a_question_an_unpaused_one(env, monkeypatch,
-                                                                                        steer_events):
-    """U03 A2: a ruling (--rules) is never asked about, so a paused program's card is stamped as before (halted_only);
-    a question while paused stamps nothing; an unpaused program's --asks question stamps exactly as before the pause."""
+def test_u03_a2_only_an_explicit_resume_stamps_a_paused_opencode_conductor_and_any_steer_an_unpaused_one(
+        env, monkeypatch, steer_events):
+    """U03 A2 as amended ([ap:9JMZ9A]), on the OpenCode path the two observed cases took ([ap:JAH8L8], [ap:CFTJBQ]):
+    while paused, a plain ruling (--rules) stamps nothing and raises no resume event, so the pause and the allocator's
+    resume hold stand, and its one line names the explicit forms; the explicit follow-up line stamps an accepted resume.
+    An unpaused program's plain ruling and --asks question stamp exactly as before the pause (halted_only)."""
     paused_program_meta(monkeypatch)
     c = conductor_session(env)
+    env.file.write_text("Stay idle: start nothing until Dan says resume.", encoding="utf-8")
     code, out = steer(env, sid=c["id"])
     assert code == 0, out
-    assert env.resumed == [(PROG, {"halted_only": True})] and steer_events == [(PROG, True)]
-    env.resumed, env.sent, env.stamps = [], [], []
-    code, out = steer(env, sid=c["id"], rules=False, asks=True)
+    assert env.sent[-1][1].startswith("Dan rules: Stay idle")
+    assert not env.resumed and steer_events == [(PROG, False)]
+    assert "⏸ [ap:PROG01] is paused (Program Core)" in out and "follow-up [ap:" in out and "--undo --by Dan" in out
+    env.file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    code, out = steer(env, sid=c["id"])
     assert code == 0, out
-    assert not env.resumed and steer_events == [(PROG, True), (PROG, False)]
+    assert env.resumed == [(PROG, {"halted_only": False})] and steer_events[-1] == (PROG, True)
     env.resumed, env.sent, env.stamps = [], [], []
     paused_program_meta(monkeypatch, paused=False)
+    env.file.write_text(TEXT, encoding="utf-8")
+    code, out = steer(env, sid=c["id"])
+    assert code == 0, out
     code, out = steer(env, sid=c["id"], rules=False, asks=True)
     assert code == 0, out
-    assert env.resumed == [(PROG, {"halted_only": True})] and steer_events[-1] == (PROG, True)
+    assert env.resumed == [(PROG, {"halted_only": True})] * 2 and steer_events[-2:] == [(PROG, True)] * 2
 
 
-def test_u03_program_core_unreadable_holds_an_asks_steer_back_but_never_a_ruling(env, monkeypatch, steer_events):
-    """U03 A2's fail-closed half: Program Core cannot answer (the conftest fence: open_meta raises) → a question's
-    resume is held (no resume_card, resume false); a ruling is still stamped as before."""
+def test_u03_program_core_unreadable_holds_back_every_steer_but_the_explicit_resume(env, monkeypatch, steer_events):
+    """U03 A2's fail-closed half, as amended: Program Core cannot answer (the conftest fence: open_meta raises), so the
+    pause counts as in force → a question's and a plain ruling's resume are held (no resume_card, resume false); the
+    explicit follow-up line is still stamped."""
     c = conductor_session(env)
     code, out = steer(env, sid=c["id"], rules=False, asks=True)
     assert code == 0, out
@@ -453,7 +462,11 @@ def test_u03_program_core_unreadable_holds_an_asks_steer_back_but_never_a_ruling
     assert "⏸ [ap:PROG01] is paused (Program Core)" in out
     code, out = steer(env, sid=c["id"])
     assert code == 0, out
-    assert env.resumed == [(PROG, {"halted_only": True})] and steer_events[-1] == (PROG, True)
+    assert not env.resumed and steer_events == [(PROG, False)] * 2
+    env.file.write_text("follow-up [ap:FOLLOW]: Resume it now.", encoding="utf-8")
+    code, out = steer(env, sid=c["id"])
+    assert code == 0, out
+    assert env.resumed == [(PROG, {"halted_only": False})] and steer_events[-1] == (PROG, True)
 
 
 @pytest.mark.parametrize("text, how", [("follow-up [ap:FOLLOW]: Resume it now.", "accepted"), (TEXT, "delivery")])
@@ -470,6 +483,7 @@ def test_u04_an_opencode_follow_up_line_stamps_accepted_and_any_other_ruling_a_d
     monkeypatch.setenv("OC_SESSION_HISTORY_CONFIG", str(config))     # this test's own Library, never the live one
     monkeypatch.setattr(oc_steer, "resume_card", oc_card.resume_card)
     cards = u04_card("halted")
+    paused_program_meta(monkeypatch, paused=False)                   # an unpaused program (A2 as amended)
     env.file.write_text(text, encoding="utf-8")
     c = conductor_session(env)
     code, out = steer(env, sid=c["id"])

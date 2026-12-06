@@ -1726,9 +1726,11 @@ you* is ✋), the status scan's word *Paused*, the archive.
   *Finished* in the scan, never *Finished and forgettable*, never *✓ Seal and accept*) and never archived with an old
   Manager Session (*Carry forward*). Release stays offered for a full program and a paused quick program offers none;
   Dan's own Seal is admitted and ends the pause. It also ends when the program is picked back up: a resume (`oc.sh
-  launch --resume`, or a ruling, `oc.sh steer --rules`, that sets its Conductor working) or its work (a socket
-  created or a program session started). A question (`--asks`), an allocator line or silence never ends it, and no
-  age does. A halted program's question waits on its card and is back in *Needs you* at the unpause.
+  launch --resume`, or the explicit follow-up line steered to its Conductor: `oc.sh steer --rules` with text opening
+  `follow-up [ap:X]:`) or its work (a socket created or a program session started). A plain ruling, a question
+  (`--asks`), an allocator line, the host restarting an ended Conductor process, or silence never ends it, nor lifts
+  its allocator `release: resume` hold, and no age does (the steer says so on one line). A halted program's question
+  waits on its card and is back in *Needs you* at the unpause.
 - Not the allocator's `pause` line (`allocator.state: paused`, a throttle) and not the seal queue's *⏸ Seals are
   paused* bar. `oc.sh records_check` validates the block.
 
@@ -2293,7 +2295,8 @@ Every seal route removes its entry, including the App and daily quick seal. A se
 Resumes lift `release: resume` unless `--keep-hold` is passed to `launch`, `steer` or `seal --reopen`.
 A Conductor's `--self-resume` handoff neither lifts a hold nor advances the card's `resumed_at`, so it cannot
 satisfy posture's resume-release backstop. A quick Unseal, confirmed halted-card resume, actual Claude process
-resume and the formal `follow-up [ap:F]: …` line do release a resume hold; a word in prose does not.
+resume and the formal `follow-up [ap:F]: …` line do release a resume hold; a word in prose does not. While Dan's
+pause is in force (*Paused programs*), a steer releases it only with that follow-up line.
 New holds default to `resume` and carry factual `held_at`; the other releases are `dan`, `sealed [ap:X]` and `at TIME`.
 Posture reports released holds for the allocator to `lift`, and measured one-hour runaways with their program contributors.
 Every running, non-held program is governed unless `unlined: true`; unlisted programs use `important, flexible`

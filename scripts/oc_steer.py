@@ -1068,22 +1068,32 @@ async def paused_now(program: str) -> bool:
     return view.status == "paused" or "unknown" in (view.pause or {})
 
 
+FOLLOW_UP = re.compile(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", re.I)
+
+
+def resume_line(args: argparse.Namespace, text: str) -> bool:
+    """The explicit resume: a ruling (--rules) whose text opens ``follow-up [ap:X]:`` (Dan's follow-up line, relayed)."""
+    return bool(args.rules and FOLLOW_UP.match(text))
+
+
 # @beacon[
 #   id=oc_steer@may_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Whether a delivered steer to a program's Conductor may stamp its card's resume (U03 2UPBBM §6.4, A2; both backends' resume blocks ask it): a ruling (--rules) always may, as before, and is never asked about; any other steer (a question --asks, an --allocator line, every other writes-steer) only while Program Core's index does not read the program paused (paused_now; no answer counts as paused), so a paused program's pause stands and its resume hold with it. An unpaused program is stamped exactly as before.,
+#   comment=Whether a delivered steer to a program's Conductor may stamp its card's resume (U03 2UPBBM §6.4, A2 as amended by 9JMZ9A; all three backends' resume blocks ask it, so the host's restart of an ended process counts only when it may): the explicit resume, the follow-up line (resume_line: a ruling that opens follow-up [ap:X]:), always may and is never asked about; every other steer (a plain ruling, a question --asks, an --allocator line, every other writes-steer) only while Program Core's index does not read the program paused (paused_now; no answer counts as paused), so a paused program's pause stands and its resume hold with it, and one line names the explicit forms. An unpaused program is stamped exactly as before.,
 # ]
-async def may_resume(args: argparse.Namespace) -> bool:
-    """True: stamp as before (``resume_card`` with its halted_only, the resume line's queue release). False: a
-    delivered steer that is not a ruling, to a program Program Core reads paused: no resume stamp and no resume event,
-    so the pause (and the allocator's resume hold, released by the same fact) stands; said on one line."""
-    if args.rules or not args.program:
+async def may_resume(args: argparse.Namespace, text: str) -> bool:
+    """True: stamp as before (``resume_card`` with its halted_only, the resume line's queue release, a Claude process
+    resume's hold release). False: a delivered steer that is not the explicit follow-up line (``resume_line``), to a
+    program Program Core reads paused: no resume stamp and no resume event, so the pause (and the allocator's resume
+    hold, released by the same fact) stands; said on one line that names how to resume it."""
+    if not args.program or resume_line(args, text):
         return True
     if not await paused_now(args.program):
         return True
-    print(f"⏸ {args.program} is paused (Program Core): a steer that is not a ruling leaves its resume stamp as it was, "
-          "so the pause stands (a ruling, or Dan's unpause, picks it up).")
+    print(f"⏸ {args.program} is paused (Program Core): only an explicit resume ends a pause, so this steer leaves its "
+          "resume stamp as it was and the pause stands. To resume it, send the follow-up line (--rules, text opening "
+          f'`follow-up [ap:X]:`) or unpause it: `oc.sh pause "{args.program}" --undo --by Dan`.')
     return False
 
 
@@ -1091,7 +1101,7 @@ async def may_resume(args: argparse.Namespace) -> bool:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only a ruling or its resume line does: may_resume, U03 A2); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds); unconfirmed then is reported with its receipt id, never resent.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds); unconfirmed then is reported with its receipt id, never resent.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1312,15 +1322,16 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     if (role == 'conductor' and not is_worker
             and any(receipt.get(k) for k in ('delivered', 'acknowledged', 'completed'))):
-        stamp = await may_resume(args)        # a paused program: only a ruling (or its resume line) resumes it (A2)
+        stamp = await may_resume(args, text)   # a paused program: only the explicit follow-up line resumes it (A2)
         # Only the explicit follow-up line is an accepted resume (U04 [ap:U0JGAN]): the host's restart of an ended
         # process (verdict resume) is transport, so its card stamp is a delivery (halted cards only), never accepted;
-        # the allocator still sees that process resume, so a resume hold is released exactly as before.
-        resume_line = stamp and bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I))
-        resumed = resume_card(args.program, halted_only=not bool(resume_line)) if stamp else None
+        # the allocator still sees that process resume, so a resume hold is released as before, but only when
+        # may_resume allows a stamp: while paused, a transport resume releases nothing either (A2 as amended).
+        explicit = stamp and resume_line(args, text)
+        resumed = resume_card(args.program, halted_only=not explicit) if stamp else None
         from oc_allocator_queue import steer_event
         await steer_event(args.program, args, text, fact=f"steer to {eid}",
-                          resumed=bool(resumed) or resume_line or (stamp and verdict == "resume"))
+                          resumed=bool(resumed) or explicit or (stamp and verdict == "resume"))
 
     if args.record:
         return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
@@ -1701,12 +1712,12 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
         print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
 
     if (is_conductor and not is_worker and rstate in ("accepted", "admitted", "consumed", "completed")):
-        stamp = await may_resume(args)
-        resume_line = stamp and bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I))
-        resumed = resume_card(args.program, halted_only=not bool(resume_line)) if stamp else None
+        stamp = await may_resume(args, text)   # a paused program: only the explicit follow-up line resumes it (A2)
+        explicit = stamp and resume_line(args, text)
+        resumed = resume_card(args.program, halted_only=not explicit) if stamp else None
         from oc_allocator_queue import steer_event
         await steer_event(args.program, args, text, fact=f"steer to {eid}",
-                          resumed=bool(resumed) or resume_line)
+                          resumed=bool(resumed) or explicit)
 
     if args.record:
         return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
@@ -2587,11 +2598,11 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     print(oc_doorbell.seat_wake_line(sid, STEER_ARMS_NOTHING))
     if not is_worker and state == 'delivered' and (row is not None or session.get('_program_conductor') or session.get('agent') == 'conductor'
                                                 or md.get('kind') == 'conductor'):
-        stamp = await may_resume(args)        # a paused program: only a ruling (or its follow-up line) resumes it (A2)
-        resume_line = stamp and bool(args.rules and re.match(r"\s*follow-up\s+\[ap:[A-Z0-9]+\]\s*:", text, re.I))
-        resumed = resume_card(args.program, halted_only=not bool(resume_line)) if stamp else None
+        stamp = await may_resume(args, text)   # a paused program: only the explicit follow-up line resumes it (A2)
+        explicit = stamp and resume_line(args, text)
+        resumed = resume_card(args.program, halted_only=not explicit) if stamp else None
         from oc_allocator_queue import steer_event
-        await steer_event(args.program, args, text, resumed=bool(resumed) or resume_line, fact=f"steer to {sid}")
+        await steer_event(args.program, args, text, resumed=bool(resumed) or explicit, fact=f"steer to {sid}")
 
     if args.record:
         return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=worker_socket,

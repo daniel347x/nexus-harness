@@ -328,7 +328,13 @@ def test_steer_run_agy_handles_typed_send_busy_gracefully_for_all_five_reasons(m
     assert "NOT SENT:" in text and reason in text and "Re-run with --queue" in text
 
 
-def test_steer_run_agy_delivers_with_only_if_idle_and_preserves_digest_resume_card_and_record(monkeypatch, tmp_path):
+@pytest.mark.parametrize("paused, words, stamped", [
+    (False, 'Dan said "proceed with E".', {"halted_only": True}),       # unpaused: stamped exactly as before
+    (True, 'Dan said "stay idle".', None),                               # A2 as amended [ap:9JMZ9A]: the pause stands
+    (True, "follow-up [ap:FOLLOW]: Resume it now.", {"halted_only": False}),   # the explicit resume
+])
+def test_steer_run_agy_delivers_with_only_if_idle_and_preserves_digest_resume_card_and_record(monkeypatch, tmp_path,
+                                                                                              paused, words, stamped):
     host = FakeAgyHost(make_record())
     wf = FakeWF(f"{PROG} Neon", _agy_root_note())
     monkeypatch.setattr(oc_agy, "connect", lambda **k: host)
@@ -340,7 +346,7 @@ def test_steer_run_agy_delivers_with_only_if_idle_and_preserves_digest_resume_ca
 
     taken, resumed, events, recorded, hooks = [], [], [], [], []
     monkeypatch.setattr(oc_steer, "program_digest", lambda a, s, m, w: (m + "\n[digest]", lambda st, k: taken.append((st, k))))
-    monkeypatch.setattr(oc_steer, "paused_now", lambda p: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(oc_steer, "paused_now", lambda p: asyncio.sleep(0, result=paused))
     monkeypatch.setattr(oc_steer, "resume_card", lambda root, **kw: resumed.append((root, kw)) or True)
     import oc_allocator_queue
     async def steer_ev(prog, args, text, **kw):
@@ -356,7 +362,7 @@ def test_steer_run_agy_delivers_with_only_if_idle_and_preserves_digest_resume_ca
     monkeypatch.setattr(oc_steer, "freeze_record", lambda h, **k: asyncio.sleep(0, result=None))
 
     f = tmp_path / "steer.md"
-    f.write_text('Dan said "proceed with E".', encoding="utf-8")
+    f.write_text(words, encoding="utf-8")
     args = SimpleNamespace(
         program=PROG, file=str(f), rules=True, asks=False, sid=EID, session="362", remember=False,
         record=False, socket=None, force=False, no_reminder=False, queue=False, max=60.0,
@@ -371,11 +377,12 @@ def test_steer_run_agy_delivers_with_only_if_idle_and_preserves_digest_resume_ca
     assert code == 0, text
     assert len(host.sent) == 1
     assert host.sent[0]["only_if_idle"] is True
-    assert host.sent[0]["submitted"].startswith('Dan rules: Dan said "proceed with E".')
+    assert host.sent[0]["submitted"].startswith(f"Dan rules: {words}")
     assert "[digest]" in host.sent[0]["submitted"]
     assert taken and taken[0][1] == host.sent[0]["message_uuid"]
-    assert resumed == [(PROG, {"halted_only": True})]
-    assert any(e[0] == PROG and e[1]["resumed"] is True for e in events)
+    assert resumed == ([(PROG, stamped)] if stamped else [])
+    assert [e[1]["resumed"] for e in events if e[0] == PROG] == [bool(stamped)]
+    assert (f"⏸ {PROG} is paused (Program Core)" in text) is (stamped is None)
     assert len(recorded) == 1 and "[ap:ST1234]" in text
     assert [h[0] for h in hooks] == ["dispatch", "delivered"]
     assert hooks[0][1]["message_id"] == host.sent[0]["message_uuid"]
