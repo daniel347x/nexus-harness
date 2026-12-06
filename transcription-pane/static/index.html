@@ -89,6 +89,12 @@
         </div>
       </details>
     </div>
+    <!-- Neon: read-only room left from the same cached usage responses (no poll, no switch). Rows are painted by
+         account-switch.js neonRows: native last reading, hand reading, pooled estimate, historical or unknown. -->
+    <div id="neon-account" class="account-switch" data-neon-accounts role="group" aria-label="Neon accounts">
+      <span class="account-label">Neon · room left</span>
+      <div data-neon-rows></div>
+    </div>
     </div>
     <!-- ❓ Help (help.js; content in help-content.js): the header's last button, a modal with tabs. -->
     <button id="help-open" type="button" class="mini" data-opc-help aria-haspopup="dialog" aria-expanded="false" title="Help: every way to ask an agent, and where its answer comes back">❓ Help</button>

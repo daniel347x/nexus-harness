@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from allocator_providers import is_model_scoped_window, window_period_hours  # noqa: E402
 import usage_db_quota as quota  # noqa: E402
-from oc_usage_neon import neon_usage  # noqa: E402
+from oc_subscriptions import read_all as subscription_readings  # noqa: E402
 from oc_backend import native_quick_workers  # noqa: E402
 from engine.meta.rules import program_of_row  # noqa: E402  (one rule for a ledger row's program, spec VXED27 §5 M10)
 from engine.meta import rules as meta_rules  # noqa: E402  (one table for a codebook row's role group, §5 role)
@@ -338,12 +338,13 @@ def meter_point_scale(unit, limit_value) -> float:
 #   id=oc-posture@read_logins,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read quota windows with original source age; every stale or failed meter is unknown, never usage, room or burn. Configured real Go, Open Design and Command Code readers exclude retained ledger estimates so one account never contributes two sources to the allocator band.,
+#   comment=Read quota windows with source age and exclude sampled Neon rows from live and historical family arithmetic; the normalized Neon batch is its sole live account projection, never a second copy beside retained samples.,
 # ]
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
     """Retain source age but clear stale usage, room and burn for every meter and estimate.
     Configured Go, Open Design and Command Code use their real meters, never retained or historical ledger rows.
+    Neon samples are retained history, not another capacity projection beside its normalized live batch.
     Read-only consumers need only the existing meter table."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
@@ -358,6 +359,8 @@ def read_logins(conn, now: float, until: float | None, aim: float,
     logins, balances = [], []
     real_readers = {provider for provider in ("opendesign", "opencode-go", "commandcode") if _reader_configured(provider)}
     for row in rows:
+        if row["provider"] == "neon":
+            continue
         family = METER_FAMILIES.get(row["provider"])
         if row["provider"] == "ledger":
             sources = (row.get("provider_data") or {}).get("opencode_providers") or []
@@ -580,27 +583,29 @@ def _band(ratio, logins, aim, peak_now) -> str | None:
 #   id=oc-posture@neon_logins,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
-#   comment=Project the labelled local Neon estimate onto existing login_line and family band arithmetic with assumed resets and measured completed-call burn; an unknown read contributes no room line or burn.,
+#   comment=Project one normalized Neon account observation or the explicitly pooled fallback onto existing pacing; preserve account provenance and unknown burn rather than multiplying pooled capacity across labels.,
 # ]
 def neon_logins(reading, now, aim):
-    """Project the local estimate onto existing login pacing; unknown data contributes no room."""
+    """Project a normalized account; only actual source or sampled pace supplies burn."""
     good = reading.get("ok") is True and not reading.get("stale")
     windows = reading.get("windows") or [{"id": key} for key in ("5h", "weekly")]
     rates = (reading.get("provider_data") or {}).get("burn_per_hour") or {}
+    data = reading.get("provider_data") or {}
     logins = []
     for window in windows:
         reset = window.get("resets_at") if good else None
         left = (reset - now) / 3600 if reset is not None and reset > now else None
         used = window.get("percent_used") if good else None
         line, refilled = login_line(used, left, period_hours(window), aim)
-        burns = rates.get(window["id"]) or {}
+        burns = rates.get(window["id"]) or ((window.get("pace") or {}).get("burn_per_hour") or {})
         logins.append({
-            "family": "neon", "provider": "neon", "account": "host (unknown identity)",
+            "family": "neon", "provider": "neon", "account": (reading.get("account") or {}).get("label", "host"),
             "window": window["id"], "used": used, "resets_at": reset, "hours_left": left,
             "line": line, "refilled": refilled, "burn_h1": (burns.get("h1") or {}).get("rate") if good else None,
             "burn_h6": (burns.get("h6") or {}).get("rate") if good else None,
             "span_h6": (burns.get("h6") or {}).get("measured_over_hours") if good else None,
-            "state": None, "estimated": True,
+            "state": None, "estimated": bool(data.get("estimated")),
+            "measurement": data.get("measurement", "unknown"), "attribution": data.get("attribution"),
             "age_minutes": reading["age_seconds"] / 60 if reading.get("age_seconds") is not None else None,
             "stale": not good, "peak_now": False,
         })
@@ -611,11 +616,12 @@ def neon_logins(reading, now, aim):
 #   id=oc-posture@family_table,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Each family's line, burn, ratio, peak and wall come only from fresh logins; stale rows remain visible but add no room, and no fresh login means unknown. Claude uses program burn over the line less Dan's buffer. A wall requires every fresh reading within 3 points of the aim or at its limit; the worst known window decides the family band.,
+#   comment=Aggregate fresh account pacing without treating missing Neon burn as zero; stale rows add no room and the existing buffer worst-window and wall rules remain unchanged.,
 # ]
 def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
     """Aggregate only fresh logins, retaining stale rows as evidence; no fresh reading means unknown.
-    Each family keeps its window kinds; ``spend`` carries Claude's program shares."""
+    Each family keeps its window kinds; ``spend`` carries Claude's program shares.
+    Neon retains absent burn as unknown, rather than deriving a cold ratio from zero."""
     families: dict[str, dict] = {}
     for login in logins:
         families.setdefault(login["family"], {}).setdefault(login["window"], []).append(login)
@@ -627,8 +633,10 @@ def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: f
             lines = [m["line"] for m in fresh if m["line"] is not None]
             line = sum(lines) if lines else None
             lowered = sum(m["lowered_line"] for m in fresh if m["lowered_line"] is not None) if lines else None
-            burn_h1 = sum(m["burn_h1"] or 0.0 for m in fresh) if fresh else None
-            burn_h6 = sum(m["burn_h6"] or 0.0 for m in fresh) if fresh else None
+            burn_h1 = (sum(m["burn_h1"] or 0.0 for m in fresh) if fresh and
+                       (family != "neon" or any(m["burn_h1"] is not None for m in fresh)) else None)
+            burn_h6 = (sum(m["burn_h6"] or 0.0 for m in fresh) if fresh and
+                       (family != "neon" or any(m["burn_h6"] is not None for m in fresh)) else None)
             row = {"window": window, "line": line, "lowered_line": lowered if lowered != line else None,
                    "burn_h1": burn_h1, "burn_h6": burn_h6, "stale": not fresh,
                    "peak_now": any(m["peak_now"] for m in fresh)}
@@ -642,11 +650,12 @@ def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: f
             else:
                 denominator, burn6, burn1 = basis, burn_h6, burn_h1
             if denominator is not None and denominator > 0:
-                row["ratio"], row["ratio_h1"] = burn6 / denominator, burn1 / denominator
+                row["ratio"] = burn6 / denominator if burn6 is not None else None
+                row["ratio_h1"] = burn1 / denominator if burn1 is not None else None
             else:
                 row["ratio"] = row["ratio_h1"] = None
             row["band"] = _band(row["ratio"], fresh, aim, row["peak_now"] and family in PEAK_FAMILIES)
-            if row["band"] is None and denominator is not None and denominator <= 0 and burn6 > 0:
+            if row["band"] is None and denominator is not None and denominator <= 0 and burn6 is not None and burn6 > 0:
                 row["band"] = "hot"  # no room left after the buffer, and programs still burn
             row["logins"] = members
             kinds.append(row)
@@ -862,14 +871,14 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
-#   comment=Assemble measured burn and the explicitly estimated local Neon meter through existing window pacing; failed native reads are unknown and replay never imports live estimates. Govern programs with recent calls or live busy witnesses and preserve cards holds pauses drift and runaway contributors.,
+#   comment=Assemble normalized Neon account evidence without counting pooled history as another allowance; unknown burn supplies neither a cold ratio nor a runaway comparison, and replay never imports today's native reading.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
                   db_path: Path | None = None, claude_logins=(), cards=None, pauses=None) -> dict:
-    """Join measured calls and the labelled Neon estimate with live busy witnesses, never unknown room.
+    """Join normalized Neon account evidence and measured calls with live busy witnesses, never unknown room.
     Display metadata never proves running. ``pauses`` lists programs Program Core reads paused, never quiet drift."""
     until = now  # every read stops at the moment: readings at or before it, calls before it
     pauses = {} if replay else (pauses or {})
@@ -898,22 +907,36 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         spikes.append(spike)
 
     logins, balances = read_logins(conn, now, until, aim, db_path)
-    native_reading = None if replay else neon_usage(now=now)
-    if native_reading is not None:
-        logins.extend(neon_logins(native_reading, now, aim))
+    native_readings = None if replay else subscription_readings("neon", renew="never")
+    capacity_readings = []
+    if native_readings:
+        named = [row for row in native_readings if (row.get("account") or {}).get("label") not in ("host", "unattributed")]
+        capacity_readings = named or [row for row in native_readings if (row.get("account") or {}).get("label") == "unattributed"]
+        capacity_readings = capacity_readings or [row for row in native_readings if (row.get("account") or {}).get("label") == "host"]
+        for reading in capacity_readings:
+            logins.extend(neon_logins(reading, now, aim))
     for login in logins:
         factor = spike_factor(login["family"], login["resets_at"], spikes)
         login["lowered_line"] = None if login["line"] is None else login["line"] * factor
     calls = read_spend(conn, now - SPEND_WINDOW, until)
     spend = aggregate_spend(calls, now=now, family_points=primary_family_points(logins))
     families = family_table(logins, spend, aim=aim, buffer_a_day=buffer_a_day)
-    if native_reading is not None:
+    if native_readings:
         native_family = next(row for row in families if row["family"] == "neon")
-        native_family.update(meter="estimate", estimated=True, source=native_reading["source"],
-                             note=" ".join(native_reading.get("notes") or []),
-                             error=native_reading.get("error"), evidence=native_reading.get("provider_data") or {})
+        pooled = all((row.get("account") or {}).get("label") == "host" for row in capacity_readings)
+        first = capacity_readings[0]
+        native_family.update(meter="estimate" if pooled else "account observations", estimated=pooled,
+                             source=first["source"], note=" ".join(first.get("notes") or []),
+                             error=first.get("error"), evidence=first.get("provider_data") or {},
+                             accounts=native_readings,
+                             enrolled_account_count=sum((row.get("account") or {}).get("origin") == "file"
+                                                        and (row.get("account") or {}).get("label") != "host"
+                                                        for row in native_readings),
+                             active_account=next(((row.get("account") or {}).get("label") for row in native_readings
+                                                  if (row.get("account") or {}).get("active") is True), None),
+                             band_scope="pooled unattributed history" if pooled else "named account observations; pooled history excluded")
         for window in native_family["windows"]:
-            window["estimated"] = True
+            window["estimated"] = pooled
     # Current launch capability is not a historical meter observation.
     for native in (() if replay else native_quick_workers().values()):
         family = native.get("family")
@@ -1005,7 +1028,8 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     runaways = []
     for family in families:
         for window in family["windows"]:
-            if not window["stale"] and window["burn_h1"] >= 3 and window["burn_h1"] > 3 * window["burn_h6"]:
+            if (not window["stale"] and window["burn_h1"] is not None and window["burn_h6"] is not None
+                    and window["burn_h1"] >= 3 and window["burn_h1"] > 3 * window["burn_h6"]):
                 contributors = sorted(
                     ({"program": p["program"], "words": p["words"], "class": p["class"],
                       "usd_h1": ((p.get("spend") or {}).get("families", {}).get(family["family"]) or {}).get("usd_h1", 0)}
@@ -1086,11 +1110,20 @@ def _f(value, digits=1) -> str:
 
 
 def render(report: dict) -> str:
-    """Print measured bands and label every Neon estimate, assumed reset and unknown-source reason."""
+    """Print account-aware bands with explicit Neon enrollment, attribution and pooled diagnostics."""
     out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
            f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
     for family in report["families"]:
+        if family["family"] == "neon" and "accounts" in family:
+            out.append(f"Neon accounts: {family['enrolled_account_count']} enrolled · operator-declared current "
+                       f"{family.get('active_account') or 'unknown'} · {family['band_scope']}")
+            for account in family["accounts"]:
+                data = account.get("provider_data") or {}
+                out.append(f"  {account['id']} · {data.get('measurement', 'unknown')} · "
+                           f"{data.get('observation_state', 'missing')} · "
+                           f"attribution {(data.get('attribution') or {}).get('kind', 'unknown')} · "
+                           f"observed {account.get('observed_at') or 'unknown'}")
         if family.get("meter") == "unmetered":
             out.append(f"  → {family['family']} unmetered · {family['note']}")
             continue

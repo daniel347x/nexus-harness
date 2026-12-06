@@ -27,6 +27,12 @@ AUTHORITY = 'pane.example.ts.net'
 LOGIN = 'dan@example.test'  # Fixture only, never Dan's configuration.
 
 
+def provider_cache(readings):
+    """Isolate the Neon batch: these provider job-count tests see Claude/GPT work only."""
+    readings.neon = server.NeonUsage(clock=readings.clock, start=lambda work: None, run=lambda: [])
+    return readings
+
+
 class PhoneHost(ManagerHost):
     def call(self, method, **params):
         if method == 'get_settings':
@@ -369,7 +375,7 @@ class PhoneRemoteTests(unittest.TestCase):
 
         # Synchronous start: the readings are in place before the response is written. Never the real tool.
         self.httpd.usage_readings = server.UsageReadings(run=claude, run_chatgpt=chatgpt, start=lambda work: work(),
-            account_reader=lambda: {'identity': 'fixture-login', 'epoch': 1})
+            run_neon=lambda: [], account_reader=lambda: {'identity': 'fixture-login', 'epoch': 1})
         route = '/api/usage'
         self.assertEqual(self.request(route, self.headers())[0], 403)
         self.assertEqual(runs, [])
@@ -470,10 +476,11 @@ class PhoneRemoteTests(unittest.TestCase):
 
     def test_usage_readings_refresh_once_at_a_time_keep_the_last_good_reading_and_respect_the_gap(self):
         now, started, claude_results, gpt_results = [1000.0], [], [], []
-        readings = server.UsageReadings(run=lambda: claude_results.pop(0)() if callable(claude_results[0]) else claude_results.pop(0),
+        readings = provider_cache(server.UsageReadings(
+                                        run=lambda: claude_results.pop(0)() if callable(claude_results[0]) else claude_results.pop(0),
                                         run_chatgpt=lambda: gpt_results.pop(0),
                                         clock=lambda: now[0], start=started.append,
-                                        account_reader=lambda: {'identity': 'fixture-login', 'epoch': 1})
+                                        account_reader=lambda: {'identity': 'fixture-login', 'epoch': 1}))
         claude_good = {'ok': True, 'windows': []}
         gpt_stale = {'ok': False, 'stale': True, 'age_seconds': 600}
         first = readings.snapshot()
@@ -712,9 +719,9 @@ class AccountUsageCacheTests(unittest.TestCase):
                     'claude_frame_line': 'account personal (login aaaaaaaa, epoch 1)'}
         def chatgpt():
             return {'chatgpt': {'ok': True, 'account_key': 'secret-account-hash'}}
-        cache = server.UsageReadings(run_account=named, run_chatgpt=chatgpt, start=jobs.append,
+        cache = provider_cache(server.UsageReadings(run_account=named, run_chatgpt=chatgpt, start=jobs.append,
                                      account_reader=lambda: dict(selected),
-                                     label_reader=lambda label: {'label': label, 'identity': 'a' * 24, 'epoch': 1})
+                                     label_reader=lambda label: {'label': label, 'identity': 'a' * 24, 'epoch': 1}))
         cache.snapshot()
         self.assertEqual(len(jobs), 2, 'the active label and GPT read independently')
         jobs.pop(0)()  # the active label's one account cache
@@ -737,9 +744,9 @@ class AccountUsageCacheTests(unittest.TestCase):
             old = dict(selected)
             selected.update(label='work', identity='b', epoch=2)
             return {'claude': {'ok': True, 'windows': [{'percent': 99}], 'account': old}}
-        cache = server.UsageReadings(run_account=named, run_chatgpt=lambda: {'chatgpt': {'ok': True}},
+        cache = provider_cache(server.UsageReadings(run_account=named, run_chatgpt=lambda: {'chatgpt': {'ok': True}},
                                      start=jobs.append, account_reader=lambda: dict(selected),
-                                     label_reader=lambda label: {'label': 'personal', 'identity': 'a', 'epoch': 1})
+                                     label_reader=lambda label: {'label': 'personal', 'identity': 'a', 'epoch': 1}))
         cache.snapshot()
         jobs.pop(0)()  # the in-flight personal read, which flips the selection to work
         self.assertNotIn('claude', cache.snapshot(), 'the active view waits for the new login, never the old reading')

@@ -39,6 +39,39 @@ def meter_wire():
     return json.loads(ANNUAL_METER_WIRE.read_text(encoding='utf-8'))
 
 
+class ProviderCache(server.UsageReadings):
+    """A Claude/GPT-only test cache: the Neon batch never starts, so provider job counts stay isolated."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.neon = server.NeonUsage(clock=self.clock, start=lambda work: None, run=lambda: [])
+
+
+def neon_reading(measurement='manual', label='personal', percent=37.5, observed_at=900.0,
+                 attribution=None, active=None):
+    """One normalized Neon subscription reading shaped for the App's positive projection."""
+    manual = ({'taken_at': observed_at, 'observed_at': observed_at, 'taken_by': 'operator',
+               'source_record': '[ap:TEST]',
+               'windows': {'weekly': {'allowance_usd': 20.0, 'resets_at': 7200.0}}} if measurement == 'manual' else None)
+    return {
+        'id': 'neon:' + label, 'provider': 'neon',
+        'account': {'label': label, 'identity': label + '@example.test', 'active': active,
+                    'binding': 'operator label; active native login unproven', 'plan': 'Ultra $200 (assumed)'},
+        'ok': True, 'status': 'ok', 'stale': False, 'source': 'agy usage --json · native quota',
+        'observed_at': observed_at, 'age_seconds': 0.0, 'error': None,
+        'windows': [{'id': 'weekly', 'label': 'weekly', 'kind': 'weekly', 'unit': 'usd',
+                     'used': 12.5, 'limit': 20.0, 'remaining': 7.5, 'percent_used': percent,
+                     'resets_at': 7200.0, 'reset_semantics': 'timestamp', 'scope': 'product', 'model': None}],
+        'provider_data': {'measurement': measurement,
+                          'observation_state': 'pooled' if measurement == 'pooled_estimate' else 'current',
+                          'expired_windows': [], 'next_read_at': 3600.0, 'manual_reading': manual,
+                          'reset_sources': {'weekly': 'Google hand reading'},
+                          'attribution': attribution,
+                          'registry_path': '/home/daniel347x/.config/PRIVATE-NEON.json',
+                          'access_token': 'SECRET-NEON-TOKEN'},
+    }
+
+
 def meter_accounts(monkeypatch, selector, revision):
     """Leave the real pane public projection in place; neither native store nor process is opened."""
     from claude_headless import accounts, annual_enrollment
@@ -831,6 +864,8 @@ class HttpTests(SwitchFixture):
                                                      'account': {'label': label, 'identity': label + '-secret'}},
                                       'chatgpt': None},
             label_reader=lambda label: {'label': label, 'identity': label + '-secret'},
+            run_neon=lambda: [neon_reading()],
+            neon_project=lambda reading, now: {**reading, 'age_seconds': max(0.0, now - (reading.get('observed_at') or now))},
             start=lambda work: work())
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -1060,6 +1095,11 @@ class HttpTests(SwitchFixture):
         self.assertEqual(body['claude']['account']['label'], 'work')
         self.assertNotIn('work-secret', json.dumps(body))
         self.assertNotIn('chatgpt', body)
+        self.assertEqual(body['neon']['accounts'][0]['account']['active'], None)
+        self.assertEqual(body['neon']['accounts'][0]['provider_data']['measurement'], 'manual')
+        self.assertEqual(body['neon']['next_read_at'], 3600.0)
+        self.assertNotIn('PRIVATE-NEON', json.dumps(body))
+        self.assertNotIn('SECRET-NEON-TOKEN', json.dumps(body))
         self.assertEqual(self.machine.selected, 'personal')
         self.assertEqual(self.machine.spawns, [])
         for query in ('account=Root', 'account=%2E%2E%2Froot', 'account=work&account=personal', 'account=', 'refresh=0',
@@ -1226,7 +1266,7 @@ def test_annual_callable_through_pane_with_native_standin(annual_home, annual_pr
 
 class NamedUsageTests(unittest.TestCase):
     def cache(self, **fields):
-        return server.UsageReadings(
+        return ProviderCache(
             account_reader=lambda: {'identity': 'selected-personal', 'epoch': 4},
             label_reader=fields.pop('label_reader', lambda label: {'identity': label + '-private', 'epoch': 4}),
             **fields)
@@ -1281,7 +1321,7 @@ class NamedUsageTests(unittest.TestCase):
             seen.append(label)
             return self.reading(label, 42)
 
-        cache = server.UsageReadings(
+        cache = ProviderCache(
             account_reader=lambda: {'label': 'third', 'identity': 'third-private', 'epoch': 4},
             run_account=named, run_chatgpt=lambda: {'chatgpt': {'ok': True, 'windows': []}},
             clock=lambda: now[0], start=jobs.append)
@@ -1348,7 +1388,7 @@ class NamedUsageTests(unittest.TestCase):
         def gpt():
             return {'chatgpt': {'ok': True, 'windows': [{'label': 'weekly', 'percent': 10}]}}
 
-        cache = server.UsageReadings(
+        cache = ProviderCache(
             account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
             run_account=named, run_chatgpt=gpt, clock=lambda: now[0], start=jobs.append)
         cache.snapshot(force=True)
@@ -1378,7 +1418,7 @@ class NamedUsageTests(unittest.TestCase):
                                'account': {'label': label, 'identity': label + '-private', 'epoch': 4}},
                     'claude_frame_line': None}
 
-        cache = server.UsageReadings(
+        cache = ProviderCache(
             account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
             run_account=limited, run_chatgpt=lambda: {'chatgpt': {'ok': True, 'windows': [], 'age_seconds': 0}},
             clock=lambda: now[0], start=jobs.append)
@@ -1420,7 +1460,7 @@ class NamedUsageTests(unittest.TestCase):
                            'claude_frame_line': None}
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr='')
 
-        cache = server.UsageReadings(
+        cache = ProviderCache(
             account_reader=lambda: {'label': 'default', 'identity': 'x', 'epoch': 1},
             label_reader=lambda label: {'label': label, 'identity': label + '-private', 'epoch': 1},
             chatgpt_registry_reader=lambda: None,
@@ -1444,7 +1484,7 @@ class NamedUsageTests(unittest.TestCase):
         reading = self.reading('personal', 42)
         reading['claude'].update(ok=False, stale=True, rate_limited=True, retry_at=1075,
                                  observed_at=1000, age_seconds=30)
-        cache = server.UsageReadings(
+        cache = ProviderCache(
             account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
             run_account=lambda label: reading, clock=lambda: now[0], start=jobs.append)
         now[0] = 1030
@@ -1465,7 +1505,7 @@ class NamedUsageTests(unittest.TestCase):
                 {'claude': {'ok': True, 'windows': [], 'account': {'label': 'personal', 'identity': 'personal-private'}},
                  'claude_frame_line': None}))
 
-        cache = server.UsageReadings(account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
+        cache = ProviderCache(account_reader=lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4},
                                      clock=lambda: now[0], start=jobs.append)
         cache.snapshot(force=True)
         with patch.object(server.subprocess, 'run', side_effect=scripted) as run:
@@ -1493,7 +1533,7 @@ class NamedUsageTests(unittest.TestCase):
     def test_deliberate_renewal_reaches_cli_despite_the_panes_30_second_gap(self):
         now, jobs = [1000.0], []
         selected = {'label': 'work', 'identity': 'work-private', 'epoch': 4}
-        cache = server.UsageReadings(account_reader=lambda: selected,
+        cache = ProviderCache(account_reader=lambda: selected,
                                      clock=lambda: now[0], start=jobs.append)
         expired = self.reading('work', 85)
         expired['claude'].update(ok=False, stale=True, error='expired token', local_auth_error=True,
@@ -1615,7 +1655,7 @@ def test_named_annual_usage_reaches_cli_with_monthly_auth_unavailable(monkeypatc
         return data
 
     monkeypatch.setattr(server, '_usage_script', cli)
-    cache = server.UsageReadings(clock=lambda: METER_NOW + 10, start=lambda work: work(),
+    cache = ProviderCache(clock=lambda: METER_NOW + 10, start=lambda work: work(),
                                  run_chatgpt=lambda: pytest.fail('a named view must not read GPT'))
     body = cache.snapshot(account='third', force=True)
     assert calls == [('--account', 'third', '--refresh-only')]
@@ -1653,7 +1693,7 @@ def test_unmatched_annual_usage_never_publishes(monkeypatch, drift):
     elif drift == 'not in registry':
         monkeypatch.setattr(claude_accounts, 'account_labels', lambda: ['personal', 'work'])
     monkeypatch.setattr(server, '_usage_script', lambda *a, **kw: data)
-    cache = server.UsageReadings(clock=lambda: METER_NOW, start=lambda work: work())
+    cache = ProviderCache(clock=lambda: METER_NOW, start=lambda work: work())
     body = cache.snapshot(account='third')
     assert 'claude' not in body and body['observedAt'] is None and body['ageSeconds'] is None
 
@@ -1671,7 +1711,7 @@ def test_annual_usage_revalidates_revision_during_and_after_a_read(monkeypatch):
         return data
 
     monkeypatch.setattr(server, '_usage_script', cli)
-    cache = server.UsageReadings(clock=lambda: now[0], start=jobs.append)
+    cache = ProviderCache(clock=lambda: now[0], start=jobs.append)
     cache.snapshot(account='third')
     jobs.pop()()
     assert 'claude' not in cache.snapshot(account='third')
@@ -1699,7 +1739,7 @@ def test_selected_annual_usage_does_not_replay_a_prior_selector_epoch(monkeypatc
         return data
 
     monkeypatch.setattr(server, '_usage_script', cli)
-    cache = server.UsageReadings(clock=lambda: now[0], start=jobs.append,
+    cache = ProviderCache(clock=lambda: now[0], start=jobs.append,
                                  run_chatgpt=lambda: {'chatgpt': {'ok': True}})
     cache.snapshot(force=True)
     jobs.pop(0)()
@@ -1732,7 +1772,7 @@ def test_annual_usage_keeps_unknown_distinct_from_monthly_history(monkeypatch, s
         clause['native_quota']['observed_at'] = None
         clause['native_overage'].update(state='unknown', observed_at=None, isUsingOverage=True)
     monkeypatch.setattr(server, '_usage_script', lambda *a: data)
-    cache = server.UsageReadings(clock=lambda: now[0], start=jobs.append)
+    cache = ProviderCache(clock=lambda: now[0], start=jobs.append)
     cache.snapshot(account='third')
     jobs.pop()()
     if shape == 'aged cache':
@@ -1753,7 +1793,7 @@ def test_annual_metadata_neither_lends_a_short_window_nor_overrides_a_legacy_mon
     now, payload = [METER_NOW], [NamedUsageTests.reading('third', 12)]
     payload[0]['claude']['windows'].append({'label': 'five-hour', 'percent': 29})
     monkeypatch.setattr(server, '_usage_script', lambda *a: payload[0])
-    cache = server.UsageReadings(clock=lambda: now[0], start=lambda work: work())
+    cache = ProviderCache(clock=lambda: now[0], start=lambda work: work())
     assert [w['percent'] for w in cache.snapshot(account='third')['claude']['windows']] == [12, 29]
     now[0] += 30
     payload[0] = meter_wire()
@@ -1761,6 +1801,150 @@ def test_annual_metadata_neither_lends_a_short_window_nor_overrides_a_legacy_mon
     body = cache.snapshot(account='third', force=True)
     assert [w['percent'] for w in body['claude']['windows']] == [41]
     assert body['ageSeconds'] == 36
+
+
+class NeonUsageTests(unittest.TestCase):
+    """The App's one Neon batch: shared by every usage view, public projection, nested failure."""
+
+    @staticmethod
+    def cache(**fields):
+        fields.setdefault('run', lambda: {'claude': {'ok': True, 'windows': [],
+                                                     'account': {'label': 'personal', 'epoch': 4}}})
+        fields.setdefault('run_chatgpt', lambda: {'chatgpt': {'ok': True, 'windows': []}})
+        fields.setdefault('account_reader', lambda: {'label': 'personal', 'identity': 'personal-private', 'epoch': 4})
+        fields.setdefault('run_account', lambda label: {'claude': {'ok': True, 'windows': [],
+                                                                   'account': {'label': label}}})
+        return server.UsageReadings(**fields)
+
+    def test_one_shared_batch_projects_original_clocks_and_never_advances_them(self):
+        now, jobs, projections = [1000.0], [], []
+        declared = {'kind': 'operator_declared', 'label': 'personal', 'declared_at': 800.0, 'identity': None}
+        readings = [neon_reading('manual', 'personal', attribution=declared, active=True),
+                    neon_reading('pooled_estimate', 'host')]
+
+        def project(reading, at):
+            projections.append((reading['id'], at))
+            state = 'historical' if reading['id'] == 'neon:personal' else 'pooled'
+            return {**reading, 'age_seconds': at - reading['observed_at'],
+                    'provider_data': {**reading['provider_data'], 'observation_state': state}}
+
+        cache = self.cache(clock=lambda: now[0], start=jobs.append, run_neon=lambda: readings, neon_project=project)
+        first = cache.snapshot()
+        self.assertEqual((first['neon']['accounts'], first['neon']['generated_at'], first['neon']['refreshing']),
+                         ([], None, True))
+        while jobs:
+            jobs.pop(0)()
+        now[0] += 600
+        neon = cache.snapshot()['neon']
+        self.assertEqual(neon['generated_at'], 1000.0, 'the local batch time is not a quota observation')
+        self.assertEqual(neon['next_read_at'], 3600.0)
+        self.assertEqual([row['id'] for row in neon['accounts']], ['neon:personal', 'neon:host'])
+        self.assertEqual([row['account']['active'] for row in neon['accounts']], [True, None])
+        self.assertEqual(neon['accounts'][0]['provider_data']['attribution'], declared)
+        self.assertIsNone(neon['accounts'][1]['provider_data']['attribution'])
+        self.assertEqual(neon['accounts'][0]['age_seconds'], 700.0)
+        self.assertEqual(neon['accounts'][0]['provider_data']['observation_state'], 'historical')
+        self.assertEqual(neon['accounts'][0]['provider_data']['manual_reading']['observed_at'], 900.0)
+        self.assertEqual((projections[0][0], projections[0][1]), ('neon:personal', 1600.0))
+        serialized = json.dumps(neon)
+        for private in ('PRIVATE-NEON', 'SECRET-NEON-TOKEN', 'registry_path'):
+            self.assertNotIn(private, serialized)
+
+    def test_a_failed_neon_read_is_nested_and_keeps_claude_and_gpt(self):
+        def fail():
+            raise RuntimeError('registry /home/daniel347x/.config/PRIVATE-NEON.json is unreadable')
+
+        cache = self.cache(clock=lambda: 1000.0, start=lambda work: work(), run_neon=fail,
+                           neon_project=lambda reading, at: reading)
+        body = cache.snapshot()
+        self.assertTrue(body['claude']['ok'])
+        self.assertIn('chatgpt', body)
+        self.assertIsNone(body['error'])
+        self.assertEqual(body['neon']['accounts'], [])
+        self.assertIn('[local path]', body['neon']['error'])
+        self.assertIn('unreadable', body['neon']['error'])
+
+    def test_named_and_combined_views_share_one_batch_and_renew_never_reaches_neon(self):
+        now, jobs, reads = [1000.0], [], []
+
+        def read():
+            reads.append(now[0])
+            return [neon_reading()]
+
+        cache = self.cache(clock=lambda: now[0], start=jobs.append, run_neon=read,
+                           neon_project=lambda reading, at: reading)
+        named = cache.snapshot(account='work')
+        combined = cache.snapshot()
+        self.assertEqual((named['neon']['accounts'], combined['neon']['accounts']), ([], []))
+        while jobs:
+            jobs.pop(0)()
+        self.assertEqual(reads, [1000.0], 'the two views started one Neon batch, not two')
+        work = cache.snapshot(account='work')
+        default = cache.snapshot()
+        self.assertEqual(work['neon']['accounts'][0]['id'], 'neon:personal')
+        self.assertEqual(default['neon']['accounts'][0]['id'], 'neon:personal')
+        self.assertEqual(reads, [1000.0])
+        now[0] += 10
+        cache.snapshot(account='work', renew=True)
+        self.assertEqual(reads, [1000.0], 'renew=1 never asks Neon for a read')
+
+    def test_public_projection_whitelists_provenance_and_drops_nested_extras(self):
+        reading = neon_reading('manual', 'personal', observed_at=900.0,
+                               attribution={'kind': 'operator_declared', 'label': 'personal',
+                                            'declared_at': 800.0, 'identity': 'personal@example.test',
+                                            'token': 'SECRET-ATTR'})
+        reading['provider_data'].update({
+            'manual_reading': {
+                'taken_at': 850.0, 'observed_at': 900.0, 'taken_by': 'operator', 'source_record': '[ap:X]',
+                'token': 'SECRET-MANUAL',
+                'windows': {'5h': {'remaining_fraction': 0.5, 'used_fraction': 0.5, 'resets_at': 7000.0,
+                                    'allowance_usd': 330.0, 'token': 'SECRET-WINDOW'},
+                            'weekly': {'remaining_fraction': 0.9, 'resets_at': 10000.0},
+                            'evil': {'remaining_fraction': 0.1, 'resets_at': 1.0}}},
+            'reset_sources': {'5h': 'Google hand reading', 'weekly': 'Google hand reading', 'evil': 'SECRET'},
+            'expired_windows': ['5h', {'id': 'weekly'}, 'evil'],
+            'observed_windows': [{'id': '5h', 'label': '5h', 'percent_used': 50.0, 'resets_at': 7000.0,
+                                  'token': 'SECRET-OBSERVED'}],
+            'extra': {'token': 'SECRET-EXTRA'},
+        })
+        data = server.NeonUsage.public_reading(reading)['provider_data']
+        self.assertEqual(data['manual_reading'], {
+            'taken_at': 850.0, 'observed_at': 900.0, 'taken_by': 'operator', 'source_record': '[ap:X]',
+            'windows': {'5h': {'remaining_fraction': 0.5, 'used_fraction': 0.5, 'resets_at': 7000.0},
+                        'weekly': {'remaining_fraction': 0.9, 'used_fraction': None, 'resets_at': 10000.0}}})
+        self.assertEqual(data['reset_sources'], {'5h': 'Google hand reading', 'weekly': 'Google hand reading'})
+        self.assertEqual(data['expired_windows'], ['5h'])
+        self.assertEqual(set(data['attribution']), {'kind', 'label', 'declared_at', 'identity'})
+        self.assertEqual([(w['id'], w['percent_used']) for w in data['observed_windows']], [('5h', 50.0)])
+        self.assertNotIn('token', data['observed_windows'][0])
+        self.assertNotIn('extra', data)
+        self.assertNotIn('SECRET', json.dumps(data))
+
+    def test_readback_reprojects_observed_windows_and_whitelists_at_the_browser_boundary(self):
+        now, jobs = [1000.0], []
+
+        def project(saved, at):
+            return {**saved,
+                    'windows': [{'id': 'weekly', 'label': 'weekly', 'unit': 'usd', 'percent_used': None,
+                                 'resets_at': 5000.0, 'token': 'SECRET-WIN'}],
+                    'provider_data': {**saved['provider_data'], 'observation_state': 'historical',
+                                      'observed_windows': [{'id': 'weekly', 'label': 'weekly', 'unit': 'usd',
+                                                            'percent_used': 55.0, 'resets_at': 5000.0,
+                                                            'token': 'SECRET-OBS'}],
+                                      'smuggled': {'token': 'SECRET-PROJECT'}}}
+
+        cache = self.cache(clock=lambda: now[0], start=jobs.append,
+                           run_neon=lambda: [neon_reading('native', 'personal')], neon_project=project)
+        cache.snapshot()
+        while jobs:
+            jobs.pop(0)()
+        neon = cache.snapshot()['neon']
+        account = neon['accounts'][0]
+        self.assertEqual(account['provider_data']['observed_windows'][0]['percent_used'], 55.0)
+        self.assertNotIn('token', account['provider_data']['observed_windows'][0])
+        self.assertNotIn('token', account['windows'][0])
+        self.assertNotIn('smuggled', account['provider_data'])
+        self.assertNotIn('SECRET', json.dumps(neon))
 
 
 if __name__ == '__main__':

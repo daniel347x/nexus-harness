@@ -2725,7 +2725,15 @@ public identity). The app offers every label that status reports and one durable
   using the same orange as an inactive comparison; both notices remain readable together. GPT's foot also says stale.
 - **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
   (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
-  separate action buttons.
+  separate action buttons. The same Usage group carries a read-only **Neon** block, painted from the same
+  already-fetched named-Claude quota response with no request of its own: each Neon account's room left with
+  its source and age — a native last reading, a dated hand reading, the pooled estimate (marked as not cash
+  and not one account's balance), historical, or unknown — plus its reset and the next hourly native read.
+  An operator-declared attribution is shown with its label and declaration time, marked as not native
+  identity verification, and the block shows the explicit operator steps (`agy acp --login` to sign in,
+  then `oc.sh subscriptions use neon:‹label› --mode record` to record that label). A historical or
+  passed-reset window keeps its last observed percentage and time, marked as such, never as current room.
+  Missing or old-server data stays visibly unknown.
 - **Move everything now (restart) · ‹label›** is the separate full-restart action, including when that
   label is already the default but older processes still use another login. No
   confirmation dialog. It restarts the host once genuine Claude work is quiet. Proven observation-only
@@ -2795,6 +2803,24 @@ browser preloads every enrolled label without forcing, labels the age and reject
 response. Missing windows/reset times stay unknown; a passed reset does not show an old percentage as
 current. Phone banked Claude resets are explicitly labelled **active account**, independent of the
 quota view toggle.
+
+Every `/api/usage` answer — a named label's view and the default view alike — also carries an additive
+`neon` block: `{accounts, generated_at, refreshing, error, next_read_at}`. Each account reading has its
+operator label/identity, an `active` that may reflect the operator's own declaration but never a native
+identity check (unknown stays `null`), binding, plan,
+`ok/status/stale/source/observed_at/age_seconds/error`, its normalized
+windows, and typed `provider_data` (`measurement` native | manual | pooled_estimate | unknown,
+`observation_state` current | historical | pooled | missing, `expired_windows`, `observed_windows` with
+the original normalized windows before passed resets are cleared, `manual_reading` with the
+original source clocks, `reset_sources`, `next_read_at`, and `attribution`
+`{kind: operator_declared | native_verified | unknown, label, declared_at, identity}`). One shared batch
+serves every view; `generated_at`
+dates that local batch and never a quota observation, and a readback re-projects each account's own clock
+so a cache refresh cannot make an old reading look current. A historical or passed-reset window keeps
+its last observed percentage with its own time, marked historical and current room unknown; it is never
+relabelled current or assumed refilled. `renew=1` never reaches Neon; a Neon failure
+is nested in `neon.error` and never fails Claude or GPT. Registry paths, transcripts, credentials and
+provider tokens are not browser fields.
 
 When the shared usage reader supplies an annual fallback for that label and enrolled revision, desktop
 **Quota & switching** and phone **Context → Claude Max** identify the Claude Code rate-limit frame and its
@@ -5972,13 +5998,21 @@ the text box under it), as for Programs. On a
 390 or 375 px phone all five tabs, **View** included, are in view at once (**★ Starred** is a tab of its own, under
 ☆ Starred items above).
 
-**Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
+**Context** shows five sections, in this order. **Manager context**: one line each, the desktop's
 context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
 the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
 it resets: **Claude Max** (weekly and Fable weekly windows, with Fable's share of the
 weekly total) and **ChatGPT** (its windows and model availability, Astra). Each provider's block
 carries its own banked resets at its bottom: Claude's are the active account's, followed by the
-allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. Last, **OpenCode
+allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. **Neon** shows, per
+enrolled Neon account, its room left and whether that is a native last reading, a dated hand reading,
+the pooled estimate (labelled as not cash and not one account's balance), historical or unknown, with
+the reading's age, its reset and the next hourly native read; it is painted from the same cached
+`GET /api/usage` reading and adds no request. An operator-declared attribution shows its label and
+declaration time as declared, never native identity verification, and a historical or passed-reset
+window keeps its last observed percentage, marked as such. The explicit native sign-in and record
+commands (`agy acp --login`; `oc.sh subscriptions use neon:‹label› --mode record`) are shown for a
+deliberate run outside the App. Last, **OpenCode
 Managers**, each one's own measured context. Each
 reading's `reset_credits` (Anthropic's limit resets from `/api/oauth/usage?cedar_ember=1`, sent with
 Claude Code's CLI User-Agent, and GPT's `wham/rate-limit-reset-credits`) shows how many are available and one

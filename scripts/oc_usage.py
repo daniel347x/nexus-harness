@@ -159,6 +159,7 @@ import oc_usage_openrouter  # noqa: F401
 import oc_usage_ollama  # noqa: F401
 import oc_usage_opendesign  # noqa: F401
 import oc_usage_cmdcode  # noqa: F401
+import oc_usage_neon  # noqa: F401  (one hourly native observation owner plus the local pooled estimate)
 import oc_usage_ledger  # noqa: F401  (registry-only: the estimate for plans with no usage endpoint)
 
 CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"   # the fallback default login; the selector chooses
@@ -1882,7 +1883,7 @@ def _compat_subscription_account(provider: str, label: str):
     """A discovery-fallback identity only; a configured registry account always wins."""
     import oc_subscriptions as subs
     adapter = subs.ADAPTERS[provider]
-    credential = ({"kind": "enrolled"} if adapter.credential_kind == "enrolled" else
+    credential = ({"kind": adapter.credential_kind} if adapter.credential_kind in ("enrolled", "local") else
                   {"kind": "opencode", "integration": adapter.integration, "id": None})
     return subs.Account(provider, label, f"{provider}:{label}", True, None, (credential,),
                         dict(adapter.settings), "discovered")
@@ -1896,6 +1897,8 @@ def _preload_active_api_readings(registry, readings: dict[str, dict], raw_readin
         raw = readings.get(item.provider)
         if not isinstance(raw, dict):
             continue
+        if item.credentials[0].get("kind") != "opencode" and raw.get("id") != item.id:
+            continue  # A pooled local reading is never another account's preload.
         identity = (raw.get("account") or {}).get("identity")
         credential_id = item.credentials[0].get("id")
         if credential_id is None or identity == credential_id:
@@ -2031,10 +2034,10 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The raw focused and normalized Claude views use one monthly-first observation batch with an independent monthly login warning; registered API-key providers including OpenCode Go retain their account-specific readers and normalized snapshots.,
+#   comment=Compose native and normalized subscription views; Neon uses its one global hourly quota owner before registry discovery and never preloads pooled history into named accounts, while Claude and GPT retain their existing independent readers.,
 # ]
 def main(argv: list[str] | None = None) -> int:
-    """Read native and registered provider accounts without changing the selected login."""
+    """Read native and registered subscriptions; Neon shares one hourly owner and never switches login."""
     import oc_subscriptions as subs
 
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -2091,6 +2094,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             account_provider, account_label = args.provider or "claude", args.account
 
+    if (args.provider == "neon" or account_provider == "neon" or
+            args.provider is None and account_provider is None):
+        oc_usage_neon.refresh_native_quota()
     registry = subs._current_registry()
     ctx = subs.Context()
     renew_mode = "never" if args.refresh_only else "auto"

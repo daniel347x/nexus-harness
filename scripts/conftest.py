@@ -14,6 +14,17 @@ import tempfile
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_live_neon_quota(tmp_path, monkeypatch):
+    """Offline tests never consume Dan's one hourly native quota read or its real attempt state."""
+    import oc_usage_neon
+    monkeypatch.setattr(oc_usage_neon, "NATIVE_STATE", tmp_path / "neon-native-quota.json")
+    monkeypatch.setattr(oc_usage_neon, "HOST_DB", tmp_path / "absent-neon-host.sqlite3")
+    def offline():
+        raise RuntimeError("Native quota is offline in tests")
+    monkeypatch.setattr(oc_usage_neon, "_native_command", offline)
+
 # The exclusive group: what `run_tests.sh --parallel N` keeps out of the parallel pass and runs alone, serially and in
 # its usual order, once that pass ends. An entry is a whole file ("test_x.py") or one test function, every one of its
 # parametrizations ("test_x.py::test_y", "test_x.py::Class::test_y"). A test belongs here when it asserts a wall-clock
