@@ -44,10 +44,13 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              seat gets which entry (several entries), and helpers that `seats` leaves open. An unknown key is a ❌.
              The earlier one-clause form (`seat_clause` + `helpers`) still reads as a one-entry list with a global
              helpers block. --no-seats skips the check.
-  cast     every `cast` row (and every helpers block in `seats`) names a registered agent FILE and its THINKING LEVEL (`variant`,
-             Manager-Session-089-a): a level not named is a note (the agent file's applies); a level that differs from
-             the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain subagent worker runs
-             at the agent file's level, so it needs the suffixed agent, e.g. sol61-max).
+  cast     every `cast` row (and every helpers block in `seats`) names a registered agent FILE or a registered host-only
+             native quick alias (`config/native-quick-workers.json`, e.g. `quick-neon-xhigh`) and its THINKING LEVEL
+             (`variant`, Manager-Session-089-a): for agent-file rows, a level not named is a note (the agent file's
+             applies) and a level that differs from the agent file's is a note (fine for a seat via `oc_seat create
+             --variant`; a plain subagent worker runs at the agent file's level, so it needs the suffixed agent, e.g.
+             sol61-max); for registered native quick aliases, model/variant are validated through
+             `oc_backend.agy_launch_choice` against the registered alias and the Antigravity host is checked.
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
              `dock` and `slice_group` added Manager-Session-052; the full shared grammar [ap:NQEQ1Y] — attachments
              and estates are essentially aliases, so EVERY estate form is legal here too, and a PARCEL attachment
@@ -513,11 +516,50 @@ def claude_route(agent: str) -> tuple[str, str]:
         return "opencode", text
 
 
-def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool) -> None:
-    """One cast/seat row's thinking level against its agent file. Never fatal unless the agent file is missing or the
-    level is not a level: a defaulted level is a NOTE (Dan: defaults only when it obviously does not matter). A row
-    whose agent runs on CLAUDE CODE (anthropic/*) is recorded in r.claude (the host and quota are then checked), and
-    its level must be named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the Claude launch."""
+def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool, model: str = "") -> None:
+    """One cast/seat row's thinking level against its agent file or registered host-only native quick alias
+    (config/native-quick-workers.json). Never fatal unless registration is missing or the model/level is invalid: a
+    defaulted OpenCode level is a NOTE (Dan: defaults only when it obviously does not matter). A row whose agent runs
+    on CLAUDE CODE (anthropic/*) is recorded in r.claude (the host and quota are then checked), and its level must be
+    named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the Claude launch. A registered
+    host-only native quick alias (e.g. quick-neon-xhigh) requires no agents/agent/<agent>.md file: it is recorded in
+    r.antigravity (so the Antigravity host capability is checked) and its model and level are validated through
+    oc_backend.agy_launch_choice against the alias's registered pair."""
+    try:
+        native = oc_backend.native_quick_worker(agent)
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        r.bad(f"{label} native quick registry", str(e).splitlines()[0][:220])
+        return
+    if native is not None:
+        if not isinstance(native, dict):
+            r.bad(f"{label} native quick alias", f"{agent} has an invalid config/native-quick-workers.json entry")
+            return
+        backend = str(native.get("backend") or "").strip()
+        reg_model = str(native.get("model") or "").strip()
+        reg_effort = str(native.get("effort") or "").strip()
+        if not backend or not reg_model or not reg_effort:
+            r.bad(f"{label} native quick alias", f"{agent} has an incomplete config/native-quick-workers.json entry")
+            return
+        if backend != "antigravity":
+            r.bad(f"{label} native quick backend", f"{agent} declares unsupported native backend {backend!r}")
+            return
+        r.antigravity.append(label)
+        if variant and variant not in VARIANTS:
+            r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(VARIANTS)}")
+            return
+        target_model = (model or "").strip() or f"{backend}/{reg_model}"
+        try:
+            choice = oc_backend.agy_launch_choice(target_model, variant or None)
+        except oc_backend.SeatError as e:
+            r.bad(f"{label} Antigravity launch", str(e).lstrip("❌ ").splitlines()[0][:220])
+            return
+        if choice["model"] != reg_model or choice["effort"] != reg_effort:
+            r.bad(f"{label} Antigravity launch",
+                  f"{choice['model']} · {choice['effort']} does not match registered alias {agent} "
+                  f"({reg_model} · {reg_effort})")
+            return
+        r.ok(f"{label} → Antigravity", f"{choice['model']} · {choice['effort']} (host-only native quick alias)")
+        return
     exists, fv = agent_file_variant(agent)
     if not exists:
         r.bad(f"{label} agent file", f"no agents/agent/{agent}.md: not a registered agent (CAST [ap:DDXU5A])")
@@ -1308,7 +1350,7 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Report launch readiness without writes: retain existing checks, resolve only handle-shaped authority, note a code policy whose tests key is absent, and let the current Conductor preflight its own program without counting itself.,
+#   comment=Report launch readiness without writes: retain existing checks, resolve only handle-shaped authority, note a code policy whose tests key is absent, validate cast rows including registered host-only native quick aliases against the Antigravity host, and let the current Conductor preflight its own program without counting itself.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     r = Report()
@@ -1581,7 +1623,7 @@ async def run(args: argparse.Namespace) -> int:
             elif seats_read:
                 await check_seats(wf, r, seats_cfg)
 
-            # cast — every row's agent is a registered file, and its THINKING LEVEL is named (Manager-Session-089-a)
+            # cast — every row's agent is a registered file or host-only native quick alias, and its THINKING LEVEL is checked (Manager-Session-089-a)
             if cast_rows is None:
                 r.note("StageConfiguration cast", "no readable `cast` field: thinking levels not checked")
             else:
@@ -1590,7 +1632,7 @@ async def run(args: argparse.Namespace) -> int:
                         r.bad(f"cast {row['role'] or '?'} agent", "missing")
                         continue
                     thinking_level_check(r, f"cast {row['role'] or '?'} · {row['agent']}", row["agent"], row["variant"],
-                                         seat=bool(seats_cfg))
+                                         seat=bool(seats_cfg), model=row["model"])
 
             # attachments — node resolves · file exists where the worker reads it · uri never fetched
             if args.no_attachments:
