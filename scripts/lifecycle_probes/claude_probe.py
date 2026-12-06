@@ -210,6 +210,19 @@ class Sampler:
             if found:
                 self.sid = found.group(1)
                 write_json(self.output / "session.json", {"session": self.sid, "observed_at": utc()})
+        if self.sid and self.transcript is None:
+            # The status CLI deliberately omits its full record. Read this one
+            # persisted launch path before the first input creates the native file.
+            database = self.root / "host.sqlite3"
+            try:
+                with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+                    row = db.execute("SELECT record FROM sessions WHERE sid = ?",
+                                     (self.sid.removeprefix("cc-"),)).fetchone()
+                record = json.loads(row[0]) if row else {}
+                if record.get("native_transcript_path_expected"):
+                    self.transcript = Path(record["native_transcript_path_expected"])
+            except (sqlite3.Error, ValueError, TypeError):
+                pass
 
     def sample(self) -> dict:
         with self.lock:
@@ -386,8 +399,8 @@ class Probe:
         sid = self.sampler.sid
         state = self.oc(label + " seat state", "seat", "state", sid, "--json")
         status = self.oc(label + " Claude status", "claude", "status", sid)
-        value = status["value"] or {}
-        record = value.get("record") or {}
+        owner = self.host(label + " native owner record", "state", execution_id=sid)
+        record = owner["value"] or {}
         path = record.get("native_transcript_path_expected")
         if path:
             self.sampler.transcript = Path(path)
@@ -395,7 +408,7 @@ class Probe:
         self.oc(label + " Claude info", "claude", "info", sid)
         health = self.oc(label + " health counters", "claude", "health", "--json")
         result = {"label": label, "local_at": local["at"], "state": state["value"],
-                  "status": status["value"], "health": health["value"]}
+                  "status": status["value"], "record": record, "health": health["value"]}
         self.checkpoints.append(result)
         write_json(self.output / "checkpoints.json", self.checkpoints)
         return result
