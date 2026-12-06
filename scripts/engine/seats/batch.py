@@ -230,9 +230,9 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 
 # @beacon[
 #   id=engine-seats@advance,
-#   slice_labels=opc-engine,opc-host-callers,
+#   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends retry after 30 seconds; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
+#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends and busy standing-role relays retry after 30 seconds; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
@@ -352,7 +352,7 @@ def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | Non
 
 # @beacon[
 #   id=engine-seats@offer_to_desk,
-#   slice_labels=opc-engine,opc-memory,
+#   slice_labels=opc-engine,opc-memory,opc-desk-delivery,
 #   kind=ast,
 #   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page), and the allocator's own notices (sender_kind allocator, Dan's ruling F8AWGW; a message another sender addresses to the allocator stays with the primary), are written as desk-batch/1 (refs by batch position; an urgent one marked, and primary_copy, a delivery fact: whether the primary was sent it at once; an allocator notice readdressed to its holder's page, `oc.sh steer "[ap:PAGE]"`, which the Desk can take and answer, recorded as routed, the stored item keeping role:allocator; nobody holding the allocator: not offered, _as_offered) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). A batch with no at-once copy (nothing urgent in it but what is the Desk's first, _desk_first: the allocator's own notices, a message the inbox held by the table's hold row, a watch's question ring; Dan's rule C7XHYT, a question reaches the Desk before him) is offered before the primary sees it: exit 0, the items the Desk accepted are its own (state desk) and the text is recomposed without them; all of them: the batch ends desk, nothing for the primary; any other outcome: the rest at once. A batch with another urgent item (the delivery table sends it at once: a finish, HALT, PARTIAL, death or error stop Dan waits on) goes first, so no Desk run can hold it (Dan's at-once rule): its at-once copy, never empty and never carrying an item that is the Desk's first, is written and owed (_copy_first, _left_to_desk), _send sends it, and this offer then runs on the sent batch; an urgent item the Desk accepts is its own, the copy for Dan's eyes. Whatever the copy left to the Desk that the Desk did not take (exit 3, any other exit, no answer, an offer that died) is owed to the primary as one more message (_owe_note, _desk_note): the whole batch as composed when it took none. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
 # ]

@@ -1941,7 +1941,7 @@ def finish_records(records: dict, *, keeper, lifecycle: dict | None, status: str
 
 # @beacon[
 #   id=engine-meta@open_waits,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
 #   comment=U04 (06TT8A §5, §6.7): THE rule every consumer uses for what a program waits on: the sorted ids of its open waits when records.waits' coverage reads ok, else None (unknown is never an empty set); typed_identity=True also answers None while a full program's card wait is open, or a quick program's halt that names no question (its key's hash -), neither of which has a typed identity (R1 of Z0UC6S; the Conductor's G3.1 ruling S7R6PC).,
 # ]
@@ -1961,7 +1961,7 @@ def open_waits(records: dict | None, *, typed_identity: bool = False) -> tuple[s
 
 # @beacon[
 #   id=engine-meta@milestone_verdict,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
 #   comment=U04 (06TT8A §6.8): THE milestone probe the Docket calls, never reimplements; pure over one ProgramView: unknown unless its milestones read ok (a milestone that cannot be read is never satisfied); candidates only typed items of that name (and on, when given; keeper items and prose never count); met by a complete, fresh match (at, record and source present, a revision when asked; at strictly after after, the same revision), the latest by at, the last appended among equals; else unknown while a candidate is incomplete; else unmet, or unmeetable once sealed or done.,
 # ]
@@ -2001,7 +2001,7 @@ def milestone_verdict(view, *, name: str, on: str | None = None, after: float | 
 
 # @beacon[
 #   id=engine-meta@rebuild_reading,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
 #   comment=U04 (06TT8A §6.9): the Docket rebuild's whole input from one ProgramView, pure: the program, its status, lifecycle and acting Conductor (acting_conductor), its stop, its waits as typed items only (never keeper items: the Docket never reads back its own store) beside the open legacy waits as unresolved evidence (never an empty set), its milestones' typed items, each with the envelope's coverage, revision and read_at, and the view's coverage and version. It reads; it never sends, starts, tells or replays.,
 # ]

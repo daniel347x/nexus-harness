@@ -98,7 +98,7 @@ def _ready() -> str | None:
 
 # @beacon[
 #   id=engine@Keeper,
-#   slice_labels=opc-engine,opc-host-callers,
+#   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
 #   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery runs once a minute after boot readiness; housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets; native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context without a lock.,
 # ]

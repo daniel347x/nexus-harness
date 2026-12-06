@@ -1113,7 +1113,7 @@ class ProgramCards:
 
     # @beacon[
     #   id=program-cards@ProgramCards.stop,
-    #   slice_labels=opc-basic,opc-pane,
+    #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
     #   comment=U04 (06TT8A §6.5): record one Conductor turn end's stop in the card record's local Stop section under the program's WSL flock and a strict fresh read; the engine watch's stop transition is its one caller, and no card record is a no-op. A first stop, or one after close ends the open episode, opens {since, stops 1, last_at, anchor int(at), identity}; a later stop counts (stops, last_at, identity) keeping since and anchor; a turn end decided twice (at <= last_at) writes nothing. Legacy keys must already carry the episode's anchor (read through rules.wait_anchor; mixed anchors are refused, nothing written); every typed wait in the identity is anchored to it as metadata, its id, decision and from never changed. Never touches Workflowy.,
     # ]
@@ -1168,7 +1168,7 @@ class ProgramCards:
 
     # @beacon[
     #   id=program-cards@ProgramCards.typed_wait,
-    #   slice_labels=opc-basic,opc-pane,
+    #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
     #   comment=U04 (06TT8A §6.5, §6.10): upsert one decision's typed wait (source typed) in the card record's local waits under the program's WSL flock and a strict fresh read; the Docket's future verbs are its callers. Its id is the decision id exactly as issued, never a legacy key. On creation it records its episode anchor as metadata: from from_key (read through rules.wait_anchor, whatever the record's stop shows, so a conversion never waits for a stop), else the open episode's, else next. An upsert never moves the anchor (only stop re-anchors), never reopens an ended wait and never changes from once set; an exact restatement writes nothing. Never touches Workflowy.,
     # ]

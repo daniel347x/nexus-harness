@@ -1440,9 +1440,9 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
 
 # @beacon[
 #   id=oc_steer@agy_queue,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Existing native --queue loop retains Manager opt-in while observing idle admission or a proved-ended resumable recipient; native live-turn waits and UNKNOWN deadlines remain unchanged and no input is sent in this loop.,
+#   comment=Native --queue admission retains Manager opt-in and proved-ended resumable checks while reading state itself then delegating to oc_agy.wait for a default 3 s observation window; nested immediate and deadline state reads add to the outer read. A steady blocked cycle can make roughly three state reads per 3 s, not one; unknown waits retain the same deadline and nothing is sent here.,
 # ]
 def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
               clock=None, manager: bool = False) -> tuple[str, str, dict] | None:
@@ -2273,7 +2273,7 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 
 # @beacon[
 #   id=oc_steer@run_inbox,
-#   slice_labels=opc-basic,opc-allocator-agent,
+#   slice_labels=opc-basic,opc-allocator-agent,opc-desk-delivery,
 #   kind=ast,
 #   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (idle-only through the Door, queuing busy holders for 30s arrival retry in the role queue), and OpenCode. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded on delivery or busy-retry admission.,
 # ]
