@@ -257,6 +257,7 @@ def test_every_start_stamps_the_line_its_socket_names_or_its_own(runtime, path):
     session's metadata or labels and on its first message's send stamp: --line when given, else the line its socket's
     title names at that moment (the read the start already makes)."""
     runtime["name"] = LINE_TITLE
+    runtime["note"] = "```yaml\ndispatch:\n  role: IMPLEMENTER\n  line: M2 the write side\n```\n"
     backend, written = start_path(runtime, path)
     assert written["line"] == "M2 the write side" and runtime["sent"][-1]["line"] == "M2 the write side"
     runtime["stamps"].clear()

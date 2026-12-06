@@ -55,18 +55,20 @@ class VersionedHost:
             self.touch(record)
 
     def call(self, method, *, wait=None, **params):
+        from claude_headless.errors import EXECUTION_NOT_FOUND, UNKNOWN_METHOD
         assert wait is False and 'wait' not in params   # History's reads never wait on a host restart
         self.calls.append((method, params))
         if method in client.QUESTIONS:
             if not self.questions:
-                raise client.HostError('ValueError: unknown method')
+                raise client.HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
             return getattr(self, 'answer_' + method)(**params)
         if method == 'list':
             return list_view(copy.deepcopy(self.records), params, now=MS / 1000)
         if method == 'state':
             found = next((r for r in self.records if r['execution_id'] == params['execution_id']), None)
             if found is None:
-                raise client.HostError('ValueError: unknown exact execution ID ' + params['execution_id'])
+                raise client.HostError('ValueError: unknown exact execution ID ' + params['execution_id'],
+                                       code=EXECUTION_NOT_FOUND)
             return copy.deepcopy(found)
         raise AssertionError('History asked the host ' + method)
 

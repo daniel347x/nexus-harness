@@ -736,8 +736,11 @@ class LaunchHost(QuestionHost):
 
     def call(self, method, wait=None, **params):
         if method == "launch":
+            from claude_headless.errors import SEAT_CAP, SOCKET_BUSY
             self.calls.append((method, params))
-            raise backend.SeatError(f"❌ Claude host launch: LaunchRefused: {self.refusal}", backend.EXIT_ERROR)
+            code = SEAT_CAP if self.refusal.startswith("seat_cap") else SOCKET_BUSY
+            raise backend.SeatError(f"❌ Claude host launch: LaunchRefused: {self.refusal}", backend.EXIT_ERROR,
+                                    code=code)
         return super().call(method, wait=wait, **params)
 
 

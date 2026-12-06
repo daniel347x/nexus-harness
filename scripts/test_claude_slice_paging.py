@@ -81,7 +81,8 @@ class SliceHost:
 
     def call(self, method, **params):
         if method in QUESTIONS:  # an older host refuses the question verbs ([ap:BQKQDF] 55-56): the helpers read today's way
-            raise HostError('ValueError: unknown method')
+            from claude_headless.errors import UNKNOWN_METHOD
+            raise HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
         assert method == 'list'
         self.calls.append(params)
         assert 'all' not in params  # These consumers retain the host's default window or exact selector.

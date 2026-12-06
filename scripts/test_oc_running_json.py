@@ -221,11 +221,13 @@ class Envelope(unittest.TestCase):
         self.assertTrue(any("usage database unavailable" in note for note in wire["notes"]))
 
     def test_program_owner_parent_and_minimal_unknown_rows(self):
-        sessions = [session("c", "[ap:PROG01]-001 · Work", agent="conductor"), session("k", parent="c")]
+        sessions = [session("c", "[ap:PROG01]-001 · Work", agent="conductor",
+                            md={"program": "[ap:PROG01]", "kind": "conductor", "conductor_n": 1}),
+                    session("k", parent="c")]
         wire = self.envelope({"c": {"type": "busy"}, "k": {}, "ghost": {}}, sessions)
         rows = {r["sid"]: r for r in wire["sessions"]}
         self.assertEqual(rows["c"]["owner_kind"], "program")
-        self.assertEqual(rows["c"]["owner_evidence"], "title")
+        self.assertEqual(rows["c"]["owner_evidence"], "metadata")
         self.assertEqual(rows["c"]["role"], "conductor")
         self.assertEqual(rows["k"]["parent"], "c")
         self.assertEqual(rows["k"]["role"], "worker")
@@ -287,7 +289,8 @@ class Wiring(unittest.TestCase):
         self.assertEqual(wire["sessions"], [])
 
     def test_text_rows_carry_the_pool_beside_the_model_and_recent_stays_without(self):
-        sessions = [session("c", "[ap:PROG01]-001", agent="conductor"),
+        sessions = [session("c", "[ap:PROG01]-001", agent="conductor",
+                            md={"program": "[ap:PROG01]", "kind": "conductor", "conductor_n": 1}),
                     session("w", parent="c", model={"providerID": "google", "id": "x"})]
         out = R.render_running({s["id"]: {"type": "running"} for s in sessions}, sessions,
                                pools={"c": "claude:personal", "w": "pool ?"})

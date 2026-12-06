@@ -16,7 +16,7 @@ import time
 from test_claude_reader_kit import (call, exchange, framed, health, read_reply, seed_events, start_host, stop_host,
                                     until)
 
-ONE_REQUEST = b'{"ok":false,"error":"ValueError","message":"one request per connection"}'
+ONE_REQUEST = b'{"ok":false,"error":"ValueError","message":"one request per connection","code":"operation_failed"}'
 
 
 def _accepted(sock):

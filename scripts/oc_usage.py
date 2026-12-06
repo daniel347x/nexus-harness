@@ -888,8 +888,14 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
             label = "weekly"
             row = {"label": label, "kind": kind, "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
         elif kind == "weekly_scoped":
-            scope = lim.get("scope") or {}
-            model_obj = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+            raw_scope = lim.get("scope")
+            if raw_scope is not None and not isinstance(raw_scope, dict):
+                return {"ok": False, "error": "usage endpoint returned malformed quota object", "account": summary, **banked}
+            scope = raw_scope or {}
+            raw_model = scope.get("model")
+            if raw_model is not None and not isinstance(raw_model, dict):
+                return {"ok": False, "error": "usage endpoint returned malformed quota object", "account": summary, **banked}
+            model_obj = raw_model or {}
             model = model_obj.get("display_name") or (scope.get("surface") or "scoped")
             model_id = model_obj.get("id") or model_obj.get("name")
             label = f"{model} weekly"

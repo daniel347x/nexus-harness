@@ -938,8 +938,9 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertIn("HELPER", h)
         self.assertTrue(h.endswith("Read [ap:6EKDRI], then read [ap:H1] and follow it exactly."))
         self.assertEqual(re.findall(r"\[ap:([A-Z0-9]{6})\]", h.replace("[ap:P]", "")), ["6EKDRI"] + [])  # no other clause
-        from engine.meta.rules import session_socket        # the viewers read it by Meta's one rule
-        self.assertEqual(session_socket({}, p), ("[ap:SOCK01]", True))
+        from engine.meta.rules import session_socket        # the viewers read typed metadata only, never prompt prose
+        self.assertEqual(session_socket({}, p), (None, False))
+        self.assertEqual(session_socket({"metadata": {"socket": "[ap:SOCK01]"}}, p), ("[ap:SOCK01]", False))
 
     def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
@@ -1093,12 +1094,9 @@ class SessionsView(unittest.TestCase):
 
     def test_title_grammar(self):
         import oc_sessions as S
-        self.assertEqual(S.CONDUCTOR_TITLE_RE.match("[ap:B6900D]-001 · Export/Import").groups(), ("B6900D", "001"))
-        self.assertIsNone(S.CONDUCTOR_TITLE_RE.match("[ap:B6900D]-001 ▸ seat · ask"))      # a seat is not a conductor
-        self.assertEqual(S.SEAT_TITLE_RE.match("[ap:B6900D]-002 ▸ seat · ask · x").groups(), ("B6900D", "002", "seat"))
-        self.assertEqual(S.SEAT_TITLE_RE.match("[ap:B6900D]-001 ▸ warm · pkg").group(3), "warm")
-        self.assertIsNone(S.SEAT_TITLE_RE.match("[ap:B6900D] ▸ seat · no conductor"))       # metadata carries these
-        self.assertEqual(S.SEAT_TITLE_RE.match("[ap:P9AXOT]-002 ▸ helper · joke").group(3), "helper")
+        # L5 removed title-based Conductor/seat classification; typed metadata and registry rows govern.
+        self.assertFalse(hasattr(S, "CONDUCTOR_TITLE_RE"))
+        self.assertFalse(hasattr(S, "SEAT_TITLE_RE"))
 
     def test_helper_result_is_the_result_section(self):
         import oc_sessions as S
@@ -1119,24 +1117,24 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(S._clean_title("COMPARATOR A vs B (@astra subagent)"), "COMPARATOR A vs B")
 
     def test_a_workers_socket_is_metas_one_rule_with_the_seat_prompts_own_sentence_first(self):
-        # M2: the snapshot's own socket_of is gone; an unstamped worker's socket is rules.session_socket's derived rung,
-        # whose first shape is the seat prompt's own sentence (socket_of's, moved in: a fan-out UUID socket too)
+        # M2 + L5: the snapshot's own socket_of is gone; rules.session_socket reads typed metadata only, never prompt prose.
         import oc_sessions as S
         from engine.meta.rules import session_socket
         self.assertFalse(hasattr(S, "socket_of"))
         for prompt in ("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.",
                        "Read [ap:PAGE01] first, by itself, and finish it before anything else. "
                        "Then: Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.",
-                       "Read [ap:6EKDRI], then read [ap:VHJ5V1] · entry U2 and follow it exactly"):
-            self.assertEqual(session_socket({}, prompt), ("[ap:VHJ5V1]", True))
-        self.assertEqual(session_socket({}, "You are a HELPER … It holds these snapshot init clauses in full: "
-                                            "[ap:INIT01]. Read [ap:PAGE01] first.\n\nNow read [ap:TASK01] and follow it "
-                                            "exactly."), ("[ap:TASK01]", True))
+                       "Read [ap:6EKDRI], then read [ap:VHJ5V1] · entry U2 and follow it exactly",
+                       "You are a HELPER … It holds these snapshot init clauses in full: "
+                       "[ap:INIT01]. Read [ap:PAGE01] first.\n\nNow read [ap:TASK01] and follow it exactly."):
+            self.assertEqual(session_socket({}, prompt), (None, False))
         uuid = "83987e2a-66ec-4faa-98af-a9efdb990939"
         self.assertEqual(session_socket({}, f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."),
-                         (uuid, True))                                     # never the worker clause [ap:6EKDRI]
+                         (None, False))
+        self.assertEqual(session_socket({"metadata": {"socket": uuid}}, "then read [ap:VHJ5V1]"),
+                         (uuid, False))
         self.assertEqual(session_socket({"metadata": {"socket": "[ap:STAMP1]"}}, "then read [ap:VHJ5V1]"),
-                         ("[ap:STAMP1]", False))                           # a stamp first, never the prompt
+                         ("[ap:STAMP1]", False))                           # typed metadata stamp only
 
     def test_workers_note_toc_and_seat_paths(self):
         import oc_sessions as S

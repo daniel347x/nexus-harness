@@ -92,8 +92,9 @@ def test_the_first_message_is_the_one_worker_line_after_who_it_is():
     assert lead.startswith("You are a LEAD SEAT (session cc-1) in program [ap:PROG01], started fresh: there is no seat "
                            "base")
     assert lead.endswith("\n\nRead [ap:6EKDRI], then read [ap:SOCK01] and follow it exactly.")
-    for text in (worker, lead):                       # the viewers find the socket from the first prompt, as before
-        assert session_socket({}, text)[0] == "[ap:SOCK01]"
+    for text in (worker, lead):                       # socket identity comes from typed metadata, never prompt prose
+        assert session_socket({}, text) == (None, False)
+        assert session_socket({"metadata": {"socket": "[ap:SOCK01]"}}, text) == ("[ap:SOCK01]", False)
     assert "LEAD SEAT" not in worker and "HELPER" not in worker       # PWC §4.6: an ordinary worker is neither
 
 

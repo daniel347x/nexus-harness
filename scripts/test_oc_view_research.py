@@ -1647,7 +1647,8 @@ def test_backend_without_resume_capability_skips_nudge_socket_and_moves_to_next_
     run = run_record(tmp_path, choices=("quick-neon-xhigh", "quick-grok47sub-xhigh"))
     seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")),
                       manifests=[None, usable_manifest(False, tmp_path)])
-    # Use a real agy- session handle on rung 0 (resume capability False) without touching backend names in research.
+    # Force antigravity resume capability False hermetically so this test does not depend on live backend capability flips.
+    monkeypatch.setitem(research.seat.BACKEND_CAPABILITIES, "antigravity", {"resume": False})
     orig_start = seats.start
 
     def start_with_agy(**kwargs):
@@ -1674,6 +1675,7 @@ def test_trim_research_skips_trim_socket_when_backend_lacks_resume_capability(tm
     manifest.write_text("ap [ap:PKT001]\n", encoding="utf-8")
     seated = dict(sessionId="agy-11111111-2222-3333-4444-555555555555",
                   gathererSocket="[ap:GATHER]", manifestPath=str(manifest))
+    monkeypatch.setitem(research.seat.BACKEND_CAPABILITIES, "antigravity", {"resume": False})
     resumed = []
     monkeypatch.setattr(research.seat, "cmd_resume", lambda args: resumed.append(args) or 0)
     wf = FakeWF()

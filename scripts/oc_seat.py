@@ -718,7 +718,7 @@ class SocketRunNumber:
 #   id=oc-seat@socket_title,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The shared start-time title tail: socket then own role (declared, else the role manual the socket cites)/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. A program-less quick worker (role_read) takes its name and its declared role for the launch row from one silent read (quiet_socket_read), else today's name-only read. The same read gives facts the line the socket's title names (vocab.socket_line), the start's default --line. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
+#   comment=The shared start-time title tail: socket then own role (declared, else the role manual the socket cites)/remediation and old detail for program workers, old name policy elsewhere; fresh workers optionally append their per-socket · #N from prefetched history, helpers unchanged. A program-less quick worker (role_read) or helper carrying facts takes its name, note and typed dispatch.line (vocab.socket_line) from one silent read (quiet_socket_read), falling back to name-only socket_name. Cosmetic reads never wait for numbering, refuse a launch or rename an existing session.,
 # ]
 def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False,
                  quick: bool = False, run_number: SocketRunNumber | None = None, facts: dict | None = None,
@@ -726,7 +726,7 @@ def socket_title(socket: str, title: str | None, *, agent: str | None, program_w
     """Preserve the old socket/role/detail bytes, then optionally stamp this fresh run's stored sequence number.
     `facts` (a dict, optional) receives the declared role, remediation marker and containers for the launch row: a
     program worker's from its title read; with `role_read`, a program-less quick worker's from one read of its own;
-    and `line`, the line the socket's title names, from whichever read was made (none with --title and no role read)."""
+    and `line`, the typed `dispatch.line` in the socket's note, from whichever read was made (none with --title and no role read)."""
     if program_worker:
         tail = program_socket_title(socket, title, agent=agent, quick=quick, facts=facts)
     elif role_read and facts is not None and (read := quiet_socket_read(socket)) is not None:
@@ -742,9 +742,14 @@ def socket_title(socket: str, title: str | None, *, agent: str | None, program_w
         tail = title or socket
     else:
         try:
-            name = socket_name(socket)
-            if facts is not None:
-                facts["line"] = vocab.socket_line(name)
+            if facts is not None and not role_read:
+                import contextlib
+                import io
+                with contextlib.redirect_stdout(io.StringIO()):
+                    name, note, _ancestors = program_title_source(socket)
+                facts["line"] = vocab.socket_line(name, note=note)
+            else:
+                name = socket_name(socket)
             hint = socket_title_hint(name, agent)
             if not hint:
                 raise ValueError("empty socket task phrase")
@@ -1120,16 +1125,16 @@ def follow_up_leg(sid: str) -> int | None:
 def follow_up_stamp(sid: str, socket: str, row: str | None = None, *,
                     sender: tuple[str, str] | None = None, line: str | None = None) -> dict:
     """`oc_seat resume`'s send stamp: kind follow-up, its leg (one ⚠️ line when it cannot be read; sent anyway), this
-    run's socket, the line it serves (--line, else the line the socket's title names now: one silent name read, and an
-    unreadable title stamps none, so Meta reads the title itself) and an optional --row. An in-process sender pair
-    leaves those fields unchanged."""
+    run's socket, the line it serves (--line, else the typed `dispatch.line` in the socket's note via one silent read,
+    none when unreadable) and an optional --row. An in-process sender pair leaves those fields unchanged."""
     leg = follow_up_leg(sid)
     if leg is None:
         print(f"⚠️  send stamp: the leg of {sid}'s follow-up could not be read from its history; sending without it",
               flush=True)
     if not vocab.clean_line(line):
         try:
-            line = vocab.socket_line(socket_name(socket))
+            read = quiet_socket_read(socket)
+            line = vocab.socket_line(read[0], note=read[1]) if read is not None else None
         except Exception:  # noqa: BLE001 — the line is telemetry; it never holds up or refuses a follow-up
             line = None
     return send_stamp_for("follow-up", leg=leg, socket=socket, row=row, line=line,
@@ -6817,11 +6822,22 @@ def cmd_state(a) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh seat info: calls seat_turn.read_state once across all three backends, prints format_state_line as Line 1, and passes turn to secondary diagnostic formatters (inline OpenCode status/shell probe deleted; zero double-read).,
+#   comment=CLI entry point for oc.sh seat info: prints OpenCode proxy relay observation before seat_turn.read_state so native blocks never hide relay facts (§7.1; rereads only if canonical_id differs), calls seat_turn.read_state once across all three backends, prints format_state_line, and passes turn to secondary diagnostic formatters (zero double-read).,
 # ]
 def cmd_info(a) -> int:
-    """Print the canonical lifecycle verdict on Line 1 via seat_turn.read_state, then secondary backend diagnostics."""
+    """Print the canonical lifecycle verdict via seat_turn.read_state, then secondary backend diagnostics.
+
+    For OpenCode handles, print independent proxy observation lines before native reads so a blocked server never hides
+    proxy relay state (§7.1); reread only if canonical_id differs from a.sid.
+    """
     import seat_turn
+    is_opencode = not oc_backend.is_agy_handle(a.sid) and not oc_backend.is_claude_handle(a.sid)
+    full = bool(getattr(a, "relay", False))
+    if is_opencode:
+        from oc_relay_marker import info_lines
+        rs = proxy_retry_state(a.sid)
+        for line in info_lines(rs, a.sid, full=full):
+            print("   " + line, flush=True)
     try:
         canonical_id, backend, turn = seat_turn.read_state(a.sid)
     except seat_turn.HandleError as e:
@@ -6836,11 +6852,11 @@ def cmd_info(a) -> int:
         with claude_hints():
             oc_claude.info(canonical_id, tail=a.tail, turn=turn)
         return 0
-    from oc_relay_marker import info_lines
-    full = bool(getattr(a, "relay", False))
-    rs = proxy_retry_state(canonical_id)
-    for line in info_lines(rs, canonical_id, full=full):
-        print("   " + line, flush=True)
+    if not is_opencode or canonical_id != a.sid:
+        from oc_relay_marker import info_lines
+        rs = proxy_retry_state(canonical_id)
+        for line in info_lines(rs, canonical_id, full=full):
+            print("   " + line, flush=True)
     s = (turn.evidence or {}).get("session")
     if not isinstance(s, dict):
         return 0

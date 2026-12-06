@@ -254,9 +254,12 @@ def test_f10_live_wins_over_both_archived_copies_once(copies, monkeypatch, capsy
 
 
 def test_f11_live_prefix_wins_over_history_prefix(copies, monkeypatch):
-    args = peek_args('ses_test1234')
-    live = {'id': 'ses_test1234_live', 'title': 'live'}
-    assert asyncio.run(peek.select_sessions(args, [live], {})) == [live]
+    # OpenCode session IDs match strictly by exact ID (L9b-A): live exact ID wins over History; short prefix refuses.
+    live = {'id': SID, 'title': 'live'}
+    assert asyncio.run(peek.select_sessions(peek_args(SID), [live], {})) == [live]
+    with pytest.raises(SystemExit) as error:
+        asyncio.run(peek.select_sessions(peek_args('ses_test1234'), [{'id': 'ses_test1234_live', 'title': 'live'}], {}))
+    assert 'no session on the server matches' in str(error.value) and SID in str(error.value)
 
 
 def test_f12_history_only_prefix_ambiguity_lists_candidates(copies):
@@ -266,7 +269,7 @@ def test_f12_history_only_prefix_ambiguity_lists_candidates(copies):
     h.archive(copies.con, h.Selection(all=True), sources=copies.sources, telemetry=copies.telemetry)
     with pytest.raises(SystemExit) as error:
         asyncio.run(peek.select_sessions(peek_args('ses_test1234'), [], {}))
-    assert 'ambiguous' in str(error.value) and SID in str(error.value) and info['id'] in str(error.value)
+    assert SID in str(error.value) and info['id'] in str(error.value)
 
 
 def test_f13_server_unavailable_still_reads_history(copies, monkeypatch, capsys):

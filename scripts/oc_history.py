@@ -305,13 +305,13 @@ def notice_label(text):
 #   id=opc-history@reduce_claude,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive Claude reducer: file-order prompts and answers with split response ids and tool input previews/status/child links, never thinking or outputs. V3 delivered attachments call the shared queued_message recognition and retain unchanged native input ids, origin precedence and body bytes; parse counts, native forks and TurnLedger facts stay unchanged.,
+#   comment=The one archive Claude reducer: file-order prompts and answers with split response ids and tool input previews/status/child links, never thinking or outputs. V3 delivered attachments call the shared queued_message recognition and retain unchanged native input ids, origin precedence and body bytes; accepts optional typed fork_at (epoch seconds) forwarded to TurnLedger so native forks exclude copied base history without prompt parsing.,
 # ]
-def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
+def reduce_claude(path, *, subagent=False, children=None, native_uuid=None, fork_at=None):
     """Reduce one JSONL transcript; TurnLedger is used only for its existing display facts."""
     reduced, children = Reduced(), children or {}
     stat = Path(path).stat()
-    ledger = TurnLedger(native_uuid if not subagent else None)
+    ledger = TurnLedger(native_uuid if not subagent else None, fork_at=fork_at)
     agent = Path(path).stem.removeprefix('agent-') if subagent else None
     pending, pending_id, last_uuid = [], None, None
     results, calls = {}, {}
@@ -1351,9 +1351,13 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
                 if cheap_match(old.get(key), path=t.path):
                     report['unchanged'] += 1
                     continue
-                reduced = reduce_claude(t.path, subagent=bool(t.parent_key), children=child_links.get(key),
-                                        native_uuid=t.native_uuid)
                 record = records.get(eid)
+                fork_at = None
+                if record and not t.parent_key:
+                    from engine.meta.rules import fork_boundary_epoch
+                    fork_at = fork_boundary_epoch(record)
+                reduced = reduce_claude(t.path, subagent=bool(t.parent_key), children=child_links.get(key),
+                                        native_uuid=t.native_uuid, fork_at=fork_at)
                 reduced.compact = compact_facts('claude', key, path=t.path, record=record, sources=sources)
                 fields = host_row_fields(record) if record else {}
                 if t.parent_key:

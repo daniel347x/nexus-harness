@@ -73,11 +73,13 @@ def adapters(host, controls=None):
         if method == 'health':
             return {'host_pid': 4242}
         if old and method in client.QUESTIONS:
-            raise HostError('ValueError: unknown method')
+            from claude_headless.errors import UNKNOWN_METHOD
+            raise HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
         try:
             return base.ask(host, method, params, old=old)
         except Exception as error:
-            raise HostError(f'{type(error).__name__}: {error}') from error
+            from claude_headless.errors import error_code
+            raise HostError(f'{type(error).__name__}: {error}', code=error_code(error)) from error
 
     def new(method, **params):
         seen.append((method, params))
@@ -356,7 +358,8 @@ def test_fault_rows_reads_none_on_an_older_host_and_unknown_on_a_host_refusal(tm
         assert sorted(r['execution_id'] for r in oc_claude_view.fault_rows(new)) == failures
 
         def refusing(method, **params):
-            raise HostError('QuestionRefused: not a inventory page token of this question')
+            from claude_headless.errors import QUESTION_REFUSED
+            raise HostError('QuestionRefused: not a inventory page token of this question', code=QUESTION_REFUSED)
         with pytest.raises(HostError, match='refused by the host'):
             oc_claude_view.fault_rows(refusing)
         seen = oc_claude_view.inventory(Connected(refusing), faults=True)

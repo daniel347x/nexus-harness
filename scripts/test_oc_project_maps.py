@@ -285,8 +285,12 @@ def test_quick_program_infers_before_writes_records_maps_and_passes_fresh_route(
     monkeypatch.setattr(oc_seat, "refuse_claude_fork", lambda *args: None)
     monkeypatch.setattr(oc_quick, "resolve_sid", lambda sid: sid)
     monkeypatch.setattr(oc_quick, "oc_messages", lambda sid: [{"id": "msg_boundary"}])
-    monkeypatch.setattr(oc_quick.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0,
-                         stdout="sid: cc-12345678-1234-1234-1234-123456789abc", stderr=""))
+    import oc_receipt
+    launch_stdout = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session="cc-12345678-1234-1234-1234-123456789abc",
+        allocation="created", ignited=True, bound=True)) + "\n"
+    monkeypatch.setattr(oc_quick.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+        returncode=0, stdout=launch_stdout, stderr=""))
     flags = ["--fork-from", "ses_mgr", "--before", "msg_boundary"] if route == "fork" else []
     if omit:
         flags += ["--no-map"]

@@ -139,10 +139,11 @@ def test_a_launch_or_follow_up_names_its_line_within_the_hosts_eight_keys(monkey
     assert len(oc_stamp.SEND_KEYS) == 8 and validate_stamp(stamp) == stamp
     assert oc_stamp.read_send_stamp({"stamp": stamp})["line"] == "M2 the write side"
     asked = []
-    monkeypatch.setattr(oc_seat, "socket_name", lambda s: asked.append(s) or
-                        "⚖️ DISPATCHED · RESULT · One engine · M3 the shape · Leg 2 · contract [ap:VXED27]")
+    monkeypatch.setattr(oc_seat, "quiet_socket_read", lambda s: asked.append(s) or (
+        "⚖️ DISPATCHED · RESULT · One engine · M3 the shape · Leg 2 · contract [ap:VXED27]",
+        "```yaml\ndispatch:\n  line: M3 the shape\n```\n", ""))
     assert oc_seat.follow_up_stamp("ses_w", "[ap:LEG003]")["line"] == "M3 the shape" and asked == ["[ap:LEG003]"]
-    monkeypatch.setattr(oc_seat, "socket_name", lambda s: (_ for _ in ()).throw(ValueError("no unique name")))
+    monkeypatch.setattr(oc_seat, "quiet_socket_read", lambda s: None)
     assert "line" not in oc_seat.follow_up_stamp("ses_w", "[ap:LEG004]")
     assert capsys.readouterr().out == ""                           # a normal follow-up prints nothing new
 

@@ -693,7 +693,7 @@ def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_sti
     turn("u2", CLAUDE["Conductor's steer"], T0 + 600)        # another program's Conductor reports to it (peer)
     assert len(rings) == 1 and verdicts()[-1] == ("seat.rested", "peer", "log only")
     watch = W.find(s.store, PROG)
-    assert (watch["facts"]["landed"], watch["facts"]["finish"]["marker"]) == ("none", "9:## Result")   # read titles only,
+    assert (watch["facts"]["landed"], watch["facts"]["finish"]["marker"]) == ("Result", "9:## Result")  # reads note, not title "· done"
     assert len(ia.load()["items"]) == 1                       # yet the finish it said is held: nothing reached the inbox
 
     # a real new finish: Leg 2's socket is filed under the root, its worker lands there, the Conductor names it

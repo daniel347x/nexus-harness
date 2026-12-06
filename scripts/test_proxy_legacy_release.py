@@ -316,6 +316,9 @@ class RealProxyRig(BaseRig):
         super().__init__(root, shell_source)
         for name in ("stream_observation.py", "raw_argument_recorder.py"):
             (self.code / name).write_bytes(source_bytes(f"proxy/{name}"))
+        (self.root / "scripts" / "allocator_providers.py").write_bytes(source_bytes("scripts/allocator_providers.py"))
+        (self.root / "config").mkdir(exist_ok=True)
+        (self.root / "config" / "allocator-providers.json").write_bytes(source_bytes("config/allocator-providers.json"))
         (self.code / "implementation.py").write_bytes(source_bytes("proxy/oc_payload_proxy.py"))
         (self.code / "oc_payload_proxy.py").write_text(REAL_WRAPPER, encoding="utf-8")
 

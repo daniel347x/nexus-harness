@@ -83,6 +83,8 @@ class Rig:
         stage_host_launcher(root / "scripts")
         for name in ("published_source.py", "allocator_providers.py"):
             shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
+        (root / "config").mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "config" / "allocator-providers.json", root / "config" / "allocator-providers.json")
         self.commit = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:40]
         self.tree = hashlib.sha256(b"tree:" + str(root).encode("utf-8")).hexdigest()[:40]
         # The proxy shell's owned() recognizes this snapshot's own proxy through the manifest checkout it reads.

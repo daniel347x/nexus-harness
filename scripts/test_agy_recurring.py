@@ -692,7 +692,8 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         # First: missing_hooks fires mid-turn BEFORE step 6's consuming invocation lands -> records unresolved failure
         runtime.missing_hooks(session, 10)
         mid_turn_state = runtime.state(record['execution_id'])
-        assert mid_turn_state['phase'] == 'attention'
+        assert mid_turn_state['phase'] == 'running'
+        assert mid_turn_state['delivery_attention'] is True
         assert mid_turn_state['own_turn'] == 'running'
 
         # Wait must NOT exit 4 prematurely while own_turn is running (max_s > 0)!

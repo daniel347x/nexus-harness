@@ -344,7 +344,8 @@ def test_unknown_live_fork_status_has_the_shared_unknown_exit_not_a_traceback(mo
 
 
 def test_running_and_recent_group_a_native_fork_under_its_actual_subsession_manager():
-    manager = {"id": ME, "agent": "manager", "title": "Manager-Session-227-a smoke"}
+    manager = {"id": ME, "agent": "manager", "title": "Manager-Session-227-a smoke",
+               "metadata": {"manager_session": "227-a"}}
     fork = {"id": NEW, "metadata": {"kind": "fork", "quick": True, "forked_from": ME,
                                    "manager_session": "227-a"}}
     from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)

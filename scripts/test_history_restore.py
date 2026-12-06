@@ -777,7 +777,8 @@ def test_restore_two_terminals_link_race_and_sqlite_reconcile(trimmed, monkeypat
                 return {'state_root': str(root), 'implemented': ['reinstate']}
             if method == 'state':
                 if not records:
-                    raise ValueError('unknown exact execution ID')
+                    from claude_headless.errors import EXECUTION_NOT_FOUND, coded
+                    raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
                 return copy.deepcopy(records[UUID])
             assert method == 'reinstate'
             new = {**params['record'], 'run_dir': str(root / UUID / 'g000001'),
