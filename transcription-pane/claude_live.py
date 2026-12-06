@@ -1780,9 +1780,9 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._observe_activity,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Current-generation durable arrival-order activity marks its list row dirty; thinking counts are native telemetry and silence never drives execution.,
+    #   comment=Observe arrival-order activity for both fallback replay and stored-rows activity tail, marking the list row dirty: consumes system/thinking_tokens estimated_tokens, stream_event lifecycle, status/retry/result frames and permission transitions; silence reports never update lastEventAt or drive execution.,
     # ]
     def _observe_activity(self, idx, event, fields=None, text=None):
         """Arrival-order observations only; neither silence nor this viewer drives work."""
@@ -2529,6 +2529,12 @@ class ClaudeFacade:
                 raise RowsUnavailable(idx.execution, 'stored diagnostics made no progress')
             offset = next_offset
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._rows_activity_tail,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=On the complete stored-rows path, parse newest main row origin and replay events from origin_seq - 1 through a throwaway MemoryRows into _observe_activity within the drain budget; no tail cursor is retained and incomplete or failed replay clears current-generation observations.,
+    # ]
     def _rows_activity_tail(self, idx, state):
         """Observe only the newest main row's generation, with the existing drain budget.
 
@@ -3473,7 +3479,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Render one addressed conversation page from complete stored rows or retained forward replay. Both paths hydrate prose and thinking from validated raw witnesses, including unfinished stream deltas. Shared in-flight reads, scoped cursors and permanent star references retain their existing behavior.,
+    #   comment=Render one addressed conversation page from complete stored rows or retained forward replay. Both paths hydrate prose and thinking from validated raw witnesses, including unfinished stream deltas, and stored-rows reads still run _rows_activity_tail from newest origin - 1 for live activity. Shared in-flight reads, scoped cursors and permanent star references retain their existing behavior.,
     # ]
     @shared_history_read
     @reader_operation
@@ -4798,6 +4804,12 @@ class ClaudeFacade:
         return idx, matches[0][0], matches[0][1]
 
     @reader_operation
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.witness,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Build call witness identity by directly reading and validating the raw creating frame at row['origin'] (with row['origin_hash']) via _validated_raw, even after every block of a streamed row is finalized.,
+    # ]
     def witness(self, callRef, fileEpoch):
         if not self._has_live(callRef):
             return None
