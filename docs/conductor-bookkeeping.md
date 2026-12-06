@@ -299,6 +299,9 @@ rewrite an old frozen log. Preserve older history pointers, current schema keys,
 unresolved rows and unknown fields not explicitly retired. Each targeted state
 search/replace must acknowledge one matched, applied edit and the intended
 readback; version, updated and the full-state title follow acknowledged updates.
+A step's state phase sends its field edits as one batched `note_edits` write,
+where each edit still acknowledges its own matched, applied result and the
+readback proves every field together.
 
 Full programs use the sole canonical ConductorState pointer; quick programs use
 their existing `quick_state` window. The quick adapter preserves primary/support
