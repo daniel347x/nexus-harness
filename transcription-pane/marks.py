@@ -97,7 +97,7 @@ class RoundReadsKind:
                 raise MarkError(400, 'schema', 'round reads take of=<item key> or session=<session key>, and an optional rev= or uncached=1')
             if 'session' in args:
                 if not item_keys.SESSION.fullmatch(args['session']):
-                    raise MarkError(400, 'schema', 'session= takes a canonical session key (claude:cc-… or opencode:ses_…)')
+                    raise MarkError(400, 'schema', 'session= takes a canonical session key (claude:cc-…, antigravity:agy-…, or opencode:ses_…)')
                 return args['session']
             try:
                 return item_keys.parse(args['of'])[0]

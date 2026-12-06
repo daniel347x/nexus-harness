@@ -168,7 +168,7 @@ from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
-from claude_live import ClaudeFacade, HistoryRequestGone, host_row_fields  # noqa: E402
+from claude_live import ClaudeFacade, HistoryRequestGone, host_row_fields, normalize_agy_record  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
 import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
@@ -1067,7 +1067,7 @@ class LaunchRows:
     MISS_SECONDS = 300   # an unknown session is looked up again after five minutes
     BUSY_MS = 400        # each source's SQLite busy bound
     KEEP = 20000         # remembered sessions, oldest dropped first
-    IDS = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64}")
+    IDS = re.compile(r"(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64}")
 
     def __init__(self, host_db=None, opencode_db=None, usage_db=None, clock=time.monotonic):
         self.paths = {"host": host_db, "opencode": opencode_db, "usage": usage_db}
@@ -1123,6 +1123,9 @@ class LaunchRows:
         found, complete = {}, True
         reads = (("host", "SELECT sid, json_extract(record, '$.labels') FROM sessions WHERE sid IN ({marks})",
                   [i[3:] for i in ids if i.startswith("cc-")], "cc-"),
+                 ("host", "SELECT host_uuid, json_extract(value, '$.labels') FROM agy_records "
+                          "WHERE kind = 'execution' AND record_key = '' AND host_uuid IN ({marks})",
+                  [i[4:] for i in ids if i.startswith("agy-")], "agy-"),
                  ("opencode", "SELECT id, metadata FROM session_v2 WHERE id IN ({marks})",
                   [i for i in ids if i.startswith("ses_")], ""))
         for name, sql, keys, prefix in reads:
@@ -2840,6 +2843,9 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             outcome = f'HTTP {e.code} {e.status}'
             extra = {}
+            err_obj = getattr(e, 'error', None)
+            if isinstance(err_obj, dict) and isinstance(err_obj.get('code'), str) and err_obj['code']:
+                extra['errorCode'] = err_obj['code']
             if list_request and timed_reader is not None:
                 store = timed_reader.claude_list
                 extra['host'] = store.host_status(store.snapshot) if store.snapshot is not None else dict(store.host)
@@ -2901,8 +2907,10 @@ class Handler(BaseHTTPRequestHandler):
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                 raise ReaderError(403, 'origin', 'same-origin JSON Manager request only')
             args = self._bounded_json(TOOL_PART_LIMIT)
-            if not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int or args.get('backend') != 'claude':
-                raise ReaderError(400, 'schema', 'Manager schemaVersion 1/backend claude required')
+            if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
+                    or args.get('backend') not in ('claude', 'antigravity')):
+                raise ReaderError(400, 'schema', 'Manager schemaVersion 1 and backend claude|antigravity required')
+            req_backend = args['backend']
             allowed = common | {'schemaVersion', 'backend'}
             if action == 'send':
                 allowed |= {'messageUuid', 'original', 'submitted'}
@@ -2933,6 +2941,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(400, 'schema', 'control values must be bounded nonempty strings')
             if set(args) != allowed:
                 raise ReaderError(400, 'schema', 'unknown/missing Manager request fields')
+            if isinstance(args.get('executionId'), str):
+                expected_prefix = 'agy-' if req_backend == 'antigravity' else 'cc-'
+                if not args['executionId'].startswith(expected_prefix):
+                    raise ReaderError(400, 'schema', 'Manager backend does not match executionId')
             args = {k: v for k, v in args.items() if k not in ('schemaVersion', 'backend')}
         else:
             allowed = common | ({'messageUuid'} if action == 'receipt' else
@@ -3005,7 +3017,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, envelope(name=f'Manager-Session-{next_num}',
                 managerSession=str(next_num),
                 model=claude_launch.DEFAULT_MODEL, effort=claude_launch.DEFAULT_EFFORT,
-                models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max']))
+                models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max'],
+                antigravity={'model': claude_launch.AGY_DEFAULT_MODEL,
+                             'effort': claude_launch.AGY_DEFAULT_EFFORT,
+                             'models': list(claude_launch.AGY_MODELS),
+                             'efforts': list(claude_launch.AGY_EFFORTS)}))
         if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
             raise ReaderError(403, 'origin', 'same-origin JSON New Manager request only')
         args = self._bounded_json(64 * 1024)
@@ -3013,7 +3029,8 @@ class Handler(BaseHTTPRequestHandler):
             # A sidebar rename writes the same display-only store New Manager writes; an empty
             # name forgets the chosen one. Names never touch identity, Send or any process.
             if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
-                    or args.get('backend') != 'claude' or set(args) != {'schemaVersion', 'backend', 'uuid', 'name'}
+                    or args.get('backend') not in ('claude', 'antigravity')
+                    or set(args) != {'schemaVersion', 'backend', 'uuid', 'name'}
                     or not isinstance(args['uuid'], str) or not isinstance(args['name'], str) or len(args['name']) > 256):
                 raise ReaderError(400, 'schema', 'rename needs exactly schemaVersion, backend, uuid, name')
             try:
@@ -3025,18 +3042,18 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, AttributeError) as error:
                 raise ReaderError(400, 'schema', 'a canonical session UUID and a printable name of at most '
                                   f'{claude_launch.NAME_LIMIT} characters are required') from error
-            return self._json(200, envelope(uuid=args['uuid'], name=name))
+            return self._json(200, envelope(backend=args['backend'], uuid=args['uuid'], name=name))
         required = {'schemaVersion', 'backend', 'nativeUuid', 'name', 'model', 'effort'}
         allowed = required | {'managerSession'}
         if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
-                or args.get('backend') != 'claude'
+                or args.get('backend') not in ('claude', 'antigravity')
                 or not required <= set(args) or not set(args) <= allowed
                 or any(not isinstance(args[k], str) or not args[k] or len(args[k]) > 256 for k in ('nativeUuid', 'name', 'model', 'effort'))
                 or ('managerSession' in args and args['managerSession'] is not None
                     and (not isinstance(args['managerSession'], str) or len(args['managerSession']) > 32))):
             raise ReaderError(400, 'schema', 'New Manager needs schemaVersion, backend, nativeUuid, name, model, effort (and optional managerSession)')
         result = claude_launch.launch_manager(native_uuid=args['nativeUuid'], name=args['name'], model=args['model'],
-            effort=args['effort'], manager_session=args.get('managerSession'), names=names,
+            effort=args['effort'], manager_session=args.get('managerSession'), backend=args['backend'], names=names,
             client=getattr(self.server, 'claude_launch_client', None) or claude_launch.PaneLaunchClient(),
             start_host=getattr(self.server, 'claude_host_starter', claude_launch.start_host_process),
             run_launch=getattr(self.server, 'claude_run_launch', None))
@@ -3272,7 +3289,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(address, list):
                             raise ValueError()
                         item_keys.read_ref(item_keys.make_ref(backend, address, 0))
-                        if len(address) != (2 if backend == 'claude' else 1):
+                        if len(address) != (2 if backend in ('claude', 'antigravity') else 1):
                             raise ValueError()
                 except (ValueError, TypeError):
                     raise ReaderError(400, 'schema', 'item stars take one key=, one rev= or no query; resolve also takes a destination reader') from None
@@ -3727,7 +3744,7 @@ class Handler(BaseHTTPRequestHandler):
     def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
         """Addressed events for a star, a note context or a Show locate: a command, not an observation."""
         params = {'cursor': cursor, 'fileEpoch': file_epoch} if cursor else {'fromSeq': start}
-        if backend == 'claude':
+        if backend in ('claude', 'antigravity'):
             claude = getattr(self.server, 'claude_reader', _claude_reader)
             return self._command_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], **params)
         if backend == 'opencode':
@@ -3756,7 +3773,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ReaderError:
                     return None
             try:
-                if backend == 'claude':
+                if backend in ('claude', 'antigravity'):
                     # A command like the item page read (CV-150): a departed page does not skip a delivered star's snapshot.
                     return self._command_read(claude, claude.snapshot, call['callRef'], page['fileEpoch'])
                 return opencode.snapshot(id=address[0], callRef=call['callRef'], fileEpoch=page['fileEpoch'])
@@ -3855,6 +3872,11 @@ class Handler(BaseHTTPRequestHandler):
         """(backend, address) of a session's live conversation (its canonical session key), or None."""
         if session.startswith('opencode:'):
             return 'opencode', [session.split(':', 1)[1]]
+        if session.startswith('antigravity:agy-'):
+            uid = session[len('antigravity:agy-'):]
+            reader = getattr(self.server, 'claude_reader', _claude_reader)
+            address = reader.live_address(uid, None, backend='antigravity') if isinstance(reader, ClaudeFacade) else None
+            return ('antigravity', address) if address else None
         uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
         address = getattr(self.server, 'claude_reader', _claude_reader).live_address(uuid, agent or None)
         return ('claude', address) if address else None
@@ -3904,6 +3926,10 @@ class Handler(BaseHTTPRequestHandler):
                 answer['live'] = {'backend': 'opencode', 'id': sid}
             except ReaderError:
                 pass
+        elif session.startswith('antigravity:agy-'):
+            uid = session[len('antigravity:agy-'):]
+            answer['live'] = {'backend': 'antigravity', 'executionId': 'agy-' + uid, 'uuid': uid,
+                              'agentId': None, 'verified': False}
         elif not trimmed:
             uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
             answer['live'] = {'backend': 'claude', 'executionId': 'cc-' + uuid, 'uuid': uuid, 'agentId': agent or None,
@@ -4561,6 +4587,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if session.startswith('opencode:'):
             return {'kind': 'opencode', 'id': session.split(':', 1)[1]}
+        if session.startswith('antigravity:agy-'):
+            uid = session[len('antigravity:agy-'):]
+            return {'kind': 'antigravity', 'uuid': uid, 'execution': 'agy-' + uid, 'agent': None}
         uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
         return {'kind': 'claude', 'uuid': uuid, 'execution': 'cc-' + uuid, 'agent': agent or None}
 
@@ -4573,7 +4602,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._conversation_binding,
     #   slice_labels=opc-conversation,opc-pane,
     #   kind=ast,
-    #   comment=GET /api/conversation/binding: one exact read-only identity to binding, behind the /m origin guard. Host and native take a Claude key; OpenCode takes an opencode:ses_ key; History takes either archived key kind and reads HistoryArchive.sessions(keys=). No sidebar list, no process wake, no Send validation. A projection never cross-addresses the other backend. Unknown role is not Manager; program only as a known program:CORE.,
+    #   comment=GET /api/conversation/binding: one exact read-only identity to binding, behind the /m origin guard. Host takes a Claude or Antigravity key; native takes a Claude key; OpenCode takes an opencode:ses_ key; History takes an archived key and reads HistoryArchive.sessions(keys=). No sidebar list, no process wake, no Send validation. A projection never cross-addresses the other backend. Unknown role is not Manager; program only as a known program:CORE.,
     # ]
     def _conversation_binding(self, query):
         try:
@@ -4595,8 +4624,10 @@ class Handler(BaseHTTPRequestHandler):
             if projection not in ('host', 'native', 'opencode', 'history'):
                 raise ReaderError(400, 'schema', 'projection must be host, native, opencode or history')
             identity = self._binding_identity(session)
-            if identity is None or (projection == 'opencode' and identity['kind'] != 'opencode') or \
-                    (projection in ('host', 'native') and identity['kind'] != 'claude'):
+            if (identity is None
+                    or (projection == 'opencode' and identity['kind'] != 'opencode')
+                    or (projection == 'native' and identity['kind'] != 'claude')
+                    or (projection == 'host' and identity['kind'] not in ('claude', 'antigravity'))):
                 raise ReaderError(400, 'schema', 'projection does not match that session key')
             if projection == 'history':
                 return self._binding_history(session, scope, leaf, file_epoch)
@@ -4656,8 +4687,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _binding_host(self, session, identity, scope, leaf):
         claude = getattr(self.server, 'claude_reader', _claude_reader)
+        is_agy = identity['kind'] == 'antigravity'
         try:
-            records = claude._inventory_call('list', execution_ids=[identity['execution']], summary=True)
+            if is_agy:
+                answer = claude._inventory_call('antigravity', operation='select',
+                                                by='execution_id', value=identity['execution'])
+                records = [normalize_agy_record(r) for r in (answer.get('rows') or ())] if isinstance(answer, dict) else []
+            else:
+                records = claude._inventory_call('list', execution_ids=[identity['execution']], summary=True)
         except ReaderError as error:
             return self._binding_reply(error.code if error.code in (502, 503) else 503, 'unavailable', error=str(error), status=error.status)
         record = next((r for r in records if isinstance(r, dict) and r.get('execution_id') == identity['execution']), None)
@@ -4673,7 +4710,8 @@ class Handler(BaseHTTPRequestHandler):
         binding = {'projection': 'host', 'sessionKey': session,
                    'sessionRef': claude._ref('session', (identity['execution'], generation)),
                    'scopeRef': claude._ref('scope', (identity['execution'], generation, semantic)),
-                   'executionId': identity['execution'], 'generation': generation, 'fileEpoch': None, 'leaf': leaf}
+                   'executionId': identity['execution'], 'generation': generation, 'fileEpoch': None, 'leaf': leaf,
+                   **({'backend': 'antigravity'} if is_agy else {})}
         return self._binding_reply(200, 'ok', descriptor, binding)
 
     # @beacon[

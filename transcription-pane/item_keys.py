@@ -3,9 +3,9 @@
     item:<session key>@<message>            one user or assistant message
     item:<session key>@<message>/<call>     one tool call inside it
 
-<session key> is the canonical key SessionPins and the archive use: `claude:cc-<uuid>[/agent-<id>]` or
-`opencode:ses_…`. <message> is a Claude assistant message's provider message id (one API message, however many
-transcript records or host blocks it spans), a Claude user message's record uuid, or an OpenCode `msg_…`; <call> is
+<session key> is the canonical key SessionPins and the archive use: `claude:cc-<uuid>[/agent-<id>]`,
+`antigravity:agy-<uuid>`, or `opencode:ses_…`. <message> is a Claude assistant message's provider message id (one API message, however many
+transcript records or host blocks it spans), a Claude user message's record uuid, an Antigravity stored row uuid, or an OpenCode `msg_…`; <call> is
 `toolu_…` or `prt_…`. Reader handles, `seq`, generations, times and titles are never part of a key: the pages compare
 and send the stamped keys and never build one.
 
@@ -22,11 +22,15 @@ import re
 import conversation_rows
 
 _UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-SESSION = re.compile(r'(?:claude:cc-' + _UUID + r'(?:/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})\Z')
+SESSION = re.compile(
+    r'(?:claude:cc-' + _UUID + r'(?:/agent-[A-Za-z0-9_-]{1,256})?'
+    + r'|antigravity:agy-' + _UUID
+    + r'|opencode:ses_[A-Za-z0-9]{8,64})\Z'
+)
 _PART = r'[A-Za-z0-9_-]{1,256}'
 KEY = re.compile(r'item:([^@]{1,400})@(' + _PART + r')(?:/(' + _PART + r'))?\Z')
 PART = re.compile(_PART + r'\Z')
-BACKENDS = ('claude', 'opencode', 'history')
+BACKENDS = ('claude', 'antigravity', 'opencode', 'history')
 SAFE_INTEGER = 2**53 - 1
 
 
@@ -35,6 +39,14 @@ def claude_session(uuid, agent=None):
     if not isinstance(uuid, str):
         return None
     value = 'claude:cc-' + (uuid[3:] if uuid.startswith('cc-') else uuid) + ('/agent-' + agent if agent else '')
+    return value if SESSION.fullmatch(value) else None
+
+
+def antigravity_session(uuid):
+    """`antigravity:agy-<uuid>`, or None when the UUID is not canonical."""
+    if not isinstance(uuid, str):
+        return None
+    value = 'antigravity:agy-' + (uuid[4:] if uuid.startswith('agy-') else uuid)
     return value if SESSION.fullmatch(value) else None
 
 

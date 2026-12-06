@@ -2176,10 +2176,14 @@ current behavior only.
 * **＋ New Manager** (Manager surface, at the top of the conversation view's session list in the normal
   header; the editor drives its form in the same-origin frame): name (default one above the highest
   `Manager-Session-NNN` the pane knows: `scripts/.oc_config.json`, earlier pane names, transcript
-  labels), **runtime** (Native Claude, the default, or catalog-backed OpenCode as above), model (for
-  Native Claude, free entry with suggestions: any model the host's own launch rule accepts, so a new
-  release needs no pane change; paid-context/provider routes stay refused by the host) and thinking
-  (default Opus 5.5 / xhigh; an explicit choice is kept). An accepted **Launch & select** or sub-session **Send**
+  labels), **runtime** (Native Claude, the default; Neon / Antigravity, sharing the host bridge with
+  idle-only Send `only_if_idle=true`, explicit reconnect via Host `resume`, `controls: false` without
+  revoking idle Send, stored prose-only Refine context, and permanent `antigravity:agy-<UUID>` keys;
+  or catalog-backed OpenCode as above), model (for Native Claude or Neon, free entry with suggestions:
+  any model the host's own launch rule accepts, so a new release needs no pane change; paid-context/provider
+  routes stay refused by the host; `GET /api/claude/launch-defaults` exposes additive `antigravity`
+  defaults beside Claude's) and thinking
+  (default Opus 5.5 / xhigh for Claude, `gemini-4-neon` / `xhigh` for Neon; an explicit choice is kept). An accepted **Launch & select** or sub-session **Send**
   closes its box immediately, with status still visible; a refusal reopens the draft, but a waiting launch
   stays closed. **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort, managerSession?}`
