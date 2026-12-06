@@ -4,6 +4,8 @@
 Related tags: `opc-host-core`, `opc-claude-seats`, `opc-claude-restart`,
 `opc-seat-lifecycle`, `opc-manager`, `opc-runtime-code`.
 See [opc-host-core.md](opc-host-core.md) for process boundaries and routing,
+[opc-host-store.md](opc-host-store.md) and [opc-rows.md](opc-rows.md) for
+persistence, working-store maintenance and retention,
 [opc-seat-lifecycle.md](opc-seat-lifecycle.md) for the cross-runtime caller
 oracle, and [opc-manager.md](opc-manager.md) for Manager composition and App
 ownership. This describes current behavior, not a reaping design.
@@ -74,7 +76,7 @@ source identities; see [opc-runtime-code.md](opc-runtime-code.md).
 | `exited`, owner `gone` | Normal exit plus drains, or reconstruction's absent recorded PID/start/boot witness and free owner lock. `owner_proved_gone` also rejects remaining drain holds. An old state string alone is insufficient (`NativeSession.exited`, `Host.reconstruct`, `settlement.owner_proved_gone`). |
 | Ownership unknown | Surviving/unknown process or lock without an adoptable writer; unreadable records preserve their bytes. Never equivalent to idle or gone (`adoption.takeover`, `leave_uncertain`, `Host.reconstruct`). |
 | Sleeping / collected | Host close reason after qualified collection, not a native conversation deletion. A next deliberate Send reconnects that same conversation (`collection.collect_session`, `Host.reconnect`). |
-| Archived / caller `gone` | Host tombstone after separate History eligibility and forget admission; the exact record remains addressable as archived. This is distinct from an idle or collected process (`Host.forget`, `scripts/oc_claude.py:_read_turn`). |
+| Archived / caller `gone` | Host tombstone after separate History eligibility and forget admission; `Host.forget` stamps the tombstone with the final local `working_store` revision and `conversation_forgotten` loss fact so scoped replay reports `gap: true` and `complete.*: false`. The exact record remains addressable as archived, distinct from an idle or collected process (`Host.forget`, `Store.record_forget_tombstone`, `scripts/oc_claude.py:_read_turn`). |
 | Long silence | Time since stdout/stderr activity, an observation only. It never establishes idle, completion or safe collection (`Supervisor.activity`, `observe_silence`). |
 
 Native transcript files retain conversation content but have no host generation
@@ -139,8 +141,13 @@ Warm restart drains admitted writer work and replaces only the host.
 `restart.RestartLifecycle` retains its operation ID and target source;
 `restart_state.finalize_service` separates service readiness, continuity
 counts and notice delivery. Guarded restart can deliberately settle/close
-owners first. `Supervisor.proved_loss` and `execute` own the distinct recovery
-journal; a Manager never receives a generic automatic continuation.
+owners first and supports opt-in `--compact-store`
+(`RestartLifecycle.compact_store`, invalid with `--warm`): after proved Claude
+native absence and `host.lock` absence, it converts `host.sqlite3` (and offline
+`rows.sqlite3`) to `PRAGMA auto_vacuum=INCREMENTAL` and runs offline `VACUUM`
+once on the forward path (bypassed on recovery). `Supervisor.proved_loss` and
+`execute` own the distinct recovery journal; a Manager never receives a generic
+automatic continuation.
 `observations.ObservationLedger` inventories exact native observer tasks and
 their effects; observer retirement is an explicit maintenance operation,
 not the automatic collector.
@@ -152,14 +159,30 @@ waits on a pidfd and reaps only its own child; an adopted owner's exit code
 can be explicitly unknown. Child-held pipes can delay reclamation without
 keeping the original native PID alive.
 
-Collection keeps the host session record, events, receipts, controls,
-permissions, incidents/recoveries, generation snapshots/raw bytes and Claude's
-native transcript/subagent files. No collector TTL deletes them.
-Only a separate History decision reaches `Host.forget`: it commits a tombstone
-and `forget_pending`, then `Host.run_forgets` removes per-session journal/row
-data and `remove_forget_files` removes the run directory, expected transcript
-and native subagent directory. The tombstone remains; the deleter resumes
-pending work after a restart. SQLite file size need not shrink on row deletion.
+Collection keeps the host session record, operating journals (`receipts`,
+`controls`, `permissions`, `incidents`, `recoveries`, `results`), retained
+stream skeletons, generation snapshots/raw bytes and Claude's native
+transcript/subagent files; no collector TTL deletes them. Independently of
+process collection (including while a session is live or settled), bounded
+working-store maintenance (`Host.maintain_working_store`,
+`Store.retire_stream_batch`, `SqliteRows.collect_parts`) retires closed-stream
+content-block deltas, coalesces `system/thinking_tokens` runs, collects
+obsolete `row_parts`, and deletes superseded file-mode legacy row copies while
+preserving starts/stops, finals, active fragments, operating events and raw
+generation files; new permission/incident writes use canonical v2 payloads
+referencing raw stdout (`adoption.invocation_facts` decodes v1 and v2 via
+`view='decision'` without raw reads). Only a separate History decision reaches
+`Host.forget`: it commits an archived tombstone carrying the final
+`working_store` revision/loss fact and `forget_pending`, then
+`Host.run_forgets` confirms file-mode Projector deletion and removes the 16
+per-session `FORGET_TABLES` (including `working_store`), and
+`remove_forget_files` removes the run directory, expected transcript and native
+subagent directory. The tombstone remains (`Host.reinstate` lifts it and clears
+tombstone `working_store` metadata); the deleter resumes pending work after a
+restart. Fresh databases enable `PRAGMA auto_vacuum=INCREMENTAL` and reclaim
+freed pages via bounded `reclaim_pages(64)` under Syncer checkpoint ownership;
+pre-incremental databases do not shrink on row deletion alone until converted
+by guarded `--compact-store`.
 
 ## Scaling boundaries
 
@@ -167,13 +190,19 @@ pending work after a restart. SQLite file size need not shrink on row deletion.
   supervision work scale with retained live owners, including idle but
   collector-ineligible ones (`Host.sessions`, `channels.Process`,
   `Host.lifecycle_tick`).
-- Historical records remain durable until explicit archive/forget. Catalog
-  cards are indexed derived state, not a retention policy
+- Session records, operating journals, retained stream skeletons and raw
+  generation files remain durable until explicit archive/forget (closed-stream
+  deltas, obsolete row parts and superseded legacy row copies are collected
+  earlier by bounded working-store maintenance; see
+  [opc-host-store.md](opc-host-store.md) and [opc-rows.md](opc-rows.md)).
+  Catalog cards are indexed derived state, not a retention policy
   (`catalog.Cards`, `catalog/questions.py:inventory`, `changes`).
 - `Host.walk_at_start` skips trusted settled cards by index; a first build,
   untrusted restage or older writer can require a full record walk.
   `Cards.step` repairs/builds in cooperative slices.
-- Core state/event projection, inline commits, optional row backfill and Neon
+- Core state/event projection, inline commits, bounded working-store
+  maintenance (`Host.maintain_working_store`, 20 ms/250-entry slice per 1 s
+  tick, deferred under group sync), optional inline row backfill and Neon
   dispatch share the same event loop; Reader isolation does not isolate those
   paths. Nominal collection and orphan cadences can slip when that loop stalls.
 - Missing host responses are unknown, never a negative liveness proof.
