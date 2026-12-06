@@ -162,7 +162,8 @@ def process_table():
     return result
 
 
-def process_sample(service_pid, proxy_pid, sid, tracked):
+def process_sample(service_pid, proxy_pid, sid, tracked, parents):
+    """Include witnessed shared tool parents even when outside the service tree."""
     table = process_table()
     selected = {pid for pid in (service_pid, proxy_pid) if pid in table}
     while True:
@@ -180,13 +181,22 @@ def process_sample(service_pid, proxy_pid, sid, tracked):
                 tracked[pid] = table[pid]["start_ticks"]
         except OSError:
             pass
+    # The persistent PTY daemon is not necessarily a child of the service.
+    # Retain only a witnessed immediate parent, not its other session children.
+    for pid in owned:
+        parent = table[pid]["ppid"]
+        if parent > 1 and parent in table and parent not in owned and parent not in selected:
+            parents[parent] = table[parent]["start_ticks"]
     selected |= owned | {pid for pid, ticks in tracked.items()
                          if pid in table and table[pid]["start_ticks"] == ticks}
+    selected |= {pid for pid, ticks in parents.items()
+                 if pid in table and table[pid]["start_ticks"] == ticks}
     rows = []
     for pid in sorted(selected):
         row = table[pid]
         root = Path(f"/proc/{pid}")
-        row["attribution"] = "target session environment" if pid in owned else "shared process tree"
+        row["attribution"] = ("target session environment" if pid in owned else
+                              "shared target parent" if pid in parents else "shared process tree")
         row["memory_kib"] = {}
         try:
             for line in (root / "smaps_rollup").read_text().splitlines():
@@ -231,6 +241,7 @@ class Probe:
         self.shells = oc_running_shells
         self.sid = None
         self.tracked = {}
+        self.parents = {}
         self.shell_ids = set()
         self.external_paths = set()
         self.started = time.monotonic()
@@ -286,7 +297,7 @@ class Probe:
         self.sequence += 1
         native = self.native() if self.sid else None
         proxy = self.proxy()
-        processes = process_sample(self.service_pid, proxy.get("pid"), self.sid, self.tracked)
+        processes = process_sample(self.service_pid, proxy.get("pid"), self.sid, self.tracked, self.parents)
         storage = store_sample(self.args.data_root / "opencode.db", self.sid)
         state = self.command("seat", "state", self.sid, "--json") if self.sid else None
         detail = self.command("seat", "info", self.sid) if self.sid and info else None
@@ -346,7 +357,7 @@ class Probe:
 #   id=opc-lifecycle-probes@run_opencode_probe,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Launch one owned ordinary GPT seat through oc.sh observe two turns and idle then use the existing OpenCode DELETE path and measure surviving rows processes RAM fds and proxy state.,
+#   comment=Launch one owned ordinary GPT seat through oc.sh observe two turns and idle then use the existing OpenCode DELETE path and measure surviving rows target processes shared tool parents RAM fds and proxy state.,
 # ]
 def run_probe(probe):
     """Two real turns, an idle interval, explicit teardown, and timed aftercare."""
