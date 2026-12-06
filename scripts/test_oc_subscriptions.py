@@ -64,16 +64,16 @@ def test_missing_file_is_legal_compatibility_set(tmp_path):
     registry = subs.load(str(tmp_path / "absent.json"))
     assert registry.source == "compat"
     assert registry.error is None
-    assert registry.accounts == []
+    assert [a.id for a in registry.accounts] == ["neon:host"]
 
 
 def test_example_loads_and_shows_n_accounts_and_m_credentials():
     registry = subs.load(str(EXAMPLE))
     assert registry.error is None
-    assert len(registry.accounts) == 13
+    assert len(registry.accounts) == 15
     assert [a.provider for a in registry.accounts] == [
         "claude", "claude", "chatgpt", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go",
-        "commandcode", "ledger"]
+        "commandcode", "neon", "neon", "ledger"]
     assert [a.label for a in registry.accounts if a.provider == "claude"] == ["home", "office"]
     assert [a.label for a in registry.accounts if a.provider == "chatgpt"] == ["home", "office"]
     openrouter = next(a for a in registry.accounts if a.provider == "openrouter")
@@ -102,6 +102,7 @@ def test_compatibility_merge_order_origin_and_defaults(tmp_path, monkeypatch):
         ("claude:file", "file"), ("claude:new", "enrolled"),
         ("chatgpt:personal", "file"), ("chatgpt:work", "enrolled"),
         ("kimi:main", "file"), ("zai:default", "discovered"), ("openrouter:main", "file"),
+        ("neon:host", "discovered"),
     ]
     assert registry.source == "file"
     assert next(a for a in registry.accounts if a.id == "zai:default").credentials[0]["id"] is None
@@ -110,14 +111,14 @@ def test_compatibility_merge_order_origin_and_defaults(tmp_path, monkeypatch):
 def test_file_entry_whose_label_is_not_enrolled_stays_listed(tmp_path):
     path = write_registry(tmp_path, document("claude", "missing"))
     registry = subs.load(str(path))
-    assert [a.id for a in registry.accounts] == ["claude:missing"]
+    assert [a.id for a in registry.accounts] == ["claude:missing", "neon:host"]
     assert registry.accounts[0].origin == "file"
 
 
 def test_chatgpt_without_registry_has_unverified_default(tmp_path, monkeypatch):
     monkeypatch.setattr(chatgpt_accounts, "load_registry", lambda: None)
     registry = subs.load(str(tmp_path / "missing.json"))
-    assert len(registry.accounts) == 1
+    assert len(registry.accounts) == 2
     assert registry.accounts[0].id == "chatgpt:default"
     assert registry.accounts[0].origin == "enrolled"
 
@@ -194,12 +195,12 @@ def test_malformed_file_falls_back_for_accounts_and_json_list(tmp_path, monkeypa
     monkeypatch.setattr(claude_native, "account_labels", lambda: ["home"])
     path = write_registry(tmp_path, "not json")
     monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
-    assert [a.id for a in subs.accounts()] == ["claude:home"]
+    assert [a.id for a in subs.accounts()] == ["claude:home", "neon:host"]
     assert subs.main(["list", "--json"]) == 1
     output = json.loads(capsys.readouterr().out)
     assert output["registry"]["source"] == "compat"
     assert "invalid JSON" in output["registry"]["error"]
-    assert [a["id"] for a in output["accounts"]] == ["claude:home"]
+    assert [a["id"] for a in output["accounts"]] == ["claude:home", "neon:host"]
 
 
 def test_malformed_text_list_starts_with_contract_line(tmp_path, monkeypatch, capsys):
@@ -491,7 +492,7 @@ def test_api_adapters_are_wired_with_capabilities(tmp_path, monkeypatch):
         # A provider whose module declares a meter wake renews in the background (oc_usage_wake).
         assert result["capabilities"]["renew"] == ("background" if provider in ("grok", "opendesign") else "none")
         assert result["capabilities"]["switch_modes"] == []
-    assert [r["provider"] for r in subs.read_all()] == list(providers)
+    assert [r["provider"] for r in subs.read_all()] == [*providers, "neon"]
 
 
 def test_ollama_account_follows_the_active_key_and_reports_extra_usage(tmp_path):
@@ -594,20 +595,21 @@ def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeyp
     monkeypatch.setattr(subs, "_read_new_raw", raw)
     assert subs.main(["snapshot"]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["schemaVersion"] == 1 and [a["id"] for a in output["accounts"]] == ["kimi:main"]
+    assert output["schemaVersion"] == 1 and [a["id"] for a in output["accounts"]] == ["kimi:main", "neon:host"]
     assert subs.main(["snapshot", "--provider", "kimi", "--refresh-only"]) == 0
     assert json.loads(capsys.readouterr().out)["providers"][0]["provider"] == "kimi"
-    assert seen == [("kimi", False, "auto"), ("kimi", True, "never")]
+    assert sorted(seen[:2]) == [("kimi", False, "auto"), ("neon", False, "auto")]
+    assert seen[-1] == ("kimi", True, "never")
 
 
 def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):
     monkeypatch.setenv(subs.REGISTRY_ENV, str(tmp_path / "absent.json"))
     assert list(subs.ADAPTERS) == ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go",
-                                   "commandcode", "ledger"]
+                                   "commandcode", "neon", "ledger"]
     assert subs.SWITCH_MODES == {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
     assert set(subs.SWITCHES) == {"claude", "chatgpt"}
     result = subs.snapshot()
-    assert result["schemaVersion"] == 1 and result["accounts"] == []
+    assert result["schemaVersion"] == 1 and [row["id"] for row in result["accounts"]] == ["neon:host"]
     assert [row["provider"] for row in result["providers"]] == list(subs.ADAPTERS)
 
 

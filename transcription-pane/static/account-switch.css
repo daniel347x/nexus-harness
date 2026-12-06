@@ -10,6 +10,11 @@
 [data-account-quotas] { display: grid; gap: 6px; margin-top: 8px; }
 [data-oc-accounts] .account-quota { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; padding: 9px 10px;
   border-radius: 7px; background: #1c2431; min-width: 0; margin: 0; }
+/* Neon room left, desktop Usage and phone Context: the ordinary quota row grid, never a new layout. */
+#neon-account { flex: 1 1 100%; }
+[data-neon-rows] { display: grid; gap: 6px; }
+[data-neon-accounts] .account-quota, #m-neon .account-quota { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 12px; padding: 9px 10px; border-radius: 7px; background: #1c2431; min-width: 0; margin: 0; }
 .account-quota-label { font-size: 14px; color: #e4eaf5; }
 .account-quota-percent { font-size: 16px; color: #e4eaf5; }
 .account-quota-reset { grid-column: 1 / -1; font-size: 12.5px; color: #b2bed1; line-height: 1.4; }

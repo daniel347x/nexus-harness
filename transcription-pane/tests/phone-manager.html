@@ -1391,8 +1391,8 @@
       meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 14h 0m · ')&&
       meters('claude')[1].querySelectorAll('.account-quota-reset')[1]?.textContent==='Up to 50% of weekly · 20% of weekly used');
     const sectionOrder=[...el('context').querySelectorAll('.m-section')].map(h=>h.textContent).join('|');
-    check('Context sections run Manager context, Claude Max (its banked resets and reading foot inside), ChatGPT, OpenCode Managers ['+sectionOrder+']',
-      sectionOrder==='Manager context|Claude Max|ChatGPT|OpenCode Managers'&&el('account').contains(el('banked'))&&el('account').contains(el('usage-status'))&&
+    check('Context sections run Manager context, Claude Max (its banked resets and reading foot inside), ChatGPT, Neon, OpenCode Managers ['+sectionOrder+']',
+      sectionOrder==='Manager context|Claude Max|ChatGPT|Neon|OpenCode Managers'&&el('account').contains(el('banked'))&&el('account').contains(el('usage-status'))&&
       el('context').firstElementChild.nextElementSibling===el('context-managers'));
     {
       const root=el('account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');

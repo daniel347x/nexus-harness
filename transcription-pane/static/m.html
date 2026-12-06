@@ -219,6 +219,10 @@
             <details class="gpt-help" data-gpt-enrollment><summary>Enroll another saved ChatGPT login</summary><p>See “ChatGPT accounts” in the app README for private standalone OpenCode enrollment at the PC. Keep the first login saved. Quota enrollment is separate and optional; missing quota does not prevent native Switch.</p></details>
             <div class="m-account-status" data-gpt-status role="status"></div>
           </div>
+          <h2 class="m-section">Neon</h2>
+          <!-- Read-only room left from the same cached GET /api/usage poll (m.js renderContext → OCAccounts.neonRows):
+               native last reading, hand reading, pooled estimate, historical or unknown per account. No poll or switch. -->
+          <div id="m-neon" class="m-account" aria-label="Neon room left"></div>
           <h2 class="m-section">OpenCode Managers</h2>
           <div id="m-context-opencode" class="m-meters"></div>
         </section>

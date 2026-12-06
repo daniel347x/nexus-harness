@@ -83,6 +83,11 @@
       "credentials": [{"kind": "opencode", "integration": "commandcode", "id": null}]
     },
     {
+      "provider": "neon",
+      "label": "home",
+      "credentials": [{"kind": "local", "id": "person@example.invalid"}]
+    },
+    {
       "provider": "ledger",
       "label": "go",
       "enabled": false,

@@ -28,7 +28,7 @@
       "required": ["provider", "label", "credentials"],
       "properties": {
         "provider": {
-          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "ledger"],
+          "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "neon", "ledger"],
           "description": "A built-in adapter key; ledger is the usage-database estimate for a plan with no usage endpoint."
         },
         "label": {
@@ -55,6 +55,7 @@
               {"$ref": "#/$defs/enrolled"},
               {"$ref": "#/$defs/opencode"},
               {"$ref": "#/$defs/vela"},
+              {"$ref": "#/$defs/local"},
               {"$ref": "#/$defs/ledger"}
             ]
           }
@@ -68,7 +69,8 @@
             "providers": {},
             "limits": {},
             "windows": {},
-            "concurrency": {}
+            "concurrency": {},
+            "selected_at": {}
           },
           "description": "Only settings declared for this provider."
         }
@@ -186,6 +188,14 @@
           }
         },
         {
+          "if": {"properties": {"provider": {"const": "neon"}}, "required": ["provider"]},
+          "then": {"properties": {
+            "credentials": {"minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/local"}},
+            "settings": {"type": "object", "additionalProperties": false,
+                         "properties": {"selected_at": {"type": ["number", "null"], "exclusiveMinimum": 0}}}
+          }}
+        },
+        {
           "if": {"properties": {"provider": {"const": "ledger"}}, "required": ["provider"]},
           "then": {
             "properties": {
@@ -237,6 +247,15 @@
           }
         }
       ]
+    },
+    "local": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"const": "local", "description": "Public metadata reference only; no native credential access."},
+        "id": {"type": ["string", "null"], "minLength": 1, "description": "Optional public account identity."}
+      }
     },
     "vela": {
       "type": "object",

@@ -22,6 +22,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/usage[?account=LABEL&refresh=1&renew=1] cached allotments; explicit renew alone starts native Claude /context (the
                                   default view and the same named active label share it) beside an
                                   independent GPT cache; named views read only that Claude login;
+                                  every answer also carries the one cached Neon account batch
+                                  (per-account room, age, next hourly read; a Neon failure is nested);
                                   same origin policy as /m, no account selection or session action
   GET  /api/telemetry?program=CORE | ?sid=ID[&sid=ID…]
                                   oc.sh telemetry's numbers for the program views' session rows (pane_telemetry.py);
@@ -866,10 +868,219 @@ class AccountUsage(ReadingCache):
 
 
 # @beacon[
-#   id=opc-pane@UsageReadings,
-#   slice_labels=opc-pane,
+#   id=opc-pane@NeonUsage,
+#   slice_labels=opc-pane,opc-neon-usage,
 #   kind=ast,
-#   comment=Share one cache per Claude label across named and selected views, rechecking the selector only for the unqualified response. An enrolled label can consume the CLI's exact annual fallback even when its monthly login is unavailable. GPT binding and explicit renewal remain independent.,
+#   comment=One Neon account-batch cache shared by every App usage view: the existing subscription reader supplies normalized Neon readings once, and readback re-projects each saved account's own observation clock through oc_usage_neon.project_neon_reading before the public projection runs again at the final browser boundary. That projection is a fixed field whitelist (account, window scalars, last-observed windows, the operator-declared attribution and its clock), and a failed Neon read stays nested without failing Claude or GPT.,
+# ]
+class NeonUsage(ReadingCache):
+    """One shared Neon account batch; the browser sees public quota fields only."""
+
+    WINDOW_FIELDS = ('id', 'label', 'kind', 'seconds', 'unit', 'used', 'limit', 'remaining',
+                     'percent_used', 'resets_at', 'reset_semantics', 'scope', 'model')
+    MEASUREMENTS = ('native', 'manual', 'pooled_estimate')
+    STATES = ('current', 'historical', 'pooled', 'missing')
+
+    def __init__(self, run=None, clock=time.time, start=None, project=None):
+        super().__init__(clock=clock, start=start)
+        self.run, self.project = run, project
+
+    @staticmethod
+    def _text(value):
+        """Browser text: no local paths or bearer/credential-shaped tokens (identity labels stay readable)."""
+        if not isinstance(value, str):
+            return None
+        text = re.sub(r'(?<!\w)(?:/(?:home|mnt|tmp|var|root|Users)/[^\s;,)]+|[A-Za-z]:[\\/][^\s;,)]+)',
+                      '[local path]', value)
+        text = re.sub(r'(?i)\bBearer\s+[^\s,;]+', 'Bearer <redacted>', text)
+        text = re.sub(r'(?i)\b(access[_ -]?token|refresh[_ -]?token|api[_ -]?key)=([^\s,;]+)', r'\1=<redacted>', text)
+        return text[:400]
+
+    @staticmethod
+    def _number(value):
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    @staticmethod
+    def _time(value):
+        """A source clock as an epoch when it parses, else None; never a fabricated time."""
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value) if math.isfinite(value) else None
+        if isinstance(value, str):
+            try:
+                moment = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+            except ValueError:
+                return None
+            return moment.timestamp() if moment.tzinfo is not None else None
+        return None
+
+    @classmethod
+    def _public_windows(cls, rows):
+        """Fixed scalar window projection, shared by current and last-observed windows."""
+        windows = []
+        if not isinstance(rows, list):
+            return windows
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            window = {}
+            for key in cls.WINDOW_FIELDS:
+                if key not in row:
+                    continue
+                if key in ('kind', 'unit', 'reset_semantics', 'scope'):
+                    window[key] = cls._text(row[key]) if isinstance(row[key], str) else None
+                elif key in ('id', 'label', 'model'):
+                    window[key] = cls._text(row[key]) if row[key] is not None else None
+                else:
+                    window[key] = cls._number(row[key])
+            windows.append(window)
+        return windows
+
+    @classmethod
+    def _public_manual(cls, raw):
+        """Only the dated hand reading's own clocks, fractions and resets."""
+        if not isinstance(raw, dict):
+            return None
+        source = raw.get('windows') if isinstance(raw.get('windows'), dict) else {}
+        windows = {}
+        for identifier in ('5h', 'weekly'):
+            row = source.get(identifier)
+            if not isinstance(row, dict):
+                continue
+            windows[identifier] = {'remaining_fraction': cls._number(row.get('remaining_fraction')),
+                                   'used_fraction': cls._number(row.get('used_fraction')),
+                                   'resets_at': cls._time(row.get('resets_at'))}
+        return {'taken_at': cls._time(raw.get('taken_at')),
+                'observed_at': cls._time(raw.get('observed_at')),
+                'taken_by': cls._text(raw.get('taken_by')),
+                'source_record': cls._text(raw.get('source_record')),
+                'windows': windows}
+
+    @classmethod
+    def _public_reset_sources(cls, raw):
+        """The two fixed window identifiers' reset evidence only."""
+        if not isinstance(raw, dict):
+            return None
+        return {key: cls._text(raw[key]) for key in ('5h', 'weekly') if isinstance(raw.get(key), str)}
+
+    @classmethod
+    def _public_expired(cls, raw):
+        """Passed resets are the two fixed window identifiers, never arbitrary objects."""
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if item in ('5h', 'weekly')]
+
+    @classmethod
+    def public_reading(cls, reading):
+        """Positive projection: account, window and fixed typed-provenance scalars only."""
+        if not isinstance(reading, dict):
+            raise RuntimeError('Neon reader returned an unexpected account')
+        account = reading.get('account') if isinstance(reading.get('account'), dict) else {}
+        data = reading.get('provider_data') if isinstance(reading.get('provider_data'), dict) else {}
+        measurement = data.get('measurement')
+        state = data.get('observation_state')
+        attribution = data.get('attribution')
+        public_attribution = None
+        if isinstance(attribution, dict):
+            kind = attribution.get('kind')
+            public_attribution = {
+                'kind': kind if isinstance(kind, str) else 'unknown',
+                'label': cls._text(attribution.get('label')) if attribution.get('label') is not None else None,
+                'declared_at': cls._time(attribution.get('declared_at')),
+                'identity': (cls._text(attribution.get('identity'))
+                             if attribution.get('identity') is not None else None),
+            }
+        return {
+            'schemaVersion': 1,
+            'id': cls._text(reading.get('id')) or 'neon',
+            'provider': 'neon',
+            'account': {'label': cls._text(account.get('label')),
+                        'identity': cls._text(account.get('identity')),
+                        # True/False may reflect the operator's declaration, never native identity
+                        # verification; an unknown or absent flag stays null.
+                        'active': account.get('active') if isinstance(account.get('active'), bool) else None,
+                        'binding': cls._text(account.get('binding')),
+                        'plan': cls._text(account.get('plan'))},
+            'ok': reading.get('ok') is True,
+            'status': cls._text(reading.get('status')),
+            'stale': reading.get('stale') is True,
+            'source': cls._text(reading.get('source')),
+            'observed_at': cls._number(reading.get('observed_at')),
+            'age_seconds': cls._number(reading.get('age_seconds')),
+            'error': cls._text(reading.get('error')),
+            'windows': cls._public_windows(reading.get('windows')),
+            'provider_data': {
+                'measurement': measurement if measurement in cls.MEASUREMENTS else 'unknown',
+                'observation_state': state if state in cls.STATES else 'missing',
+                'expired_windows': cls._public_expired(data.get('expired_windows')),
+                'observed_windows': cls._public_windows(data.get('observed_windows')),
+                'next_read_at': cls._number(data.get('next_read_at')),
+                'manual_reading': cls._public_manual(data.get('manual_reading')),
+                'reset_sources': cls._public_reset_sources(data.get('reset_sources')),
+                'attribution': public_attribution,
+            },
+        }
+
+    @staticmethod
+    def _read():
+        """The App's only Neon read: the existing subscription batch, never a renewal."""
+        import oc_subscriptions
+        return oc_subscriptions.read_all('neon', renew='never')
+
+    def _project(self, reading, now):
+        project = self.project
+        if project is None:
+            from oc_usage_neon import project_neon_reading as project
+        return project(reading, now)
+
+    def _refresh(self, force=False):
+        # force only re-reads this local batch sooner; the native quota read keeps its own
+        # provider-wide hourly gate inside the subscription reader.
+        try:
+            readings = self.run() if self.run is not None else self._read()
+            if not isinstance(readings, list):
+                raise RuntimeError('Neon reader returned an unexpected batch')
+            accounts = [self.public_reading(row) for row in readings if isinstance(row, dict)]
+            next_read = next((row['provider_data'].get('next_read_at') for row in accounts
+                              if self._number((row.get('provider_data') or {}).get('next_read_at')) is not None), None)
+            self._publish({'accounts': accounts, 'generated_at': self.clock(), 'next_read_at': next_read})
+        except Exception as error:  # noqa: BLE001 — the last good batch stays, with the failure beside it
+            with self.lock:
+                self.error = (self._text(str(error) or type(error).__name__) or 'Neon read failed')[:300]
+        finally:
+            with self.lock:
+                self.refreshing = False
+
+    # @beacon[
+    #   id=opc-pane@NeonUsage.snapshot_body,
+    #   slice_labels=opc-pane,opc-neon-usage,
+    #   kind=ast,
+    #   comment=Answer the cached Neon batch immediately: the local batch time stays separate from each account's original observation clock, and a readback refresh of age, staleness and passed resets never becomes a fresh provider observation. Each projected account passes the public projection again at this final browser boundary.,
+    # ]
+    def snapshot_body(self, force=False):
+        body = self._body(force)
+        batch = body.pop('reading')
+        now = self.clock()
+        accounts, generated_at, next_read = [], None, None
+        if isinstance(batch, dict):
+            generated_at, next_read = batch.get('generated_at'), batch.get('next_read_at')
+            for saved in batch.get('accounts') or []:
+                try:
+                    projected = self.public_reading(self._project(saved, now))
+                    if not isinstance(projected, dict):
+                        raise RuntimeError('Neon projection returned no reading')
+                    accounts.append(projected)
+                except Exception:  # noqa: BLE001 — one account's projection never hides the others
+                    accounts.append({**saved, 'ok': False, 'status': 'unavailable', 'stale': True,
+                                     'error': 'Neon reading could not be refreshed; room is unknown'})
+        return {'accounts': accounts, 'generated_at': generated_at,
+                'refreshing': body['refreshing'], 'error': body['error'], 'next_read_at': next_read}
+
+
+# @beacon[
+#   id=opc-pane@UsageReadings,
+#   slice_labels=opc-pane,opc-neon-usage,
+#   kind=ast,
+#   comment=Share one cache per Claude label across named and selected views, rechecking the selector only for the unqualified response. An enrolled label can consume the CLI's exact annual fallback even when its monthly login is unavailable. GPT binding and explicit renewal remain independent, and the App route's Neon account batch comes from its own shared cache.,
 # ]
 class UsageReadings:
     FRESH_SECONDS = ReadingCache.FRESH_SECONDS
@@ -879,7 +1090,7 @@ class UsageReadings:
 
     def __init__(self, run=None, clock=time.time, start=None, account_reader=None, run_account=None,
                   label_reader=None, run_chatgpt=None, chatgpt_registry_reader=None, chatgpt_native_reader=None,
-                  run_chatgpt_account=None, annual_reader=None):
+                  run_chatgpt_account=None, annual_reader=None, run_neon=None, neon_project=None):
         from claude_headless.accounts import selected_account
         self.clock, self.start = clock, start
         self.account_reader = account_reader or selected_account
@@ -891,6 +1102,7 @@ class UsageReadings:
         self.selected = AccountUsage(run, self.account_reader, clock=clock, start=start,
                                      selector_reader=self._selector, annual_reader=self.annual_reader)
         self.chatgpt = ChatGptUsage(run_chatgpt, clock=clock, start=start)
+        self.neon = NeonUsage(run_neon, clock=clock, start=start, project=neon_project)
         self.gpt_registry = chatgpt_registry_reader or chatgpt_accounts.load_registry
         self.gpt_native = chatgpt_native_reader or chatgpt_accounts.native_inventory
         self.run_gpt_account, self.run_gpt = run_chatgpt_account, run_chatgpt
@@ -1000,6 +1212,12 @@ class UsageReadings:
                 self.named[label] = cache
             return cache
 
+    # @beacon[
+    #   id=opc-pane@UsageReadings.snapshot,
+    #   slice_labels=opc-pane,opc-neon-usage,
+    #   kind=ast,
+    #   comment=Compose cached selected Claude, active GPT and the one shared Neon account batch without changing accounts; named Claude reads remain isolated from the combined response, and a Neon failure stays nested.,
+    # ]
     def snapshot(self, force=False, account=None, renew=False):
         selected = self._selector()
         if account is not None:
@@ -1007,8 +1225,10 @@ class UsageReadings:
                 raise ReaderError(400, 'schema', 'usage account must be an enrolled lowercase label')
             cache = self._account(account)
             cache.check_selected(selected)
-            return {"schemaVersion": 1, "backend": "usage", "account": account,
-                    **cache.snapshot_body(force=force, renew=renew)}
+            answer = {"schemaVersion": 1, "backend": "usage", "account": account,
+                      **cache.snapshot_body(force=force, renew=renew)}
+            answer['neon'] = self.neon.snapshot_body(force=force)
+            return answer
         label = selected.get('label')
         cache = self._account(label) if claude_accounts.valid_label(label) else self.selected
         cache.check_selected(selected)
@@ -1034,6 +1254,7 @@ class UsageReadings:
             answer["claude"] = claude
         if gpt is not None:
             answer["chatgpt"] = gpt
+        answer['neon'] = self.neon.snapshot_body(force=force)
         return answer
 
 
@@ -4458,9 +4679,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._usage_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-neon-usage,
     #   kind=ast,
-    #   comment=Cached usage under the same origin policy: a named Claude view can show verified annual fallback without switching or reading GPT. The unqualified view rechecks selection. Only explicit renew=1 with refresh=1 asks for the monthly renewal; existing provider backoff still wins.,
+    #   comment=Cached usage under the same origin policy: a named Claude view can show verified annual fallback without switching or reading GPT, and both named and combined answers carry the one shared Neon account batch. The unqualified view rechecks selection. Only explicit renew=1 with refresh=1 asks for the monthly renewal; existing provider backoff still wins, and renew never reaches Neon.,
     # ]
     def _usage_route(self, query):
         try:

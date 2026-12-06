@@ -4883,15 +4883,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@renderPhoneContext,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Phone Context composes Manager meters active-Claude banked resets and each provider controller's own viewed-account quota; the default poll never paints GPT quota plan or banked labels. Stale or failed-current readings have a boxed 18px orange foot, and stale banked resets are boxed orange above their grants. No selection or native action.,
+  //   comment=Phone Context composes Manager meters, active-Claude banked resets, each provider controller's own viewed-account quota and the read-only Neon room-left rows from the same cached default usage reading. The default poll never paints GPT quota plan or banked labels. Stale or failed-current readings have a boxed 18px orange foot, and stale banked resets are boxed orange above their grants. No selection or native action.,
   // ]
   function renderContext() {
     if (state.view !== 'context') return;
     fillMeters($('context-managers'),contextRows().map(managerMeter));
     const ocSection=$('context-opencode'); if (ocSection) fillMeters(ocSection,ocContextRows().map(ocManagerMeter));
     const u=state.usage, now=u ? u.now+(Date.now()-u.receivedAt)/1000 : Date.now()/1000;
+    const neonSection=$('neon');
+    if (neonSection) fillMeters(neonSection, window.OCAccounts?.neonRows ? window.OCAccounts.neonRows(u?.neon,now) :
+      [noteNode('Neon: unknown — this page has no Neon renderer; reload the App.')]);
     const waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
     // Both subscription controllers own their viewed login; no default/late poll can repaint it.
     window.OCAccounts?.get($('account'))?.paintQuota();

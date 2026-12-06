@@ -116,26 +116,77 @@ separate. Fresh input, cache read and output are native counts; output includes
 thinking, so reasoning remains unknown and is never added again. Request and
 stream clocks, tools and message history are not supplied by this token-only path.
 
-The ingester and basic allocator meter share `oc_usage_neon.py`: exact transcript
+The ingester and pooled diagnostic share `oc_usage_neon.py`: exact transcript
 paths recorded by our host's hooks, corroborated by retained invocation rows.
 Only token scalars are cached by path, size and modification time. Missing files
 can still yield recoverable host rows in the ledger, with explicit partial-coverage
-diagnostics; conflicting calls are skipped, never silently chosen. No native
+diagnostics; conflicting calls are skipped, never silently chosen. This token-ingestion path uses no native
 directory search, credential read, quota command, backend request, polling loop,
 host change or transcript-content import is involved. Unrecorded conversations
 and removed source history cannot be recovered by this path. The existing views,
 reports and Tokens pane read these ordinary ledger rows on their next refresh.
-`oc.sh usage_neon [--json]` remains the basic quota estimate; ordinary
-`oc.sh usage` is not enrolled.
+`oc.sh usage_neon [--json]` retains the pooled diagnostic. Ordinary `oc.sh usage`
+and `--provider neon` now include Neon through the existing subscription registry.
 
-Every current Neon band and reading is labelled **estimated**. Without a manual
+### Neon account quota and the hourly native read
+
+The same module reads the official `agy usage --json` command at most once per
+hour in total, shared by every account and caller. The private
+`api-key-usage/neon-native-quota.json` reserves `last_attempt_at` and `next_read_at`
+before invocation, under the existing file lock. Failures and interrupted reads
+consume that hour too; Refresh never bypasses it. The existing sampler and App
+cache may check more often, but no new polling schedule is installed. Only
+Gemini Models quota fields and public attribution metadata are retained.
+
+The installed native usage help exposes no non-active account selector. The
+reader therefore uses the current native login only, preserving other accounts'
+last observations and original times. It never signs in, copies a credential or
+rotates accounts. Native identity may be unknown; Dan can enroll a label and,
+after signing in himself through the official flow, explicitly declare it:
+
+```bash
+bash scripts/oc.sh subscriptions enroll neon:home
+# Dan runs this himself at his keyboard, choosing the intended account:
+agy acp --login
+bash scripts/oc.sh subscriptions use neon:home --mode record
+bash scripts/oc.sh usage --provider neon
+```
+
+An optional `enroll ... --identity person@example.invalid` is public metadata,
+not a credential. `use` without `--mode record` only prints the native sign-in
+instructions. The declaration changes no authentication, carries its own clock,
+and applies only to future quota observations. It is labelled
+`operator_declared`, never native identity verification. With no declaration
+or returned native identity, a reading stays unattributed. No account count or
+balance is manufactured from an expectation of two or three subscriptions.
+
+Native and hand observations keep their original `observed_at`; local cache
+evaluation does not refresh it. Native observations become historical after the
+hourly interval, hand observations after 15 minutes. Passed resets make current
+room unknown while original `observed_windows` remain available as dated
+history. Posture lists each enrolled account, its attribution and room; absent
+burn stays null rather than becoming zero or a cold band. Once named account
+evidence exists, pooled history is not another allowance in the family sum.
+The App's desktop Usage group and phone Context use the same normalized evidence.
+
+This cadence is an operator-configured interval, not vendor policy
+([ap:QCMBFC], [ap:RE9YZV]). The November 11 forum answer listed quota polling among
+several behaviours that “need checking” under docs; the November 23 answer called
+wrapped read-only commands “not supported”. Those authors were not staff-flagged,
+and both answers precede the December 1 official FAQ rewrite permitting the
+unmodified CLI from another harness. Exact quotations and source distinctions:
+[ap:V1A2ZX]. One active account at a time is a local rule, not vendor guidance text
+
+### Pooled token diagnostic and hand fallback
+
+The separate host-history fallback is labelled **estimated**. Without a manual
 calibration, the provisional Ultra $200 allowances are $330 API value per five hours
 and $1,139 weekly, with $3 fresh input,
 $0.15 cache read and $15 output per million tokens ([ap:XFNFQR]). First-use anchors
 are reconstructed from retained completed calls and reset times are assumed, not
 reported by Google. Existing posture pacing and worst-window weighting are unchanged.
 Account identity is unknown: outside-host use can make the estimate read low;
-manual switches pool both accounts and can make it read high. Native compaction
+manual switches pool accounts and can make it read high. Native compaction
 records are not counted as planner calls; their debit is not calibrated. Errored
 `PLANNER_RESPONSE` / `MODEL` invocations on known Neon models with valid token
 counts count as completed debits (erring high rather than toward free room), and
@@ -156,6 +207,11 @@ Import a reading taken **by hand** with
 only reads the supplied local file and known token history; it never runs
 `agy usage`, and no schedule or poller is enrolled. The input names the Gemini
 Models bucket, remaining fractions, exact resets, time taken and taker:
+
+For an enrolled named account, use
+`bash scripts/oc.sh usage_neon --account neon:home --import-reading /absolute/reading.json --json`.
+This preserves an independent hand observation rather than fitting it against
+pooled history. A full remaining fraction is valid for a named observation.
 
 ```json
 {
@@ -181,7 +237,7 @@ allowance read low, manual switches can mix accounts, and missing call-completio
 clocks limit membership at the observation boundary. The separate unused Claude
 and GPT bucket is not imported. The first anchor and its limits: [ap:VTIDRM].
 
-`oc.sh neon_statusline` is a passive recorder for the documented native
+`oc.sh neon_statusline` is an unused passive recorder for the documented native
 `statusLine` stdin payload. It atomically writes only quota bucket fields,
 email, plan tier and callback receipt metadata to
 `~/.local/state/opencode-companion/neon-statusline.json` (private permissions);
@@ -189,8 +245,9 @@ malformed callbacks write an explicit unknown snapshot. It emits no display text
 and performs no native command, provider request or credential read. The receipt
 clock is separate from `provider_observed_at`, which remains unknown because the
 documented payload supplies no provider observation timestamp. This command does
-not install itself. Native-owner agreement and a gated headless firing proof are
-required before treating it as a working quota source; see [ap:T17ILD].
+not install itself. The gated headless proof found that it did not fire, and its
+native settings entry was removed. It is not a working source and this build
+does not revive it; deferred retirement remains on [ap:6Q8CDF].
 
 All three are quiet on success; `journalctl --user -u usage-db-sample -u usage-db-build -u usage-db-backup`
 shows their runs. The meter readings exist only here, and old calls cannot be

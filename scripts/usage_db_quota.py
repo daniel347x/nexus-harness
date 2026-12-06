@@ -478,10 +478,17 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
     }
 
 
+# @beacon[
+#   id=usage-db-quota@rows_from_reading,
+#   slice_labels=opc-basic,opc-neon-usage,
+#   kind=ast,
+#   comment=Serialize normalized readings with original clocks and typed Neon provenance; a cache sample never becomes a new quota observation.,
+# ]
 def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = None, *,
                        account_override: str | None = None, binding: str | None = None,
                        extra_raw: dict | None = None, provider_override: str | None = None,
                        window_id: Any = None) -> list[dict]:
+    """Persist source observations and typed provenance, never a new meter."""
     if not isinstance(reading, dict):
         return []
     provider = str(provider_override or reading.get("provider") or "unknown")
@@ -500,6 +507,12 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
         "status": status,
         "source_reading_id": reading.get("id"),
     }
+    if provider == "neon":
+        data = reading.get("provider_data") or {}
+        base_raw.update(estimated=bool(data.get("estimated")), provider_data={
+            key: data[key] for key in ("measurement", "observation_state", "account_identity", "attribution",
+                                       "expired_windows", "observed_windows", "next_read_at", "last_attempt_at", "last_read_error")
+            if key in data})
     if provider == "claude":
         data = reading.get("provider_data") or {}
         for key in ("credential_binding", "native_quota", "native_overage"):
@@ -1385,7 +1398,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db@attach_pace,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attaches burn the line to the data-owned landing aim projections state and the peak clock; marks ledger-derived pace and stale-meter extrapolations as estimated without using ledger estimates as calibration meters.,
+#   comment=Attach existing pacing while retaining ledger and pooled Neon estimate markers; native and hand observation clocks remain independent of cache sampling.,
 # ]
 def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
                 now: float | None = None) -> dict:
@@ -1395,7 +1408,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
     attachment is skipped quietly when the database is missing or ``OC_USAGE_PACE=0``.
     ``db`` accepts a path or an open connection (tests pass their own). The default
     aim is the provider data's landing aim, converted to percent. Ledger-derived
-    pace remains explicitly estimated even when its source database is current.
+    pace and pooled Neon pace remain explicitly estimated even when their source database is current.
     """
     now = time.time() if now is None else now
     reading["peak"] = peak_for_reading(reading, now)
@@ -1425,7 +1438,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
             if isinstance(window, dict):
                 window["pace"] = _window_pace(conn, provider, account, window, now=now, aim=aim,
                                               status=status, observed_at=observed_at, since=since)
-                if provider == "ledger" and isinstance(window["pace"], dict):
+                if (provider == "ledger" or (reading.get("provider_data") or {}).get("estimated")) and isinstance(window["pace"], dict):
                     window["pace"]["estimated"] = True
         for balance in reading.get("balances") or []:
             if not isinstance(balance, dict) or not balance.get("id"):
@@ -1444,7 +1457,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read newest windows and balances with original observation clocks and provenance. Historical replay keeps its moment cut, and an existing read-only connection can skip schema setup.,
+#   comment=Read newest windows and balances at their source clocks with typed Neon provenance; historical replay retains its moment cut and never promotes an estimate to an independent meter.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
                 until: float | None = None, *, read_only: bool = False) -> list[dict]:
@@ -1455,6 +1468,7 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
     newest reading is the newest one at that moment. None, the default, reads everything as before.
     Ledger snapshots use their sample clock for the series and retain the call
     database's original observation clock for freshness, even after a failed read.
+    Native, hand and pooled Neon readings retain their typed attribution and estimate marker.
     A read-only caller supplies an existing connection and skips schema setup.
     """
     now = time.time() if now is None else now
@@ -1513,7 +1527,7 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
             elif points:
                 pace = _pace_from_segment(_segments(points)[-1], now=now,
                                           resets_at=_num(resets_at), percent_now=points[-1][1],
-                                          limit_value=limit, aim=aim, estimated=ledger)
+                                          limit_value=limit, aim=aim, estimated=ledger or bool(raw.get("estimated")))
             else:
                 pace = None
             row = {"provider": provider, "account": account, "window": window,
@@ -1525,6 +1539,9 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                           "status": str(status or ""), "pace": pace, "peak": peak}
             if ledger:
                 row.update(estimated=True, provider_data=data)
+            elif provider == "neon":
+                row.update(estimated=bool(raw.get("estimated")), provider_data=data,
+                           reading_source=raw.get("reading_source"))
             elif provider == "claude":
                 row.update(reading_source=raw.get("reading_source"), credential_binding=raw.get("credential_binding"),
                            native_quota=raw.get("native_quota"), native_overage=raw.get("native_overage"))

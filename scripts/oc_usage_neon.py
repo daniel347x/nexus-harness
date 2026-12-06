@@ -1,12 +1,14 @@
-"""Local Neon estimate on the subscription-reader seam; no native command or network read.
+"""Neon account observations and pooled history on the existing subscription-reader seam.
 
-Read only the transcript references recorded by our host's hooks, corroborated by
-its immutable invocation rows. The native transcript format is undocumented:
-unrecognized data is unknown, never zero. Cached files contain token scalars only.
+One durable hourly owner invokes the official current-login quota command. Its
+observations retain public attribution and original clocks, never credentials.
+The separate pooled diagnostic reads exact host-recorded transcript references
+and immutable invocation rows. Unrecognized history is unknown, never zero.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 from contextlib import closing
 from datetime import datetime
 import json
@@ -14,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import time
 from urllib.parse import quote
 
@@ -27,6 +30,8 @@ PRICES = (3.0, 0.15, 15.0)  # USD per million fresh input, cache read, output (t
 CALIBRATION_FILE = "neon-manual-calibration.json"
 MANUAL_STALE_AFTER = 15 * 60
 MAX_FUTURE_SKEW = 300  # seconds; covers posture's preamble before neon_usage(now=now)
+NATIVE_INTERVAL = 3600
+NATIVE_STATE = api.STATE_DIR / "neon-native-quota.json"
 NOTES = [
     "Estimate, not Google's quota meter: Ultra $200 provisional API-value allowances are $330 per 5 hours "
     "and $1,139 weekly; fresh / cache read / output prices are $3 / $0.15 / $15 per million tokens.",
@@ -38,6 +43,181 @@ NOTES = [
     "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
 ]
 MODELS = {"gemini-4-neon", "gemini-4-neon-xhigh"}
+
+
+def native_state(cache_dir=api._CACHE_DEFAULT):
+    """Read saved quota observations only; account discovery never invokes the CLI."""
+    target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
+    try:
+        value = json.loads(target.read_text())
+        if not isinstance(value, dict) or value.get("schemaVersion") != 1:
+            raise ValueError()
+        return value
+    except FileNotFoundError:
+        return {"schemaVersion": 1, "accounts": {}}
+    except (OSError, ValueError):
+        return {"schemaVersion": 1, "accounts": {}, "error": "The saved native quota state is unreadable"}
+
+
+def _native_command():
+    """Invoke only the official active-login quota command, never an auth or account switch."""
+    env = {key: value for key, value in os.environ.items() if key not in {
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_ACCESS_TOKEN", "GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}}
+    result = subprocess.run(["agy", "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=30, env=env)
+    if result.returncode:
+        raise api.ProviderError(f"The native quota command exited {result.returncode}; no diagnostic body was retained")
+    return _quota_projection(json.loads(result.stdout))
+
+
+def _quota_projection(value):
+    """Keep quota containers and public scalar fields, never arbitrary native output."""
+    scalar_fields = {"status", "name", "label", "title", "id", "type", "window", "email", "plan_tier",
+                     "remaining_fraction", "remaining_amount", "reset_time", "reset_in_seconds", "disabled"}
+    if isinstance(value, list):
+        return [_quota_projection(row) for row in value if isinstance(row, (dict, list))]
+    if not isinstance(value, dict):
+        return None
+    return {key: _quota_projection(item) if isinstance(item, (dict, list)) else item
+            for key, item in value.items()
+            if key.lower() not in {"token", "access_token", "refresh_token", "credentials", "authorization",
+                                   "password", "secret", "path", "content"}
+            and (isinstance(item, (dict, list)) or key in scalar_fields)}
+
+
+# @beacon[
+#   id=oc-usage-neon@parse_native_quota,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Project the official active-login usage response into Gemini quota windows and public account identity only; no native credentials or arbitrary response body are retained.,
+# ]
+def parse_native_quota(payload, observed_at):
+    """Decode only the native Gemini bucket; preserve unknown identity and reset absence."""
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    if not isinstance(data, dict):
+        raise api.ProviderError("The native quota response has an unknown envelope")
+    identity = data.get("email")
+    for key in ("account", "user"):
+        row = data.get(key)
+        if not identity and isinstance(row, dict):
+            identity = row.get("email")
+    identity = identity.strip().lower() if isinstance(identity, str) and "@" in identity else None
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        raise api.ProviderError("The native quota response has no quota groups")
+    group = next((row for row in groups if isinstance(row, dict) and
+                  (row.get("name") or row.get("label") or row.get("title")) == "Gemini Models"), None)
+    if group is None:
+        raise api.ProviderError("The native quota response has no Gemini Models bucket")
+    windows = []
+    for identifier, kind, seconds, _ in WINDOWS:
+        row = next((row for row in group.get("buckets", []) if isinstance(row, dict)
+                    and row.get("window") == identifier), None)
+        if row is None:
+            raise api.ProviderError(f"The native quota response has no {identifier} Gemini window")
+        fraction = row.get("remaining_fraction")
+        if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
+            raise api.ProviderError("The native quota fraction is unknown")
+        reset = _moment(row.get("reset_time"))
+        reset = reset if reset is not None and reset > 0 else None
+        windows.append({"id": identifier, "label": identifier, "kind": kind, "seconds": seconds,
+                        "unit": "percent", "used": (1 - fraction) * 100, "limit": 100,
+                        "remaining": fraction * 100, "percent_used": (1 - fraction) * 100,
+                        "resets_at": reset, "reset_semantics": "timestamp" if reset else "unknown",
+                        "scope": "account", "model": None})
+    return {"identity": identity, "observed_at": observed_at, "windows": windows,
+            "plan": data.get("plan_tier") if isinstance(data.get("plan_tier"), str) else None}
+
+
+# @beacon[
+#   id=oc-usage-neon@refresh_native_quota,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Reserve one durable provider-wide hour before the official active-login quota read; all callers accounts failures and refreshes share the same lock and attempt clock while earlier observations remain intact.,
+# ]
+def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None):
+    """At most one actual quota invocation per hour, including failed and interrupted attempts."""
+    target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
+    with api._locked(target):
+        state = native_state(cache_dir)
+        clock = time.time() if now is None else now
+        if state.get("error") == "The saved native quota state is unreadable":
+            return state
+        def publish(raw, observed_at):
+            observed = parse_native_quota(raw, observed_at)
+            declaration = state.get("response_declaration")
+            if observed["identity"]:
+                attribution = {"kind": "native_verified"}
+            elif declaration:
+                attribution = declaration
+            else:
+                attribution = {"kind": "unknown"}
+            observed["attribution"] = attribution
+            key = (observed["identity"] or (declaration.get("identity") or "declared:" + declaration["label"]
+                                           if declaration else "unattributed"))
+            state.setdefault("accounts", {})[key] = observed
+            state.update(last_success_at=observed_at, last_observed_account=observed["identity"], error=None)
+        if state.get("next_read_at", 0) > clock:
+            # A corrected decoder can recover the already-read quota projection without another invocation.
+            if state.get("response_observed_at", 0) > state.get("last_success_at", 0):
+                try:
+                    publish(state["response"], state["response_observed_at"])
+                    api._save(target, state)
+                except (KeyError, TypeError, ValueError, api.ProviderError):
+                    pass
+            return state
+        state.update(last_attempt_at=clock, next_read_at=clock + NATIVE_INTERVAL, error=None)
+        from oc_subscriptions import neon_declaration
+        declaration = neon_declaration()
+        api._save(target, state)  # A crash after this reservation still consumes the hour.
+        try:
+            raw = _quota_projection((run or _native_command)())
+            observed_at = time.time() if now is None else now
+            state.update(response=raw, response_observed_at=observed_at,
+                         response_declaration=declaration if declaration == neon_declaration() else None)
+            publish(raw, observed_at)
+        except Exception as error:
+            state["error"] = f"Native quota read failed ({type(error).__name__}); previous observations are retained"
+        api._save(target, state)
+        return state
+
+
+# @beacon[
+#   id=oc-usage-neon@project_neon_reading,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Project cached native manual or pooled evidence at the viewing clock without advancing observation time; retain original windows and clear current figures only after recorded resets.,
+# ]
+def project_neon_reading(reading, now):
+    """One freshness projection for CLI, normalized accounts and cached App readback."""
+    result = copy.deepcopy(reading)
+    data = result.setdefault("provider_data", {})
+    measurement = data.get("measurement")
+    if measurement not in ("native", "manual", "pooled_estimate"):
+        return result
+    observed = result.get("observed_at")
+    if not isinstance(observed, (int, float)):
+        return result
+    age = max(0, now - observed)
+    if measurement == "pooled_estimate":
+        stale = bool(result.get("stale"))
+    else:
+        stale = age > (NATIVE_INTERVAL if measurement == "native" else MANUAL_STALE_AFTER)
+    result.update(age_seconds=age, stale=stale or bool(result.get("error")),
+                  status="stale" if stale or result.get("error") else "ok",
+                  ok=not stale and not result.get("error"))
+    data.update(observation_state=("pooled" if measurement == "pooled_estimate" else
+                                   "historical" if result["stale"] else "current"), expired_windows=[])
+    if not data.get("observed_windows"):
+        data["observed_windows"] = copy.deepcopy(result.get("windows") or [])
+    for window in result.get("windows") or []:
+        reset = window.get("resets_at")
+        if reset is not None and reset <= now:
+            data["expired_windows"].append(window["id"])
+            window.update(used=None, remaining=None, percent_used=None)
+    return result
 
 
 def _moment(value):
@@ -126,7 +306,7 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
 
 # @beacon[
 #   id=oc-usage-neon@read_calls,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Read hook-recorded native token scalars with conversation and step deduplication; strict meter reads include DONE and ERROR planners on known Neon models and admit tokenless ERROR_MESSAGE/SYSTEM rows while ledger recovery also retains separately typed checkpoints with unknown model, launch metadata and explicit partial-source errors, never transcript content.,
 # ]
@@ -234,7 +414,7 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
 
 # @beacon[
 #   id=oc-usage-neon@read_history,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Share the scalar-only native file cache between the strict Neon estimate and token-ledger recovery; every read rechecks the host inventory and file identities, and incomplete recovery is returned with explicit errors rather than a fresh quota value.,
 # ]
@@ -258,8 +438,14 @@ def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partia
         return calls, evidence
 
 
-def calibrate_reading(payload, calls):
-    """Fit allowances from one hand-recorded Gemini bucket; never invoke its native reader."""
+# @beacon[
+#   id=oc-usage-neon@calibrate_reading,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Validate a dated hand reading; fit the pooled host calibration only when calls are supplied and keep named observations independent of pooled history.,
+# ]
+def calibrate_reading(payload, calls=None):
+    """Validate hand evidence; only the legacy host path fits an API-value allowance."""
     if (not isinstance(payload, dict) or payload.get("bucket") != "Gemini Models"
             or not isinstance(payload.get("taken_by"), str) or not payload["taken_by"]):
         raise api.ProviderError("A manual Neon calibration needs the Gemini Models bucket and who took the reading")
@@ -272,9 +458,14 @@ def calibrate_reading(payload, calls):
         if not isinstance(row, dict):
             raise api.ProviderError("A manual Neon window must contain a fraction and reset")
         remaining, reset = row.get("remaining_fraction"), _moment(row.get("resets_at"))
-        if (type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 <= remaining < 1
+        if (type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 <= remaining <= 1
                 or reset is None or not reset - seconds <= observed < reset):
             raise api.ProviderError(f"The manual {identifier} fraction or reset cannot calibrate an allowance")
+        if calls is None:
+            fitted[identifier] = {"remaining_fraction": remaining, "resets_at": reset}
+            continue
+        if remaining == 1:
+            raise api.ProviderError("A full remaining fraction cannot fit the pooled allowance")
         members = [call for call in calls if reset - seconds <= call["at"] <= observed and call["model"] in MODELS]
         counts = [sum(call["tokens"][i] for call in members) for i in range(3)]
         value = sum(n * rate for n, rate in zip(counts, PRICES)) / 1_000_000
@@ -290,7 +481,8 @@ def calibrate_reading(payload, calls):
             "source_record": payload.get("source_record"), "windows": fitted}
 
 
-def _calibration(directory):
+def _calibration(directory, account="host"):
+    """Read one saved observation without assigning pooled history to a named account."""
     path = directory / CALIBRATION_FILE
     try:
         result = json.loads(path.read_text())
@@ -298,6 +490,11 @@ def _calibration(directory):
         return None
     except (OSError, ValueError):
         raise api.ProviderError("The saved manual Neon calibration is unreadable") from None
+    if account != "host":
+        row = (result.get("accounts") or {}).get(account)
+        return calibrate_reading(row) if row is not None else None
+    if isinstance(result, dict) and set(result) <= {"schemaVersion", "accounts"}:
+        return None
     if (not isinstance(result, dict) or result.get("schemaVersion") != 1
             or result.get("observations") != 1 or result.get("bucket") != "Gemini Models"
             or _moment(result.get("observed_at")) is None):
@@ -313,21 +510,36 @@ def _calibration(directory):
 
 # @beacon[
 #   id=oc-usage-neon@import_manual_reading,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Import a hand-recorded Gemini Models fraction reset time and taker, fit n=1 allowances from known native calls in the exact reported windows, and save only the calibration; never run agy usage or schedule a quota read.,
+#   comment=Import dated Gemini Models evidence into the existing observation document; named accounts retain independent hand readings while the host path alone fits pooled allowances, with no native quota invocation.,
 # ]
-def import_manual_reading(payload, *, cache_dir=api._CACHE_DEFAULT, path=None):
-    """A deliberate local input, not an automated native quota command."""
-    calls, _ = read_history(path=path, cache_dir=cache_dir)
+def import_manual_reading(payload, *, account="host", cache_dir=api._CACHE_DEFAULT, path=None):
+    """Save explicit hand evidence without spending the native hourly read."""
+    calls = read_history(path=path, cache_dir=cache_dir)[0] if account == "host" else None
     result = calibrate_reading(payload, calls)
     directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
     target = directory / CALIBRATION_FILE
     with api._locked(target):
-        api._save(target, result)
+        try:
+            saved = json.loads(target.read_text())
+        except FileNotFoundError:
+            saved = {"schemaVersion": 1}
+        if account == "host":
+            result["accounts"] = saved.get("accounts") or {}
+            api._save(target, result)
+        else:
+            saved.setdefault("accounts", {})[account] = payload
+            api._save(target, saved)
     return result
 
 
+# @beacon[
+#   id=oc-usage-neon@parse_neon,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Price pooled native calls into provisional or hand-calibrated windows explicitly scoped to unattributed host history, never one named account or purchased cash.,
+# ]
 def parse_neon(calls, now, calibration=None):
     """Price native counts at or before now; bounded post-now calls are pending, farther ones fail unknown."""
     if calibration and calibration["observed_at"] > now:
@@ -382,7 +594,7 @@ def parse_neon(calls, now, calibration=None):
             "id": identifier, "label": f"{identifier} (estimated)", "kind": kind, "seconds": seconds,
             "unit": "usd", "used": used, "limit": allowance, "remaining": max(0, allowance - used),
             "percent_used": min(percent, 100), "resets_at": reset,
-            "reset_semantics": "timestamp", "scope": "account", "model": None,
+            "reset_semantics": "timestamp", "scope": "product", "model": None,
         })
         rates[identifier] = {}
         for name, horizon in (("h1", 3600), ("h6", 21600)):
@@ -397,7 +609,8 @@ def parse_neon(calls, now, calibration=None):
                               "tokens": [sum(tokens[i] for _, _, tokens in members) for i in range(3)]}
         reset_sources[identifier] = basis
     notes = list(NOTES)
-    data = {"estimated": True, "account_identity": "unknown",
+    data = {"estimated": True, "measurement": "pooled_estimate", "observation_state": "pooled",
+            "account_identity": "unknown",
             "assumed_resets": any(value != "Google hand reading" for value in reset_sources.values()),
             "burn_per_hour": rates, "totals": totals, "calibration_source": "[ap:XFNFQR]",
             "reset_sources": reset_sources, "errored_calls": errored_calls,
@@ -432,52 +645,121 @@ def parse_neon(calls, now, calibration=None):
             "notes": notes, "provider_data": data}
 
 
-def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False, **_):
+# @beacon[
+#   id=oc-usage-neon@read_neon,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Read one persisted native or hand account observation through the existing provider seam, or the separate pooled host estimate; preserve source clocks and unknown identities without invoking quota or switching accounts.,
+# ]
+def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False,
+               account="host", identity=None, **_):
+    """Read one account's cached evidence; only refresh_native_quota owns native invocations."""
+    account = account or "host"
+    identity = identity or _.get("credential_id")
     spec = api.PROVIDERS["neon"]
-    account = api._account(label="host", active=None, binding="Account identity unknown; this host's Neon calls")
+    stamp = api._account(label=account, identity=identity, active=None,
+                         binding="Pooled host history; not a known login" if account == "host" else
+                         "Native public identity" if identity else "Operator label; native identity unknown")
     try:
-        calls, evidence = read_history(path=path, cache_dir=cache_dir, force=force)
         current = time.time() if now is None else now
         directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+        state = native_state(cache_dir)
+        if account != "host":
+            candidates = [(state.get("accounts") or {}).get(identity or account),
+                          (state.get("accounts") or {}).get("declared:" + account)]
+            saved = max((row for row in candidates if row), key=lambda row: row["observed_at"], default=None)
+            manual = _calibration(directory, identity or account)
+            if manual and (not saved or manual["observed_at"] > saved["observed_at"]):
+                windows = [{"id": key, "label": key, "kind": kind, "seconds": seconds, "unit": "percent",
+                            "used": (1 - manual["windows"][key]["remaining_fraction"]) * 100, "limit": 100,
+                            "remaining": manual["windows"][key]["remaining_fraction"] * 100,
+                            "percent_used": (1 - manual["windows"][key]["remaining_fraction"]) * 100,
+                            "resets_at": manual["windows"][key]["resets_at"], "reset_semantics": "timestamp",
+                            "scope": "account", "model": None} for key, kind, seconds, _ in WINDOWS]
+                saved = {"windows": windows, "observed_at": manual["observed_at"]}
+                measurement = "manual"
+            else:
+                measurement = "native"
+            if not saved:
+                reading = api._base_reading(spec, stamp, "Room is unknown; no observation for this account")
+                reading["provider_data"].update(measurement="unknown", observation_state="missing",
+                                                account_identity="known" if identity else "operator_label",
+                                                next_read_at=state.get("next_read_at"))
+                return reading
+            parsed = {"windows": saved["windows"], "plan": saved.get("plan"),
+                      "provider_data": {"measurement": measurement, "estimated": False,
+                                        "account_identity": ("operator_label" if measurement == "manual" else
+                                                             (saved.get("attribution") or {}).get("kind", "unknown")),
+                                        "attribution": saved.get("attribution") or {"kind": "operator_label"},
+                                        "next_read_at": state.get("next_read_at"),
+                                        "last_attempt_at": state.get("last_attempt_at"),
+                                        "last_read_error": state.get("error"),
+                                        "manual_reading": manual if measurement == "manual" else None},
+                      "notes": ["Last observed quota only; Dan switches accounts through the native sign-in flow.",
+                                "No non-active account selector is exposed by agy usage; no account rotation occurs."]}
+            stamp["binding"] = ("Operator-declared attribution; native identity is not verified"
+                                if (saved.get("attribution") or {}).get("kind") == "operator_declared" else
+                                "Native quota observation; account identity unknown" if not identity else stamp["binding"])
+            reading = api._success(spec, stamp, parsed, saved["observed_at"])
+            reading["source"] = "native agy usage · cached account observation" if measurement == "native" else "manual · hand-imported account observation"
+            return project_neon_reading(reading, current)
+        calls, evidence = read_history(path=path, cache_dir=cache_dir, force=force)
+        current = time.time() if now is None else now
         parsed = parse_neon(calls, current, _calibration(directory))
+        parsed["provider_data"].update(next_read_at=state.get("next_read_at"), last_read_error=state.get("error"))
         parsed["provider_data"].update({key: value for key, value in evidence.items() if key != "files"})
-        reading = api._success(spec, account, parsed, current)
+        reading = api._success(spec, stamp, parsed, current)
         reading["estimated"] = True
         if evidence.get("cache_error"):
             reading["notes"].append(evidence["cache_error"])
         return reading
     except Exception as error:  # one failed local source never becomes fresh room or an old estimate
-        reading = api._base_reading(spec, account, f"Neon estimate unknown: {api._safe_error(error)}")
-        reading["estimated"], reading["notes"] = True, list(NOTES)
+        reading = api._base_reading(spec, stamp, f"Neon reading unknown: {api._safe_error(error)}")
+        reading["estimated"], reading["notes"] = account == "host", list(NOTES) if account == "host" else []
+        reading["provider_data"].update(measurement="unknown", observation_state="missing")
         return reading
 
 
+# @beacon[
+#   id=oc-usage-neon@render_neon,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Render named native or hand observations with original clocks and room left, separately from pooled estimated equivalent room and unknown account evidence.,
+# ]
 def render_neon(reading):
-    lines = ["Neon · estimated · account identity unknown", *api.source_lines(reading)]
-    if not reading.get("ok"):
-        return lines + [str(reading.get("error") or "Usage is unknown")]
+    data = reading.get("provider_data") or {}
+    kind = data.get("measurement", "unknown")
+    label = (reading.get("account") or {}).get("label") or "host"
+    lines = [f"Neon · {label} · " + ("pooled estimate · account identity unknown" if kind == "pooled_estimate" else
+             f"{kind} · {data.get('observation_state', 'missing')}"), *api.source_lines(reading)]
+    if not reading.get("windows"):
+        return lines + [str(reading.get("error") or "Room is unknown")]
     from oc_usage import when
     for window in reading["windows"]:
         basis = ((reading.get("provider_data") or {}).get("reset_sources") or {}).get(window["id"])
-        reset_label = "recorded reset" if basis == "Google hand reading" else "inferred reset"
-        lines.append(f"   {window['label']}: {api.fmt_percent(window['percent_used'])} used "
-                     f"· ${window['used']:.2f} / ${window['limit']:g} API value "
-                     f"· {reset_label} {when(window['resets_at'])}")
+        reset_label = "recorded reset" if kind != "pooled_estimate" or basis == "Google hand reading" else "inferred reset"
+        used = window.get("percent_used")
+        room = "room unknown" if used is None else f"{api.fmt_percent(100 - used)} left · {api.fmt_percent(used)} used"
+        value = (f" · ${window['used']:.2f} / ${window['limit']:g} API value" if kind == "pooled_estimate" and used is not None else "")
+        lines.append(f"   {window['label']}: {room}{value} · {reset_label} {when(window.get('resets_at'))}")
     return lines
 
 
 # @beacon[
 #   id=oc-usage-neon@neon_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; count errored known-model planner debits, admit tokenless ERROR_MESSAGE/SYSTEM rows, exclude bounded post-clock calls as pending, preserve the manual reading's true age, fail unknown on bad or far-future sources, and never run a native quota command or alter a host.,
+#   comment=Reuse provider dispatch for cached account observations or the pooled token estimate; native quota invocations belong only to the global hourly owner and this read never switches accounts.,
 # ]
 def neon_usage(**kwargs):
+    """Use the existing provider dispatch, including public identity references, without a quota bypass."""
+    if "identity" in kwargs:
+        kwargs["credential_id"] = kwargs.pop("identity")
     return api.read_provider("neon", **kwargs)
 
 
 api.register_provider({
-    "id": "neon", "registry_only": True,  # Explicit posture reader; ordinary usage enrolment is not part of this job.
+    "id": "neon",
     "read": _read_neon, "render": render_neon, "source": SOURCE,
     "capabilities": {
         "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
@@ -490,10 +772,22 @@ api.register_provider({
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--account", default="neon:host", help="enrolled Neon account; host is pooled diagnostic history")
     parser.add_argument("--import-reading", type=Path,
                         help="import a hand-recorded Gemini Models reading; never invokes the native quota command")
     args = parser.parse_args()
+    import oc_subscriptions as subs
+    if args.account != "neon:host":
+        selected = subs.account(args.account)
+        if selected.provider != "neon":
+            parser.error("--account must name a Neon subscription")
+        identity = selected.credentials[0].get("id")
+        label = selected.label
+    else:
+        label, identity = "host", None
     if args.import_reading:
-        import_manual_reading(json.loads(args.import_reading.read_text()))
-    result = neon_usage()
+        import_manual_reading(json.loads(args.import_reading.read_text()), account=identity or label)
+    else:
+        refresh_native_quota()
+    result = neon_usage(account=label, identity=identity)
     print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(render_neon(result)))

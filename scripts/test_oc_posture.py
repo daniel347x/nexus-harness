@@ -47,10 +47,11 @@ def state_dir(tmp_path, monkeypatch):
     state.mkdir()
     monkeypatch.setattr(posture, "STATE_DIR", state)
     monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "absent-subscriptions.json"))
-    monkeypatch.setattr(posture, "neon_usage", lambda **kwargs: {
+    monkeypatch.setattr(posture, "subscription_readings", lambda *args, **kwargs: [{
         "ok": False, "source": "estimated · offline fixture", "notes": ["Estimate; account identity unknown."],
         "error": "No local fixture records; room is unknown", "windows": [], "age_seconds": None,
-    })
+        "id": "neon:host", "account": {"label": "host"}, "provider_data": {"estimated": True},
+    }])
     return state
 
 
@@ -155,8 +156,9 @@ def test_neon_estimate_uses_the_existing_band_math(tmp_path, monkeypatch, points
         "model": "gemini-4-neon-xhigh", "step_index": 1, "created_at": M1 - HOUR,
         "input_tokens": tokens, "cache_read_tokens": 0, "output_tokens": 0,
     }, "native-fixture")], M1)
-    reading = {"ok": True, "stale": False, "age_seconds": 0, "source": "estimated · fixture", **parsed}
-    monkeypatch.setattr(posture, "neon_usage", lambda **kwargs: reading)
+    reading = {"ok": True, "stale": False, "age_seconds": 0, "source": "estimated · fixture",
+               "id": "neon:host", "account": {"label": "host"}, **parsed}
+    monkeypatch.setattr(posture, "subscription_readings", lambda *args, **kwargs: [reading])
     conn = f3_ledger(tmp_path / "estimated-native.db")
     try:
         report = build(conn, replay=False, cards={})
@@ -176,7 +178,7 @@ def test_neon_estimate_uses_the_existing_band_math(tmp_path, monkeypatch, points
 
 
 def test_historical_posture_never_reads_todays_neon_estimate(tmp_path, monkeypatch):
-    monkeypatch.setattr(posture, "neon_usage", lambda **kwargs: pytest.fail("No live source during replay"))
+    monkeypatch.setattr(posture, "subscription_readings", lambda *args, **kwargs: pytest.fail("No live source during replay"))
     conn = f3_ledger(tmp_path / "replay-native.db")
     try:
         report = build(conn, replay=True)

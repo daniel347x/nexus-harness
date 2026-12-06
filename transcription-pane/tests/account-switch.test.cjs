@@ -84,6 +84,12 @@ function panel() {
   buttonRow.appendChild = function (node) { this.children.push(node); buttons.push(node); };
   const viewing = element(), switchButton = element(), cancel = element(), quotas = element(), quotaStatus = element(), refresh = element();
   const renewalControls = element();
+  const neonRowsHost = element();
+  const neon = {
+    attrs: {},
+    querySelector(selector) { return selector === '[data-neon-rows]' ? neonRowsHost : null; },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+  };
   switchButton.parentNode = buttonRow;
   const parts = {
     '[data-account-current]': current,
@@ -105,7 +111,7 @@ function panel() {
     getAttribute(name) { return this.attrs[name] ?? null; },
   };
   return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, cancel, quotas, quotaStatus,
-    refresh, renewalControls, header: element() };
+    refresh, renewalControls, header: element(), neon, neonRows: neonRowsHost };
 }
 
 function accounts({ selected = 'personal', epoch = 4, available = true, installed = true, operation = null, error = null,
@@ -158,6 +164,74 @@ function quotaNoGood(label) {
       error:'usage endpoint: HTTP 429', account:{label} } };
 }
 
+test('Neon room-left rows are read-only and come from an already-fetched usage response', async () => {
+  const now = 1800000000;
+  const neon = { accounts: [
+    { id: 'neon:personal', provider: 'neon', ok: true, status: 'ok', stale: false, source: 'agy usage --json',
+      observed_at: now - 900, age_seconds: 900, error: null,
+      account: { label: 'personal', identity: 'personal@example.test', active: true, binding: 'operator label', plan: 'Ultra $200 (assumed)' },
+      windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'usd', used: 12, limit: 20, remaining: 8,
+        percent_used: 40, resets_at: now + 7200, reset_semantics: 'timestamp', scope: 'product', model: null },
+        { id: '5h', label: '5h', kind: 'rolling_5h', unit: 'percent', used: null, limit: 100, remaining: null,
+          percent_used: null, resets_at: now - 600, reset_semantics: 'timestamp', scope: 'account', model: null }],
+      provider_data: { measurement: 'native', observation_state: 'current', expired_windows: ['5h'],
+        observed_windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'usd', used: 12, limit: 20,
+          remaining: 8, percent_used: 40, resets_at: now + 7200, reset_semantics: 'timestamp', scope: 'product', model: null },
+          { id: '5h', label: '5h', kind: 'rolling_5h', unit: 'percent', used: 20, limit: 100, remaining: 80,
+            percent_used: 20, resets_at: now - 600, reset_semantics: 'timestamp', scope: 'account', model: null }],
+        next_read_at: now + 2700, manual_reading: null, reset_sources: { weekly: 'native quota read' },
+        attribution: { kind: 'operator_declared', label: 'personal', declared_at: now - 86400, identity: null } } },
+    { id: 'neon:host', provider: 'neon', ok: true, status: 'ok', stale: false, source: 'local usage estimate',
+      observed_at: now - 3600, age_seconds: 3600, error: null,
+      account: { label: 'host', identity: null, active: null, binding: 'Account identity unknown', plan: 'Ultra $200 (assumed)' },
+      windows: [{ id: 'five_hour', label: 'five_hour (estimated)', kind: 'rolling_5h', unit: 'usd', used: 9, limit: 20,
+        remaining: 11, percent_used: 45, resets_at: now + 1800, reset_semantics: 'timestamp', scope: 'product', model: null }],
+      provider_data: { measurement: 'pooled_estimate', observation_state: 'pooled', expired_windows: [],
+        next_read_at: now + 2700, manual_reading: null, reset_sources: { five_hour: 'Google hand reading' } } },
+    { id: 'neon:work', provider: 'neon', ok: false, status: 'stale', stale: true, source: 'agy usage --json',
+      observed_at: now - 7200, age_seconds: 7200, error: null,
+      account: { label: 'work', identity: null, active: null, binding: 'operator label', plan: null },
+      windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'percent', used: null, limit: 100,
+        remaining: null, percent_used: null, resets_at: now + 3600, reset_semantics: 'timestamp', scope: 'account', model: null }],
+      provider_data: { measurement: 'native', observation_state: 'historical', expired_windows: [],
+        observed_windows: [{ id: 'weekly', label: 'weekly', kind: 'weekly', unit: 'percent', used: 55, limit: 100,
+          remaining: 45, percent_used: 55, resets_at: now + 3600, reset_semantics: 'timestamp', scope: 'account', model: null }],
+        next_read_at: null, manual_reading: null, reset_sources: null } },
+  ], generated_at: now - 60, refreshing: false, error: null, next_read_at: now + 2700 };
+  const page = boot({ quotaRoute: (label) => ({ status: 200, body: { ...quota(label), neon } }) });
+  let text = '';
+  for (let i = 0; i < 30 && !/60% left/.test(text); i++) {
+    await tick();
+    text = page.ui.neonRows.children.map(node => node.outerHTML).join('|');
+  }
+  assert.match(text, /60% left/);
+  assert.match(text, /80% left at last observation/);
+  assert.match(text, /reset passed/);
+  assert.match(text, /45% left at last observation/);
+  assert.match(text, /historical/);
+  assert.match(text, /current room unknown/);
+  assert.match(text, /native last reading/);
+  assert.match(text, /pooled estimated equivalent room/);
+  assert.match(text, /not cash and not a named account/);
+  assert.match(text, /room unknown/);
+  assert.match(text, /operator-declared as personal/);
+  assert.match(text, /not native identity verification/);
+  assert.match(text, /operator-declared active login/);
+  assert.match(text, /agy acp --login/);
+  assert.match(text, /subscriptions use neon:LABEL --mode record/);
+  assert.match(text, /Next native Neon read/);
+  const before = page.requests.length, posts = page.requests.filter(request => request.method !== 'GET').length;
+  page.api.get(page.ui.root).paintQuota();
+  await tick();
+  assert.equal(page.requests.length, before, 'Neon paint adds no request');
+  assert.equal(posts, 0, 'Neon offers no switch or write');
+  assert.equal(page.ui.neon.attrs['data-stale'], 'false');
+  const missing = page.api.neonRows(undefined, now).map(node => node.outerHTML).join('|');
+  assert.match(missing, /unknown/, 'an old server or missing block stays visibly unknown');
+  const made = page.api.neonRows(neon, now);
+  assert.equal(made.some(node => /button/i.test(String(node.className))), false, 'the builder creates no controls');
+});
+
 function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, statusRoute, renewalRoute, clock } = {}) {
   const ui = panel();
   const requests = [], events = [], timers = [];
@@ -166,7 +240,10 @@ function boot({ routes, storage = new Map(), body = accounts(), quotaRoute, stat
   const document = {
     readyState: 'complete',
     querySelectorAll(selector) { return selector === '[data-oc-accounts]' ? [ui.root] : []; },
-    querySelector(selector) { return renewalRoute && selector === '[data-claude-login-header]' ? ui.header : null; },
+    querySelector(selector) {
+      if (selector === '[data-neon-accounts]') return ui.neon;
+      return renewalRoute && selector === '[data-claude-login-header]' ? ui.header : null;
+    },
     createElement() { return element(); },
     addEventListener() {},
     dispatchEvent(event) { events.push(event); return true; },

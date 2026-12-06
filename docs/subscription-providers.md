@@ -287,6 +287,16 @@ Add the row to 💱 THE RATE CARD [ap:I7KY90] from the research's proposed row, 
 
 ## 7 · A second account at a provider we already use
 
+- **Neon on the official native CLI.** Use the existing registry with
+  `oc.sh subscriptions enroll neon:LABEL` (optional public `--identity`, never a credential).
+  Dan signs in himself using `agy acp --login`, then
+  `oc.sh subscriptions use neon:LABEL --mode record` records his declaration without changing
+  authentication. Ordinary usage, posture and the App show that account's persisted last
+  observation with its time and operator-declared attribution. The native usage command has
+  no supported non-active selector: the one global hourly read uses only the current login;
+  other observations persist. Unknown accounts are not free capacity, and the separate pooled
+  token estimate is not copied into them. Full source, fallback and timing details:
+  [usage-db.md](usage-db.md#neon-account-quota-and-the-hourly-native-read).
 - **One at a time.** Dan saves the second credential on the same integration. `oc.sh subscriptions list` prints a
   ready registry entry for an unreferenced credential; add it (a second account with that credential's `id`), and both
   readings appear. Running sessions follow the active credential; switch with `opencode auth switch ‹integration›

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -34,7 +35,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "ledger")
+PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "neon", "ledger")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STATUSES = {"disabled", "auth_needed", "rate_limited", "refresh_triggered", "ok", "stale", "unavailable"}
 RENEW_VALUES = {"auto", "deliberate", "never"}
@@ -53,6 +54,7 @@ SOURCE = {
     "opendesign": "Open Design funding-check + billing summary · saved Vela control login",
     "opencode-go": "inference/go/v1/usage · OpenCode saved credential",
     "commandcode": "v1/billing/credits + v1/usage/summary · OpenCode saved credential",
+    "neon": "native agy quota observations and separate pooled local estimate",
     "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
@@ -70,6 +72,12 @@ ALLOWED_PROVIDER_DATA = {
                     "wallet_total_usd", "wallet_period_start", "wallet_period_end"},
     "opencode-go": {"window_statuses"},
     "commandcode": {"window_statuses", "period_start", "period_end", "purchased_credits", "free_credits", "error_status"},
+    "neon": {"measurement", "observation_state", "estimated", "account_identity", "expired_windows",
+             "next_read_at", "last_attempt_at", "last_read_error", "manual_reading", "assumed_resets",
+             "burn_per_hour", "totals", "calibration_source", "reset_sources", "errored_calls",
+             "pending_future_calls", "pending_future_skew_limit_seconds", "pending_future_max_skew_seconds",
+             "manual_reading_age_seconds", "manual_reading_stale", "native_invocations", "host_invocations",
+             "plan_tiers", "cache_hits", "attribution", "observed_windows"},
     "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
@@ -262,7 +270,7 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
         refs = row.get("credentials")
         if not isinstance(refs, list) or not refs:
             raise _account_error(path, index, account_id, "credentials", "must be a non-empty array")
-        if adapter.credential_kind in ("enrolled", "ledger", "vela") and len(refs) != 1:
+        if adapter.credential_kind in ("enrolled", "ledger", "vela", "local") and len(refs) != 1:
             raise _account_error(path, index, account_id, "credentials",
                                  f"{adapter.credential_kind} accounts take exactly one reference")
         clean_refs = []
@@ -274,11 +282,24 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
             if kind != adapter.credential_kind:
                 raise _account_error(path, index, account_id, where + ".kind",
                                      f"{provider} allows only {adapter.credential_kind!r}")
-            allowed = {"kind"} if kind in ("enrolled", "ledger", "vela") else {"kind", "integration", "id", "name"}
+            allowed = ({"kind"} if kind in ("enrolled", "ledger", "vela") else
+                       {"kind", "id"} if kind == "local" else {"kind", "integration", "id", "name"})
             extra = sorted(set(ref) - allowed)
             if extra:
                 raise _account_error(path, index, account_id, where, f"unknown field(s): {', '.join(extra)}")
             clean = dict(ref)
+            if kind == "local":
+                identity = ref.get("id")
+                if identity is not None and (not isinstance(identity, str) or not identity.strip()):
+                    raise _account_error(path, index, account_id, where + ".id", "must be public identity text or null")
+                if provider == "neon" and label in ("host", "unattributed") and identity is not None:
+                    raise _account_error(path, index, account_id, where + ".id", "that identifier names diagnostic evidence, not a login")
+                clean["id"] = identity.strip().lower() if identity else None
+                if identity:
+                    key = f"{provider}:{clean['id']}"
+                    if key in credential_owners:
+                        raise _account_error(path, index, account_id, where + ".id", "identity is already enrolled")
+                    credential_owners[key] = account_id
             if kind == "opencode":
                 if ref.get("integration") != adapter.integration:
                     raise _account_error(path, index, account_id, where + ".integration",
@@ -320,6 +341,10 @@ def _validate_file(path: Path) -> tuple[list[Account], bool]:
             detail = _ledger_settings_error(settings)
             if detail:
                 raise _account_error(path, index, account_id, "settings", detail)
+        if provider == "neon" and settings.get("selected_at") is not None:
+            value = settings["selected_at"]
+            if not _number(value) or value <= 0:
+                raise _account_error(path, index, account_id, "settings.selected_at", "must be a positive timestamp")
         result.append(Account(provider, label, account_id, enabled, plan, tuple(clean_refs),
                               {**adapter.settings, **settings}, "file"))
     return result, True
@@ -396,6 +421,26 @@ def _discover_opencode(ctx: Context, provider: str) -> list[Account]:
                     dict(ADAPTERS[provider].settings), "discovered")]
 
 
+# @beacon[
+#   id=oc-subscriptions@discover_neon,
+#   slice_labels=opc-basic,opc-neon-usage,
+#   kind=ast,
+#   comment=Discover persisted Neon public or operator-declared account observations through the existing registry merge; listing never reads live quota and explicit identity bindings suppress duplicate aliases.,
+# ]
+def _discover_neon(ctx: Context) -> list[Account]:
+    """Discover only persisted public identities; listing accounts never invokes native quota."""
+    import oc_usage_neon as neon
+    rows = [Account("neon", "host", "neon:host", True, None, ({"kind": "local", "id": None},), {}, "discovered")]
+    for identity, reading in (neon.native_state().get("accounts") or {}).items():
+        attribution = reading.get("attribution") or {}
+        label = (attribution.get("label") if attribution.get("kind") == "operator_declared" else
+                 "unattributed" if identity == "unattributed" else "login-" + hashlib.sha256(identity.encode()).hexdigest()[:10])
+        rows.append(Account("neon", label, f"neon:{label}", True, reading.get("plan"),
+                            ({"kind": "local", "id": reading.get("identity") or attribution.get("identity")},),
+                            {"selected_at": None}, "discovered"))
+    return rows
+
+
 def _merge(file_accounts: list[Account], path: Path, source: str, error: str | None,
            warnings: list[str], ctx: Context) -> Registry:
     merged: list[Account] = []
@@ -416,7 +461,9 @@ def _merge(file_accounts: list[Account], path: Path, source: str, error: str | N
             continue
         merged.extend(entries)
         mentioned = {a.label for a in entries}
-        merged.extend(a for a in discovered if a.label not in mentioned)
+        identities = {ref.get("id") for a in entries for ref in a.credentials if ref.get("kind") == "local" and ref.get("id")}
+        merged.extend(a for a in discovered if a.label not in mentioned and not
+                      any(ref.get("kind") == "local" and ref.get("id") in identities for ref in a.credentials))
     return Registry(merged, source, str(path), error, notes)
 
 
@@ -764,11 +811,15 @@ def _normalize_banked(rows: Any) -> list[dict] | None:
 #   id=oc-subscriptions@static_capabilities,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Declare each adapter's meter scope and account semantics; OpenCode Go and Command Code cover their whole routes with real windows while extra-usage and concurrency remain unknown unless the provider reports them.,
+#   comment=Declare account coverage and selection semantics; Neon observations retain manual native selection while its separate pooled host reader alone covers unattributed calls.,
 # ]
 def _static_capabilities(provider: str, account: Account, raw: dict | None = None) -> dict:
     """Static reader coverage with only provider-supported dynamic account capabilities."""
     common = {"read_usage": True, "concurrency_limit": None}
+    if provider == "neon":
+        return {**common, "quota_kind": "windows", "renew": "none", "switch_modes": ["manual", "record"],
+                "running_account_semantics": "unknown", "switch_spends_quota": False, "at_limit": "unknown",
+                "model_families": ["antigravity/"] if account is None or account.label == "host" else []}
     if provider == "claude":
         extra = (raw or {}).get("extra_usage") if isinstance(raw, dict) else None
         enabled = isinstance(extra, dict) and extra.get("is_enabled") is True and extra.get("spend_limit_reached") is not True
@@ -825,7 +876,7 @@ def _wake_renew(provider: str) -> str:
 
 # @beacon[
 #   id=oc-subscriptions@conform,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Conform one provider reading to the normalized envelope, filling missing fields and dropping non-allowlisted provider data without inventing zero quota.,
 # ]
@@ -1147,7 +1198,7 @@ def _read_chatgpt_raw(account: Account, options: ReadOptions, ctx: Context) -> d
 
 
 def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Context) -> dict:
-    """Call the saved-credential reader, or Open Design's local Vela control login, never by a display label.
+    """Call the existing provider reader; Neon uses cached public identity, never a credential.
     An ordinary read hands its result to the declared meter wake; forced reads never wake."""
     import oc_usage
     credential_id = account.credentials[0].get("id")
@@ -1169,6 +1220,9 @@ def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Co
         raw = oc_usage.oc_usage_go.go_usage(credential_id=credential_id, force=options.force)
     elif provider == "commandcode":
         raw = oc_usage.oc_usage_cmdcode.cmdcode_usage(credential_id=credential_id, force=options.force)
+    elif provider == "neon":
+        import oc_usage_neon
+        raw = oc_usage_neon.neon_usage(account=account.label, identity=credential_id, now=ctx.now)
     elif provider == "ledger":
         raw = oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
     else:
@@ -1209,9 +1263,9 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@ADAPTERS,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Built-in adapters in display order with saved credential references; OpenCode Go and Command Code read their actual account windows and Open Design uses the Vela control login. The final ledger adapter remains an explicitly estimated source for configured coverage only.,
+#   comment=Built-in account adapters in display order; Neon joins persisted public identities and operator labels to the existing local meter without credential extraction or an automated account switch.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
@@ -1239,6 +1293,11 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("commandcode", "Command Code", "opencode", "commandcode", {}, "commandcode",
             _new_discover("commandcode"), _new_active("commandcode"), _new_reader("commandcode"),
             _new_normalize, _new_capabilities("commandcode")),
+    Adapter("neon", "Neon", "local", None, {"selected_at": None}, "neon", _discover_neon,
+            lambda rows, ctx: {a.id: (None if a.label in ("host", "unattributed") else a.label == (neon_declaration() or {}).get("label")
+                                      if neon_declaration() else None) for a in rows},
+            _new_reader("neon"), _new_normalize,
+            _new_capabilities("neon")),
     Adapter("ledger", "Usage-ledger estimate", "ledger", None,
             {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
             lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
@@ -1321,9 +1380,13 @@ def _read_selected(registry: Registry, provider: str | None = None, *, providers
 #   id=oc-subscriptions@read_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one account through its adapter and return the complete normalized reading; provider exceptions become secret-free unavailable readings.,
+#   comment=Read one normalized account through its adapter; Neon shares the durable hourly refresh before discovery and failures remain secret-free evidence.,
 # ]
 def read_usage(ref: str, *, force: bool = False, renew: str = "auto") -> dict:
+    """Read one normalized account; Neon refreshes only through the shared hourly owner."""
+    if ref.startswith("neon:"):
+        import oc_usage_neon
+        oc_usage_neon.refresh_native_quota()
     if renew not in RENEW_VALUES:
         raise RegistryError(f"renew must be one of {', '.join(sorted(RENEW_VALUES))}")
     ctx = Context()
@@ -1333,11 +1396,15 @@ def read_usage(ref: str, *, force: bool = False, renew: str = "auto") -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@read_all,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Read every selected account with providers concurrent and each provider's accounts sequential, sharing one per-call Context and fixed output order.,
+#   comment=Read selected normalized accounts in fixed order; Neon callers share one persistent hourly quota allowance before account discovery.,
 # ]
 def read_all(provider: str | None = None, *, force: bool = False, renew: str = "auto") -> list[dict]:
+    """Read normalized accounts, including cached Neon observations with one global hourly refresh."""
+    if provider is None or provider == "neon":
+        import oc_usage_neon
+        oc_usage_neon.refresh_native_quota()
     return _read_selected(_current_registry(), provider, force=force, renew=renew)
 
 
@@ -1376,11 +1443,14 @@ def _snapshot_from_readings(registry: Registry, readings: list[dict], generated_
 #   id=oc-subscriptions@snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the cache-first registry snapshot in adapter order with registry metadata, per-provider active ids and every normalized account reading.,
+#   comment=Build the normalized account snapshot; Neon uses its sole hourly owner and operator-declared selection stays distinct from native identity verification.,
 # ]
 def snapshot(provider: str | None = None, *, force: bool = False) -> dict:
     if provider is not None and provider not in ADAPTERS:
         raise RegistryError(f"unknown provider {provider!r}; built-in: {', '.join(PROVIDERS)}")
+    if provider is None or provider == "neon":
+        import oc_usage_neon
+        oc_usage_neon.refresh_native_quota()
     registry = _current_registry()
     ctx = Context()
     readings = _read_selected(registry, provider, force=force, renew="never" if force else "auto", ctx=ctx)
@@ -1401,6 +1471,7 @@ UNSUPPORTED_SWITCH_REASONS = {
     "opendesign": "the meter reads the saved Vela prod control login; inference keeps its separate OpenCode key",
     "opencode-go": "no second Go subscription is enrolled to prove activation and rollback",
     "commandcode": "no second Command Code subscription is enrolled to prove activation and rollback",
+    "neon": "Dan selects the account through the official native sign-in flow; no automatic switching is implemented",
     "ledger": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
 }
 
@@ -1575,11 +1646,26 @@ SWITCHES: dict[str, Callable] = {"claude": _switch_claude, "chatgpt": _switch_ch
 #   id=oc-subscriptions@switch_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Switch Claude new-work or ChatGPT active accounts through their existing proof/rollback engines; Claude migrate returns the Manager command and the other four providers stay honestly unsupported.,
+#   comment=Use existing Claude and GPT selection engines or Neon's native sign-in instructions; explicit mode record writes a dated operator declaration and changes no authentication.,
 # ]
 def switch_account(ref: str, mode: str | None = None, *, expected_active: str | None = None) -> dict:
+    """Use existing selection engines; Neon returns explicit native sign-in instructions only."""
     registry = _current_registry()
     item = _resolve_account(registry, ref)
+    if item.provider == "neon":
+        if mode == "record":
+            declaration = declare_neon(ref)
+            return _switch_result(item, "record", "confirmed", False, None,
+                                  "Recorded your declaration of the current native login. "
+                                  "Authentication was not changed or independently verified.",
+                                  proof=declaration)
+        if mode not in (None, "manual"):
+            raise RegistryError("Neon selection supports manual sign-in instructions or mode record after you sign in")
+        return _switch_result(item, "manual", "manager_action", False, None,
+                              "Run the official native sign-in command and choose the intended account. "
+                              "The registry did not change authentication; running work is not interrupted.",
+                              command="agy acp --login",
+                              proof={"identity": item.credentials[0].get("id"), "label": item.label})
     modes = SWITCH_MODES.get(item.provider, ())
     selected_mode = (modes[0] if modes else None) if mode is None else mode
     wrapper = SWITCHES.get(item.provider)
@@ -1685,6 +1771,75 @@ def _enrolment_problems() -> tuple[list[str], list[str]]:
     return problems, notes
 
 
+# @beacon[
+#   id=oc-subscriptions@enroll_neon,
+#   slice_labels=opc-basic,opc-neon-usage,
+#   kind=ast,
+#   comment=Enroll a Neon operator label and optional public identity in the existing private subscription registry, preserving other accounts and leaving native authentication unchanged.,
+# ]
+def enroll_neon(ref: str, identity: str | None = None) -> dict:
+    """Write metadata only; neither sign in nor read quota or credentials."""
+    provider, _, label = ref.partition(":")
+    if provider != "neon" or not LABEL_RE.fullmatch(label) or label in ("host", "unattributed"):
+        raise RegistryError("enroll takes neon:LABEL; host and unattributed are diagnostic identifiers")
+    identity = identity.strip().lower() if identity else None
+    where = registry_path()
+    import oc_usage_api
+    with oc_usage_api._locked(where):
+        rows, exists = _validate_file(where)
+        if identity and any(a.provider == "neon" and a.label != label and
+                            a.credentials[0].get("id") == identity for a in rows):
+            raise RegistryError("that public identity is already enrolled under another label")
+        raw = json.loads(where.read_text()) if exists else {"schemaVersion": 1, "accounts": []}
+        entry = next((a for a in raw["accounts"] if a["provider"] == "neon" and a["label"] == label), None)
+        if entry is None:
+            entry = {"provider": "neon", "label": label}
+            raw["accounts"].append(entry)
+        entry["credentials"] = [{"kind": "local", "id": identity}]
+        oc_usage_api._save(where, raw)
+    return {"ok": True, "id": ref, "identity": identity, "native_authentication_changed": False}
+
+
+def neon_declaration() -> dict | None:
+    """The one current operator declaration in the existing registry, not native identity proof."""
+    try:
+        rows, _ = _validate_file(registry_path())
+    except RegistryError:
+        return None
+    selected = [row for row in rows if row.provider == "neon" and row.enabled and row.settings.get("selected_at")]
+    row = max(selected, key=lambda item: item.settings["selected_at"]) if selected else None
+    return ({"kind": "operator_declared", "label": row.label, "identity": row.credentials[0].get("id"),
+             "declared_at": row.settings["selected_at"]} if row else None)
+
+
+# @beacon[
+#   id=oc-subscriptions@declare_neon,
+#   slice_labels=opc-basic,opc-neon-usage,
+#   kind=ast,
+#   comment=Record one explicit operator-declared current Neon label after native sign-in, with its clock; change no authentication and never retroactively attribute an earlier unknown quota observation.,
+# ]
+def declare_neon(ref: str, *, now=None) -> dict:
+    """Persist a human declaration, not an automatic switch or an identity verification."""
+    where = registry_path()
+    import oc_usage_api
+    with oc_usage_api._locked(where):
+        rows, _ = _validate_file(where)
+        item = next((row for row in rows if row.id == ref and row.provider == "neon"
+                     and row.label not in ("host", "unattributed")), None)
+        if item is None:
+            raise RegistryError("record an enrolled Neon label after signing in through the native CLI")
+        raw = json.loads(where.read_text())
+        stamp = time.time() if now is None else now
+        for row in raw["accounts"]:
+            if row["provider"] == "neon":
+                row.setdefault("settings", {}).pop("selected_at", None)
+                if row["label"] == item.label:
+                    row["settings"]["selected_at"] = stamp
+        oc_usage_api._save(where, raw)
+    return {"kind": "operator_declared", "label": item.label, "identity": item.credentials[0].get("id"),
+            "declared_at": stamp}
+
+
 def _check_command(as_json: bool) -> int:
     where = registry_path()
     problems: list[str] = []
@@ -1728,7 +1883,7 @@ def _check_command(as_json: bool) -> int:
 #   id=oc-subscriptions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The oc.sh subscriptions CLI: list/check, the normalized snapshot, and use through the existing Claude and ChatGPT engines.,
+#   comment=Read normalized subscriptions, enroll Neon public metadata in the existing registry, and route explicit selection to native engines or Neon's manual sign-in instructions.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh subscriptions", description=__doc__.splitlines()[0])
@@ -1743,6 +1898,10 @@ def main(argv: list[str] | None = None) -> int:
     use.add_argument("ref")
     use.add_argument("--mode")
     use.add_argument("--json", action="store_true")
+    enroll = sub.add_parser("enroll")
+    enroll.add_argument("ref")
+    enroll.add_argument("--identity", help="public native account identity, not a credential")
+    enroll.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "list":
         return _list_command(args.json)
@@ -1752,6 +1911,13 @@ def main(argv: list[str] | None = None) -> int:
         return _snapshot_command(args)
     if args.command == "use":
         return _use_command(args)
+    if args.command == "enroll":
+        try:
+            result = enroll_neon(args.ref, args.identity)
+        except RegistryError as error:
+            parser.error(str(error))
+        print(json.dumps(result) if args.json else f"Enrolled {result['id']}; native authentication is unchanged")
+        return 0
     return 2
 
 
