@@ -54,7 +54,8 @@ class RowsHost(InertHost):
         idx = self.projection
         result = dict(epoch=self.epoch if self.status != 'absent' else None,
             status=self.status if self.status != 'absent' else 'queued', counts=self.counts,
-            as_of=len(self.events), built_through=len(self.events))
+            as_of=len(self.events), built_through=len(self.events),
+            source_revision=idx.source_revision or 0, source_complete=idx.source_complete)
         limit = min(params.get('limit', 100), 500)
         if method == 'rows_changed':
             limit = min(limit, self.change_page_size)

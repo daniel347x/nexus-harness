@@ -39,6 +39,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
+from claude_headless import errors as host_errors, rows as host_rows  # noqa: E402
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
@@ -56,6 +57,55 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
                            projection, result_projection, scalar, utf8_tail, open_contained,
                            thinking_projection, HistoryBlocks, check_history_mode)
+
+EVENT_NOT_RETAINED = getattr(host_errors, 'EVENT_NOT_RETAINED', 'event_not_retained')
+RAW_UNAVAILABLE = getattr(host_errors, 'RAW_UNAVAILABLE', 'raw_unavailable')
+
+_SOURCE_LOSS_DIAGNOSTICS = frozenset((
+    'short-read', 'raw_reconciliation_gap', 'unsupported_frame',
+    'malformed_frame', 'unknown_frame', 'source-limit',
+    EVENT_NOT_RETAINED, RAW_UNAVAILABLE,
+))
+_PROJECT_THROUGH_HAS_DOMAIN = 'domain' in inspect.signature(host_rows.project_through).parameters
+
+
+def _replay_complete(page, domain):
+    """Frozen schema-1 replay-coverage predicate (used before Host exports rows.replay_complete)."""
+    if not isinstance(page, dict):
+        return False
+    if not page.get('gap'):
+        return True
+    ret = page.get('retention')
+    return (isinstance(ret, dict) and ret.get('schema') == 1
+            and isinstance(ret.get('complete'), dict)
+            and ret['complete'].get(domain) is True)
+
+
+replay_complete = getattr(host_rows, 'replay_complete', _replay_complete)
+
+
+def _retention_revision(page):
+    """Own-sid schema-1 working-store revision from a replay page, 0 when absent, or None if malformed."""
+    if not isinstance(page, dict):
+        return 0
+    ret = page.get('retention')
+    if ret is None:
+        return 0
+    if isinstance(ret, dict) and ret.get('schema') == 1:
+        rev = ret.get('revision')
+        if type(rev) is int and rev >= 0:
+            return rev
+    return None
+
+
+def _source_complete_from_diagnostics(diagnostics):
+    return not any(isinstance(d, dict) and d.get('status') in _SOURCE_LOSS_DIAGNOSTICS for d in diagnostics)
+
+
+def _run_project_through(source, sid, projector, *, stop=None, domain='rows'):
+    if _PROJECT_THROUGH_HAS_DOMAIN:
+        return project_through(source, sid, projector, stop=stop, domain=domain)
+    return project_through(source, sid, projector, stop=stop)
 
 # One viewer request drains durable replay continuations for at most this long before
 # handing the honest partial index back; _settle passes its own absolute observer
@@ -1165,6 +1215,10 @@ class PaneHostClient:
                     raise HostGap(502, 'read-failure',
                                   f'Claude host reader not answering; the host answered in {(time.monotonic() - started) * 1000:.0f} ms',
                                   error=err_obj) from RuntimeError('ReaderUnavailable: ' + message)
+                if err_obj['code'] == EVENT_NOT_RETAINED:
+                    raise ReaderError(409, 'stale-epoch', message, error=err_obj)
+                if err_obj['code'] == RAW_UNAVAILABLE:
+                    raise ReaderError(502, 'read-failure', message, error=err_obj)
                 if (legacy_type in ('ValueError', 'RuntimeError', 'QuestionRefused', 'SendBusy', 'LaunchRefused')
                         or (legacy_type is None and err_obj['code'] != OPERATION_FAILED)):
                     raise ReaderError(409, 'refused', message, error=err_obj)
@@ -1219,20 +1273,33 @@ class LiveIndex:
     # Row origins sent before their transcript record (thinking level) had landed; bounded.
     facts_pending: OrderedDict = field(default_factory=OrderedDict)
     projector: RowProjector | None = None
+    source_revision: int | None = None
+    source_complete: bool = True
+
+
+class _SourceRevisionChanged(Exception):
+    """Internal signal: own-sid working-store revision advanced on a cached LiveIndex."""
 
 
 # @beacon[
 #   id=opc-pane@PaneReplaySource,
 #   slice_labels=opc-pane,opc-rows,
 #   kind=ast,
-#   comment=Read-only replay/raw IPC in the Store-shaped interface used by the shared row driver and frame reader; keeps 500-event paging and existing read failures.,
+#   comment=Read-only replay/raw IPC in the Store-shaped interface used by the shared row driver and frame reader; enforces schema-1 domain replay coverage and own-sid retention revision observation while keeping 500-event paging and typed read failures.,
 # ]
 class PaneReplaySource:
-    def __init__(self, facade):
-        self.facade = facade
+    def __init__(self, facade, *, domain='rows', on_page=None):
+        self.facade, self.domain, self.on_page = facade, domain, on_page
 
     def replay(self, cursor=None, sid=None, limit=100):
-        return self.facade._call('replay', execution_id='cc-' + sid, cursor=cursor, limit=limit)
+        page = self.facade._call('replay', execution_id='cc-' + sid, cursor=cursor, limit=limit)
+        if not replay_complete(page, self.domain):
+            raise ReaderError(409, 'gap', 'durable replay gap; reselect')
+        if self.on_page is not None:
+            self.on_page(page)
+        if isinstance(page, dict) and page.get('gap') and not _PROJECT_THROUGH_HAS_DOMAIN:
+            return {**page, 'gap': False}
+        return page
 
     def raw(self, **params):
         return self.facade._call('raw', **params)
@@ -1267,6 +1334,8 @@ class RowsIndex:
     activity: dict = field(default_factory=dict)
     permission_requests: dict = field(default_factory=dict)
     facts_pending: OrderedDict = field(default_factory=OrderedDict)
+    source_revision: int = 0
+    source_complete: bool = True
 
 
 class StoredScope:
@@ -1578,7 +1647,14 @@ class ClaudeFacade:
             if method in ('state', 'list') and self.names is not None:
                 self._attach_names(value)
             return value
-        except ReaderError:
+        except ReaderError as error:
+            code = error_code(error)
+            if code == EVENT_NOT_RETAINED and (error.code != 409 or error.status != 'stale-epoch'):
+                raise ReaderError(409, 'stale-epoch', str(error) or 'event not retained; reselect',
+                                  error=error_dict(error)) from error
+            if code == RAW_UNAVAILABLE and (error.code != 502 or error.status != 'read-failure'):
+                raise ReaderError(502, 'read-failure', str(error) or 'Required raw data is unavailable.',
+                                  error=error_dict(error)) from error
             raise
         except (HostNotSent, ConnectionError) as error:
             raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
@@ -1587,6 +1663,14 @@ class ClaudeFacade:
                 (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
                  if self._operation.last_host_ms is not None else '')) from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
+            code = error_code(error)
+            err_obj = error_dict(error)
+            if code == EVENT_NOT_RETAINED:
+                raise ReaderError(409, 'stale-epoch', str(error) or 'event not retained; reselect',
+                                  error=err_obj) from error
+            if code == RAW_UNAVAILABLE:
+                raise ReaderError(502, 'read-failure', str(error) or 'Required raw data is unavailable.',
+                                  error=err_obj) from error
             raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     # @beacon[
@@ -2308,7 +2392,7 @@ class ClaudeFacade:
                         witnesses = idx.content_witnesses if isinstance(idx, LiveIndex) else set()
                     index = self.history._session(row['sessionRef'])
                     conversations = [r for r in index.records if r.scope == 'main' and r.kind in ('user', 'assistant')]
-                    exact_mirror = bool(idx and idx.status == 'complete' and index.status == 'complete' and conversations and
+                    exact_mirror = bool(idx and idx.status == 'complete' and idx.source_complete and index.status == 'complete' and conversations and
                         all(not r.reason and (r.kind, r.scope, r.uuid, r.content_hash) in witnesses
                             for r in conversations))
                     if exact_mirror:
@@ -2383,6 +2467,22 @@ class ClaudeFacade:
                 self.claude_list.mark_dirty(evicted)
             return idx
 
+    def _evict_index(self, execution, idx=None):
+        with self.maps_lock:
+            current = self.indexes.get(execution)
+            if current is not None and (idx is None or current is idx):
+                self.indexes.pop(execution, None)
+        self.claude_list.mark_dirty(execution)
+
+    @contextmanager
+    def _evict_on_not_retained(self, idx):
+        try:
+            yield
+        except ReaderError as error:
+            if error_code(error) == EVENT_NOT_RETAINED and isinstance(idx, LiveIndex):
+                self._evict_index(idx.execution, idx)
+            raise
+
     def _discard_rows(self, execution):
         self._rows_failed.add(execution)
         self._row_reads.pop(execution, None)
@@ -2449,11 +2549,16 @@ class ClaudeFacade:
                 if head.get('status') != 'complete' or not head.get('epoch') or 'agent_info' not in head:
                     return None
                 self._row_maps(head)
-                idx = RowsIndex(execution, head['epoch'], head['as_of'], dict(head['counts']), head)
+                source_rev = head.get('source_revision')
+                source_rev = source_rev if type(source_rev) is int and source_rev >= 0 else 0
+                source_complete = head.get('source_complete') is not False
+                idx = RowsIndex(execution, head['epoch'], head['as_of'], dict(head['counts']), head,
+                                source_revision=source_rev, source_complete=source_complete)
                 old = self._cached_index(execution)
                 if isinstance(old, RowsIndex) and old.epoch == idx.epoch:
                     idx.facts_pending = old.facts_pending.copy()
-                    idx.activity, idx.permission_requests = old.activity.copy(), old.permission_requests.copy()
+                    if old.source_revision == idx.source_revision:
+                        idx.activity, idx.permission_requests = old.activity.copy(), old.permission_requests.copy()
                 reads[execution] = idx
                 self._row_origins.update(((execution, r['origin']), r) for r in head['rows'])
             except ReaderError as error:
@@ -2471,6 +2576,11 @@ class ClaudeFacade:
                 (method == 'rows' and 'agent_info' not in page)):
             raise RowsUnavailable(idx.execution, 'stored rows changed availability')
         idx.revision = min(idx.revision, page['as_of'])
+        if page.get('source_complete') is False:
+            idx.source_complete = False
+        rev = page.get('source_revision')
+        if type(rev) is int and rev >= 0:
+            idx.source_revision = max(idx.source_revision, rev)
         self._row_maps(page)
         self._row_origins.update(((idx.execution, r['origin']), r) for r in page.get('rows', []))
         return page
@@ -2533,7 +2643,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._rows_activity_tail,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=On the complete stored-rows path, parse newest main row origin and replay events from origin_seq - 1 through a throwaway MemoryRows into _observe_activity within the drain budget; no tail cursor is retained and incomplete or failed replay clears current-generation observations.,
+    #   comment=On the complete stored-rows path, parse newest main row origin and replay events from origin_seq - 1 through a throwaway MemoryRows into _observe_activity within the drain budget using schema-1 activity replay coverage and own-sid revision consistency (no content-delta representatives); no tail cursor is retained and incomplete, uncovered, or failed replay clears current-generation observations.,
     # ]
     def _rows_activity_tail(self, idx, state):
         """Observe only the newest main row's generation, with the existing drain budget.
@@ -2553,10 +2663,24 @@ class ClaudeFacade:
             receipt=lambda mid: self._call('receipt', execution_id=idx.execution, message_uuid=mid),
             observe=lambda event, fields=None, text=None: self._observe_activity(idx, event, fields, text))
         end = time.monotonic() + DRAIN_BUDGET_SECONDS
+        seen_rev = [None]
+
+        def on_page(page):
+            rev = _retention_revision(page)
+            if rev is None:
+                raise ReaderError(409, 'gap', 'unknown replay retention metadata')
+            if seen_rev[0] is None:
+                seen_rev[0] = rev
+            elif rev != seen_rev[0]:
+                raise ReaderError(409, 'stale-epoch', 'source revision changed during activity tail')
+
         def stop(event):
             return time.monotonic() >= end or (event is not None and event['generation'] != generation)
         try:
-            complete = project_through(PaneReplaySource(self), idx.execution[3:], RowProjector(backend), stop=stop)
+            complete = _run_project_through(
+                PaneReplaySource(self, domain='activity', on_page=on_page),
+                idx.execution[3:], RowProjector(backend), stop=stop, domain='activity',
+            )
         except ReaderError:
             complete = False  # activity is auxiliary; it never forces a history drain
         if not complete:
@@ -2885,15 +3009,15 @@ class ClaudeFacade:
     #   kind=ast,
     #   comment=Catches a strict context read's durable index up inside the observer budget; refuses specifically instead of publishing an incomplete frozen read.,
     # ]
-    def _settle(self, idx):
+    def _settle(self, idx, *, _raise_revision=False):
         """Catch a strict context read's durable index up inside this reader's observer
         budget. Target/Send authority never depends on this: a stored host target is
         echoed at any honest index status, while a Refine context read must be complete
         to freeze a whole-history path. A too-deep backlog refuses specifically."""
         deadline = getattr(self, '_deadline', None) or (time.monotonic() + 12)
-        self._refresh(idx, deadline)
+        self._refresh(idx, deadline, _raise_revision=_raise_revision)
         while idx.status == 'indexing' and time.monotonic() < deadline - 0.5:
-            self._refresh(idx, deadline)
+            self._refresh(idx, deadline, _raise_revision=_raise_revision)
         if idx.status == 'indexing':
             raise ReaderError(409, 'indexing', 'host durable index is still catching up; retry in a moment')
 
@@ -2913,8 +3037,8 @@ class ClaudeFacade:
             try:
                 page = self._call('raw_frames', cursors=pending, budget=4*1024*1024)
             except ReaderError as error:
-                if isinstance(error.__cause__, TimeoutError):
-                    raise  # not a capability refusal: the existing observer budget was spent
+                if isinstance(error.__cause__, TimeoutError) or error_code(error) in (EVENT_NOT_RETAINED, RAW_UNAVAILABLE):
+                    raise  # not a capability refusal: observer budget spent or typed unavailable
                 self._host_methods = self._host_methods - {'raw_frames'}
                 return  # an older/refusing host uses exactly the ordinary raw path
             if not isinstance(page, dict) or not isinstance(page.get('frames'), dict):
@@ -3005,9 +3129,9 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._refresh,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=History-lane durable replay drains 500-event continuations within its own budget and marks its list row dirty. The retained cursor survives partial reads; short maps sections evict other indexes and invalidate their list epochs without making the follower take history_lock.,
+    #   comment=History-lane durable replay drains 500-event continuations within its own budget under schema-1 rows coverage, tracks own-sid source_revision (invalidating the cached LiveIndex at the same head/epoch if it changes) and source_complete from source-loss diagnostics, and marks its list row dirty. The retained cursor survives partial reads; short maps sections evict other indexes and invalidate their list epochs without making the follower take history_lock.,
     # ]
-    def _refresh(self, idx, until=None):
+    def _refresh(self, idx, until=None, *, _raise_revision=False):
         """History-lane durable replay: consume continuations (500-event pages)
         until the indexed tail is reached ('complete'), the time budget is spent
         ('indexing', resumable from the retained cursor). `until` is _settle's absolute observer
@@ -3019,6 +3143,16 @@ class ClaudeFacade:
                 observe=lambda event, fields=None, text=None: self._observe_activity(idx, event, fields, text))
             idx.projector = RowProjector(backend)
 
+        def on_page(page):
+            rev = _retention_revision(page)
+            if rev is None:
+                raise ReaderError(409, 'gap', 'unknown replay retention metadata; reselect')
+            if idx.source_revision is None:
+                idx.source_revision = rev
+            elif rev != idx.source_revision:
+                self._evict_index(idx.execution, idx)
+                raise _SourceRevisionChanged(rev)
+
         def stop(event):
             now = time.monotonic()
             if (now >= deadline if event is None else now > deadline):
@@ -3026,7 +3160,18 @@ class ClaudeFacade:
                 return True
             return False
 
-        complete = project_through(PaneReplaySource(self), idx.execution[3:], idx.projector, stop=stop)
+        try:
+            complete = _run_project_through(
+                PaneReplaySource(self, domain='rows', on_page=on_page),
+                idx.execution[3:], idx.projector, stop=stop, domain='rows',
+            )
+        except _SourceRevisionChanged:
+            if _raise_revision:
+                raise
+            raise ReaderError(409, 'stale-epoch', 'host source revision changed; reselect') from None
+        finally:
+            if idx.source_complete and not _source_complete_from_diagnostics(idx.diagnostics):
+                idx.source_complete = False
         self.claude_list.mark_dirty(idx.execution)
         if not complete:
             idx.status = 'indexing'
@@ -3039,6 +3184,23 @@ class ClaudeFacade:
                     break
                 self.indexes.pop(old)
                 self.claude_list.mark_dirty(old)
+
+    def _refresh_live(self, idx, *, pinned=False, settle=False):
+        """Refresh a fallback LiveIndex; an unpinned read rebuilds once if own-sid revision moved."""
+        had_prior = idx.source_revision is not None
+        try:
+            if settle:
+                self._settle(idx, _raise_revision=not pinned and had_prior)
+            else:
+                self._refresh(idx, _raise_revision=not pinned and had_prior)
+            return idx
+        except _SourceRevisionChanged:
+            fresh = self._index_live(idx.execution)
+            if settle:
+                self._settle(fresh)
+            else:
+                self._refresh(fresh)
+            return fresh
 
     @staticmethod
     def _row_frames(row, *, ownership=True, thinking=False, call=None):
@@ -3479,7 +3641,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Render one addressed conversation page from complete stored rows or retained forward replay. Both paths hydrate prose and thinking from validated raw witnesses, including unfinished stream deltas, and stored-rows reads still run _rows_activity_tail from newest origin - 1 for live activity. Shared in-flight reads, scoped cursors and permanent star references retain their existing behavior.,
+    #   comment=Render one addressed conversation page from complete stored rows or retained forward replay under schema-1 rows coverage and own-sid revision invalidation. Both paths hydrate prose and thinking from validated raw witnesses, keep unfinished partials and collected finals intact, surface typed event_not_retained/raw_unavailable without fallback loops, expose honest sourceComplete alongside status, and run _rows_activity_tail with activity coverage. Shared in-flight reads, scoped cursors and permanent star references retain their existing behavior.,
     # ]
     @shared_history_read
     @reader_operation
@@ -3536,9 +3698,9 @@ class ClaudeFacade:
                 elif leafRef:
                     # A context pin is different: unprocessed final replacements can
                     # change its old prefix. Catch up before claiming it unchanged.
-                    self._settle(idx)
+                    idx = self._refresh_live(idx, pinned=True, settle=True)
                 else:
-                    self._refresh(idx)
+                    idx = self._refresh_live(idx, pinned=bool(fileEpoch is not None or cursor is not None))
                 epoch = idx.epoch
                 boundary, revision = None, None
                 if fileEpoch is not None and fileEpoch != epoch:
@@ -3569,7 +3731,7 @@ class ClaudeFacade:
                     if epoch is not None and epoch != idx.epoch:
                         stale_epoch = True
                 else:
-                    self._refresh(idx)
+                    idx = self._refresh_live(idx, pinned=bool(epoch is not None or cursor is not None or leafRef is not None))
             rows = StoredScope(self, idx, scope) if stored else [r for r in idx.rows if r['scope'] == scope]
             # fromSeq: a first page that starts at that row position (seq) with fresh cursors; the
             # viewer resyncs the rows already on screen after a pane-server restart voided its handles.
@@ -3597,88 +3759,89 @@ class ClaudeFacade:
                     stale_epoch = True
                 elif mode != 'delta':
                     rows = rows[:count]
-            if boundary is not None and mode != 'delta':
-                rows = rows[:boundary]
-                changed = self._rows_changes(idx, scope, revision) if stored else rows
-                # The live turn may have moved on since Refine read this path; only a message
-                # that read sent being rewritten refuses (its witness, kept by the context read).
-                frozen = (execution, epoch, scope, boundary, revision)
-                with self.maps_lock:
-                    sent = self.context_witness.get(frozen)
-                frozen_cache = {}
-                changed = self._prefetched(changed, frozen_cache, eligible=lambda r:
-                    r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent and sent.get(r['origin'])))
-                self._frozen_changes(changed, stored, boundary, revision, sent, frozen_cache)
-            tail_open = stored and fromSeq is None and not cursor and not leafRef
-            if not cursor:
-                start = max(0, len(rows) - PAGE_EVENTS) if tail_open else min(fromSeq or 0, len(rows))
-            if stored:
-                selected_count = len(rows)
-                rows, diagnostic_page, incident_page = self._rows_page(idx, scope, diagnostic_start, incident_start)
-                rows = rows[:selected_count]
-                self._rows_activity_tail(idx, state)
-            cache, events, used, end = {}, [], 0, start
-            # Thinking levels come from the session's own native transcript records; an
-            # unreadable or missing transcript only leaves the levels out (display only).
-            try:
-                from engine.meta.rules import fork_boundary_epoch
-                turns = (self.history.host_turn_ledger(
-                    state.get('native_uuid'), state.get('cwd'), fork_at=fork_boundary_epoch(state))
-                    if scope == 'main' else None)
-            except (ReaderError, OSError):
-                turns = None
-            numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
-            self._prefetch((c for n in numbers[:PAGE_EVENTS]
-                            for c in self._row_frames(rows[n], ownership=False, thinking=True)), cache)
-            for number in numbers:
-                row = self._event(idx, rows[number], cache, turns)
-                size = len(json.dumps(row, ensure_ascii=False).encode())
-                if size > PAGE_LIMIT - 64 * 1024:
-                    row = self._limit_event(row, size)
-                    size = len(json.dumps(row).encode())
-                if events and (len(events) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024):
-                    break
-                # Its position in this scope's rows (stable within the epoch): the viewer keeps
-                # its resident window one contiguous run and can never splice a silent gap.
-                row['seq'] = number
-                events.append(row)
-                used += size
-                end = number + 1
-            if tail_open:
-                events.reverse()
-                start, end = (events[0]['seq'] if events else len(rows)), len(rows)
-            updates, summaries = [], []
-            # A forward continuation also refreshes the durable index. Its earlier
-            # rows may still be streaming (even when opening completed history).
-            # Advancing the cursor revision without their replacements permanently
-            # strands the browser on that first partial body.
-            if cursor:
-                changed = ((r['seq'], r) for r in self._rows_changes(idx, scope, old_revision)
-                           if r['seq'] < min(start, len(rows))) if stored else enumerate(rows[:start])
-                changed = sorted(changed, key=lambda pair: pair[0]) if stored else changed
-                changed = self._prefetched(changed, cache, thinking=True, row_key=lambda pair: pair[1],
-                    eligible=lambda r: r['changed'] > old_revision and r['body_changed'] > old_revision)
-                for number, row in changed:
-                    if row['changed'] <= old_revision:
-                        continue
-                    value = self._event(idx, row, cache, turns) if row['body_changed'] > old_revision else None
-                    if value is not None:
-                        body_size = len(json.dumps(value, ensure_ascii=False).encode())
-                        if body_size > PAGE_LIMIT - 64 * 1024:
-                            value = self._limit_event(value, body_size)
-                        value['seq'] = number
-                    summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row, times=True)]
-                    size = len(json.dumps([value, summary], ensure_ascii=False).encode())
-                    if len(updates) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024:
-                        # Do not publish a cursor which silently loses earlier replacements.
-                        raise ReaderError(409, 'reload-required', 'changed live rows exceed one page; reload')
-                    if value is not None:
-                        updates.append(value)
+            with self._evict_on_not_retained(idx):
+                if boundary is not None and mode != 'delta':
+                    rows = rows[:boundary]
+                    changed = self._rows_changes(idx, scope, revision) if stored else rows
+                    # The live turn may have moved on since Refine read this path; only a message
+                    # that read sent being rewritten refuses (its witness, kept by the context read).
+                    frozen = (execution, epoch, scope, boundary, revision)
+                    with self.maps_lock:
+                        sent = self.context_witness.get(frozen)
+                    frozen_cache = {}
+                    changed = self._prefetched(changed, frozen_cache, eligible=lambda r:
+                        r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent and sent.get(r['origin'])))
+                    self._frozen_changes(changed, stored, boundary, revision, sent, frozen_cache)
+                tail_open = stored and fromSeq is None and not cursor and not leafRef
+                if not cursor:
+                    start = max(0, len(rows) - PAGE_EVENTS) if tail_open else min(fromSeq or 0, len(rows))
+                if stored:
+                    selected_count = len(rows)
+                    rows, diagnostic_page, incident_page = self._rows_page(idx, scope, diagnostic_start, incident_start)
+                    rows = rows[:selected_count]
+                    self._rows_activity_tail(idx, state)
+                cache, events, used, end = {}, [], 0, start
+                # Thinking levels come from the session's own native transcript records; an
+                # unreadable or missing transcript only leaves the levels out (display only).
+                try:
+                    from engine.meta.rules import fork_boundary_epoch
+                    turns = (self.history.host_turn_ledger(
+                        state.get('native_uuid'), state.get('cwd'), fork_at=fork_boundary_epoch(state))
+                        if scope == 'main' else None)
+                except (ReaderError, OSError):
+                    turns = None
+                numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
+                self._prefetch((c for n in numbers[:PAGE_EVENTS]
+                                for c in self._row_frames(rows[n], ownership=False, thinking=True)), cache)
+                for number in numbers:
+                    row = self._event(idx, rows[number], cache, turns)
+                    size = len(json.dumps(row, ensure_ascii=False).encode())
+                    if size > PAGE_LIMIT - 64 * 1024:
+                        row = self._limit_event(row, size)
+                        size = len(json.dumps(row).encode())
+                    if events and (len(events) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024):
+                        break
+                    # Its position in this scope's rows (stable within the epoch): the viewer keeps
+                    # its resident window one contiguous run and can never splice a silent gap.
+                    row['seq'] = number
+                    events.append(row)
                     used += size
-                    summaries.extend(summary)
-                used = self._late_facts(idx, rows, start, scope, turns, cache, updates, used)
-            activity, agents =self._subagent_activity(idx, rows, start, end, mode, old_revision, bool(cursor), cache,
-                max(0, min(1024 * 1024, PAGE_LIMIT - 128 * 1024 - used))) if scope == 'main' else ([], [])
+                    end = number + 1
+                if tail_open:
+                    events.reverse()
+                    start, end = (events[0]['seq'] if events else len(rows)), len(rows)
+                updates, summaries = [], []
+                # A forward continuation also refreshes the durable index. Its earlier
+                # rows may still be streaming (even when opening completed history).
+                # Advancing the cursor revision without their replacements permanently
+                # strands the browser on that first partial body.
+                if cursor:
+                    changed = ((r['seq'], r) for r in self._rows_changes(idx, scope, old_revision)
+                               if r['seq'] < min(start, len(rows))) if stored else enumerate(rows[:start])
+                    changed = sorted(changed, key=lambda pair: pair[0]) if stored else changed
+                    changed = self._prefetched(changed, cache, thinking=True, row_key=lambda pair: pair[1],
+                        eligible=lambda r: r['changed'] > old_revision and r['body_changed'] > old_revision)
+                    for number, row in changed:
+                        if row['changed'] <= old_revision:
+                            continue
+                        value = self._event(idx, row, cache, turns) if row['body_changed'] > old_revision else None
+                        if value is not None:
+                            body_size = len(json.dumps(value, ensure_ascii=False).encode())
+                            if body_size > PAGE_LIMIT - 64 * 1024:
+                                value = self._limit_event(value, body_size)
+                            value['seq'] = number
+                        summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row, times=True)]
+                        size = len(json.dumps([value, summary], ensure_ascii=False).encode())
+                        if len(updates) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024:
+                            # Do not publish a cursor which silently loses earlier replacements.
+                            raise ReaderError(409, 'reload-required', 'changed live rows exceed one page; reload')
+                        if value is not None:
+                            updates.append(value)
+                        used += size
+                        summaries.extend(summary)
+                    used = self._late_facts(idx, rows, start, scope, turns, cache, updates, used)
+                activity, agents = self._subagent_activity(idx, rows, start, end, mode, old_revision, bool(cursor), cache,
+                    max(0, min(1024 * 1024, PAGE_LIMIT - 128 * 1024 - used))) if scope == 'main' else ([], [])
             pinned_revision = revision if (targetRef and boundary is not None and mode != 'delta') else idx.revision
             identity = (execution, idx.epoch, scope, len(rows), pinned_revision)
             if stored:
@@ -3712,6 +3875,7 @@ class ClaudeFacade:
                 incidents=incidents, liveState=self._live_state(state),
                 source='host', role=state.get('role', 'unknown'), executionId=execution, generation=generation,
                 indexRevision=idx.revision, snapshotRevision=pinned_revision, status=idx.status,
+                sourceComplete=idx.source_complete,
                 indexLimit=None if stored else self._index_limit(idx), hasMore=more, rowSource='host' if stored else 'fallback',
                 rowsUnreadable=execution in self._rows_unreadable,
                 rowsAhead=end < len(rows) or idx.status == 'indexing',
@@ -3728,7 +3892,8 @@ class ClaudeFacade:
             result['contextReadout'] = self._host_context_readout(state, generation)
             result['sourceProgress'] = {'indexedBytes': self._host_raw_bytes(state) if stored else idx.indexed_bytes,
                 'indexedRecords': sum(idx.counts.values()) if stored else len(idx.rows),
-                'sourceBytes': self._host_raw_bytes(state), 'status': idx.status, 'kind': 'host-raw'}
+                'sourceBytes': self._host_raw_bytes(state), 'status': idx.status,
+                'sourceComplete': idx.source_complete, 'kind': 'host-raw'}
             if target:
                 result['targetInfo'] = self.target_info(result, state)
             if stale_epoch:
@@ -3903,7 +4068,9 @@ class ClaudeFacade:
         if row['prose_bytes']:
             try:
                 prose = self._prose(row, cache)
-            except ReaderError:
+            except ReaderError as error:
+                if error_code(error) in (EVENT_NOT_RETAINED, RAW_UNAVAILABLE):
+                    raise
                 prose = None
             if prose:
                 out.append({**base, 'key': record + ':text', 'type': 'text',
@@ -4152,6 +4319,7 @@ class ClaudeFacade:
         return envelope(**{**fields,
             'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result['leafRef'],
             'fileEpoch': epoch, 'leafUuid': leaf_uuid, 'status': status,
+            'sourceComplete': idx.source_complete,
             'contextIdentity': self._ref('context', (execution, generation, idx.epoch, boundary, revision))})
 
     def _target_fields(self, ref, execution, generation, state, archived):
@@ -4706,7 +4874,7 @@ class ClaudeFacade:
             stored = self._rows_available(execution)
             idx = self._row_set(execution) if stored else self._index_live(execution)
             if not stored:
-                self._settle(idx)
+                idx = self._refresh_live(idx, pinned=False, settle=True)
             if idx.status != 'complete':
                 raise ReaderError(409, 'incomplete-context', 'host context requires a complete replay')
             # Freeze this read's own main path. The provider sees exactly this history:
@@ -4730,47 +4898,48 @@ class ClaudeFacade:
                     yield row
             eligible = lambda r: r['genuine'] and r['status'] == 'stored' and r['prose_bytes'] <= BODY_LIMIT and not (
                 damaged and any(c in damaged for c in self._row_frames(r)))
-            for row in self._prefetched(earlier(), cache, eligible=eligible):
-                hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
-                if hit is not None:
-                    touched.update(c for c in self._row_frames(row) if c in damaged)
-                    exclusions.append({'uuid': row['uuid'], 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic: ' + str(hit)[:160]})
-                    continue
-                if row['prose_bytes'] > BODY_LIMIT:
-                    exclusions.append({'uuid': row['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
-                    continue
-                # A streaming row has no settled context body. Keep its frames unread, as the
-                # batch hint does, and still let the shared rule see its original partial fact.
-                prose = '' if row['status'] == 'partial' else self._prose(row, cache)
-                if not prose and row['genuine'] and row['status'] == 'stored':
-                    continue
-                if len(prose.encode()) > BODY_LIMIT:
-                    continue
-                admitted = conversation_rows.context_prose({
-                    'kind': row['kind'], 'isMeta': False, 'text': prose,
-                    'textBytes': len(prose.encode()), 'partial': row['status'] == 'partial'})
-                if admitted is None:
-                    exclusions.append({'uuid': row['uuid'], 'kind': 'filtered', 'reason': 'partial/internal/recovery/tool/unknown'})
-                    continue
-                label, prose = admitted
-                status = history.add(row['uuid'] or row['origin'], label, prose)
-                if status in ('fits', 'truncated'):
-                    sent[row['origin']] = {(len(prose), hashlib.sha256(prose.encode()).hexdigest())}
-                if status != 'fits':
-                    if status == 'truncated':
-                        history.users += row['kind'] == 'user'
-                    break
-                history.users += row['kind'] == 'user'
-            if not found:
-                raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
-            # Diagnostics no context row carries (an event skipped whole) are listed first.
-            exclusions[:0] = [{'uuid': None, 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
-                              for cursor, status in damaged.items() if cursor not in touched][:20]
-            self._authority_state(execution, generation, archived)
-            changed = self._rows_changes(idx, 'main', revision) if stored else rows
-            changed = self._prefetched(changed, cache, eligible=lambda r:
-                r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent.get(r['origin'])))
-            self._frozen_changes(changed, stored, boundary, revision, sent, cache)
+            with self._evict_on_not_retained(idx):
+                for row in self._prefetched(earlier(), cache, eligible=eligible):
+                    hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
+                    if hit is not None:
+                        touched.update(c for c in self._row_frames(row) if c in damaged)
+                        exclusions.append({'uuid': row['uuid'], 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic: ' + str(hit)[:160]})
+                        continue
+                    if row['prose_bytes'] > BODY_LIMIT:
+                        exclusions.append({'uuid': row['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
+                        continue
+                    # A streaming row has no settled context body. Keep its frames unread, as the
+                    # batch hint does, and still let the shared rule see its original partial fact.
+                    prose = '' if row['status'] == 'partial' else self._prose(row, cache)
+                    if not prose and row['genuine'] and row['status'] == 'stored':
+                        continue
+                    if len(prose.encode()) > BODY_LIMIT:
+                        continue
+                    admitted = conversation_rows.context_prose({
+                        'kind': row['kind'], 'isMeta': False, 'text': prose,
+                        'textBytes': len(prose.encode()), 'partial': row['status'] == 'partial'})
+                    if admitted is None:
+                        exclusions.append({'uuid': row['uuid'], 'kind': 'filtered', 'reason': 'partial/internal/recovery/tool/unknown'})
+                        continue
+                    label, prose = admitted
+                    status = history.add(row['uuid'] or row['origin'], label, prose)
+                    if status in ('fits', 'truncated'):
+                        sent[row['origin']] = {(len(prose), hashlib.sha256(prose.encode()).hexdigest())}
+                    if status != 'fits':
+                        if status == 'truncated':
+                            history.users += row['kind'] == 'user'
+                        break
+                    history.users += row['kind'] == 'user'
+                if not found:
+                    raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
+                # Diagnostics no context row carries (an event skipped whole) are listed first.
+                exclusions[:0] = [{'uuid': None, 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
+                                  for cursor, status in damaged.items() if cursor not in touched][:20]
+                self._authority_state(execution, generation, archived)
+                changed = self._rows_changes(idx, 'main', revision) if stored else rows
+                changed = self._prefetched(changed, cache, eligible=lambda r:
+                    r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent.get(r['origin'])))
+                self._frozen_changes(changed, stored, boundary, revision, sent, cache)
             result, boundaries = history.finish()
             frozen = (execution, idx.epoch, 'main', boundary, revision)
             self._remember_context(frozen, sent)
@@ -4779,7 +4948,7 @@ class ClaudeFacade:
                 sessionRef=self._ref('session', (execution, generation)), scopeRef=self._ref('scope', (execution, generation, 'main')),
                 leafRef=leaf, fileEpoch=idx.epoch, leafUuid=canonical_leaf(rows),
                 indexRevision=idx.revision, executionId=execution, generation=generation, source='host',
-                rowSource='host' if stored else 'fallback',
+                rowSource='host' if stored else 'fallback', sourceComplete=idx.source_complete,
                 authority=self._authority(archived), archived=archived,
                 contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)),
                 text=result, bytes=len(result.encode()), turns=len(boundaries), users=history.users,
@@ -4808,14 +4977,15 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.witness,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Build call witness identity by directly reading and validating the raw creating frame at row['origin'] (with row['origin_hash']) via _validated_raw, even after every block of a streamed row is finalized.,
+    #   comment=Build call witness identity by directly reading and validating the retained raw creating frame at row['origin'] (with row['origin_hash']) via _validated_raw, even after every block of a streamed row is finalized and deltas are collected; missing raw surfaces coded raw_unavailable.,
     # ]
     def witness(self, callRef, fileEpoch):
         if not self._has_live(callRef):
             return None
         idx, row, call = self._call_row(callRef, fileEpoch)
         # Reopen immutable origin, not a mutable final hash in mailbox identity.
-        text, _ = self._validated_raw(row['origin'], row['origin_hash'], {})
+        with self._evict_on_not_retained(idx):
+            text, _ = self._validated_raw(row['origin'], row['origin_hash'], {})
         leaf = self._ref('call-leaf', (idx.execution, idx.epoch, row['origin'], row['generation'], row['scope']))
         identity = {'storeRef': self.store_ref, 'sessionRef': self._ref('session', (idx.execution, row['generation'])),
             'scopeRef': self._ref('scope', (idx.execution, row['generation'], row['scope'])),
@@ -4834,7 +5004,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.snapshot,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Read one selected call's exact raw input and joined model-facing output. Unfinished input needs every retained stream fragment; finalized input uses its witnessed final block. Missing raw data stays an explicit read failure rather than a fabricated tool result.,
+    #   comment=Read one selected call's exact raw input and joined model-facing output. Unfinished input needs every retained stream fragment; finalized input uses its witnessed final block. Retired partial cursors raise typed event_not_retained (409 stale-epoch) for ordinary reselect without fallback loops or transcript substitution; missing raw raises coded raw_unavailable.,
     # ]
     def snapshot(self, callRef, fileEpoch):
         """Read one selected call's exact input/output through the existing parser, with optional frame hints."""
@@ -4843,32 +5013,33 @@ class ClaudeFacade:
         with self.history_lock:
             idx, row, call = self._call_row(callRef, fileEpoch)
             if not isinstance(idx, RowsIndex):
-                self._refresh(idx)
+                self._refresh_live(idx, pinned=True)
                 idx, row, call = self._call_row(callRef, fileEpoch)
             cache = {}
-            self._prefetch(self._row_frames(row, call=call), cache)
-            input_value = None
-            if call['input_path'] == 'stream':
-                pieces = []
-                for cursor in call['partial']:
-                    _, root = self._validated_raw(cursor, call['partial_hashes'][cursor], cache)
-                    pieces.append(scalar(root.members()['event'].members()['delta'].members(), 'partial_json', 'string'))
-                    if sum(len(p.encode()) for p in pieces) > BODY_LIMIT:
-                        raise ReaderError(413, 'body-limit', 'stream input exceeds 8 MiB; not cropped')
-                inp = ''.join(pieces) if pieces else None
-            else:
-                text, root = self._validated_raw(call['frame'], call.get('frame_hash', row['frame_hash']), cache)
-                block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
-                inp = projection(text, block.get('input'))
-                input_value = recorded_value(text, block.get('input'))
-            status, output = join_status(call)
-            out, result_time, diff_metadata = None, None, None
-            if output:
-                text, root = self._validated_raw(output['frame'], output['frame_hash'], cache)
-                diff_metadata = recorded_value(text, root.members().get('tool_use_result'))
-                block = root.members()['message'].members()['content'].children[output['block']].members()
-                out = result_projection(text, block.get('content'))
-                result_time = self._result_time(idx, output)
+            with self._evict_on_not_retained(idx):
+                self._prefetch(self._row_frames(row, call=call), cache)
+                input_value = None
+                if call['input_path'] == 'stream':
+                    pieces = []
+                    for cursor in call['partial']:
+                        _, root = self._validated_raw(cursor, call['partial_hashes'][cursor], cache)
+                        pieces.append(scalar(root.members()['event'].members()['delta'].members(), 'partial_json', 'string'))
+                        if sum(len(p.encode()) for p in pieces) > BODY_LIMIT:
+                            raise ReaderError(413, 'body-limit', 'stream input exceeds 8 MiB; not cropped')
+                    inp = ''.join(pieces) if pieces else None
+                else:
+                    text, root = self._validated_raw(call['frame'], call.get('frame_hash', row['frame_hash']), cache)
+                    block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
+                    inp = projection(text, block.get('input'))
+                    input_value = recorded_value(text, block.get('input'))
+                status, output = join_status(call)
+                out, result_time, diff_metadata = None, None, None
+                if output:
+                    text, root = self._validated_raw(output['frame'], output['frame_hash'], cache)
+                    diff_metadata = recorded_value(text, root.members().get('tool_use_result'))
+                    block = root.members()['message'].members()['content'].children[output['block']].members()
+                    out = result_projection(text, block.get('content'))
+                    result_time = self._result_time(idx, output)
             counts = [len(v.encode()) if v is not None else None for v in (inp, out)]
             if sum(v or 0 for v in counts) > BODY_LIMIT:
                 raise ReaderError(413, 'body-limit', 'combined stored host snapshot exceeds 8 MiB; not cropped')

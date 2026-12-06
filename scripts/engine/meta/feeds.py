@@ -481,7 +481,7 @@ class HostClaude:
     #   id=engine-meta@HostClaude.inputs,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Claude's every input between two passes (spec VXED27 §6, §30.2): the host's replay of the session's events lists each input's stdin_intent (its message uuid) from where no unseen one can precede it (the last seen input's own intent, or later: an event older than the card Meta last indexed, found back from the newest input in doubling steps); each one's receipt gives its send stamp. A replay the host cannot give, or a walk past REPLAY_PAGES, is the doubt rule: the newest alone, complete False.,
+    #   comment=Claude's every input between two passes (spec VXED27 §6, §30.2): the host's replay of the session's events lists each input's stdin_intent (its message uuid) from where no unseen one can precede it (the last seen input's own intent, or later: an event older than the card Meta last indexed, found back from the newest input in doubling steps); each one's receipt gives its send stamp. Accepts recognized schema-1 inputs-complete tick collection while enforcing one constant own-sid retention revision across every probe and page; an unclassified gap, unknown retention schema, whole forget, own-sid revision change mid-walk, or a walk past REPLAY_PAGES is the doubt rule: the newest alone, complete False.,
     # ]
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         """Every input taken after ``seen`` through ``newest``, oldest first, each with its send stamp. The host keeps
@@ -554,10 +554,38 @@ def _durable(cursor) -> tuple[str, int]:
     return identity, int(seq)
 
 
+_UNSET = object()
+
+
+def _replay_complete(page: dict, domain: str) -> bool:
+    """Frozen schema-1 replay-coverage predicate: no gap, or schema-1 retention with complete[domain] True."""
+    if not isinstance(page, dict):
+        return False
+    if not page.get("gap"):
+        return True
+    ret = page.get("retention")
+    return (isinstance(ret, dict) and ret.get("schema") == 1
+            and isinstance(ret.get("complete"), dict)
+            and ret["complete"].get(domain) is True)
+
+
+def _replay_revision(page: dict) -> tuple[bool, int | None]:
+    """(valid, own-sid working-store revision or None when retention is absent)."""
+    ret = page.get("retention") if isinstance(page, dict) else None
+    if ret is None:
+        return True, None
+    if isinstance(ret, dict) and ret.get("schema") == 1:
+        rev = ret.get("revision")
+        if type(rev) is int and rev >= 0:
+            return True, rev
+    return False, None
+
+
 def _replayed(call, sid: str, seen: str | None, head: dict, after) -> list[str] | None:
     """The uuids of the inputs taken after ``seen`` and before ``head`` (the newest input's receipt), oldest first,
     read from the host's replay of this session's events (``stdin_intent``, ``intent_kind`` user; a permission or
-    control answer is not an input); None when the walk passes REPLAY_PAGES."""
+    control answer is not an input); None when the walk passes REPLAY_PAGES, loses inputs coverage, or sees the
+    session's own retention revision move mid-walk."""
     identity, top = _durable(head.get("intent_cursor"))
     floor = None
     if seen:
@@ -565,10 +593,20 @@ def _replayed(call, sid: str, seen: str | None, head: dict, after) -> list[str] 
             floor = _durable((call("receipt", execution_id=sid, message_uuid=seen) or {}).get("intent_cursor"))[1]
         except Exception:  # noqa: BLE001 — no floor: the walk starts by the card's time alone, or at the start
             floor = None
-    cursor = _walk_start(call, sid, identity, top, floor, after)
+    rev_state = [_UNSET]
+    cursor = _walk_start(call, sid, identity, top, floor, after, rev_state=rev_state)
     found: list[str] = []
     for _ in range(REPLAY_PAGES):
         page = call("replay", execution_id=sid, cursor=cursor, limit=REPLAY_LIMIT) or {}
+        if not _replay_complete(page, "inputs"):
+            return None
+        ok, rev = _replay_revision(page)
+        if not ok:
+            return None
+        if rev_state[0] is _UNSET:
+            rev_state[0] = rev
+        elif rev != rev_state[0]:
+            return None
         for event in page.get("events") or ():
             if _durable(event.get("cursor"))[1] >= top:
                 return found[found.index(seen) + 1:] if seen in found else found
@@ -582,7 +620,8 @@ def _replayed(call, sid: str, seen: str | None, head: dict, after) -> list[str] 
     return None
 
 
-def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, after) -> str | None:
+def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, after, *,
+                rev_state: list | None = None) -> str | None:
     """Where the walk begins (a durable cursor; None is the session's first event): ``floor``, the last seen input's
     own intent, or later, the first point back from ``top`` in doubling steps whose next event of this session is
     older than ``after`` (less REPLAY_SLACK), so no unseen input precedes it."""
@@ -590,8 +629,18 @@ def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, afte
         step, edge = REPLAY_STEP, float(after) - REPLAY_SLACK
         while top - step > (floor or 0):
             at = top - step
-            first = ((call("replay", execution_id=sid, cursor=f"{identity}:{at}", limit=1) or {}).get("events")
-                     or [None])[0]
+            page = call("replay", execution_id=sid, cursor=f"{identity}:{at}", limit=1) or {}
+            if not _replay_complete(page, "inputs"):
+                raise ValueError("replay gap outside inputs coverage")
+            ok, rev = _replay_revision(page)
+            if not ok:
+                raise ValueError("unknown replay retention metadata")
+            if rev_state is not None:
+                if rev_state[0] is _UNSET:
+                    rev_state[0] = rev
+                elif rev != rev_state[0]:
+                    raise ValueError("session source revision changed during replay probe")
+            first = (page.get("events") or [None])[0]
             if first is not None and _durable(first.get("cursor"))[1] < top and float(first.get("time") or 0) < edge:
                 return f"{identity}:{at}"
             step *= 2

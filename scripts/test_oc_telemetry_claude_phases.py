@@ -15,6 +15,7 @@ import pytest
 import oc_telemetry as T
 
 NATIVE = "9c1f2a3b-4d5e-6f70-8192-a3b4c5d6e7f8"
+OTHER_NATIVE = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
 SID = "cc-" + NATIVE
 T0 = 1_792_700_000_000          # epoch ms; every fixture time is T0 + an offset
 MISSING = object()
@@ -48,14 +49,14 @@ class Stream:
         self.rows.append(self._row(kind, at, detail))
         return self
 
-    def frame(self, typ, at, uuid=MISSING, **fields):
+    def frame(self, typ, at, uuid=MISSING, detail=None, **fields):
         if uuid is MISSING:
             self._frame += 1
             uuid = f"frame-{next(_FRAME_IDS)}"
         frame = {"type": typ, **fields}
         if uuid is not None:
             frame["uuid"] = uuid
-        self.rows.append(self._row("native_frame", at, {"type": typ}, frame))
+        self.rows.append(self._row("native_frame", at, {"type": typ, **(detail or {})}, frame))
         return self
 
     # -- protocol sugar
@@ -66,23 +67,26 @@ class Stream:
             fields["ttft_ms"] = ttft
         return self.frame("stream_event", at, uuid, **fields)
 
-    def block_start(self, at, index=0, btype="thinking", **block):
-        return self.frame("stream_event", at, event={"type": "content_block_start", "index": index,
-                                                    "content_block": {"type": btype, **block}})
+    def block_start(self, at, index=0, btype="thinking", uuid=MISSING, **block):
+        return self.frame("stream_event", at, uuid, event={"type": "content_block_start", "index": index,
+                                                          "content_block": {"type": btype, **block}})
 
-    def delta(self, at, index=0, partial=None):
+    def delta(self, at, index=0, partial=None, uuid=MISSING):
         delta = {"type": "input_json_delta", "partial_json": partial} if partial is not None \
             else {"type": "thinking_delta", "thinking": "…"}
-        return self.frame("stream_event", at, event={"type": "content_block_delta", "index": index, "delta": delta})
+        return self.frame("stream_event", at, uuid,
+                          event={"type": "content_block_delta", "index": index, "delta": delta})
 
-    def block_stop(self, at, index=0):
-        return self.frame("stream_event", at, event={"type": "content_block_stop", "index": index})
+    def block_stop(self, at, index=0, uuid=MISSING, collected=False):
+        detail = {"working_store": {"schema": 1, "deltas_collected": True}} if collected else None
+        return self.frame("stream_event", at, uuid, detail=detail,
+                          event={"type": "content_block_stop", "index": index})
 
-    def message_delta(self, at, **usage):
-        return self.frame("stream_event", at, event={"type": "message_delta", "usage": usage})
+    def message_delta(self, at, uuid=MISSING, **usage):
+        return self.frame("stream_event", at, uuid, event={"type": "message_delta", "usage": usage})
 
-    def message_stop(self, at):
-        return self.frame("stream_event", at, event={"type": "message_stop"})
+    def message_stop(self, at, uuid=MISSING):
+        return self.frame("stream_event", at, uuid, event={"type": "message_stop"})
 
     def assistant(self, at, msg="msg_1", content=None, **fields):
         return self.frame("assistant", at, message={"id": msg, "role": "assistant", "content": content or []},
@@ -474,58 +478,95 @@ class HostRecording:
             con.execute("create table events(seq integer primary key autoincrement, sid text, generation integer, "
                         "time real, kind text, detail text, stream text, offset integer, length integer)")
 
-    def stdout(self, gen=1):
-        return self.path.parent / self.native / f"g{gen:06d}" / "stdout.bin"
+    def stdout(self, gen=1, sid=None):
+        return self.path.parent / (sid or self.native) / f"g{gen:06d}" / "stdout.bin"
 
-    def _insert(self, kind, at, gen, detail, stream=None, offset=None, length=None):
+    def _insert(self, kind, at, gen, detail, stream=None, offset=None, length=None, sid=None):
         with sqlite3.connect(self.path) as con:
             con.execute("insert into events(sid,generation,time,kind,detail,stream,offset,length) "
                         "values(?,?,?,?,?,?,?,?)",
-                        (self.native, gen, at / 1000.0, kind,
+                        (sid or self.native, gen, at / 1000.0, kind,
                          json.dumps(detail) if detail is not None else None, stream, offset, length))
 
-    def _append(self, gen, raw):
-        path = self.stdout(gen)
+    def _append(self, gen, raw, sid=None):
+        path = self.stdout(gen, sid)
         path.parent.mkdir(parents=True, exist_ok=True)
         offset = path.stat().st_size if path.exists() else 0
         with open(path, "ab") as handle:
             handle.write(raw)
         return offset
 
-    def event(self, kind, at, *, gen=1, detail=None):
-        self._insert(kind, at, gen, detail)
+    def event(self, kind, at, *, gen=1, detail=None, sid=None):
+        self._insert(kind, at, gen, detail, sid=sid)
         return self
 
-    def frame(self, typ, at, uuid=MISSING, *, gen=1, **fields):
+    def frame(self, typ, at, uuid=MISSING, *, gen=1, detail=None, sid=None, **fields):
         frame = {"type": typ, **fields}
         if uuid is not MISSING:
             frame["uuid"] = uuid
         raw = (json.dumps(frame) + "\n").encode()
-        offset = self._append(gen, raw)
-        self._insert("native_frame", at, gen, {"type": typ}, "stdout", offset, len(raw))
+        offset = self._append(gen, raw, sid)
+        self._insert("native_frame", at, gen, {"type": typ, **(detail or {})}, "stdout", offset, len(raw), sid=sid)
         return self
 
-    def raw(self, at, raw, *, gen=1, kind="native_frame", length=None):
-        offset = self._append(gen, raw)
+    def raw(self, at, raw, *, gen=1, kind="native_frame", length=None, sid=None):
+        offset = self._append(gen, raw, sid)
         self._insert(kind, at, gen, {"type": "assistant"}, "stdout", offset,
-                     len(raw) if length is None else length)
+                     len(raw) if length is None else length, sid=sid)
         return self
 
-    def add(self, stream):
+    def add(self, stream, sid=None):
         """Record a parser-level Stream as host rows (frames get their real offsets and lengths)."""
         for row in stream.rows:
             at = round(row["time"] * 1000)
             if row.get("_frame") is not None:
                 raw = (json.dumps(row["_frame"]) + "\n").encode()
-                offset = self._append(row["generation"], raw)
-                self._insert(row["kind"], at, row["generation"], row["detail"], "stdout", offset, len(raw))
+                offset = self._append(row["generation"], raw, sid)
+                self._insert(row["kind"], at, row["generation"], row["detail"], "stdout", offset, len(raw), sid=sid)
             else:
-                self._insert(row["kind"], at, row["generation"], row["detail"])
+                self._insert(row["kind"], at, row["generation"], row["detail"], sid=sid)
         return self
 
-    def head(self):
+    def head(self, sid=None):
         with sqlite3.connect(self.path) as con:
-            return con.execute("select coalesce(max(seq),0) from events where sid=?", (self.native,)).fetchone()[0]
+            return con.execute("select coalesce(max(seq),0) from events where sid=?",
+                               (sid or self.native,)).fetchone()[0]
+
+    def working_store(self, sid=None, revision=0, retired_through=0):
+        """This session's working_store row (schema 1): the source revision its phase cache is keyed by."""
+        sid = sid or self.native
+        with sqlite3.connect(self.path) as con:
+            con.execute("create table if not exists working_store(sid text primary key, body text not null)")
+            con.execute("insert or replace into working_store(sid,body) values(?,?)", (sid, json.dumps(
+                {"schema": 1, "revision": revision, "retired_through": retired_through})))
+        return self
+
+    def revision(self, sid=None):
+        with sqlite3.connect(self.path) as con:
+            row = con.execute("select body from working_store where sid=?", (sid or self.native,)).fetchone()
+        return json.loads(row[0])["revision"] if row else None
+
+    def collect_deltas(self, sid=None):
+        """The host's finalized-stream compaction: drop retained delta frames and mark each block stop collected."""
+        sid = sid or self.native
+        with sqlite3.connect(self.path) as con:
+            rows = con.execute("select seq,generation,offset,length from events where sid=? and kind='native_frame' "
+                               "and stream='stdout' order by seq", (sid,)).fetchall()
+        deltas, stops, collected_blocks = [], [], set()
+        for seq, gen, offset, length in rows:
+            with open(self.stdout(gen, sid), "rb") as handle:
+                handle.seek(offset)
+                event = json.loads(handle.read(length)).get("event") or {}
+            if event.get("type") == "content_block_delta":
+                deltas.append(seq)
+                collected_blocks.add(event.get("index"))
+            elif event.get("type") == "content_block_stop" and event.get("index") in collected_blocks:
+                stops.append(seq)
+        marker = {"type": "stream_event", "working_store": {"schema": 1, "deltas_collected": True}}
+        with sqlite3.connect(self.path) as con:
+            con.executemany("delete from events where seq=?", [(seq,) for seq in deltas])
+            con.executemany("update events set detail=? where seq=?", [(json.dumps(marker), seq) for seq in stops])
+        return deltas
 
 
 def claude_session(rec, **over):
@@ -998,3 +1039,151 @@ def test_semantically_unreadable_host_frames_are_a_per_session_problem_not_a_cli
     assert result["problems"][0]["sid"] == SID
     pane = T.claude_pane_phases(s, transcript())
     assert pane[0]["available"] is False and "unreadable" in pane[0]["full"]
+
+
+# ----------------------------------------------------------------------------------------------- collected deltas
+
+
+UNICODE_COMMAND = "pytest scripts/test_demo.py # café 🌈"
+SHARED_WRAPPER = "shared-stream-wrapper-uuid"
+
+
+def unicode_tool_response(at=T0, *, collected=False, wrapper=SHARED_WRAPPER):
+    """One response whose only tool runs the Unicode test command; every wrapper shares one uuid.
+
+    ``collected`` is the host's finalized-stream compaction: the delta rows are gone and the block stop carries
+    the working_store marker, while every start/stop/reply/result row stays exactly where it was."""
+    s = Stream()
+    s.api_retry(at - 800)
+    s.text_turn(at - 5000, "run the demo", uuid="shared-prompt-uuid")
+    s.message_start(at, msg="msg_u", ttft=200, uuid=wrapper)
+    s.message_start(at + 1, msg="msg_u", ttft=200, uuid=wrapper)      # an exact replay: an acknowledgement
+    s.block_start(at + 1000, 0, "thinking", uuid=wrapper)
+    s.block_stop(at + 1300, 0, uuid=wrapper)
+    s.block_start(at + 1400, 1, "tool_use", id="toolu_u", name="Bash", input={}, uuid=wrapper)
+    payload = json.dumps({"command": UNICODE_COMMAND})
+    if not collected:
+        s.delta(at + 1410, 1, payload[:len(payload) // 2], uuid=wrapper)
+        s.delta(at + 1430, 1, payload[len(payload) // 2:], uuid=wrapper)
+    s.block_stop(at + 1450, 1, uuid=wrapper, collected=collected)
+    s.permission_request(at + 1500, "req_u", "toolu_u")
+    s.permission_reply(at + 1550, "req_u")
+    s.message_stop(at + 1600, uuid=wrapper)
+    s.assistant(at + 1650, msg="msg_u", uuid=wrapper, content=[
+        {"type": "thinking", "thinking": "…"},
+        {"type": "tool_use", "id": "toolu_u", "name": "Bash", "input": {"command": UNICODE_COMMAND}}],
+        thinking_duration_ms=300)
+    s.tool_result(at + 2100, "toolu_u")
+    s.text_turn(at + 5000, "run the demo", uuid="shared-prompt-uuid")  # exact replay: no second turn
+    return s
+
+
+def test_collected_deltas_clocks_and_local_revision_cache(tmp_path, monkeypatch):
+    """A collected stream keeps every boundary clock and the final tool input; only its fragment stats go unknown.
+
+    Then the phase cache keys on THIS session's working_store revision: another session's revision never touches
+    it, while this session's own bump rebuilds over the same rows minus the collected deltas."""
+    clock_keys = ("wait", "thinking", "writing", "execution", "helpers", "idle", "other", "retry")
+    span_keys = ("wait", "thinking", "writing", "execution", "retry")
+
+    plain_parser, plain_step, plain = one_step(unicode_tool_response())
+    collected_parser, collected_step, collected = one_step(unicode_tool_response(collected=True))
+    plain_part, collected_part = plain_step["clock"]["parts"][1], collected_step["clock"]["parts"][1]
+
+    # The fragments: observed and counted before compaction, explicitly unknown (never 0) after it.
+    assert (plain_part["delta_count"], plain_part["input_chars"]) == (
+        2, len(json.dumps({"command": UNICODE_COMMAND})))
+    assert collected_part["delta_count"] is None and collected_part["input_chars"] is None
+    # The marker is a clock flag on the step and in the flag table, and it never fabricates buffered input.
+    assert "stream_deltas_collected" in collected_step["clock"]["flags"]
+    assert "stream_deltas_collected" in collected["flags"] and "stream_deltas_collected" in T.CLAUDE_PHASE_FLAGS
+    assert "stream_deltas_collected" not in plain["flags"]
+    assert "native_buffered_tool_input" in plain["flags"]      # 50 ms block with observed fragments
+    assert "native_buffered_tool_input" not in collected["flags"]   # unknown size is never a false fast claim
+    assert "native_recording_gap" not in collected["flags"]
+
+    # Every boundary, retry and dispatch clock survives the compaction identically.
+    assert plain["wall_ms"] == collected["wall_ms"] == 2900
+    assert collected["ms"] == dict(wait=200, thinking=300, writing=50, execution=550, helpers=0, idle=0,
+                                   other=1200, retry=600)
+    assert {key: plain["ms"][key] for key in clock_keys} == {key: collected["ms"][key] for key in clock_keys}
+    assert {key: plain["_spans"][key] for key in span_keys} == {key: collected["_spans"][key] for key in span_keys}
+
+    # The final assistant frame classifies the Unicode tool input the same in both parses.
+    for step, row in ((plain_step, plain), (collected_step, collected)):
+        assert step["calls"][0]["cmd"] == UNICODE_COMMAND and step["calls"][0]["tool"] == "bash"
+        assert step["calls"][0]["test_work"] == "pure"
+        assert row["tool_execution"] == dict(tests=550, other=0, overlap_ms=0)
+
+    # Repeated wrapper uuids are not duplicate frames; exact message_start/user replays still are acknowledgements.
+    for parser in (plain_parser, collected_parser):
+        assert len([x for x in parser.steps if x["k"] == "assistant"]) == 1
+        assert len([x for x in parser.steps if x["k"] == "user"]) == 1
+
+    # -- the cache keys on this session's own working_store revision, never another session's
+    rec = HostRecording(tmp_path)
+    rec.add(unicode_tool_response())                       # NATIVE: the ordinary streamed response, deltas intact
+    rec.add(complete_tool_response(T0 + 100_000, command="ls"), sid=OTHER_NATIVE)
+    rec.working_store(NATIVE, revision=0)
+    rec.working_store(OTHER_NATIVE, revision=0)
+    native = claude_session(rec)
+    other = {"sid": "cc-" + OTHER_NATIVE, "backend": "claude", "host_db": str(rec.path),
+             "record": {"native_uuid": OTHER_NATIVE}}
+
+    fed = []
+    real_feed = T.ClaudePhaseParser.feed
+
+    def counting_feed(self, row, frame=None):
+        fed.append(row["seq"])
+        return real_feed(self, row, frame)
+
+    monkeypatch.setattr(T.ClaudePhaseParser, "feed", counting_feed)
+
+    first, how = T.claude_phase_steps(native)
+    assert how is None and [x["k"] for x in first] == ["user", "assistant"] and fed
+    fed.clear()
+    other_first, how = T.claude_phase_steps(other)
+    assert how is None and len(other_first) == 1 and fed
+    head, inode = rec.head(), rec.path.stat().st_ino
+    assert (rec.revision(NATIVE), rec.revision(OTHER_NATIVE)) == (0, 0)
+
+    # Another session's revision moves: this session's unchanged inode/head/revision serves its cache untouched.
+    fed.clear()
+    rec.working_store(OTHER_NATIVE, revision=1)
+    assert (rec.head(), rec.path.stat().st_ino, rec.revision(NATIVE)) == (head, inode, 0)
+    again, how = T.claude_phase_steps(native)
+    assert how is None and again == first and fed == []
+    # Its own revision moved, so the other session re-reads once at revision 1: unchanged rows, not a stale cache.
+    fed.clear()
+    other_now, how = T.claude_phase_steps(other)
+    assert how is None and other_now == other_first and fed
+
+    # This session's own revision moves (delta rows removed, block stops marked, head and inode fixed): a full
+    # rebuild of exactly the remaining rows, with the compacted facts and the same clocks and classification.
+    removed = rec.collect_deltas()
+    assert removed and rec.head() == head and rec.path.stat().st_ino == inode
+    rec.working_store(NATIVE, revision=1)
+    fed.clear()
+    rebuilt, how = T.claude_phase_steps(native)
+    assert how is None and [x["k"] for x in rebuilt] == ["user", "assistant"]
+    assert fed == [seq for seq in range(1, head + 1) if seq not in set(removed)]
+    rebuilt_step = next(x for x in rebuilt if x["k"] == "assistant")
+    part = rebuilt_step["clock"]["parts"][1]
+    rebuilt_row = T.claude_phase_step(rebuilt_step)
+    assert part["delta_count"] is None and part["input_chars"] is None
+    assert "stream_deltas_collected" in rebuilt_step["clock"]["flags"]
+    assert "stream_deltas_collected" in rebuilt_row["flags"] and "native_buffered_tool_input" not in rebuilt_row["flags"]
+    assert rebuilt_row["wall_ms"] == plain["wall_ms"]
+    assert {key: rebuilt_row["ms"][key] for key in clock_keys} == {key: plain["ms"][key] for key in clock_keys}
+    assert rebuilt_step["calls"][0]["cmd"] == UNICODE_COMMAND
+    assert rebuilt_step["calls"][0]["test_work"] == "pure"
+    assert rebuilt_row["tool_execution"] == dict(tests=550, other=0, overlap_ms=0)
+
+    # The rebuilt parse is itself cached, and the other session's cache was never invalidated.
+    fed.clear()
+    cached_again, how = T.claude_phase_steps(native)
+    assert how is None and cached_again == rebuilt and fed == []
+    fed.clear()
+    other_again, how = T.claude_phase_steps(other)
+    assert how is None and other_again == other_first and fed == []
+    assert (rec.revision(NATIVE), rec.revision(OTHER_NATIVE)) == (1, 1)
