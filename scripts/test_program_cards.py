@@ -66,10 +66,10 @@ class Workflowy:
             return json.dumps({'success': True, 'root': self.root, 'children': self.children,
                                'export_root_children_status': 'complete'})
         if (family, verb) == ('anchor', 'point.capture'):
-            assert 'ap_id' not in params and params['tags'] == ['prog-card']
+            assert params['ap_id'] == 'auto' and params['record_kind'] == 'card' and params['tags'] == ['prog-card']
             assert params['parent_handle'] == UUID
             assert not any('#prog-card' in c['name'] for c in self.children), 'duplicate create'
-            self.children.append({'id': CARD, 'name': params['name'] + ' #prog-card', 'note': params['content'],
+            self.children.append({'id': CARD, 'name': '[ap:CARD01] ' + params['name'] + ' #prog-card', 'note': params['content'],
                                   'modifiedAt': self.now, 'parent_id': UUID})
             return json.dumps({'success': True, 'detail': {'root_node_ids': [CARD]}})
         if (family, verb) == ('node', 'edit'):
@@ -691,7 +691,7 @@ def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
     cards = store(tmp_path)
     result = run(cards.write(wf, ROOT, by='forklift', purpose='For Dan.'))
     assert wf.children[0]['id'] == CARD and wf.children[1]['note'] == 'unchanged'
-    assert wf.children[0]['name'] == '📇 Card · Title: long — not cropped #prog-card'
+    assert wf.children[0]['name'] == '[ap:CARD01] 📇 Card · Title: long — not cropped #prog-card'
     assert result == cards.load(ROOT)
     assert result['root'] == ROOT and result['kind'] == 'quick'
     assert result['progress'] is result['result'] is result['reports'] is result['owed'] is None

@@ -1134,9 +1134,9 @@ def qa_body(name: str, sid: str, question: str, state: str, status: str, answer:
 
 def capture(parent: str, sid: str, name: str, body: str) -> str:
     """One node under `parent` through record_steer (its tag and capture recovery) → its handle ('' when the reply
-    names none). Raises on a failed capture."""
+    names none). Pass qa through that shared capture path. Raises on a failed capture."""
     reply = asyncio.run(oc_steer.record_steer(parent, "", None, sid, "", "", "", worker_socket=parent,
-                                              is_worker=True, name=name, body=body))
+                                              is_worker=True, name=name, body=body, record_kind="qa"))
     j = note_json(reply)
     if j and j.get("success") is False:
         raise RuntimeError(reply[:160])

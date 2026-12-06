@@ -1292,8 +1292,9 @@ def _gathering_action(run, prepared, items):
 
 
 async def _capture_socket(wf, parent, name, content):
+    """Capture one boom socket (gatherer, answerer, finder, nudge or trim) with record_kind socket and ap_id auto."""
     reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name,
-                                                    "content": content, "ap_id": "auto"})
+                                                    "content": content, "ap_id": "auto", "record_kind": "socket"})
     data = json.loads(reply) if isinstance(reply, str) else reply
     handle = (data.get("detail") or {}).get("ap_id") or data.get("ap_id")
     if data.get("success") is False or not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", str(handle or "")):
@@ -1346,7 +1347,7 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
 #   id=oc-view-research@seat_lifecycle,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
+#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
 # ]
 async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
                          seconds=WAIT_SECONDS, rearm=True, start_only=False):
@@ -1479,7 +1480,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Gather through the shared boom seat lifecycle in both modes. Claim and adopt each ladder seat; require the owner's manifest render to contain usable evidence, nudge once on a clean missing hand-off and fall back once on failure. A second seat has its own socket manifest and dossier. Return rendered evidence usage and typed incomplete provenance; words never decide success.,
+#   comment=Gather through the shared boom seat lifecycle in both modes. Claim and adopt each ladder seat (each socket captured as record_kind socket); require the owner's manifest render to contain usable evidence, nudge once on a clean missing hand-off and fall back once on failure. A second seat has its own socket manifest and dossier. Return rendered evidence usage and typed incomplete provenance; words never decide success.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:
@@ -1577,7 +1578,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
+#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (capturing a socket-kind child; else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
 # ]
 async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
     """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.

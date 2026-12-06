@@ -385,7 +385,7 @@ def _tidy(value):
 
 def _next(value):
     _mapping(value, "next", {"key", "mode", "form", "parent", "title", "node_type", "tags", "dispatch", "carry",
-                             "handle"},
+                             "handle", "record_kind"},
              {"mode"})
     _require(value["mode"] in ("self", "create", "none", "existing"),
              "next.mode must be self, create, none or existing.")
@@ -4004,11 +4004,12 @@ def _unframed_readback(text):
 #   id=conductor-bookkeeping@capture_artifact,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Capture and read back one artifact with a durable create identity; an unknown capture adopts only a uniquely witnessed existing page and never creates a replacement. The readback comparison drops the note reader's one presentation newline so it sees the exact submitted bytes.,
+#   comment=Capture and read back one artifact with its record_kind (log by default) and a durable create identity; an unknown capture adopts only a uniquely witnessed existing page and never creates a replacement. Readback drops the note reader's one presentation newline to compare exact bytes.,
 # ]
-async def capture_artifact(journal, name, *, runtime, parent, title, content, tags=()):
-    """One AP capture, with an exact-content/create-identity recovery witness."""
-    params = {"parent_handle": parent, "name": title, "content": content, "ap_id": "auto", "tags": list(tags)}
+async def capture_artifact(journal, name, *, runtime, parent, title, content, tags=(), record_kind="log"):
+    """One typed AP capture, with an exact-content/create-identity recovery witness."""
+    params = {"parent_handle": parent, "name": title, "content": content, "ap_id": "auto", "tags": list(tags),
+              "record_kind": record_kind}
     witness = {"parent": parent, "title": title, "content_sha256": _digest(content)}
 
     async def verify(effect):
@@ -4782,7 +4783,7 @@ async def _step_sockets(journal, *, runtime):
             socket = await capture_artifact(journal, "socket " + key, runtime=runtime, parent=job["parent"],
                                             title=job["title"],
                                             content=project_socket({"page": plan["page"], "tree": plan["context"]["tree"]}, job),
-                                            tags=job["tags"])
+                                            tags=job["tags"], record_kind=job.get("record_kind", "socket"))
             if job["node_type"] == "dock":
                 await keyed_effect(journal, "socket dock " + key, runtime=runtime, family="anchor", verb="dock.promote",
                                    params={"node_handle": socket})
@@ -4810,7 +4811,8 @@ async def _step_record(journal, *, runtime):
     human = await capture_artifact(
         journal, "human capture", runtime=runtime, parent=plan["page"],
         title="🗣️ For the human · " + _ordinary(plan["page_name"]),
-        content=plan["input"]["sections"]["For the human"] + f"\n\nFull record → {plan['page']}\n", tags=["prog-human"])
+        content=plan["input"]["sections"]["For the human"] + f"\n\nFull record → {plan['page']}\n", tags=["prog-human"],
+        record_kind="human")
     journal.data["produce"]["human"] = human
     journal.save()
     name = "human pointer"
@@ -5587,7 +5589,7 @@ async def _handoff_baton(journal, *, runtime):
             journal, "chat note " + str(index), runtime=runtime, parent=plan["working_notes"],
             title=f"Working note · {journal.operation} · {index + 1}",
             content=_fenced({"conductor_chat_note": {"program": journal.program, "operation": journal.operation,
-                                                     **copy.deepcopy(item)}}))
+                                                      **copy.deepcopy(item)}}), record_kind="note")
         captures.append({"handle": target, **{key: item[key] for key in ("class", "speaker", "time", "at") if key in item}})
     desired = copy.deepcopy(plan["state_plan"]["after"])
     desired["log_head"] = journal.data["produce"]["log"]
@@ -5663,7 +5665,7 @@ async def _handoff_account(journal, *, runtime):
             await _append_handoff_text(journal, "development artifacts", runtime=runtime, target=home, text=text)
         else:
             home = await capture_artifact(journal, "development artifacts", runtime=runtime, parent=plan["program"],
-                                          title="🧹 Development artifacts", content=text)
+                                          title="🧹 Development artifacts", content=text, record_kind="note")
         journal.data["produce"]["artifacts"] = home
         journal.save()
     existing = plan["existing_report"]
@@ -5686,14 +5688,14 @@ async def _handoff_account(journal, *, runtime):
                                     author=f"Conductor -{request['session_number']:03d}")
         report = await capture_artifact(journal, "report capture", runtime=runtime, parent=plan["program"],
                                          title=f"Conductor Report · {request['session_number']:03d}", content=text,
-                                         tags=["prog-report--expand"])
+                                         tags=["prog-report--expand"], record_kind="report")
     journal.data["produce"]["report"] = report
     journal.save()
     human = await capture_artifact(
         journal, "report human capture", runtime=runtime, parent=report,
         title=("🗣️ For the human · continuation " + plan["state_plan"]["after"]["updated"] if existing else
                f"🗣️ For the human · Conductor Report {request['session_number']:03d}"), tags=["prog-human"],
-        content=_handoff_human_body(request["report"]["human"], journal.data["sizes"], report))
+        content=_handoff_human_body(request["report"]["human"], journal.data["sizes"], report), record_kind="human")
     journal.data["produce"]["human"] = human
     journal.save()
     name = "report human pointer"

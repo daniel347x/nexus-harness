@@ -703,8 +703,10 @@ class FakeRuntime:
     def children(self, handle):
         return copy.deepcopy(self.child_rows.get(handle, []))
 
-    def capture(self, parent, name, note):
+    def capture(self, parent, name, note, *, record_kind="note"):
         assert parent == self.series
+        assert record_kind == ("report" if name.startswith("📊 Series report") else
+                               "socket" if name.startswith("⏳ ") else "note")
         handle = f"[ap:CAP{len(self.captures):04d}]"
         self.captures.append((parent, name, note))
         self.names[handle], self.notes[handle] = name, note

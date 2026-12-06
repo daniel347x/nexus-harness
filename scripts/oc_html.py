@@ -479,11 +479,11 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
-    """Open (or take up again) one report; returns the printed lines. Raises Refused before anything is written."""
+    """Open a human-kind report (or take it up again); returns the printed lines. Raises Refused before anything is written."""
     name = ' '.join((name or '').split())
     if not name or len(name) > NAME_CHARS:
         raise Refused(f'--name is one line of 1 to {NAME_CHARS} characters ({len(name)} given)')
@@ -528,7 +528,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     else:
         try:
             reply = await _call(wf, 'anchor', 'point.capture', {
-                'parent_handle': parent, 'name': page_name(name), 'tags': [TAG], 'ap_id': 'auto',
+                'parent_handle': parent, 'name': page_name(name), 'tags': [TAG], 'ap_id': 'auto', 'record_kind': 'human',
                 'content': f'{FIRST}being written since {_stamp(now)} · opened by {by} · trigger: {trigger}'})
         except Exception as error:  # noqa: BLE001 — never retried blindly: read back first
             raise Refused(f'the report page capture under {parent} failed or its outcome is unknown ({error}): read '

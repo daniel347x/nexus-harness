@@ -1673,17 +1673,17 @@ class Runtime:
     def children(self, handle) -> list[dict]:
         return asyncio.run(self._children(handle))
 
-    async def _capture(self, parent, name, note):
+    async def _capture(self, parent, name, note, *, record_kind="note"):
         from oc_common import WorkflowyHTTP
         from oc_seal import capture
         async with WorkflowyHTTP() as wf:
-            handle, error = await capture(wf, parent, name, note)
+            handle, error = await capture(wf, parent, name, note, record_kind=record_kind)
         if error:
             raise RuntimeError(error)
         return handle
 
-    def capture(self, parent, name, note) -> str:
-        return asyncio.run(self._capture(parent, name, note))
+    def capture(self, parent, name, note, *, record_kind="note") -> str:
+        return asyncio.run(self._capture(parent, name, note, record_kind=record_kind))
 
     async def _append(self, handle, text, separator):
         from oc_common import WorkflowyHTTP
@@ -1718,7 +1718,7 @@ class Runtime:
         async with WorkflowyHTTP() as wf:
             reply = await wf.call("anchor", "dock.create",
                                   {"parent_handle": parent, "topic": topic, "description": description,
-                                   "local": True})
+                                   "local": True, "ap_id": "auto", "record_kind": "note"})
         value = json.loads(reply) if isinstance(reply, str) else reply
         if not isinstance(value, dict) or value.get("success") is False or value.get("error"):
             raise RuntimeError(f"Evidence Dock creation was not acknowledged: {str(reply)[:300]}")
@@ -3097,7 +3097,7 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes the decision-first report with unchanged semantic judgments; format 2 retains its note detail and format 3 stages report detail in a file before its small entry point and fingerprinted history summary.,
+#   comment=Publishes the decision-first report as record_kind report with unchanged semantic judgments; format 2 retains its note detail and format 3 stages report detail in a file before its small entry point and fingerprinted history summary.,
 # ]
 def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
     """Publish the gate and audit record, recovering an identical prior capture."""
@@ -3113,7 +3113,7 @@ def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
             _, existing = runtime.read(child["uuid"])
             if existing.strip() == note.strip():
                 return child["uuid"]
-    return runtime.capture(state["series"], title, note)
+    return runtime.capture(state["series"], title, note, record_kind="report")
 
 
 def evaluation_pointers(leg: dict) -> list:
@@ -3382,7 +3382,7 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
                 prior = relay_identity(existing, "series_report") or {}
                 if (prior.get("report") or {}).get("key") == key:
                     raise RuntimeError(f"Summary publication conflict: {key} has a different body")
-    return runtime.capture(state["series"], title, note)
+    return runtime.capture(state["series"], title, note, record_kind="report")
 
 
 def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number: int) -> dict:
@@ -4051,7 +4051,7 @@ def select_next_run(state: dict) -> dict | None:
 #   id=oc-relay@prepare_next,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Closes on the done set or cap, otherwise prepares the selected run with its ruling and repair evidence.,
+#   comment=Closes on the done set or cap, otherwise prepares the selected run as record_kind socket with its ruling and repair evidence.,
 # ]
 def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
     """Close or prepare the next run, preserving credit and repair evidence in its note."""
@@ -4090,7 +4090,7 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
                     break
             except FormError:
                 pass
-    socket = socket or runtime.capture(state["series"], title, note)
+    socket = socket or runtime.capture(state["series"], title, note, record_kind="socket")
     leg = {"leg": h["leg"], "socket": socket, "header": h, "session": None, "phase": "prepared",
            "agent": None, "start": None, "end": None, "checks": []}
     store.update(lambda current: current["legs"].append(leg))

@@ -769,7 +769,7 @@ async def _append_curation(wf: Workflowy, ledger: str, handle: str, note: str, l
 #   id=oc-session@ledgers_write,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=curate and bundle over cache-only reads and the stdlib MCP client, optionally sharing a batch's reads. Selection and stamps unchanged; ONE append of Curation lines, heading only if needed. bundle without --parent prints only; with --parent captures an AP then appends promoted → [ap:X]. Successful own appends advance the batch's note; failures print the lines that did not land.,
+#   comment=curate and bundle over cache-only reads and the stdlib MCP client, optionally sharing a batch's reads. Selection and stamps unchanged; ONE append of Curation lines, heading only if needed. bundle without --parent prints only; with --parent captures a note-kind AP then appends promoted → [ap:X]. Successful own appends advance the batch's note; failures print the lines that did not land.,
 # ]
 async def ledgers_write(a: argparse.Namespace) -> int:
     """`curate` and `bundle`: append Curation lines for the selection; nothing already written is ever edited."""
@@ -825,7 +825,7 @@ async def ledgers_write(a: argparse.Namespace) -> int:
             prog_name = _ledger_text(re.sub(r"\s+#\S+", "", bare(led["program"])), 60)
             title = a.name or f"Ledger items · {prog_name} · {_ledger_text(', '.join(i['id'] for i in chosen), 60)}"
             ack = await jcall(wf, "anchor", "point.capture", {
-                "parent_handle": a.parent, "name": title, "content": markdown, "ap_id": "auto"})
+                "parent_handle": a.parent, "name": title, "content": markdown, "ap_id": "auto", "record_kind": "note"})
             ap = (ack.get("detail") or {}).get("ap_id")
             created = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else new_uuid(ack)
             print(f"✅ created {created} under {a.parent}: {title}")
