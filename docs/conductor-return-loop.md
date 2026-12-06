@@ -389,7 +389,10 @@ Returns are projected into the program's `returns.jsonl`
 ([conductor-bookkeeping.md](conductor-bookkeeping.md), *Return observations*),
 read by the unchanged measurement consumer. A script-only handling has
 `handler: script` and no paid-call ids; lane 2's input id comes from the Door's
-receipt. The loop projects kinds `seat` and `relay`. Still running, clock events,
+receipt. The loop projects kinds `seat` and `relay`; a relay series' owner projects
+each delegated piece check as one `in_series_piece_check` return (the checker's done and
+its mechanical application together, `handler: script`, the same id across restarts).
+Still running, clock events,
 warm pings, quiet notes, process exits and hand-overs create no return. Keep
 relay-series returns and ordinary returns apart when measuring.
 
@@ -405,8 +408,6 @@ waits, cast or fork policy.
 
 ## Known limits
 
-- **No piece-check observation kind.** Relay piece checks are not projected as
-  `in_series_piece_check`; the series' own state and report carry them.
 - **A held or suspended scheduled start is not fired again.** When a scheduled
   start's commitment is left held by its checks, or suspended by a Manager's
   steer, `oc.sh switchboard confirm` and `resume` do not fire it; its line is
