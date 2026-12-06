@@ -44,8 +44,10 @@ native login changes, original-turn replay or OpenCode restart.
 from __future__ import annotations
 
 import argparse
+import asyncio
 from copy import deepcopy
 from contextlib import contextmanager
+import errno
 import json
 import math
 import os
@@ -451,10 +453,11 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
                     notify_manager=None, control=None, operation_id=None, manager_policy=None,
-                    recover=False, mode='guarded', target_source=_UNSET, source_store=None) -> dict:
-    if mode == 'warm' and (close_idle or account is not None or notify_manager or
+                    recover=False, mode='guarded', target_source=_UNSET, source_store=None,
+                    compact_store=False) -> dict:
+    if mode == 'warm' and (close_idle or account is not None or notify_manager or compact_store or
                            (manager_policy or {}).get('policy', 'none') != 'none'):
-        raise ValueError('--warm cannot be combined with guarded process-moving options')
+        raise ValueError('--warm cannot be combined with --compact-store or guarded process-moving options')
     from .accounts import transition_lock
     from .restart_state import journal, read_operations, physical_pending
     operation_id = operation_id or str(uuid.uuid4())
@@ -499,7 +502,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     manager_policy=manager_policy, control=control, timeout=timeout,
                     witness_fn=witness_fn or _posix_witness, clock=clock, sleep=sleep,
                     interval=interval, kill_fn=kill_fn or _sigterm, starter=starter, inspection=inspection, mode=mode,
-                    target_source=target_source, source_store=source_store)
+                    target_source=target_source, source_store=source_store, compact_store=compact_store)
                 return lifecycle.run(existing, recover=recover)
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
@@ -532,11 +535,12 @@ class RestartLifecycle:
     """
     def __init__(self, owner, client, *, operation_id, root, close_idle, account, notify_manager,
                  manager_policy, control, timeout, witness_fn, clock, sleep, interval, kill_fn, starter,
-                 inspection=None, mode='guarded', target_source=_UNSET, source_store=None):
+                 inspection=None, mode='guarded', target_source=_UNSET, source_store=None, compact_store=False):
         self.owner, self.client, self.operation_id = owner, client, operation_id
         self.root, self.close_idle, self.label = Path(root), close_idle, account
         self.notify_manager, self.control = notify_manager, control
         self.mode = mode
+        self.compact_store_requested = bool(compact_store)
         self.policy = manager_policy or {'policy': 'none'}
         self.timeout, self.witness, self.clock, self.sleep = timeout, witness_fn, clock, sleep
         self.interval, self.kill, self.starter = interval, kill_fn, starter
@@ -671,6 +675,8 @@ class RestartLifecycle:
             'control_path': str(self.control.path) if self.control else None}
         if self.mode == 'warm':
             request['mode'] = 'warm'  # absent remains guarded, including already-recorded requests
+        if self.compact_store_requested:
+            request['compact_store'] = True  # absent defaults to False on older records
         return request
 
     def admit(self, initial, rows):
@@ -749,6 +755,7 @@ class RestartLifecycle:
                         raise RestartRefused('recovery namespace differs from the recorded operation')
                     self.label, self.close_idle = request['account'], request['close_idle']
                     self.mode = request.get('mode', 'guarded')
+                    self.compact_store_requested = bool(request.get('compact_store', False))
                     self.policy = request['manager']
                     self.notify_manager = (self.policy.get('resume') if request['notify'] else None)
                     self.control = RestartControl(request['control_path']) if request.get('control_path') else None
@@ -894,6 +901,154 @@ class RestartLifecycle:
             if native and not lock_free(self.root / native / 'owner.lock'):
                 raise RestartError('native UUID owner lock remains held: ' + session_label(row))
 
+    @staticmethod
+    def _db_stats(db, path, *, is_host=False):
+        auto_vacuum = db.execute('PRAGMA auto_vacuum').fetchone()[0]
+        page_count = db.execute('PRAGMA page_count').fetchone()[0]
+        freelist_count = db.execute('PRAGMA freelist_count').fetchone()[0]
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        try:
+            db_bytes = Path(path).stat().st_size
+        except OSError:
+            db_bytes = None
+        wal_path = Path(str(path) + '-wal')
+        try:
+            wal_bytes = wal_path.stat().st_size
+        except FileNotFoundError:
+            wal_bytes = 0
+        except OSError:
+            wal_bytes = None
+        stats = {
+            'auto_vacuum': auto_vacuum,
+            'page_count': page_count,
+            'freelist_count': freelist_count,
+            'page_size': page_size,
+            'db_bytes': db_bytes,
+            'wal_bytes': wal_bytes,
+        }
+        if is_host:
+            ident = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()
+            epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
+            rev = db.execute("SELECT value FROM meta WHERE key='working_store_revision'").fetchone()
+            seq = db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+            cg = db.execute("SELECT value FROM meta WHERE key='working_store_compaction_generation'").fetchone()
+            stats.update(
+                identity=ident[0] if ident else None,
+                store_epoch=str(epoch[0]) if epoch and epoch[0] is not None else '0',
+                working_store_revision=int(rev[0]) if rev and str(rev[0]).isdigit() else 0,
+                event_head=int(seq[0]) if seq and seq[0] is not None else 0,
+                compaction_generation=int(cg[0]) if cg and str(cg[0]).isdigit() else 0,
+            )
+        return stats
+
+    # @beacon[
+    #   id=opc@RestartLifecycle.compact_store,
+    #   slice_labels=opc-rows,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Guarded-only offline maintenance compaction after proved native and old-host absence: commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction (plus offline rows.sqlite3 compaction on a separate connection); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
+    # ]
+    def compact_store(self):
+        """Convert/VACUUM host.sqlite3 on owner.store.db outside a transaction (plus offline rows.sqlite3)."""
+        from .restart_state import lock_free
+        if self.mode == 'warm':
+            raise RestartError('--compact-store is invalid in warm mode')
+        self.native_absence()
+        if not lock_free(self.root / 'host.lock'):
+            raise RestartError('host.lock is held; refusing offline compaction while a successor or owner exists')
+        store = self.owner.store
+        db = store.db
+        if store.depth or db.in_transaction:
+            raise RestartError('compact_store requires owner.store.db outside any transaction')
+        host_path = self.root / 'host.sqlite3'
+        host_before = self._db_stats(db, host_path, is_host=True)
+        # Commit compaction.state='started' and advance compaction generation BEFORE VACUUM so Projector
+        # resets its rowid-based legacy_seen walk even if VACUUM renumbers rowids and crashes mid-flight.
+        next_gen = host_before['compaction_generation'] + 1
+        with store.batch():
+            db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                       ('working_store_compaction_generation', str(next_gen)))
+        started_record = {
+            'state': 'started',
+            'started_at': time.time(),
+            'compaction_generation': next_gen,
+            'host': {'before': host_before},
+            'rows': None,
+        }
+        self.patch(fields={'compaction': started_record})
+        if db.in_transaction:
+            db.commit()
+        try:
+            if self.control is not None and self.control.phase() == 'cancelled':
+                raise InterruptedError('compaction cancelled via restart control')
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+            db.execute('VACUUM')
+            integrity = [row[0] for row in db.execute('PRAGMA integrity_check').fetchall()]
+            host_after = self._db_stats(db, host_path, is_host=True)
+            host_after['integrity_ok'] = (integrity == ['ok'])
+            if not host_after['integrity_ok']:
+                raise RuntimeError('host.sqlite3 integrity_check failed after VACUUM: ' + '; '.join(integrity)[:200])
+            for key in ('identity', 'store_epoch', 'working_store_revision', 'event_head'):
+                if host_after[key] != host_before[key]:
+                    raise RuntimeError(f'host.sqlite3 {key} changed across VACUUM')
+
+            rows_report = None
+            rows_path = self.root / 'rows.sqlite3'
+            if rows_path.exists():
+                rdb = sqlite3.connect(str(rows_path), timeout=0.0, isolation_level=None)
+                try:
+                    rows_before = self._db_stats(rdb, rows_path, is_host=False)
+                    rdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    rdb.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                    rdb.execute('VACUUM')
+                    r_int = [row[0] for row in rdb.execute('PRAGMA integrity_check').fetchall()]
+                    rows_after = self._db_stats(rdb, rows_path, is_host=False)
+                    rows_after['integrity_ok'] = (r_int == ['ok'])
+                    rows_report = {'before': rows_before, 'after': rows_after}
+                finally:
+                    rdb.close()
+            completed = {
+                'state': 'completed',
+                'started_at': started_record['started_at'],
+                'completed_at': time.time(),
+                'compaction_generation': next_gen,
+                'host': {'before': host_before, 'after': host_after},
+                'rows': rows_report,
+            }
+            self.patch(fields={'compaction': completed}, essential=False)
+            self.report['phases']['compact_store'] = completed
+            return completed
+        except BaseException as err:
+            if db.in_transaction:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
+            msg = str(err).lower()
+            err_name = getattr(err, 'sqlite_errorname', '')
+            if isinstance(err, (KeyboardInterrupt, InterruptedError, asyncio.CancelledError)):
+                state = 'cancelled'
+            elif getattr(err, 'errno', None) == errno.ENOSPC or err_name == 'SQLITE_FULL' or 'disk is full' in msg or 'database or disk is full' in msg:
+                state = 'enospc'
+            elif err_name in ('SQLITE_BUSY', 'SQLITE_LOCKED') or 'locked' in msg or 'busy' in msg:
+                state = 'busy'
+            else:
+                state = 'failed'
+            failed = {
+                'state': state,
+                'started_at': started_record['started_at'],
+                'failed_at': time.time(),
+                'compaction_generation': next_gen,
+                'error': f'{type(err).__name__}: {str(err)[:200]}',
+                'host': {'before': host_before},
+                'rows': None,
+            }
+            self.patch(fields={'compaction': failed}, essential=False)
+            self.report['phases']['compact_store'] = failed
+            if isinstance(err, KeyboardInterrupt):
+                raise
+            return failed
+
     def continue_service(self, *, recovering=False):
         from . import accounts
         from .restart_state import lock_free
@@ -966,6 +1121,16 @@ class RestartLifecycle:
         account = actual['account']
         self.report['account'] = account
         self.patch(fields={'start_account': account, 'selector_observed': actual}, essential=False)
+        if self.mode != 'warm' and self.compact_store_requested:
+            comp = self.transition.get('compaction') or {}
+            comp_state = comp.get('state', 'not_started')
+            if recovering:
+                # Recovery never enters compaction; record interrupted if a prior forward attempt crashed mid-VACUUM.
+                if comp_state == 'started':
+                    self.patch(fields={'compaction': {**comp, 'state': 'interrupted',
+                                                      'interrupted_at': time.time()}}, essential=False)
+            elif comp_state == 'not_started':
+                self.compact_store()
         self.observe_or_start(direction)
 
     def observe_or_start(self, direction):
@@ -1620,6 +1785,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "(a session held only by an unknown task level is first settled by the host's "
                              "native readback, or stopped on its process-tree proof); without it any "
                              "native owner refuses the restart")
+    parser.add_argument('--compact-store', action='store_true',
+                        help='guarded-only: convert host.sqlite3 (and offline rows.sqlite3) to incremental '
+                             'auto_vacuum and run VACUUM at the quiescent native-absent boundary before starting '
+                             'the replacement host; invalid with --warm')
     parser.add_argument('--strict', action='store_true',
                         help='reject residual OpenCode warnings in the composition preflight')
     parser.add_argument('--account', metavar='LABEL', default=None,
@@ -1654,8 +1823,8 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_warm_options(parser, args):
     """Shared grammar check before host contact, journal admission or queue detachment."""
     if args.warm and any((args.account is not None, args.close_idle, args.resume is not None,
-                         args.launch_manager, args.notify_manager)):
-        parser.error('--warm cannot be combined with --account, --close-idle, --resume, '
+                         args.launch_manager, args.notify_manager, getattr(args, 'compact_store', False))):
+        parser.error('--warm cannot be combined with --account, --close-idle, --compact-store, --resume, '
                      '--launch-manager or --notify-manager')
 
 
@@ -1671,7 +1840,7 @@ def main(argv=None) -> int:
     validate_warm_options(parser, args)
     if (args.status or args.operations or args.recover) and any((args.account, args.resume, args.launch_manager,
             args.notify_manager, args.close_idle, args.model, args.effort, args.operation_id, args._control, args.strict,
-            args.warm)):
+            args.warm, getattr(args, 'compact_store', False))):
         parser.error('status/operations/recover use the stored request; do not resupply transition/follow-up options')
     if args.account and args.launch_manager:
         parser.error('--launch-manager is for a plain restart: an account switch notifies the current Manager')
@@ -1797,6 +1966,7 @@ def main(argv=None) -> int:
                                  **({'account': args.account} if args.account else {}),
                                  **({'control': RestartControl(args._control)} if args._control else {}),
                                  operation_id=operation_id, manager_policy=policy, recover=bool(args.recover),
+                                 compact_store=bool(getattr(args, 'compact_store', False)),
                                  **({'mode': 'warm'} if warm else {}))
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
@@ -1863,6 +2033,8 @@ def unadmitted_receipt(operation_id, args, policy, error):
                        'socket_path': str(args.socket_path) if args.socket_path else None}}
     if args.warm:
         request['mode'] = 'warm'
+    if getattr(args, 'compact_store', False):
+        request['compact_store'] = True
     result = {'schema': 'claude-restart/1', 'operation_id': operation_id, 'admitted': False,
         'request': request, 'phase': 'waiting', 'requested_transition': 'refused',
         'service': {'state': 'unchecked'}, 'manager': {'policy': policy['policy'], 'state': 'not_requested'},

@@ -114,7 +114,7 @@ class CatalogClient:
 
     def __init__(self, host, *, follows=True):
         self.host, self.calls, self.before, self.edit = host, [], None, None
-        self.METHODS = frozenset(('list', 'state', 'health', 'program_activity') + (('changes',) if follows else ()))
+        self.METHODS = frozenset(('list', 'state', 'health', 'program_activity', 'antigravity') + (('changes',) if follows else ()))
 
     def call(self, method, **params):
         if method not in self.METHODS:

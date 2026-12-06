@@ -234,7 +234,9 @@ staging, the current database and its `-wal`/`-shm` are moved aside as `….befo
 never onto an existing name), and the checked copy goes in with no old `-wal`/`-shm` beside it. Whenever
 `host.sqlite3` (F) is restored, delete any `rows.sqlite3` and its `-wal`/`-shm` beside it before the host starts:
 the host makes the rows file again from the store, and one left from before the restore can show rows the store no
-longer holds. Then start the owner again. Trees (A, C, the rest) go to a side folder: copy back what you need by
+longer holds. After closed-stream delta and obsolete-legacy collection, retained event skeletons and local revisions
+in restored `host.sqlite3` plus covering group C raw files rebuild the same rows; missing or short raw files report
+explicit incomplete or unavailable status rather than empty completion. Then start the owner again. Trees (A, C, the rest) go to a side folder: copy back what you need by
 plan §6.1 (transcripts: only missing or shorter files; logins: keep mode 600, which the tar records, not `/mnt/e`).
 
 ## Install (once per machine)

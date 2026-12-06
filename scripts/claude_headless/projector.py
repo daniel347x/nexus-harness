@@ -27,7 +27,9 @@ Entry points, and nothing else is imported from this module: :func:`attach`, :fu
 ([ap:BQKQDF] 85), :func:`answer`, :func:`ready`, :func:`open_read`, :func:`main`.
 """
 import asyncio
+from bisect import bisect_left
 from collections import deque
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,8 +44,10 @@ from urllib.parse import quote
 
 from . import catalog
 from . import reader as _reader  # line B's seams (item 69): child, watch_file, StatementBudget
-from .rows import ROW_PAGE_EVENTS, SqliteRows, backfill_rows_page
-from .store import Store
+from .rows import ROW_PAGE_EVENTS, SqliteRows, backfill_rows_page, retirement_plan
+from .store import (Store, _CANDIDATE_END_OF_SID, _CANDIDATE_SET_BATCH, _floor_compactable,
+                    _is_end_of_sid_key, _origin_seq, _parse_candidate_after, _parse_parts_cursor,
+                    _retired_lookup, _row_pins_floor, _seed_min_pending, _stream_limited)
 
 MODES = ('inline', 'file')
 META_KEY = 'rows_projection'                  # the next start's mode: written by rows_switch only
@@ -56,6 +60,11 @@ ROW_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'r
 SEED_TABLES = (('row_parts', ('origin', 'part')), ('rows', ('scope', 'seq')), ('row_keys', ('kind', 'k')),
                ('row_diagnostics', ('scope', 'n')), ('row_incidents', ('n',)))
 SCHEMA = '1'
+LEGACY_DEBT_VERSION = '2'
+LINK_PACKET_BUDGET = 61440
+CANDIDATE_MAX_ITEMS = 250
+CANDIDATE_SLICE_SECONDS = 0.020
+CANDIDATE_WAIT = 10.0
 PASS_EVENTS = 2000            # events read per pass
 PASS_SECONDS = 0.050          # a pass's whole budget, its commit included
 COMMIT_HEADROOM = 0.010
@@ -158,29 +167,57 @@ def _running(store):
 
 # ------------------------------------------------------------------------------------------- the four row verbs
 
-def _row_state(src, now, execution_id):
-    """``(sid, head)``: a set's epoch, status, built_through, counts and as_of. Inline (``now`` None) exactly today's:
-    ``as_of`` is the conversation's newest event. File mode: ``as_of`` is ``built_through``, and a complete set that
-    trails answers ``queued``."""
+def _source_revision(db, sid, *, store_schema='main'):
+    """Local per-sid working_store revision (0 if absent), reading archived tombstone fallback when forgotten."""
+    try:
+        srow = db.execute(
+            f"SELECT COALESCE(json_extract(record, '$.working_store.revision'), "
+            f"json_extract(record, '$.archived.working_store.revision')) "
+            f"FROM {store_schema}.sessions WHERE sid=? AND json_extract(record, '$.archived') IS NOT NULL",
+            (sid,)).fetchone()
+        if srow is not None and srow[0] is not None:
+            return int(srow[0])
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+    try:
+        row = db.execute(f'SELECT body FROM {store_schema}.working_store WHERE sid=?', (sid,)).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is not None:
+        try:
+            return int(json.loads(row[0]).get('revision', 0))
+        except (ValueError, TypeError):
+            return 0
+    return 0
+
+
+def _row_state(src, now, execution_id, *, store_schema='main'):
+    """``(sid, head)``: a set's epoch, status, built_through, counts, as_of, source_revision and source_complete."""
     from .host import native_id
     sid = native_id(execution_id)
     state = SqliteRows(src, sid).state()
+    if isinstance(state, dict) and state.get('legacy_deleting'):
+        state = None  # Half-deleted legacy set is never served.
+    source_rev = _source_revision(src.db, sid, store_schema=store_schema)
+    source_comp = SqliteRows.source_complete_for(src.db, sid, state) if state else True
     if now is None:
         newest = src.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+        built = state['built_through'] if state else 0
         return sid, {'epoch': state['epoch'] if state else None, 'status': state['status'] if state else 'queued',
-                     'built_through': state['built_through'] if state else 0,
-                     'counts': state['counts'] if state else {}, 'as_of': newest}
+                     'built_through': built, 'counts': state['counts'] if state else {},
+                     'as_of': max(newest, built), 'source_revision': source_rev, 'source_complete': source_comp}
     built = state['built_through'] if state else 0
     status = state['status'] if state else 'queued'
-    if status == 'complete' and _trailing(src.db, sid, built, now):
+    if status == 'complete' and _trailing(src.db, sid, built, now, store_schema=store_schema):
         status = 'queued'
     return sid, {'epoch': state['epoch'] if state else None, 'status': status, 'built_through': built,
-                 'counts': state['counts'] if state else {}, 'as_of': built}
+                 'counts': state['counts'] if state else {}, 'as_of': built,
+                 'source_revision': source_rev, 'source_complete': source_comp}
 
 
-def _trailing(db, sid, built, now):
+def _trailing(db, sid, built, now, *, store_schema='main'):
     """One indexed probe of at most 251 events: more than 250 past built_through, or the oldest older than 2.0 s."""
-    found = db.execute('SELECT time FROM events WHERE sid=? AND seq>? ORDER BY seq LIMIT ?',
+    found = db.execute(f'SELECT time FROM {store_schema}.events WHERE sid=? AND seq>? ORDER BY seq LIMIT ?',
                        (sid, built, TRAIL_EVENTS + 1)).fetchall()
     if len(found) > TRAIL_EVENTS:
         return True
@@ -188,11 +225,14 @@ def _trailing(db, sid, built, now):
 
 
 def _rows(src, now, execution_id, scope=None, from_seq=None, by_origin=None, agent_window=None,
-          incident_offset=0, limit=100):
-    sid, result = _row_state(src, now, execution_id)
+          incident_offset=0, limit=100, *, store_schema='main'):
+    sid, result = _row_state(src, now, execution_id, store_schema=store_schema)
     limit = min(max(int(limit), 1), 500)
     if sum(value is not None for value in (from_seq, by_origin, agent_window)) > 1:
         raise ValueError('row selectors are mutually exclusive')
+    if result['epoch'] is None:
+        result.update(rows=[], incidents=[], incident_count=0, has_more=False, next_from_seq=None, agent_info=[])
+        return result
     args, sql, order = [sid], 'SELECT body FROM rows WHERE sid=?', 'seq'
     if agent_window is not None:
         if scope is not None and (not isinstance(scope, str) or not scope.startswith('agent:')):
@@ -242,9 +282,12 @@ def _rows(src, now, execution_id, scope=None, from_seq=None, by_origin=None, age
     return result
 
 
-def _rows_changed(src, now, execution_id, scope='main', since_changed=0, after_seq=-1, limit=100):
-    sid, result = _row_state(src, now, execution_id)
+def _rows_changed(src, now, execution_id, scope='main', since_changed=0, after_seq=-1, limit=100, *, store_schema='main'):
+    sid, result = _row_state(src, now, execution_id, store_schema=store_schema)
     limit = min(max(int(limit), 1), 500)
+    if result['epoch'] is None:
+        result.update(rows=[], has_more=False)
+        return result
     found = src.db.execute('SELECT body FROM rows WHERE sid=? AND scope=? AND '
         '(changed,seq)>(?,?) ORDER BY changed,seq LIMIT ?',
         (sid, scope, int(since_changed), int(after_seq), limit + 1)).fetchall()
@@ -255,15 +298,21 @@ def _rows_changed(src, now, execution_id, scope='main', since_changed=0, after_s
     return result
 
 
-def _row_witnesses(src, now, execution_id):
-    sid, result = _row_state(src, now, execution_id)
+def _row_witnesses(src, now, execution_id, *, store_schema='main'):
+    sid, result = _row_state(src, now, execution_id, store_schema=store_schema)
+    if result['epoch'] is None:
+        result['witnesses'] = []
+        return result
     result['witnesses'] = [json.loads(r[0]) for r in src.db.execute(
         "SELECT k FROM row_keys WHERE sid=? AND kind='witness' ORDER BY k", (sid,))]
     return result
 
 
-def _row_diagnostics(src, now, execution_id, scope=None, offset=0, limit=100):
-    sid, result = _row_state(src, now, execution_id)
+def _row_diagnostics(src, now, execution_id, scope=None, offset=0, limit=100, *, store_schema='main'):
+    sid, result = _row_state(src, now, execution_id, store_schema=store_schema)
+    if result['epoch'] is None:
+        result.update(diagnostics=[], has_more=False, next_offset=None)
+        return result
     offset, limit = max(0, int(offset)), min(max(int(limit), 1), 500)
     sql, args = 'SELECT body FROM row_diagnostics WHERE sid=?', [sid]
     if scope is not None:
@@ -448,7 +497,7 @@ def _set_reader(store, sid):
 #   id=opc@projector.answer,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Answer row pages through one read-only path for the core and Reader. Inline reads legacy tables; file mode uses the rows-file set when present, otherwise legacy. File answers are complete through built_through, and excessive projection lag answers queued.,
+#   comment=Answer row pages through one read-only path for the core and Reader, exposing local source_revision and explicit source_complete alongside status. Inline reads legacy tables; file mode uses the rows-file set when present and falls back to non-deleting legacy sets only until replacement commits.,
 # ]
 def answer(store, method, params):
     """One row verb's answer on ``store`` (the core's ``Store`` or a Reader's read-only stand-in); ``params`` are the
@@ -466,13 +515,14 @@ def answer(store, method, params):
         def from_file():
             if reader.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is None:
                 return _ABSENT
-            return verb(reader, now, **params)
+            return verb(reader, now, store_schema='store', **params)
         value = _snapshot(reader.db, from_file, getattr(reader, 'rows_cut', None))
         if value is not _ABSENT:
             return value
     legacy = _legacy_reader(store)
     # A Reader worker's own connection carries line B's cut already (armed by its snapshot): never a second one.
-    return _snapshot(legacy.db, lambda: verb(legacy, now, **params), getattr(legacy, 'rows_cut', None))
+    return _snapshot(legacy.db, lambda: verb(legacy, now, store_schema='main', **params),
+                     getattr(legacy, 'rows_cut', None))
 
 
 _ABSENT = object()
@@ -539,8 +589,8 @@ class _Link:
 
     def __init__(self, host, stored):
         self.host, self.next = host, stored
-        # Events after this start's head are file mode's: a new rows file discovers from here.
-        self.events_from = host.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+        # Events after this start's allocation high-water are file mode's: a new rows file discovers from here.
+        self.events_from = host.store.event_head()
         self._state, self._pid, self._restarts, self.backoff = 'off', None, 0, BACKOFF_FIRST
         self.loop = self.sock = self.proc = self.restart_handle = self.serving_since = self.ready = None
         self.status, self.status_at = {}, None
@@ -625,7 +675,7 @@ class _Link:
                 await self.loop.run_in_executor(None, proc.wait)
 
     def _heard(self, message):
-        """One message from the Projector: status, a forget's confirmation, or why it could not open."""
+        """One message from the Projector: status, forget/candidate replies, or why it failed."""
         op = message.get('op')
         if op == 'status':
             self.status, self.status_at = message, time.monotonic()
@@ -633,8 +683,13 @@ class _Link:
             future = self.waiting.get(message.get('token'))
             if future is not None and not future.done():
                 future.set_result(True)
+        elif op == 'working_store_candidates':
+            future = self.waiting.get(message.get('token'))
+            if future is not None and not future.done():
+                future.set_result(message)
         elif op == 'failed':
             self.status = {**self.status, 'error': message.get('error')}
+            self._fail_waiting(message.get('error') or 'the Projector link failed')
 
     def _send(self, data):
         if self.child is not None:
@@ -647,10 +702,10 @@ class _Link:
             return False
         return True
 
-    def _fail_waiting(self):
+    def _fail_waiting(self, reason='the Projector stopped before confirming'):
         for future in self.waiting.values():
             if not future.done():
-                future.set_exception(RuntimeError('the Projector stopped before confirming'))
+                future.set_exception(RuntimeError(reason))
 
     # the disk start, for a core with no fork parent ------------------------------------------------------------------
     def _spawn(self):
@@ -677,20 +732,28 @@ class _Link:
         sock = self.sock
         while sock is not None and sock is self.sock:
             try:
-                data = sock.recv(65536)
+                data, _anc, flags, _addr = sock.recvmsg(65536)
             except (BlockingIOError, InterruptedError):
                 return
             except OSError:
-                data = b''
+                data, flags = b'', 0
             if not data:
+                self._gone()
+                return
+            if flags & socket.MSG_TRUNC:
+                self.status = {**self.status, 'error': 'projector link packet truncated (MSG_TRUNC)'}
                 self._gone()
                 return
             try:
                 message = json.loads(data)
             except ValueError:
-                continue
+                self.status = {**self.status, 'error': 'projector link packet malformed'}
+                self._gone()
+                return
             if not isinstance(message, dict):
-                continue
+                self.status = {**self.status, 'error': 'projector link packet malformed'}
+                self._gone()
+                return
             if message.get('op') == 'ready':
                 self.state, self.serving_since = 'serving', time.monotonic()
                 self.ready.set()
@@ -758,6 +821,35 @@ class _Link:
                     raise RuntimeError('the Projector stopped before confirming')
                 await asyncio.wait({future}, timeout=min(.05, left))
             future.result()
+        finally:
+            self.waiting.pop(token, None)
+
+    async def working_store_candidates(self, after=None, limit=CANDIDATE_MAX_ITEMS, timeout=CANDIDATE_WAIT):
+        """Fetch one 61,440-byte-bounded page of committed closure candidates and legacy_ready proofs from Projector."""
+        if self.state != 'serving' or self.stopped:
+            raise RuntimeError('the Projector is not serving')
+        self.token += 1
+        token, pid = self.token, self.pid
+        future = asyncio.get_running_loop().create_future()
+        self.waiting[token] = future
+        deadline = time.monotonic() + timeout
+        payload = json.dumps({
+            'op': 'working_store_candidates',
+            'token': token,
+            'after': list(after) if after is not None else None,
+            'limit': min(max(int(limit), 1), CANDIDATE_MAX_ITEMS),
+        }, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+        try:
+            if len(payload) > LINK_PACKET_BUDGET or not self._send(payload):
+                raise RuntimeError('the Projector link refused working_store_candidates request')
+            while not future.done():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError('the Projector did not answer working_store_candidates in time')
+                if self.state != 'serving' or self.pid != pid:
+                    raise RuntimeError('the Projector stopped before answering working_store_candidates')
+                await asyncio.wait({future}, timeout=min(.05, left))
+            return future.result()
         finally:
             self.waiting.pop(token, None)
 
@@ -933,6 +1025,13 @@ class _Projector:
         self.error = None
         self.stale = False       # a pass failed: the bookkeeping is read back from the file before the next
         self.data_version = None
+        self.legacy_debt_version = LEGACY_DEBT_VERSION
+        self.compaction_generation = '0'
+        self.parts_cursor = None  # (sid, origin, after_part|None) bounded row_parts cursor persisted in rows_meta
+        self.parts_dirty = False
+        self.parts_deleted = 0
+        self.parts_rewritten = 0
+        self.floor_scan = None    # (sid, row_epoch, expected_after_tuple, min_pending) across multi-page sid discovery
 
     # the rows file ------------------------------------------------------------------------------------------------
     # @beacon[
@@ -986,11 +1085,21 @@ class _Projector:
         meta = dict(db.execute('SELECT key, value FROM rows_meta').fetchall())
         self.events_through, self.legacy_seen = int(meta['events_through']), int(meta['legacy_seen'])
         self.high, self.mark = max(self.events_through, int(meta.get('high_water') or 0)), meta.get('mark')
+        cg_row = db.execute("SELECT value FROM store.meta WHERE key='working_store_compaction_generation'").fetchone()
+        store_cg = str(cg_row[0]) if cg_row is not None and cg_row[0] is not None else '0'
+        if meta.get('legacy_debt_version') != LEGACY_DEBT_VERSION or meta.get('compaction_generation', '0') != store_cg:
+            # One-time activation reset for complete idle legacy sets, or post-VACUUM rowid renumbering reset.
+            self.legacy_seen = 0
+        self.legacy_debt_version = LEGACY_DEBT_VERSION
+        self.compaction_generation = store_cg
+        proof = self.only is not None  # the read-only proof's file has no history of its own to walk or rebuild
+        self.parts_cursor = None if proof else _parse_parts_cursor(meta.get('parts_cursor'))
+        self.parts_dirty = (not proof) and (self.parts_cursor is None)
+        self.floor_scan = None
         self.queued, self.shim.sessions = {}, {}
         # A copy a stopped Projector left half done starts again from nothing (seed clears its leftovers first).
         self.seeding = {sid: None for sid in json.loads(meta.get('seeding') or '[]')}
         self.states, self.foreign = {}, None
-        proof = self.only is not None  # the read-only proof's file has no history of its own to walk or rebuild
         self.walk = None if proof else ''
         self.rebuild = None if proof else json.loads(meta.get('rebuild') or '""')  # a file made before W2: once
         self.legacy_pending = not proof
@@ -1113,8 +1222,12 @@ class _Projector:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
         db = sqlite3.connect(f'file:{quote(str(temp))}', uri=True, timeout=1.0)
+        if db.execute('PRAGMA page_count').fetchone()[0] == 0:
+            db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         db.execute('PRAGMA journal_mode=WAL')
         db.execute('ATTACH DATABASE ? AS store', (f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro',))
+        cg_row = db.execute("SELECT value FROM store.meta WHERE key='working_store_compaction_generation'").fetchone()
+        store_cg = str(cg_row[0]) if cg_row is not None and cg_row[0] is not None else '0'
         statements = db.execute(
             "SELECT sql FROM store.sqlite_master WHERE tbl_name IN (%s) AND sql IS NOT NULL "
             "ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name" % ','.join('?' * len(ROW_TABLES)),
@@ -1126,7 +1239,8 @@ class _Projector:
         db.executemany('INSERT INTO rows_meta VALUES (?,?)', [
             ('schema', SCHEMA), ('store', identity), ('events_through', str(self.events_from)),
             ('legacy_seen', '0'), ('seeding', '[]'), ('store_epoch', epoch), ('high_water', str(self.events_from)),
-            ('mark', ''), ('rebuild', '""')])
+            ('mark', ''), ('rebuild', '""'), ('legacy_debt_version', LEGACY_DEBT_VERSION),
+            ('compaction_generation', store_cg), ('parts_cursor', '')])
         db.commit()
         db.close()  # the last connection: its write-ahead log is checkpointed into the file and removed
         os.rename(temp, self.path)
@@ -1163,7 +1277,7 @@ class _Projector:
     #   id=opc@projector._Projector.run_pass,
     #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=One bounded rows-file transaction: forget sets first, consume new event pages, continue queued conversations live first, then advance legacy and rebuild walks. Shared row interpretation isolates per-session failures; watermarks, in-memory consequences and forget confirmations become authoritative only after commit.,
+    #   comment=One bounded rows-file transaction: forget sets first, consume new event pages, continue queued conversations live first, advance legacy/rebuild walks, and collect obsolete file row_parts using a persisted within-origin cursor. Shared row interpretation isolates per-session failures; watermarks, in-memory consequences and forget confirmations become authoritative only after commit.,
     # ]
     def run_pass(self, now=time.monotonic):
         from .host import Host
@@ -1239,6 +1353,9 @@ class _Projector:
                 self.walk_sets(deadline, now, newest)
                 self.legacy_debt(deadline, now, stop)
                 self.rebuild_sets(deadline, now, stop)
+                if self.store.rows_changed:
+                    self.parts_dirty = True
+                self._collect_file_parts(deadline, now)
             self.events_through = max(self.events_through, through)
             # The sets this pass changed, read in its own transaction: their status for after the commit, and the
             # newest event any of them now holds rows of, for the file's high-water mark (W2 c).
@@ -1251,10 +1368,15 @@ class _Projector:
                 found = self.db.execute('SELECT seq, sid, generation, time, kind FROM store.events WHERE seq<=? '
                                         'ORDER BY seq DESC LIMIT 1', (self.high,)).fetchone()
                 self.mark = json.dumps(list(found)) if found is not None else ''
+            parts_meta = (json.dumps(list(self.parts_cursor), separators=(',', ':'))
+                          if self.parts_cursor is not None else '')
             self.db.executemany('INSERT OR REPLACE INTO main.rows_meta VALUES (?,?)', [
                 ('events_through', str(self.events_through)), ('legacy_seen', str(self.legacy_seen)),
                 ('seeding', json.dumps(sorted(self.seeding))), ('high_water', str(self.high)),
-                ('mark', self.mark), ('rebuild', json.dumps(self.rebuild))])
+                ('mark', self.mark), ('rebuild', json.dumps(self.rebuild)),
+                ('legacy_debt_version', self.legacy_debt_version),
+                ('compaction_generation', self.compaction_generation),
+                ('parts_cursor', parts_meta)])
             worked = now()
         committed, finished = time.time(), now()
         # The pass's own work, and beside it its commit (with any checkpoint the commit runs), as ruling 75 reports a
@@ -1283,7 +1405,8 @@ class _Projector:
                         self.lags.append((time.monotonic(), (committed - at) * 1000))
         self.max_pass_ms = max(self.max_pass_ms, (now() - started) * 1000)
         return done_forgets, bool(events) or bool(self.queued) or bool(self.seeding) or bool(self.deleting) \
-            or self.walk is not None or self.rebuild is not None or self.legacy_pending or bool(first)
+            or self.walk is not None or self.rebuild is not None or self.legacy_pending \
+            or self.parts_cursor is not None or self.parts_dirty or bool(first)
 
     def _take(self, Host, sid, deadline, stop):
         """The first-event path for one conversation: seeded when the rows file lacks its set (``seeding`` while the
@@ -1343,18 +1466,27 @@ class _Projector:
     #   id=opc@projector._Projector.seed,
     #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Seed one conversation that has no set in the rows file: copy its frozen legacy set whole from host.sqlite3 (all six tables, same epoch and built_through) in primary-key order within the pass budget, row_sets last so the set appears at once, without deleting the legacy copy (retained for fallback answer/ready, rebuild seeding and return to inline via Store.migrate_rows); no legacy set starts empty. Answers True when whole.,
+    #   comment=Seed one conversation that has no set in the rows file: copy its readable non-deleting legacy set from host.sqlite3 (all six tables, same epoch and built_through) in primary-key order within the pass budget, committing row_sets last; lazily preserves source_complete and skips half-deleted legacy sets so core can collect obsolete copies once replacement commits.,
     # ]
     def seed(self, sid, deadline, now=time.monotonic):
         if self.only is not None:
             return True  # the read-only proof starts every set empty: legacy is what it is compared against
         progress = self.seeding.get(sid)
         if progress is None:
-            if self.db.execute('SELECT 1 FROM store.row_sets WHERE sid=?', (sid,)).fetchone() is None:
+            legacy_row = self.db.execute('SELECT body FROM store.row_sets WHERE sid=?', (sid,)).fetchone()
+            if legacy_row is None:
                 # Nothing to copy: Host.append_rows starts an empty set. A copy a stopped Projector left half done
                 # whose legacy set has since gone is no longer one in progress (Audit 2's F6).
                 self.seeding.pop(sid, None)
                 return True
+            try:
+                legacy_parsed = json.loads(legacy_row[0])
+                if isinstance(legacy_parsed, dict) and legacy_parsed.get('legacy_deleting'):
+                    # Half-deleted legacy set is never copied; rebuild from retained skeleton + raw instead.
+                    self.seeding.pop(sid, None)
+                    return True
+            except ValueError:
+                pass  # damaged legacy body still seeds so _isolated marks the file set unreadable as before
             for table in ROW_TABLES:  # leftovers of a copy or deletion a stopped Projector left behind
                 self.db.execute(f'DELETE FROM main.{table} WHERE sid=?', (sid,))
             progress = self.seeding[sid] = [0, None]
@@ -1378,7 +1510,27 @@ class _Projector:
                 self.db.execute(f'INSERT INTO main.{table} SELECT * FROM store.{table} WHERE {where}{upto}',
                                 (*args, *tuple(found)))
                 progress[1] = tuple(found)
-        self.db.execute('INSERT INTO main.row_sets SELECT * FROM store.row_sets WHERE sid=?', (sid,))
+        # Re-verify legacy wasn't marked legacy_deleting while copying before committing row_sets last.
+        final_legacy = self.db.execute('SELECT body FROM store.row_sets WHERE sid=?', (sid,)).fetchone()
+        if final_legacy is None:
+            for table in ROW_TABLES:
+                self.db.execute(f'DELETE FROM main.{table} WHERE sid=?', (sid,))
+            self.seeding.pop(sid, None)
+            return True
+        body_text = final_legacy[0]
+        try:
+            parsed = json.loads(body_text)
+            if isinstance(parsed, dict) and parsed.get('legacy_deleting'):
+                for table in ROW_TABLES:
+                    self.db.execute(f'DELETE FROM main.{table} WHERE sid=?', (sid,))
+                self.seeding.pop(sid, None)
+                return True
+            if isinstance(parsed, dict) and 'source_complete' not in parsed:
+                parsed['source_complete'] = SqliteRows.source_complete_for(self.db, sid, parsed)
+                body_text = json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))
+        except ValueError:
+            pass
+        self.db.execute('INSERT INTO main.row_sets VALUES (?,?)', (sid, body_text))
         self.seeding.pop(sid, None)
         self.shim.sessions.pop(sid, None)
         self.store.rows_changed.add(sid)
@@ -1407,10 +1559,8 @@ class _Projector:
         return len(self.queued) + sum(sid not in self.queued for sid in self.seeding)
 
     def legacy_debt(self, deadline, now, stop=None):
-        """A legacy set an inline writer left queued, running or behind its events is seeded and finished here; found
-        by row_sets rowid above legacy_seen (INSERT OR REPLACE always takes a new rowid), so nothing rescans history.
-        After a new rows file this is every legacy set once: no more is started while CATCHING_UP sets are in flight,
-        and ``legacy_pending`` says it is not done."""
+        """Seed every readable non-tombstoned legacy set absent from rows.sqlite3 (including complete idle sets),
+        walked by row_sets rowid above legacy_seen; persists legacy_seen only as rows are examined."""
         from .host import Host
         self.legacy_pending, first = True, True
         while (first or now() < deadline) and self.catching_up() < CATCHING_UP:
@@ -1432,12 +1582,451 @@ class _Projector:
                     status, built = data['status'], data['built_through']
                 except (ValueError, TypeError, KeyError):
                     continue
-                if status not in ('queued', 'running'):
-                    newest = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM store.events WHERE sid=?',
-                                             (sid,)).fetchone()[0]
-                    if status != 'complete' or built >= newest:
-                        continue
+                if data.get('legacy_deleting') or status not in ('queued', 'running', 'complete'):
+                    continue
+                if type(built) is not int or built < 0:
+                    continue
                 self._isolated(sid, lambda: self.seed(sid, deadline, now) and self.append(Host, sid, stop))
+
+    def _collect_file_parts(self, deadline, now):
+        """Bounded file-mode row_parts collection inside the existing pass budget, persisting within-origin cursors."""
+        if not self.parts_dirty and self.parts_cursor is None:
+            return
+        if self.parts_cursor is None:
+            self.parts_cursor = ('', '', None)
+            self.parts_dirty = False
+        while now() < deadline and self.parts_cursor is not None:
+            sid_c, orig_c, part_after = self.parts_cursor
+            if part_after is not None:
+                if sid_c in self.seeding or sid_c in self.deleting or self.tombstone(sid_c):
+                    self.parts_cursor = (sid_c, orig_c, None)
+                    continue
+                res = SqliteRows(self.store, sid_c).collect_parts(orig_c, after=part_after, limit=250)
+                self.parts_deleted += res['deleted']
+                self.parts_rewritten += res['rewritten']
+                if res['done']:
+                    self.parts_cursor = (sid_c, orig_c, None)
+                else:
+                    self.parts_cursor = (sid_c, orig_c, int(res['next']))
+                continue
+            found = self.db.execute(
+                "SELECT DISTINCT sid, origin FROM main.row_parts "
+                "WHERE sid!='' AND (sid, origin) > (?, ?) ORDER BY sid, origin LIMIT 16",
+                (sid_c, orig_c)).fetchall()
+            if not found:
+                self.parts_cursor = None
+                return
+            for p_sid, p_origin in found:
+                if now() >= deadline:
+                    return
+                if p_sid in self.seeding or p_sid in self.deleting or self.tombstone(p_sid):
+                    self.parts_cursor = (p_sid, p_origin, None)
+                    continue
+                res = SqliteRows(self.store, p_sid).collect_parts(p_origin, after=-1, limit=250)
+                self.parts_deleted += res['deleted']
+                self.parts_rewritten += res['rewritten']
+                if res['done']:
+                    self.parts_cursor = (p_sid, p_origin, None)
+                else:
+                    self.parts_cursor = (p_sid, p_origin, int(res['next']))
+                    break
+
+    def reclaim_pages(self, pages=64):
+        """Bounded PRAGMA incremental_vacuum(pages) on rows.sqlite3 outside a pass transaction."""
+        if self.db is None or self.db.in_transaction:
+            return {'reclaimed_pages': 0, 'skipped': 'unavailable_or_in_transaction'}
+        pages = max(1, int(pages))
+        auto_vacuum = self.db.execute('PRAGMA main.auto_vacuum').fetchone()[0]
+        page_size = self.db.execute('PRAGMA main.page_size').fetchone()[0]
+        page_count_before = self.db.execute('PRAGMA main.page_count').fetchone()[0]
+        freelist_before = self.db.execute('PRAGMA main.freelist_count').fetchone()[0]
+        if auto_vacuum == 2 and freelist_before > 0:
+            self.db.execute(f'PRAGMA main.incremental_vacuum({pages})').fetchall()
+        page_count_after = self.db.execute('PRAGMA main.page_count').fetchone()[0]
+        freelist_after = self.db.execute('PRAGMA main.freelist_count').fetchone()[0]
+        try:
+            main_bytes = self.path.stat().st_size
+        except OSError:
+            main_bytes = None
+        wal_path = self._beside('-wal')
+        try:
+            wal_bytes = wal_path.stat().st_size
+        except FileNotFoundError:
+            wal_bytes = 0
+        except OSError:
+            wal_bytes = None
+        return {
+            'auto_vacuum': auto_vacuum,
+            'initial_compaction_pending': auto_vacuum != 2,
+            'requested_pages': pages,
+            'reclaimed_pages': max(0, page_count_before - page_count_after),
+            'freelist_before': freelist_before,
+            'freelist_after': freelist_after,
+            'page_count_before': page_count_before,
+            'page_count_after': page_count_after,
+            'page_size': page_size,
+            'main_bytes': main_bytes,
+            'wal_bytes': wal_bytes,
+            'checkpoint_pending': bool((wal_bytes is not None and wal_bytes > 0)
+                                       or (main_bytes is not None and main_bytes > page_count_after * page_size)),
+        }
+
+    # @beacon[
+    #   id=opc@projector._Projector.working_store_candidates,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Build one 61,440-byte-bounded compact ASCII JSON page of unretired closed-stream retirement candidates (with parallel selection keys) and legacy_ready replacement proofs in deterministic (sid, changed, ordinal, origin) order over rows.sqlite3: bounds both inspected row_sets/rows and cooperative slice time (<=250 entries / 20 ms default), advances a resumable last-examined key through skipped/retired/ineligible rows so empty pages progress safely, tracks multi-page retirement floor safety without skipping unfinished or later-finalized origins, skips single oversize items with candidate_oversize and refuses unbounded keys with candidate_key_unavailable without advancing next.,
+    # ]
+    def working_store_candidates(self, after=None, limit=CANDIDATE_MAX_ITEMS, *,
+                                 token=None, deadline=None, now=time.monotonic):
+        """Return one bounded page of committed retirement plans and legacy_ready proofs from rows.sqlite3."""
+        limit = min(max(int(limit), 1), CANDIDATE_MAX_ITEMS)
+        inspect_budget = limit
+        after_key = _parse_candidate_after(after)
+        if deadline is None:
+            deadline = now() + CANDIDATE_SLICE_SECONDS
+        prev_floor_scan = self.floor_scan
+        self.floor_scan = None
+        identity = self.store.identity
+        store_epoch = _store_epoch(self.db, 'store')
+        envelope = {
+            'op': 'working_store_candidates',
+            'token': token,
+            'store': identity,
+            'store_epoch': store_epoch,
+            'candidates': [],
+            'candidate_keys': [],
+            'legacy_ready': [],
+            'errors': [],
+            'next': list(after_key) if after_key is not None else None,
+            'has_more': False,
+        }
+        # Reserve a small token margin when token is None so callers attaching a short string token stay <= budget.
+        budget = LINK_PACKET_BUDGET - (32 if token is None else 0)
+
+        def json_bytes(obj):
+            return len(json.dumps(obj, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
+
+        cur_bytes = json_bytes(envelope)
+        cur_next_bytes = json_bytes(envelope['next'])
+        total_items = 0
+        inspected = 0
+        has_more = False
+        stopped = False
+        advanced = False
+        key_unavailable = False
+
+        def record_key_unavailable(item_list):
+            nonlocal cur_bytes, has_more, stopped, key_unavailable
+            key_hash = hashlib.sha256(
+                json.dumps(item_list, separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+            envelope['errors'].append({'code': 'candidate_key_unavailable', 'key_sha256': key_hash})
+            cur_bytes = json_bytes(envelope)
+            has_more = False
+            key_unavailable = True
+            stopped = True
+
+        def advance_examined(item_key):
+            nonlocal cur_bytes, cur_next_bytes, has_more, stopped, advanced
+            item_list = list(item_key)
+            new_next_bytes = json_bytes(item_list)
+            delta = new_next_bytes - cur_next_bytes
+            if cur_bytes + delta <= budget:
+                envelope['next'] = item_list
+                cur_bytes += delta
+                cur_next_bytes = new_next_bytes
+                advanced = True
+                return True
+            if total_items > 0 or advanced:
+                has_more = True
+                stopped = True
+                return False
+            record_key_unavailable(item_list)
+            return False
+
+        def try_add(bucket, item, item_key, cand_key=None):
+            nonlocal cur_bytes, cur_next_bytes, total_items, has_more, stopped, advanced
+            if total_items >= limit:
+                has_more = True
+                stopped = True
+                return False
+            item_list = list(item_key)
+            new_next_bytes = json_bytes(item_list)
+            item_bytes = json_bytes(item)
+            delta = item_bytes + (1 if envelope[bucket] else 0) + (new_next_bytes - cur_next_bytes)
+            if cand_key is not None:
+                delta += json_bytes(cand_key) + (1 if envelope['candidate_keys'] else 0)
+            if cur_bytes + delta <= budget:
+                envelope[bucket].append(item)
+                if cand_key is not None:
+                    envelope['candidate_keys'].append(cand_key)
+                envelope['next'] = item_list
+                cur_bytes += delta
+                cur_next_bytes = new_next_bytes
+                total_items += 1
+                advanced = True
+                return True
+            if total_items > 0 or advanced:
+                has_more = True
+                stopped = True
+                return False
+            # Single item exceeds packet budget on an empty page.
+            oversize = {'code': 'candidate_oversize', 'sid': item_key[0][:128],
+                        'origin': item_key[3][:256], 'bytes': item_bytes}
+            err_delta = (json_bytes(oversize) + (1 if envelope['errors'] else 0)
+                         + (new_next_bytes - cur_next_bytes))
+            if cur_bytes + err_delta <= budget:
+                envelope['errors'].append(oversize)
+                envelope['next'] = item_list
+                cur_bytes += err_delta
+                cur_next_bytes = new_next_bytes
+                total_items += 1
+                advanced = True
+                return True
+            # Even the key itself cannot fit safely: fixed-size hash error, do NOT advance next.
+            record_key_unavailable(item_list)
+            return False
+
+        diag_cache = {}
+
+        def has_scope_diagnostic(sid, scope, lo_seq, hi_seq):
+            dkey = (sid, scope)
+            seqs = diag_cache.get(dkey)
+            if seqs is None:
+                parsed = []
+                unparseable = False
+                for (dbody,) in self.db.execute(
+                        'SELECT body FROM main.row_diagnostics WHERE sid=? AND scope=?', (sid, scope)):
+                    try:
+                        cur = json.loads(dbody).get('cursor')
+                        if isinstance(cur, str) and ':' in cur:
+                            parsed.append(int(cur.rsplit(':', 1)[1]))
+                    except (ValueError, TypeError):
+                        unparseable = True
+                        break
+                seqs = True if unparseable else tuple(sorted(parsed))
+                diag_cache[dkey] = seqs
+            if seqs is True:
+                return True
+            if not seqs:
+                return False
+            pos = bisect_left(seqs, lo_seq)
+            return pos < len(seqs) and seqs[pos] <= hi_seq
+
+        def load_ws(sid):
+            try:
+                wrow = self.db.execute('SELECT body FROM store.working_store WHERE sid=?', (sid,)).fetchone()
+            except sqlite3.OperationalError:
+                return None
+            if wrow is None:
+                return None
+            try:
+                parsed = json.loads(wrow[0])
+                return parsed if isinstance(parsed, dict) else None
+            except ValueError:
+                return None
+
+        def maybe_add_floor(sid, ws, min_pending):
+            nonlocal cur_bytes
+            floor = _floor_compactable(ws, min_pending)
+            if floor is None:
+                return
+            floors = dict(envelope.get('stream_floors') or {})
+            floors[sid] = floor
+            prospective_bytes = json_bytes({**envelope, 'stream_floors': floors, 'has_more': False})
+            if prospective_bytes <= budget:
+                envelope['stream_floors'] = floors
+                cur_bytes = prospective_bytes
+
+        def fetch_sets(cursor, inclusive, count):
+            op_sql = '>=' if inclusive else '>'
+            fetched = self.db.execute(
+                f"SELECT sid, body FROM main.row_sets WHERE sid!='' AND sid{op_sql}? ORDER BY sid LIMIT ?",
+                (cursor, count + 1)).fetchall()
+            return fetched[:count], len(fetched) > count
+
+        if after_key is None:
+            set_cursor, set_inclusive = '', True
+        elif _is_end_of_sid_key(after_key):
+            set_cursor, set_inclusive = after_key[0], False
+        else:
+            set_cursor, set_inclusive = after_key[0], True
+
+        while not stopped:
+            remaining = inspect_budget - inspected
+            if remaining <= 0 or total_items >= limit:
+                has_more = True
+                stopped = True
+                break
+            batch_want = min(remaining, _CANDIDATE_SET_BATCH)
+            set_rows, more_sets_after_batch = fetch_sets(set_cursor, set_inclusive, batch_want)
+            if not set_rows:
+                break
+            for idx_set, (sid, sbody) in enumerate(set_rows):
+                more_sets_after_this = (idx_set + 1 < len(set_rows)) or more_sets_after_batch
+                if total_items >= limit or inspected >= inspect_budget:
+                    has_more = True
+                    stopped = True
+                    break
+                if inspected > 0 and now() >= deadline:
+                    has_more = True
+                    stopped = True
+                    break
+                if sid in self.seeding or sid in self.deleting or self.tombstone(sid):
+                    inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
+                    continue
+                try:
+                    file_state = json.loads(sbody)
+                except ValueError:
+                    inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
+                    continue
+                if not isinstance(file_state, dict):
+                    inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
+                    continue
+                file_state = dict(file_state)
+                file_state.setdefault('source_complete', SqliteRows.source_complete_for(self.db, sid, file_state))
+                legacy_key = (sid, -1, -1, '')
+                legacy_emitted = False
+                if after_key is None or legacy_key > after_key:
+                    proof = legacy_collectible(self.db, sid)
+                    if proof is not None:
+                        if not try_add('legacy_ready', proof, legacy_key):
+                            break
+                        inspected += 1
+                        legacy_emitted = True
+                        if total_items >= limit or inspected >= inspect_budget or now() >= deadline:
+                            has_more = True
+                            stopped = True
+                            break
+                if file_state.get('status') == 'unreadable' or file_state.get('source_complete') is not True:
+                    if not legacy_emitted:
+                        inspected += 1
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
+                    continue
+                ws = load_ws(sid)
+                retired_through, retired_origins = _retired_lookup(ws)
+                open_origins, min_pending = _seed_min_pending(file_state, ws)
+                row_epoch = str(file_state.get('epoch') or '')
+                if after_key is None or sid > after_key[0] or (sid == after_key[0] and after_key[1] < 0):
+                    tracking_floor = True
+                elif (prev_floor_scan is not None
+                      and prev_floor_scan[0] == sid
+                      and prev_floor_scan[1] == row_epoch
+                      and prev_floor_scan[2] == after_key):
+                    tracking_floor = True
+                    if prev_floor_scan[3] is not None:
+                        min_pending = prev_floor_scan[3] if min_pending is None else min(min_pending, prev_floor_scan[3])
+                else:
+                    tracking_floor = False
+                row_budget = inspect_budget - inspected
+                if row_budget <= 0:
+                    has_more = True
+                    stopped = True
+                    break
+                if after_key is not None and sid == after_key[0]:
+                    rows_raw = self.db.execute(
+                        "SELECT changed, ordinal, origin, body FROM main.rows "
+                        "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
+                        'ORDER BY changed, ordinal, origin LIMIT ?',
+                        (sid, after_key[1], after_key[2], after_key[3], row_budget + 1)).fetchall()
+                else:
+                    rows_raw = self.db.execute(
+                        "SELECT changed, ordinal, origin, body FROM main.rows "
+                        "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin LIMIT ?",
+                        (sid, row_budget + 1)).fetchall()
+                more_rows_in_sid = len(rows_raw) > row_budget
+                rows_slice = rows_raw[:row_budget]
+                if not rows_slice:
+                    if not legacy_emitted:
+                        inspected += 1
+                    if tracking_floor and file_state.get('status') == 'complete':
+                        maybe_add_floor(sid, ws, min_pending)
+                    if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                        break
+                    continue
+                for changed, ordinal, origin, rbody in rows_slice:
+                    if total_items >= limit or inspected >= inspect_budget:
+                        has_more = True
+                        stopped = True
+                        break
+                    if inspected > 0 and now() >= deadline:
+                        has_more = True
+                        stopped = True
+                        break
+                    item_key = (sid, int(changed), int(ordinal), str(origin))
+                    inspected += 1
+                    origin_seq = _origin_seq(str(origin))
+                    if (origin_seq is not None and origin_seq > 0
+                            and (origin_seq <= retired_through or origin_seq in retired_origins)):
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    try:
+                        raw_row = json.loads(rbody)
+                    except ValueError:
+                        if tracking_floor:
+                            pin = origin_seq if origin_seq is not None else 0
+                            min_pending = pin if min_pending is None else min(min_pending, pin)
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if tracking_floor and _row_pins_floor(raw_row, origin, open_origins):
+                        pin = origin_seq if origin_seq is not None else 0
+                        min_pending = pin if min_pending is None else min(min_pending, pin)
+                    plan = retirement_plan(raw_row, file_state,
+                                           {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
+                    if plan is None:
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if origin_seq is None:
+                        origin_seq = _origin_seq(str(origin))
+                    if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if has_scope_diagnostic(sid, plan['scope'], origin_seq, plan['scan_bound']):
+                        if not advance_examined(item_key):
+                            break
+                        continue
+                    if not try_add('candidates', plan, item_key, [int(changed), int(ordinal)]):
+                        break
+                if stopped:
+                    if (tracking_floor and not key_unavailable
+                            and envelope['next'] is not None
+                            and envelope['next'][0] == sid
+                            and envelope['next'][1] < _CANDIDATE_END_OF_SID):
+                        self.floor_scan = (sid, row_epoch, tuple(envelope['next']), min_pending)
+                    break
+                if more_rows_in_sid:
+                    has_more = True
+                    stopped = True
+                    if (tracking_floor and envelope['next'] is not None
+                            and envelope['next'][0] == sid
+                            and envelope['next'][1] < _CANDIDATE_END_OF_SID):
+                        self.floor_scan = (sid, row_epoch, tuple(envelope['next']), min_pending)
+                    break
+                if tracking_floor and file_state.get('status') == 'complete':
+                    maybe_add_floor(sid, ws, min_pending)
+                if more_sets_after_this and not advance_examined((sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, '')):
+                    break
+            if not stopped:
+                if not more_sets_after_batch:
+                    break
+                set_cursor = set_rows[-1][0]
+                set_inclusive = False
+
+        envelope['has_more'] = has_more
+        if not has_more and not envelope['errors']:
+            envelope['next'] = None
+        return envelope
 
     # @beacon[
     #   id=opc@projector._Projector.walk_sets,
@@ -1506,8 +2095,15 @@ class _Projector:
                 return
             sid = self.rebuild = row[0]
             self.rebuild_walked += 1
+            legacy_row = self.db.execute('SELECT body FROM store.row_sets WHERE sid=?', (sid,)).fetchone()
+            has_usable_legacy = False
+            if legacy_row is not None:
+                try:
+                    has_usable_legacy = not bool((json.loads(legacy_row[0]) or {}).get('legacy_deleting'))
+                except ValueError:
+                    has_usable_legacy = True
             if (sid in self.seeding or sid in self.queued or sid in self.deleting or self.has_set(sid)
-                    or self.db.execute('SELECT 1 FROM store.row_sets WHERE sid=?', (sid,)).fetchone() is not None
+                    or has_usable_legacy
                     # An event past events_through: the first-event path reaches this conversation, live first.
                     or self.db.execute('SELECT 1 FROM store.events WHERE sid=? AND seq>? LIMIT 1',
                                        (sid, self.events_through)).fetchone() is not None
@@ -1560,9 +2156,55 @@ class _Projector:
         return moved
 
 
+# @beacon[
+#   id=opc@legacy_collectible,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=Projector-side proof that rows.sqlite3 holds a committed valid replacement for a non-tombstoned legacy set in host.sqlite3, authorizing core deletion of the six obsolete legacy tables.,
+# ]
+def legacy_collectible(db, sid):
+    """Return {sid, row_epoch, built_through, legacy_built_through} when rows.sqlite3 validly supersedes legacy."""
+    if not sid:
+        return None
+    legacy_row = db.execute('SELECT body FROM store.row_sets WHERE sid=?', (sid,)).fetchone()
+    if legacy_row is None:
+        return None
+    file_row = db.execute('SELECT body FROM main.row_sets WHERE sid=?', (sid,)).fetchone()
+    if file_row is None:
+        return None
+    try:
+        legacy_state = json.loads(legacy_row[0])
+        file_state = json.loads(file_row[0])
+    except ValueError:
+        return None
+    if not isinstance(legacy_state, dict) or not isinstance(file_state, dict):
+        return None
+    if file_state.get('status') != 'complete' or not file_state.get('epoch'):
+        return None
+    file_built = file_state.get('built_through')
+    legacy_built = legacy_state.get('built_through', 0)
+    if type(file_built) is not int or type(legacy_built) is not int or file_built < legacy_built:
+        return None
+    try:
+        arch = db.execute("SELECT json_extract(record,'$.archived') FROM store.sessions WHERE sid=?", (sid,)).fetchone()
+        if arch is not None and arch[0] not in (None, 0):
+            return None
+    except sqlite3.Error:
+        pass
+    return {
+        'sid': sid,
+        'row_epoch': str(file_state['epoch']),
+        'built_through': file_built,
+        'legacy_built_through': legacy_built,
+    }
+
+
 def _send(sock, message):
     try:
-        sock.send(json.dumps(message).encode())
+        payload = json.dumps(message, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+        if message.get('op') == 'working_store_candidates' and len(payload) > LINK_PACKET_BUDGET:
+            return False
+        sock.send(payload)
         return True
     except (BlockingIOError, InterruptedError):
         return False
@@ -1638,20 +2280,37 @@ def _serve(projector, sock):
         for _, flags in poller.poll(timeout):
             while True:
                 try:
-                    data = sock.recv(65536)
+                    data, _anc, rflags, _addr = sock.recvmsg(65536)
                 except (BlockingIOError, InterruptedError):
                     break
                 except OSError:
-                    data = b''
+                    data, rflags = b'', 0
                 if not data:
                     return  # the core is gone, so is its Projector
+                if rflags & socket.MSG_TRUNC:
+                    continue
                 try:
                     message = json.loads(data)
                 except ValueError:
                     continue
-                if isinstance(message, dict) and message.get('op') == 'forget' and isinstance(message.get('sid'), str):
+                if not isinstance(message, dict):
+                    continue
+                op = message.get('op')
+                if op == 'forget' and isinstance(message.get('sid'), str):
                     projector.deleting.setdefault(message['sid'], []).append(message.get('token'))
                     work = True
+                elif op == 'working_store_candidates':
+                    try:
+                        if projector.stale or projector.db is None or projector.replaced():
+                            projector.reopen()
+                        reply = projector.working_store_candidates(
+                            after=message.get('after'),
+                            limit=message.get('limit', CANDIDATE_MAX_ITEMS),
+                            token=message.get('token'))
+                        _send(sock, reply)
+                    except Exception as error:
+                        _send(sock, {'op': 'failed', 'token': message.get('token'),
+                                     'error': f'{type(error).__name__}: {str(error)[:200]}'})
         try:
             if projector.stale or projector.db is None or projector.replaced():
                 projector.reopen()
@@ -1663,6 +2322,12 @@ def _serve(projector, sock):
                 for sid, token in confirmed:
                     if token is not None:
                         _send(sock, {'op': 'forgot', 'sid': sid, 'token': token})
+                if not work and projector.db is not None and not projector.db.in_transaction:
+                    try:
+                        if projector.db.execute('PRAGMA main.freelist_count').fetchone()[0] > 0:
+                            projector.reclaim_pages(64)
+                    except sqlite3.Error:
+                        pass
                 projector.error = None
         except Exception as error:
             projector.error = f'{type(error).__name__}: {str(error)[:200]}'

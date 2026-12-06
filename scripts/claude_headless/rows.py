@@ -14,6 +14,7 @@ import time
 import uuid as uuid_module
 from typing import Protocol
 
+from . import errors
 from .lexical import (BODY_LIMIT, SOURCE_LIMIT, SLASH_COMMAND, ReaderError, call_facts,
                       digest, parse_record, permitted_prose, preview_data, projection,
                       result_projection, scalar, thinking_projection, unwrap_paste)
@@ -21,6 +22,183 @@ from .lexical import (BODY_LIMIT, SOURCE_LIMIT, SLASH_COMMAND, ReaderError, call
 
 BLOCK_INDEX_LIMIT = 100_000
 ROW_PAGE_EVENTS = 250
+SOURCE_LOSS_DIAGNOSTICS = frozenset((
+    'short-read', 'source-limit', 'raw_reconciliation_gap', 'unsupported_frame', 'malformed_frame',
+))
+
+
+def replay_complete(page, domain):
+    """True when replay has no gap or carries recognized schema-1 retention coverage for ``domain``."""
+    if not isinstance(page, dict):
+        return False
+    if not page.get('gap'):
+        return True
+    ret = page.get('retention')
+    return (isinstance(ret, dict) and ret.get('schema') == 1
+            and isinstance(ret.get('complete'), dict)
+            and ret['complete'].get(domain) is True)
+
+
+def stream_header(text, root):
+    """Pure stream-index metadata shared by NativeSession.frame, RowProjector and historical classification."""
+    if isinstance(root, dict):
+        parent = root.get('parent_tool_use_id')
+        scope = ('agent:' + parent if parent else 'main') if (parent is None or isinstance(parent, str)) else None
+        if root.get('type') != 'stream_event':
+            return {'schema': 1, 'scope': scope, 'stream_type': None, 'block': None, 'delta_type': None}
+        ev = root.get('event')
+        if not isinstance(ev, dict):
+            return {'schema': 1, 'scope': scope, 'stream_type': None, 'block': None, 'delta_type': None}
+        stream_type = ev.get('type') if isinstance(ev.get('type'), str) else None
+        block = None
+        if 'index' in ev:
+            idx = ev['index']
+            if type(idx) is int and 0 <= idx < BLOCK_INDEX_LIMIT:
+                block = idx
+        delta_type = None
+        if stream_type == 'content_block_delta':
+            delta = ev.get('delta')
+            if isinstance(delta, dict) and isinstance(delta.get('type'), str):
+                delta_type = delta['type']
+        return {'schema': 1, 'scope': scope, 'stream_type': stream_type, 'block': block, 'delta_type': delta_type}
+    fields = root.members()
+    parent = scalar(fields, 'parent_tool_use_id')
+    if parent is not None and not isinstance(parent, str):
+        raise ValueError('invalid parent tool identity')
+    scope = 'agent:' + parent if parent else 'main'
+    if scalar(fields, 'type', 'string') != 'stream_event':
+        return {'schema': 1, 'scope': scope, 'stream_type': None, 'block': None, 'delta_type': None}
+    ev_node = fields.get('event')
+    if ev_node is None or ev_node.kind != 'object':
+        return {'schema': 1, 'scope': scope, 'stream_type': None, 'block': None, 'delta_type': None}
+    stream = ev_node.members()
+    stream_type = scalar(stream, 'type', 'string')
+    block = None
+    if 'index' in stream:
+        number = json.loads(projection(text, stream['index']))
+        if type(number) is not int or not 0 <= number < BLOCK_INDEX_LIMIT:
+            raise ValueError('invalid stream block index')
+        block = number
+    delta_type = None
+    if stream_type == 'content_block_delta':
+        delta_node = stream.get('delta')
+        if delta_node is not None and delta_node.kind == 'object':
+            delta_type = scalar(delta_node.members(), 'type', 'string')
+    return {'schema': 1, 'scope': scope, 'stream_type': stream_type, 'block': block, 'delta_type': delta_type}
+
+
+def _row_has_active_fragments(row):
+    if row.get('text_parts') or row.get('_text_part_count', 0) > 0:
+        return True
+    for t in (row.get('thinking') or {}).values():
+        if isinstance(t, dict) and (t.get('parts') or t.get('_part_count', 0) > 0):
+            return True
+    for c in (row.get('calls') or []):
+        if isinstance(c, dict) and (c.get('input_path') == 'stream' or c.get('_part_count', 0) > 0):
+            return True
+    return False
+
+
+def _cursor_seq(cursor, expected_store):
+    if not isinstance(cursor, str) or ':' not in cursor:
+        return None
+    ident, tail = cursor.rsplit(':', 1)
+    if ident != expected_store or not tail.isdigit() or len(tail) > 20:
+        return None
+    return int(tail)
+
+
+def retirement_plan(row, state, identity):
+    """Pure schema-1 closure plan for a finalized streamed assistant row, or None if not safely collectible."""
+    if not isinstance(row, dict) or not isinstance(state, dict) or not isinstance(identity, dict):
+        return None
+    if row.get('kind') != 'assistant' or row.get('stream_stopped') is not True:
+        return None
+    if row.get('stream_conflict'):
+        return None
+    stream_types = row.get('stream_types')
+    final_blocks = row.get('final_blocks')
+    if not isinstance(stream_types, dict) or not stream_types or not isinstance(final_blocks, dict):
+        return None
+    # Normalize keys (int or stringified int from raw JSON)
+    st_keys = {int(k) for k in stream_types}
+    fb_map = {int(k): v for k, v in final_blocks.items()}
+    if not st_keys <= fb_map.keys():
+        return None
+    if _row_has_active_fragments(row):
+        return None
+    if state.get('status') == 'unreadable' or state.get('source_complete', True) is not True:
+        return None
+    built_through = state.get('built_through')
+    if type(built_through) is not int or built_through <= 0:
+        return None
+    store_id = str(identity['store'])
+    store_epoch = str(identity.get('store_epoch', '0'))
+    sid = str(identity['sid'])
+    origin = row.get('origin')
+    origin_seq = _cursor_seq(origin, store_id)
+    if origin_seq is None:
+        return None
+    # Never collect a row that is still recorded as open in any generation/scope.
+    gen_str = str(row.get('generation'))
+    scope = row.get('scope')
+    if (state.get('generations') or {}).get(gen_str, {}).get(scope, {}).get('open_origin') == origin:
+        return None
+    final_seqs = []
+    for blk in fb_map.values():
+        fseq = _cursor_seq(blk.get('frame') if isinstance(blk, dict) else None, store_id)
+        if fseq is None:
+            return None
+        final_seqs.append(fseq)
+    if not final_seqs:
+        return None
+    final_through = max(final_seqs)
+    closed_through = row.get('closed_through')
+    if closed_through is not None:
+        if type(closed_through) is not int or closed_through < final_through or built_through < closed_through:
+            return None
+        scan_bound = closed_through
+    else:
+        if built_through < final_through:
+            return None
+        scan_bound = built_through
+    return {
+        'schema': 1,
+        'store': store_id,
+        'store_epoch': store_epoch,
+        'sid': sid,
+        'row_epoch': str(state['epoch']),
+        'generation': int(row['generation']),
+        'scope': str(scope),
+        'origin': str(origin),
+        'final_through': int(final_through),
+        'closed_through': int(closed_through) if closed_through is not None else None,
+        'scan_bound': int(scan_bound),
+        'built_through': int(built_through),
+    }
+
+
+def _active_part_spec(raw_row):
+    """Exact active-list predicates shared by SqliteRows.decode and SqliteRows.collect_parts."""
+    final_blocks = {int(k) for k in (raw_row.get('final_blocks') or {})}
+    text_count = int(raw_row.get('_text_part_count', 0) or 0)
+    thinking_counts = {int(n): int(t['_part_count']) for n, t in (raw_row.get('thinking') or {}).items()
+                       if isinstance(t, dict) and '_part_count' in t}
+    input_counts = {n: int(c['_part_count']) for n, c in enumerate(raw_row.get('calls') or [])
+                    if isinstance(c, dict) and '_part_count' in c}
+    active_input_blocks = {raw_row['calls'][n]['block'] for n, cnt in input_counts.items() if cnt > 0}
+    return text_count, final_blocks, thinking_counts, input_counts, active_input_blocks
+
+
+def _part_is_active(part, text_count, final_blocks, thinking_counts, active_input_blocks):
+    kind = part[0]
+    if kind == 'text':
+        return text_count > 0 and part[1][3] not in final_blocks
+    if kind == 'thinking':
+        return part[1] in thinking_counts and thinking_counts[part[1]] > 0
+    if kind == 'input':
+        return part[1] in active_input_blocks
+    return False
 
 
 class RowsSource:
@@ -44,7 +222,8 @@ class RowsSource:
                 raise ReaderError(410, 'short-read', 'raw frame shorter than its event') from error
             raise ReaderError(502, 'read-failure', 'host rows raw unavailable') from error
         except (RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'host rows raw unavailable') from error
+            err_obj = errors.error_dict(error) if isinstance(error, ValueError) else None
+            raise ReaderError(502, 'read-failure', 'host rows raw unavailable', error=err_obj) from error
 
 
 def _row_json(value):
@@ -55,7 +234,7 @@ def _row_json(value):
 #   id=opc@SqliteRows,
 #   slice_labels=opc-rows,opc-host-store,
 #   kind=ast,
-#   comment=Persist row structure, scoped positions, raw cursor/hash witnesses and the projection watermark in one batch. Append-only row_parts retain even superseded stream witnesses; decoding loads only active lists and verifies their counts. Projection failures persist an unreadable set.,
+#   comment=Persist row structure, scoped positions, raw cursor/hash witnesses, explicit source_complete and the projection watermark in one batch. collect_parts reuses decode's exact active-list predicates to drop obsolete superseded parts while keeping active lists and counts intact; projection failures persist an unreadable set.,
 # ]
 class SqliteRows:
     def __init__(self, store, sid):
@@ -66,7 +245,21 @@ class SqliteRows:
     def empty(status='complete'):
         return {'epoch': 'rows-' + uuid_module.uuid4().hex, 'status': status, 'built_through': 0,
                 'generations': {}, 'agent_tasks': [], 'child_tasks': [], 'agent_info': [],
-                'counts': {}, 'as_of': 0, 'revision': 0, 'diagnostics': {}, 'incidents': 0}
+                'counts': {}, 'as_of': 0, 'revision': 0, 'diagnostics': {}, 'incidents': 0,
+                'source_complete': True}
+
+    @staticmethod
+    def source_complete_for(db, sid, state):
+        """Explicit source_complete flag, lazily derived from existing source-loss diagnostics on pre-upgrade sets."""
+        if not isinstance(state, dict):
+            return True
+        if 'source_complete' in state:
+            return bool(state['source_complete'])
+        placeholders = ','.join('?' * len(SOURCE_LOSS_DIAGNOSTICS))
+        found = db.execute(
+            f"SELECT 1 FROM row_diagnostics WHERE sid=? AND json_extract(body,'$.status') IN ({placeholders}) LIMIT 1",
+            (sid, *sorted(SOURCE_LOSS_DIAGNOSTICS))).fetchone()
+        return found is None
 
     def state(self):
         row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (self.sid,)).fetchone()
@@ -122,21 +315,24 @@ class SqliteRows:
         if row.pop('_parts_external', False):
             if store is None or sid is None:
                 raise ValueError('external row parts require the owning store and session')
-            text_count = row.pop('_text_part_count')
-            thinking_counts = {n: t.pop('_part_count') for n, t in row['thinking'].items() if '_part_count' in t}
-            input_counts = {n: c.pop('_part_count') for n, c in enumerate(row['calls']) if '_part_count' in c}
-            row['text_parts'] = []
+            text_count, final_blocks, thinking_counts, input_counts, active_input_blocks = _active_part_spec(row)
+            row.pop('_text_part_count')
             for n in thinking_counts:
+                row['thinking'][n].pop('_part_count', None)
                 row['thinking'][n]['parts'] = []
             for n in input_counts:
+                row['calls'][n].pop('_part_count', None)
                 row['calls'][n].update(partial=[], partial_hashes={})
+            row['text_parts'] = []
             if text_count or any(thinking_counts.values()) or any(input_counts.values()):
                 for record in store.db.execute('SELECT body FROM row_parts WHERE sid=? AND origin=? ORDER BY part',
                                                (sid, row['origin'])):
                     for part in json.loads(record[0]):
-                        if part[0] == 'text' and part[1][3] not in row['final_blocks']:
+                        if not _part_is_active(part, text_count, final_blocks, thinking_counts, active_input_blocks):
+                            continue
+                        if part[0] == 'text':
                             row['text_parts'].append(part[1])
-                        elif part[0] == 'thinking' and part[1] in thinking_counts:
+                        elif part[0] == 'thinking':
                             row['thinking'][part[1]]['parts'].append(part[2])
                         elif part[0] == 'input':
                             for n in input_counts:
@@ -149,6 +345,47 @@ class SqliteRows:
                     any(len(row['calls'][n]['partial']) != count for n, count in input_counts.items())):
                 raise ValueError('row part witnesses incomplete')
         return row
+
+    # @beacon[
+    #   id=opc@SqliteRows.collect_parts,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Remove obsolete row_parts entries for one origin using SqliteRows.decode's exact active-list predicates: keeps active text, thinking and stream-input witnesses and counts intact, rewrites mixed records in order, deletes empty records, and never changes row positions, epoch or changed cursors.,
+    # ]
+    def collect_parts(self, origin, *, after=-1, limit=250):
+        """Bounded collection of obsolete row_parts for one origin inside the caller's Store.batch."""
+        self._writing()
+        limit = min(max(int(limit), 1), 250)
+        found_row = self.store.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?',
+                                          (self.sid, origin)).fetchone()
+        if found_row is None:
+            return {'origin': origin, 'next': after, 'deleted': 0, 'rewritten': 0,
+                    'entries_removed': 0, 'done': True}
+        raw_row = json.loads(found_row[0])
+        text_count, final_blocks, thinking_counts, _input_counts, active_input_blocks = _active_part_spec(raw_row)
+        part_rows = self.store.db.execute(
+            'SELECT part, body FROM row_parts WHERE sid=? AND origin=? AND part>? ORDER BY part LIMIT ?',
+            (self.sid, origin, int(after), limit + 1)).fetchall()
+        deleted = rewritten = entries_removed = 0
+        last_part = int(after)
+        for part_seq, pbody in part_rows[:limit]:
+            entries = json.loads(pbody)
+            kept = [p for p in entries
+                    if _part_is_active(p, text_count, final_blocks, thinking_counts, active_input_blocks)]
+            removed = len(entries) - len(kept)
+            if not kept:
+                self.store.db.execute('DELETE FROM row_parts WHERE sid=? AND origin=? AND part=?',
+                                      (self.sid, origin, part_seq))
+                deleted += 1
+                entries_removed += len(entries)
+            elif removed > 0:
+                self.store.db.execute('UPDATE row_parts SET body=? WHERE sid=? AND origin=? AND part=?',
+                                      (_row_json(kept), self.sid, origin, part_seq))
+                rewritten += 1
+                entries_removed += removed
+            last_part = part_seq
+        return {'origin': origin, 'next': last_part, 'deleted': deleted, 'rewritten': rewritten,
+                'entries_removed': entries_removed, 'done': len(part_rows) <= limit}
 
     @staticmethod
     def encode(row):
@@ -270,6 +507,8 @@ class SqliteRows:
                 'revision': self.data['revision']}
         self.store.db.execute('INSERT INTO row_diagnostics VALUES (?,?,?,?)', (self.sid, scope, n, _row_json(item)))
         counts[scope] = n + 1
+        if status in SOURCE_LOSS_DIAGNOSTICS:
+            self.data['source_complete'] = False
 
     def incident(self, event, item):
         self._writing()
@@ -340,15 +579,28 @@ class SqliteRows:
         changed = 0
         known = [sid] if sid is not None else [row[0] for row in store.db.execute(
             "SELECT sid FROM sessions WHERE sid!='' UNION SELECT sid FROM row_sets WHERE sid!=''")]
-        required = cls.empty().keys()
+        required = set(cls.empty().keys()) - {'source_complete'}
         for found_sid in known:
             if found_sid == '':
                 continue  # the retained host-wide event is not a new empty-sid conversation after junk
             row = store.db.execute('SELECT body FROM row_sets WHERE sid=?', (found_sid,)).fetchone()
             data = None
-            if row is not None:
+            has_row = row is not None
+            if has_row:
                 try:
-                    data = json.loads(row[0])
+                    loaded = json.loads(row[0])
+                except (ValueError, TypeError, RecursionError):
+                    loaded = None
+                else:
+                    if isinstance(loaded, dict) and loaded.get('legacy_deleting'):
+                        for tbl in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents'):
+                            store.db.execute(f'DELETE FROM {tbl} WHERE sid=?', (found_sid,))
+                        store.db.execute('DELETE FROM row_sets WHERE sid=?', (found_sid,))
+                        has_row = False
+                    else:
+                        data = loaded
+            if has_row:
+                try:
                     if (not isinstance(data, dict) or not required <= data.keys()
                             or not isinstance(data['epoch'], str) or not data['epoch']
                             or data['status'] not in ('complete', 'queued', 'running', 'unreadable')
@@ -369,6 +621,8 @@ class SqliteRows:
                     continue
                 if data['status'] == 'unreadable':
                     continue
+                if 'source_complete' not in data:
+                    data['source_complete'] = cls.source_complete_for(store.db, found_sid, data)
             try:
                 record = store.get('sessions', found_sid)
             except (ValueError, TypeError):
@@ -465,7 +719,7 @@ class RowBackend(Protocol):
 #   id=opc@MemoryRows,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=The in-memory row backend over the existing index maps; owns all projection mutations, call peers/results, anchor origins and unchanged per-event accounting.,
+#   comment=The in-memory row backend over the existing index maps; owns all projection mutations, call peers/results, anchor origins, explicit source_complete tracking and unchanged per-event accounting.,
 # ]
 class MemoryRows(RowBackend):
     def __init__(self, idx, *, receipt=None, observe=None):
@@ -473,6 +727,8 @@ class MemoryRows(RowBackend):
         self.sid = idx.execution[3:]
         self.agent_tasks, self.child_tasks, self.agent_info = idx.agent_tasks, idx.child_tasks, idx.agent_info
         self._receipt, self._observe = receipt, observe
+        if not hasattr(idx, 'source_complete'):
+            idx.source_complete = True
 
     @property
     def built_through(self):
@@ -546,6 +802,8 @@ class MemoryRows(RowBackend):
     def diagnostic(self, event, status):
         self.idx.diagnostics.append({'cursor': event['cursor'], 'status': status,
                                      'generation': event['generation'], 'revision': self.idx.revision})
+        if status in SOURCE_LOSS_DIAGNOSTICS:
+            self.idx.source_complete = False
 
     def incident(self, event, item):
         self.idx.incidents.append({**item, 'cursor': event['cursor'], 'revision': self.idx.revision})
@@ -659,9 +917,9 @@ def read_frame(cursor, store, frames=None):
 #   id=opc@project_through,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=The one ordered replay driver over every event kind; owns gap checks and diagnostic/abandon policy, count limits and page/event stop predicates; background elapsed-work slices opt into at least one event of progress without changing viewer stop boundaries.,
+#   comment=The one ordered replay driver over every event kind; checks replay_complete for the requested domain (default rows), preserves R2 short-read diagnostics while keeping source_complete explicit, owns count limits and page/event stop predicates, and keeps background elapsed-work progress without changing viewer stop boundaries.,
 # ]
-def project_through(store, sid, projector, frames=None, *, limit=None, stop=None, ensure_progress=False):
+def project_through(store, sid, projector, frames=None, *, limit=None, stop=None, ensure_progress=False, domain='rows'):
     """Consume past built_through, returning True only on a complete replay page.
 
     stop(event) runs before each event; stop(None) before each page. The distinction
@@ -678,7 +936,7 @@ def project_through(store, sid, projector, frames=None, *, limit=None, stop=None
             return False
         size = min(500, limit - consumed) if limit is not None else 500
         page = store.replay(cursor=backend.built_through, sid=sid, limit=size)
-        if page.get('gap'):
+        if not replay_complete(page, domain):
             raise ReaderError(409, 'gap', 'durable replay gap; reselect')
         for event in page['events']:
             if ((limit is not None and consumed >= limit) or
@@ -706,11 +964,23 @@ def project_through(store, sid, projector, frames=None, *, limit=None, stop=None
 #   id=opc@RowProjector,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Interpret native events into scoped rows shared by inline projection, file projection and App replay. Active stream_event lifecycle authorizes multi-block final assistant joins (rebuilding without stream_event splits single-block final frames into separate rows, changing seq, ordinal, origin, row_keys and anchors); stream deltas create raw witnesses and final blocks replace active partial lists without collecting old row_parts.,
+#   comment=Interpret native events into scoped rows shared by inline projection, file projection and App replay. Retained message/block starts/stops and final frames authorize multi-block joins and record stream_stop_cursor/closed_through closure metadata for safe delta retirement; stream deltas create raw witnesses and final blocks supersede active partial lists for later collect_parts.,
 # ]
 class RowProjector:
     def __init__(self, backend):
         self.backend = backend
+
+    @staticmethod
+    def _maybe_record_closure(row):
+        if (row.get('stream_stopped') is True and row.get('stream_types')
+                and all(n in row['final_blocks'] for n in row['stream_types'])
+                and not _row_has_active_fragments(row) and not row.get('stream_conflict')
+                and isinstance(row.get('stream_stop_cursor'), str) and ':' in row['stream_stop_cursor']):
+            stop_seq = int(row['stream_stop_cursor'].rsplit(':', 1)[1])
+            final_seqs = [int(b['frame'].rsplit(':', 1)[1]) for b in row['final_blocks'].values()
+                          if isinstance(b.get('frame'), str) and ':' in b['frame']]
+            if len(final_seqs) == len(row['final_blocks']):
+                row['closed_through'] = max([stop_seq, *final_seqs])
 
     @staticmethod
     def _note_model(row, message):
@@ -809,7 +1079,10 @@ class RowProjector:
             sub = scalar(stream, 'type', 'string')
             if sub == 'message_start':
                 message = stream['message'].members()
-                if backend.open_row(*stream_key) is not None:
+                prev = backend.open_row(*stream_key)
+                if prev is not None:
+                    prev['stream_conflict'] = True
+                    backend.touch(prev, body=False)
                     backend.diagnostic(event, 'overlapping-message-stream')
                 row = backend.new_row(event, 'assistant', scope)
                 row['message_id'] = scalar(message, 'id', 'string')
@@ -908,8 +1181,10 @@ class RowProjector:
                         row['thinking'][number]['stopped'] = True
                 elif sub == 'message_stop':
                     row['stream_stopped'] = True
+                    row['stream_stop_cursor'] = event['cursor']
                     if all(n in row['final_blocks'] for n in row['stream_types']):
                         backend.set_open(*stream_key, None)
+                    self._maybe_record_closure(row)
                 backend.touch(row)
             return
         if typ == 'result':
@@ -997,6 +1272,9 @@ class RowProjector:
                         conflict = True
                         break
         if conflict:
+            if row is not None:
+                row['stream_conflict'] = True
+                backend.touch(row, body=False)
             backend.diagnostic(event, 'partial-final-identity-conflict')
             row = None
             mapping = list(range(len(blocks)))
@@ -1047,6 +1325,8 @@ class RowProjector:
         if row and any(c['block'] in finals and not any(
                 (c['block'], c['id'], c['name']) == (f['block'], f['id'], f['name'])
                 for f in final_calls) for c in row['calls']):
+            row['stream_conflict'] = True
+            backend.touch(row, body=False)
             backend.diagnostic(event, 'partial-final-identity-conflict')
             row = None
         if row is None:
@@ -1066,6 +1346,7 @@ class RowProjector:
             row['status'] = 'partial'
         elif row.get('stream_stopped'):
             backend.set_open(*stream_key, None)
+            self._maybe_record_closure(row)
         if row['origin'] == event['cursor']:
             row['origin_hash'] = row['frame_hash']
         for call in final_calls:
