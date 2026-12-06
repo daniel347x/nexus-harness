@@ -6,7 +6,8 @@ authored work state and local database projections. Native execution and reaping
 remain separate: see [seat lifecycle](opc-seat-lifecycle.md) and
 [durable conversation rows](opc-rows.md).
 
-Grounded against companion main `4b5f1b6d` and NEXUS main `f7d292f3`.
+Grounded against companion main `4b5f1b6d` (creator rollout refreshed against
+`b8c3e2ad`) and NEXUS main `f7d292f3`.
 These are source facts, not an attestation of the code loaded by resident services.
 
 ## The independent facts
@@ -199,19 +200,33 @@ typed creation fact. An explicit retype is a separate audited database act.
 Unavailable storage supplies no stored answer, not an invented classification.
 
 <!-- record-kind-creator-census:start -->
-At the grounded companion baseline, production script creators do not yet pass
-`record_kind`; birth transport and ingestion are implemented, while creator
-rollout is separate. This does not imply that direct MCP callers omit it.
-**Unmerged, as read from `2e9c21ea`, not yet on `origin/main`:** the piece 5 creator
-rollout adds kind arguments in eighteen concrete creator files and their shared
-call paths. These cover program / job / Brief birth, card creation, worker and
-Manager-fork sockets, bookkeeping logs and reports, human accounts, steers and
-Q&A, registry archive parts, relay records, earlier-record Docks, optimizer and
-boom sockets, role handovers, Switchboard logs and supporting notes. In particular,
-`conductor_bookkeeping.capture_artifact` gains a caller-supplied kind with a `log`
-default, and `oc_registry` archive captures gain `log`. These pending creator
-changes are not part of the current-main claim above and do not add a Result
-completion receipt. Refresh this paragraph after the rollout lands.
+Production script creators pass `record_kind` at birth on `main` (landed at
+`b8c3e2ad`, contract K6; no symbol added or removed). Across twenty creator
+modules — the eighteen concrete creator files checked by
+`scripts/test_creator_record_kinds.py` plus `oc_ask.py` and `oc_session.py`,
+with `oc_view_answer.py` and `oc_view_find.py` delegating through
+`oc_view_research._capture_socket` — create calls stamp their vocabulary kind
+and `ap_id: "auto"` where an AP-ID is owned: `oc_quick.create_home` (`program`,
+`spec`/`socket`, `brief`), `ProgramCards.write` (`card` on new card creation
+only; updates unchanged), `oc_steer.record_steer` (`steer` default;
+`oc_ask.capture` passes `qa`), `conductor_bookkeeping.capture_artifact` (`log`
+default; `_step_sockets` forwards optional `next.record_kind` defaulting to
+`socket`; step and handoff captures pass `human`, `report`, `note`),
+`oc_relay.Runtime.capture` (`note` default; `report` and `socket` at report and
+leg preparation; `Runtime.create_dock` stamps `note`), `oc_seal.capture` (`log`
+default), `WorkflowyDoor.create` (`log`), `ObserverRecovery._publish_page`
+(`log` on program recovery pages; the master recovery index outside programs
+remains untyped), `oc_registry._archive` and `close_part` (`log`),
+`oc_html.open_report` (`human`), `oc_seat.fork_receipt` (`socket`) and
+`cmd_report` (`human`), `oc_archive_cut.apply_cut` (`scope` and `note`),
+`oc_optimizer._capture` (`socket`), `oc_view_research._capture_socket`
+(`socket`), `oc_view_run._capture` (`log`) and `keep_answer` (`qa`),
+`oc_runon_alert.capture` (`note`), `oc_inbox_agent.publish` (`log`),
+`engine.seats.handover._create_page` (`socket`), and `oc_session.ledgers_write`
+(`note`). Direct MCP callers pass their own kind arguments separately. Passing
+`record_kind` at creation stamps birth identity only: it does not change a
+socket's kind when a Result is appended and does not add a Result completion
+receipt.
 <!-- record-kind-creator-census:end -->
 
 NEXUS sources, relative to `workflowy-nexus-mcp-tools`:
