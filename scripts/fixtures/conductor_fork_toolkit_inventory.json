@@ -1,0 +1,690 @@
+{
+  "schema_version": 1,
+  "contract": "[ap:1AJIEE]",
+  "source_draft": "[ap:48QBBT]",
+  "source_result": "[ap:IUBYS3]",
+  "captured_at": "2026-12-06T18:35:00+00:00",
+  "integration_base": "e2814e7ad75cff06b2beca4f01933bde2eb5c74b",
+  "basis": "Exact live node.read output files before editing and after acknowledged edits; changed passages are evidence, not runtime instructions. Only passages that act solely in a program that has adopted the return loop, and say so in their own words, were applied; every other draft passage is held, untouched.",
+  "pages": [
+    {
+      "handle": "[ap:KBE3LV]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "1",
+        "2"
+      ],
+      "before": {
+        "sha256": "5400e403d841ab45f90cd900b571941a0c46a8630e5ad73fc532d51b5aba6434",
+        "note_bytes": 8952
+      },
+      "after": {
+        "sha256": "57a0289e521727a3f18ff0869071e466595881a40470d358fb496d75a250ada2",
+        "note_bytes": 12662
+      },
+      "edits": [
+        {
+          "before_lines": [
+            7,
+            7
+          ],
+          "after_lines": [
+            7,
+            7
+          ],
+          "before": "**When.** At every wake you cannot settle from the notice itself with a command you already hold. Yours to settle: a wait that says still running (re-arm it); a step an earlier account already scripted (\"when the pre-pass prints done, run …\"); a wall-clock optimizer's return; a timer. A fork is for a return that is heavy to read (a Result that comes, with its children, to about 30 KB or more by a size_only read; a record that says blocked, contract or PARTIAL; a verdict that carries findings); a light one you handle yourself. A hard one (its record says blocked or contract, or its thread's line already counts a stop) forks at a level above your own (--variant). A return you would rather handle yourself (the human is talking to you about it; a fork will not start) is yours to handle: say so in a line of ConductorState. `conductor_fork: off` in your StageConfiguration, or a Brief that says so, turns it off for the program.\n",
+          "after": "**When.** At every wake you cannot settle from the notice itself with a command you already hold. Yours to settle: a wait that says still running (re-arm it); a step an earlier account already scripted (\"when the pre-pass prints done, run …\"); a wall-clock optimizer's return; a timer. A fork is for a return that is heavy to read (a Result that comes, with its children, to about 30 KB or more by a size_only read; a record that says blocked, contract or PARTIAL; a verdict that carries findings); a light one you handle yourself. A hard one (its record says blocked or contract, or its thread's line already counts a stop) forks at a level above your own (--variant). A return you would rather handle yourself (the human is talking to you about it; a fork will not start) is yours to handle: say so in a line of ConductorState. `conductor_fork: off` in your StageConfiguration, or a Brief that says so, turns it off for the program. In a program that has adopted the return loop (its own `return_loop: adopted` and Switchboard stage 2) the engine starts the fork for a return no rule of yours handles (*In an adopted program*, below); every other program forks by your own call, as the rest of this page says.\n",
+          "after_sha256": "4d0df31d11ec3dd5bb84a780a6d915511b08a54fb7a1c521c798c0e19e4f847d"
+        },
+        {
+          "before_lines": [
+            29,
+            29
+          ],
+          "after_lines": [
+            29,
+            37
+          ],
+          "before": "**When a fork fails.** It will not start (the quota, no host, no room): handle that return yourself, and say so. It ends with no account, or its call ends 4 or 5: `oc_seat.sh info ‹fork id›`; on 5, if it is still running, re-arm `oc_seat.sh wait --fork ‹id› --max 3000` and never fork again for that return; otherwise fork again with `--note` naming the dead fork: the new fork reconciles what the first wrote before it writes anything. A second failure: handle it yourself, or ask the Manager. Never hand off with a fork of yours running: its account is minutes away. Then fork for anything waiting, or name it in your handoff's `in_flight_note` (\"unhandled: [ap:…] landed HH:MMZ; first act: fork for it\"). A successor finds a predecessor's fork with `oc_seat.sh forks \"[ap:‹ROOT›]\" --live` and reads `next_step`.",
+          "after": "**When a fork fails.** It will not start (the quota, no host, no room): handle that return yourself, and say so. It ends with no account, or its call ends 4 or 5: `oc_seat.sh info ‹fork id›`; on 5, if it is still running, re-arm `oc_seat.sh wait --fork ‹id› --max 3000` and never fork again for that return; otherwise fork again with `--note` naming the dead fork: the new fork reconciles what the first wrote before it writes anything. A second failure: handle it yourself, or ask the Manager. Never hand off with a fork of yours running: its account is minutes away. Then fork for anything waiting, or name it in your handoff's `in_flight_note` (\"unhandled: [ap:…] landed HH:MMZ; first act: fork for it\"). A successor finds a predecessor's fork with `oc_seat.sh forks \"[ap:‹ROOT›]\" --live` and reads `next_step`.\n\n**In an adopted program: the engine forks for you.** In a program that has adopted the return loop, a return that no rule you armed in `then` handles reaches the fork lane before it reaches you (`docs/conductor-forks.md` in `opencode-companion`). *You, at a return* and the account above are the path of every other program, and of a return the lane leaves to you.\n- **The dial.** `conductor_fork: off` (or YAML `false`) never forks: the return comes to you. `heavy`, the default (absent, `on` and `true` read as heavy), forks a return when your measured context is below 45% and the return is heavy: your `on_return` hint says `route: fork`, its output with its children is 30,000 UTF-8 bytes or more, its record says blocked, contract or PARTIAL, or its verdict carries findings. `all` forks every return the lane may take. A `HANDOVER` act and a return with no established id stay yours. On Claude a hard return (blocked or contract, or a hint that counts a prior stop) forks one level above yours, never below `xhigh`; any other keeps your level.\n- **One action, one fork, one page.** The engine handles one return action per program at a time; later returns wait behind it. It forks you only when your turn is closed, and the fork's first message is a packet: the return, your ConductorState, the decisions queued since your last delivery, the previous job's *For the next seat* and the act's material (the chunk `oc.sh conductor_loads chunk` prints). The fork holds everything you had read; your start's reading is not yet recorded for it, so the packet sends ConductorState whole and names standing pages by reference with their current versions. The fork judges as you would and writes one return page (`docs/conductor-bookkeeping.md`) with `producer: {kind: fork, base_session: ‹you›}` and, in *Decided*, one `conductor_fork_return` block: the action, the attempt, the returns in order, and `wake` (`none`, `halt`, `manager`, `dan`, `unit` or `wave`; a question with its recommendation and evidence only for `manager` or `dan`). It ends with `CONDUCTOR PAGE · [ap:PAGE]` and starts nothing. No account comes to you: the engine checks that the page is this action's and runs its one `oc.sh step` operation, which starts the next job and arms its waits.\n- **What wakes you.** The page's named wake; the settled fork pages queued for you reaching `fork_batch` (default 3); a return handed back. Otherwise each page's line waits in the queue and rides your next message: read it before you write your next page.\n- **When a fork fails.** A fork that fails, or ends without a page, is retried once, with a packet naming what the first attempt produced; a page that attempt had already landed is used instead. A refused start, a second failure, or a page whose operation is still not completed after one resume comes back to you as one notice naming the returns, the attempts and the failure: the return is then yours. A start whose outcome is unknown keeps its id and is never launched again.\n- **Your own `fork --self`.** On returns the engine has just delivered to you, the call hands them to the engine's handling action and launches the fork with the engine's packet when that action's turn comes; the fork writes the page and the engine settles it. With nothing delivered in your current input, the call forks as above.\n- **Chat stays yours**, as above: steers, questions and allocator lines reach you, never the lane.",
+          "after_sha256": "dd63d299d49408d53d024416d98bf9dc6e75c6219966dc535c979e6c0cf02ca6"
+        }
+      ]
+    },
+    {
+      "handle": "96ff434f",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "3"
+      ],
+      "before": {
+        "sha256": "a9ceac148c336abf5c32795c5056f73054a975b22522d101773c9d1095a7e5ba",
+        "note_bytes": 2357
+      },
+      "after": {
+        "sha256": "0d43590b0850f1fb90921a4fbdd19aaaa71a031c13c334f17c21a56d97cd37cb",
+        "note_bytes": 2832
+      },
+      "edits": [
+        {
+          "before_lines": [
+            8,
+            7
+          ],
+          "after_lines": [
+            8,
+            8
+          ],
+          "before": "",
+          "after": "- Why, in an adopted program, the engine forks and the fork writes a page instead of an account. The account let the base start, record and wait; the return loop already owns starts and waits, so the fork's one page runs through the same bookkeeping command, and the base is woken only where it is needed: a named wake, a batch of settled pages, a failure. Why one retry and no more: a second definite failure is information for the Conductor, not a reason for another fork.\n",
+          "after_sha256": "6a41a1b8dcbe9505703d31f527d85b28a4faf200435affb5dad367845b420176"
+        }
+      ],
+      "rationale_of": "[ap:KBE3LV]"
+    },
+    {
+      "handle": "[ap:QZHOPS]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "6"
+      ],
+      "before": {
+        "sha256": "6c165e3f54536ffda8c15a29ef536112403022b9d96eb0314e2192ee0617abd9",
+        "note_bytes": 46790
+      },
+      "after": {
+        "sha256": "31fca31d578791206606ce08399f838229267d3ab243115317d7bf28b190ab66",
+        "note_bytes": 46939
+      },
+      "edits": [
+        {
+          "before_lines": [
+            98,
+            98
+          ],
+          "after_lines": [
+            98,
+            98
+          ],
+          "before": "  required_conductor_worker_clauses:         # REQUIRED on every new seed (always including SEATS THROUGH THE PACKAGE MANAGER [ap:H7FOFB]); absence tolerated only for older programs. Worker clauses addressed to the CONDUCTOR itself, binding every Conductor session the program ever has: an entry the INDEX lists is read at its INDEX act (its start-time essentials are in the core), any other entry with the startup batch (INIT §2). Not a view field, never filtered into dispatches; entries may live outside the Toolkit. null or absent = none · home: Starting workers [ap:X87LXF]\n",
+          "after": "  required_conductor_worker_clauses:         # REQUIRED on every new seed (always including SEATS THROUGH THE PACKAGE MANAGER [ap:H7FOFB]); absence tolerated only for older programs. Worker clauses addressed to the CONDUCTOR itself, binding every Conductor session the program ever has: an entry the INDEX lists is read at its INDEX act (its start-time essentials are in the core), any other entry with the startup batch (INIT §2); a minimal base (a fresh start in a program that has adopted the return loop) reads every entry and its paired guidance at startup, whole (INIT §2). Not a view field, never filtered into dispatches; entries may live outside the Toolkit. null or absent = none · home: Starting workers [ap:X87LXF]\n",
+          "after_sha256": "0937a74e2af4096e100e3f2cc656e5efa2474526e62792c8a4d4965a7723439c"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:QE4RXD]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "7"
+      ],
+      "before": {
+        "sha256": "2949691287dcd31deeb0b955b73d96eacf6e8944eae370cd7870a47940eaac59",
+        "note_bytes": 18066
+      },
+      "after": {
+        "sha256": "0eddd853e5d384706a43ece5e9074fafde08880de1bfbe43f40a760b9fc528bd",
+        "note_bytes": 19880
+      },
+      "edits": [
+        {
+          "before_lines": [
+            36,
+            35
+          ],
+          "after_lines": [
+            36,
+            37
+          ],
+          "before": "",
+          "after": "\n**A minimal base: a fresh start in a program that has adopted the return loop.** Admission, start classification, registry binding, reconciliation, authority, purpose and status stay as this page says. Instead of the loading batches above, run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh conductor_loads summary \"[ap:ROOT]\" --init-model-page \"[ap:‹your model's Authority block›]\"` (with `--running-relay` while a relay target is armed or a stopped series is unresolved), read what it prints, and run the two titles-only peeks it names. It prints the retained profile once, in order: the core of call 2 with 🍴 CONDUCTOR FORK [ap:KBE3LV] and your model's Authority block; the program root, its policy, the Briefs on your registry row, the purpose the policy names and `standing_inputs` at their declared depth; every `required_conductor_worker_clauses` entry and its paired guidance, whole, even one the INDEX reads at a later act; the program's named audit bar; ConductorState whole; the current decisions; and the generated card of roles, clauses, recipes and act pages. `--running-relay` adds RELAY SERIES' sections *The safeties*, *Start once, then one background wait*, *When the relay exits: one action per reason*, *The piece check* and *Re-arming and seats*, and QUICK WORKER's *The socket, the start and the return*. Its output names each source it could not read; read those as the batches above say (today the decisions beyond `last_decision` and the policy's acceptance, and a purpose outside the policy's `purpose` or `skyview`). The card lists rows; it never waives a body whose read applies. Every other body is read at its act, as the INDEX says; `oc.sh conductor_loads chunk` prints an act's material. A program that has not adopted loads exactly as above.\n",
+          "after_sha256": "83665dc17526dd1465dff63456dc6d4b6bbd369d8fc9152b23fd9f916cc4b63f"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:93TLNH]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "8"
+      ],
+      "before": {
+        "sha256": "2c9700469a0ebcc429847e94e133a5745021e56216e317d17dd6538a1f84135d",
+        "note_bytes": 38850
+      },
+      "after": {
+        "sha256": "712d33c74553080f880acee1f5a7777f28d45f9a25165ec3e93357afe3f1c07b",
+        "note_bytes": 39145
+      },
+      "edits": [
+        {
+          "before_lines": [
+            8,
+            8
+          ],
+          "after_lines": [
+            8,
+            8
+          ],
+          "before": "- The conductor reads this page in full every session (INIT §2). It reads a recipe or act page by handle (`node.read`), in full, the first time in the session its act fires, in the same call as the act's own reads where it can, and keeps it for the rest of the session; where an entry says *§X by heading*, `node.search` the page for that heading and read that window. Whatever the entry says, a block's recipe is read before you create the first socket of that block in a session, run its gate, or rule on its output (a DECISION, an acceptance, a LOCK). Unsure whether an act has fired? Read the page: one page costs a few thousand tokens; a socket in the wrong place costs a program.\n",
+          "after": "- The conductor reads this page in full every session (INIT §2). It reads a recipe or act page by handle (`node.read`), in full, the first time in the session its act fires, in the same call as the act's own reads where it can, and keeps it for the rest of the session; where an entry says *§X by heading*, `node.search` the page for that heading and read that window. Whatever the entry says, a block's recipe is read before you create the first socket of that block in a session, run its gate, or rule on its output (a DECISION, an acceptance, a LOCK). Unsure whether an act has fired? Read the page: one page costs a few thousand tokens; a socket in the wrong place costs a program. On a minimal base of a program that has adopted the return loop (INIT §2), a body already resident at its current version, or delivered with the act's material, is that read: do not fetch it again. A page owed whole that arrived only in part is read whole; no card or summary stands in for it.\n",
+          "after_sha256": "b2e3ae24f1988ef4fb05c0cc7aff0d70531e749b58b5e255ce56ace85ebb8999"
+        }
+      ]
+    },
+    {
+      "handle": "f382b87e",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "10"
+      ],
+      "before": {
+        "sha256": "5532248c5660f01957524e9c38d92508abff2707d43e297a15953d813b541576",
+        "note_bytes": 5697
+      },
+      "after": {
+        "sha256": "cc5be7466767dd9d37512421ca98ebd6601638d685bf64d64003088f75513ceb",
+        "note_bytes": 5889
+      },
+      "edits": [
+        {
+          "before_lines": [
+            23,
+            23
+          ],
+          "after_lines": [
+            23,
+            23
+          ],
+          "before": "HOW THE CONDUCTOR READS THIS DOCK. INIT `[ap:QE4RXD]` first; then, in one parallel batch, the always-read core: 🎙️ PROCEED HERE (what the toolkit is for and how much of it to use) · 📏 UNIVERSAL RULES R1–R11 · the ConductorState schema · 🧠 CONTEXT REGIME · INIT's children ⚖️ Authority, 📤 Starting workers and 📥 When a worker returns · 📚 History you may inherit (CONSOLIDATION's §1, §4, §5) · 🔌 PROGRAM INTERFACE · 🗣️ HUMAN-READABLE REPORTING · 🚧 NOTHING \"FOR DAN'S OWN GOOD\" · 🔑 KEY & TERM INDEX · 🗂️ INDEX (in 🧱 BLOCKS) · the BLOCKS root note · this note · the two dock peeks. Everything else is read when its act arrives, and the INDEX names every page with its act: the roles roster and the worker-clauses table with the session's first worker; 📨 DISPATCH SCHEMA on the manual path whole before any note with a `dispatch:` block (`prompt_for` included); on the scripted path compose from Starting workers, the roster row and a precedent of the same kind, then `oc.sh step`, reading the schema before the program's first kind with no precedent (first `prompt_for`, split or clean-room audit, or lead with `helpers:`, for example), or the section of the check a failed preflight names; 🔁 Transient provider failures `[ap:BCT1EE]` the moment a dispatch dies; 📁 Doctrine §1.8 before the first audit dispatch and §5 before the first Ledger write; 🔑 §2.1 in full [ap:2NP68Q] before writing, revising or checking a worked example; the handoff module at the context target. 🗣️ HUMAN GUIDANCE is for Dan and the Manager, never required reading for the conductor or workers. Role manuals are deliberately not part of any conductor load: each recipe dock ends in a `📁 Role manuals` child dock, a signpost the peek does not open; they are permanent, generic worker documents, cited by handle in a dispatch and never modified for a run. The canonical roster of roles, and the manual each runs on, is the 📋 Roles roster: the only place that mapping is recorded. Roles outside the grammar (RECON, PROMPT_AUTHOR [ap:IULRU4], NAVIGATOR [ap:SO7YTU] and the others the roster marks) fill no block by design; the plain-words recap of the Navigator and RECON, the place to point a human who asks how a run's shape is decided, is the BLOCKS child [ap:8RUJEF].\n",
+          "after": "HOW THE CONDUCTOR READS THIS DOCK. INIT `[ap:QE4RXD]` first; then, in one parallel batch, the always-read core: 🎙️ PROCEED HERE (what the toolkit is for and how much of it to use) · 📏 UNIVERSAL RULES R1–R11 · the ConductorState schema · 🧠 CONTEXT REGIME · INIT's children ⚖️ Authority, 📤 Starting workers and 📥 When a worker returns · 📚 History you may inherit (CONSOLIDATION's §1, §4, §5) · 🔌 PROGRAM INTERFACE · 🗣️ HUMAN-READABLE REPORTING · 🚧 NOTHING \"FOR DAN'S OWN GOOD\" · 🔑 KEY & TERM INDEX · 🗂️ INDEX (in 🧱 BLOCKS) · the BLOCKS root note · this note · the two dock peeks. Everything else is read when its act arrives, and the INDEX names every page with its act: the roles roster and the worker-clauses table with the session's first worker; 📨 DISPATCH SCHEMA on the manual path whole before any note with a `dispatch:` block (`prompt_for` included); on the scripted path compose from Starting workers, the roster row and a precedent of the same kind, then `oc.sh step`, reading the schema before the program's first kind with no precedent (first `prompt_for`, split or clean-room audit, or lead with `helpers:`, for example), or the section of the check a failed preflight names; 🔁 Transient provider failures `[ap:BCT1EE]` the moment a dispatch dies; 📁 Doctrine §1.8 before the first audit dispatch and §5 before the first Ledger write; 🔑 §2.1 in full [ap:2NP68Q] before writing, revising or checking a worked example; the handoff module at the context target. In a program that has adopted the return loop, a fresh start loads INIT's minimal base instead of these first-use batches (INIT §2), and its returns reach a fork as 🍴 CONDUCTOR FORK says. 🗣️ HUMAN GUIDANCE is for Dan and the Manager, never required reading for the conductor or workers. Role manuals are deliberately not part of any conductor load: each recipe dock ends in a `📁 Role manuals` child dock, a signpost the peek does not open; they are permanent, generic worker documents, cited by handle in a dispatch and never modified for a run. The canonical roster of roles, and the manual each runs on, is the 📋 Roles roster: the only place that mapping is recorded. Roles outside the grammar (RECON, PROMPT_AUTHOR [ap:IULRU4], NAVIGATOR [ap:SO7YTU] and the others the roster marks) fill no block by design; the plain-words recap of the Navigator and RECON, the place to point a human who asks how a run's shape is decided, is the BLOCKS child [ap:8RUJEF].\n",
+          "after_sha256": "b9d7779ed7d79e8c25456f7eb58257f6f41f9d5a48b6a7aed05273c8fdb41d25"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:TDWESX]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "11"
+      ],
+      "before": {
+        "sha256": "baf8bbdfb286ace97433cd142fdb46dbd788e1d84bec99ab4aafb8c7947e802d",
+        "note_bytes": 36152
+      },
+      "after": {
+        "sha256": "dc5ec691dbf783de1eb2db588d0f4acac92a75adee15eb4ddaf30101110f3447",
+        "note_bytes": 36467
+      },
+      "edits": [
+        {
+          "before_lines": [
+            1,
+            1
+          ],
+          "after_lines": [
+            1,
+            1
+          ],
+          "before": "Read this page by its rows, not whole, in the same call as the session's first worker socket of any kind, with 📜 WORKER CLAUSES `[ap:47K1C8]` (and ⚡ QUICK WORKER guidance `[ap:9SMN82]` when that socket is a quick worker's): its rule sections (every line above the table) and the row of each role you are about to start, by `node.search` (📤 Starting workers [ap:X87LXF] gives the searches); a later role's row before its first socket.\n",
+          "after": "Read this page by its rows, not whole, in the same call as the session's first worker socket of any kind, with 📜 WORKER CLAUSES `[ap:47K1C8]` (and ⚡ QUICK WORKER guidance `[ap:9SMN82]` when that socket is a quick worker's): its rule sections (every line above the table) and the row of each role you are about to start, by `node.search` (📤 Starting workers [ap:X87LXF] gives the searches); a later role's row before its first socket. On a minimal base of a program that has adopted the return loop (INIT §2), the generated card already lists every row's `Role`, `role_manual`, `recipe`, `placement` and `conductor_guidance` and stands in for these searches; read a role's complete row (its `contract` and `notes` with it) at the act that needs it.\n",
+          "after_sha256": "4c289aa5d91223b9e253c57f1b164312c1a7b5f3bc163e42e4f84a1de0f5c518"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:47K1C8]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "12",
+        "13"
+      ],
+      "before": {
+        "sha256": "5a5ee2cb55ee8b8ba0a2e69777637a29cc8dd7cecc8766bbcb9e7d6f848242ab",
+        "note_bytes": 51834
+      },
+      "after": {
+        "sha256": "9c0926c366ac6e8f23875fcc6dfc7d741a3a0c23acc1149df7cf1bc531a8fb94",
+        "note_bytes": 52420
+      },
+      "edits": [
+        {
+          "before_lines": [
+            1,
+            1
+          ],
+          "after_lines": [
+            1,
+            1
+          ],
+          "before": "Read this page by its rows, not whole, in the same call as the session's first worker socket of any kind, with 📋 Roles roster [ap:TDWESX]: its rule sections (every line that is not a table row) and, by `node.search`, every row that holds REQUIRED, in the clause table and the *Subshelves* table, and the row of each clause a Brief or the StageConfiguration names (📤 Starting workers [ap:X87LXF] gives the searches); open a subshelf's root note the first time a condition this page states for it holds.\n",
+          "after": "Read this page by its rows, not whole, in the same call as the session's first worker socket of any kind, with 📋 Roles roster [ap:TDWESX]: its rule sections (every line that is not a table row) and, by `node.search`, every row that holds REQUIRED, in the clause table and the *Subshelves* table, and the row of each clause a Brief or the StageConfiguration names (📤 Starting workers [ap:X87LXF] gives the searches); open a subshelf's root note the first time a condition this page states for it holds. On a minimal base of a program that has adopted the return loop (INIT §2), the generated card lists this table's and the five subshelf tables' rows, with every status, condition and guidance column, the *Subshelves* rows and the SEATS options, and stands in for these searches; each REQUIRED condition is still yours to judge, and a clause, its guidance or a subshelf is still read whole where it applies.\n",
+          "after_sha256": "7f3a8f049a758841fb0a260d0311124850d092aaf3f881b37fbe675185cd06cd"
+        },
+        {
+          "before_lines": [
+            33,
+            33
+          ],
+          "after_lines": [
+            33,
+            33
+          ],
+          "before": "A clause REQUIRED for the conductor binds you all session once its condition holds (always, when the StageConfiguration lists it in `required_conductor_worker_clauses`); its row says what you read when: an entry the INDEX lists at its INDEX act (its start-time essentials are in your core), any other entry with the startup batch (INIT §2).\n",
+          "after": "A clause REQUIRED for the conductor binds you all session once its condition holds (always, when the StageConfiguration lists it in `required_conductor_worker_clauses`); its row says what you read when: an entry the INDEX lists at its INDEX act (its start-time essentials are in your core), any other entry with the startup batch (INIT §2). A minimal base (a fresh start in a program that has adopted the return loop) reads every `required_conductor_worker_clauses` entry and its guidance at startup instead (INIT §2).\n",
+          "after_sha256": "429cc29462a0222422cbce2cb28c844aa37cf77c43f592be534e6fe9a387b85c"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:24ZVP5]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "14"
+      ],
+      "before": {
+        "sha256": "0421e7b2e089bf8e156426fccce8d77e422bffb8e75e8ee05b51ef87cddfcb40",
+        "note_bytes": 33353
+      },
+      "after": {
+        "sha256": "1da374920379a30386088a3beba52b7904c8b5a2eca4d1573baae6c934629131",
+        "note_bytes": 34007
+      },
+      "edits": [
+        {
+          "before_lines": [
+            1,
+            1
+          ],
+          "after_lines": [
+            1,
+            1
+          ],
+          "before": "Read this page whole before the front end of the program's first series, together with the front end's own page, 🎼 RELAY SERIES · THE FRONT END [ap:45ZM0P] (F0–F9, *Later series*, the series author's dispatch, dispositions, the rows' questions), which you also read before setting up a later series; resuming into a running series, read this page alone. The shape is the Brief Template RELAY SERIES [ap:L3WEGW]; the leg's side is worker clause LEG IN A SERIES [ap:J2F2IV]; the readiness reading (the reader's prompt, its report and the series author's answer, the same as before an ordinary leg) is worker clause READINESS READING [ap:31ZMEB]. With `rtm` on (the Brief's knob), the series author's side of the rows is worker clause RTM [ap:FHHTZB], and the specification behind the relay is [ap:2TUMHH] at rev 3.4, the RTM amendment folded in (rev 3.4 is not a newly audited LOCK).\n",
+          "after": "Read this page whole before the front end of the program's first series, together with the front end's own page, 🎼 RELAY SERIES · THE FRONT END [ap:45ZM0P] (F0–F9, *Later series*, the series author's dispatch, dispositions, the rows' questions), which you also read before setting up a later series; resuming into a running series, read this page alone. On a minimal base of a program that has adopted the return loop, resuming is its five running sections (*The safeties*, *Start once, then one background wait*, *When the relay exits: one action per reason*, *The piece check*, *Re-arming and seats*: resident when the base started with `--running-relay`, else delivered with the act), with the sections an act names delivered beside them (*Low confidence*, *The series report*, *Calibration*, *Repair rounds and leg-launch mode*, *Traps*). A front end still reads this page whole: the sections resident at their current version and the rest delivered with the act make that whole read; a card never does. The shape is the Brief Template RELAY SERIES [ap:L3WEGW]; the leg's side is worker clause LEG IN A SERIES [ap:J2F2IV]; the readiness reading (the reader's prompt, its report and the series author's answer, the same as before an ordinary leg) is worker clause READINESS READING [ap:31ZMEB]. With `rtm` on (the Brief's knob), the series author's side of the rows is worker clause RTM [ap:FHHTZB], and the specification behind the relay is [ap:2TUMHH] at rev 3.4, the RTM amendment folded in (rev 3.4 is not a newly audited LOCK).\n",
+          "after_sha256": "f3aa622d4f01240f4d8373bfdbf90848ca7fee1086d05096f1fc841220152fab"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:45ZM0P]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "15"
+      ],
+      "before": {
+        "sha256": "9c407aaeffbc48856efd12a8579fc705d43dc0d7ffcc1fdf6d9ca6d427e1999a",
+        "note_bytes": 20714
+      },
+      "after": {
+        "sha256": "a76bd4b8067982c1668c783f4e1bd71be4f14d081542ab61c34d8791cd713161",
+        "note_bytes": 20982
+      },
+      "edits": [
+        {
+          "before_lines": [
+            1,
+            1
+          ],
+          "after_lines": [
+            1,
+            1
+          ],
+          "before": "Read this page whole before the front end of a unit's first series (F0), and before setting up a later series (*Later series*), with 🎼 Conductor guidance · RELAY SERIES [ap:24ZVP5] whole: that page holds arming and everything after it, and *The safeties* and *Low confidence*, which this page cites. The shape is the Brief Template RELAY SERIES [ap:L3WEGW]; the leg's side is worker clause LEG IN A SERIES [ap:J2F2IV]; the readiness reading (the reader's prompt, its report and the series author's answer, the same as before an ordinary leg) is worker clause READINESS READING [ap:31ZMEB]. With `rtm` on (the Brief's knob), the series author's side of the rows is worker clause RTM [ap:FHHTZB], and the specification behind the relay is [ap:2TUMHH] at rev 3.4, the RTM amendment folded in (rev 3.4 is not a newly audited LOCK).\n",
+          "after": "Read this page whole before the front end of a unit's first series (F0), and before setting up a later series (*Later series*), with 🎼 Conductor guidance · RELAY SERIES [ap:24ZVP5] whole: that page holds arming and everything after it, and *The safeties* and *Low confidence*, which this page cites. On a minimal base of a program that has adopted the return loop, the RELAY SERIES sections already resident at their current version and the rest of both pages delivered with the act make those whole reads: nothing is fetched twice, and no summary stands in for them. The shape is the Brief Template RELAY SERIES [ap:L3WEGW]; the leg's side is worker clause LEG IN A SERIES [ap:J2F2IV]; the readiness reading (the reader's prompt, its report and the series author's answer, the same as before an ordinary leg) is worker clause READINESS READING [ap:31ZMEB]. With `rtm` on (the Brief's knob), the series author's side of the rows is worker clause RTM [ap:FHHTZB], and the specification behind the relay is [ap:2TUMHH] at rev 3.4, the RTM amendment folded in (rev 3.4 is not a newly audited LOCK).\n",
+          "after_sha256": "ca66034a3c06ae20d3be1de60a4d84ca308723e0eb8c2d3a02b92da1e2d57b64"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:IFLO88]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "16"
+      ],
+      "before": {
+        "sha256": "45bc3430cf197f7714bbce88314edec5d860d24b8ee6094a6c1ebbf196a8e5cf",
+        "note_bytes": 19697
+      },
+      "after": {
+        "sha256": "dc457ec5bfcf566694cad76cae6d4c3c990a90791f26ce9e9416833757b6e096",
+        "note_bytes": 20091
+      },
+      "edits": [
+        {
+          "before_lines": [
+            19,
+            19
+          ],
+          "after_lines": [
+            19,
+            19
+          ],
+          "before": "**In a program that has adopted the return loop** (its own `return_loop: adopted` and Switchboard stage 2; `docs/conductor-return-loop.md` in `opencode-companion`), run the same `oc.sh step` in the foreground: it returns once the Switchboard holds every wait (`Wait owner: Switchboard`). A receipt with `Wait owner: caller` and `arming_failure` kept the background path's waits: re-arm them as above. A return that a rule you wrote in `then` matches is handled without waking you; its line, and whatever else the Switchboard did, rides the next message that reaches you, so your next real wake carries the pending records, and you record those starts on your next page. A return no rule matches, a rule that cannot run (its missing evidence named), a failed start, a PARTIAL and anything else needing judgment come to you as an ordinary return, and steps 1–7 apply unchanged.\n",
+          "after": "**In a program that has adopted the return loop** (its own `return_loop: adopted` and Switchboard stage 2; `docs/conductor-return-loop.md` in `opencode-companion`), run the same `oc.sh step` in the foreground: it returns once the Switchboard holds every wait (`Wait owner: Switchboard`). A receipt with `Wait owner: caller` and `arming_failure` kept the background path's waits: re-arm them as above. A return that a rule you wrote in `then` matches is handled without waking you; its line, and whatever else the Switchboard did, rides the next message that reaches you, so your next real wake carries the pending records, and you record those starts on your next page. A return no rule matches goes to the fork lane first, unless `conductor_fork` is `off` (🍴 CONDUCTOR FORK [ap:KBE3LV], *In an adopted program*): its fork judges with your authority and writes the same one page, which the engine runs through the same command, and a `fork --self` of yours on returns just delivered to you joins that lane. What the lane leaves to you (a return it does not take, a rule that cannot run with its missing evidence named, a failed start, a fork handed back) comes to you as an ordinary return; you and a fork alike apply steps 1–7 unchanged, a PARTIAL's route included.\n",
+          "after_sha256": "7d187eb72d1ecc0f23b93255d0074ba26ac939cff7e15ef73b31325e661f9590"
+        }
+      ]
+    },
+    {
+      "handle": "0a864a45",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "17"
+      ],
+      "before": {
+        "sha256": "840c432f4ed062be7ec1c6b6561c51048988beb6323772ada85769c61343b7db",
+        "note_bytes": 4233
+      },
+      "after": {
+        "sha256": "c9be1cd7fcb8a5b0ce5dc893e39bf76bb48259556c5c1f969948e3b4bda37c4d",
+        "note_bytes": 4340
+      },
+      "edits": [
+        {
+          "before_lines": [
+            7,
+            7
+          ],
+          "after_lines": [
+            7,
+            7
+          ],
+          "before": "The one authored page keeps reading, ruling and the next assignment with the Conductor, while `step` carries the repeated state, socket, human and card projections. A background wait keeps steers deliverable; its exact bound and receipt distinguish a running worker from a finished one. No second authored account is needed to make that decision executable. In an adopted program a rule runs the judgment you already wrote, so a plain return needs no second read or DECISION to become a start; its records wait for your next real wake instead of buying a wake of their own, and everything a rule did not decide still comes to you.\n",
+          "after": "The one authored page keeps reading, ruling and the next assignment with the Conductor, while `step` carries the repeated state, socket, human and card projections. A background wait keeps steers deliverable; its exact bound and receipt distinguish a running worker from a finished one. No second authored account is needed to make that decision executable. In an adopted program a rule runs the judgment you already wrote, so a plain return needs no second read or DECISION to become a start; its records wait for your next real wake instead of buying a wake of their own, and everything a rule did not decide still comes to you, or to a fork of you, whose judgment is yours and whose one page the engine carries out without an account.\n",
+          "after_sha256": "59c1b88c98e5fec1db5918687c072543a7ba6ae0ebba9d1921e108aa4c75d8aa"
+        }
+      ],
+      "rationale_of": "[ap:IFLO88]"
+    },
+    {
+      "handle": "[ap:X87LXF]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "18",
+        "19"
+      ],
+      "before": {
+        "sha256": "bccf30ee0c0cc0c40cae48295d65959ac94659fdfe8911a2a5bd9bf28b47fdd8",
+        "note_bytes": 16092
+      },
+      "after": {
+        "sha256": "7ae4c58039488bfcac07ce192286fd54add0900af9407facd7384f2ec67cd733",
+        "note_bytes": 16624
+      },
+      "edits": [
+        {
+          "before_lines": [
+            6,
+            6
+          ],
+          "after_lines": [
+            6,
+            6
+          ],
+          "before": "- In the same call as the session's first worker socket of any kind (the first-worker batch): 📋 Roles roster [ap:TDWESX] and 📜 WORKER CLAUSES `[ap:47K1C8]`, by their rows, never whole. Each search is `node.search` on the page with `match_width: 0` and `context_lines: 0` (the matching lines whole, nothing else): on both pages, `^[^|]` with `is_regex: true`, the rule sections (every line that is not a table row); on the roster, `| ‹ROLE›` (literal, not a regex) for each role you are about to start; on WORKER CLAUSES, `REQUIRED` (*Worker clauses*, below) and each clause a Brief or the StageConfiguration names, by its handle. With ⚡ QUICK WORKER guidance `[ap:9SMN82]` when that socket is a quick worker's. A later role or clause: its row, by the same search, before its first socket.\n",
+          "after": "- In the same call as the session's first worker socket of any kind (the first-worker batch): 📋 Roles roster [ap:TDWESX] and 📜 WORKER CLAUSES `[ap:47K1C8]`, by their rows, never whole. Each search is `node.search` on the page with `match_width: 0` and `context_lines: 0` (the matching lines whole, nothing else): on both pages, `^[^|]` with `is_regex: true`, the rule sections (every line that is not a table row); on the roster, `| ‹ROLE›` (literal, not a regex) for each role you are about to start; on WORKER CLAUSES, `REQUIRED` (*Worker clauses*, below) and each clause a Brief or the StageConfiguration names, by its handle. With ⚡ QUICK WORKER guidance `[ap:9SMN82]` when that socket is a quick worker's. A later role or clause: its row, by the same search, before its first socket. On a minimal base of a program that has adopted the return loop (INIT §2), the generated card stands in for these searches: it lists the roster's and the clause tables' rows exactly; read a role's complete row, a clause and its guidance, or QUICK WORKER's remaining body at the act that needs them. Every REQUIRED condition is still yours to judge.\n",
+          "after_sha256": "576ce9de1e1443aeeeb37773ee3c449face1a64b6b6aa716465356baf8af6f80"
+        },
+        {
+          "before_lines": [
+            28,
+            28
+          ],
+          "after_lines": [
+            28,
+            28
+          ],
+          "before": "**Scripted path.** Supply the already-decided assignment on the one return page (`docs/conductor-bookkeeping.md` in `opencode-companion`). `oc.sh step` projects its recipe socket, derives the required input core, runs the mechanical dispatch checks, registers before starting, records the native id, writes your account and Progress and invokes the existing wait owner. It chooses no worker, changes no rights and grants no acceptance. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh step \"[ap:PAGE]\" --max 3000` for a seat or `--max 6900` for a relay, in your background shell (`background: true`; Claude Bash `run_in_background: true`) with a covering shell timeout, for example 3600000 ms or 7200000 ms respectively. Omitted bounds use those same seat/relay defaults; supplied bounds pass unchanged and the receipt repeats the exact re-arm. Do not repeat successful socket/state/card/start/wait projections manually. A failed or uncertain effect resumes from its receipt, never a replacement start. That background wait is the path of every program that has not adopted the return loop. In an adopted program (its own `return_loop: adopted` and Switchboard stage 2), run the same command in the foreground: it returns once the Switchboard acknowledges custody of every target it started (`Wait owner: Switchboard`), each target of a fan-out watched on its own, so there is no wait to arm, no remaining fan-out wait to re-arm and no second starter. A receipt with `Wait owner: caller` and `arming_failure` kept the background path's waits: re-arm them.\n",
+          "after": "**Scripted path.** Supply the already-decided assignment on the one return page (`docs/conductor-bookkeeping.md` in `opencode-companion`). `oc.sh step` projects its recipe socket, derives the required input core, runs the mechanical dispatch checks, registers before starting, records the native id, writes your account and Progress and invokes the existing wait owner. It chooses no worker, changes no rights and grants no acceptance. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh step \"[ap:PAGE]\" --max 3000` for a seat or `--max 6900` for a relay, in your background shell (`background: true`; Claude Bash `run_in_background: true`) with a covering shell timeout, for example 3600000 ms or 7200000 ms respectively. Omitted bounds use those same seat/relay defaults; supplied bounds pass unchanged and the receipt repeats the exact re-arm. Do not repeat successful socket/state/card/start/wait projections manually. A failed or uncertain effect resumes from its receipt, never a replacement start. That background wait is the path of every program that has not adopted the return loop. In an adopted program (its own `return_loop: adopted` and Switchboard stage 2), run the same command in the foreground: it returns once the Switchboard acknowledges custody of every target it started (`Wait owner: Switchboard`), each target of a fan-out watched on its own, so there is no wait to arm, no remaining fan-out wait to re-arm and no second starter. A receipt with `Wait owner: caller` and `arming_failure` kept the background path's waits: re-arm them. A fork the engine starts writes the same one page and the engine runs its operation: there is no account to copy, no id to fill and no second wait (🍴 CONDUCTOR FORK [ap:KBE3LV]).\n",
+          "after_sha256": "0b7463b1ac3cb8f149d2cd05e72aec5b1c58bc14eb183f61dcec9b397b7dcc84"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:Q7LJJB]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "20"
+      ],
+      "before": {
+        "sha256": "20ee1bc782be564f79159a21392f33d8fc5f28c5bb8312042fd62720cd974ed1",
+        "note_bytes": 11378
+      },
+      "after": {
+        "sha256": "4fcc8da56f6864aba6264c288ebd7fead9fe547b0294213666435fe756b5c5c1",
+        "note_bytes": 12075
+      },
+      "edits": [
+        {
+          "before_lines": [
+            35,
+            35
+          ],
+          "after_lines": [
+            35,
+            35
+          ],
+          "before": "Keep the schema's current keys, rules, owed items and unresolved assignments whole (ConductorState [ap:U0PDIS]). The command reads live state, exports it, copies retired content to a new log, reads back and freezes that copy, then applies targeted edits. It never appends to an old frozen log, stores the execution reading set or prunes merely to reach a size. `handoff` retains `pending_halt`, `in_flight_note`, chat-only capture references, `next_step`, the optional act-page hint `next_reads`, the universal `resume_sentence` and `successor: null` until a successor is established. `next_reads` is never a Manager session page, a to-do list or a replacement reading set.\n",
+          "after": "Keep the schema's current keys, rules, owed items and unresolved assignments whole (ConductorState [ap:U0PDIS]). The command reads live state, exports it, copies retired content to a new log, reads back and freezes that copy, then applies targeted edits. It never appends to an old frozen log, stores the execution reading set or prunes merely to reach a size. `handoff` retains `pending_halt`, `in_flight_note`, chat-only capture references, `next_step`, the optional act-page hint `next_reads`, the universal `resume_sentence` and `successor: null` until a successor is established. `next_reads` is never a Manager session page, a to-do list or a replacement reading set. In a program that has adopted the return loop, the fork lane is part of what you reconcile: a handling action still open (`oc.sh switchboard return-status --program \"[ap:ROOT]\"` lists them, manual and automatic), returns not yet handled and fork pages queued for you go into the copied wait targets and undecided returns. An open action is the engine's and carries on across the hand-over: name it in `in_flight_note` so your successor expects its page or its wake. A successor there starts as a minimal base (INIT §2) and reads live state and decisions itself; it has not read your packets, and the baton never says it has. There, `next_reads` may name the act-material groups an act will need.\n",
+          "after_sha256": "b53480606d5038fd79e92b9fbb3520ad7b95accc2db9436da7f56fc99fc8db3a"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:9SMN82]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "23"
+      ],
+      "before": {
+        "sha256": "fa7b053e59e9c85defee2a4fce6408ee4732f32de915d09446fbcbc9a1b9f8d3",
+        "note_bytes": 10113
+      },
+      "after": {
+        "sha256": "d3ce500c22f4596a99bcd37f4214cb0092510ce1823f67bee0eb34284cb0aed8",
+        "note_bytes": 10386
+      },
+      "edits": [
+        {
+          "before_lines": [
+            1,
+            1
+          ],
+          "after_lines": [
+            1,
+            1
+          ],
+          "before": "Read this page in full before the session's first quick-worker socket, in the same call as the first-worker batch.\n",
+          "after": "Read this page in full before the session's first quick-worker socket, in the same call as the first-worker batch. Where *The socket, the start and the return* is already resident at its current version (a minimal base with a relay running, in a program that has adopted the return loop), the rest of the page delivered with the act completes that full read; no summary stands in for it.\n",
+          "after_sha256": "e769ab69b4b27f14b04aa359399c5f4ac89e21f38eebdfacdd2ba039f042f190"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:XUWU84]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "24"
+      ],
+      "before": {
+        "sha256": "30410a0b3149b87389aaa266c3639b2622fb4c9359e358d211e5deebcf2062e0",
+        "note_bytes": 69271
+      },
+      "after": {
+        "sha256": "bae69cfd2f07fb35a6a33da537141d2813ef960d51c1e6f3862c8ef4003d9b03",
+        "note_bytes": 69591
+      },
+      "edits": [
+        {
+          "before_lines": [
+            160,
+            160
+          ],
+          "after_lines": [
+            160,
+            160
+          ],
+          "before": "**Scripted bookkeeping, when adopted.** The same one return page and two commands work here: `oc.sh step PAGE` after you read and judge a return, and `oc.sh handoff ROOT --file ABSOLUTE_PATH` for this session's stop or hand-over. The operator form and recovery reference are `docs/conductor-bookkeeping.md` in `opencode-companion`; Handoff module [ap:Q7LJJB] supplies the stop duties. The quick-state adapter changes only the existing `quick_state` window, retaining the registry, policy, active socket, ordered results, worker sessions and support. It adds memory/log links and versioned targeted edits, not full-program fixtures, an audit, consolidation or automatic promotion. You still choose support and the next worker through the prompt-author/boom path below; no second primary is started. A support return with no next job uses HOME and `next.mode: none`, leaving the primary's existing wait alone. Run `step --max 3000` in your background shell (`background: true`; Claude Bash `run_in_background: true`) with a covering timeout, for example 3600000 ms; a relay uses `--max 6900` and, for example, 7200000 ms. The receipt retains exact re-arms and uncertain effects. Do not repeat successful state/card/socket/start/wait or stop-report projections manually; the manual steps below remain for the unadopted path and reconciliation.\n",
+          "after": "**Scripted bookkeeping, when adopted.** The same one return page and two commands work here: `oc.sh step PAGE` after you read and judge a return, and `oc.sh handoff ROOT --file ABSOLUTE_PATH` for this session's stop or hand-over. The operator form and recovery reference are `docs/conductor-bookkeeping.md` in `opencode-companion`; Handoff module [ap:Q7LJJB] supplies the stop duties. The quick-state adapter changes only the existing `quick_state` window, retaining the registry, policy, active socket, ordered results, worker sessions and support. It adds memory/log links and versioned targeted edits, not full-program fixtures, an audit, consolidation or automatic promotion. You still choose support and the next worker through the prompt-author/boom path below; no second primary is started. A support return with no next job uses HOME and `next.mode: none`, leaving the primary's existing wait alone. Run `step --max 3000` in your background shell (`background: true`; Claude Bash `run_in_background: true`) with a covering timeout, for example 3600000 ms; a relay uses `--max 6900` and, for example, 7200000 ms. The receipt retains exact re-arms and uncertain effects. Do not repeat successful state/card/socket/start/wait or stop-report projections manually; the manual steps below remain for the unadopted path and reconciliation. Once the program has also adopted the return loop, a fork the engine starts for a return (🍴 CONDUCTOR FORK [ap:KBE3LV]) writes the same one page against `quick_state` and the engine runs it through the same adapter: no full-program fixture is added, and the boom-fed author, primary and support rights are unchanged.\n",
+          "after_sha256": "6f683fd2ebdba5715602c5e684931c63d3f00b1dc8166debf5794274c102add4"
+        }
+      ]
+    },
+    {
+      "handle": "[ap:Y4DHSH]",
+      "disposition": "Edited and read back.",
+      "path": "adopted",
+      "draft_items": [
+        "25"
+      ],
+      "before": {
+        "sha256": "bf82ba995f001ab2716d7671c13e72a1d5366bd149004d9dd7668a1dd798cffc",
+        "note_bytes": 49265
+      },
+      "after": {
+        "sha256": "0c635abecebd7ae2b1a9c143ac0ef6ee809c0689f1d35c9e8a52345812fa304a",
+        "note_bytes": 49452
+      },
+      "edits": [
+        {
+          "before_lines": [
+            1,
+            1
+          ],
+          "after_lines": [
+            1,
+            1
+          ],
+          "before": "Manual path: read this page whole before any note with a `dispatch:` block, a prompt author's `prompt_for` included. Scripted path: compose the dispatch or `prompt_for` from Starting workers [ap:X87LXF], the roster row and a precedent of the same kind, then run `oc.sh step`; read this page before the program's first dispatch of a kind it has no precedent for (its first `prompt_for`, split or clean-room audit, or lead seat with `helpers:`, for example), or read the section of the check a failed preflight names.\n",
+          "after": "Manual path: read this page whole before any note with a `dispatch:` block, a prompt author's `prompt_for` included. Scripted path: compose the dispatch or `prompt_for` from Starting workers [ap:X87LXF], the roster row and a precedent of the same kind, then run `oc.sh step`; read this page before the program's first dispatch of a kind it has no precedent for (its first `prompt_for`, split or clean-room audit, or lead seat with `helpers:`, for example), or read the section of the check a failed preflight names. On a minimal base of a program that has adopted the return loop, this page or that section delivered at its current version with the act's material is that read; it is not fetched again.\n",
+          "after_sha256": "a3ce4c375d5b3d3e6e9693770db56062c94e7f54664788b6f72de61699b42205"
+        }
+      ]
+    }
+  ],
+  "held": [
+    {
+      "draft_item": "4",
+      "handle": "[ap:QZHOPS]",
+      "why": "the catalogue's dial line and its default ('heavy', 'all', fork_batch) changes what every Conductor reads, not only an adopted program's",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "5",
+      "handle": "[ap:QZHOPS]",
+      "why": "seed-round row 3g changes what every Conductor reads, not only an adopted program's",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "7b",
+      "handle": "[ap:QE4RXD]",
+      "why": "the startup-inventory recorder does not exist yet: after U3's remediation lands",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "9",
+      "handle": "[ap:93TLNH]",
+      "why": "the CONDUCTOR FORK row's naming words changes what every Conductor reads, not only an adopted program's",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "21",
+      "handle": "[ap:EH5XVV]",
+      "why": "the Brief Template's default and dial values changes what every Conductor reads, not only an adopted program's",
+      "disposition": "Held, untouched."
+    },
+    {
+      "draft_item": "22",
+      "handle": "5dbdc029",
+      "why": "ADD-ONS' Conductor fork line changes what every Conductor reads, not only an adopted program's",
+      "disposition": "Held, untouched."
+    }
+  ],
+  "destinations": [
+    {
+      "destination": "[ap:KBE3LV] CONDUCTOR FORK and 96ff434f",
+      "disposition": "applied: items 1, 2, 3"
+    },
+    {
+      "destination": "[ap:QZHOPS] StageConfiguration and row 3g",
+      "disposition": "applied: item 6; held for GO: items 4, 5"
+    },
+    {
+      "destination": "[ap:QE4RXD] INIT and [ap:93TLNH] INDEX",
+      "disposition": "applied: items 7, 8; held: 7b after U3's remediation, 9 for GO"
+    },
+    {
+      "destination": "f382b87e Toolkit root",
+      "disposition": "applied: item 10"
+    },
+    {
+      "destination": "[ap:TDWESX] Roles roster; [ap:47K1C8] WORKER CLAUSES",
+      "disposition": "applied: items 11, 12, 13"
+    },
+    {
+      "destination": "[ap:24ZVP5] RELAY SERIES and [ap:45ZM0P] THE FRONT END",
+      "disposition": "applied: items 14, 15"
+    },
+    {
+      "destination": "[ap:IFLO88] When a worker returns; [ap:X87LXF] Starting workers",
+      "disposition": "applied: items 16, 17, 18, 19"
+    },
+    {
+      "destination": "[ap:Q7LJJB] Handoff module",
+      "disposition": "applied: item 20"
+    },
+    {
+      "destination": "[ap:EH5XVV] Brief Template CONDUCTOR FORK and ADD-ONS 5dbdc029",
+      "disposition": "held for GO: items 21, 22"
+    },
+    {
+      "destination": "[ap:9SMN82] QUICK WORKER and [ap:XUWU84] QUICK PROGRAM",
+      "disposition": "applied: items 23, 24"
+    },
+    {
+      "destination": "docs/conductor-forks.md",
+      "disposition": "committed"
+    },
+    {
+      "destination": "docs/conductor-return-loop.md, docs/conductor-bookkeeping.md, docs/REFERENCE.md, docs/claude-headless-host.md",
+      "disposition": "committed: surgical references"
+    },
+    {
+      "destination": "MUST DISPOSITION: [ap:Y4DHSH]",
+      "disposition": "applied: item 25"
+    },
+    {
+      "destination": "MUST DISPOSITION: [ap:VL689Q], the clause subshelves, [ap:X4QGQO], [ap:ZLKE2H], native consumers",
+      "disposition": "no change, reasons in [ap:48QBBT]"
+    }
+  ],
+  "rationales_not_read": [
+    "[ap:QZHOPS]",
+    "[ap:QE4RXD]",
+    "[ap:93TLNH]",
+    "f382b87e",
+    "[ap:TDWESX]",
+    "[ap:47K1C8]",
+    "[ap:Q7LJJB]",
+    "[ap:9SMN82]",
+    "[ap:Y4DHSH]"
+  ],
+  "other_program_settings": "Unchanged; applying these passages adopts no program."
+}

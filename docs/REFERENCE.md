@@ -1681,8 +1681,10 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   `return-status [--program P] [--json]` (read only; its `switch` field shows stage 1 or 2) · `return-arm --file F
   [--json]` (called by `oc.sh step` for an adopted program) · `note --program P --id ID --file F [--json]` ·
   `return-message --file F` · `return-message-receipt --file F` (exit 0 acknowledged · 2 malformed · 3 incomplete,
-  the same request reconciles · 4 refused). Forms, the `then` grammar, failures and recovery:
-  [conductor-return-loop.md](conductor-return-loop.md).
+  the same request reconciles · 4 refused). Internal: `return-action --id ID` (the detached action child) ·
+  `return-fork-proof --id A --attempt N --candidate K [--json]` (the fork lane's return proof: 0 bound or adopted ·
+  2 malformed · 4 refused). Forms, the `then` grammar, failures and recovery:
+  [conductor-return-loop.md](conductor-return-loop.md); the fork lane: [conductor-forks.md](conductor-forks.md).
 - **The return loop, adopted per program** (its own `return_loop: adopted` plus stage 2; installing it adopts no
   program): the Switchboard holds every wait `oc.sh step` starts, a rule the Conductor wrote handles a plain
   outcome, and anything else reaches the current Conductor with the queued lines. **A quiet note** works for every
