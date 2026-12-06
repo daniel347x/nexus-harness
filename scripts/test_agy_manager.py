@@ -25,6 +25,7 @@ from claude_headless.manager import (
 from claude_headless.store import Store
 from test_agy_context import model_row, record_at, source_at
 from test_agy_feed import execution
+from test_agy_lifecycle import LifecycleHarness
 from test_agy_recurring import MultiTurnHarness
 from test_agy_runtime import until
 
@@ -251,6 +252,81 @@ def test_manager_self_fork_keeps_existing_native_proofs_and_no_context_cutoff():
     assert agy_fork_blockers({**record, 'labels': {'kind': 'fork'}}, self_call=True)
     assert agy_fork_blockers({**record, 'role': 'worker', 'labels': {
         'standing_role': 'conductor'}}, self_call=True) == []
+
+
+def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_receipt(tmp_path):
+    async def scenario():
+        rig = LifecycleHarness(tmp_path)
+        await rig.start()
+        try:
+            prompt = compose_agy_manager_prompt()
+            _, manager = await rig.launch(
+                role='Manager', agent='manager', socket=None, program=None,
+                system_prompt=prompt['text'], doctrine_source=prompt['doctrine_source'],
+                labels={'manager_session': '364-a'})
+            eid, sid = manager.record['execution_id'], manager.sid
+            native = manager.record['native_session_id']
+            mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
+                                   message_uuid=mid, original='hold midturn', submitted='hold midturn',
+                                   only_if_idle=True)
+            await until(lambda: (tmp_path / 'turn-gate.holding').exists())
+
+            child_uuid = str(uuid.uuid4())
+            child_eid = 'agy-' + child_uuid
+            await rig.client.acall(
+                'antigravity', operation='fork', execution_id=eid, host_uuid=child_uuid, parent=eid,
+                labels={'kind': 'fork', 'fork_source': 'manager', 'manager_session': '364-a',
+                        'result_required': 'false'},
+                fork_self_binding=rig.bindings[eid])
+            child = rig.host.antigravity.sessions[child_uuid]
+            await child.ready.wait()
+            assert child.record['role'] == 'worker'
+            assert child.record['parent'] == eid
+            assert child.record['native_session_id'] != native
+            assert child.record['context_binding_hash'] != manager.record['context_binding_hash']
+            assert child.record['pending_inputs'] == [] and child.record['active_response'] is None
+            assert child.record['labels']['fork_source'] == 'manager'
+            child_mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=child_eid, generation=1,
+                                   message_uuid=child_mid, original='fork only', submitted='fork only',
+                                   only_if_idle=True)
+            await until(lambda: rig.host.store.agy_get('receipt', child_uuid, child_mid).get('completed'))
+            managers = await rig.client.acall('antigravity', operation='select', by='role', value='Manager')
+            assert [row['execution_id'] for row in managers['rows']] == [eid]
+
+            rig.turn_gate.touch()
+            await until(lambda: rig.host.store.agy_get('receipt', sid, mid).get('completed'))
+            before = rig.host.antigravity.events(eid)
+            original = copy.deepcopy(rig.host.store.agy_get('receipt', sid, mid))
+            assert original['generation'] == 1 and original['durable'] is True
+            closed = await rig.client.acall('antigravity', operation='close', execution_id=eid,
+                                           only_if_idle=True)
+            assert closed['closed'] is True
+            resumed = await rig.client.acall('antigravity', operation='resume', execution_id=eid)
+            assert resumed['generation'] == 2
+            successor = rig.host.antigravity.sessions[sid]
+            await successor.ready.wait()
+            assert successor.record['role'] == 'Manager'
+            assert successor.record['native_session_id'] == native
+            assert successor.record['labels']['manager_session'] == '364-a'
+            assert rig.host.antigravity.events(eid)['rows'] == before['rows']
+
+            follow_mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=2,
+                                   message_uuid=follow_mid, original='after resume', submitted='after resume',
+                                   only_if_idle=True)
+            await until(lambda: rig.host.store.agy_get('receipt', sid, follow_mid).get('completed'))
+            historical = await rig.client.acall('antigravity', operation='receipt',
+                                               execution_id=eid, message_uuid=mid)
+            assert historical == original
+            after = rig.host.antigravity.events(eid)
+            assert after['rows'][:len(before['rows'])] == before['rows']
+            assert after['epoch'] == before['epoch'] and after['generation'] == 2
+            assert after['total'] == before['total'] + 2
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('target', [.80, .90])
