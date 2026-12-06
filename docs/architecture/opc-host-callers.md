@@ -199,8 +199,11 @@ connection per pass, but each IPC request still opens its own socket.
 Empty Neon feed traffic is normally 0.2 requests/s per keeper. Changed inputs,
 unknown turn-end retries, outstanding batches, unresolved intents and external
 fresh views add independent fan-out. Feed failures retry next pass without
-exponential backoff. Workflowy has a per-call and total pass waiting budget;
-that does not bound native host calls, which can stretch the serial pass.
+exponential backoff. Workflowy has a per-call and total pass waiting budget,
+and Claude-host calls have their own on the same `PassDeadline` (10 s a call,
+`oc_backend._pass_window`; a miss reads "unknown, retry next pass"). Held-role
+recovery and Switchboard seat starts run in detached children, never inside
+the pass (`Keeper`, `actions.start_seat`).
 
 ## History is a burst source, not a constant-frequency state poll
 
