@@ -206,6 +206,20 @@ def test_hook_owned_only_after_durable_claim(env, monkeypatch):
     assert isinstance(return_lanes.lane3_provider(env.sb), F.ForkLane)
     assert "fork_return" in return_actions.ACTION_KINDS and return_actions.DISPATCH.get("fork_return")
 
+    # explicit off (the string, and YAML's false) with the real provider installed: lane 2, the lane never built
+    def never(self, switchboard):
+        raise AssertionError("an off program constructed the fork lane")
+    for n, dial in enumerate(("off", False)):
+        env.policy = {"conductor_fork": dial}
+        with monkeypatch.context() as m:
+            m.setattr(F.ForkLane, "__init__", never)
+            said, _ = qualify(env, f"ses_off{n}")
+        assert "The fork lane is off." in said and fork_rows(env) == []
+    assert [s for s, _ in env.adapter.sent] == [BASE, BASE] and all("The fork lane is off." in t
+                                                                    for _, t in env.adapter.sent)
+    env.adapter.sent.clear()
+    env.policy = {"conductor_fork": "heavy"}
+
     # a provider failure before its action exists leaves U2's lane 2 responsible: one delivery, no action row
     def broken(self, context, selection):
         raise RuntimeError("the claim could not be written")
