@@ -2538,7 +2538,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Open the exclusive Store and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader rows sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
+    #   comment=Open the exclusive Store, capture immutable startup published-source identity for health and start receipts, and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader, rows, sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2547,9 +2547,11 @@ class Host:
                  login_observer=None, agy_launch_builder=None):
         import math
         from .accounts import observe_login
+        from .host_start import _identity_from_file
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
             raise ValueError('collection threshold must be finite nonnegative; cadence positive')
+        self.source = _identity_from_file(__file__)
         self.monotonic = monotonic
         self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
         self.reconnect_locks = {}
@@ -2722,7 +2724,7 @@ class Host:
         try:
             self.start_receipt = write_start_receipt(self.root, self.socket_path,
                 operation_id=self.start_operation, start_token=self.start_token, phase=phase,
-                account=(self.start_receipt or {}).get('account'))
+                account=(self.start_receipt or {}).get('account'), source=self.source)
             if phase == 'bound':
                 self.startup['bound_at'] = self.start_receipt['observed_at']
             self.start_receipt_error = None
@@ -5005,7 +5007,7 @@ class Host:
         if method == 'health':
             from .collection import NATIVE_PROOF
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
-                    'state_root': str(self.root), 'socket_path': str(self.socket_path),
+                    'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',

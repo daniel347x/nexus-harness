@@ -66,6 +66,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import history_capture_units
+from published_source import stable_entry
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE.parent / "config" / "backup.json"
@@ -4519,7 +4520,7 @@ def _sudo(*command, input_text=None):
 
 
 def render_units(cfg):
-    launcher = str(HERE / "oc.sh")
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     return {name: (UNIT_SOURCE_DIR / name).read_text(encoding="utf-8")
             .replace("@OC_SH@", launcher).replace("@USER@", cfg["user"]).replace("@HOME@", cfg["home"])
             for name in UNITS}
@@ -4529,7 +4530,7 @@ def render_units(cfg):
 #   id=oc-backup@units,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Shows or installs backup and History-capture system timers. Rendered backup units bind ExecStart to this checkout's absolute oc.sh path; every run starts a fresh interpreter on those files, with no Git synchronization. Installation preserves unchanged units and enables the configured timers.,
+#   comment=Shows or installs backup and History-capture system units bound to the canonical stable_entry oc.sh path so each run dispatches published origin/main; preserves unchanged units and enables configured timers.,
 # ]
 def units(cfg, install):
     """Show backup and History timers; install both sets from the standard backup setup step."""

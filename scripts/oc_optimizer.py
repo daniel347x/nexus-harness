@@ -46,6 +46,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from published_source import stable_entry  # noqa: E402 — after the path line above
+
 STATE = Path(os.environ.get("OC_OPTIMIZER_DIR") or Path.home() / ".local/state/opencode-companion/optimizer")
 LAUNCHER = f"bash {HERE / 'oc.sh'}"
 KEEP_DIGESTS = 6                      # per program; older digest folders are pruned at each build
@@ -1791,12 +1793,15 @@ UNIT_DIR = Path("/etc/systemd/system")
 
 def unit_text(name: str, *, user: str | None = None, home: str | None = None) -> str:
     """One of the optimizer's units as it is installed: the repository's file (scripts/systemd/‹name›) with this user,
-    home and launcher filled in, as oc_engine.unit_text fills the engine's."""
+    home and launcher filled in, as oc_engine.unit_text fills the engine's (the launcher and repository path are the
+    canonical stable entries, never this snapshot's own path)."""
     import pwd
     entry = pwd.getpwuid(os.getuid())
     user, home = user or entry.pw_name, home or entry.pw_dir
-    return ((HERE / "systemd" / name).read_text(encoding="utf-8").replace("@OC_SH@", str(HERE / "oc.sh"))
-            .replace("@USER@", user).replace("@HOME@", home).replace("@REPO@", str(HERE.parent)))
+    return ((HERE / "systemd" / name).read_text(encoding="utf-8")
+            .replace("@OC_SH@", str(stable_entry("scripts/oc.sh", origin=__file__)))
+            .replace("@USER@", user).replace("@HOME@", home)
+            .replace("@REPO@", str(stable_entry("", origin=__file__))))
 
 
 def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:

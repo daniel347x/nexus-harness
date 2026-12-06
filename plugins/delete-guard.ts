@@ -6,8 +6,8 @@ import { spawn } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, posix } from "node:path"
+import { sourceRoot } from "./source-context.ts"
 
-const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const BRIDGE_DEADLINE_MS = 15_000
 /** scripts/claude_headless/delete_guard.py's PREFILTER, character for character (test_delete_guard.mjs checks). */
 export const PREFILTER = /\brm\b|rmdir|-delete|rmtree|rimraf|\bclean\b|worktree\s+remove|--delete|Remove-Item|\brd\s|rmSync|fs\.rm/i
@@ -25,7 +25,7 @@ export function statePath(): string {
 
 /** The live switch (state mode.json), else the repository default (config/delete-guard.json), else off: read on
  * every call that holds a delete token, so a mode change needs no restart. */
-export async function readMode(paths = [join(statePath(), "mode.json"), join(REPOSITORY, "config/delete-guard.json")]): Promise<string> {
+export async function readMode(paths = [join(statePath(), "mode.json"), join(sourceRoot(), "config/delete-guard.json")]): Promise<string> {
   for (const path of paths) {
     try {
       const value = JSON.parse(await readFile(path, "utf8"))
@@ -68,7 +68,7 @@ export function processJSON(command: string, args: string[], input: any, timeout
 }
 
 export async function bridge(request: any): Promise<any> {
-  return processJSON("python3", [join(REPOSITORY, "scripts/oc_delete_guard.py"), "bridge"], request, BRIDGE_DEADLINE_MS)
+  return processJSON("python3", [join(sourceRoot(), "scripts/oc_delete_guard.py"), "bridge"], request, BRIDGE_DEADLINE_MS)
 }
 
 // @beacon[

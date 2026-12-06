@@ -306,6 +306,13 @@ const glimpseView = (() => {
   const imageCount = () => (state.images || []).reduce((n, group) => n + group.images.length, 0);
   // The chip beside the status lines (never folded with the Controls): 🖼️ 145 images · 3 groups; a tap opens the lightbox.
   // Beside it on a wide page, ⧉ Side by side for a document with two groups or more.
+  function nexusAssetPrefix() {
+    const commit = document.querySelector?.('meta[name="opc-nexus-commit"]')?.content?.trim() || '';
+    return /^[0-9a-f]{40}$/.test(commit) ? `/src/nexus/${commit}/` : '/src/nexus/';
+  }
+  function isNexusAssetUrl(url) {
+    return typeof url === 'string' && /^\/src\/nexus\/[0-9a-f]{40}\//.test(url);
+  }
   function showImages() {
     const count = imageCount(), groups = state.images?.length || 0;
     $('images').hidden = !count && !state.imagesUnavailable;
@@ -313,7 +320,7 @@ const glimpseView = (() => {
     $('images-compare').hidden = !compareOffered();
     $('images-text').textContent = count ? fmt(count) + (count === 1 ? ' image' : ' images') + (groups > 1 ? ' · ' + fmt(groups) + ' groups' : '') : '';
     const cut = state.live.map(path => state.listings.get(path)).filter(Boolean), more = cut.some(listing => listing.truncated);
-    $('images-note').textContent = state.imagesUnavailable ? '🖼️ The image lightbox did not load (/nexus-md/glimpse-lightbox.js): the pane server needs its restart once.'
+    $('images-note').textContent = state.imagesUnavailable ? `🖼️ The image lightbox did not load (${nexusAssetPrefix()}glimpse-lightbox.js): the pane server needs its restart once.`
       : more ? ' The folders and globs list ' + fmt(cut.reduce((n, l) => n + (l.total || l.files.length), 0)) + ' images; the first ' + fmt(cut.reduce((n, l) => n + l.files.length, 0)) + ' are shown.' : '';
   }
   // Each local image's existence and size (POST /api/files/meta, one call per document): sizes the lightbox before a
@@ -387,7 +394,7 @@ const glimpseView = (() => {
     // Closing gives /m's screen back; a maximized View takes it again at once.
     state.lightbox = lb.open(groups, {start: index, sizes: image => (image.path ? state.imageMeta.get(image.path) : null),
       onImmersive: on => { immersive?.(on); if (!on && maximizedNow()) whole?.(true); }, onClose: (_last, image) => revealImage(image)});
-    if (!state.lightbox) note('The image lightbox could not open: its library (/nexus-md/photoswipe/photoswipe.umd.min.js) did not load; the pane server needs its restart once.', true);
+    if (!state.lightbox) note(`The image lightbox could not open: its library (${nexusAssetPrefix()}photoswipe/photoswipe.umd.min.js) did not load; the pane server needs its restart once.`, true);
     return !!state.lightbox;
   }
   // Side by side is a wide screen's: offered on the desktop (never on a phone or in /m's frame) for two groups or more.
@@ -1011,14 +1018,15 @@ const glimpseView = (() => {
   // ---- the shared renderer's files: a plain message naming what failed, never a substitute renderer
   function checkAssets() {
     const failed = [...(window.glimpseAssetFailures || [])];
-    if (!globalThis.GlimpseMd && !failed.some(u => u.includes('glimpse-md-render.js'))) failed.push('/nexus-md/glimpse-md-render.js (GlimpseMd missing)');
-    if (!globalThis.marked && !failed.some(u => u.includes('marked.min.js'))) failed.push('/nexus-md/marked.min.js (marked missing)');
+    const prefix = nexusAssetPrefix();
+    if (!globalThis.GlimpseMd && !failed.some(u => u.includes('glimpse-md-render.js'))) failed.push(`${prefix}glimpse-md-render.js (GlimpseMd missing)`);
+    if (!globalThis.marked && !failed.some(u => u.includes('marked.min.js'))) failed.push(`${prefix}marked.min.js (marked missing)`);
     if (!failed.length) return;
     const box = $('assets'); box.hidden = false;
-    box.textContent = 'The shared renderer files did not all load: ' + failed.join(', ') + '.\nThe pane serves them from the NEXUS checkout set as ' +
-      'nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json; fix that, then restart the pane (bash transcription-pane/start.sh restart).';
+    box.textContent = 'The shared renderer files did not all load: ' + failed.join(', ') + '.\nThe pane serves them from published NEXUS origin/main; ' +
+      'restart the pane (bash transcription-pane/start.sh restart) if the asset snapshot is unavailable.';
     for (const url of failed) {
-      if (!url.startsWith('/nexus-md/') || url.includes(' ')) continue;
+      if (!isNexusAssetUrl(url) || url.includes(' ')) continue;
       fetch(url).then(r => (r.ok ? null : r.json())).then(d => { if (d?.error) box.textContent += '\n' + url + ': ' + d.error; }).catch(() => {});
     }
   }

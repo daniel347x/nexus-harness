@@ -23,10 +23,10 @@ import time
 import uuid
 
 import memory_cap_exec as cap
+from published_source import commit_from_cmdline, identity_from_file, stable_entry
 
 
 HERE = Path(__file__).resolve().parent
-LAUNCHER = HERE / "oc.sh"
 UNITS = Path("/etc/systemd/system")
 WATCH = "oc-memory-cap-watch.service"
 DROP_IN = f"{cap.TOOLS}-.slice.d/50-session-memory.conf"
@@ -40,6 +40,11 @@ DELIVERY_TIMEOUT_S = 240  # Same observation budget as the daily archive's Manag
 
 def unit_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+
+
+def launcher() -> Path:
+    """The canonical stable entry every watcher delivery and unit tick re-enters: never this snapshot's own oc.sh."""
+    return stable_entry("scripts/oc.sh", origin=__file__)
 
 
 def sudo(*args: str) -> None:
@@ -60,39 +65,58 @@ def install_file(source: Path, target: Path, mode: str, work: Path) -> bool:
     return True
 
 
+def self_commit(source: dict | None = None) -> str:
+    """The 40-hex commit the shim is installed under: the bound snapshot's own, or an injected test-only `source`; a run
+    outside a published snapshot without one is refused rather than guessing a commit."""
+    source = identity_from_file(__file__) if source is None else source
+    commit = source.get("commit") if isinstance(source, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Install from a published snapshot (no 40-hex source commit): run oc.sh memory_cap --install")
+    return commit
+
+
 # @beacon[
 #   id=oc-memory-cap@install,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Install the shared system slice, automatic session slice defaults, unprivileged shell entry points and journal watcher. Reuses existing passwordless sudo for the systemd migration; it does not restart an engine process.,
+#   comment=Installs the shared system slice, automatic session slice defaults, commit-addressed /usr/local/lib/oc-memory-cap/commits/<commit>/memory_cap_exec.py shim with relative shell alias symlinks, and journal watcher unit bound to canonical stable_entry oc.sh; reuses passwordless sudo without restarting an engine process.,
 # ]
-def install() -> int:
-    """Install as the setup user, using sudo only for owned unit files and the root-installed shim."""
+def install(source: dict | None = None) -> int:
+    """Install as the setup user, using sudo only for owned unit files and the root-installed shim. The shim lives
+    under its own commit (commits/‹commit›/memory_cap_exec.py) and every shell alias is a relative symlink to it, so a
+    later install replaces a link atomically and never rewrites a file a running shell command is executing."""
     if os.geteuid() == 0:
         raise ValueError("Run the installer as the Engine Room user, not as root.")
+    commit = self_commit(source)
     user = pwd.getpwuid(os.getuid())
     config = cap.profile()
     cap.initialize(config)
     unit_names = (f"{cap.TOOLS}.slice", DROP_IN, WATCH)
-    sudo("/usr/bin/install", "-d", "-m", "0755", str(cap.INSTALL_DIR), str((UNITS / DROP_IN).parent))
+    sudo("/usr/bin/install", "-d", "-m", "0755", str(cap.INSTALL_DIR), str(cap.INSTALL_DIR / "commits" / commit),
+         str((UNITS / DROP_IN).parent))
     with tempfile.TemporaryDirectory(prefix="install-", dir=config.state) as folder:
         work = Path(folder)
         shim = HERE / "memory_cap_exec.py"
-        install_file(shim, cap.INSTALL_DIR / shim.name, "0755", work)
-        for name in cap.ALIASES:
+        install_file(shim, cap.INSTALL_DIR / "commits" / commit / shim.name, "0755", work)
+        target = f"commits/{commit}/{shim.name}"
+        for name in (*cap.ALIASES, shim.name):
             link = cap.INSTALL_DIR / name
-            if not link.is_symlink() or os.readlink(link) != shim.name:
-                sudo("/usr/bin/ln", "-sfnT", shim.name, str(link))
+            if link.is_symlink() and os.readlink(link) == target:
+                continue
+            # Stage the link beside its name, then rename it over: atomic, and it replaces any legacy unversioned copy.
+            staging = link.with_name(f".{link.name}.{work.name}")
+            sudo("/usr/bin/ln", "-sfnT", target, str(staging))
+            sudo("/usr/bin/mv", "-T", str(staging), str(link))
         changed = False
         for name in unit_names:
-            source = HERE / "systemd" / name
+            template = HERE / "systemd" / name
             if name == WATCH:
-                text = (source.read_text().replace("@USER@", user.pw_name)
-                        .replace("@OC_SH@", unit_escape(str(LAUNCHER)))
+                text = (template.read_text().replace("@USER@", user.pw_name)
+                        .replace("@OC_SH@", unit_escape(str(launcher())))
                         .replace("@HOME@", unit_escape(user.pw_dir)))
-                source = work / name
-                source.write_text(text)
-            changed |= install_file(source, UNITS / name, "0644", work)
+                template = work / name
+                template.write_text(text)
+            changed |= install_file(template, UNITS / name, "0644", work)
     if changed:
         sudo("/usr/bin/systemctl", "daemon-reload")
     sudo("/usr/bin/systemctl", "enable", "--now", f"{cap.TOOLS}.slice", WATCH)
@@ -304,7 +328,7 @@ def watch_log(text: str) -> None:
 #   id=oc-memory-cap@watch,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs the long-lived OOM journal watcher outside tool scopes with code imported from the checkout at service start. Skips malformed records, retains database failures for retry and drains the durable outbox through a bounded notifier; merging new checkout files does not reload the watcher.,
+#   comment=Runs the long-lived OOM journal watcher outside tool scopes from its startup-bound published snapshot. Skips malformed records, retains database failures for retry and drains the durable outbox through canonical stable_entry oc.sh.,
 # ]
 def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_worker=None) -> int:
     """Keep reading through bad lines and database contention; bound only the notice subprocess."""
@@ -408,10 +432,52 @@ def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_
         reader.wait()
 
 
+def watcher_commit() -> str | None:
+    """The commit the running watcher's own /proc cmdline names (commit_from_cmdline), or None: it is not running, or
+    it was started from a checkout rather than a published snapshot."""
+    try:
+        done = subprocess.run(["/usr/bin/systemctl", "show", WATCH, "--property=MainPID", "--value"],
+                              capture_output=True, text=True, timeout=4)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pid = (done.stdout or "").strip()
+    if not pid.isdigit() or int(pid) <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return commit_from_cmdline([part for part in raw.decode("utf-8", "replace").split("\0") if part])
+
+
+def shim_target(name: str = "bash") -> str | None:
+    """What the installed shell alias points at, read from the link itself (a relative commits/‹commit›/ path), or None
+    when it is missing or still a legacy unversioned memory_cap_exec.py copy."""
+    try:
+        return os.readlink(cap.INSTALL_DIR / name)
+    except OSError:
+        return None
+
+
+def shim_commit() -> str | None:
+    """The commit the installed shell aliases point at, parsed from that same relative target."""
+    target = shim_target()
+    return commit_from_cmdline([str(cap.INSTALL_DIR / target)]) if target else None
+
+
 def status(config: cap.Profile) -> int:
     info = subprocess.run(["/usr/bin/systemctl", "is-active", WATCH], capture_output=True, text=True, timeout=4)
     watcher = info.stdout.strip() or "unknown"
     print(f"Command memory cap watcher: {watcher} ({WATCH}).")
+    running, installed = watcher_commit(), shim_commit()
+    print("Command memory cap source: "
+          + (f"watcher {running[:8]} (its /proc cmdline)" if running
+             else "watcher names no commit (not running, or started from a checkout)")
+          + " · "
+          + (f"shim {installed[:8]} ({shim_target()})" if installed
+             else "shim is no commit-addressed link (a legacy copy, or none)"))
+    if running and installed and running != installed:
+        print("  ⚠️ the running watcher and the installed shim are different commits.")
     try:
         shared = cap.CGROUP / config.parent.lstrip("/")
         values = tuple(int((shared / name).read_text().strip()) for name in cap.MEMORY_FILES)
@@ -520,7 +586,7 @@ def test_notice(scratch: Path) -> int:
             env.pop(cap.CLAUDE_ID, None)
             worker = subprocess.Popen([str(spec.parent / "bash"), "-c", command], env=env)
             try:
-                route = ["/bin/bash", str(LAUNCHER), "memory_cap", "--lab", str(spec), "--deliver"]
+                route = ["/bin/bash", str(launcher()), "memory_cap", "--lab", str(spec), "--deliver"]
                 result = watch(config, route, once=True, test_worker=worker)
                 if result:
                     return result
@@ -551,7 +617,7 @@ def main() -> int:
         if args.test_notice:
             return test_notice(args.test_notice.resolve())
         if args.watch:
-            call = ["/bin/bash", str(LAUNCHER), "memory_cap"]
+            call = ["/bin/bash", str(launcher()), "memory_cap"]
             if args.lab:
                 call += ["--lab", str(args.lab)]
             return watch(config, [*call, "--deliver"])

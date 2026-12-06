@@ -42,6 +42,7 @@ from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
 from usage_db_prices import seed_prices, price_calls
 from usage_db_neon import ingest_neon
 from usage_db_report import make_rates, make_report, make_speed_report, render, render_rates, render_speed
+from published_source import stable_entry
 
 
 def stamp(value, now):
@@ -251,7 +252,7 @@ TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, start timeout
 # ]
 def timers(action):
     import subprocess
-    launcher = Path(__file__).resolve().parent / "oc.sh"
+    launcher = stable_entry("scripts/oc.sh", origin=__file__)
     names = [f"{unit}.timer" for unit in TIMERS]
     run = lambda *cmd: subprocess.run(["systemctl", "--user", *cmd], capture_output=True, text=True, timeout=60)
     if action == "install":

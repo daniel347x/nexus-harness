@@ -6,6 +6,8 @@ import pwd
 import subprocess
 import tempfile
 
+from published_source import stable_entry
+
 HERE = Path(__file__).resolve().parent
 UNIT_DIR = Path('/etc/systemd/system')
 SERVICE = 'oc-history-capture.service'
@@ -23,7 +25,7 @@ def _render_units():
     home = 'HOME=' + account.pw_dir.replace('%', '%%')
     if any(c.isspace() or c in "\"'\\" for c in home):
         home = _quote(home)
-    launcher = _quote(str(HERE / 'oc.sh').replace('%', '%%').replace('$', '$$'))
+    launcher = _quote(str(stable_entry('scripts/oc.sh', origin=__file__)).replace('%', '%%').replace('$', '$$'))
     return {name: (HERE / 'systemd' / name).read_text(encoding='utf-8')
             .replace('Group=@USER@', f'Group={group}').replace('@USER@', account.pw_name)
             .replace('HOME=@HOME@', home).replace('"@OC_SH@"', launcher) for name in UNITS}
@@ -71,7 +73,7 @@ def _sudo(*command):
 #   id=opc-history@install_capture_units,
 #   slice_labels=opc-history,opc-backup,
 #   kind=ast,
-#   comment=The shared History timer installer for oc.sh history install-capture and oc.sh backup units --install: render for the installing user and checkout, compare the exact bytes, and install through sudo -n without writing through symlinks. A dry run just compares files; a healthy repeat does not reload or start anything.,
+#   comment=The shared History timer installer for oc.sh history install-capture and oc.sh backup units --install: render for the installing user and the canonical checkout, compare the exact bytes, and install through sudo -n without writing through symlinks. A dry run just compares files; a healthy repeat does not reload or start anything.,
 # ]
 def install_capture_units(*, dry_run=False):
     """Install the compact capture pair without following unit symlinks, or compare it without running systemctl."""

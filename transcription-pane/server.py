@@ -133,6 +133,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 """
 from __future__ import annotations
 
+import argparse
 import copy
 from contextlib import contextmanager, nullcontext
 import datetime
@@ -168,6 +169,7 @@ STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
+import published_source  # noqa: E402
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
 from claude_live import ClaudeFacade, HistoryRequestGone, host_row_fields, normalize_agy_record  # noqa: E402
@@ -1518,14 +1520,35 @@ def load_remote_policy(path=None):
     return RemoteOriginPolicy(*tailscale, cloudflare)
 
 
-DEFAULT_NEXUS_CHECKOUT = pathlib.Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools")
 NEXUS_MD_FILES = frozenset(("glimpse-md-render.js", "glimpse-md-render.css", "marked.min.js",
                           "marked-katex-init.js", "katex-overrides.css", "katex/katex.min.js", "katex/katex.min.css",
                           # the image lightbox beside the renderer, and its vendored PhotoSwipe 5
                           "glimpse-lightbox.js", "glimpse-lightbox.css", "photoswipe/photoswipe.umd.min.js", "photoswipe/photoswipe.css"))
-GLIMPSE_PAGES = ("glimpse.html", "glimpse.js", "glimpse.css")
-# 📊 Tokens: its page (also /tokens) and assets, behind the same origin policy as the other guarded pages.
-TOKENS_PAGES = ("tokens", "tokens.html", "tokens.js", "tokens-core.js", "tokens.css")
+GLIMPSE_PAGES = ("glimpse.html",)
+# 📊 Tokens: its page (also /tokens), behind the same origin policy as the other guarded pages.
+TOKENS_PAGES = ("tokens", "tokens.html")
+GUARDED_COMPANION_ASSETS = frozenset((
+    "sessions.js", "sessions.css", "glimpse.js", "glimpse.css",
+    "tokens.js", "tokens-core.js", "tokens.css", "tool-preview-core.js",
+))
+HTML_ROUTE_MAP = {
+    "": "index.html",
+    "index.html": "index.html",
+    "m": "m.html",
+    "m/": "m.html",
+    "m.html": "m.html",
+    "m-programs.html": "m-programs.html",
+    "sessions": "sessions.html",
+    "sessions.html": "sessions.html",
+    "tokens": "tokens.html",
+    "tokens.html": "tokens.html",
+    "glimpse.html": "glimpse.html",
+}
+GUARDED_HTML_ROUTES = frozenset((
+    "sessions", "sessions.html", "m", "m/", "m.html", "m-programs.html",
+    "glimpse.html", "tokens", "tokens.html",
+))
+IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 FILE_CHUNK = 256 * 1024          # /files/ streams in chunks, never a whole file in memory
 FILES_META_LIMIT = 4096          # paths per /api/files/meta call (one rendered document's images)
 FILES_META_BODY = 2 * 1024 * 1024
@@ -1704,30 +1727,6 @@ def list_images(path: str):
 NO_GLIMPSE_TAB = ("Open a Workflowy tab with the NEXUS extension on the PC; groups/Docks/symbols need its settings. "
                   "Raw node/subtree works without it.")
 UNKNOWN_GLIMPSE_TARGET = "The requested Workflowy tab target or alias did not match a connected tab."
-
-
-# @beacon[
-#   id=opc-pane@load_glimpse_settings,
-#   slice_labels=opc-pane,opc-runtime-code,
-#   kind=ast,
-#   comment=Selects the NEXUS renderer checkout once at App startup from pane-glimpse.json; absent settings use the primary path. Invalid settings name their file without fallback. This selects disk assets, not the daemon's installed package or a Git revision.,
-# ]
-def load_glimpse_settings(path=None):
-    """Load the one external asset checkout; invalid configuration is not a fallback."""
-    path = pathlib.Path(path) if path is not None else pathlib.Path.home() / ".config/opencode-companion/pane-glimpse.json"
-    try:
-        config = strict_json(path.read_text(encoding="utf-8"))
-        if not isinstance(config, dict) or set(config) != {"nexus_checkout"}:
-            raise ValueError("expected an object containing only nexus_checkout")
-        value = config["nexus_checkout"]
-        if not isinstance(value, str) or not value or not pathlib.Path(value).is_absolute():
-            raise ValueError("nexus_checkout must be an absolute checkout path")
-        return pathlib.Path(value).resolve()
-    except FileNotFoundError:
-        return DEFAULT_NEXUS_CHECKOUT
-    except (OSError, UnicodeError, ValueError):
-        # Do not echo config contents: even a mistakenly pasted credential stays private.
-        raise ValueError(f"{path}: invalid pane glimpse configuration; expected only nexus_checkout with an absolute path") from None
 
 
 def glimpse_options(options):
@@ -2521,7 +2520,8 @@ class Handler(BaseHTTPRequestHandler):
     #   kind=ast,
     #   comment=The one response writer keeps existing gzip negotiation and exact decoded bodies. Only a timed View route adds its generated scalar X-View-Trace header; conversation event pages other types and the oc relay retain their existing response behavior.,
     # ]
-    def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False):
+    def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False,
+              cache_control: str = "no-store"):
         gzipped = self._gzip_accepted(ctype, body)
         if gzipped:
             body = gzip.compress(body, compresslevel=6, mtime=0)
@@ -2530,7 +2530,7 @@ class Handler(BaseHTTPRequestHandler):
         if gzipped:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         if getattr(self, "_view_timing_trace", None):
             self.send_header("X-View-Trace", self._view_timing_trace)
         if cors:
@@ -5052,7 +5052,11 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 raise ToolError(400, "no query")
             if path == "/api/pane-quiet" and self.command == "GET":
-                return self._json(200, _activity.snapshot())
+                return self._json(200, {
+                    **_activity.snapshot(),
+                    "companion_source": getattr(self.server, "companion_source", None),
+                    "nexus_source": getattr(self.server, "nexus_source", None),
+                })
             if path == "/api/pane-activity" and self.command == "POST":
                 # The page's sendBeacon posts text/plain (a simple request); _claude_origin keeps it same-origin.
                 if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() not in ("application/json", "text/plain"):
@@ -5388,42 +5392,88 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"schemaVersion": 1, "status": "size", "error": "glimpse response exceeds 16 MiB wire limit"})
         return self._send(code, raw)
 
+    def _resolve_commit_root(self, repository: str, commit: str, pinned_attr: str) -> pathlib.Path | None:
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            return None
+        pinned = getattr(self.server, pinned_attr, None)
+        if isinstance(pinned, dict) and pinned.get("commit") == commit and pinned.get("root"):
+            candidate = pathlib.Path(pinned["root"]).resolve()
+            return candidate if candidate.is_dir() else None
+        store = getattr(self.server, "source_store", None)
+        if store is None:
+            return None
+        return store.materialized_root(repository, commit)
+
     # @beacon[
     #   id=opc-pane@Handler._nexus_md_file,
     #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Reads exact NEXUS renderer and vendor bytes from the startup-selected checkout on each request, independently of the installed daemon. Retains the origin guard, fixed allowlist and resolved containment; invalid settings fail by file and reason, with no pane-asset fallback.,
+    #   comment=Serves allowlisted NEXUS renderer assets strictly from /src/nexus/<commit>/ backed by the pinned or already-materialized immutable NEXUS snapshot (404 for unknown/unmaterialized commits); retains origin guard and containment without Git I/O.,
     # ]
     def _nexus_md_file(self, path):
         try:
             self._claude_origin()
-            setting_error = getattr(self.server, "nexus_checkout_error", None)
-            if setting_error:
-                return self._glimpse_json(503, {"schemaVersion": 1, "status": "configuration",
-                                               "error": f"{setting_error}; fix it and restart the pane"})
             if self.command != "GET":
                 raise ToolError(405, "NEXUS files are GET only")
-            rel = path.removeprefix("/nexus-md/")
+            rest = path.removeprefix("/src/nexus/")
+            commit, sep, rel = rest.partition("/")
+            if not sep or not re.fullmatch(r"[0-9a-f]{40}", commit) or not rel:
+                raise ToolError(404, "NEXUS commit asset path not found")
             font = re.fullmatch(r"katex/fonts/[^/\\%]+", rel)
             if rel not in NEXUS_MD_FILES and not font:
                 raise ToolError(404, "NEXUS file not allowlisted")
-            checkout = getattr(self.server, "nexus_checkout", DEFAULT_NEXUS_CHECKOUT)
-            root = (checkout / "workflowy-glimpse-cache").resolve()
+            repo_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", commit, "nexus_source")
+            if repo_root is None:
+                raise ToolError(404, f"NEXUS commit {commit} is not materialized")
+            root = (repo_root / "workflowy-glimpse-cache").resolve()
             file = (root / rel).resolve()
             if root not in file.parents:
                 raise ToolError(404, "NEXUS file outside configured renderer root")
             if not file.is_file():
-                raise ToolError(404, f"Missing NEXUS asset {rel} in checkout {checkout}; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane")
+                raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
             ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
             if ctype.startswith("text/") or ctype.endswith("javascript"):
                 ctype += "; charset=utf-8"
-            return self._send(200, file.read_bytes(), ctype)
+            return self._send(200, file.read_bytes(), ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
         except ToolError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
         except OSError:
-            return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset; set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane"})
+            return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset from published snapshot"})
+
+    def _companion_asset_file(self, path):
+        if self.command != "GET":
+            return self._json(405, {"error": "method not allowed"})
+        rest = path.removeprefix("/src/companion/")
+        commit, sep, rel = rest.partition("/")
+        if not sep or not re.fullmatch(r"[0-9a-f]{40}", commit) or not rel:
+            return self._json(404, {"error": "not found"})
+        if rel in GUARDED_COMPANION_ASSETS:
+            try:
+                self._claude_origin()
+            except ReaderError as e:
+                return self._json(e.code, envelope(status=e.status, error=str(e)))
+        repo_root = self._resolve_commit_root("opencode-companion", commit, "companion_source")
+        if repo_root is None:
+            return self._json(404, {"error": f"companion commit {commit} not found"})
+        if rel in ("tool-record-text.js", "tool-preview-core.js"):
+            watcher_root = (repo_root / "chrome-extension" / "codenomad-session-watcher").resolve()
+            shared = (watcher_root / rel).resolve()
+            if watcher_root not in shared.parents or not shared.is_file():
+                return self._json(404, {"error": "not found"})
+            return self._send(200, shared.read_bytes(), "text/javascript; charset=utf-8", cache_control=IMMUTABLE_CACHE_CONTROL)
+        static_root = (repo_root / "transcription-pane" / "static").resolve()
+        f = (static_root / rel).resolve()
+        if static_root not in f.parents or not f.is_file() or f.suffix.lower() == ".html":
+            return self._json(404, {"error": "not found"})
+        ctype = mimetypes.guess_type(f.name)[0]
+        if ctype is None and f.suffix.lower() == ".webmanifest":
+            ctype = "application/manifest+json"
+        ctype = ctype or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith("javascript"):
+            ctype += "; charset=utf-8"
+        return self._send(200, f.read_bytes(), ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
 
     def _not_modified(self, etag, mtime):
         """A conditional GET this file version already answers: If-None-Match first, else If-Modified-Since."""
@@ -5568,14 +5618,16 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._dispatch,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; specialized routes keep their own funnels and the CodeNomad watcher remains local.,
+    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; stamps served HTML with commit-addressed /src/companion/<commit>/ and /src/nexus/<commit>/ asset URLs (serving pinned or already-materialized immutable commits, 404 unknown), exposes source identity on /api/pane-quiet, keeps specialized routes on their own funnels and keeps the CodeNomad watcher local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
         if parsed.path.startswith("/api/glimpse/"):
             return self._glimpse_route(parsed.path, parsed.query)
-        if parsed.path.startswith("/nexus-md/"):
+        if parsed.path.startswith("/src/nexus/"):
             return self._nexus_md_file(parsed.path)
+        if parsed.path.startswith("/src/companion/"):
+            return self._companion_asset_file(parsed.path)
         if parsed.path.startswith("/files/"):
             return self._files_route(parsed.path)
         if parsed.path.startswith("/api/files/"):
@@ -5680,43 +5732,39 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, active_report(), cors=True)
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
-        rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
-        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html", *GLIMPSE_PAGES, *TOKENS_PAGES):
+        rel_raw = self.path.split("?", 1)[0].lstrip("/")
+        if rel_raw not in HTML_ROUTE_MAP:
+            return self._json(404, {"error": "not found"})
+        if rel_raw in GUARDED_HTML_ROUTES:
             try:
-                self._claude_origin(page=rel in NAVIGATION_PAGES)
+                self._claude_origin(page=rel_raw in NAVIGATION_PAGES)
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
-            if rel == "sessions":
-                rel = "sessions.html"  # fixed page, never an outside-static resolver
-            elif rel == "tokens":
-                rel = "tokens.html"  # 📊 Tokens' fixed page
-            elif rel in ("m", "m/"):
-                rel = "m.html"  # fixed phone page through the same Claude origin policy
-        if rel in ("tool-record-text.js", "tool-preview-core.js"):
-            if rel == "tool-preview-core.js":
-                try:
-                    self._claude_origin()  # Same opt-in Serve policy as /m; no cross-origin grant.
-                except ReaderError as e:
-                    return self._json(e.code, envelope(status=e.status, error=str(e)))
-            # One maintained browser snapshot/counting implementation, also packaged
-            # with the extension, plus the one pure preview core. Fixed paths only;
-            # no general outside-static access.
-            shared = STATIC.parent.parent / "chrome-extension" / "codenomad-session-watcher" / rel
-            return self._send(200, shared.read_bytes(), "text/javascript; charset=utf-8")
-        f = (STATIC / rel).resolve()
-        if STATIC not in f.parents or not f.is_file():
+        html_name = HTML_ROUTE_MAP[rel_raw]
+        companion_source = getattr(self.server, "companion_source", None)
+        nexus_source = getattr(self.server, "nexus_source", None)
+        static_base = STATIC
+        if isinstance(companion_source, dict) and companion_source.get("root"):
+            candidate_static = (pathlib.Path(companion_source["root"]) / "transcription-pane" / "static").resolve()
+            if (candidate_static / html_name).is_file():
+                static_base = candidate_static
+        f = (static_base / html_name).resolve()
+        if static_base not in f.parents or not f.is_file():
             return self._json(404, {"error": "not found"})
-        ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype.endswith("javascript"):
-            ctype += "; charset=utf-8"
-        self._send(200, f.read_bytes(), ctype)
+        try:
+            stamped = published_source.asset_document(f.read_bytes(), companion_source, nexus_source)
+        except ValueError as error:
+            return self._json(503, {"error": str(error)})
+        self._send(200, stamped, "text/html; charset=utf-8")
 
     def do_OPTIONS(self):
         path = urlsplit(self.path).path
         if self._cloudflare_bound():
             return self._json(403, envelope(status="origin", error="the Cloudflare door grants no cross-origin preflight"))
-        if path.startswith(("/api/glimpse/", "/nexus-md/")) or path.lstrip("/") in GLIMPSE_PAGES:
+        if path.startswith(("/api/glimpse/", "/src/nexus/")) or path.lstrip("/") in GLIMPSE_PAGES:
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "glimpse grants no cross-origin preflight"})
+        if path.startswith("/src/companion/"):
+            return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "companion assets grant no cross-origin preflight"})
         if path.startswith(("/files/", "/api/files/")):
             return self._json(403, {"schemaVersion": 1, "status": "origin", "error": "files grant no cross-origin preflight"})
         if path.startswith("/api/read-aloud/"):
@@ -5816,23 +5864,44 @@ class Handler(BaseHTTPRequestHandler):
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Starts the App HTTP server and its resident Python readers and workers from this checkout. Selects external renderer assets once; the server serves disk assets separately from imported code. A checkout merge does not reload this process; start.sh restart replaces it after the existing quiet check.,
+#   comment=Starts the App HTTP server from the bound companion snapshot and pins the published NEXUS renderer commit once at startup (honoring --nexus-commit from restart); exposes both commits on /api/pane-quiet with zero checkout fallback.,
 # ]
-def main() -> int:
-    nexus_checkout = None
-    nexus_checkout_error = None
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
+    parser.add_argument("--nexus-commit", default=None, help="Pinned 40-hex NEXUS commit materialized before restart")
+    args = parser.parse_args(argv)
+
+    store = published_source.SourceStore()
+    companion_source = published_source.identity_from_file(__file__)
+    if companion_source is None:
+        print(
+            "transcription-pane: refusing unbound startup outside a published companion snapshot; "
+            "launch via transcription-pane/start.sh",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     try:
-        nexus_checkout = load_glimpse_settings()
-    except ValueError as error:
-        print(error, file=sys.stderr, flush=True)
-        nexus_checkout_error = str(error)
+        if args.nexus_commit:
+            nexus_source = store.materialize("workflowy-nexus-mcp-tools", args.nexus_commit).to_dict()
+        else:
+            nexus_source = store.select_published("workflowy-nexus-mcp-tools", refresh=False).to_dict()
+    except published_source.SourceError as error:
+        print(
+            f"transcription-pane: published NEXUS renderer selection failed ({error.code}): {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     httpd.remote_origin_policy = load_remote_policy()
     door = getattr(httpd.remote_origin_policy, "cloudflare", None)
     if door is not None:  # fetch the Access keys now, off the request path; a failure prints one line
         threading.Thread(target=door.verifier.warm, name="cloudflare-access-keys", daemon=True).start()
-    httpd.nexus_checkout = nexus_checkout
-    httpd.nexus_checkout_error = nexus_checkout_error
+    httpd.source_store = store
+    httpd.companion_source = companion_source
+    httpd.nexus_source = nexus_source
     HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes
     # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
     # that imports this module never opens the live store.

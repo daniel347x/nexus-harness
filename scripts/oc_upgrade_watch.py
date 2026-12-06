@@ -31,6 +31,8 @@ import re
 import subprocess
 import sys
 
+from published_source import stable_entry
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 STATE = Path.home() / ".local/state/opencode-companion/upgrade-watch"
@@ -207,7 +209,7 @@ def install() -> int:
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     (UNIT_DIR / f"{UNIT}.service").write_text(
         "[Unit]\nDescription=Weekly OpenCode and Claude Code upgrade watch (opencode-companion)\n\n"
-        f"[Service]\nType=oneshot\nExecStart=/bin/bash {REPO / 'scripts/oc.sh'} upgrade_watch\n"
+        f"[Service]\nType=oneshot\nExecStart=/bin/bash {stable_entry('scripts/oc.sh', origin=__file__)} upgrade_watch\n"
         f"TimeoutStartSec={CHECK_TIMEOUT + 600}\n", encoding="utf-8")
     (UNIT_DIR / f"{UNIT}.timer").write_text(
         "[Unit]\nDescription=Weekly OpenCode and Claude Code upgrade watch\n\n"

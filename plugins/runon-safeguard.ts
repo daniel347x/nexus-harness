@@ -3,12 +3,12 @@ import { spawn } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, join, parse } from "node:path"
+import { sourceRoot, stableEntry } from "./source-context.ts"
 
 // The only two switches. Omit this file from a release to omit the entire feature.
 export const TAP_ENABLED = true       // Permanent watch: detect and notify, never rewrite or refuse.
 export const CLEANUP_ENABLED = true   // Ordinary Sol whole-field repair of a detected field, space-gated. Toggle false to disable; commit/push, then --activate.
 
-const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const VOCABULARY = join(homedir(), ".local/share/opencode-companion/runon-vocabulary.json")
 const ALERT_PARENT = "[ap:ELHX6D]"
 export const CLEANUP_MODEL = { providerID: "openai", id: "gpt-6.1-sol", effort: "xhigh" }
@@ -260,11 +260,11 @@ async function deadline<T>(work: () => Promise<T>, milliseconds: number): Promis
 }
 
 async function bridge(request: any): Promise<any> {
-  return processJSON("python3", [join(REPOSITORY, "scripts/runon_detector.py"), "--bridge", "--vocabulary", VOCABULARY], request, 5_000)
+  return processJSON("python3", [join(sourceRoot(), "scripts/runon_detector.py"), "--bridge", "--vocabulary", VOCABULARY], request, 5_000)
 }
 
 async function alert(payload: any): Promise<any> {
-  return processJSON("bash", [join(REPOSITORY, "scripts/oc.sh"), "runon_alert", "--parent", ALERT_PARENT], payload, 60_000)
+  return processJSON("bash", [stableEntry("scripts/oc.sh"), "runon_alert", "--parent", ALERT_PARENT], payload, 60_000)
 }
 
 // @beacon[

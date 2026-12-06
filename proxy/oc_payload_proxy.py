@@ -398,6 +398,7 @@ class _Prefixed:
 
 OBSERVATION: ObservationStore | None = None   # main owns startup; imports never start a worker or touch state files
 LISTENER_INODE = None
+SOURCE = None          # captured once in main(): this process's immutable published identity, or None outside a snapshot
 
 
 def set_state(witness, **fields) -> None:
@@ -410,7 +411,8 @@ def status_payload(session: str | None, store=None) -> dict:
     store = store or OBSERVATION
     state = store.snapshot(session) if store else {"schema": 2, "streams": [], "sessions": {},
                                                   "observation": {"worker_state": "unavailable", "coverage": ["observation_unavailable"]}}
-    return {"now": time.time(), "pid": os.getpid(), "listener_inode": LISTENER_INODE, "retry": FEATURES["retry"], **state}
+    return {"now": time.time(), "pid": os.getpid(), "listener_inode": LISTENER_INODE, "retry": FEATURES["retry"],
+            **state, "source": SOURCE}
 
 # ------------------------------------------------------------------------------------ transforms
 
@@ -976,7 +978,7 @@ def receive_listener(pid, bind, port):
 #   role=main,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Starts the proxy from this checkout, takes the cold or shared listener before its observer and publishes a startup source hash. Restart gives new calls to the successor while the old implementation drains admitted calls and backoffs, freezes foreign obligations and finishes its finite observer FIFO before exit.,
+#   comment=Starts the proxy from the bound published snapshot, records immutable startup source alongside its three-file hash in GET /_proxy/status, takes cold or shared SO_REUSEPORT listener and drains retired predecessors on their original code.,
 # ]
 def main() -> int:
     """Bind first; freeze foreign obligations on retirement, drain admitted work and finish its FIFO."""
@@ -986,7 +988,12 @@ def main() -> int:
     ap.add_argument("--upstream", default=os.environ.get("OC_PROXY_UPSTREAM", "https://api.anthropic.com"))
     ap.add_argument("--handoff-pid", type=int)
     a = ap.parse_args()
-    global DEFAULT_UPSTREAM, OBSERVATION, LISTENER_INODE
+    global DEFAULT_UPSTREAM, OBSERVATION, LISTENER_INODE, SOURCE
+    try:
+        from published_source import identity_from_file   # lazy: an isolated copy (a test) carries no snapshot helper
+    except ImportError:
+        identity_from_file = None
+    SOURCE = identity_from_file(__file__) if identity_from_file is not None else None
     DEFAULT_UPSTREAM = a.upstream.rstrip("/")
     listener = None
     if a.handoff_pid is not None:

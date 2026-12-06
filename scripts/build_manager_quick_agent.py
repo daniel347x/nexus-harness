@@ -42,11 +42,16 @@ You are a **QUICK WORKER** started directly by Dan's Manager with the `subagent`
 """
 
 
+def render(source: Path = SOURCE) -> str:
+    """Pure in-memory rendering of manager-quick.md from the quick-worker doctrine."""
+    source_path = SOURCE if source is None else Path(source)
+    body = source_path.read_text(encoding="utf-8")
+    return HEADER + PREAMBLE + body
+
+
 def build(source: Path | None = None) -> bool:
     """Write the agent file; True when it changed."""
-    source_path = SOURCE if source is None else source
-    body = source_path.read_text(encoding="utf-8")
-    text = HEADER + PREAMBLE + body
+    text = render(SOURCE if source is None else source)
     if TARGET.exists() and TARGET.read_text(encoding="utf-8") == text:
         return False
     TARGET.write_text(text, encoding="utf-8", newline="\n")

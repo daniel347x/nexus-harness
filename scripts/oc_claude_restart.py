@@ -155,7 +155,7 @@ def outcome_text(envelope, operation_id):
 #   id=opc@queued_claude_restart_worker,
 #   slice_labels=opc-basic,opc-pane,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs the selected checkout's restart shell script under one retained operation ID, without fetching Git. Warm skips the guarded end-turn delay; guarded retries only typed pre-stop transients, and viable startup has no queue deadline.,
+#   comment=Runs the bound snapshot's claude_restart.sh under one retained operation ID without re-selecting newer origin/main on retries. Warm skips the guarded end-turn delay; guarded retries only typed pre-stop transients.,
 # ]
 def worker(script: str, args: list[str], timeout: int, interval: int, control=None) -> int:
     """Queue the one engine; typed pre-stop retry only, never another post-stop transition."""
@@ -218,7 +218,7 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
 #   id=opc@queued_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=Selects claude_restart.sh beside this command, validates warm grammar, allocates the operation ID and detaches the queue worker. Status and operations stay foreground reads; warm needs no Manager end-turn wait, and recover retains the stored mode and journal.,
+#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

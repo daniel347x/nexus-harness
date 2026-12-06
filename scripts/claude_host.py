@@ -32,7 +32,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=Starts or serves this checkout's host file, carrying host.lock through the detached spawn and exec outside the tools slice. Serve forks the Reader parent before Host so its children retain this start's imported code; a failed fork is reported without preventing the host. Start reports requested, not ready; operation identity and exact client admission are retained.,
+#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;

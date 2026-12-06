@@ -44,7 +44,7 @@ def popup(title: str, text: str) -> None:
 #   id=oc-restart@worker,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Detached OpenCode restart caller selects restart_oc_server.sh beside itself, without a Git update. Default waits for fleet idle; warm waits only for OpenCode Manager turns, within the queue timeout. Runs the selected restart once and projects typed clean, degraded, lock-held or failed receipts while preserving the handoff path line.,
+#   comment=Detached OpenCode restart caller runs the bound snapshot's restart_oc_server.sh once after waiting for fleet idle (or OpenCode Manager turns on warm) and projects typed receipts including verified active plugin commit.,
 # ]
 def worker(timeout: int, warm: bool = False) -> None:
     from oc_receipt import split_receipt

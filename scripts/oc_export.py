@@ -41,6 +41,7 @@ import time
 
 import oc_export_layout as L
 from oc_export_git import Busy, GitError, Repo
+from published_source import stable_entry
 from workflowy_invocation import tool_error, tool_error_code
 
 HERE = Path(__file__).resolve().parent
@@ -1075,7 +1076,8 @@ def parse_time(text) -> float | None:
 # ============================================================================= the timer
 
 def render_units(user: str, home: str) -> dict[str, str]:
-    launcher = str(HERE / "oc.sh").replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__)).replace("\\", "\\\\").replace('"', '\\"') \
+        .replace("%", "%%").replace("$", "$$")
     return {name: (HERE / "systemd" / name).read_text(encoding="utf-8")
             .replace("@OC_SH@", launcher).replace("@USER@", user).replace("@HOME@", home)
             for name in (f"{UNIT}.service", f"{UNIT}.timer")}
@@ -1101,7 +1103,7 @@ def timer_state() -> dict:
 #   id=oc-export@timer,
 #   slice_labels=opc-export,opc-runtime-code,
 #   kind=ast,
-#   comment=Installs export system units whose absolute oc.sh path comes from this checkout, so each timer invocation reads its current scripts without fetching Git. Installation reloads systemd but leaves the timer off; on and off retain Dan's enable/disable choice, and status reports the installed state.,
+#   comment=Installs export system units bound to the canonical stable_entry oc.sh path so each timer tick dispatches published origin/main; preserves reload, off-by-default install and on/off/status behavior.,
 # ]
 def timer(action: str) -> int:
     import pwd

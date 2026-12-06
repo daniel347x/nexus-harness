@@ -11,8 +11,20 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import sys
 import time
 import uuid
+
+
+def _stable_entry(relative_path: str, *, origin):
+    try:
+        import published_source
+    except ModuleNotFoundError:
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import published_source
+    return published_source.stable_entry(relative_path, origin=origin)
 
 
 def public_value(value):
@@ -162,8 +174,10 @@ def journal(root):
 
 
 def commands(operation_id, request, *, public=False):
-    prefix = 'bash scripts/claude_restart.sh'
-    if not public:
+    if public:
+        prefix = 'bash scripts/claude_restart.sh'
+    else:
+        prefix = 'bash ' + shlex.quote(str(_stable_entry('scripts/claude_restart.sh', origin=__file__)))
         namespace = request.get('namespace') or {}
         for key in ('socket_path', 'state_root'):
             if namespace.get(key):
@@ -200,6 +214,9 @@ def envelope(record, *, admitted=True, episode=None, public=False):
         result.update(mode='warm', warm=deepcopy((transition.get('service') or {}).get('warm')))
         if result['warm'] is not None:
             result['warm_counts'] = {key: len(ids) for key, ids in result['warm'].items()}
+    target_source = (transition.get('recipe') or {}).get('target_source')
+    if target_source is not None:
+        result['target_source'] = deepcopy(target_source)
     if not (transition.get('notice_authorized') or record['observations'] or request.get('notify')):
         result['notice']['status'] = 'not_requested'
     return public_value(result) if public else result
@@ -242,7 +259,9 @@ def warm_outcome_text(result):
                   'Service log: ' + log, 'Fix startup or restore a host with the channel reader, then:',
                   str(commands_.get('recover') or f'bash scripts/claude_restart.sh --recover {operation_id}')]
     else:
-        lines.append('Warm restart: host ready (not a claim that tasks finished).')
+        src_commit = (service.get('source') or {}).get('commit') if isinstance(service.get('source'), dict) else None
+        src_note = f' · source {src_commit[:8]}' if isinstance(src_commit, str) and src_commit else ''
+        lines.append(f'Warm restart: host ready{src_note} (not a claim that tasks finished).')
     if warm is None:
         lines.append('WARNING: session continuity not reported; inspect host health/state.')
     else:
@@ -325,12 +344,18 @@ def service_evidence(transition, health, selector, witness_fn, *, source):
         return None
     if health.get('required_service_error'):
         return None
+    target_source = (transition.get('recipe') or {}).get('target_source')
+    health_source = health.get('source')
+    if isinstance(target_source, dict) and target_source.get('commit'):
+        if not isinstance(health_source, dict) or health_source.get('commit') != target_source['commit']:
+            return None
     token = bound.get('start_token')
     recorded_attempt = bool(token and (token == transition.get('start_token') or (
         bound.get('operation_id') == transition['operation_id'] and
         token in (transition['recipe'].get('start_tokens') or {}).values())))
     result = {'state': 'ready', 'account': selector['account'], 'host_pid': health['host_pid'], 'error': None, 'reason': None,
-            'process_witness': witness, 'evidence': {'source': source, 'health_confirmed': True,
+            'process_witness': witness, 'source': deepcopy(health_source) if isinstance(health_source, dict) else health_source,
+            'evidence': {'source': source, 'health_confirmed': True,
                 'selector_verified': True, 'namespace_verified': True,
                 'start_binding': 'recorded_attempt' if recorded_attempt else 'externally_restored_service',
                 'start_token': bound.get('start_token'), 'operation_id': bound.get('operation_id'),

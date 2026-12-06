@@ -17,6 +17,21 @@ for arg in "$@"; do
   esac
 done
 HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ ! -f "$HERE/../.published-source.json" ]; then
+  if [ "${1:-start}" = "restart" ]; then
+    exec /bin/bash "$HERE/../scripts/source_entry.sh" --refresh --refresh-repo workflowy-nexus-mcp-tools transcription-pane/start.sh -- "$@"
+  fi
+  exec /bin/bash "$HERE/../scripts/source_entry.sh" transcription-pane/start.sh -- "$@"
+fi
+COMPANION_COMMIT="$(python3 - "$HERE/../.published-source.json" <<'EOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("commit", ""))
+except Exception:
+    print("")
+EOF
+)"
+NEXUS_COMMIT="${OPC_TARGET_NEXUS_COMMIT:-}"
 STATE="$HOME/.local/state/opencode-companion"
 PID="$STATE/transcription-pane.pid"
 LOG="$STATE/transcription-pane.log"
@@ -27,7 +42,11 @@ start_server() {
   python3 "$HERE/../scripts/diagnostic_log.py" --trim "$LOG" || return $?
   # Keep $! as the server PID: the EOF-owned pipe readers format and bound its diagnostics.
   local host_launch="$HERE/../scripts/memory_cap_host.py"
-  setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" python3 "$HERE/server.py" \
+  local -a server_cmd=(python3 "$HERE/server.py")
+  if [ -n "$NEXUS_COMMIT" ]; then
+    server_cmd+=(--nexus-commit "$NEXUS_COMMIT")
+  fi
+  setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" "${server_cmd[@]}" \
     3> >(exec setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
     > >(exec setsid nohup python3 "$host_launch" awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' >&3 3>&- 2>/dev/null) \
     3>&- 2>&1 < /dev/null &
@@ -54,10 +73,13 @@ case "${1:-start}" in
       rm -f "$PID"; echo "stopped (pid $old)"
     fi
     start_server
-    if python3 "$HERE/tools/pane_quiet.py" --ready; then
-      echo "restarted at $(date '+%H:%M:%S'): open pane tabs resync by themselves; reload the page only for browser-side changes"
+    ready_args=(--ready)
+    [ -n "$COMPANION_COMMIT" ] && ready_args+=(--expect-companion "$COMPANION_COMMIT")
+    [ -n "$NEXUS_COMMIT" ] && ready_args+=(--expect-nexus "$NEXUS_COMMIT")
+    if python3 "$HERE/tools/pane_quiet.py" "${ready_args[@]}"; then
+      echo "restarted at $(date '+%H:%M:%S') (companion ${COMPANION_COMMIT:0:8}, nexus ${NEXUS_COMMIT:0:8}): open pane tabs resync by themselves; reload the page only for browser-side changes"
     else
-      echo "started, but http://127.0.0.1:9911 does not answer; see $LOG"; exit 1
+      echo "started, but http://127.0.0.1:9911 did not confirm expected source; see $LOG"; exit 1
     fi ;;
   *)
     echo "usage: $0 [start|stop|status|restart [--max SECONDS]]"; exit 2 ;;

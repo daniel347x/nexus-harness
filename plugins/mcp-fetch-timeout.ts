@@ -27,6 +27,9 @@
  * instead: a tools.transform wraps every workflowy_* tool's execute (retryNotSent).
  */
 
+import { sourceIdentity } from "./source-context.ts"
+import type { SourceIdentity } from "./source-context.ts"
+
 const STATE_KEY = Symbol.for("opencode-companion.mcp-fetch-timeout")
 
 interface WrapperState {
@@ -37,6 +40,7 @@ interface WrapperState {
   capabilities: Map<string, boolean>
   invocations: Map<string, Invocation>
   invocationTransport: boolean // the installed/captured wrapper implements Workflowy recovery
+  capturedSource?: SourceIdentity | null
 }
 
 interface Invocation {
@@ -320,7 +324,8 @@ function install(): WrapperState {
   }
   const original: typeof fetch = g.fetch
   const state: WrapperState = {
-    urls: new Set(), original, hits: 0, workflowy: new Set(), capabilities: new Map(), invocations: new Map(), invocationTransport: true,
+    urls: new Set(), original, hits: 0, workflowy: new Set(), capabilities: new Map(), invocations: new Map(),
+    invocationTransport: true, capturedSource: sourceIdentity(),
   }
 
   const wrapped = function (input: any, init?: any) {
@@ -347,9 +352,9 @@ function install(): WrapperState {
 // @beacon[
 //   id=auto-beacon@McpFetchTimeoutPlugin-m5f0,
 //   role=McpFetchTimeoutPlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-runtime-code,
 //   kind=ast,
-//   comment=Preserves legacy fetch timeout:false and unresolved-key adoption across overlapping hook bindings; on OpenCode 2.2, execute.before still keys calls and the tool transform installs retryNotSent while fetch recovery and adoption are inactive. Captured legacy wrappers require process replacement.,
+//   comment=Installs process-wide fetch timeout:false and Workflowy invocation recovery once on globalThis, recording the original capturedSource without overwriting it across hot-reloads so opencode-companion.source/status exposes fetch-wrapper lag honestly; captured legacy wrappers require process replacement.,
 // ]
 const McpFetchTimeoutPlugin = {
   id: "opencode-companion.mcp-fetch-timeout",
@@ -429,6 +434,14 @@ const McpFetchTimeoutPlugin = {
       }
     })
   },
+}
+
+export function getCapturedFetchSource(): SourceIdentity | null | "legacy_untracked" {
+  const g = globalThis as any
+  const state = g[STATE_KEY]
+  if (!state || typeof state !== "object") return null
+  if (!("capturedSource" in state)) return "legacy_untracked"
+  return state.capturedSource ? { ...state.capturedSource } : null
 }
 
 export default McpFetchTimeoutPlugin

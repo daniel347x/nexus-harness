@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """oc.sh engine: the Engine Room's engine (spec [ap:D0GOY0] §5), its one loop, the keeper, and the check outside it.
 
-    oc.sh engine status [--json]     the keeper's last pass (when, its steps, its errors), its system unit's state, and
+    oc.sh engine status [--json]     the keeper's last pass (when, its steps, its errors) and the source it says it
+                                     runs (cross-checked against its /proc cmdline), its system unit's state, and
                                      the engine check's: its timer, its last look, its last alarm and recovery, and the
                                      background jobs it watches
     oc.sh engine pass                one pass by hand (what the service runs every five seconds)
@@ -12,7 +13,9 @@
                                      folder, and say where, or precisely why it could not; it restarts nothing
     oc.sh engine restart [--json]    the hung keeper's one remedy (Dan, [ap:16HJLP]): the capture first, then sudo -n
                                      systemctl restart oc-engine. A capture that fails is said first and never holds the
-                                     restart. Exit 0 captured and restarted · 3 restarted, the capture failed · 2 not
+                                     restart. From a published snapshot it then waits briefly for the new MainPID's
+                                     /proc cmdline (or refreshed heartbeat) to name the bound commit and says what it
+                                     observed. Exit 0 captured and restarted · 3 restarted, the capture failed · 2 not
                                      restarted
     oc.sh engine check [--dry-run | --drill KIND] [--json]
                                      one look from outside the keeper (oc-engine-check.timer runs it every minute): when
@@ -72,6 +75,8 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from published_source import commit_from_cmdline, identity_from_file, stable_entry
+
 HERE = Path(__file__).resolve().parent
 UNIT = "oc-engine"
 CHECK = "oc-engine-check"
@@ -96,7 +101,7 @@ WORKFLOWY_AFTER = 15 * 60.0
 STEP = "step"
 STEP_SAID = 600   # characters of the failing steps' errors an alarm quotes: the whole alarm stays under the send's cap
 DRILLS = ("hung", "stopped", "restarting", "frozen", "unreadable", TABLE, WORKFLOWY, STEP, "recovered")
-LAUNCHER = f"bash {HERE / 'oc.sh'}"
+LAUNCHER = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
 MEANS = ("Until it passes again nothing wakes the standing roles: no inbox batches, no program rings, no check-in or "
          "allocator wakes, no recovery of a dead standing seat. What scripts send straight to you (this, the "
          "tripwire, money warnings) still arrives.")
@@ -130,11 +135,14 @@ def _minutes(seconds: float) -> str:
 
 def unit_text(name: str = f"{UNIT}.service", *, user: str | None = None, home: str | None = None) -> str:
     """One of the engine's units as it is installed: the repository's file (scripts/systemd/‹name›) with this user,
-    home and launcher filled in."""
+    home and launcher filled in. The launcher and the repository path are the canonical stable entries, never this
+    snapshot's own path: a unit installed from a published snapshot still names the checkout every tick re-enters."""
     entry = pwd.getpwuid(os.getuid())
     user, home = user or entry.pw_name, home or entry.pw_dir
-    return ((HERE / "systemd" / name).read_text(encoding="utf-8").replace("@OC_SH@", str(HERE / "oc.sh"))
-            .replace("@USER@", user).replace("@HOME@", home).replace("@REPO@", str(HERE.parent)))
+    return ((HERE / "systemd" / name).read_text(encoding="utf-8")
+            .replace("@OC_SH@", str(stable_entry("scripts/oc.sh", origin=__file__)))
+            .replace("@USER@", user).replace("@HOME@", home)
+            .replace("@REPO@", str(stable_entry("", origin=__file__))))
 
 
 # @beacon[
@@ -194,6 +202,75 @@ def _user_env() -> dict:
     """The environment a user unit's reading needs: systemctl --user finds the user's manager at XDG_RUNTIME_DIR, which
     a system unit's process (the check runs as one) does not have."""
     return {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"}
+
+
+# ---------------------------------------------------------------------------------------------- the keeper's source
+
+def _cmdline(pid: int | None) -> list[str]:
+    """A live process's argv from /proc ([] when it cannot be read: gone, or not ours)."""
+    if not pid:
+        return []
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return []
+    return [part for part in raw.decode("utf-8", "replace").split("\0") if part]
+
+
+def short(commit: str | None) -> str:
+    """A commit as operator text: its first eight hex digits, or 'unknown'."""
+    return (commit or "")[:8] or "unknown"
+
+
+def beat_source(beat: dict | None) -> dict | None:
+    """The identity a heartbeat carries: its own `source` key (status moves the steps entry there) or the steps JSON's,
+    when one is an identity dict; None for an older keeper or one started outside a published snapshot."""
+    found = (beat or {}).get("source")
+    steps = (beat or {}).get("steps")
+    if found is None and isinstance(steps, dict):
+        found = steps.get("source")
+    return found if isinstance(found, dict) else None
+
+
+def heartbeat_source(*, patience: float = PATIENCE) -> dict | None:
+    """The identity the running keeper wrote into its heartbeat JSON when it started, or None: an older keeper, one
+    started outside a published snapshot, or a store that cannot be read now."""
+    from engine.keeper import Keeper
+    from engine.store import Store, patience as wait
+    try:
+        with wait(patience), Store.open() as store:
+            beat = Keeper(store, boot_at=None).heartbeat()
+    except Exception:  # noqa: BLE001 — an unreadable store is the caller's own status line, never this read's
+        return None
+    return beat_source(beat)
+
+
+def _evidence(own: dict | None, live: str | None) -> dict:
+    """One source record: the heartbeat's identity dict, its commit, the live process's commit, and whether they agree
+    (None when either side is unknown: a disagreement is never inferred from a guess)."""
+    commit = (own or {}).get("commit")
+    return {"heartbeat": own, "commit": commit, "live": live,
+            "agree": None if not commit or not live else commit == live}
+
+
+def keeper_source(beat: dict | None, unit: dict | None) -> dict:
+    """The keeper's source as `engine status` reports it: the commit its heartbeat says it started from, cross-checked
+    against /proc/‹MainPID›/cmdline through commit_from_cmdline (the runtime-store or root-install path the live process
+    names)."""
+    return _evidence(beat_source(beat), commit_from_cmdline(_cmdline((unit or {}).get("main_pid"))))
+
+
+def source_text(source: dict) -> str:
+    """`engine status`'s and `engine restart`'s one source line: the heartbeat's commit and the live MainPID's own."""
+    said = (f"heartbeat {short(source.get('commit'))}" if source.get("commit")
+            else "heartbeat says no source (an older keeper)")
+    live = (f"the MainPID's cmdline {short(source.get('live'))}" if source.get("live")
+            else "no live MainPID names one")
+    if source.get("agree") is True:
+        return f"Source: {said} · {live}"
+    if source.get("agree") is False:
+        return f"Source: ⚠️ {said} · {live}: the live keeper does not run the heartbeat's commit"
+    return f"Source: {said} · {live}"
 
 
 # ---------------------------------------------------------------------------------------------- the check
@@ -1455,19 +1532,51 @@ def capture_keeper(why: str, *, patience: float = PATIENCE) -> dict:
     return capture.take([("heartbeat", reading.get("pid")), ("unit", unit.get("main_pid"))], why=why, facts=facts)
 
 
+CONFIRM_SOURCE_S = 15.0   # seconds `engine restart` waits for the new keeper's own evidence of its source
+
+
+def _restarted_source(before_pid: int | None, target: str | None, *, confirm: float = CONFIRM_SOURCE_S,
+                      sleep=time.sleep) -> dict:
+    """The source the restarted keeper names, observed briefly and honestly: the new MainPID's /proc cmdline (through
+    commit_from_cmdline) and the heartbeat a fresh keeper writes. With no published target there is nothing to confirm:
+    one look, no waiting. → the shared source record plus {target, main_pid, confirmed, replaced, waited_s}."""
+    began = time.monotonic()
+    seen: dict = {**_evidence(None, None), "target": target, "main_pid": None, "confirmed": None,
+                  "replaced": False, "waited_s": 0.0}
+
+    def found() -> bool:
+        return bool(target) and (seen["live"] == target or (seen["heartbeat"] or {}).get("commit") == target)
+
+    while True:
+        unit = unit_state()
+        seen.update(_evidence(heartbeat_source() if target is not None else None,
+                              commit_from_cmdline(_cmdline(unit.get("main_pid")))))
+        seen["main_pid"] = unit.get("main_pid")
+        if found() or target is None or time.monotonic() - began >= confirm:
+            break
+        sleep(min(1.0, max(0.0, confirm - (time.monotonic() - began))))
+    if target is not None:
+        seen["confirmed"] = found()
+    seen["replaced"] = before_pid is not None and seen["main_pid"] != before_pid
+    seen["waited_s"] = round(time.monotonic() - began, 1)
+    return seen
+
+
 # @beacon[
 #   id=oc-engine@restart,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine restart, the hung keeper's one remedy (Dan, [ap:16HJLP]; the hung and unreadable alarms name it): capture_keeper first (engine.capture.take: stacks and pending asyncio tasks saved under captures/), then sudo -n systemctl restart oc-engine; the restart's outcome is added to the capture's capture.json. A failed capture is said first and never holds the restart (a hung keeper serves no standing role while it waits); run= is the restart's runner, faked in tests.,
+#   comment=oc.sh engine restart, the hung keeper's one remedy (Dan, [ap:16HJLP]; the hung and unreadable alarms name it): capture_keeper first (engine.capture.take: stacks and pending asyncio tasks saved under captures/), then sudo -n systemctl restart oc-engine; the restart's outcome is added to the capture's capture.json, and, from a published snapshot, the new MainPID's /proc cmdline or refreshed heartbeat must name the bound commit, reported as observed evidence. A failed capture is said first and never holds the restart (a hung keeper serves no standing role while it waits); run= is the restart's runner, faked in tests.,
 # ]
-def restart(*, run=None, patience: float = PATIENCE) -> dict:
-    """`engine restart` → {capture: its receipt, restart: {ok, command, detail}}. The capture always comes first and
-    is always attempted. A capture that fails (no live keeper, one that never armed, no dump) is said and recorded, and
-    the restart still runs: a hung keeper wakes no standing role while it waits, and a second try would find the same
-    process in the same state. ``run`` is subprocess.run's stand-in (tests: nothing reaches systemd)."""
+def restart(*, run=None, patience: float = PATIENCE, confirm: float = CONFIRM_SOURCE_S, sleep=time.sleep) -> dict:
+    """`engine restart` → {capture: its receipt, restart: {ok, command, detail, source}}. The capture always comes
+    first and is always attempted. A capture that fails (no live keeper, one that never armed, no dump) is said and
+    recorded, and the restart still runs: a hung keeper wakes no standing role while it waits, and a second try would
+    find the same process in the same state. ``run`` is subprocess.run's stand-in (tests: nothing reaches systemd);
+    from a published snapshot the new keeper's own source is awaited briefly and reported as observed, never assumed."""
     from engine import capture
     captured = capture_keeper("restart", patience=patience)
+    before = ((captured.get("facts") or {}).get("unit") or {}).get("main_pid")
     command = ["sudo", "-n", "systemctl", "restart", f"{UNIT}.service"]
     try:
         done = (run or subprocess.run)(command, capture_output=True, text=True, timeout=RESTART_WAIT)
@@ -1476,19 +1585,24 @@ def restart(*, run=None, patience: float = PATIENCE) -> dict:
     except (OSError, subprocess.SubprocessError) as error:
         restarted = {"ok": False, "command": " ".join(command), "detail": f"{type(error).__name__}: {error}"[:300]}
     restarted["at"] = time.time()
+    target = (identity_from_file(__file__) or {}).get("commit")
+    restarted["source"] = _restarted_source(before, target, confirm=confirm, sleep=sleep)
     capture.record(captured, restart=restarted)   # the capture's own record says what followed it
     return {"capture": captured, "restart": restarted}
 
 
 def restart_words(result: dict) -> str:
     """`engine capture`'s and `engine restart`'s receipt: the capture's line first (its folder, or precisely why it
-    failed), then the restart's; never a stack."""
+    failed), then the restart's and the source it was observed to run; never a stack."""
     from engine import capture
     lines = [capture.summary(result["capture"])]
     done = result.get("restart")
     if done is not None:
         lines.append(f"Restarted {UNIT} ({done['command']})." if done["ok"] else
                      f"⚠️ {UNIT} NOT restarted: {done['command']}: {done.get('detail') or 'failed'}")
+        source = done.get("source")
+        if source:
+            lines.append(source_text(source))
     return "\n".join(lines)
 
 
@@ -1695,8 +1809,8 @@ def _daily_word(last: dict) -> str:
 # ---------------------------------------------------------------------------------------------- status
 
 def status(as_json: bool) -> int:
-    """`engine status`: the keeper's heartbeat and unit, the check's timer and memory, and the daily pass's timer and
-    newest run."""
+    """`engine status`: the keeper's heartbeat and unit (and the source it says it runs, cross-checked against the live
+    MainPID's cmdline), the check's timer and memory, and the daily pass's timer and newest run."""
     from engine.keeper import Keeper
     from engine.seats.health import STALE_AFTER
     from engine.store import Store, patience
@@ -1705,11 +1819,15 @@ def status(as_json: bool) -> int:
             beat, error = Keeper(store, boot_at=None).heartbeat(), None
     except Exception as e:  # noqa: BLE001 — a store that cannot be opened is said, and the rest still shown
         beat, error = None, f"{type(e).__name__}: {' '.join(str(e).split())[:200]}"
+    if beat is not None:   # the keeper's own source rides its heartbeat's JSON; it is a line of its own, not a step
+        steps = beat.get("steps")
+        beat["source"] = steps.pop("source", None) if isinstance(steps, dict) else None
     unit, timer, memory = unit_state(), unit_state(f"{CHECK}.timer"), recall()
+    source = keeper_source(beat, unit)
     daily_timer, last = unit_state(f"{DAILY}.timer"), last_daily()
     fresh = beat is not None and time.time() - max(beat["started_at"] or 0, beat["ended_at"] or 0) <= STALE_AFTER
     if as_json:
-        print(json.dumps({"heartbeat": beat, "fresh": fresh, "store_error": error, "unit": unit,
+        print(json.dumps({"heartbeat": beat, "source": source, "fresh": fresh, "store_error": error, "unit": unit,
                           "check": {"timer": timer, "memory": memory}, "daily": {"timer": daily_timer, "last": last}},
                          ensure_ascii=False, indent=1))
         return 0 if fresh else 2
@@ -1724,6 +1842,7 @@ def status(as_json: bool) -> int:
             print(f"  {name}: " + "; ".join(said))
         for name, errors in (beat.get("errors") or {}).items():
             print(f"  ⚠️ {name}: " + "; ".join(errors))
+    print(source_text(source))
     print(f"Unit: {UNIT}.service · installed {'yes' if unit['installed'] else 'no'} · enabled {unit['enabled']} · "
           f"active {unit['active']}" + (" · ❄️ frozen" if unit.get("frozen") else ""))
     print(f"Check: {CHECK}.timer · installed {'yes' if timer['installed'] else 'no'} · enabled {timer['enabled']} · "
@@ -1771,7 +1890,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,opc-runtime-code,
 #   kind=ast,
-#   comment=Engine command entry: run imports Keeper from this checkout once, arms capture and keeps its loop resident; check and daily are fresh timer invocations. Install binds units to this checkout's oc.sh, enables the keeper without starting it and starts its timers. Status observes, capture saves stacks and tasks, and restart captures before systemd replacement; watchdog, daily, dry-run and drill semantics stay separate.,
+#   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, and install writes canonical stable_entry units.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1890,12 +2009,27 @@ def main(argv=None) -> int:
 
     if args.verb == "status":
         return status(args.json)
+    from engine import capture
     from engine.keeper import Keeper, line
     from engine.store import Store
+
+    class SourceKeeper(Keeper):
+        """The keeper with the source it started from on every heartbeat it writes: the row's steps JSON gains a
+        `source` key no step claims (the heartbeat's existing JSON, no schema change), so `engine status` reports the
+        commit the RUNNING keeper loaded, never the status caller's own, and can cross-check /proc/‹MainPID›/cmdline."""
+
+        def __init__(self, store, source, **kwargs):
+            self.source = source
+            super().__init__(store, **kwargs)
+
+        def _beat(self, started, ended, report):
+            if self.source is not None:
+                report = {**report, "steps": {**(report.get("steps") or {}), "source": self.source}}
+            super()._beat(started, ended, report)
+
     store = Store.open()
     if args.verb == "run":
-        from engine import capture
-        keeper = Keeper(store)
+        keeper = SourceKeeper(store, identity_from_file(__file__))
         print(capture.arm_words(capture.arm(context=keeper.capture_context)), flush=True)   # before its first pass
         keeper.run(passes=args.passes, out=lambda text: print(text, flush=True))
         return 0

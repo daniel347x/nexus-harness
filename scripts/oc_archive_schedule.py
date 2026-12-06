@@ -14,9 +14,10 @@ import sys
 import tempfile
 
 import oc_archive_alerts as alerts
+from published_source import stable_entry
 
 HERE = Path(__file__).resolve().parent
-LAUNCHER = HERE / "oc.sh"
+LAUNCHER = stable_entry("scripts/oc.sh", origin=__file__)
 UNIT = "oc-archive-daily"
 UNIT_DIR = Path("/etc/systemd/system")
 SLOT_UTC = time(19, tzinfo=timezone.utc)
@@ -75,7 +76,7 @@ def render_units(user, home):
 #   id=oc-archive-schedule@install,
 #   slice_labels=opc-basic,opc-history,opc-runtime-code,
 #   kind=ast,
-#   comment=Installs and enables archive system units bound to this checkout's absolute oc.sh path and the installing user. Each invocation loads current checkout scripts, not remote main. Rewrites only changed unit text, preserves the first slot clock and disables an old user timer without deleting it.,
+#   comment=Installs archive system units bound to the canonical stable_entry oc.sh path so each tick dispatches published origin/main; rewrites only changed unit text, preserves slot clock and disables legacy user timer.,
 # ]
 def install(folder, unit_dir, now, *, user=None, home=None):
     """Install the system units, run as the installing user; keep the first installation's clock on a repeat."""

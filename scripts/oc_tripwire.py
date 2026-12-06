@@ -19,7 +19,7 @@ holding $, a backtick or a quote.
 Modes: off (events ignored) · observe (record and alert only) · halt (freeze every agent's tool processes,
 interrupt every running turn, pause the timers that could delete or rotate copies out, record, alert).
 Detection is the kernel's: inotify on each sentinel and its folder, no polling. How it works, the sentinel list
-and going live: docs/tripwire.md. The installed copy (/usr/local/lib/oc-tripwire/) depends on nothing in $HOME.
+and going live: docs/tripwire.md. The installed copy (/usr/local/lib/oc-tripwire/commits/<commit>/) depends on nothing in $HOME.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ import ctypes.util
 import errno
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -140,6 +141,15 @@ def write_atomic(path: str, data: str, mode: int = 0o644) -> None:
     os.replace(tmp, path)
 
 
+def file_sha256(path: str) -> str | None:
+    """SHA-256 of one installed file, read on disk; None when it cannot be read (never a fabricated claim)."""
+    try:
+        with open(path, 'rb') as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
 # ----------------------------------------------------------------------------------------------- configuration
 
 class Config:
@@ -211,6 +221,18 @@ def set_mode_text(text: str, mode: str) -> str:
     new, n = re.subn(r'(?m)^mode\s*=\s*"[^"]*"', f'mode = "{mode}"', text, count=1)
     if not n:
         new = f'mode = "{mode}"\n' + text
+    tomllib.loads(new)
+    return new
+
+
+def set_trip_script_text(text: str, trip_script: str) -> str:
+    """The config with its top-level `trip_script` (the Windows watcher's WSL command) naming this installed commit."""
+    line = f'trip_script = "{trip_script}"'
+    new, n = re.subn(r'(?m)^trip_script\s*=\s*"[^"]*"\s*$', line, text, count=1)
+    if not n:
+        new, n = re.subn(r'(?m)^(mode\s*=\s*"[^"]*"\s*)$', lambda m: f'{m.group(1)}\n{line}', text, count=1)
+    if not n:
+        new = f'{line}\n{text}'
     tomllib.loads(new)
     return new
 
@@ -1462,7 +1484,7 @@ def watcher_alive(armed: dict) -> bool:
 #   id=oc-tripwire@status,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire status`: the mode, the WSL watcher (armed.json, its pid alive) and each ext4 sentinel present and watched, then the E: side through windows_status (the Windows watcher's heartbeat under 660 s, its task, each E: sentinel), and any halt in force; exit 0 only when every sentinel on both sides is present and watched,
+#   comment=`oc.sh tripwire status`: the mode, the WSL watcher (armed.json, its pid alive) and each ext4 sentinel present and watched, the live Linux watcher's commit-addressed installed file and its SHA-256 from oc-tripwire.service's MainPID cmdline, the Windows watcher .ps1 file's SHA-256 read on disk, then the E: side through windows_status (the Windows watcher's heartbeat under 660 s, its task, each E: sentinel), and any halt in force; exit 0 only when every sentinel on both sides is present and watched,
 # ]
 def status(cfg: Config) -> int:
     armed = read_json(os.path.join(cfg.state_dir, 'armed.json'), {}) or {}
@@ -1475,6 +1497,34 @@ def status(cfg: Config) -> int:
     print(f"Sentinel tripwire · mode {cfg.mode.upper()} (config {cfg.path}){service}")
     print(f"Watcher: {'running, pid ' + str(armed.get('pid')) if alive else 'NOT RUNNING'} · armed {armed.get('at', '?')}"
           f" in mode {armed.get('mode', '?')} · {armed.get('watches', 0)} watches")
+    # Honest source readback: the service's exact MainPID names the commit-addressed copy it runs, hashed on disk;
+    # the Windows watcher's installed .ps1 is hashed directly (never a fabricated process-memory claim).
+    main_pid = ''
+    if not cfg.drill:
+        r = subprocess.run(['systemctl', 'show', '-p', 'MainPID', '--value', 'oc-tripwire.service'],
+                           capture_output=True, text=True)
+        main_pid = r.stdout.strip() if r.returncode == 0 else ''
+    watcher_pid = int(main_pid) if main_pid.isdigit() else 0
+    cmdline = []
+    if watcher_pid > 0:
+        try:
+            with open(f'/proc/{watcher_pid}/cmdline', 'rb') as f:
+                cmdline = [part.decode('utf-8', 'surrogateescape') for part in f.read().split(b'\0') if part]
+        except OSError:
+            cmdline = []
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from published_source import commit_from_cmdline      # lazy: watch() never needs the runtime store
+        commit = commit_from_cmdline(cmdline)
+        if commit:
+            installed = os.path.join(INSTALL_DIR, 'commits', commit, 'oc_tripwire.py')
+            print(f"Linux watcher source: {installed} · sha256 {file_sha256(installed) or 'UNREADABLE'}")
+        else:
+            print(f'Linux watcher source: pid {watcher_pid} cmdline names no commit-addressed install')
+    else:
+        print('Linux watcher source: oc-tripwire.service reports no MainPID')
+    ps1 = os.path.join(cfg.windows_dir, WINDOWS_SCRIPT)
+    print(f"Windows watcher file: {ps1} · sha256 {file_sha256(ps1) or 'MISSING'}")
     rows = {r['folder']: r for r in armed.get('sentinels', [])}
     ok = alive and armed.get('mode') == cfg.mode
     for folder in cfg.folders:
@@ -1573,7 +1623,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -I {install}/oc_tripwire.py --config {config} watch
+ExecStart=/usr/bin/python3 -I {install}/commits/{commit}/oc_tripwire.py --config {config} watch
 Restart=always
 RestartSec=2
 Nice=-5
@@ -1588,35 +1638,48 @@ WantedBy=multi-user.target
 #   id=oc-tripwire@install,
 #   slice_labels=opc-tripwire,opc-runtime-code,
 #   kind=ast,
-#   comment=Copies this checkout's script into /usr/local/lib/oc-tripwire and deploys the Windows watcher, then enables and restarts the system service. The running watcher uses the installed copy, not later checkout edits. Retains one-time config creation, mode and pre-E migration behavior; dest writes a staged installation without service or task effects.,
+#   comment=Installs a self-contained commit-addressed copy under /usr/local/lib/oc-tripwire/commits/<commit>/oc_tripwire.py (no sidecar manifest), removes the legacy unversioned script, updates the unit and Windows watcher, and restarts without adding runtime-store dependencies to watch().,
 # ]
-def install(mode: str, dest: str | None, user: str, repo: str) -> int:
-    """Copy this file outside $HOME, write the config (if absent) and the unit; enable and start (unless --dest)."""
+def install(mode: str, dest: str | None, user: str, repo: str, source: dict | None = None) -> int:
+    """Install this commit's script outside $HOME, write the config (if absent) and the unit; enable and start (unless --dest)."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from published_source import identity_from_file          # lazy: the installed watcher never imports it
+    source = source or identity_from_file(__file__)
+    commit = source.get('commit') if isinstance(source, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise SystemExit('install needs a published origin/main commit: run it through `oc.sh tripwire install` so '
+                         'this script executes inside a materialized snapshot, or inject source={"commit": "<40-hex>"} in a test')
     root = dest or '/'
     home = pwd.getpwnam(user).pw_dir
     paths = {'install': os.path.join(root, INSTALL_DIR.lstrip('/')), 'config': os.path.join(root, DEFAULT_CONFIG.lstrip('/')),
              'unit': os.path.join(root, UNIT_PATH.lstrip('/')), 'state': os.path.join(root, DEFAULT_STATE_DIR.lstrip('/'))}
+    installed = os.path.join(paths['install'], 'commits', commit, 'oc_tripwire.py')
+    trip_script = os.path.join(INSTALL_DIR, 'commits', commit, 'oc_tripwire.py')
     if not dest and os.getuid() != 0:
         raise SystemExit('install writes /usr/local, /etc and systemd: run it through sudo (oc.sh does that for you)')
-    for d in (paths['install'], os.path.dirname(paths['config']), os.path.dirname(paths['unit']), paths['state']):
+    for d in (os.path.dirname(installed), os.path.dirname(paths['config']), os.path.dirname(paths['unit']), paths['state']):
         os.makedirs(d, exist_ok=True)
-    shutil.copyfile(os.path.abspath(__file__), os.path.join(paths['install'], 'oc_tripwire.py'))
-    os.chmod(os.path.join(paths['install'], 'oc_tripwire.py'), 0o644)
+    shutil.copyfile(os.path.abspath(__file__), installed)
+    os.chmod(installed, 0o644)
+    legacy = os.path.join(paths['install'], 'oc_tripwire.py')
+    if os.path.exists(legacy):
+        os.unlink(legacy)                                    # deletion test: zero unversioned copy remains
     toml_list = lambda folders: '\n'.join(f'  "{f}",' for f in folders)  # noqa: E731
     windows = lambda folders: WINDOWS_BLOCK.format(distro=os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu',  # noqa: E731
                                                    windows_folders=toml_list(folders))
     if not os.path.exists(paths['config']):
         folders, windows_folders = proposed(home, library_dir())
-        write_atomic(paths['config'], CONFIG_TEMPLATE.format(mode=mode, name=SENTINEL_NAME, user=user, repo=repo,
-                                                             folders=toml_list(folders)) + windows(windows_folders))
+        text = CONFIG_TEMPLATE.format(mode=mode, name=SENTINEL_NAME, user=user, repo=repo,
+                                      folders=toml_list(folders)) + windows(windows_folders)
     else:
         with open(paths['config'], encoding='utf-8') as f:
             text = set_mode_text(f.read(), mode)
         if 'windows_folders' not in tomllib.loads(text):
             text += windows(proposed(home, library_dir())[1])   # an install before the E: side: add its block once
-        write_atomic(paths['config'], text)
-    write_atomic(paths['unit'], UNIT_TEMPLATE.format(install=INSTALL_DIR, config=DEFAULT_CONFIG))
-    print('\n'.join(f'wrote {p}' for p in (os.path.join(paths['install'], 'oc_tripwire.py'), paths['config'], paths['unit'])))
+    write_atomic(paths['config'], set_trip_script_text(text, trip_script))
+    write_atomic(paths['unit'], UNIT_TEMPLATE.format(install=INSTALL_DIR, commit=commit, config=DEFAULT_CONFIG))
+    print('\n'.join(f'wrote {p}' for p in (installed, paths['config'], paths['unit'])))
     commands = [['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'oc-tripwire.service'],
                 ['systemctl', 'restart', 'oc-tripwire.service']]
     for c in commands:
@@ -1665,7 +1728,7 @@ def trip_by_hand(cfg: Config, reason: str, path: str | None, source: str | None 
 
 def _prose_reason(parser) -> None:
     """`trip --reason`: the repo copy uses oc_common's shared flag pair; the installed watcher is copied alone
-    into /usr/local/lib/oc-tripwire/ and run with `python3 -I`, so it keeps the plain flag and changes nothing."""
+    into /usr/local/lib/oc-tripwire/commits/<commit>/ and run with `python3 -I`, so it keeps the plain flag and changes nothing."""
     try:
         from oc_common import prose_flag
     except ImportError:
