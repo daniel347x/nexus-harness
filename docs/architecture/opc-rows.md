@@ -1,8 +1,10 @@
 # Native events and durable conversation rows
 
-Beacon topic: `opc-rows`. Related topics: `opc-pane` for presentation,
-`opc-history` for permanent conversation copies, `opc-claude-restart` for
-native ownership and recovery, and `opc-engine` for the input feed.
+Beacon topic: `opc-rows`. Related topics: `opc-host-store` for the full
+[host persistence, Syncer durability and cross-runtime retention matrix](opc-host-store.md),
+`opc-pane` for presentation, `opc-history` for permanent conversation copies,
+`opc-claude-restart` for native ownership and recovery, and `opc-engine` for
+the input feed.
 
 A stored display row is an index of raw witnesses, not a self-contained message
 body. Unfinished text, thinking, and tool input keep all exact witnesses. Once
@@ -145,6 +147,9 @@ marks that set unreadable, and does not discard its raw event.
   the forward path and bypassed on recovery; invalid with `--warm`). Ongoing
   page reuse runs bounded `Store.reclaim_pages(64)` (ordinary tracked commit
   under Syncer checkpoint ownership in group mode) and `_Projector.reclaim_pages(64)`.
+  See [opc-host-store.md](opc-host-store.md) for the full `host.sqlite3` table
+  inventory, Syncer durability rounds and what physical compaction versus
+  Claude-only logical retirement covers across Claude, Neon and OpenCode.
 
 ## Existing whole-conversation removal
 

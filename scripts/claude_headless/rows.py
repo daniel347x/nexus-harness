@@ -564,7 +564,7 @@ class SqliteRows:
     #   id=opc@SqliteRows.requeue,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Seed/requeue known sessions with one indexed event head per sid; no empty-sid, tombstone or eventless seed, unusable metadata becomes that set's persisted unreadable fact, and every replacement touches row-health counters for publication at the caller's commit.,
+    #   comment=Seed/requeue known sessions with one indexed event head per sid: finishes deleting any half-deleted legacy_deleting sets first, lazily derives missing source_complete flags, skips empty-sid, tombstone or eventless sessions, turns unusable metadata into that set's persisted unreadable fact, and marks row-health touches for publication at the caller's commit.,
     # ]
     @classmethod
     def requeue(cls, store, sid=None):

@@ -2575,7 +2575,7 @@ class Syncer:
     #   id=opc@Syncer._checkpoints,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Copy WAL frames with PASSIVE checkpoints on a separate FULL-synchronous connection, while the core handles the final tail. This makes WAL space reusable; it neither deletes logical records nor VACUUMs the main database.,
+    #   comment=Copy WAL frames with PASSIVE checkpoints on a separate FULL-synchronous connection, while the core handles the final tail. This makes WAL space reusable and publishes OS file truncation after incremental_vacuum once held readers release snapshots; it neither deletes logical records nor VACUUMs the main database.,
     # ]
     def _checkpoints(self):
         """PASSIVE checkpoints on a connection of its own (``synchronous=FULL``): once BULK_FRAMES frames are left to

@@ -327,7 +327,7 @@ class Sampler:
                         "observation": "Absent" if pid not in table else "PID has a different incarnation"}
                        for pid, start in self.tracked.items()
                        if pid not in table or table[pid]["start_ticks"] != start]
-            result = {"at": utc(), "epoch": time.time(), "phase": self.phase, "session": self.sid,
+            result = {"at": utc(), "sample_epoch_seconds": time.time(), "phase": self.phase, "session": self.sid,
                       "roots": sorted(roots), "processes": processes, "missing": missing, "host": host,
                       "host_target_fds": host_target_fds, "files": files, "stores": stores,
                       "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock,

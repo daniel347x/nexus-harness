@@ -215,7 +215,7 @@ def _seconds(value, where: str) -> float:
 
 # @beacon[
 #   id=engine-seats@classify,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
 #   comment=The one classifier of what reaches Dan (§17, Dan's ruling [ap:5SZ1TM]): kinds (a watch's event, a notice sender's label or the allocator's headline kind, a message opening for Dan or an RTM halt, the inbox's disposition) + sender + the program's class (waited on: the Manager's mark; critical: its status-page entry) → at once · batch · log only, from config/delivery.toml as this process loaded it once (load: never read again while it runs), first matching row; several kinds: the most urgent; no row: batch (doubt reaches the Manager, never log only); a table this process could not read: batch, said in the verdict (the keeper's heartbeat carries the error).,
 # ]

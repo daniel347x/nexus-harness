@@ -2188,13 +2188,15 @@ seat waits require matching generation/task/run and successful exit receipts; ti
 Transcript-only history explicitly says `phases unavailable · no host stream recording`; no starts are invented.
 Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
 
-**Neon (Antigravity)** reads the host database's own Antigravity tables read-only (`oc_telemetry.agy_steps`): the
-execution record (program, socket, parent, launch labels with title and stamp row) and every native hook, timed by
-its `native hook` event. One PreInvocation→PostInvocation model invocation is one step; tools run
-PreToolUse→PostToolUse with their paths, commands and Workflowy handles; the model's own time inside an invocation
-(wait, thinking, writing) has no separate clock and stays **other** (`agy_model_unsplit`). A program's sessions include
-the Neon executions whose own host record names it (Meta's membership does not list them yet). A Neon session with no
-hook records reports unavailable; a tool call whose PostToolUse never came stays `missing_tool_time`.
+**Neon (Antigravity)** sessions are listed by Program Core like the other two backends (`oc_meta.members`,
+`on_sockets`), and each one's launch facts (program, socket, parent, launch labels with title and stamp row) are its
+stored card through Program Core's own Antigravity reader (`Inventory._agy_card`); a card that cannot be read leaves
+the session out and marks its program or socket unread. Only the step timeline comes from the host database, read-only
+(`oc_telemetry.agy_steps`): every native hook, timed by its `native hook` event. One PreInvocation→PostInvocation model
+invocation is one step; tools run PreToolUse→PostToolUse with their paths, commands and Workflowy handles; the model's
+own time inside an invocation (wait, thinking, writing) has no separate clock and stays **other** (`agy_model_unsplit`).
+A Neon session with no hook records reports unavailable; a tool call whose PostToolUse never came stays
+`missing_tool_time`.
 Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry_agy.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
 
 ## Stall telemetry
@@ -2244,7 +2246,8 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
   or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
-  session of the program on OpenCode, Claude and Neon (Antigravity, read from the host's own hook records). A primary
+  session of the program (Program Core's members, with their helpers) on OpenCode, Claude and Neon (Antigravity: timed
+  from the host's own hook records). A primary
   worker has no parent seat, is not on a SUPPORT socket, and has an IMPL row, or a RESEARCH, PROSE or unknown row on a
   leg or unit RESULT socket (classified from the current Workflowy cache title and tags when resolved, falling back to
   telemetry's socket title); each session row says why.

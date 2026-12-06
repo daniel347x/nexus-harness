@@ -539,7 +539,7 @@ class RowSetCounters:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own host.sqlite3 in WAL mode with inline FULL durability or installed group-sync hooks: Claude operating journals and raw-backed row structure, plus separate Neon records and versions on the same commit funnel. Catalog and agenda attach derived hooks; raw generation files remain separate from database rows.,
+#   comment=Own host.sqlite3 in WAL mode (incremental auto_vacuum on fresh DBs) with inline FULL durability or installed group-sync hooks: Claude operating journals, canonical v2 permissions/incidents (v1 readable until forget), non-retreating event_head, per-session working_store retirement/revisions and raw-backed row structure, plus separate Neon agy_* records and versions on the same commit funnel without logical retirement. Catalog and agenda attach derived hooks; raw generation files stay separate from database rows.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -1308,7 +1308,7 @@ class Store:
     #   id=opc@Store.put,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Write one keyed Claude operating record: batch session writes coalesce, session record hooks derive Catalog cards, and other journal writes derive agenda work in the same transaction. Commit outside a batch uses the same durability hook; cache and journal publication follow the committed outcome.,
+    #   comment=Write one keyed Claude operating record: batch session writes coalesce, session record hooks derive Catalog cards, and other journal writes derive agenda work in the same transaction; incident updates preserve immutable canonical v2 _event/detail, strip hydrated request_raw back to request_ref, and pass decoded current records to journal_hook. Commit outside a batch uses the same durability hook; cache and journal publication follow the committed outcome.,
     # ]
     def put(self, table, sid, body, key=None):
         if table == 'sessions' and self.depth:
@@ -1776,7 +1776,7 @@ class Store:
     #   id=opc@Store.event,
     #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Insert event metadata and raw byte coordinates, not frame bodies. Stream ends, task pointers, writer watermark and the optional inline row hook share the caller's batch; file mode projects separately. Commit publishes row debt, and rolled-back cursors are never reused.,
+    #   comment=Insert event metadata and raw byte coordinates, not frame bodies. Stream ends, task pointers, writer watermark and the optional inline row hook share the caller's batch; file mode projects separately. Commit publishes row debt, and rolled-back or retired cursors are never reused (checked via event_head).,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None, _task_frame=None):
@@ -1956,7 +1956,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.retire_stream_batch,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
     #   comment=One bounded atomic Store.batch (deferred under group sync) retiring content-block deltas and coalescing same-generation/scope system/thinking_tokens runs inside a proved closed stream: skips already-retired streams without reopening raw, protects another stream's in_progress on the same sid, distinguishes early stop callbacks from exhausted queries, refuses deletions on any unavailable/unclassifiable/out-of-closure slice with zero detail UPDATE on doomed deltas, marks only retained content_block_stop events whose input deltas left, advances local and global revisions together on mutations, and never lowers stream_ends or task coverage.,
     # ]
@@ -2290,6 +2290,12 @@ class Store:
             'elapsed_ms': round((time.monotonic() - started) * 1000, 3),
         }
 
+    # @beacon[
+    #   id=opc@Store.working_store_status,
+    #   slice_labels=opc-host-store,opc-rows,
+    #   kind=ast,
+    #   comment=Plain read-only working-store summary for one Claude session or globally: returns local or global revision, committed collection counters, active in-progress/legacy backlog, keyed limitations, and storage/compaction facts (auto_vacuum, freelist_count, main/WAL bytes, checkpoint_pending, compaction_generation, event_head); served via Reader without Catalog readiness.,
+    # ]
     def working_store_status(self, sid=None):
         """Plain read-only summary dict of local/global revision, committed counters, backlog summary and limitations."""
         auto_vacuum = self.db.execute('PRAGMA auto_vacuum').fetchone()[0]
@@ -2364,6 +2370,12 @@ class Store:
             'storage': storage,
         }
 
+    # @beacon[
+    #   id=opc@Store.reclaim_pages,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Run bounded PRAGMA incremental_vacuum(pages) on host.sqlite3 outside any open transaction as an ordinary tracked commit (deferred under group sync via Syncer checkpoint ownership); reclaims freelist pages on the shared file when auto_vacuum=INCREMENTAL is active and reports logical freed pages, checkpoint_pending, and main/WAL bytes separately.,
+    # ]
     def reclaim_pages(self, pages=64, *, defer_sync=True):
         """Bounded PRAGMA incremental_vacuum(pages) as an ordinary tracked commit (deferred under group sync); reports logical/WAL/main bytes separately."""
         if self.depth or self.db.in_transaction:

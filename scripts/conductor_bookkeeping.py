@@ -4083,7 +4083,7 @@ def _unframed_readback(text):
 
 # @beacon[
 #   id=conductor-bookkeeping@capture_artifact,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-record-kinds,
 #   kind=ast,
 #   comment=Capture and read back one artifact with its record_kind (log by default) and a durable create identity; an unknown capture adopts only a uniquely witnessed existing page and never creates a replacement. Readback drops the note reader's one presentation newline to compare exact bytes.,
 # ]

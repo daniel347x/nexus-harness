@@ -943,9 +943,9 @@ class RestartLifecycle:
 
     # @beacon[
     #   id=opc@RestartLifecycle.compact_store,
-    #   slice_labels=opc-rows,opc-claude-restart,
+    #   slice_labels=opc-rows,opc-claude-restart,opc-host-store,
     #   kind=ast,
-    #   comment=Guarded-only offline maintenance compaction after proved native and old-host absence: commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction (plus offline rows.sqlite3 compaction on a separate connection); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
+    #   comment=Guarded-only offline maintenance compaction after proved Claude native absence and free host.lock (native_absence checks Claude owners only, not Neon ACP processes): commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction (physically compacting the shared host.sqlite3 file including agy_* tables, plus offline rows.sqlite3 compaction on a separate connection); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
     # ]
     def compact_store(self):
         """Convert/VACUUM host.sqlite3 on owner.store.db outside a transaction (plus offline rows.sqlite3)."""

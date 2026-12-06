@@ -2,7 +2,9 @@
 
 **Beacon tags:** `opc-host-core`, `opc-claude-host-sessions`.
 The session lifecycle is detailed in [opc-claude-host-sessions.md](opc-claude-host-sessions.md);
-storage and row projection in [opc-rows.md](opc-rows.md).
+persistence, Syncer durability and cross-runtime retention in
+[opc-host-store.md](opc-host-store.md); and row projection/working-store
+retirement in [opc-rows.md](opc-rows.md).
 This is the existing implementation, not a proposed isolation design.
 Paths below are relative to `scripts/claude_headless/` unless stated otherwise.
 
@@ -68,7 +70,7 @@ An in-process Host without a fork parent has no Reader service.
 | Route with Reader on | Methods |
 |---|---|
 | Reader; Catalog must serve | `state`, `list`, `program_activity`, `session`, `live`, `inventory`, `changes`, `quota`, `seat_facts` |
-| Reader; no Catalog readiness dependency | `receipt`, `permission_receipt`, `replay`, `subscribe`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incidents`, `incident`, `recoveries`, `quota_checks` |
+| Reader; no Catalog readiness dependency | `receipt`, `permission_receipt`, `replay`, `subscribe`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incidents`, `incident`, `recoveries`, `quota_checks`, `working_store_status` |
 | Front door switch operation | `reader_switch` |
 | Core | Every other method, including `health`, `control_receipt`, `tool_snapshot`, launch/resume/reconnect, Send/steer, controls, context reads, account and observer operations, forget/reinstate, rows/sync switches, and **every `antigravity` operation** |
 
@@ -102,9 +104,10 @@ per-verb CPU or wall-time deadline in `Host.dispatch`.
 | Neon methods | `Host.dispatch` → `antigravity.Runtime.dispatch`; no Reader or executor hop is added by the outer await. Cost depends on the selected method and retained data. |
 | Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` targets 12 ms of work inline or 6 ms in group mode; that is not a preemptive SQLite or commit deadline. |
 | Channel tail | `channels.tail_tick` checks resident readers every 50 ms in inline mode. Group mode uses the Syncer thread's tail and read coalescing instead. |
-| Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` schedules collection independently per live Claude process. |
-| Forget | `Host.run_forgets` deletes up to 2,000 rows per batch with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
-| Durability | Inline commits and raw fsync run synchronously. Optional group mode moves log/raw sync to `Syncer` and awaits barriers; some checkpoint/fallback work remains on the core. See `opc-rows.md` and the host manual. |
+| Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` runs `Host.maintain_working_store` every 1 s and schedules collection independently per live Claude process. |
+| Working-store maintenance | `Host.maintain_working_store` runs a cooperative 20 ms / 250-entry slice per 1 s `lifecycle_tick` on the core loop: fetches 61,440 B `SOCK_SEQPACKET` candidate/legacy pages from the Projector link in file mode (or scans inline), deletes obsolete legacy sets, retires closed-stream deltas (`Store.retire_stream_batch`), collects inline `row_parts`, and runs `Store.reclaim_pages(64)`. Batches use deferred durability under group sync (one `Syncer.durable()` fence per file-mode pass); individual SQLite/raw slices remain synchronous on the core thread. |
+| Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `FORGET_TABLES` (including `working_store`) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
+| Durability | Inline commits and raw fsync run synchronously. Optional group mode moves log/raw sync to `Syncer` and awaits barriers; working-store maintenance and `reclaim_pages` commit deferred under group sync while non-deferred writes (including Neon `agy_put`) still sync inline. See [opc-host-store.md](opc-host-store.md), [opc-rows.md](opc-rows.md) and the host manual. |
 
 These are code budgets and cadences, not measured latency guarantees.
 External observations must name the answering host's startup commit and their
@@ -123,7 +126,13 @@ Held `subscribe` and supported `since`/`wait` requests live in the front,
 not in occupied workers. Its `PRAGMA data_version` watcher runs every 20 ms,
 rechecks are scheduled at most 20 times per second, `wait` is at most 60 s,
 and at most 1,024 callers are held (`catalog/waits.py:hold_terms`,
-`hold_ready`; `reader._Reader`, `_Wake`). An abandoned sender is dropped
+`hold_ready`; `reader._Reader`, `_Wake`). Held `subscribe` callers also record
+their initial local `source_revision` (`subscribe_rev`) and wake/reply
+immediately when that session's `working_store` revision advances or it is
+tombstoned by `forget` (never spuriously on unrelated sessions' allocation
+heads). Both `reader.ChildLink._from_child` and `projector._Link._from_projector`
+read with `recvmsg(65536)` and fail the link visibly on `MSG_TRUNC` or
+malformed packets. An abandoned sender is dropped
 after 30 s. A query unanswered for 30 s loses that caller; this is not an
 execution kill. Ended children use individual restart backoff of 1–30 s.
 Startup waits at most 5 s for Reader readiness,

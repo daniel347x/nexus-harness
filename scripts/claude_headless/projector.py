@@ -570,7 +570,7 @@ COMM = 'claude-projecto'  # the Projector's comm: the kernel keeps 15 bytes, so 
 #   id=opc@projector._Link,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The core's side of the Projector, never waited on, its start included (Audit 2's F1: serve's start awaits no Projector's ready, so the bind never depends on the rows file): forget's one request and its 30 s confirmation, the Projector's numbers from its status messages, and its life. With a fork parent it is line B's second kind of child (reader.child, held back by its wanted() until this link starts it beside serve: forked from the core's own code, the Reader's backoff, health.reader.children) and the rows file is named to the Reader's watcher; a fork parent that could not fork says failed with its error; with none (an in-process scratch Host) it is started from disk, never on the live root.,
+#   comment=The core's side of the Projector, never waited on at startup: handles forget requests with 30 s commit confirmation, 61,440-byte-bounded working_store_candidates requests over SOCK_SEQPACKET (using recvmsg(65536) to fail visibly on MSG_TRUNC or malformed packets without acknowledging deletion), status messages and lifecycle. Forked from the fork parent in live runs with Reader backoff and rows-file watch registration, or started from disk only in scratch in-process hosts.,
 # ]
 class _Link:
     """The core's side of the Projector. The core never waits on it, its start included; only the forget worker awaits
@@ -1038,7 +1038,7 @@ class _Projector:
     #   id=opc@projector._Projector.open,
     #   slice_labels=opc-rows,opc-claude-restart,
     #   kind=ast,
-    #   comment=Open or rebuild rows.sqlite3 from bounded metadata reads. Foreign, damaged, non-WAL or ahead-of-store files are set aside, never deleted; a kept file is checked beside projection. A new file schedules reconstruction from retained source events and raw bytes.,
+    #   comment=Open or rebuild rows.sqlite3 from bounded metadata reads, loading persisted parts_cursor and resetting legacy_seen once when legacy_debt_version or store working_store_compaction_generation changes. Foreign, damaged, non-WAL or ahead-of-store files are set aside, never deleted; a kept file is checked beside projection, and a new file schedules reconstruction from retained source events and raw bytes.,
     # ]
     def open(self):
         """Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1, WorkOrder [ap:P6XFH2] W1):
@@ -1202,7 +1202,7 @@ class _Projector:
     #   id=opc@projector._Projector._make,
     #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Make rows.sqlite3 (0600, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: the six row tables and their indexes from the CREATE statements in host.sqlite3's own sqlite_master, never a second copy of the schema in code, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0, high_water and its mark, and the rebuild walk from its start: a new file is made whole again, Audit 2's F2).,
+    #   comment=Make rows.sqlite3 (0600, auto_vacuum=INCREMENTAL, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: copies the six row tables and their indexes from host.sqlite3's own sqlite_master, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0, high_water/mark, rebuild cursor, legacy_debt_version, compaction_generation and parts_cursor).,
     # ]
     def _make(self, identity, epoch='0'):
         # Built whole under a temporary name, then renamed into place: a reader sees no file or all of it. A stray
@@ -2073,7 +2073,7 @@ class _Projector:
     #   id=opc@projector._Projector.rebuild_sets,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=A new rows file made whole again in the background (Audit 2's F2 a): the store's conversations walked in sid order, one index seek each, and every one with events and a set in neither file (born in file mode) started from an empty set and caught up as any queued set, live conversations first; no more started while 64 sets are catching up; legacy sets are legacy debt's; tombstones never projected; the cursor persists in rows_meta, so a later start goes on.,
+    #   comment=Rebuild a new rows file in the background: walks conversations with events in sid order (one index seek each) and queues every one lacking a file set and lacking a usable non-deleting legacy set (half-deleted legacy_deleting sets rebuild from retained events and raw), live conversations first, capped at 64 sets catching up; tombstones are never projected and the cursor persists in rows_meta.,
     # ]
     def rebuild_sets(self, deadline, now, stop):
         """A new rows file is made whole again in the background (Audit 2's F2 a, WorkOrder [ap:P6XFH2] W2): the
@@ -2158,7 +2158,7 @@ class _Projector:
 
 # @beacon[
 #   id=opc@legacy_collectible,
-#   slice_labels=opc-rows,
+#   slice_labels=opc-rows,opc-host-store,
 #   kind=ast,
 #   comment=Projector-side proof that rows.sqlite3 holds a committed valid replacement for a non-tombstoned legacy set in host.sqlite3, authorizing core deletion of the six obsolete legacy tables.,
 # ]
@@ -2216,7 +2216,7 @@ def _send(sock, message):
 #   id=opc@projector.main,
 #   slice_labels=opc-rows,opc-claude-restart,
 #   kind=ast,
-#   comment=The Projector's whole life on its link (line B's child entry, called as main(sock, config) in a fork of the fork parent, or from disk with a descriptor): comm claude-projector, open or make the rows file in bounded time, then its first status and ready at once (the core never waited on it, and never reads it serving without its own account), then passes whenever the store's data_version moves or work remains, the whole-file check's verdict and a found foreign file acted on between passes, status every 250 ms, forget requests deleted and confirmed after their commit, the bookkeeping read back from the file after a failed pass (Audit 2's F4); exits on the core's end-of-file, its check interrupted and joined first. With until_idle (tests, scratch) it runs passes until caught up and its check has a verdict, and returns its numbers; a scratch rows_path (refused inside the live root) and the proof's sessions list let it run read-only on a store it must never write.,
+#   comment=The Projector process entry point (claude-projector, forked by the fork parent or launched from disk in scratch hosts): opens or builds rows.sqlite3 in bounded time, sends initial status and ready, runs passes whenever store data_version moves or work remains, answers forget (confirmed after commit) and working_store_candidates link requests, runs bounded idle reclaim_pages(64) when freelist pages exist, acts on quick_check and foreign-file verdicts between passes, reports status every 250 ms, reloads bookkeeping after failed passes, and exits on core EOF after joining its check thread.,
 # ]
 def main(fd=None, config=None):
     """Run one Projector. ``fd`` is its end of the core's link: the socket line B's fork parent hands its child
