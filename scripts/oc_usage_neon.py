@@ -4,6 +4,7 @@ One durable hourly owner invokes the official current-login quota command. Its
 observations retain public attribution and original clocks, never credentials.
 The separate pooled diagnostic reads exact host-recorded transcript references
 and immutable invocation rows. Unrecognized history is unknown, never zero.
+Direct script execution shares this provider's module identity with later imports.
 """
 from __future__ import annotations
 
@@ -774,6 +775,9 @@ api.register_provider({
 
 
 if __name__ == "__main__":
+    import sys
+    # Shared save and rendering helpers import oc_usage, which imports this provider.
+    sys.modules["oc_usage_neon"] = sys.modules[__name__]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--account", default="neon:host", help="enrolled Neon account; host is pooled diagnostic history")
