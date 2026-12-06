@@ -252,6 +252,11 @@ class MemoryOpenCode:
         self.inbox_reads.append(sid)
         return list(self.inboxes.get(sid) or [])
 
+    def shells_by_location(self) -> tuple[dict[str, list[dict]], set]:
+        """``ServerOpenCode.shells_by_location``: the running shells, and the locations whose registry failed
+        (``failed_locations``, the test's choice)."""
+        return self.shells(), set(getattr(self, "failed_locations", ()))
+
     def write(self, session: dict) -> None:
         self.sessions[session["id"]] = session
 
@@ -670,7 +675,7 @@ def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, afte
 #   id=engine-meta@ServerOpenCode,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Program Core's one OpenCode reader (E7O4O0 §2.5): session pages and the active set for Meta, an idle listed session's inbox (pending, CF-06). Keyed selection filters a full session listing; fresh batches share active and shell reads, while per-session phase delegates to the common lifecycle reader, whose decision is the card writer's (engine.meta.opencode.observe). Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
+#   comment=Program Core's one OpenCode reader (E7O4O0 §2.5): session pages and the active set for Meta, an idle listed session's inbox (pending, CF-06), and each loaded location's shell registry on its own (shells_by_location: a failed location is named, the others stand). Keyed selection filters a full session listing; per-session phase delegates to the common lifecycle reader, whose decision is the card writer's (engine.meta.opencode.observe). Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
 # ]
 class ServerOpenCode:
     """The live OpenCode server: the session list page by page (newest updated first), the active set."""
@@ -693,6 +698,28 @@ class ServerOpenCode:
     def shells(self) -> dict[str, list[dict]]:
         from oc_client import oc_running_shells
         return oc_running_shells()
+
+    def shells_by_location(self, *, timeout: float = 5.0) -> tuple[dict[str, list[dict]], set]:
+        """Running shells by session, each loaded location's registry read on its own (§2.5 of [ap:E7O4O0]): → (owners,
+        the locations whose read failed). The loaded-location list itself unread raises (every session unknown)."""
+        from oc_client import oc_get, oc_running_shells
+        loaded = oc_get("/api/debug/location", timeout=timeout)
+        loaded = loaded.get("data", loaded) if isinstance(loaded, dict) else loaded
+        if not isinstance(loaded, list):
+            raise ValueError("unexpected loaded-location list")
+
+        def get(path, timeout=timeout):   # the location list read once above; each registry read on its own
+            return loaded if path == "/api/debug/location" else oc_get(path, timeout=timeout)
+        owners, failed = {}, set()
+        for directory in sorted({ref.get("directory") for ref in loaded if isinstance(ref, dict) and ref.get("directory")}):
+            try:
+                found = oc_running_shells(directories=[directory], timeout=timeout, get=get)
+            except Exception:  # noqa: BLE001 — this location's sessions read unknown; the others stand
+                failed.add(directory)
+                continue
+            for sid, items in found.items():
+                owners.setdefault(sid, []).extend(items)
+        return owners, failed
 
     def pending(self, sid: str) -> list[dict]:
         """The session's inbox: inputs accepted that no execution owns yet (CF-06 of [ap:BTDR9K]); raises unread."""

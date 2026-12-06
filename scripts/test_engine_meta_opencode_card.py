@@ -112,3 +112,30 @@ def test_the_opencode_observation_is_read_before_the_claude_hosts():
     f["claude"].changes = lambda since, limit: order.append("claude") or changes(since, limit)
     assert meta.step(T0)["errors"] == []
     assert order.index("opencode") < order.index("claude")
+
+
+def test_a_failed_location_makes_only_its_sessions_unknown(monkeypatch):
+    """§2.5: each loaded location's shell registry is read on its own; a failure there leaves that location's sessions
+    unknown and the others stand (the production reader, then the fresh batch through it)."""
+    import oc_client
+    from engine.meta.feeds import ServerOpenCode
+
+    def get(path, timeout=None):
+        if path == "/api/debug/location":
+            return [{"directory": "/good"}, {"directory": "/bad"}]
+        if "%2Fbad" in path or "/bad" in path:
+            raise TimeoutError("this registry does not answer")
+        return [{"id": "sh_1", "status": "running", "metadata": {"sessionID": "ses_good0001"}}]
+    monkeypatch.setattr(oc_client, "oc_get", get)
+    owners, failed = ServerOpenCode().shells_by_location()
+    assert set(owners) == {"ses_good0001"} and failed == {"/bad"}
+
+    meta, f, _ = build()
+    for sid, where in (("ses_good0001", "/good"), ("ses_bad00001", "/bad"), ("ses_good0002", "/good")):
+        f["opencode"].write({**opencode_session(T0), "id": sid, "location": {"directory": where}})
+    assert meta.step(T0)["errors"] == []
+    f["opencode"].running_shells = {"ses_good0001": [{"id": "sh_1", "status": "running"}]}
+    f["opencode"].failed_locations = {"/bad"}
+    got = meta.sessions(["ses_good0001", "ses_bad00001", "ses_good0002"], fresh=True)
+    assert {sid: view.state.value for sid, view in got.items()} == {
+        "ses_good0001": "waiting", "ses_bad00001": "UNKNOWN", "ses_good0002": "idle"}

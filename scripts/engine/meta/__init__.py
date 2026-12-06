@@ -1361,7 +1361,7 @@ class Meta:
     #   id=engine-meta@Meta._busy_now,
     #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Refresh an in-memory session batch: share OpenCode active and shell reads, use owned watches and phase checks to confirm waiting exits, and read Claude cards per id with waiting classification. Select one stored Antigravity card per id and replace phase and facts without observing live transcripts. Backend failures qualify coverage rather than proving idle; no index row is persisted here.,
+    #   comment=Refresh an in-memory session batch: share OpenCode active and per-location shell reads (a location whose registry failed makes only its sessions UNKNOWN, E7O4O0 §2.5), use owned watches and phase checks to confirm waiting exits, and read Claude cards per id with waiting classification. Select one stored Antigravity card per id and replace phase and facts without observing live transcripts. Backend failures qualify coverage rather than proving idle; no index row is persisted here.,
     # ]
     def _busy_now(self, ids, rows: dict) -> dict:
         """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place:
@@ -1391,12 +1391,18 @@ class Meta:
                 elif backend == "opencode":
                     feed = self.feeds["opencode"]
                     active = set(feed.active())
-                    shells = feed.shells() if hasattr(feed, "shells") else {}
+                    failed: set = set()       # §2.5: a location whose registry read failed; the others stand
+                    if hasattr(feed, "shells_by_location"):
+                        shells, failed = feed.shells_by_location()
+                    else:
+                        shells = feed.shells() if hasattr(feed, "shells") else {}
                     shells = shells if isinstance(shells, dict) else {}
                     for sid in mine:
                         if sid in rows:
                             if sid in active:
                                 now[sid] = {"busy": 1}
+                            elif failed and _location(rows[sid]) in failed:   # its shells unread: unknown, never idle
+                                now[sid] = {"busy": 0, "phase": UNREAD}
                             elif shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0:
                                 now[sid] = {"busy": 0, "phase": "waiting"}
                             elif rows[sid].get("phase") == "waiting":
@@ -1415,7 +1421,9 @@ class Meta:
                         found = feed.session(sid)
                         if found:
                             orow = _opencode_row(found, active)
-                            if not orow["busy"] and (shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0):
+                            if not orow["busy"] and failed and _location(orow) in failed:
+                                orow["phase"] = UNREAD
+                            elif not orow["busy"] and (shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0):
                                 orow["phase"] = "waiting"
                             now[sid] = {**orow, "place": UNKNOWN}
                         else:
@@ -2071,6 +2079,12 @@ def _row_of(backend: str, found: dict, active=()) -> dict:
     if backend == "antigravity":
         return _antigravity_row(found)
     return _opencode_row(found, set(active))
+
+
+def _location(row: dict) -> str | None:
+    """An OpenCode session row's location (the folder whose shell registry runs its shells), from its stored session."""
+    location = (row.get("facts") or {}).get("location")
+    return location.get("directory") if isinstance(location, dict) else None
 
 
 def _lifetime(row: dict) -> str:
