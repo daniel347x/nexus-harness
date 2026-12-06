@@ -43,6 +43,12 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   timer (`--status`). Why and how: `docs/server-lifecycle.md` § Background shells across reloads and restarts.
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
+- **Native Neon Managers:** `oc.sh managers` discovers stored `role: Manager` executions by the Host's role selector,
+  with typed Manager-Session stamps, not display titles. `steer --manager primary|NNN|agy-UUID` uses the existing
+  native idle-only sender and resumes a proved-ended execution in place; `--queue` waits out an open own turn and
+  retries a typed, definitely unsent busy refusal. Inbox reply readback and the engine's shared Door use the exact
+  input UUID. An old-generation receipt stays queryable after resume; uncertain input is never replayed. Inbound
+  `oc.sh ask` still never asks a Manager. Native worker forks remain workers with scoped relay identity, not Managers.
 - **Words never go inside a command's quotes:** anything longer than a short phrase, or carrying `$`, a backtick or a
   quote, goes in by file or a quoted heredoc. Short uncomplicated one-line argv values remain allowed. Every other free-text
   flag has a `-file` twin (`--purpose`/`--purpose-file`, `--reason`/`--reason-file`, `--note`/`--note-file`, …): the file is
@@ -1232,11 +1238,13 @@ and top-level quick seats it started that are still running, plus programs its
 forks launched (both backends); a fork shows as a forklift when a Conductor's `launched_by` names it, never by its
 title or hint. Each start is **watched** or **unwatched**, with an exact
 re-arm command for the latter (`oc.sh seat wait --fork ‹id›` for every fork). Nothing is registered, stopped, sent or re-armed by listing.
-`--manager ses_…` or `--manager cc-…` selects another conversation, `--session NNN` (or `NNN-x`) a Manager-Session label,
+`--manager ses_…`, `--manager cc-…` or `--manager agy-…` selects another conversation, `--session NNN` (or `NNN-x`) a Manager-Session label,
 and `--all` every Manager. Fresh seats carry only that numeric provenance stamp, not an
 exact creating-conversation id; the output says so. Unknown task targets/liveness, queued
 inbox work and unavailable backend reads are explicit. A fork bell that rang at a launch does not watch its running program,
-and a program bell does not follow a successor Conductor. No restart required.
+and a program bell does not follow a successor Conductor. Native Managers use the same waiter registry and typed
+Manager role. Their task inventory reports the native owner's actual coverage; a task whose command is not exposed
+does not invent a target or prove a matching wait. No restart required.
 The engine's watches are listed under their own heading: its keeper (live or down) and each program it watches, open
 or rang, with whether the keeper looks at it now. A start the engine watches counts as watched (`engine/watch`). They
 are read from the engine's store, never registered as a Manager's waiters. While the keeper runs, the Manager arms no

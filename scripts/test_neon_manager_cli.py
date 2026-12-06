@@ -1,0 +1,186 @@
+"""Native Manager routing fixtures; reuse Piece E's small host rather than another ACP process universe."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import oc_agy
+import oc_ask
+import oc_doorbell
+import oc_doorbells
+import oc_inbox_agent
+import oc_managers
+import oc_steer
+from test_oc_managers import conv, state
+from test_oc_steer_ask_agy import EID, EID2, FakeAgyHost, make_record, make_seat_busy
+
+
+def manager_record(**extra):
+    return make_record(role="Manager", program=None, labels={"manager_session": "260", "result_required": "false"},
+                       **extra)
+
+
+class ManagerHost(FakeAgyHost):
+    """Stored role selection and the already existing native resume interface."""
+
+    def __init__(self, record=None):
+        super().__init__(record or manager_record())
+        self.health["antigravity_operations"] += ["select", "resume"]
+
+    def call(self, method, **params):
+        op = params.get("operation")
+        if op == "select":
+            self.calls.append((op, copy.deepcopy(params)))
+            assert params["by"] == "role" and params["value"] == "Manager"
+            return {"store": "fixture store", "rows": [
+                r for r in self.records.values() if r.get("role") == "Manager"]}
+        if op == "resume":
+            self.calls.append((op, copy.deepcopy(params)))
+            rec = self.records[params["execution_id"]]
+            rec.update(generation=rec["generation"] + 1, owner="owned", state="ready", ready=True)
+            return rec
+        return super().call(method, **params)
+
+
+def args(**extra):
+    return SimpleNamespace(**{
+        "program": None, "file": "fixture.md", "rules": False, "asks": True, "session": None,
+        "remember": False, "record": False, "socket": None, "force": False, "no_reminder": False,
+        "queue": False, "max": 1.0, "dry_run": False, "deliver_wait": 0.0, **extra,
+    })
+
+
+def test_native_manager_inventory_is_stored_role_selection_with_typed_numbers(monkeypatch):
+    host = ManagerHost()
+    host.records[EID2] = make_record(EID2, labels={"kind": "fork", "fork_source": "manager", "manager_session": "260"})
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(oc_managers, "_pane_readers", lambda notes: ({}, lambda _: None, {}))
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
+    conversations, reads, notes = oc_managers.read_conversations(records=[])
+    assert reads["antigravity"] and not notes
+    assert set(conversations) == {EID}
+    assert conversations[EID]["numbers"] == ["260"]
+    assert all(op == "select" for op, _ in host.calls)
+    directory = state(convs=conversations, ok=reads)
+    assert oc_managers.resolve_target(directory, EID[:12])[:2] == ("260", conversations[EID])
+    assert oc_managers.current_target(directory, primary=True)["conversation"]["id"] == EID
+    assert "Antigravity (Neon)" in oc_managers.describe(conversations[EID])
+
+
+def test_native_manager_and_worker_fork_have_distinct_scoped_authority():
+    caller = oc_managers.caller_of({EID: conv(EID, "260", backend="antigravity")}, {"antigravity": True},
+                                  {"AGY_CONTEXT_EXECUTION_ID": EID}, "antigravity")
+    assert caller["manager"] and caller["numbers"] == ["260"]
+    direct = oc_managers.identity_of({**caller, "manager": False}, manager_record())
+    assert direct["kind"] == "manager" and direct["manager"]
+    fork = oc_managers.identity_of(
+        {**caller, "conversation": EID2, "manager": False},
+        make_record(EID2, labels={"kind": "fork", "fork_source": "manager", "manager_session": "260",
+                                 "result": "[ap:FORK99]"}))
+    assert fork["kind"] == "session" and fork["fork"] and not fork["manager"]
+    assert fork["stamp"] == "260" and fork["result"] == "[ap:FORK99]"
+    assert oc_managers.steer_rule(state(), None, "259", who=fork)["allowed"] is False
+    assert oc_managers.steer_rule(state(), None, "260", who=fork)["allowed"] is True
+    conductor_fork = oc_managers.identity_of(
+        {**caller, "manager": False},
+        make_record(labels={"kind": "fork", "fork_source": "conductor", "manager_session": "260"}))
+    assert not conductor_fork["fork"] and not conductor_fork["manager"] and conductor_fork["stamp"] is None
+
+
+def test_native_manager_gate_is_explicit_and_ask_still_never_asks_a_manager():
+    host = ManagerHost()
+    rec = host.records[EID]
+    assert oc_steer.agy_gate(rec)[0] == "refuse"
+    assert oc_steer.agy_gate(rec, manager=True)[0] == "open"
+    assert oc_steer.agy_gate({**rec, "owner": "gone"}, manager=True)[0] == "resume"
+    with pytest.raises(oc_ask.Refused, match="Manager conversation"):
+        oc_ask.send_agy(host, EID, "A question", deadline=time.monotonic() + 1)
+    assert not host.sent
+
+
+@pytest.mark.parametrize("handle", ["primary", EID, EID[:12]])
+def test_manager_steer_routes_through_native_sender_and_keeps_dispatch_identity(monkeypatch, handle):
+    host = ManagerHost()
+    directory = state(convs={EID: conv(EID, "260", backend="antigravity")}, ok={"antigravity": True})
+    directory["caller"] = {"kind": "session", "conversation": "ses_worker", "manager": False,
+                           "label": "session ses_worker", "reply": None, "program": None, "socket": None}
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(oc_steer, "manager_record_home", lambda *a: asyncio.sleep(0, result=("[ap:HOME99]", "fixture")))
+    recorded = []
+    monkeypatch.setattr(oc_steer, "record_delivered", lambda *a, **k: asyncio.sleep(0, result=recorded.append(k) or 0))
+    dispatch, delivered = [], []
+    a = args(on_dispatch=dispatch.append, on_delivered=delivered.append)
+    code = asyncio.run(oc_steer.run_manager(a, "A fixture notice", handle, state=directory))
+    assert code == 0 and len(host.sent) == 1
+    assert host.sent[0]["only_if_idle"] is True
+    assert host.sent[0]["submitted"].startswith("session ses_worker writes:")
+    assert dispatch[0]["message_id"] == host.sent[0]["message_uuid"] == delivered[0]["message_id"]
+    assert recorded[0]["manager"]["target"] == "260"
+
+
+def test_native_manager_resume_uses_new_generation_but_old_receipt_is_query_only():
+    rec = manager_record(owner="gone", state="closed", generation=2)
+    host = ManagerHost(rec)
+    text, old = "Exact old input", "11111111-1111-4111-8111-111111111111"
+    host.receipts[(EID, old)] = {"execution_id": EID, "generation": 1, "message_uuid": old,
+                               "original": text, "submitted": text, "status": "uncertain",
+                               "consumption_unknown": True}
+    found = oc_steer.agy_send(host, EID, rec, text, message_uuid=old)
+    assert found["generation"] == 1 and found["consumption_unknown"]
+    assert not host.sent and not any(op == "resume" for op, _ in host.calls)
+    fresh = oc_steer.agy_send(host, EID, rec, "A new input")
+    assert fresh["generation"] == 3 and len(host.sent) == 1
+    assert [op for op, _ in host.calls].count("resume") == 1
+    assert oc_agy.call(host, "receipt", execution_id=EID, message_uuid=old) == found
+
+
+def test_native_manager_queue_retries_typed_busy_with_same_composed_message(monkeypatch):
+    host = ManagerHost()
+    host.send_errors.append(make_seat_busy("own_turn"))
+    rec = host.records[EID]
+    waits = []
+    monkeypatch.setattr(oc_steer, "agy_queue", lambda *a, **k: waits.append(k) or ("open", "idle", rec))
+    context = {"message": "A retained Manager notice", "header": [], "kind": "notice"}
+    result = asyncio.run(oc_steer.run_agy(
+        args(queue=True), {"host": host, "id": EID, "title": "Native Manager", "record": rec},
+        "Manager-Session-260", None, "body", None, manager=context, who={"kind": "session"}))
+    assert result == 0 and len(host.sent) == 1
+    assert waits[0]["manager"] is True
+    assert host.sent[0]["submitted"] == context["message"] and host.sent[0]["only_if_idle"]
+
+
+def test_inbox_reads_exact_native_reply_after_resume_without_current_generation_gate(monkeypatch):
+    host = ManagerHost(manager_record(generation=3))
+    mid = "22222222-2222-4222-8222-222222222222"
+    host.receipts[(EID, mid)] = {"execution_id": EID, "generation": 1, "message_uuid": mid, "completed": True}
+    host.replies[(EID, mid)] = {"completed": True, "texts": ["B0001.1 (noted)"], "message_uuid": mid}
+    monkeypatch.setattr(oc_agy, "connect", lambda **k: host)
+    assert oc_inbox_agent.wait_reply(EID, mid, deadline=time.monotonic()) == ("answered", "B0001.1 (noted)")
+    assert [op for op, _ in host.calls] == ["receipt", "turn_reply"]
+    assert all(params["message_uuid"] == mid for _, params in host.calls)
+    assert not host.sent
+
+
+def test_native_manager_doorbell_identity_and_selection_do_not_promote_its_worker_fork():
+    rec = manager_record(first_launched_at=123.0)
+    env = {"AGY_CONTEXT_EXECUTION_ID": EID, "CC_CONTEXT_EXECUTION_ID": "cc-inherited",
+           "OPENCODE_SESSION_ID": "ses_inherited"}
+    caller, note = oc_doorbell.identify_caller(
+        "Manager-Session-260", env, runtime="antigravity", agy_state=lambda eid: rec)
+    assert caller == oc_doorbell.Caller(EID, "antigravity", 123.0, "Manager-Session-260") and note is None
+    worker = make_record(EID2, labels={"kind": "fork", "fork_source": "manager", "manager_session": "260"})
+    assert oc_doorbell.identify_caller("fork", {"AGY_CONTEXT_EXECUTION_ID": EID2}, runtime="antigravity",
+                                     agy_state=lambda eid: worker) == (None, None)
+    scopes = oc_doorbells.manager_scopes([rec, worker], {rec["host_uuid"]: "Renamed native Manager"})
+    assert set(scopes) == {EID} and scopes[EID]["numbers"] == {"260"}
+    selection = SimpleNamespace(all=False, manager=EID[:12], session=None)
+    assert oc_doorbells.select_managers(selection, None, [], scopes, env) == ([EID], {"260"})
+    selection.manager = None
+    assert oc_doorbells.select_managers(selection, None, [], scopes, env, runtime="antigravity") == ([EID], {"260"})
+    assert oc_doorbells.command_calls(f"bash oc.sh seat wait --fork {EID2} --max 3000")[0]["target"] == EID2

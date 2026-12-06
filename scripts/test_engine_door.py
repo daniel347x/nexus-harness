@@ -4,6 +4,7 @@ oc_steer's exact-receipt sends (run here against a fake host and a fake OpenCode
 from __future__ import annotations
 
 import itertools
+import uuid
 
 import pytest
 
@@ -333,3 +334,173 @@ def test_the_opencode_adapter_prompts_with_the_pinned_id_and_reads_its_evidence(
     assert queued.message_id.startswith("msg_") and prompts[0]["metadata"]["stamp"]["kind"] == "steer"
     gone = door.send("ses_gone", "x", key="gone", label="Inbox-037")
     assert gone.state == "refused" and "404" in gone.detail and door.receipt("gone") is None
+
+
+# --------------------------------------------------------------------- the Antigravity adapter, on a fake native host
+
+AGY = "agy-11111111-2222-4333-8444-555555555555"
+OTHER_AGY = "agy-99999999-2222-4333-8444-555555555555"
+
+
+class FakeAgyHost:
+    """The native host ABI the adapter reaches through oc_agy: state, receipt, send and resume, with the receipts the
+    host holds for exact message UUIDs (never a synthetic ACP process)."""
+
+    def __init__(self, record: dict | None = None):
+        self.health = {"antigravity_interface": True, "antigravity_send_only_if_idle": True,
+                       "antigravity_native_resume": True}
+        self.record = dict(record or {"execution_id": AGY, "owner": "owned", "state": "ready", "role": "Manager",
+                                      "generation": 3, "durability": "verified", "own_turn": "idle",
+                                      "ready": True, "last_input_uuid": "u0"})
+        self.receipts: dict[str, dict] = {}     # message uuid → the host's exact receipt
+        self.receipt_flags: dict = {"consumed": True}   # consumed · completed · consumption_unknown · status …
+        self.receipt_submitted: str | None = None   # a body the host claims to hold, when it is not ours
+        self.calls: list[tuple[str | None, dict]] = []
+        self.send_calls: list[dict] = []
+        self.busy = False                       # the host's typed SendBusy on an only-if-idle send
+        self.lose_reply = False                 # the reply is lost after durable admission
+
+    def call(self, method, operation=None, **params):
+        assert method == "antigravity", f"unexpected host call {method!r}"
+        self.calls.append((operation, dict(params)))
+        if operation == "state":
+            return dict(self.record) if params.get("execution_id") == self.record["execution_id"] else None
+        if operation == "receipt":
+            receipt = self.receipts.get(params.get("message_uuid"))
+            return dict(receipt) if receipt is not None else None
+        if operation == "resume":
+            assert params.get("execution_id") == self.record["execution_id"]
+            self.record = {**self.record, "owner": "owned", "state": "ready", "own_turn": "idle", "ready": True,
+                           "generation": self.record["generation"] + 1}
+            return dict(self.record)
+        if operation == "send":
+            if self.busy:
+                raise oc_backend.SeatBusy("busy", "own_turn")
+            self.send_calls.append(dict(params))
+            mid = params["message_uuid"]
+            submitted = self.receipt_submitted if self.receipt_submitted is not None else params["submitted"]
+            receipt = {"execution_id": params["execution_id"], "message_uuid": mid,
+                       "original": params["original"], "submitted": submitted}
+            receipt.update(self.receipt_flags)
+            self.receipts[mid] = receipt
+            if self.lose_reply:
+                raise TimeoutError("the reply was lost after admission")
+            return dict(receipt)
+        raise AssertionError(f"unexpected Antigravity operation {operation!r}")
+
+
+def agy_door(monkeypatch, record: dict | None = None) -> tuple[Door, FakeAgyHost]:
+    from engine.door import AgyAdapter
+
+    host = FakeAgyHost(record)
+    monkeypatch.setattr(oc_backend, "connect", lambda *args, **kw: host)
+    return Door(Store.memory(), {"antigravity": AgyAdapter()}), host
+
+
+def test_the_antigravity_adapter_sends_the_minted_uuid_through_the_idle_gate(monkeypatch):
+    door, host = agy_door(monkeypatch)
+    receipt = door.send(AGY, "Check-in due.", key="k", label="Inbox-037", when="idle")
+    assert (receipt.state, receipt.session, receipt.key) == ("delivered", AGY, "k")
+    assert str(uuid.UUID(receipt.message_id)) == receipt.message_id      # the Door's pre-chosen native UUID
+    send = host.send_calls[0]
+    assert (send["execution_id"], send["message_uuid"], send["generation"]) == (AGY, receipt.message_id, 3)
+    assert send["only_if_idle"] is True
+    assert send["submitted"] == "Inbox-037 writes: Check-in due. (from Inbox-037, not Dan)"
+    assert send["stamp"]["kind"] == "steer"
+    assert door.send(AGY, "Check-in due.", key="k", label="Inbox-037", when="idle") == receipt
+    assert len(host.send_calls) == 1
+
+
+@pytest.mark.parametrize("when", ["now", "idle"])
+def test_the_antigravity_adapter_never_sends_into_a_busy_turn_and_frees_the_first_key(monkeypatch, when):
+    door, host = agy_door(monkeypatch, {"execution_id": AGY, "owner": "owned", "state": "ready", "role": "Manager",
+                                        "generation": 3, "durability": "verified", "own_turn": "running"})
+    refused = door.send(AGY, "x", key="k", label="Inbox-037", when=when)
+    assert (refused.state, refused.message_id) == ("refused", None) and "busy" in refused.detail
+    assert host.send_calls == [] and door.receipt("k") is None
+    host.record["own_turn"] = "idle"
+    receipt = door.send(AGY, "x", key="k", label="Inbox-037", when=when)
+    assert (receipt.state, receipt.session) == ("delivered", AGY)
+    assert host.send_calls[0]["only_if_idle"] is True
+
+
+def test_the_antigravity_hosts_own_busy_refusal_frees_the_key_and_sends_nothing(monkeypatch):
+    door, host = agy_door(monkeypatch)
+    host.busy = True
+    refused = door.send(AGY, "x", key="k", label="Inbox-037", when="idle")
+    assert refused.state == "refused" and "busy" in refused.detail and "own_turn" in refused.detail
+    assert host.send_calls == [] and host.receipts == {} and door.receipt("k") is None
+    host.busy = False
+    assert door.send(AGY, "x", key="k", label="Inbox-037", when="idle").state == "delivered"
+    assert len(host.send_calls) == 1
+
+
+@pytest.mark.parametrize("flags, state", [
+    ({"consumed": True}, "delivered"),
+    ({"completed": True}, "delivered"),
+    ({"consumption_unknown": True}, "uncertain"),
+    ({"status": "accepted"}, "pending"),
+])
+def test_the_antigravity_receipt_translation_is_exact(monkeypatch, flags, state):
+    door, host = agy_door(monkeypatch)
+    host.receipt_flags = dict(flags)
+    receipt = door.send(AGY, "hello", key="k", label="Inbox-037")
+    assert (receipt.state, receipt.message_id) == (state, host.send_calls[0]["message_uuid"])
+
+
+def test_the_antigravity_receipt_keeps_the_submitted_bytes_so_a_different_body_is_never_acknowledged(monkeypatch):
+    door, host = agy_door(monkeypatch)
+    host.receipt_submitted = "someone else's words"
+    receipt = door.send(AGY, "hello", key="k", label="Inbox-037")
+    assert receipt.state == "uncertain" and "different body" in receipt.detail
+    seen = door._adapter(AGY).look(AGY, receipt.message_id)
+    assert seen is not None and seen.text == "someone else's words"
+    assert door.send(AGY, "hello", key="k", label="Inbox-037").state == "uncertain"
+    assert len(host.send_calls) == 1
+
+
+@pytest.mark.parametrize("field, wrong", [("execution_id", OTHER_AGY), ("message_uuid", "agy-not-the-sent-uuid")])
+def test_a_receipt_for_another_execution_or_message_uuid_is_never_acknowledged(monkeypatch, field, wrong):
+    door, host = agy_door(monkeypatch)
+    host.receipt_flags = {"status": "accepted"}
+    pending = door.send(AGY, "hello", key="k", label="Inbox-037")
+    assert pending.state == "pending"
+    host.receipts[pending.message_id][field] = wrong
+    assert door.receipt("k").state in ("pending", "uncertain")      # never delivered, and never re-sent
+    assert len(host.send_calls) == 1
+
+
+def test_the_antigravity_lost_reply_is_reconciled_by_the_exact_receipt_never_another_uuid(monkeypatch):
+    door, host = agy_door(monkeypatch)
+    host.lose_reply = True
+    receipt = door.send(AGY, "hello", key="k", label="Inbox-037")
+    assert (receipt.state, receipt.message_id) == ("delivered", host.send_calls[0]["message_uuid"])
+    lookups = [params for operation, params in host.calls if operation == "receipt"]
+    assert lookups and {params.get("message_uuid") for params in lookups} == {receipt.message_id}
+    assert door.send(AGY, "hello", key="k", label="Inbox-037") == receipt
+    assert len(host.send_calls) == 1
+
+
+def test_an_old_generation_receipt_stays_reachable_after_a_resume(monkeypatch):
+    door, host = agy_door(monkeypatch)
+    first = door.send(AGY, "hello", key="first", label="Inbox-037")
+    assert first.state == "delivered"
+    host.record.update(owner="gone", state="closed")
+    second = door.send(AGY, "again", key="second", label="Inbox-037")
+    assert second.state == "delivered" and host.send_calls[-1]["generation"] == 4
+    seen = door._adapter(AGY).look(AGY, first.message_id)      # the pre-resume generation's receipt, still readable
+    assert seen is not None and seen.state == "delivered"
+    lookups = [params for operation, params in host.calls if operation == "receipt"]
+    assert lookups and all("generation" not in params for params in lookups)
+
+
+def test_a_gone_antigravity_manager_is_resumed_before_the_one_send(monkeypatch):
+    door, host = agy_door(monkeypatch, {"execution_id": AGY, "owner": "gone", "state": "closed", "role": "Manager",
+                                        "generation": 3, "durability": "verified", "own_turn": "idle",
+                                        "last_input_uuid": "u0"})
+    receipt = door.send(AGY, "hello", key="k", label="Inbox-037")
+    assert receipt.state == "delivered"
+    operations = [operation for operation, _ in host.calls]
+    assert "resume" in operations and operations.index("resume") < operations.index("send")
+    assert [params.get("execution_id") for operation, params in host.calls if operation == "resume"] == [AGY]
+    assert host.send_calls[0]["execution_id"] == AGY and host.send_calls[0]["generation"] == 4

@@ -785,20 +785,19 @@ def test_antigravity_conductor_identity_uses_standing_role_or_role_conductor_and
 
 def test_antigravity_conductor_never_satisfies_manager_tests_or_gains_manager_rights():
     cid = "agy-aaaa1111-2222-4333-8444-555566667777"
-    # caller_of never marks antigravity as a manager even if cid somehow appeared in convs
-    c = oc_managers.caller_of({cid: conv(cid, "260", backend="antigravity")}, {"claude": True, "opencode": True},
+    # A non-Manager is absent from the typed Manager inventory, even if its display title mentions one.
+    c = oc_managers.caller_of({}, {"antigravity": True},
                               {"AGY_CONTEXT_EXECUTION_ID": cid}, "antigravity")
     assert c["manager"] is False and c["backend"] == "antigravity"
 
-    # identity_of never grants Manager or Manager-fork rights to Antigravity under any role or label combination
+    # Conductor, worker, helper and unread identities gain no Manager authority.
     for rec in (
         {"role": "worker", "program": "[ap:PROG01]",
          "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 1}},
         {"role": "conductor", "program": "[ap:PROG01]",
          "labels": {"registry_n": 1, "kind": "fork", "fork_source": "manager", "manager_session": "260"}},
-        {"role": "Manager", "program": "[ap:PROG01]",
-         "labels": {"standing_role": "conductor", "registry_n": 1}},
-        {"role": "Manager", "labels": {"manager_session": "260"}},
+        {"role": "worker", "labels": {"manager_session": "260", "title": "Manager-Session-260"}},
+        {"role": "worker", "labels": {"kind": "helper", "manager_session": "260"}},
         None,
     ):
         who = oc_managers.identity_of(c, rec)
@@ -826,6 +825,9 @@ def test_antigravity_conductor_never_satisfies_manager_tests_or_gains_manager_ri
 
 
 def test_app_launched_manager_without_host_label_resolves_via_typed_session_names(tmp_path, monkeypatch):
+    import oc_agy
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(oc_agy, "call", lambda *a, **k: {"rows": []})
     import sys
     sys.path.append(str(oc_managers.REPO / "transcription-pane"))
     from claude_launch import SessionNames

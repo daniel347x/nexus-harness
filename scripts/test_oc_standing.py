@@ -60,6 +60,90 @@ def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatc
     assert standing.read_session(INBOX_ID).alive is None
 
 
+# --------------------------------------------------------------------- the native Antigravity identity
+
+AGY_ID = "agy-11111111-2222-4333-8444-555555555555"
+
+
+class FakeAgyHost:
+    """The small native record read_session reads: antigravity state by exact execution id (no ACP process)."""
+
+    def __init__(self, record: dict):
+        self.record = record
+        self.health = {"antigravity_interface": True}
+
+    def call(self, method, operation=None, **params):
+        assert (method, operation) == ("antigravity", "state")
+        return dict(self.record) if params.get("execution_id") == self.record["execution_id"] else None
+
+
+def agy_record(**fields) -> dict:
+    return {"execution_id": AGY_ID, "owner": "owned", "state": "ready", "role": "Manager", "generation": 3,
+            "durability": "verified", "native_session_id": "native-0001", "last_input_uuid": "u0", **fields}
+
+
+def agy_host(monkeypatch, record: dict | None = None, *, error: Exception | None = None) -> list:
+    """Patch the native host and record every OpenCode read: an agy- session must never fall through to one."""
+    import oc_agy
+    import oc_client
+
+    if error is not None:
+        def connect(*_a, **_k):
+            raise error
+    else:
+        host = FakeAgyHost(record or agy_record())
+
+        def connect(*_a, **_k):
+            return host
+    monkeypatch.setattr(oc_agy, "connect", connect)
+    looked = []
+    monkeypatch.setattr(oc_client, "oc_request", lambda *a, **k: (looked.append((a, k)), (404, {}))[1])
+    return looked
+
+
+@pytest.mark.parametrize("runtime, variable, expected", [
+    ("claude", "CC_CONTEXT_EXECUTION_ID", ALLOCATOR_ID),
+    ("opencode", "OPENCODE_SESSION_ID", INBOX_ID),
+    ("antigravity", "AGY_CONTEXT_EXECUTION_ID", AGY_ID),
+])
+def test_caller_session_follows_the_nearest_runtime(monkeypatch, runtime, variable, expected):
+    import oc_doorbell
+
+    monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env: runtime)
+    for name, value in (("CC_CONTEXT_EXECUTION_ID", "cc-99999999-0000-0000-0000-000000000009"),
+                        ("OPENCODE_SESSION_ID", "ses_other0001"),
+                        ("AGY_CONTEXT_EXECUTION_ID", "agy-99999999-2222-4333-8444-555555555555"),
+                        (variable, expected)):
+        monkeypatch.setenv(name, value)
+    assert standing.caller_session() == expected
+
+
+@pytest.mark.parametrize("state", ["ready", "launching", "initializing"])
+def test_an_antigravity_session_reads_alive_from_its_own_host_never_opencode(monkeypatch, state):
+    looked = agy_host(monkeypatch, agy_record(state=state))
+    assert standing.read_session(AGY_ID).alive is True
+    assert looked == []
+
+
+@pytest.mark.parametrize("case", ["ownership-unknown", "unread-host"])
+def test_antigravity_liveness_is_unknown_not_an_opencode_404(monkeypatch, case):
+    import oc_backend
+
+    if case == "ownership-unknown":
+        looked = agy_host(monkeypatch, agy_record(owner="unknown"))
+    else:
+        looked = agy_host(monkeypatch, error=oc_backend.SeatError("no Antigravity host", oc_backend.EXIT_NO_HOST))
+    assert standing.read_session(AGY_ID).alive is None
+    assert looked == []
+
+
+def test_a_proved_gone_antigravity_manager_reads_as_resumable(monkeypatch):
+    agy_host(monkeypatch, agy_record(owner="gone", state="closed"))
+    gone = standing.read_session(AGY_ID)
+    assert (gone.alive, gone.can_resume) == (False, True)
+    assert standing.read_session(AGY_ID, resumable=True).alive is True
+
+
 @pytest.fixture
 def recovery(monkeypatch):
     """Seats' tenures for both held roles (the store is who holds them), the inbox alive, the allocator proved gone,

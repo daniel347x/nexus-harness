@@ -81,10 +81,10 @@ class Adapter(Protocol):
 #   id=engine@Door,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one door into a session (spec D0GOY0 §4): send(session, text, key, label, when) composes the label with oc_steer.compose and steer_stamp, lets its injected message hook (attach, R1 of the LOCK 9KTKSP: the keeper installs the Switchboard's digest; the Door imports neither the Switchboard nor Meta) add to a new message and marks its lines taken on a delivered or pending receipt, records the message id and recipient through store.once(key) before the send, sends through the Claude or OpenCode adapter (oc_steer's exact-receipt sends), and reconciles a retry or receipt(key) by that exact id: never a second message. Receipt states delivered · pending · uncertain · refused (nothing sent; the key is free again).,
+#   comment=The engine's single keyed delivery door composes shared labels and stamps, retains store.once intent before sending through the Claude OpenCode or Antigravity adapter, and reconciles the exact message id and body; pending or uncertain input is never replaced, while a definite first-attempt refusal frees its key for the existing caller retry.,
 # ]
 class Door:
-    """The one way the engine's modules send into a session, once per key."""
+    """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy."""
 
     def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None, *, attach=None):
         self.store = store
@@ -179,17 +179,19 @@ class Door:
     # ------------------------------------------------------------------ hidden
 
     def _adapter(self, session: str) -> Adapter:
+        """Select the existing runtime owner from an explicit execution id, including native agy ids."""
         if not isinstance(session, str):
             raise ValueError("a session is its exact id")
-        backend = "claude" if session.startswith("cc-") else "opencode" if session.startswith("ses_") else None
+        backend = ("claude" if session.startswith("cc-") else "opencode" if session.startswith("ses_")
+                   else "antigravity" if session.startswith("agy-") else None)
         if backend is None:
-            raise ValueError(f"{session!r} is not an exact session id (cc-… for Claude, ses_… for OpenCode)")
+            raise ValueError(f"{session!r} is not an exact session id (cc-…, ses_… or agy-…)")
         if self._adapters is None:
             import os
             if os.environ.get(SENDS_ENV) == "off":   # never a live session from a test that forgot its fakes
-                self._adapters = {"claude": _Off("claude"), "opencode": _Off("opencode")}
+                self._adapters = {b: _Off(b) for b in ("claude", "opencode", "antigravity")}
             else:
-                self._adapters = {"claude": ClaudeAdapter(), "opencode": OpenCodeAdapter()}
+                self._adapters = {"claude": ClaudeAdapter(), "opencode": OpenCodeAdapter(), "antigravity": AgyAdapter()}
         return self._adapters[backend]
 
     def _settle(self, act, native: Native, *, retry: bool) -> Receipt:
@@ -354,6 +356,72 @@ def _claude_native(receipt: dict) -> Native:
         return Native("uncertain", f"the host cannot confirm delivery ({receipt.get('status') or 'released'}); "
                                    "never replayed", text)
     return Native("pending", "accepted and durable on the host, not yet acknowledged by Claude", text)
+
+
+# @beacon[
+#   id=engine@AgyAdapter,
+#   slice_labels=opc-engine,opc-manager,opc-claude-seats,
+#   kind=ast,
+#   comment=The single native Door adapter for Managers and future standing consumers: exact UUID lookup before idle admission, shared agy_send and same-execution resume, typed busy as unsent retry, and consumed completed uncertain or accepted receipt translation without replay or a current-generation lookup gate.,
+# ]
+class AgyAdapter:
+    """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""
+    backend = "antigravity"
+
+    def mint(self) -> str:
+        return str(uuid.uuid4())
+
+    def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
+        """Admit one exact input; a busy first attempt is unsent and the existing Door caller may retry its key."""
+        import oc_agy
+        import oc_backend
+        import oc_steer
+        try:
+            host = oc_agy.connect(wait=False)
+            old = oc_agy.call(host, "receipt", execution_id=session, message_uuid=message_id)
+            if old is not None:
+                return _agy_native(old, session, message_id)
+            record = oc_agy.state(host, session)
+            if record is None:
+                return Native("refused", "no native execution: nothing sent")
+            verdict, reason = oc_steer.agy_gate(record, manager=True)
+        except Exception as error:  # noqa: BLE001 — no Send was attempted
+            return Native("refused", f"the Antigravity host could not be read before the send: {_one_line(error)}")
+        if verdict in ("refuse", "wait"):
+            return Native("refused", f"{'busy' if verdict == 'wait' else 'refuse'}: {reason}")
+        try:
+            receipt = oc_steer.agy_send(host, session, record, message, stamp=stamp, message_uuid=message_id)
+        except oc_backend.SeatBusy as busy:
+            return Native("refused", f"busy ({busy.reason}): nothing was delivered")
+        except oc_backend.SeatError as error:
+            seen = _quietly(self.look, session, message_id)
+            if isinstance(seen, Native):
+                return seen
+            if error.lost or error.exit_code == oc_backend.EXIT_UNKNOWN or isinstance(seen, str):
+                return Native("uncertain", f"native input outcome unknown ({_one_line(error)}); query only, never replayed")
+            return Native("refused", f"the native host refused it: {_one_line(error)}")
+        return _agy_native(receipt, session, message_id)
+
+    def look(self, session: str, message_id: str) -> Native | None:
+        """Query this exact receipt across native resume; its original generation remains the witness."""
+        import oc_agy
+        receipt = oc_agy.call(oc_agy.connect(wait=False), "receipt", execution_id=session, message_uuid=message_id)
+        return _agy_native(receipt, session, message_id) if receipt is not None else None
+
+
+def _agy_native(receipt: dict, session: str, message_id: str) -> Native:
+    """Translate exact native consumption evidence, retaining submitted bytes for the Door's comparison."""
+    import oc_agy
+    if (not isinstance(receipt, dict) or receipt.get("execution_id") != session
+            or receipt.get("message_uuid") != message_id):
+        return Native("uncertain", "the native receipt names a different execution or message UUID; never replayed")
+    text = receipt.get("submitted") if isinstance(receipt.get("submitted"), str) else None
+    state = oc_agy.receipt_state(receipt)
+    if state in ("completed", "consumed"):
+        return Native("delivered", f"Antigravity {state} this input", text)
+    if state == "consumption_unknown" or state in ("uncertain", "cancelled", "withheld"):
+        return Native("uncertain", f"native consumption is {state}; query only, never replayed", text)
+    return Native("pending", f"native receipt {state}: accepted input is not yet consumed", text)
 
 
 class OpenCodeAdapter:

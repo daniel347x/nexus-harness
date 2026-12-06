@@ -21,6 +21,7 @@ from engine.store import FILE_NAME, Store
 
 SCRIPTS = Path(__file__).resolve().parent
 A, B, C = "cc-aaaaaaaa-0000-0000-0000-000000000001", "ses_bbbbbbbbbbbbbbbb", "cc-cccccccc-0000-0000-0000-000000000003"
+AGY = "agy-11111111-2222-4333-8444-555555555555"
 
 
 def seats(roles=None) -> Seats:
@@ -157,6 +158,16 @@ def test_a_retired_holder_is_told_so_and_a_stranger_holds_nothing():
     assert s.holds("allocator", A).refusal == "You do not hold the allocator (nobody holds the allocator); nothing changed."
     s.hand_over("inbox", to=A)   # a retired session can be handed the role again, explicitly: a new tenure
     assert s.holds("inbox", A).ok and s.holds("inbox", A).tenure.title == "Inbox-003"
+
+
+def test_backend_of_reads_an_antigravity_session_id_and_a_handover_records_it():
+    from engine.seats.tenures import backend_of
+
+    assert backend_of(AGY) == "antigravity"
+    s = seats()
+    tenure = s.hand_over("allocator", to=AGY, page="[ap:AGY001]")
+    assert (tenure.backend, tenure.session, tenure.title) == ("antigravity", AGY, "Allocator-001")
+    assert s.holder("allocator") == tenure
 
 
 def test_one_open_tenure_per_role_under_concurrent_hand_over_from_separate_processes(tmp_path):
@@ -412,6 +423,30 @@ def test_a_page_or_session_of_an_ended_tenure_redirects_to_the_holder_now_and_na
     assert s.resolve("[ap:PROG01]").kind == "program"            # not a role's page: oc_steer relays it
     assert s.resolve("program:[ap:PROG01]").target == "[ap:PROG01]"
     assert [m["session"] for m in backend.sent] == [A, B]        # A: only its stand-down line
+
+
+def test_an_exact_antigravity_uuid_names_its_tenure_and_redirects_after_handover():
+    s, _ = wired()
+    assert s.resolve(AGY).kind == "session"      # an exact agy UUID is a session address, not a program handle
+    s.hand_over("allocator", to=AGY, page="[ap:AGY001]", now=1_000)
+    current = s.resolve(AGY)
+    assert (current.role, current.holder.session, current.redirect) == ("allocator", AGY, None)
+    s.hand_over("allocator", to=B, page="[ap:AGY002]", now=19_080, tell=False)
+    retired = s.resolve(AGY)
+    assert (retired.named.title, retired.holder.session) == ("Allocator-001", B)
+    assert retired.redirect == (f"{AGY} is Allocator-001's session (handed over 05:18 UTC); delivered to the "
+                                "allocator, Allocator-002.")
+    assert s.resolve("agy-not-a-uuid").kind == "program"         # exactly an agy UUID, never any agy- prefix
+
+
+def test_an_antigravity_primary_is_adopted_as_the_manager_with_its_backend():
+    s, _ = wired()
+    tenure = s.hand_over("primary", to=AGY, page="[ap:MDOCK1]", title="Manager-Session-342", ending="adopted")
+    assert (tenure.backend, tenure.session, tenure.title, tenure.number) == (
+        "antigravity", AGY, "Manager-Session-342", 1)
+    manager = s.resolve("manager")
+    assert (manager.role, manager.holder.session, manager.holder.title) == (
+        "primary", AGY, "Manager-Session-342")
 
 
 def test_nothing_is_delivered_to_a_retired_holder_even_when_the_role_changes_hands_mid_send():

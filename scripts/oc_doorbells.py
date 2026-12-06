@@ -51,7 +51,7 @@ from oc_client import oc_get, oc_list, oc_recent_messages
 from oc_unbog import session_name
 
 REPO = Path(__file__).resolve().parent.parent
-SESSION_ID = re.compile(r"(?:(?:cc-|ses_)[\w-]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
+SESSION_ID = re.compile(r"(?:(?:cc-|agy-|ses_)[\w-]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
 CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TERMINAL = {"completed", "failed", "killed", "stopped"}
 SHELL_HISTORY = 60                       # bounded recent assistant messages, one Manager, for a shell → tool-call join
@@ -175,13 +175,14 @@ def related_claude(call, records, bells, registry=(), now=None):
 #   id=oc-doorbells@manager_number,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=One typed Manager-Session number reader for a Claude Manager record: immutable host labels.manager_session, else record.manager_session, else the Manager App SessionNames typed manager_session field for native_uuid; never parses display titles or transcript prose.,
+#   comment=One typed Manager number reader for either native runtime: immutable labels.manager_session, record.manager_session, then SessionNames by the Claude native UUID or Antigravity host UUID; never display titles or transcript prose.,
 # ]
 def manager_number(record, session_numbers=None):
-    """Normalized typed Manager-Session number ('363' or '363-a') for one Claude Manager record, or None."""
+    """Typed Manager number for a native Manager, using host identity rather than Antigravity conversation identity."""
     labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
     eid = str(record.get("execution_id") or "")
-    native_uuid = record.get("native_uuid") or (eid[3:] if eid.startswith("cc-") else "")
+    native_uuid = ((record.get("host_uuid") or eid[4:]) if eid.startswith("agy-")
+                   else record.get("native_uuid") or (eid[3:] if eid.startswith("cc-") else ""))
     mapped = session_numbers.get(native_uuid) if isinstance(session_numbers, dict) and native_uuid else None
     return number(labels.get("manager_session")) or number(record.get("manager_session")) or number(mapped)
 
@@ -190,19 +191,22 @@ def manager_number(record, session_numbers=None):
 #   id=oc-doorbells@manager_scopes,
 #   slice_labels=opc-basic,opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=Claude Manager scopes keyed by execution_id: host role Manager is authority; the Manager-Session number comes solely from manager_number (host labels.manager_session, record.manager_session, or typed SessionNames.manager_sessions()[native_uuid]), never from display titles or transcript prose.,
+#   comment=Native Manager scopes keyed by exact execution id: stored role Manager is authority, manager_number supplies typed numbering, and the id selects Claude or Antigravity; worker forks are excluded irrespective of title or relay labels.,
 # ]
 def manager_scopes(records, names, read_label=lambda path: None, *, session_numbers=None):
+    """Stored Claude or Antigravity Manager records, never title-inferred workers."""
     scopes = {}
     for r in records:
-        if r.get("role") != "Manager":   # not a second Manager rule: the host's role is a Claude session's authority
+        if r.get("role") != "Manager":
             continue
         eid = r["execution_id"]
         labels = r.get("labels") or {}
-        title = names.get(r.get("native_uuid") or eid[3:]) or labels.get("title") or ""
+        native = eid.startswith("agy-")
+        identity = r.get("host_uuid") or eid[4:] if native else r.get("native_uuid") or eid[3:]
+        title = names.get(identity) or labels.get("title") or ""
         stamped = manager_number(r, session_numbers)
         nums = {stamped} - {None}
-        scopes[eid] = {"backend": "claude", "record": r, "title": title, "numbers": nums}
+        scopes[eid] = {"backend": "antigravity" if native else "claude", "record": r, "title": title, "numbers": nums}
     return scopes
 
 
@@ -244,9 +248,10 @@ def calling_runtime(env, runtime=None):
 #   id=oc-doorbells@select_managers,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The one selector for both Manager kinds: --all / --session NNN / --manager on a Claude cc- id or an OpenCode ses_ id, or the calling conversation named by its OWN runtime (nearest ancestor decides, so an inherited variable from the other runtime cannot pick the wrong Manager). A handle that is not a Manager is named, never guessed. Returns (keys, numbers).,
+#   comment=Select typed Managers on all runtimes by all, session number, explicit execution prefix or the caller's nearest runtime identity; native agy selection reuses stored Manager scopes rather than a second inventory or a display-title inference.,
 # ]
 def select_managers(args, host, records, scopes, env, opencode=None, runtime=None):
+    """Choose among already typed Manager scopes; native worker forks never become candidates."""
     # not a Manager test: it chooses among Managers already decided (is_manager_session, the host's role) (§5)
     opencode = opencode or {}
     every = {**scopes, **opencode}
@@ -259,6 +264,11 @@ def select_managers(args, host, records, scopes, env, opencode=None, runtime=Non
         return [key for key, s in every.items() if n in s["numbers"]], {n}
     handle = (args.manager or "").strip().strip("`'\"")
     if handle:
+        if handle.startswith("agy-"):
+            hits = [eid for eid in scopes if eid == handle] or [eid for eid in scopes if eid.startswith(handle)]
+            if len(hits) == 1:
+                return hits, set(scopes[hits[0]]["numbers"])
+            raise ValueError(f"{handle} names {'several native Managers; use the full id' if hits else 'no stored native Manager'}")
         hits = [sid for sid in opencode if sid == handle] or [sid for sid in opencode if sid.startswith(handle)]
         if len(hits) == 1:
             return [hits[0]], set(opencode[hits[0]]["numbers"])
@@ -275,6 +285,11 @@ def select_managers(args, host, records, scopes, env, opencode=None, runtime=Non
             raise ValueError(f"{eid} is not a host Manager conversation; use --manager, --session or --all")
         return [eid], set(scopes[eid]["numbers"])
     runtime = calling_runtime(env, runtime)
+    if runtime == "antigravity":
+        eid = str(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
+        if eid not in scopes or scopes[eid].get("backend") != "antigravity":
+            raise ValueError(f"{eid or 'the caller'} is not a stored Antigravity Manager; use --manager, --session or --all")
+        return [eid], set(scopes[eid]["numbers"])
     if runtime == "opencode":
         sid = str(env.get("OPENCODE_SESSION_ID") or "")
         if not sid.startswith("ses_"):
@@ -295,7 +310,7 @@ def select_managers(args, host, records, scopes, env, opencode=None, runtime=Non
         if eid not in scopes:
             raise ValueError(f"{eid} is not a host Manager conversation; use --manager, --session or --all")
         return [eid], set(scopes[eid]["numbers"])
-    raise ValueError("no calling Manager in CC_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID; "
+    raise ValueError("no calling Manager in CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID; "
                      "use --manager, --session NNN or --all")
 
 
@@ -453,6 +468,37 @@ def live_tasks(host, managers, scopes, records):
                           "description": "; ".join(descriptions), "targets": targets, "command": command,
                           "label": task.get("description") or source.get("description") or "",
                           "note": note, "source": source.get("name") or task.get("task_type")})
+    return bells, notes
+
+
+# @beacon[
+#   id=oc-doorbells@agy_tasks,
+#   slice_labels=opc-manager,opc-claude-seats,
+#   kind=ast,
+#   comment=Read native Manager task facts from the existing state owner and display their actual coverage; do not reconstruct commands from transcript prose or infer targets from task ids, and keep registered waiter coverage separate.,
+# ]
+def agy_tasks(host, managers):
+    """Native task inventory, with honest unknown target or coverage when the host supplies no command evidence."""
+    import oc_agy
+    bells, notes = [], []
+    for eid in managers:
+        try:
+            record = oc_agy.state(host, eid) or {}
+            tasks = record.get("tasks") or {}
+            if record.get("owner") != "owned":
+                notes.append(f"{eid}: native task liveness {record.get('owner') or 'UNKNOWN'}; no live task claimed")
+                continue
+            if tasks.get("coverage") != "complete":
+                notes.append(f"{eid}: native task coverage UNKNOWN; listed tasks are only observed facts")
+            for task in tasks.get("items") or []:
+                if task.get("state") in TERMINAL:
+                    continue
+                bells.append({"manager": eid, "id": task.get("id") or "unknown task", "task": task,
+                              "kind": "background task", "description": "target unavailable", "targets": [],
+                              "command": None, "label": "", "note": "native task command is not exposed",
+                              "source": "manage_task"})
+        except oc_backend.SeatError as error:
+            notes.append(f"{eid}: native task inventory UNKNOWN ({plain(error)})")
     return bells, notes
 
 
@@ -634,9 +680,14 @@ def registry_watchers(session, waiters):
 
 
 def sessions_from(records, opencode):
+    """Project existing host cards through each runtime's shared session adapter, preserving launch metadata."""
     sessions = []
     for r in records:
-        s = session_of(r)
+        if str(r.get("execution_id") or "").startswith("agy-"):
+            from engine.meta.rules import agy_session
+            s = agy_session(r)
+        else:
+            s = session_of(r)
         s["metadata"].update(r.get("labels") or {})
         s["role"], s["record"] = r.get("role"), r
         sessions.append(s)
@@ -855,8 +906,11 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
         scope = scopes[eid]
         title = plain(scope["title"])
         if not title:
-            title = session_name(scope["record"]) if scope.get("backend") == "claude" else "OpenCode Manager"
-        lines.append(f"  {eid} · {title}" + (" (OpenCode)" if scope.get("backend") == "opencode" else ""))
+            title = session_name(scope["record"]) if scope.get("backend") == "claude" else (
+                "Antigravity Manager" if scope.get("backend") == "antigravity" else "OpenCode Manager")
+        lines.append(f"  {eid} · {title}" + (
+            " (Antigravity)" if scope.get("backend") == "antigravity" else
+            " (OpenCode)" if scope.get("backend") == "opencode" else ""))
         own = [b for b in bells if b["manager"] == eid]
         if not own:
             lines.append("    (none)")
@@ -913,14 +967,15 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only doorbell inventory for BOTH Manager kinds: the Claude records asked, never every record (host_records: the Managers, v1 live, a recent window; then related_records for the ids, launchers and programs the listing names; fast attempts, a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; unwatched starts end with the one wake line. The engine's watches (its keeper and each watched program, owner the Manager on duty, oc_inbox_agent.watch_report) are listed beside them, and a start the engine watches counts as watched; never registers waits or controls anything.,
+#   comment=Read-only Manager doorbell inventory across Claude OpenCode and Antigravity: reuse stored native role and parent selections, existing runtime task readers and lock-free waiter proof, retain independent backend UNKNOWNs, and list engine watches without registering sending or re-arming anything.,
 # ]
 def main(argv=None, *, environ=None):
+    """List selected typed Managers and their existing task or waiter evidence on each runtime."""
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)
     selectors = parser.add_mutually_exclusive_group()
-    selectors.add_argument("--manager", help="a Claude cc- id or an OpenCode ses_ id (a unique prefix works)")
-    selectors.add_argument("--session", help="Manager-Session number NNN (a provenance label on both kinds)")
-    selectors.add_argument("--all", action="store_true", help="every Manager, Claude and OpenCode")
+    selectors.add_argument("--manager", help="a cc-, agy- or ses_ Manager id (a unique prefix works)")
+    selectors.add_argument("--session", help="Manager-Session number NNN (a typed provenance label)")
+    selectors.add_argument("--all", action="store_true", help="every Manager on each runtime")
     args = parser.parse_args(argv)
     env = os.environ if environ is None else environ
     runtime = oc_doorbell.nearest_runtime(env) if environ is None else None
@@ -939,7 +994,7 @@ def main(argv=None, *, environ=None):
         except (oc_backend.SeatError, OSError, HostError) as e:
             host, call = None, None
             asking = calling_runtime(env, runtime)
-            explicit_claude = bool(args.manager) and not str(args.manager).strip().startswith("ses_")
+            explicit_claude = bool(args.manager) and not str(args.manager).strip().startswith(("ses_", "agy-"))
             if explicit_claude or (not args.manager and not args.all and args.session is None and asking == "claude"):
                 raise
             notes.append("Claude host UNKNOWN: " + (plain(e) or type(e).__name__)
@@ -962,6 +1017,22 @@ def main(argv=None, *, environ=None):
         session_names = SessionNames()
         scopes = manager_scopes(records, session_names.all(), read_label,
                                 session_numbers=session_names.manager_sessions())
+        agy_host, agy_records, agy_scopes = None, [], {}
+        try:
+            import oc_agy
+            agy_host = oc_agy.connect(env.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
+            selected = oc_agy.call(agy_host, "select", by="role", value="Manager")
+            if not isinstance(selected, dict) or not isinstance(selected.get("rows"), list):
+                raise ValueError("unexpected stored native Manager selection")
+            agy_records = selected["rows"]
+            agy_scopes = manager_scopes(agy_records, session_names.all(),
+                                        session_numbers=session_names.manager_sessions())
+        except (oc_backend.SeatError, OSError, ValueError) as error:
+            if ((args.manager and str(args.manager).strip().startswith("agy-"))
+                    or (not args.manager and not args.all and args.session is None
+                        and calling_runtime(env, runtime) == "antigravity")):
+                raise
+            notes.append("Antigravity host UNKNOWN: " + plain(error) + "; native Manager doorbells are not listed")
         oc_scopes = opencode_managers(opencode)
         if not opencode_ok and (
                 (args.manager and str(args.manager).strip().startswith("ses_"))
@@ -970,8 +1041,9 @@ def main(argv=None, *, environ=None):
             raise ValueError("OpenCode sessions UNKNOWN; cannot resolve a Manager now. Retry when the server is "
                              "readable.")
         # The handle is resolved by the host itself (oc_backend.resolve_claude_id asks it), not among held rows.
-        managers, numbers = select_managers(args, host, None, scopes, env, oc_scopes, runtime=runtime)
+        managers, numbers = select_managers(args, host, None, {**scopes, **agy_scopes}, env, oc_scopes, runtime=runtime)
         claude_managers = [m for m in managers if m in scopes]
+        agy_managers = [m for m in managers if m in agy_scopes]
         opencode_selected = [m for m in managers if m in oc_scopes]
         coverage_bells, task_notes = ([], [])
         if host is not None:
@@ -990,9 +1062,18 @@ def main(argv=None, *, environ=None):
         oc_bells = opencode_bells(opencode_selected, shells, opencode, tool_ids=tool_ids)
         bells.extend(oc_bells)
         coverage_bells.extend(oc_bells)
-        registry = registered_waiters(env.get("OC_DOORBELL_DIR") or None) if opencode_selected else []
-        for eid in claude_managers:
-            if not args.all and not scopes[eid]["numbers"]:
+        if agy_host is not None:
+            native_bells, native_notes = agy_tasks(agy_host, agy_managers)
+            bells.extend(native_bells)
+            coverage_bells.extend(native_bells)
+            notes.extend(native_notes)
+            # Exact parent selection reuses the stored feed; no new native inventory or lifecycle oracle.
+            for eid in agy_managers:
+                children = oc_agy.call(agy_host, "select", by="parent", value=eid)
+                agy_records.extend((children or {}).get("rows") or [])
+        registry = registered_waiters(env.get("OC_DOORBELL_DIR") or None) if opencode_selected or agy_managers else []
+        for eid in claude_managers + agy_managers:
+            if not args.all and not {**scopes, **agy_scopes}[eid]["numbers"]:
                 notes.append(f"{eid}: Manager-Session attribution UNKNOWN; fresh quick seats cannot be assigned by "
                              "conversation. Use --session NNN.")
         if host is not None and (getattr(host, "health", {}).get("seat_interface") or 0) < oc_backend.SEAT_INTERFACE:
@@ -1005,12 +1086,13 @@ def main(argv=None, *, environ=None):
         except Exception as e:  # noqa: BLE001 — liveness is a separate read from the inventory
             active_oc = None
             notes.append("OpenCode active-session liveness UNKNOWN: " + (plain(e) or type(e).__name__))
-        sessions = sessions_from(records, opencode)
+        sessions = sessions_from(records + agy_records, opencode)
         normalize_targets(coverage_bells, host, None, sessions)
         if call is not None:   # the sessions the listing names beyond its starting records, asked by key
             records = related_claude(call, records, coverage_bells, registry)
-            sessions = sessions_from(records, opencode)
+            sessions = sessions_from(records + agy_records, opencode)
         active = {r["execution_id"] for r in records if oc_backend.seat_busy(r)}
+        active |= {r["execution_id"] for r in agy_records if r.get("occupied") or r.get("busy")}
         unknown = ()
         if active_oc is not None:
             active |= set(active_oc)
@@ -1019,6 +1101,10 @@ def main(argv=None, *, environ=None):
             notes.append("OpenCode active-session liveness UNKNOWN; only starts from the last 24 hours are listed.")
         from oc_seat import launched_conductors, live_manager_forks
         live_forks = opencode_live_forks(opencode_selected, opencode)
+        live_forks |= {r["execution_id"] for r in agy_records
+                       if (r.get("labels") or {}).get("fork_source") == "manager"
+                       and (r.get("parent") or (r.get("labels") or {}).get("forked_from")) in agy_managers
+                       and (r.get("occupied") or r.get("busy"))}
         if host is not None:
             for eid in claude_managers:
                 live_forks |= {r["execution_id"] for r in live_manager_forks(host, eid, records)}
@@ -1046,7 +1132,7 @@ def main(argv=None, *, environ=None):
         if call is not None and any(t not in {s["id"] for s in sessions} for t in watched if t):
             sessions = sessions + sessions_from([r for r in related_records(call, [], ids=watched)
                                                  if r["execution_id"] not in {s["id"] for s in sessions}], [])
-        print(render(managers, {**scopes, **oc_scopes}, bells, started, sessions, notes, time.time(),
+        print(render(managers, {**scopes, **agy_scopes, **oc_scopes}, bells, started, sessions, notes, time.time(),
                      coverage_bells, registry, inbox=inbox))
         return 1 if any("UNKNOWN" in n or "incomplete" in n or "liveness" in n for n in notes) else 0
     except (oc_backend.SeatError, ValueError, OSError) as e:

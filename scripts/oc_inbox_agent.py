@@ -780,8 +780,12 @@ def record_handle(output: str) -> str | None:
 
 def wait_reply(conversation: str, message_id: str, *, deadline: float) -> tuple[str, str]:
     """The primary's reply to one message, read from its own conversation (oc_ask's answer window: the turn it
-    opened, or the rest of the turn it landed in) → ("answered", text) · ("not yet" | "attention" | "unknown", why)."""
+    opened, or the rest of the turn it landed in), using native turn_reply for agy ids and its exact original UUID."""
     import oc_ask
+    if str(conversation).startswith("agy-"):
+        import oc_agy
+        return oc_ask.wait_agy(oc_agy.connect(wait=True), conversation, message_id,
+                               deadline=deadline)
     if str(conversation).startswith("cc-"):
         import oc_claude
         host = oc_claude.connect(require_seats=False, wait=True)

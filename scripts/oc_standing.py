@@ -59,10 +59,33 @@ def one_line(value, limit=240) -> str:
 #   id=oc-standing@read_session,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Standing-seat liveness reader checking Claude host state for cc- ids and falling through to OpenCode GET /api/session/{id} for everything else; has no Antigravity branch, so passing a live agy- id hits OpenCode 404 and falsely returns alive=False (gone).,
+#   comment=Read liveness from each runtime's existing owner: native agy ids never fall through to OpenCode 404, unknown remains unknown, and a proved-ended native execution can be addressed through the shared resume path when the caller asks for resumable liveness; no holder adoption or lifecycle owner is added.,
 # ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
-    """One backend read for liveness and the seat actually in use, including pre-ladder registrations."""
+    """One runtime-owner read for liveness; native unknown is never absence or an OpenCode fallback."""
+    if session.startswith("agy-"):
+        import oc_agy
+        try:
+            record = oc_agy.state(oc_agy.connect(wait=False), session)
+        except Exception as exc:  # noqa: BLE001 — an unreadable owner is not gone
+            return SessionReading(None, f"native host unreadable ({one_line(exc)})")
+        if record is None:
+            return SessionReading(False, "its Antigravity execution is gone")
+        owner, state = record.get("owner"), record.get("state")
+        agent, model = record.get("agent"), record.get("model")
+        if model and "/" not in model:
+            model = f"antigravity/{model}"
+        if owner == "owned" and state in ("registered", "ready", "launching", "initializing"):
+            return SessionReading(True, f"alive ({state})", agent, model)
+        if owner == "unknown" or owner not in ("owned", "gone"):
+            return SessionReading(None, f"native ownership unknown ({owner or 'no owner'})", agent, model)
+        if owner == "gone":
+            can_resume = bool(record.get("native_session_id")) and not record.get("start_failure")
+            if can_resume:
+                return SessionReading(resumable, "its native process ended; a message resumes it",
+                                      agent, model, can_resume=True)
+            return SessionReading(False, "its native process ended without a resumable conversation", agent, model)
+        return SessionReading(None, f"native liveness unknown ({owner} · {state})", agent, model)
     if session.startswith("cc-"):
         from oc_backend import connect
 
@@ -201,10 +224,12 @@ def reading_json(r) -> dict:
 
 
 def caller_session() -> str | None:
-    """The calling conversation's exact id, as the runtime sets it (CC_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID)."""
+    """The nearest runtime's own exact identity, including AGY_CONTEXT_EXECUTION_ID; never an inherited other runtime."""
     from oc_doorbell import nearest_runtime
     runtime = nearest_runtime(os.environ)
-    return os.environ.get("CC_CONTEXT_EXECUTION_ID" if runtime == "claude" else "OPENCODE_SESSION_ID") or None
+    key = {"claude": "CC_CONTEXT_EXECUTION_ID", "opencode": "OPENCODE_SESSION_ID",
+           "antigravity": "AGY_CONTEXT_EXECUTION_ID"}.get(runtime)
+    return os.environ.get(key) or None if key else None
 
 
 def _hhmm(ts) -> str:

@@ -1393,13 +1393,13 @@ def agy_target(handle: str) -> dict:
 #   id=oc_steer@agy_gate,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=Read-only Antigravity send-admission gate (used by oc_steer and oc_ask) mirroring Native.idle_blocker(include_tasks=False): returns open while own_turn is idle even when background tasks run (waiting), wait on not_ready/own_turn/pending_input/wake_due/retry, and refuse on Manager, owner!=owned, durability!=verified, or failed/closing/closed.,
+#   comment=Read-only native idle-send gate shared by steer ask and Door: Manager authority is explicit opt-in, a proved-ended Manager route may resume, background tasks alone do not block input, and typed ownership durability readiness or own-turn facts retain their existing admission meanings.,
 # ]
-def agy_gate(record: dict) -> tuple[str, str]:
+def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     """Can an idle-only steer reach this Antigravity session now? Mirrors Native.idle_blocker(include_tasks=False)
-    -> (verdict: 'open' | 'wait' | 'refuse', plain reason)."""
+    -> ('open' | 'resume' | 'wait' | 'refuse', reason). Manager routes opt in; inbound ask never does."""
     owner, state = record.get("owner"), record.get("state")
-    if record.get("role") == "Manager":
+    if record.get("role") == "Manager" and not manager:
         return "refuse", "a Manager conversation: only `oc.sh steer --manager` reaches one (`oc.sh managers`)"
     if owner == "unknown":
         return "refuse", ("ownership unknown: the host lost sight of its native process; no second writer until "
@@ -1408,8 +1408,9 @@ def agy_gate(record: dict) -> tuple[str, str]:
         failure = record.get("start_failure") or {}
         if failure:
             return "refuse", f"its launch failed ({failure.get('code') or 'start_failure'})"
-        return "refuse", (f"its process has ended ({state or 'gone'}): Antigravity native resume is not implemented "
-                          "yet")
+        if manager:
+            return "resume", f"its process has ended ({state or 'gone'}): resume this execution before fresh input"
+        return "refuse", f"its process has ended ({state or 'gone'}): resume it with `oc.sh seat resume` first"
     if owner != "owned":
         return "refuse", f"native owner is {owner or 'unavailable'}"
     if record.get("durability") != "verified":
@@ -1446,14 +1447,14 @@ def agy_gate(record: dict) -> tuple[str, str]:
 #   id=oc_steer@agy_queue,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=--queue mid-turn wait loop for Antigravity targets: polls on agy_gate and delegates live-turn waiting to oc_agy.wait (EXIT_RUNNING while work is live) until the gate opens, refuses, or hits --max/UNKNOWN; never sends inside the wait.,
+#   comment=Existing native --queue loop retains Manager opt-in while observing idle admission or a proved-ended resumable recipient; native live-turn waits and UNKNOWN deadlines remain unchanged and no input is sent in this loop.,
 # ]
 def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
-              clock=None) -> tuple[str, str, dict] | None:
+              clock=None, manager: bool = False) -> tuple[str, str, dict] | None:
     """--queue on an Antigravity target: wait until agy_gate opens -> (verdict, reason, record), None when
     deadline passes still mid-turn/not ready, or ("unknown", why, {}) when the host is unavailable at deadline.
     Delegates live-turn polling to oc_agy.wait (which returns EXIT_RUNNING while work is live) while re-checking
-    agy_gate so an idle own-turn with background tasks opens promptly."""
+    agy_gate so an idle own-turn with background tasks opens promptly; `manager` preserves explicit route authority."""
     poll = CLAUDE_POLL if poll is None else poll
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     seen, was_unknown = None, False
@@ -1463,7 +1464,7 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
             record = oc_agy.state(host, eid)
             if record is None:
                 raise SystemExit(f"REFUSED while waiting: {eid}: no Antigravity host session {eid}. Nothing sent.")
-            verdict, reason = agy_gate(record)
+            verdict, reason = agy_gate(record, manager=manager)
         except oc_backend.SeatError as e:
             if not _host_gap(e):
                 raise
@@ -1480,7 +1481,7 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
         if was_unknown:
             out(f"   ▶ {time.strftime('%H:%M:%S')} the Antigravity host answers again; still watching its turn")
             was_unknown = False
-        if verdict == "open":
+        if verdict in ("open", "resume"):
             out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
             return verdict, reason, record
         if verdict == "refuse":
@@ -1504,11 +1505,11 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
 #   id=oc_steer@agy_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Deliver one steer to an idle Antigravity session with only_if_idle=True via oc_agy.deliver; requires antigravity_send_only_if_idle capability and propagates typed oc_backend.SeatBusy without retrying or re-parsing.,
+#   comment=One exact native input via oc_agy.deliver with only_if_idle=True; reuse native resume and readiness for a proved-ended owner before a fresh send, retain the same execution and UUID, and propagate typed busy or uncertain receipts without replay.,
 # ]
 def agy_send(host, eid: str, record: dict, message: str, *, stamp: dict | None = None,
              message_uuid: str | None = None) -> dict:
-    """One idle-gated delivery to a live Antigravity session via oc_agy.deliver(..., only_if_idle=True).
+    """One idle-gated delivery through the native owner, resuming only a proved-ended execution for fresh input.
     Requires the Piece C host capability `antigravity_send_only_if_idle`; lets oc_backend.SeatBusy (parsed from
     SendBusy by oc_backend.HostConnection) propagate to the caller cleanly. Never resends on a lost reply."""
     if not oc_agy.supports_only_if_idle(host):
@@ -1517,6 +1518,13 @@ def agy_send(host, eid: str, record: dict, message: str, *, stamp: dict | None =
             "(Piece C host activation pending); nothing was sent.", oc_backend.EXIT_NO_HOST)
     import uuid
     mid = message_uuid or str(uuid.uuid4())
+    if record.get("owner") == "gone":
+        # An old receipt is query-only across resume, never rewritten as the new generation.
+        existing = oc_agy.call(host, "receipt", execution_id=eid, message_uuid=mid)
+        if existing is not None:
+            return oc_agy.matched_receipt(existing, eid, mid, message)
+        oc_agy.resume(host, eid)
+        record = oc_agy.wait_ready(host, eid)
     return oc_agy.deliver(host, eid, record["generation"], message, mid, stamp=stamp, only_if_idle=True)
 
 
@@ -1524,12 +1532,11 @@ def agy_send(host, eid: str, record: dict, message: str, *, stamp: dict | None =
 #   id=oc_steer@run_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer an Antigravity (Neon) Conductor or worker with only_if_idle=True, label grammar, program_digest, --queue via agy_queue/oc_agy.wait, typed SendBusy refusals, may_resume/resume_card/steer_event, and record_delivered.,
+#   comment=Reuse native steer for explicit Manager routes as well as Conductors and workers: idle-only input, exact same-id resume, Manager-aware queue and typed busy retry, shared labels records and dispatch hooks; no native mid-turn injection or model-switch engine.,
 # ]
 async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                   manager: dict | None = None, who: dict | None = None) -> int:
-    """Deliver one steer to an Antigravity (Neon) target using only_if_idle=True, preserving program_digest,
-    may_resume, resume_card, steer_event, record_delivered, and the label grammar."""
+    """Deliver through the existing native steer path; explicit Manager context admits Manager role and resume."""
     host, eid, record = target["host"], target["id"], target["record"]
     live_recipient_only = getattr(args, "live_recipient_only", False)
     if live_recipient_only and record.get("owner") != "owned":
@@ -1557,7 +1564,7 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
-    verdict, reason = agy_gate(record)
+    verdict, reason = agy_gate(record, manager=bool(manager))
     in_background = _agy_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:
@@ -1566,7 +1573,7 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
         elif record.get("socket"):
             worker_socket, socket_note = str(record["socket"]), "its host record"
     status = {"open": "waiting in background" if in_background else "idle",
-              "wait": "mid-turn", "refuse": "refused"}[verdict]
+              "resume": "process ended → resume", "wait": "mid-turn", "refuse": "refused"}[verdict]
 
     print("=" * 96)
     print(f"STEER → {target['title'] or _agy_describe(record)}   [Antigravity]")
@@ -1624,7 +1631,8 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
 
     if args.dry_run:
         print("DRY RUN — nothing sent, nothing written. A real run would "
-              + {"open": "send now with only_if_idle=True through the Antigravity host.",
+               + {"open": "send now with only_if_idle=True through the Antigravity host.",
+                  "resume": "resume the same native execution, then send with only_if_idle=True.",
                  "wait": f"wait here up to {args.max:.0f}s for its own turn to end, then send with only_if_idle=True."}[verdict])
         return 0
 
@@ -1641,7 +1649,7 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
     while True:
         if verdict == "wait":
-            got = agy_queue(host, eid, deadline=deadline)
+            got = agy_queue(host, eid, deadline=deadline, **({"manager": True} if manager else {}))
             if got is None:
                 headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
                             "re-arm with the same command in the background (or a longer --max).")
@@ -1966,11 +1974,11 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,opc-manager,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table: at once reaches the primary, log only is journalled, and batch goes to the Manager on duty as before. Accept an already read duty directory and thread its hooks to the native send. The Desk keeps its fixed Desk-NNN sender and whole stamped records under DESK_CAP; the inbox keeps INBOX_CAP and its unchanged construction. Explicit conversation IDs and allocator routes are unchanged. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
+#   comment=Route Manager steers through the existing Claude OpenCode or native agy sender with the same policy delivery table labels record homes and exact dispatch hooks; native Managers use idle-only send and same-execution resume, while Desk and Inbox retain their fixed senders and caps.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
-    """One session steering a Manager: shared policy, target status note, then run_claude / run_opencode.
+    """One session steering a Manager: shared policy and status note, then its existing runtime send path.
     `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
     `state`: reuse an automated caller's duty directory instead of reading it again.
     --allocator is automation, not the calling Manager: use the existing
@@ -2078,7 +2086,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         print(note)
     if conv is None:
         print(f"REFUSED: no conversation carries Manager-Session-{tid} in its title or labels; pass its id with "
-              "--manager cc-… or ses_… (`oc.sh managers` lists them). Nothing sent.")
+              "--manager cc-…, agy-… or ses_… (`oc.sh managers` lists them). Nothing sent.")
         return 1
     t = oc_managers.classify(state, tid)
     target_note = None
@@ -2128,6 +2136,16 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
            "on_dispatch": getattr(args, "on_dispatch", None),
            "on_delivered": getattr(args, "on_delivered", None)}
     short = f"Manager-Session-{tid}"
+    if conv["backend"] == "antigravity":
+        if getattr(args, "model", None) or getattr(args, "variant", None):
+            print(f"❌ --model/--variant do not switch an Antigravity Manager during a steer ({conv['id']}); nothing sent.")
+            return 1
+        target = agy_target(conv["id"])
+        target["title"] = target["title"] or conv["title"] or short
+        from oc_doorbell import manager_notice_async
+        notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+        return await manager_notice_async(lambda: run_agy(args, target, short, None, text, sender, manager=ctx, who=who),
+                                           manager=notifying and args.queue, target=target["id"])
     if conv["backend"] == "claude":
         target = claude_target(conv["id"])
         target["title"] = target["title"] or conv["title"] or short

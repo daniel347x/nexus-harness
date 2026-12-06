@@ -134,25 +134,25 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
 #   id=opc-manager@read_conversations,
 #   slice_labels=opc-manager,
 #   kind=ast,
-#   comment=Discovers registered Claude and OpenCode Manager conversations with typed Manager numbers and separate backend coverage; Antigravity workers are not Manager candidates in this baseline.,
+#   comment=Discovers Claude and Antigravity Managers by stored role selection and OpenCode Managers by typed session identity, with typed Manager numbers and independent backend coverage; worker forks never enter the directory.,
 # ]
 def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
-    """Every Manager conversation on both backends. The host supplies its own record snapshot, never calls itself."""
+    """Manager inventory by stored role, never native transcript or display title; `records` supplies Claude rows."""
     import oc_backend
     import oc_doorbells
     from oc_client import oc_get, oc_list
     convs: dict[str, dict] = {}
-    ok = {"claude": False, "opencode": False}
+    ok = {"claude": False, "opencode": False, "antigravity": False}
     notes: list[str] = []
+    pane = _pane_readers(notes)
+    names, read_label = pane[0], pane[1]
+    session_numbers = pane[2] if len(pane) > 2 else {}
     from claude_headless.client import HostError
     try:
         from oc_claude_view import asked_rows, observer_call
         if records is None:   # the Managers only, any age (inventory by role), never every record
             host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
             records = asked_rows(observer_call(host), "role", ["Manager"])
-        pane = _pane_readers(notes)
-        names, read_label = pane[0], pane[1]
-        session_numbers = pane[2] if len(pane) > 2 else {}
         for eid, scope in oc_doorbells.manager_scopes(records, names, read_label,
                                                       session_numbers=session_numbers).items():
             r = scope["record"]
@@ -161,6 +161,19 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
         ok["claude"] = True
     except (oc_backend.SeatError, OSError, HostError) as e:
         notes.append(f"Claude host UNKNOWN ({str(e).splitlines()[0][:120]}): Claude Manager conversations not listed")
+    try:
+        import oc_agy
+        host = oc_agy.connect(os.environ.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
+        selected = oc_agy.call(host, "select", by="role", value="Manager")
+        if not isinstance(selected, dict) or not isinstance(selected.get("rows"), list):
+            raise ValueError("unexpected stored Manager selection")
+        for eid, scope in oc_doorbells.manager_scopes(selected["rows"], names,
+                                                      session_numbers=session_numbers).items():
+            r = scope["record"]
+            convs[eid] = conversation(eid, "antigravity", scope, *agy_status(r), r.get("recency") or r.get("created"))
+        ok["antigravity"] = True
+    except (oc_backend.SeatError, OSError, HostError, ValueError) as e:
+        notes.append(f"Antigravity host UNKNOWN ({str(e).splitlines()[0][:120]}): native Manager conversations not listed")
     try:
         sessions = oc_list("/api/session", timeout=20, deadline=time.monotonic() + 30)
         if not isinstance(sessions, list):
@@ -181,13 +194,27 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
     return convs, ok, notes
 
 
+def agy_status(record: dict) -> tuple[str, bool | None]:
+    """Project the stored native card's own status without observing or resuming it."""
+    if record.get("owner") == "gone":
+        return "process ended (a steer resumes it)", False
+    if record.get("owner") != "owned" or record.get("phase") == "unknown":
+        return "ownership or work unknown", None
+    busy = record.get("busy")
+    if busy is True:
+        return "busy", True
+    if record.get("phase") == "waiting":
+        return "idle (background tasks)", False
+    return (record.get("phase") or "idle"), busy if isinstance(busy, bool) else None
+
+
 def conversations_for(convs: dict[str, dict], sid: str) -> list[dict]:
     """The conversations carrying Manager-Session-‹sid›, the most recently active first."""
     return sorted((c for c in convs.values() if sid in c["numbers"]), key=lambda c: c["active_at"] or 0, reverse=True)
 
 
 def caller_of(convs: dict[str, dict], ok: dict[str, bool], env, runtime: str | None) -> dict:
-    """The calling conversation from its own runtime identity; native quick workers are never Manager terminals."""
+    """The calling runtime's exact conversation; only an inventoried Manager carries directory authority."""
     from oc_doorbells import calling_runtime
     rt = calling_runtime(env, runtime)
     key = {"claude": "CC_CONTEXT_EXECUTION_ID", "opencode": "OPENCODE_SESSION_ID",
@@ -195,8 +222,6 @@ def caller_of(convs: dict[str, dict], ok: dict[str, bool], env, runtime: str | N
     cid = str(env.get(key) or "") if key else ""
     if not cid:
         return {"conversation": None, "backend": rt, "manager": None, "numbers": []}
-    if rt == "antigravity":
-        return {"conversation": cid, "backend": rt, "manager": False, "numbers": []}
     if cid in convs:
         return {"conversation": cid, "backend": rt, "manager": True, "numbers": convs[cid]["numbers"]}
     return {"conversation": cid, "backend": rt, "manager": False if ok.get(rt) else None, "numbers": []}
@@ -229,7 +254,7 @@ def kind_of(who: dict | None) -> str:
 #   id=opc-manager@identity_of,
 #   slice_labels=opc-manager,
 #   kind=ast,
-#   comment=The shared sender identity from runtime identity and stored role or launch labels; Manager relay rights currently belong to Claude and OpenCode Managers and their Manager forks, never native workers or Conductor forks.,
+#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles.,
 # ]
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
@@ -245,8 +270,8 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is. A
     Conductor fork (`fork_source: conductor`, oc_seat fork --self) is tested first on both runtimes: a `session` of its
     program, never a Manager's fork, with no Manager stamp and no Manager steering rights (ruling R10).
-    Native quick helpers retain the host's worker role and carry kind=helper in immutable labels; native Antigravity
-    identities (Conductors included) never acquire Claude Manager or Manager-fork relay rights."""
+    Native helpers retain worker role and kind=helper; only typed Manager lineage grants scoped fork relay rights,
+    never Manager directory membership, primary adoption or another self-fork."""
     who = {**caller, "kind": "unknown", "program": None, "socket": None, "conductor_n": None, "lead": None,
            "stamp": None, "fork": False, "result": None, "label": None, "reply": None}
     cid = caller.get("conversation")
@@ -260,7 +285,7 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         return {**who, "kind": "session", "manager": False, "unread": True, "label": f"session {short_id(cid)}"}
     if host_record:
         role, labels = rec.get("role"), rec.get("labels") or {}
-        if role == "Manager" and caller.get("backend") == "claude":
+        if role == "Manager":
             return {**who, "kind": "manager", "manager": True}
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
         if labels.get("fork_source") == "conductor":   # R10: a Conductor fork is never a Manager's fork
@@ -268,8 +293,8 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         elif (role == "conductor" and caller.get("backend") in ("claude", "antigravity")) or (
                 caller.get("backend") == "antigravity" and labels.get("standing_role") == "conductor"):
             kind = "conductor"
-        elif caller.get("backend") == "claude" and (
-                labels.get("kind") == "fork" or labels.get("fork_source") == "manager"):
+        elif labels.get("fork_source") == "manager" or (
+                caller.get("backend") == "claude" and labels.get("kind") == "fork"):
             kind, who["stamp"], who["fork"] = "session", norm(labels.get("manager_session")), True
             who["result"] = _ap(labels.get("result"))
         elif role == "helper" or (
@@ -344,12 +369,12 @@ def read_own(backend: str | None, cid: str):
 #   id=oc-managers@caller_identity,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Identify the actual caller from its runtime identity and one own-record read. Native Antigravity seats (Conductors via role=conductor or standing_role=conductor, workers, helpers) use their AGY execution id and short agy-+8-hex label, and never inherit Dan or Manager authority, even when unread. Preserve existing Claude and OpenCode role labels forks and inbox identities for every steer and ask.,
+#   comment=Identify the actual caller from its runtime identity and one own-record read: typed Managers on each runtime, scoped Manager-fork relays, Conductors workers and helpers; an unread native identity remains its own session, never Dan or a guessed Manager.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:
     """identity_of the calling conversation. `convs`/`ok` (read_conversations) settle a Manager without a read; with
-    none, the own record decides (a Claude role Manager, an OpenCode is_manager_session). `read` replaces read_own."""
+    none, the own record decides (native role Manager, or OpenCode is_manager_session). `read` replaces read_own."""
     import oc_doorbell
     env = os.environ if env is None else env
     rt = oc_doorbell.nearest_runtime(env) if runtime == "auto" else runtime
@@ -751,14 +776,13 @@ def sender_identity(state: dict, nnn: str, source: str) -> tuple[str | None, str
 
 def resolve_target(state: dict, handle: str) -> tuple[str | None, dict | None, str]:
     """`--manager`'s handle → (session number, its conversation or None, why). A number (260, 258-a) takes its most
-    recently active conversation; an id (cc-…, ses_…, a unique prefix) must be a Manager conversation whose title or
-    labels carry exactly one number."""
+    recently active conversation; a cc-, agy- or ses_ id or unique prefix must carry exactly one typed number."""
     h = (handle or "").strip().strip("`'\"")
     convs = state.get("conversations") or {}
-    if not h.startswith(("cc-", "ses_")):
+    if not h.startswith(("cc-", "ses_", "agy-")):
         sid = norm(h)
         if not sid:
-            return None, None, f"'{handle}' is neither a Manager-Session number (260, 258-a) nor a cc-…/ses_… id"
+            return None, None, f"'{handle}' is neither a Manager-Session number (260, 258-a) nor a cc-…/ses_…/agy-… id"
         found = conversations_for(convs, sid)
         return sid, (found[0] if found else None), (f"{len(found)} conversations carry Manager-Session-{sid}: the "
                                                      "most recently active" if len(found) > 1 else "")
@@ -766,9 +790,10 @@ def resolve_target(state: dict, handle: str) -> tuple[str | None, dict | None, s
     if len(hits) > 1:
         return None, None, f"{h} names several Manager conversations; give the full id"
     if not hits:
-        backend = "claude" if h.startswith("cc-") else "opencode"
+        backend = "claude" if h.startswith("cc-") else "antigravity" if h.startswith("agy-") else "opencode"
         if not (state.get("reads") or {}).get(backend):
-            return None, None, (f"{h}: the {'Claude host' if backend == 'claude' else 'OpenCode server'} could not be "
+            source = {"claude": "Claude host", "antigravity": "Antigravity host", "opencode": "OpenCode server"}[backend]
+            return None, None, (f"{h}: the {source} could not be "
                                 "read, so whether it is a Manager conversation is UNKNOWN")
         return None, None, (f"{h} is not a Manager conversation (a Conductor or worker: "
                             f"oc.sh steer \"[ap:PROG]\" --sid {h})")
@@ -866,9 +891,11 @@ def current_watch(state: dict) -> dict:
 # ----------------------------------------------------------------------------- printing
 
 def describe(conv: dict | None) -> str:
+    """One Manager conversation's actual runtime and stored status."""
     if not conv:
         return "conversation not found"
-    return f"{conv['id']} ({'Claude Code' if conv['backend'] == 'claude' else 'OpenCode'}) · {conv['status']}"
+    backend = {"claude": "Claude Code", "opencode": "OpenCode", "antigravity": "Antigravity (Neon)"}
+    return f"{conv['id']} ({backend.get(conv['backend'], conv['backend'])}) · {conv['status']}"
 
 
 def role_of(who: dict) -> str:

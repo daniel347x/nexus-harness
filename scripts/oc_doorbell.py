@@ -287,18 +287,41 @@ def _opencode_session(sid: str) -> dict:
     return oc_get(f"/api/session/{sid}", timeout=20)
 
 
+def _agy_state(eid: str) -> dict:
+    """Read this native conversation on its existing host, waiting out the same restart gap as Claude callers."""
+    import oc_agy
+    return oc_agy.state(oc_agy.connect(os.environ.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=True), eid)
+
+
 # @beacon[
 #   id=oc-doorbell@identify_caller,
 #   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=Is this wait started by a Manager conversation, and which one? Nearest runtime ancestor (CLAUDE_PID / an opencode server) → host record role Manager or an OpenCode Manager-agent session → Caller(conversation, started, label); anything else None (one note when an identity could not be read). The Claude identity read waits out a host restart (never silently demoted to an ordinary doorbell); never guesses.,
+#   comment=Identify a Manager waiter by its nearest runtime and typed native Manager role or OpenCode Manager identity; Antigravity uses its exact execution and launch time, worker forks remain ordinary callers, and an unread host is qualified rather than guessed.,
 # ]
 def identify_caller(label: str, env: dict | None = None, *, runtime: str | None = None,
                     claude_state: Callable[[str], dict] = _claude_state,
-                    opencode_session: Callable[[str], dict] = _opencode_session) -> tuple[Caller | None, str | None]:
-    """(the calling Manager conversation, or None for every other caller; a note line when it could not be told)."""
+                    opencode_session: Callable[[str], dict] = _opencode_session,
+                    agy_state: Callable[[str], dict] = _agy_state) -> tuple[Caller | None, str | None]:
+    """Typed Manager identity for all three runtimes; worker forks never register or acquire a Manager claim."""
     env = os.environ if env is None else env
     runtime = runtime or nearest_runtime(env)
+    if runtime == "antigravity":
+        from oc_agy import exact_id
+        eid = exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
+        if not eid:
+            return None, None
+        try:
+            record = agy_state(eid)
+        except Exception as e:  # noqa: BLE001
+            return None, (f"(note: doorbell registry skipped: could not read this native conversation "
+                          f"({str(e).splitlines()[0][:160]}); waiting as an ordinary doorbell)")
+        if not record or record.get("role") != "Manager":
+            return None, None
+        started = record.get("first_launched_at")
+        if not isinstance(started, (int, float)):
+            return None, "(note: doorbell registry skipped: this native Manager has no launch time)"
+        return Caller(eid, "antigravity", float(started), label), None
     if runtime == "claude":
         eid = str(env.get("CC_CONTEXT_EXECUTION_ID") or "")
         if not _CC_ID.fullmatch(eid):

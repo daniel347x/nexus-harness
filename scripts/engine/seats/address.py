@@ -40,7 +40,7 @@ ROLE_PREFIX, PROGRAM_PREFIX, SOCKET_PREFIX = "role:", "program:", "socket:"
 MANAGER = "manager"
 COVERS = ("covering", "starting")   # the inbox health states in which `manager` is the inbox
 _AP = re.compile(r"\[?ap:([A-Za-z0-9]{4,})\]?", re.I)
-_SESSION = re.compile(r"^(?:cc-[0-9a-f-]{8,}|ses_[0-9A-Za-z]{6,})$")
+_SESSION = re.compile(r"^(?:(?:cc-|agy-)[0-9a-f-]{8,}|ses_[0-9A-Za-z]{6,})$")
 
 
 class Unheld(LookupError):
