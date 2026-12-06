@@ -953,7 +953,7 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
 # the model's own time inside the invocation (its wait, thinking and writing) has no separate clock and stays `other`.
 
 AGY_PREFIX = "agy-"
-AGY_STEPS_VERSION = 1                        # bump when agy_hook_steps reads the hooks differently (cache identity)
+AGY_STEPS_VERSION = 2                        # bump when agy_hook_steps reads the hooks differently (cache identity)
 AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
              "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
 AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
@@ -1023,7 +1023,7 @@ def agy_call(tool_call: dict) -> tuple[str, dict]:
 #   id=oc-telemetry@agy_steps,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Antigravity (Neon) reader: one session's compact steps from the host database's own records, read-only (agy_records hooks, each timed by its agy_events native-hook row): the launch message and real later inputs as user steps, each PreInvocation→PostInvocation model invocation as one assistant step whose tool parts run PreToolUse→PostToolUse with their compact calls (paths, commands, Workflowy handles, exits) and part_facts. Cached by the session's event head; a session with no hook records is unavailable, never empty.,
+#   comment=The Antigravity (Neon) reader: one session's compact steps from the host database's own records, read-only (agy_records hooks, each timed by its agy_events native-hook row): the launch message and real later inputs as user steps, each PreInvocation→PostInvocation model invocation as one assistant step whose tool parts run PreToolUse→PostToolUse with their compact calls (paths, commands, Workflowy handles, exits) and part_facts. Non-daemon run_command calls that outlive their launching invocation (PostInvocation before PostToolUse) are typed native background tasks carrying background_job (and background_test/background_refresh) paired with a synthetic wake at PostToolUse so background_work measures their elapsed lifetime. Cached by the session's event head; a session with no hook records is unavailable, never empty.,
 # ]
 def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
     """(steps, unavailable reason) for one agy- session; no host IPC, transcript read or token-rate inference."""
@@ -1062,7 +1062,10 @@ def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
 
 def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
     """Ordered (ms, n, hook record) → compact steps (pure; agy_steps reads the records). A tool hook outside an open
-    invocation opens one at its own clock; a Pre without its Post stays incomplete (no duration guessed)."""
+    invocation opens one at its own clock; a Pre without its Post stays incomplete (no duration guessed). A non-daemon
+    run_command that outlives its launching invocation (PostInvocation before PostToolUse) is a native background task:
+    its part carries background_job (plus background_test/background_refresh when applicable) with completed=None, and
+    its later PostToolUse emits a synthetic wake at the host completion clock for background_work."""
     steps: list[dict] = []
     open_step, by_call, last_input = None, {}, None
     for at, _n, hook in hooks:
@@ -1084,22 +1087,51 @@ def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
             part = {"type": "tool", "ran": at, "completed": None}
             open_step["calls"].append(call)
             open_step["clock"]["parts"].append(part)
-            by_call[tool_call.get("id")] = (call, part)
+            args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+            tid = tool_call.get("id")
+            if tid is not None:
+                by_call[tid] = (call, part, open_step, bool(args.get("IsDaemon")))
         elif event == "PostToolUse":
             tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-            call, part = by_call.pop(tool_call.get("id"), (None, None))
+            tid = tool_call.get("id")
+            call, part, launch_step, is_daemon = by_call.pop(tid, (None, None, None, False))
             if call is None:
                 continue
             out = payload.get("result") if isinstance(payload.get("result"), str) else ""
             exit_code = AGY_EXIT_RX.search(out[:2000]) if call["tool"] in SHELL else None
-            if exit_code and int(exit_code.group(1)) != 0:
-                call["shell_exit"] = int(exit_code.group(1))
+            exit_num = int(exit_code.group(1)) if exit_code else None
+            if exit_num is not None and exit_num != 0:
+                call["shell_exit"] = exit_num
             finish_call(call, out, not payload.get("error"))
-            part["completed"] = at
-            part.update(part_facts(call))
+            launch_clock = (launch_step.get("clock") or {}) if launch_step else {}
+            launch_end = launch_clock.get("completed")
+            if call["tool"] in SHELL and tid and launch_end is not None and at >= launch_end and not is_daemon:
+                gen = launch_clock.get("generation")
+                job = f"{gen}:{tid}"
+                call["background_job"] = job
+                if call.get("test_work") and not call.get("background_test"):
+                    call["background_test"] = True
+                if call.get("refresh_work") and not call.get("background_refresh"):
+                    call["background_refresh"] = True
+                part.update(part_facts(call))
+                state = "failed" if payload.get("error") or (exit_num is not None and exit_num != 0) else "completed"
+                steps.append({"i": len(steps), "id": hook.get("callback_id"), "k": "synthetic", "t": at,
+                              "generation": gen, "wake": {"shellID": job, "state": state, "exit": exit_num}})
+            else:
+                part["completed"] = at
+                part.update(part_facts(call))
         elif event == "PostInvocation" and open_step is not None:
             open_step["clock"]["completed"] = at
             open_step = None
+    for tid, (call, _part, launch_step, is_daemon) in by_call.items():
+        launch_clock = (launch_step.get("clock") or {}) if launch_step else {}
+        if (call["tool"] in SHELL and tid and launch_clock.get("completed") is not None and not is_daemon
+                and (call.get("test_work") or call.get("refresh_work"))):
+            call["background_job"] = f"{launch_clock.get('generation')}:{tid}"
+            if call.get("test_work") and not call.get("background_test"):
+                call["background_test"] = True
+            if call.get("refresh_work") and not call.get("background_refresh"):
+                call["background_refresh"] = True
     for step in steps:   # a call whose Post never came still carries its input facts (tests, waits) on its part
         for call, part in zip(step.get("calls") or [], (step.get("clock") or {}).get("parts") or []):
             if part.get("completed") is None:
@@ -3479,7 +3511,7 @@ def claude_phase_step(step: dict) -> dict:
 #   id=oc-telemetry@agy_phase_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Measures one Antigravity model invocation from the host's hook clocks: wall = PreInvocation→PostInvocation, tools PreToolUse→PostToolUse split into tests/refresh/other with pure seat waits as helpers (never over own work); wait, thinking and writing have no separate clock (None, flagged agy_model_unsplit), so the model's own time stays in other. A missing Post or step end stays incomplete, never extrapolated.,
+#   comment=Measures one Antigravity model invocation from the host's hook clocks: wall = PreInvocation→PostInvocation, tools PreToolUse→PostToolUse split into tests/refresh/other with pure seat waits as helpers (never over own work); wait, thinking and writing have no separate clock (None, flagged agy_model_unsplit), so the model's own time stays in other. Native backgrounded run_command tasks (background_job with completed=None) are accounted for in background_work instead of flagging missing_tool_time; an ordinary missing Post or step end stays incomplete, never extrapolated.,
 # ]
 def agy_phase_step(step: dict) -> dict:
     """The same record shape and interval arithmetic as phase_step, over the hook clocks agy_hook_steps kept."""
@@ -3513,6 +3545,8 @@ def agy_phase_step(step: dict) -> dict:
             else:
                 spans["execution"].append([a, b])
                 tool_spans[tool_bucket(part)].append([a, b])
+        elif part.get("background_job") and stamp(a) and start <= a <= end and b is None:
+            continue
         elif "missing_tool_time" not in flags:
             flags.append("missing_tool_time")
         for key, flag in (("helper_wait", "mixed_helper_wait"), ("test_work", "mixed_test_work"),

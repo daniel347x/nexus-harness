@@ -171,3 +171,75 @@ def test_the_digest_counts_the_neon_leg_as_a_primary(inv):
     assert (row["primary"], row["primary_by"], row["backend"]) == (True, "row IMPL.primary", "antigravity")
     assert row["active_min"] == 3.5 and d["critical_path"]["primary_sessions"] == [SID]
     assert d["primary_test_side"]["mixed_ms"] == 177_000
+
+
+def test_background_run_command_tests_are_counted_in_telemetry_and_digest(tmp_path, monkeypatch):
+    """Native Antigravity run_command tasks outlive their launching invocation (PostToolUse fires after PostInvocation);
+    telemetry pairs them into background_tests (including red exits, unioning overlaps, flagging unfinished runs, and
+    ignoring non-test background commands and daemons) so wallclock-digest/1 no longer reports null / 0.0."""
+    bg_hooks = [
+        (0.0, "SessionStart", {"lastUserInput": LAUNCH}),
+        (1.0, "PreInvocation", {"invocationNum": 0, "lastUserInput": LAUNCH}),
+        (2.0, "PreToolUse", {"toolCall": tool("mcp_workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:SOCKAA]"}}, "r1")}),
+        (3.0, "PostToolUse", {"toolCall": tool("mcp_workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:SOCKAA]"}}, "r1"),
+                              "result": SOCKET_HEAD, "error": ""}),
+        (10.0, "PreToolUse", {"toolCall": tool("run_command", {"CommandLine": "bash scripts/run_tests.sh scripts/test_a.py",
+                                                               "WaitMsBeforeAsync": 500}, "bg1")}),
+        (25.0, "PreToolUse", {"toolCall": tool("run_command", {"CommandLine": "bash scripts/run_tests.sh scripts/test_b.py",
+                                                               "WaitMsBeforeAsync": 500}, "bg2")}),
+        (30.0, "PreToolUse", {"toolCall": tool("run_command", {"CommandLine": "bash scripts/run_tests.sh scripts/test_c.py",
+                                                               "WaitMsBeforeAsync": 500}, "bg_unfin")}),
+        (35.0, "PreToolUse", {"toolCall": tool("run_command", {"CommandLine": "git fetch origin",
+                                                               "WaitMsBeforeAsync": 500}, "bg_git")}),
+        (36.0, "PreToolUse", {"toolCall": tool("run_command", {"CommandLine": "bash scripts/run_tests.sh scripts/test_daemon.py",
+                                                               "WaitMsBeforeAsync": 500, "IsDaemon": True}, "bg_daemon")}),
+        (45.0, "PostInvocation", {"invocationNum": 0}),
+        (50.0, "PreInvocation", {"invocationNum": 1, "lastUserInput": LAUNCH}),
+        (65.0, "PostToolUse", {"toolCall": tool("run_command", {"CommandLine": "git fetch origin"}, "bg_git"),
+                               "result": "Duration: 30s\nCommand exited with code 0.\n", "error": ""}),
+        (130.0, "PostToolUse", {"toolCall": tool("run_command", {"CommandLine": "bash scripts/run_tests.sh scripts/test_a.py"}, "bg1"),
+                                "result": "Duration: 2m0s\nCommand exited with code 0.\n", "error": ""}),
+        (155.0, "PostToolUse", {"toolCall": tool("run_command", {"CommandLine": "bash scripts/run_tests.sh scripts/test_b.py"}, "bg2"),
+                                "result": "Duration: 2m10s\nCommand exited with code 1.\n", "error": ""}),
+        (160.0, "PostInvocation", {"invocationNum": 1}),
+    ]
+    path = tmp_path / "bg.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
+          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
+        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
+          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);""")
+    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(execution(HOST))))
+    for n, (at, event, payload) in enumerate(bg_hooks):
+        cb = f"bgcb{n:03d}"
+        body = {"callback_id": cb, "generation": 1, "event": event, "emitted_at": T0 + at,
+                "payload": {"hookEventName": event, "conversationId": "7ab29230", **payload}}
+        con.execute("INSERT INTO agy_records VALUES ('hook', ?, ?, ?)", (HOST, cb, json.dumps(body)))
+        con.execute("INSERT INTO agy_events(host_uuid, generation, time, kind, body) VALUES (?, 1, ?, 'native hook', ?)",
+                    (HOST, T0 + at, json.dumps({"event": event, "callback_id": cb})))
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    import oc_meta
+    monkeypatch.setattr(oc_meta, "members", lambda handles, meta=None: (set(), []))
+    monkeypatch.setattr(oc_meta, "on_sockets", lambda handles, meta=None: (set(), []))
+    local_inv = T.Inventory(tmp_path / "no-opencode.db", path)
+
+    assert T.AGY_STEPS_VERSION >= 2
+    res = T.phase_run(local_inv, [local_inv.get(SID)], use_cache=False, calls=True)
+    r = res["sessions"][0]
+    bg = r["background_tests"]
+    assert bg["matched"] == 2 and bg["unmatched"] == 1
+    assert bg["elapsed_ms"] == 145_000 and bg["ms"] == 145_000
+    assert [(run["job"], run["status"], run["exit"]) for run in bg["runs"]] == [
+        ("1:bg1", "matched", 0), ("1:bg2", "matched", 1), ("1:bg_unfin", "unmatched", None)]
+    assert r["counts"]["unmatched_background_test"] == 1
+    assert r["tool_execution"]["tests"] == 0
+
+    d = O.build_digest(res, "[ap:PROGAA]", None, None, {SID: None}, "")
+    assert d["tests"]["background"] == {"matched": 2, "unmatched": 1, "elapsed_min": 2.4}
+    srow = next(row for row in d["sessions"] if row["sid"] == SID)
+    assert srow["background_tests"] == {"matched": 2, "unmatched": 1, "elapsed_min": 2.4}
+    assert "none matched" not in O.render(d)

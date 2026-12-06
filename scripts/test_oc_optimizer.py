@@ -1217,3 +1217,32 @@ def test_clock_mode_explicit_and_updated_prompt_wording(start_env, state):
     prompt = start_env["content"]
     assert "accept no rule as fixed" not in prompt
     assert "specific doubts" in prompt and "L1/L2" in prompt
+
+
+def test_digest_reports_neon_background_test_runs():
+    import oc_telemetry as T
+    t0 = 1_796_500_000_000
+    hooks = [
+        (t0, 0, {"callback_id": "c0", "generation": 1, "event": "PreInvocation", "payload": {"invocationNum": 0}}),
+        (t0 + 5_000, 1, {"callback_id": "c1", "generation": 1, "event": "PreToolUse", "payload": {
+            "toolCall": {"id": "call_t1", "name": "run_command",
+                         "args": {"CommandLine": "bash scripts/run_tests.sh scripts/test_run_tests.py", "WaitMsBeforeAsync": 500}}}}),
+        (t0 + 10_000, 2, {"callback_id": "c2", "generation": 1, "event": "PostInvocation", "payload": {"invocationNum": 0}}),
+        (t0 + 15_000, 3, {"callback_id": "c3", "generation": 1, "event": "PreInvocation", "payload": {"invocationNum": 1}}),
+        (t0 + 125_000, 4, {"callback_id": "c4", "generation": 1, "event": "PostToolUse", "payload": {
+            "toolCall": {"id": "call_t1", "name": "run_command"},
+            "result": "Duration: 2m0s\nCommand exited with code 0.\n", "error": ""}}),
+        (t0 + 130_000, 5, {"callback_id": "c5", "generation": 1, "event": "PostInvocation", "payload": {"invocationNum": 1}}),
+    ]
+    steps = T.agy_hook_steps(hooks)
+    measured, summary = T.phase_measure(steps)
+    sid = "agy-11111111-2222-4333-8444-555555555555"
+    sess = {"sid": sid, "title": "Neon leg", "role": "IMPLEMENTER", "row": "IMPL.primary", "backend": "antigravity",
+            "socket": "[ap:SOCKBG]", "socket_title": "[ap:SOCKBG] ⚖️ DISPATCHED #prog-result",
+            **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured],
+            "step_calls": [st.get("calls") or [] for st in steps if st["k"] == "assistant"]}
+    res = {"sessions": [sess], "total": T.phase_sum([sess]), "problems": [], "unsupported": []}
+    d = O.build_digest(res, "[ap:ROOTAA]", None, None, {sid: None}, "")
+    assert d["tests"]["background"] == {"matched": 1, "unmatched": 0, "elapsed_min": 2.0}
+    assert d["sessions"][0]["background_tests"] == {"matched": 1, "unmatched": 0, "elapsed_min": 2.0}
+    assert '"matched": 1' in O.render(d)
