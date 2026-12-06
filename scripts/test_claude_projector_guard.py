@@ -3,12 +3,9 @@ connection runs no statement naming a row table during a streaming run, except t
 failing on a planted violation (an append projection on the core), and passing again; the per-session allowances do not
 grow with frames streamed."""
 import asyncio
-import os
 import re
 import sys
 import uuid
-
-import pytest
 
 from claude_headless import projector
 from test_claude_headless_host import send, setup, teardown, until
@@ -76,13 +73,6 @@ def counts(seen):
     return found
 
 
-# Temporary containment (Desk-327 [ap:T6673F], decision [ap:NX46DG]): opt-in only while the reported loop is diagnosed.
-@pytest.mark.skipif(
-    os.environ.get('OC_RUN_PROJECTOR_IO_HAZARD_TESTS') != '1',
-    reason='machine I/O hazard: reported to loop in broad runs, writing ~248 GB of temp SQLite (120M write() calls) '
-           'and stalling the live Claude host on the ext4 journal; set OC_RUN_PROJECTOR_IO_HAZARD_TESTS=1 to run it, '
-           'only under a timeout and a scratch-size cap',
-)
 def test_the_core_runs_no_row_work_in_file_mode_and_the_guard_bites(tmp_path):
     clean = asyncio.run(streaming_run(tmp_path / 'clean', 2))
     assert violations(clean) == []

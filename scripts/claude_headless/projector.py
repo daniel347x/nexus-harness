@@ -1589,15 +1589,21 @@ class _Projector:
                 self._isolated(sid, lambda: self.seed(sid, deadline, now) and self.append(Host, sid, stop))
 
     def _collect_file_parts(self, deadline, now):
-        """Bounded file-mode row_parts collection inside the existing pass budget, persisting within-origin cursors."""
+        """Bounded file-mode row_parts collection inside the existing pass budget, persisting within-origin cursors.
+        Like the rest of a pass it always progresses: whatever budget is left, it takes at least one step that moves
+        the cursor strictly forward (one origin slice, or the next origin found) or ends the walk. ``run_pass`` reports
+        work while the cursor is set, so a walk that waited for budget could keep a pass with none left (a slow pass,
+        or the zero-budget identity test) passing and committing without end."""
         if not self.parts_dirty and self.parts_cursor is None:
             return
         if self.parts_cursor is None:
             self.parts_cursor = ('', '', None)
             self.parts_dirty = False
-        while now() < deadline and self.parts_cursor is not None:
+        stepped = False
+        while self.parts_cursor is not None and (not stepped or now() < deadline):
             sid_c, orig_c, part_after = self.parts_cursor
             if part_after is not None:
+                stepped = True
                 if sid_c in self.seeding or sid_c in self.deleting or self.tombstone(sid_c):
                     self.parts_cursor = (sid_c, orig_c, None)
                     continue
@@ -1617,8 +1623,9 @@ class _Projector:
                 self.parts_cursor = None
                 return
             for p_sid, p_origin in found:
-                if now() >= deadline:
+                if stepped and now() >= deadline:
                     return
+                stepped = True
                 if p_sid in self.seeding or p_sid in self.deleting or self.tombstone(p_sid):
                     self.parts_cursor = (p_sid, p_origin, None)
                     continue
