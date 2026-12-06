@@ -54,7 +54,67 @@ HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}
 FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
 FENCE_INFO_OK = re.compile(r"(?:yaml|yml)?[ \t]*")
 RECORD_INFOS = ("", "yaml", "yml")
-SCOPE_TITLE = re.compile(r"^[^A-Za-z]*(?:Chain|Unit|Wave|Session S\d|Waypoint)\b")
+# A scope's own title begins with its kind (optionally decorated). `Session S\d+`
+# keeps multi-digit legacy session numbers scoping (Ledger U1-A4-F5: the one-digit
+# `S\d` read `Session S01`, `S12` and `S120` as nothing, and their handoffs went
+# missing from the derived inputs).
+SCOPE_TITLE = re.compile(r"^[^A-Za-z]*(?:Chain|Unit|Wave|Session S\d+|Waypoint)\b")
+# One record row's canonical title head, anchored at the title's start (C4-1 of
+# [ap:4KJOJA]; WorkOrder [ap:LWFDUA] WO-2 and WO-5): optional leading decoration and the
+# row's own AP-ID, then the ⚖️ mark, an optional in-flight status prefix, and one kind
+# word — `⚖️ [DISPATCHED · | PARTIAL · | DRAFT · ]KIND · …`. A kind or status word
+# anywhere later in a title is never this predicate's business: `re.search` is what made
+# a DECISION titled with "RESULT" a completed row and an incidental exit word a closure.
+ROW_TITLE_HEAD = re.compile(
+    r"^[^A-Za-z\u2696]*(?:\[ap:[A-Za-z0-9]+\]\s*)?[^A-Za-z\u2696]*"
+    r"\u2696\uFE0F?\s*(?:(DISPATCHED|PARTIAL|DRAFT)\s*·\s*)?"
+    r"(RESULT|DECISION|CONSOLIDATION|GO|AMEND|NO-GO|REVISE|UPHOLD|AGREE|DISAGREE)(?![A-Za-z-])")
+# The status prefixes a socket carries while its worker is still working; a row whose
+# status is one of these is dispatched work, never a landed record (RESULT [ap:XJNC7N];
+# CONSOLIDATION [ap:VL689Q] §3).
+ROW_OPEN_STATUSES = ("DISPATCHED", "PARTIAL", "DRAFT")
+# The canonical ⚖️ DECISION · head, anchored at the title's start (C4-2 of
+# [ap:4KJOJA]; WorkOrder [ap:LWFDUA] WO-4): the text after it is the record's own
+# act, and a word anywhere later in the title is never read by the exit predicate.
+# The census guard pins every exit-bearing DECISION head the four real snapshots
+# carry (test_census_exit_acts).
+DECISION_ACT_HEAD = re.compile(
+    r"^[^A-Za-z\u2696]*(?:\[ap:[A-Za-z0-9]+\]\s*)?[^A-Za-z\u2696]*"
+    r"\u2696\uFE0F?\s*DECISION\s*·\s*")
+# An exit DECISION's act forms — the head's first field begins with one (exit ·
+# bound reached · abandon · re-charter · sizing; CONSOLIDATION [ap:VL689Q] §3
+# Rule 4, REMEDIATION CHAIN [ap:TRNPMZ] exit′). An incidental word elsewhere in
+# the title (`the cancelled exit`, `exit 0` mid-title, `exits`) never counts.
+EXIT_ACT_FORMS = re.compile(r"(?:exit|bound\s+reached|abandon|re-charter|sizing)\b", re.I)
+# A certification act: a unit token (`unit`/`wave`/`session`/`U\d+`) and CERTIFIED
+# together in the head's first field, or the ordinary `unit|wave|session
+# certified` — with the census's future and negative forms excluded in code
+# (`→ … then CERTIFIED` routes to a later certification; `not certified` refuses
+# one). The four snapshots' real certifications are all the uppercase form with a
+# commit pin; `U32 not certified on its full event` and `…, full event, CERTIFIED`
+# after an arrow are the negative shapes the guards exist for.
+CERT_ACT_FORMS = re.compile(
+    r"\b(?:(?:unit|wave|session)\b|U\d+\b)[^→·]*?\bCERTIFIED\b(?![A-Za-z-])"
+    r"|\b(?:unit|wave|session)\s+[Cc]ertified\b(?![A-Za-z-])")
+# An activity-preserving title family, not an exit identity: a DECISION whose
+# title mentions its scope's certification or an exit form anywhere stays an
+# activity row (a calibration that routes to a later certification, a ruling on a
+# cancelled exit — the census's TW3OZZ/HQ3220/DCIWEJ shapes; implementation_side
+# only classifies activity, never closure). Scope-closing exit identity is
+# exit_decision's act plus exit_witness's scope kind and R6 placement.
+EXIT_ROW_TITLE = re.compile(
+    r"\b(?:CERTIFIED|certified)\b|\b(?:exit|bound\s+reached|abandon|re-charter|sizing)\b",
+    re.I)
+# A consolidation socket's kind, named in its canonical socket title (WO-r2-3 of
+# [ap:DR2ULZ]; CONSOLIDATION [ap:VL689Q] §3: the socket `⚖️ DISPATCHED ·
+# CONSOLIDATION · ‹kind› · covers …`, the landed account `⚖️ CONSOLIDATION ·
+# accepted · ‹kind› through …`): the third resolution of the kind, after the
+# typed record and the `dispatch:` block — where a socket's kind is written must
+# not decide anything.
+CONSOLIDATION_KIND_TITLE = re.compile(
+    r"^[^A-Za-z\u2696]*(?:\[ap:[A-Za-z0-9]+\]\s*)?[^A-Za-z\u2696]*"
+    r"\u2696\uFE0F?\s*(?:(?:DISPATCHED|PARTIAL|DRAFT)\s*·\s*)?CONSOLIDATION"
+    r"(?:\s*·\s*(?:accepted|DISPATCHED|PARTIAL|DRAFT))?\s*·\s*(FINAL|PREFIX)\b")
 SPEC_ARTIFACT_TITLE = re.compile(r"^[^A-Za-z]*(?:SkyView|UnitSpec|WaveSpec|Instrument|MasterSpec)\b")
 # The audit family a row can belong to: the word `audit` with any qualifier
 # before it — hyphenated (`Lump-B audit`) or several words (`Whole unit audit`)
@@ -1056,29 +1116,65 @@ class _Tree:
         # row, never a scope. [ap:VL689Q] host/§3.
         return node["id"] == self.root["id"] or bool(SCOPE_TITLE.match(node["title"]))
 
+    def is_unit(self, node):
+        """The node's own title names a unit scope — the anchored kind word, so a
+        helper socket or a DECISION whose title mentions Unit mid-title is never
+        one. The one unit test: the authoring phase's anchor (rows), the owed
+        barrier's enclosing reach (unit_scope) and the hand-over size observer
+        (`_open_prefix_sizes`, Ledger U1-A4-F9: every uncompleted title
+        containing the word Unit read KAGHVA's helper sockets and ruling titles
+        as phantom open units) all read it."""
+        return bool(re.match(r"^[^A-Za-z]*Unit\b", node["title"]))
+
     def exit_decision(self, node):
-        """The certification/exit title forms — `unit CERTIFIED`, or a DECISION
-        titling the scope's exit (exit · bound reached · abandon · re-charter ·
-        sizing) — the one predicate the exit-witness test and the
-        implementation-side row test share (Chain 3 R2(a) of [ap:QYUU9B])."""
-        return bool(re.search(r"\b(?:CERTIFIED|certified)\b|DECISION.*(?:exit|bound reached|abandon|re-charter|sizing)",
-                              node["title"]))
+        """The DECISION's own act, the one exit predicate (C4-2 of [ap:4KJOJA];
+        WorkOrder [ap:LWFDUA] WO-4): `exit` for an exit DECISION, `certified` for
+        a certification, None otherwise. The typed ruling states the act first
+        (a `decision:` field beginning with a whole act word); otherwise the
+        anchored ⚖️ DECISION · head decides — its first field beginning with an
+        exit form (exit · bound reached · abandon · re-charter · sizing), or a
+        certification (a unit token and CERTIFIED together in the field; the
+        waves' `certified`). An incidental word anywhere later in a title never
+        counts: `the cancelled exit`, `exit 0` mid-title, `exits`, `not
+        certified` and `→ … then CERTIFIED` (a future certification) are all
+        None. What closes a scope adds exit_witness's scope kind and R6
+        placement on top of this act."""
+        if "DECISION" not in node["title"]:
+            return None
+        typed = re.match(r"\s*(CERTIFIED|EXIT|ABANDON|BOUND\s+REACHED|RE-?CHARTER|SIZING)\b",
+                         str(self.gate(node).get("decision") or ""), re.I)
+        if typed:
+            return "certified" if typed.group(1).upper() == "CERTIFIED" else "exit"
+        match = DECISION_ACT_HEAD.match(node["title"])
+        if not match:
+            return None
+        field = node["title"][match.end():].split(" · ", 1)[0]
+        if EXIT_ACT_FORMS.match(field):
+            return "exit"
+        if CERT_ACT_FORMS.search(field) and "→" not in field \
+                and not re.search(r"\bnot\s+certified\b", field, re.I):
+            return "certified"
+        return None
 
     def authoring(self, node):
         """Spec-class authoring lineage is never execution activity. Typed facts
         decide first: a decision whose dispatch names SPEC_AUTHOR, or whose
         ruling `on` — the gate's string key or the True key an unquoted `on:`
-        decodes to — or the canonical title locator `on [ap:…]` resolves to a
-        specification-class artifact. Where no typed fact speaks, the recipes'
-        canonical spec-lineage title forms decide: LOCK (a tail cut + LOCK
-        cites its LOCK), a master REVISE, and `REVISE ‹spec-class artifact›`.
-        The gate's `target` is deliberately not a route here: it is the
-        decision's contract citation, and a decision that names the spec it
-        builds against stays activity (the maintained authoring-lineage
-        control); the decisions the real records write as spec revisions carry
-        the canonical REVISE titles. An incidental `spec`, `LOCK` or
-        `authoring` in an implementation decision whose typed facts say
-        otherwise never retypes it. [ap:VL689Q] §3, [ap:IABDLR] §5, Chain 3
+        decodes to — or the canonical title locator `on [ap:…]` names a
+        specification-class artifact anywhere in its value, the whole value
+        scanned for handles, not only its leading one (`on: UnitSpec U60
+        [ap:7RTAGW] rev 1 LOCKED by …`; C4-3 of [ap:4KJOJA], WorkOrder
+        [ap:LWFDUA] WO-3). Where no typed fact speaks, the recipes' canonical
+        spec-lineage title forms decide: LOCK (a tail cut + LOCK cites its
+        LOCK), a master REVISE, and `REVISE ‹spec-class artifact›`. The gate's
+        `target` is deliberately not a route here: it is the decision's
+        contract citation, and a decision that names the spec it builds against
+        stays activity (the maintained authoring-lineage control) — in a
+        unit's authoring phase placement decides instead (rows: rulings before
+        the Implementation dock are authoring by placement), so the authoring
+        phase's `target` needs no route of its own. An incidental `spec`,
+        `LOCK` or `authoring` in an implementation decision whose typed facts
+        say otherwise never retypes it. [ap:VL689Q] §3, [ap:IABDLR] §5, Chain 3
         WO-3 item 1 of [ap:RBM605]."""
         if "DECISION" not in node["title"]:
             return False
@@ -1087,13 +1183,31 @@ class _Tree:
             return True
         gate = self.gate(node)
         for value in (self.gate_on(gate), self.title_edge(node)):
-            other = self.resolve_edge(value)
-            if other is not None and SPEC_ARTIFACT_TITLE.match(other["title"]):
+            if self._names_spec_artifact(value):
                 return True
         title = node["title"]
         return bool(re.search(r"\bLOCK\b", title)
                     or re.search(r"\bmaster\s+REVISE\b", title, re.I)
                     or re.search(r"\bREVISE\b[^·]*\b(?:SkyView|UnitSpec|WaveSpec|MasterSpec|Instrument)\b", title))
+
+    def _names_spec_artifact(self, value):
+        """Whether a typed ruling edge names a spec-class artifact anywhere in
+        its value: the whole string is scanned for handles, each resolved, and
+        any hit on a spec-class title counts (C4-3/WO-3: the real U60 ruling's
+        `on: UnitSpec U60 [ap:7RTAGW] rev 1 LOCKED by …` names the spec after a
+        title word, where the leading-handle read resolved nothing). An
+        unresolvable handle simply does not name one."""
+        if isinstance(value, dict):
+            value = value.get("ap")
+        if not isinstance(value, str):
+            return False
+        for match in HANDLE.finditer(value):
+            try:
+                if SPEC_ARTIFACT_TITLE.match(self.resolve(match.group())["title"]):
+                    return True
+            except BookkeepingError:
+                continue
+        return False
 
     def below(self, node, ancestor):
         seen = set()
@@ -1128,7 +1242,7 @@ class _Tree:
         past a chain's owed FINAL, and the planned check stays no stricter)."""
         current = node
         while current is not None:
-            if re.match(r"^[^A-Za-z]*Unit\b", current["title"]):
+            if self.is_unit(current):
                 return current
             current = self.index.rows.get(self.vparent.get(current["id"]))
         return None
@@ -1200,7 +1314,19 @@ class _Tree:
     def _rows_walk(self, scope):
         out = []
         def visit(parent):
-            for node in self.children[parent["id"]]:
+            children = self.children[parent["id"]]
+            # C4-3 (WorkOrder [ap:LWFDUA] WO-3; [ap:4KJOJA]): a unit's authoring
+            # phase ends at its Implementation dock — rulings placed at unit
+            # level before the dock are authoring lineage (placement is the
+            # structural fact), never activity rows their accounts must cover
+            # (U60's series-author seating and test-author correction, U25's
+            # contract readings, the one engine's U04 spec revisions). Only
+            # when the dock exists: a legacy unit whose chains sit at unit
+            # level has no Implementation boundary and keeps today's reading.
+            # The lifted set is authoring_phase_rulings' — the same list
+            # validate_consolidation excuses by name.
+            lifted = {r["id"] for r in self.authoring_phase_rulings(parent)}
+            for pos, node in enumerate(children):
                 name = node["title"]
                 if re.search(r"📁\s*Authoring history", name):
                     continue  # Nothing beneath the authoring history is a row. [ap:VL689Q] §8
@@ -1223,16 +1349,61 @@ class _Tree:
                     visit(node)
                 elif re.search(r"📁\s*Working notes|🧾\s*Running account", name) or self.administrative(node):
                     continue
-                elif self.is_scope(node) or audit_shape or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)", name):
+                elif self.is_scope(node) or audit_shape \
+                        or self.title_head(node)[1] in ("RESULT", "CONSOLIDATION"):
+                    # A RESULT or CONSOLIDATION row by its anchored canonical head, so
+                    # a DECISION titled with "RESULT" takes the DECISION branch below
+                    # instead (C4-1, WO-2), and an in-flight socket stays a row: it is
+                    # dispatched work its scope's checks must see. Collection stays
+                    # with the ⚖️ head family — a typed record decides a row's kind
+                    # and status, never whether a node is a record row at all (a
+                    # report dock or a quick-job socket with a stale Result record
+                    # is no ⚖️ row; the real corpus's closed programs must keep
+                    # reading exactly as their consolidators wrote them).
                     out.append(node)
-                elif "⚖️" in name and "DECISION" in name and not self.authoring(node):
+                elif "⚖️" in name and "DECISION" in name:
                     # A decision's class is its own typed facts (authoring above),
-                    # never an incidental title word (Chain 3 WO-3 item 1).
-                    out.append(node)
+                    # never an incidental title word (Chain 3 WO-3 item 1); in a
+                    # unit's authoring phase placement decides (C4-3, refined by
+                    # WO-r2-1 of [ap:DR2ULZ]): a ruling placed at unit level
+                    # before the Implementation dock is never an activity row —
+                    # no typed `on` or `target` and no title keeps one (the
+                    # 39b34e24 contract-citation exception removed: it kept a
+                    # real spec revision of the one engine's U04, [ap:B31ZYM],
+                    # as a row no Toolkit-faithful account may omit), so no
+                    # account's span is ever required to cover a pre-dock
+                    # ruling; an account that names one in covers.rows is not
+                    # refused for naming it (validate_consolidation's
+                    # authoring-phase exemption).
+                    if node["id"] in lifted:
+                        continue
+                    if not self.authoring(node):
+                        out.append(node)
         # A placed moved root is reached through its virtual parent; an unplaced root
         # stays physically under its Dock, which no walk ever visits.
         visit(scope)
         return out
+
+    def authoring_phase_rulings(self, scope):
+        """The ⚖️ DECISIONs a unit's authoring-phase placement lifts (rows, C4-3
+        refined by WO-r2-1 of [ap:DR2ULZ]): the unit's children placed before
+        its Implementation dock whose class is not authoring() — the rulings no
+        account's span must cover, whatever their typed `on` or `target` names
+        and whatever their title says. validate_consolidation's covers check
+        excuses exactly these rows by id: an accepted account that names one in
+        `covers.rows` (FEJ9TL's accounts naming the build-opening
+        [ap:NAC4AJ]) is not refused for naming it. Empty for a non-unit scope
+        and for a unit with no Implementation boundary (a legacy unit keeps
+        today's reading)."""
+        if not self.is_unit(scope):
+            return []
+        children = self.children[scope["id"]]
+        impl_pos = next((i for i, child in enumerate(children)
+                         if re.search(r"📁\s*Implementation", child["title"])), None)
+        if impl_pos is None:
+            return []
+        return [child for child in children[:impl_pos]
+                if self.title_head(child)[1] == "DECISION" and not self.authoring(child)]
 
     def consolidation(self, node):
         """A node's consolidation record, decided by its own typed payload first
@@ -1240,14 +1411,35 @@ class _Tree:
         Result or Verdict is never a consolidation however its title reads; a
         typed artifact of Consolidation, or a FINAL/PREFIX kind, is one in
         whatever form its writer left it (typed_record's tolerant read); the
-        CONSOLIDATION title decides only where no typed record speaks."""
+        canonical CONSOLIDATION title head — anchored, never a search anywhere
+        in the title — decides only where no typed record speaks, and a socket
+        whose note is still only its dispatch (the `dispatch:` block `oc.sh
+        step` writes, with `kind` and `covers` inside it) is a pending
+        consolidation of the kind its own dispatch names (WO-5, A3): the
+        barrier applies from the moment the socket exists, and a dispatch is
+        never read as an accepted account. The kind itself does not depend on
+        where it is written (WO-r2-3 of [ap:DR2ULZ]): the typed record names
+        it first, else the `dispatch:` block, else the socket's canonical
+        title (`⚖️ DISPATCHED · CONSOLIDATION · ‹kind› · covers …`) — so a
+        light (prose) or `consolidation_request`-form socket reads exactly as
+        the typed form: a PREFIX is pending from the socket's creation, a
+        FINAL keeps its chain's owed barrier."""
         record = self.typed_record(node)
         artifact = str(record.get("artifact", "")).upper()
         if artifact in ("DECISION", "RESULT", "VERDICT"):
             return None  # A decision is never a consolidation by its title.
         if artifact == "CONSOLIDATION" or record.get("kind") in ("FINAL", "PREFIX"):
             return record
-        return record if "CONSOLIDATION" in node["title"] else None
+        if self.title_head(node)[1] != "CONSOLIDATION":
+            return None
+        dispatch = self.dispatch(node)
+        if dispatch.get("kind") in ("FINAL", "PREFIX"):
+            return dispatch  # The socket is only its dispatch so far; it names kind and covers.
+        match = CONSOLIDATION_KIND_TITLE.match(node["title"])
+        if match:
+            record = dict(record)
+            record.setdefault("kind", match.group(1))  # the canonical socket title names the kind
+        return record
 
     def accepted(self, node):
         gate = self.consolidation(node)
@@ -1283,17 +1475,22 @@ class _Tree:
         """A DECISION whose own consequence is implementation-side for its
         scope ([ap:VL689Q] §3) is an activity row, never a consolidation's
         review lineage, however its ruling `on` chains (Chain 3 R2 of
-        [ap:QYUU9B]): a certification or exit decision — the scope's exit
-        witness, via exit_decision — whose typed target is absent or names a
-        node that is not a consolidation; and a reopen whose typed target
-        names a node that is not a consolidation (a leading-edge reopen of a
-        certification names the scope; a reopen of an account targets only a
-        consolidation, [ap:IABDLR] §6, so it stays lineage)."""
+        [ap:QYUU9B]): a certification or exit decision — by the act predicate
+        (exit_decision), a typed CERTIFIED/EXIT ruling, or the
+        activity-preserving title family (EXIT_ROW_TITLE: a calibration that
+        routes to a later certification, a ruling on a cancelled exit — the
+        census's shapes; this classifies activity, never closure) — whose
+        typed target is absent or names a node that is not a consolidation;
+        and a reopen whose typed target names a node that is not a
+        consolidation (a leading-edge reopen of a certification names the
+        scope; a reopen of an account targets only a consolidation, [ap:IABDLR]
+        §6, so it stays lineage)."""
         if "DECISION" not in node["title"]:
             return False
         gate = self.gate(node)
         decision = str(gate.get("decision") or "")
-        if self.exit_decision(node) or re.match(r"\s*(?:CERTIFIED|EXIT)\b", decision, re.I):
+        if self.exit_decision(node) or re.match(r"\s*(?:CERTIFIED|EXIT)\b", decision, re.I) \
+                or EXIT_ROW_TITLE.search(node["title"]):
             target = gate.get("target")
             other = self.resolve_edge(target) if target is not None else None
             return other is None or not self.consolidation(other)
@@ -1411,8 +1608,69 @@ class _Tree:
                 return True
         return False
 
+    # @beacon[
+    #   id=conductor-bookkeeping@record_row,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One predicate gives a row's kind and status: the typed record first (an artifact and its status), then the canonical title head anchored at the title's start — ⚖️, an optional DISPATCHED/PARTIAL/DRAFT prefix, one kind word; a kind or status word anywhere later in a title never counts, so a DECISION is never a RESULT; result, row_in_flight, consolidation, rows and the pending-PREFIX loop all read it.,
+    # ]
+    def record_row(self, node):
+        """A row's kind and status, in one read (C4-1 of [ap:4KJOJA]; WorkOrder
+        [ap:LWFDUA] WO-2 and WO-5). Returns (kind, status): kind is one of the
+        recipes' record kinds — RESULT, DECISION, CONSOLIDATION, GO, AMEND,
+        NO-GO, REVISE, UPHOLD, AGREE, DISAGREE — or None when the title is no
+        canonical record head; status is None when the record is landed, or
+        DISPATCHED, PARTIAL, DRAFT while its socket is in flight. The typed
+        record decides first: a typed Result is a RESULT whatever its title
+        carries, PARTIAL or otherwise in flight while its own status says so; a
+        typed Decision or verdict record is never a RESULT or a consolidation
+        socket by its title. Where no typed record speaks, the anchored title
+        head (ROW_TITLE_HEAD) decides. result, row_in_flight, consolidation,
+        rows and the pending-PREFIX loop all read this predicate."""
+        record = self.typed_record(node)
+        artifact = str(record.get("artifact", "")).upper()
+        status = str(record.get("status", "")).upper()
+        typed_open = status if status in ROW_OPEN_STATUSES else None
+        title_status, title_kind = self.title_head(node)
+        if artifact == "RESULT":
+            return "RESULT", typed_open
+        if artifact == "CONSOLIDATION" or record.get("kind") in ("FINAL", "PREFIX"):
+            return "CONSOLIDATION", typed_open
+        if artifact == "DECISION":
+            return "DECISION", None
+        if artifact == "VERDICT":
+            if title_kind in ("RESULT", "CONSOLIDATION"):
+                return None, None  # A verdict record is neither, whatever its title says.
+            return title_kind, None
+        return title_kind, title_status
+
+    def title_head(self, node):
+        """The canonical ⚖️ title head, anchored at the title's start: after its
+        leading decoration and its own AP-ID, the ⚖️ mark, an optional
+        DISPATCHED/PARTIAL/DRAFT prefix, and one kind word. (status, kind);
+        (None, None) when the title is no canonical record head — a kind or
+        status word anywhere later in a title is never read (C4-1)."""
+        match = ROW_TITLE_HEAD.match(node["title"])
+        return (match.group(1), match.group(2)) if match else (None, None)
+
+    def row_in_flight(self, node):
+        """A RESULT row still only dispatched or partial — a socket in flight
+        (RESULT [ap:XJNC7N] names the canonical `⚖️ DISPATCHED · RESULT · …`
+        and interrupted `⚖️ PARTIAL · RESULT · …` forms). Dispatched work:
+        never a completed RESULT row, never a leaf, and never a row a covers
+        span can skip; it still counts for the owed and advanced-past checks
+        (WO-2)."""
+        kind, status = self.record_row(node)
+        return kind == "RESULT" and status is not None
+
     def result(self, node):
-        return bool(re.search(r"⚖️.*RESULT", node["title"]))
+        """A completed RESULT: a landed Result — its typed record says Result
+        and is not PARTIAL or otherwise in flight, or, with no typed record,
+        its title is an anchored `⚖️ RESULT · …` head with no status prefix.
+        A DECISION is never a RESULT, whatever words its title carries; an
+        in-flight socket is dispatched work, not a landed row (WO-2, F3)."""
+        kind, status = self.record_row(node)
+        return kind == "RESULT" and status is None
 
     def leaf(self, node):
         details = node.get("report_details") or any(not re.search(r"PARTIAL|DISPATCHED|Working history", c["title"])
@@ -1422,6 +1680,16 @@ class _Tree:
         if gate.get("rev") is not None:
             value["version"] = f"rev {gate['rev']}"
         return value
+
+
+def _clock_seconds(value):
+    """A node clock (created_at / modified_at) as epoch seconds, or None: the
+    snapshots carry strings, the fixtures carry numbers, and a missing or
+    unreadable clock never witnesses anything (C4-4's leading-edge window)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _revision_number(value):
@@ -1449,59 +1717,151 @@ def _canonical_running_policy(policy):
 
 
 class _History:
-    """The §4 walk and §5 classifier; authored independence only changes delivery."""
+    """The §4 walk and §5 classifier; authored independence only changes delivery. The leading
+    edge refuses; sealed history is read, and what fails in an absorbed account's own validation
+    is reported as history_note. Once a scope is frozen — its node, or an ancestor through the
+    virtual placement model (archived records included: the archive cut moves only frozen
+    pages), carries #frozen, read from the inventory's own name parse of the same snapshot —
+    it is read, never judged again ([ap:9I6ZUZ]; [ap:4KJOJA] §3): every finding raised while
+    judging inside it is a history_note, at any scope kind — a SELECT's read-level findings
+    included, labelled by the account's own scope's frozen state (reads() raises the frame to
+    self.frozen or self.is_frozen(scope), restored before it returns), so the frozen scope's
+    accepted SELECT FINAL that scope()'s child loop or validate_consolidation's SELECT branch
+    reads again from an open parent frame is a note there too, never judged twice (WorkOrder
+    [ap:PXZX3O] item 1; [ap:GWJB6N]/F1) — and its owed handoff that execution
+    has already advanced past lifts the owed barrier, its note naming the scope for the Ledger
+    (U17 [ap:PWI0GY]; DR-20261205-111); with nothing dispatched past it, the barrier stands.
+    What stays judged: the leading edge of every open scope exactly as before, a parent's
+    "covers a child without its accepted FINAL" in the parent's frame, and the absorption chain
+    itself (coverage()), whose findings refuse at open scopes for every account, wherever the
+    account sits in its scope's order ([ap:7HAQOY] item 1), and are Ledger notes inside a frozen
+    scope like every finding there."""
     def __init__(self, tree, assignment, policy):
         self.t, self.assignment, self.policy = tree, assignment, _canonical_running_policy(policy)
         self.diagnostics, self.frontiers, self.barriers = [], [], []
         self.cover_cache, self.scope_cache, self.visiting = {}, {}, set()
+        self.sealed = False  # True while checking an account behind its scope's leading edge
+        self.frozen = False  # True while judging inside a #frozen scope: read, never judged
+        self.frozen_cache = {}      # node id -> is the node or a virtual ancestor #frozen
+        self.double_finals = set()  # scopes whose duplicate-FINALs finding was reported once
+        self._exit_witness_cache = {}  # (node id, scope id) -> exit_witness verdict
 
-    def invalid(self, scope, message):
-        self.diagnostics.append({"code": "history_invalid", "scope": self.t.ref(scope), "message": message})
+    def invalid(self, scope, message, code=None):
+        if code is None:
+            # The caller has not said: the account's own sealed state and the frozen
+            # frame decide whether its finding is a stop or a Ledger note. A finding
+            # raised while judging inside a frozen scope — its accounts, spans, exit
+            # witness, competing consolidations, unresolvable handles — is a note at
+            # any scope kind ([ap:9I6ZUZ]; [ap:4KJOJA] §3); the absorption chain's
+            # integrity never is (it passes an explicit code).
+            code = "history_note" if (self.sealed or self.frozen) else "history_invalid"
+        self.diagnostics.append({"code": code, "scope": self.t.ref(scope), "message": message})
+
+    def is_frozen(self, node):
+        """Whether this page is finished: the node itself, or any ancestor through the
+        virtual placement model (a moved root's recorded original parent chain, so a
+        record under an earlier-record Dock still reads its true ancestors — the cut
+        moves only frozen pages), carries the #frozen tag. Tags come from the
+        inventory's own name parse of the same snapshot (inventory_row's trailing-tag
+        read, its record tags as fallback): no kinds store, no new read, Workflowy
+        alone. [ap:9I6ZUZ]; [ap:4KJOJA] §3."""
+        if node["id"] in self.frozen_cache:
+            return self.frozen_cache[node["id"]]
+        seen, frozen = set(), False
+        current = node
+        while current is not None and current["id"] not in seen:
+            seen.add(current["id"])
+            if "frozen" in {str(tag).lstrip("#") for tag in current.get("tags") or ()}:
+                frozen = True
+                break
+            parent = self.t.vparent.get(current["id"])
+            current = self.t.index.rows.get(parent) if parent else None
+        self.frozen_cache[node["id"]] = frozen
+        return frozen
 
     def coverage(self, node, scope, stack=()):
+        # The absorption chain is what the leading edge's transitive coverage is built
+        # from, so its integrity findings are stops (history_invalid) for every account
+        # at an open scope, wherever the account sits in its scope's order ([ap:7HAQOY]
+        # item 1) — the sealed flag is deliberately not read here, so a memoized
+        # finding's label never depends on whichever account's validate_consolidation
+        # ran when the coverage was first computed. The frozen frame is read,
+        # deliberately (Dan's M4, [ap:9I6ZUZ]; [ap:4KJOJA] §3; DR-20261205-111): inside
+        # a #frozen scope every finding is a Ledger note, coverage's included — its
+        # label still depends only on the frame of the scope the account belongs to,
+        # which is the frame that computes it.
+        label = "history_note" if self.frozen else "history_invalid"
         if node["id"] in self.cover_cache:
             return self.cover_cache[node["id"]]
         if node["id"] in stack:
-            self.invalid(scope, "A consolidation absorption cycle exists.")
+            self.invalid(scope, "A consolidation absorption cycle exists.", code=label)
             return set()
         gate = self.t.consolidation(node) or {}
         covers = gate.get("covers") or {}
         covered = set()
         try:
             if self.t.resolve(covers.get("scope"))["id"] != scope["id"]:
-                self.invalid(scope, "The consolidation covers a different scope.")
+                self.invalid(scope, "The consolidation covers a different scope.", code=label)
             for handle in covers.get("rows", []):
                 covered.add(self.t.resolve(handle)["id"])
             for handle in covers.get("absorbs", []):
                 prior = self.t.resolve(handle)
                 prior_gate = self.t.consolidation(prior) or {}
                 if not self.t.accepted(prior) or prior_gate.get("kind") != "PREFIX":
-                    self.invalid(scope, "An absorption does not name an accepted PREFIX.")
+                    self.invalid(scope, "An absorption does not name an accepted PREFIX.", code=label)
                 if self.t.resolve((prior_gate.get("covers") or {}).get("scope"))["id"] != scope["id"]:
-                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.")
+                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.", code=label)
                 covered.add(prior["id"])
                 covered |= self.coverage(prior, scope, (*stack, node["id"]))
         except BookkeepingError as error:
-            self.invalid(scope, str(error))
+            self.invalid(scope, str(error), code=label)
         self.cover_cache[node["id"]] = covered
         return covered
 
-    def exit_witness(self, node, scope):
-        """The existing exit forms: a CERTIFIED/exit decision title, or a chain
-        closed on its focused GO — decoded verdict record or the canonical GO/
-        focused title in either order — with the record's real target inside the
-        chain when it names one. An audit-shaped dock is also the witness of its
-        GO verdict children: the focused GO is the dock's own ⚖️ verdict child,
-        and the same target-inside check applies to that child (Chain 3 WO-2
-        item 1). [ap:IABDLR] §5, [ap:VL689Q] §6."""
+    def exit_witness(self, node, scope, rows=None):
+        """The scope's exit forms, the one shared predicate (C4-2 of
+        [ap:4KJOJA]; WorkOrder [ap:LWFDUA] WO-4, exits by kind refined by
+        WO-r2-2 of [ap:DR2ULZ]; [ap:IABDLR] §5, §6): a chain: its focused GO
+        (decoded verdict record or the canonical GO/focused title in either
+        order, with the record's real target inside the chain when it names
+        one; an audit-shaped dock is also the witness of its GO verdict
+        children, Chain 3 WO-2 item 1) or an R6-placed exit DECISION; a unit:
+        a certification act; a wave: its certification; the program root:
+        never — no title, act, typed ruling or GO makes the root owed, and an
+        exit act at a unit, a wave or the root is an ordinary row there. For
+        an exit DECISION its own act (exit_decision) decides, plus R6
+        placement ([ap:6CKACG]): it is the scope's last execution row before
+        its handoff, so an in-place re-charter followed by more work is not
+        an exit (FEJ9TL's [ap:7F81NT]). `rows` is the scope's row list when
+        the caller has it (scope's own walk); the verdict is memoized per
+        node and scope."""
+        key = (node["id"], scope["id"])
+        if key not in self._exit_witness_cache:
+            self._exit_witness_cache[key] = self._exit_witness(node, scope, rows)
+        return self._exit_witness_cache[key]
+
+    def _exit_witness(self, node, scope, rows):
         name, gate = node["title"], self.t.gate(node)
-        if self.t.exit_decision(node):
-            return True
+        act = self.t.exit_decision(node)
+        if act is not None:
+            # Exits by scope kind (WO-r2-2 of [ap:DR2ULZ]; [ap:IABDLR] §5, §6):
+            # a chain exits on its focused GO or on an R6-placed exit DECISION;
+            # a unit only on a certification act; a wave only on its
+            # certification; the program root never — no title, act, typed
+            # ruling or GO makes the root owed (the Desk's sizing rulings
+            # included). An exit act at a unit, a wave or the root is an
+            # ordinary row there. The SELECT restriction and the FINAL-evidence
+            # check read the same predicate; the root's FINAL keeps its own
+            # acceptance beside it (_root_final_witness).
+            kind = self._scope_kind(scope)
+            if act == "exit":
+                return kind == "chain" and self._placed_as_exit(node, scope, rows)
+            return kind in ("unit", "wave")  # a certification act
         if gate.get("verdict") != "GO" and not re.search(r"\bGO\b.*\bfocused\b|\bfocused\b.*\bGO\b", name, re.I):
             if self.t.audit_row(node):
                 return any(self.exit_witness(child, scope) for child in self.t.children[node["id"]])
             return False
-        if not re.search(r"\bChain\b", scope["title"]):
+        if self._scope_kind(scope) != "chain":
             return False
         target = gate.get("target")
         target = target.get("ap") if isinstance(target, dict) else target
@@ -1513,40 +1873,135 @@ class _History:
         except BookkeepingError:
             return False
 
+    def _scope_kind(self, scope):
+        """The scope's kind for the exit forms ([ap:IABDLR] §5): chain, unit (a
+        legacy `Session S…` included), wave (a `📁 Waypoint` included), the
+        program root, or None where the recipes name no exit."""
+        if scope["id"] == self.t.root["id"]:
+            return "root"
+        match = re.match(r"^[^A-Za-z]*(Chain|Unit|Wave|Session|Waypoint)\b", scope["title"])
+        if not match:
+            return None
+        return {"Chain": "chain", "Unit": "unit", "Session": "unit",
+                "Wave": "wave", "Waypoint": "wave"}[match.group(1)]
+
+    def _placed_as_exit(self, node, scope, rows):
+        """R6 placement ([ap:6CKACG]; refined by WO-r2-3 of [ap:DR2ULZ], its
+        reach corrected by WO-r3-1 of [ap:OX46TF]): the exit DECISION is the
+        scope's last execution row before its handoff — after it may follow
+        only its scope's FINAL in any status (the dispatched socket, the
+        DRAFT, a PARTIAL or the accepted account, identified by
+        consolidation()'s kinds, so a light socket counts exactly as the
+        typed form), that FINAL's own review lineage, or the review lineage
+        (as lineage() reads it: an acceptance, adjudication, tail-cut or
+        reopen DECISION, a fidelity audit dock) of a consolidation placed
+        before the exit — in practice a running PREFIX commissioned before
+        the exit and accepted after it (CONSOLIDATION [ap:VL689Q] §3a: a
+        pending running PREFIX holds back its scope's FINAL, so its
+        acceptance DECISION lands after the exit ruling). A PREFIX placed
+        after the exit never closes a scope ([ap:IABDLR] §1): the scope
+        continues; nor does any execution row — an in-place re-charter
+        followed by more work is not an exit (probe v3 of [ap:5NEYEF])."""
+        if rows is None:
+            rows = self.t.rows(scope)
+        if node not in rows:
+            return False  # not a row of this scope: never its last execution row
+        index = rows.index(node)
+        after = rows[index + 1:]
+        finals = [n for n in after if (self.t.consolidation(n) or {}).get("kind") == "FINAL"]
+        earlier = [c for c in rows[:index] if self.t.consolidation(c)]
+        return all(n in finals
+                   or any(self.t.lineage(n, f) for f in finals)
+                   or any(self.t.lineage(n, c) for c in earlier)
+                   for n in after)
+
+    def _root_final_witness(self, node, scope, rows):
+        """The program root's FINAL-evidence acceptance, kept from before the
+        exits became kind-bound (WO-r2-2 of [ap:DR2ULZ]: the FINAL-evidence
+        check keeps accepting at the root what it accepted at 803b1c40; the
+        maintained root-FINAL fixtures cite a unit CERTIFIED DECISION): a
+        certification anywhere below the root, or an exit DECISION at the
+        root's end — placed as 803b1c40 placed it, only consolidations and
+        their lineage after it (the open scope's stricter FINAL-centred reach
+        of _placed_as_exit is a chain's reading, never the root's evidence)
+        — or an audit dock
+        whose child witnesses so. Never a GO (a GO witnesses chains only),
+        and never a barrier: no row makes the root owed (exit_witness answers
+        False for every root row)."""
+        act = self.t.exit_decision(node)
+        if act == "certified":
+            return True
+        if act == "exit":
+            if rows is None:
+                rows = self.t.rows(scope)
+            if node not in rows:
+                return False
+            consolidations = [n for n in rows if self.t.consolidation(n)]
+            return all(self.t.consolidation(n) or any(self.t.lineage(n, c) for c in consolidations)
+                       for n in rows[rows.index(node) + 1:])
+        gate = self.t.gate(node)
+        if gate.get("verdict") != "GO" \
+                and not re.search(r"\bGO\b.*\bfocused\b|\bfocused\b.*\bGO\b", node["title"], re.I) \
+                and self.t.audit_row(node):
+            return any(self._root_final_witness(child, scope, rows)
+                       for child in self.t.children[node["id"]])
+        return False
+
     def final(self, scope):
         finals = [n for n in self.t.rows(scope) if self.t.accepted(n) and
                   (self.t.consolidation(n) or {}).get("kind") == "FINAL"]
-        if len(finals) > 1:
+        if len(finals) > 1 and scope["id"] not in self.double_finals:
+            # The finding belongs to the scope's own frame — scope() reports it when it
+            # walks the scope; a later read of the same scope from a sealed or frozen
+            # parent frame must not add a second, note-labelled line beside it
+            # (SHA-L1, [ap:SM7WLR]).
+            self.double_finals.add(scope["id"])
             self.invalid(scope, "Two accepted FINALs exist in one scope.")
         return finals[-1] if finals else None
 
     def reads(self, node, scope, stack=()):
-        gate = self.t.consolidation(node) or {}
-        if gate.get("form") != "SELECT":
-            return [self.t.leaf(node)]
-        if node["id"] in stack:
-            self.invalid(scope, "A SELECT names a SELECT or has a cycle.")
-            return []
-        reads = gate.get("reads") or []
-        if len(reads) > 2 or not reads:
-            self.invalid(scope, "A SELECT must transmit all of at most two leaves.")
-        out = []
-        for item in reads:
-            ref = {"ap": item, "how": "note"} if isinstance(item, str) else copy.deepcopy(item)
-            try:
-                leaf = self.t.resolve(ref.get("ap"))
-                other = self.t.consolidation(leaf)
-                if not (self.t.result(leaf) or self.t.accepted(leaf)) or other and other.get("form") == "SELECT":
-                    self.invalid(scope, "A SELECT names a non-leaf or another SELECT.")
-                if self.t.leaf(leaf)["how"] == "subtree" and ref.get("how", "note") != "subtree":
-                    self.invalid(scope, "A SELECT loses a leaf's report-detail subtree.")
-                out.append(ref)
-            except BookkeepingError as error:
-                self.invalid(scope, str(error))
-        if gate.get("grandfathered") and gate.get("kind") == "PREFIX":
-            for item in gate.get("sources", []):
-                out.append(copy.deepcopy(item) if isinstance(item, dict) else {"ap": item, "how": "note"})
-        return out
+        # A SELECT's read-level findings are judged in the account's own frame: the
+        # frozen flag rises to the account's own scope's frozen state —
+        # self.frozen or self.is_frozen(scope) — and is restored before the return.
+        # The two re-read sites (scope()'s child loop, validate_consolidation's SELECT
+        # branch) pass the child scope as `scope`; every other caller passes the scope
+        # whose frame is already running, so this changes nothing for them. A frozen
+        # scope's accepted SELECT FINAL judged again from an open parent therefore
+        # reports its findings as history_note exactly as its own frame did, never a
+        # second refusal over finished, frozen history (WorkOrder [ap:PXZX3O] item 1;
+        # [ap:GWJB6N]/F1; [ap:9I6ZUZ]). An unfrozen scope's account keeps today's
+        # label: history_invalid at an open scope, the sealed rule ([ap:7HAQOY])
+        # untouched.
+        keep, self.frozen = self.frozen, self.frozen or self.is_frozen(scope)
+        try:
+            gate = self.t.consolidation(node) or {}
+            if gate.get("form") != "SELECT":
+                return [self.t.leaf(node)]
+            if node["id"] in stack:
+                self.invalid(scope, "A SELECT names a SELECT or has a cycle.")
+                return []
+            reads = gate.get("reads") or []
+            if len(reads) > 2 or not reads:
+                self.invalid(scope, "A SELECT must transmit all of at most two leaves.")
+            out = []
+            for item in reads:
+                ref = {"ap": item, "how": "note"} if isinstance(item, str) else copy.deepcopy(item)
+                try:
+                    leaf = self.t.resolve(ref.get("ap"))
+                    other = self.t.consolidation(leaf)
+                    if not (self.t.result(leaf) or self.t.accepted(leaf)) or other and other.get("form") == "SELECT":
+                        self.invalid(scope, "A SELECT names a non-leaf or another SELECT.")
+                    if self.t.leaf(leaf)["how"] == "subtree" and ref.get("how", "note") != "subtree":
+                        self.invalid(scope, "A SELECT loses a leaf's report-detail subtree.")
+                    out.append(ref)
+                except BookkeepingError as error:
+                    self.invalid(scope, str(error))
+            if gate.get("grandfathered") and gate.get("kind") == "PREFIX":
+                for item in gate.get("sources", []):
+                    out.append(copy.deepcopy(item) if isinstance(item, dict) else {"ap": item, "how": "note"})
+            return out
+        finally:
+            self.frozen = keep
 
     def validate_consolidation(self, node, scope, rows):
         gate = self.t.consolidation(node) or {}
@@ -1555,6 +2010,31 @@ class _History:
         activity = [n for n in rows if not self.t.consolidation(n) and
                     not any(self.t.lineage(n, c) for c in all_consolidations)]
         activity_ids = [n["id"] for n in activity]
+        # A socket still in flight is dispatched work, not a landed row: a span can
+        # neither skip it nor be read against it (WO-2). It stays in activity for the
+        # whole-scope, chronology, closure and accepted-FINAL checks, which judge
+        # dispatched work exactly as before.
+        landed_ids = [n["id"] for n in activity if not self.t.row_in_flight(n)]
+        # C4-4 (WorkOrder [ap:LWFDUA] WO-1): the account is judged by the
+        # activity rows that existed when it was accepted. The witness is the
+        # clocks: the acceptance flip was the account's last write, and a
+        # socket's landing is its own last content write — a landed row whose
+        # landing postdates the account's clock became a completed activity row
+        # afterwards (a held socket filled in place): it neither invalidates
+        # the span nor is a skipped row, and until a later account covers it,
+        # it is an uncovered leaf of the current frontier (the frontier loop
+        # delivers it). A row completed before the account's clock that the
+        # account omitted is still refused; rows or accounts without clocks
+        # keep today's reading.
+        accepted_at = _clock_seconds(node.get("modified_at"))
+        later_filled = set()
+        if accepted_at is not None:
+            for n in activity:
+                if n["id"] in covered or self.t.row_in_flight(n):
+                    continue
+                landed_at = _clock_seconds(n.get("modified_at"))
+                if landed_at is not None and landed_at > accepted_at:
+                    later_filled.add(n["id"])
         try:
             direct = [self.t.resolve(h)["id"] for h in gate.get("covers", {}).get("rows", [])]
             positions = [activity_ids.index(identifier) for identifier in direct if identifier in activity_ids]
@@ -1562,10 +2042,15 @@ class _History:
                 self.invalid(scope, "covers.rows does not preserve activity chronology.")
         except BookkeepingError as error:
             self.invalid(scope, str(error))
-        named = [i for i, identifier in enumerate(activity_ids) if identifier in covered]
-        if named and not set(activity_ids[:max(named) + 1]).issubset(covered):
+        named = [i for i, identifier in enumerate(landed_ids) if identifier in covered]
+        if named and not (set(landed_ids[:max(named) + 1]) - later_filled).issubset(covered):
             self.invalid(scope, "The covers span skips an activity row.")
-        if covered - set(activity_ids) - {c["id"] for c in all_consolidations}:
+        # WO-r2-1 ([ap:DR2ULZ]): an accepted account may name a lifted
+        # authoring-phase ruling in covers.rows (FEJ9TL's accounts naming the
+        # build-opening [ap:NAC4AJ]): naming it is not a fault — the ruling is
+        # simply not required of the span.
+        lifted = {r["id"] for r in self.t.authoring_phase_rulings(scope)}
+        if covered - set(activity_ids) - {c["id"] for c in all_consolidations} - lifted:
             self.invalid(scope, "The covers span names a non-activity row or a row outside its scope.")
         for child in activity:
             if child["id"] in covered and self.t.is_scope(child) and not gate.get("grandfathered"):
@@ -1573,15 +2058,25 @@ class _History:
                 if not self.final(child):
                     self.invalid(scope, "The covers span contains a child without its accepted FINAL.")
         if gate.get("kind") == "FINAL":
-            if not set(activity_ids).issubset(covered):
+            if not (set(activity_ids) - later_filled).issubset(covered):
                 self.invalid(scope, "A FINAL does not cover the whole scope.")
             evidence = []
             for handle in gate.get("evidence", []):
                 try:
-                    evidence.append(self.t.resolve(handle))
+                    witness = self.t.resolve(handle)
                 except BookkeepingError:
                     pass
-            if not any(self.t.below(e, scope) and self.exit_witness(e, scope) for e in evidence):
+                else:
+                    if self.t.below(witness, scope):
+                        evidence.append(witness)
+            witnessed = any(self.exit_witness(e, scope, rows) for e in evidence)
+            if not witnessed and self._scope_kind(scope) == "root":
+                # The root's own acceptance, kept (WO-r2-2): the root has no
+                # exit condition of its own — nothing makes it owed — and its
+                # FINAL's evidence names the explicit act that ended the
+                # program's work (_root_final_witness).
+                witnessed = any(self._root_final_witness(e, scope, rows) for e in evidence)
+            if not witnessed:
                 self.invalid(scope, "A FINAL has no exit witness for its scope.")
             at = rows.index(node)
             if any(n in activity for n in rows[at + 1:]):
@@ -1649,8 +2144,16 @@ class _History:
                 actual = [i.get("ap") if isinstance(i, dict) else i for i in gate.get("reads", [])]
                 if actual != expected:
                     self.invalid(scope, "A SELECT omits, chooses or reorders a normalized leaf.")
-                if any("DECISION" in n["title"] and re.search(r"\bexit\b", n["title"], re.I)
+                if any(self.exit_witness(n, scope, rows) and self.t.exit_decision(n) == "exit"
                        for n in activity if n["id"] in covered):
+                    # The shared exit predicate (C4-2, WO-4): a SELECT stands only
+                    # on its scope's ordinary exit witness (a chain's focused GO, a
+                    # unit's CERTIFIED, a wave's certified) — an exit DECISION
+                    # (bound reached · abandon · re-charter · sizing · exit), R6-
+                    # placed, forces a SYNTHESIZE so the ruling travels. The old
+                    # bare-word `exit` read both missed every other exit form and
+                    # refused a GO-closed chain whose covered DECISION says "the
+                    # cancelled exit" (F2; [ap:3MBBWY]).
                     self.invalid(scope, "A scope closed by an exit DECISION cannot use SELECT.")
 
     def scope(self, scope):
@@ -1660,11 +2163,26 @@ class _History:
             self.invalid(scope, "A scope/consolidation cycle exists.")
             return []
         self.visiting.add(scope["id"])
+        outer = (self.sealed, self.frozen)
+        # Once frozen, read ([ap:9I6ZUZ]; [ap:4KJOJA] §3): a scope whose page — or an
+        # ancestor's, through the virtual placement model, so archived records count —
+        # carries #frozen is judged inside a frozen frame: every finding raised while
+        # judging it is a history_note, at any scope kind, and a frozen scope above
+        # stays frozen all the way down. Sealed resets here exactly as before; both
+        # flags restore on every return path (SHA-L1, [ap:SM7WLR]).
+        self.sealed, self.frozen = False, outer[1] or self.is_frozen(scope)
         rows = self.t.rows(scope)
         consolidations = [n for n in rows if self.t.consolidation(n)]
         accepted = [n for n in consolidations if self.t.accepted(n)]
         for c in accepted:
+            # An account a later accepted account absorbs is behind the leading edge: sealed, never
+            # edited, an error there goes to the Ledger (CONSOLIDATION §3). Its own findings are
+            # reported, never a stop; the absorption chain's integrity findings (coverage()) are
+            # stops for every account ([ap:7HAQOY] item 1); its span is still checked, and
+            # refused, through the absorbing account's transitive coverage.
+            self.sealed = any(c["id"] in self.coverage(other, scope) for other in accepted if other is not c)
             self.validate_consolidation(c, scope, rows)
+        self.sealed = False
         prefixes = [n for n in accepted if (self.t.consolidation(n) or {}).get("kind") == "PREFIX"]
         # Successive frontiers are identified by transitive absorption, not node position.
         maximal = [n for n in prefixes if not any(n["id"] in self.coverage(other, scope)
@@ -1677,6 +2195,9 @@ class _History:
         final = self.final(scope)
         exits = [n for n in rows if self.exit_witness(n, scope)]
         if exits and not final:
+            # A frozen scope's owed handoff stays a barrier while nothing has been
+            # dispatched past it; once execution has advanced past it, the child loop
+            # below lifts it ([ap:4KJOJA] §3 reading 2; DR-20261205-111).
             self.barriers.append(("owed", scope, None, False))
         for c in consolidations:
             if not self.t.accepted(c) and (self.t.consolidation(c) or {}).get("kind") == "PREFIX":
@@ -1685,8 +2206,20 @@ class _History:
                 running = (self.t.consolidation(c) or {}).get("running_prefix") is True or self.policy.get("running_prefix") == "on"
                 self.barriers.append(("pending PREFIX", scope, c, running))
                 later = rows[rows.index(c) + 1:]
+                # What counts as execution advanced past a pending PREFIX: a landed
+                # RESULT row or an in-flight RESULT socket (dispatched work, WO-2), or a
+                # child scope — and, for a pending NON-running PREFIX only (Ledger
+                # U1-A4-F7), an audit dock or a dispatching DECISION (a DECISION row
+                # carrying a dispatch block). A pending running PREFIX holds only its
+                # own scope's next PREFIX and FINAL, so a later landed leg under the
+                # running policy is not an advance; the checkpoint's own review lineage
+                # (its acceptance and account-revision decisions) never counts either.
                 illegal = [n for n in later if not self.t.lineage(n, c) and (
-                    (not running and (self.t.result(n) or self.t.is_scope(n))) or
+                    (not running and (self.t.result(n) or self.t.row_in_flight(n)
+                                      or self.t.is_scope(n)
+                                      or self.t.audit_row(n)
+                                      or self.t.record_row(n)[0] == "DECISION"
+                                      and self.t.dispatch(n))) or
                     (running and (self.t.consolidation(n) or {}).get("kind") in ("PREFIX", "FINAL")))]
                 if illegal:
                     self.invalid(scope, "Execution advanced past a pending PREFIX.")
@@ -1702,15 +2235,36 @@ class _History:
                     leaves += self.reads(child_final, row)
                 elif any(self.exit_witness(n, row) for n in self.t.rows(row)):
                     later = rows[rows.index(row) + 1:]
-                    if any(self.t.result(n) or self.t.is_scope(n) and self.t.rows(n) or
+                    if any(self.t.result(n) or self.t.row_in_flight(n) or
+                           self.t.is_scope(n) and self.t.rows(n) or
                            self.t.audit_row(n) for n in later):
-                        self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
+                        # Reading 2 ([ap:4KJOJA] §3; DR-20261205-111): a frozen scope's
+                        # owed handoff that execution has already advanced past is a
+                        # Ledger note, judged in the frozen child's frame, and the
+                        # child's own owed barrier lifts; its message names the scope
+                        # and the missing final account in words a Conductor can copy
+                        # into a Ledger row. An open scope keeps today's refusal and
+                        # its barrier, and is never turned into a note here.
+                        frozen_child = self.is_frozen(row)
+                        if frozen_child:
+                            keep, self.frozen = self.frozen, True
+                            self.invalid(scope, f"Frozen scope {self.t.ref(row)} closed without "
+                                                "its final account; execution has moved past it: "
+                                                "record in the Ledger.")
+                            self.frozen = keep
+                            self.barriers = [b for b in self.barriers
+                                             if not (b[0] == "owed" and b[1]["id"] == row["id"])]
+                        else:
+                            self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
                 # An open active child is read by placement, never exported as an invented handoff.
         self.frontiers.append({"scope": self.t.ref(scope), "prefix": self.t.ref(prefix) if prefix else None,
                                "covered": [self.t.ref(self.t.index.rows[i]) for i in self.t.index.rows if i in covered],
                                "leaves": copy.deepcopy(leaves)})
         self.scope_cache[scope["id"]] = leaves
         self.visiting.remove(scope["id"])
+        # SHA-L1 ([ap:SM7WLR]): both flags restore on every return path, so a parent
+        # frame never inherits this scope's sealed or frozen state.
+        self.sealed, self.frozen = outer
         return leaves
 
 
@@ -1762,7 +2316,7 @@ def _core_mismatch(supplied: list, expected: list) -> str:
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket pending of its kind — named by its typed record, else its dispatch block, else its canonical socket title, never by where the kind sits (a light PREFIX socket is pending, a light FINAL socket keeps its chain's owed barrier); preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its frozen SELECT FINAL read again from an open parent frame (scope()'s child loop, validate_consolidation's SELECT branch) keeps the note label there too, reads() labelling by the account's own scope's frozen state, so finished history is never judged twice, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; exits are the shared predicate — an exit DECISION's own act (a typed ruling stating the act first, then the anchored DECISION head's exit form), exits by scope kind (a chain's focused GO or R6-placed exit DECISION, a unit only a certification act, a wave only its certification, the program root never — no title, act, ruling or GO makes it owed, while its accepted FINAL's evidence keeps the root's explicit-act acceptance) and R6 placement (after the exit its scope's FINAL in any status, that FINAL's review lineage, or the review lineage of a consolidation placed before the exit — a running PREFIX commissioned before the exit and accepted after the ruling keeps the exit, its acceptance DECISION landing there because a pending running PREFIX holds back the scope's FINAL, while a PREFIX or other consolidation account placed after the exit other than the FINAL still means the scope continues — so an in-place re-charter followed by work is not an exit); a unit's authoring phase is spec lineage — a ruling placed at unit level before the Implementation dock is never a row an account's span must cover, whatever its typed on or target names, and an account that names one is not refused for naming it, while inside the dock a typed on naming a spec-class artifact anywhere in its value is authoring and a target contract citation stays activity; an accepted account is judged by the activity rows that existed when it was accepted — a landed row whose clock postdates the account's acceptance clock is a later-filled socket, neither a skipped row nor a span fault, until a later account covers it; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1835,7 +2389,13 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     permitted = not invalid
     role = assignment.get("role")
     for kind, scope, checkpoint, running in history.barriers:
-        in_scope = t.below(path[-1], scope)
+        # A plain pending PREFIX holds its own scope and its children ([ap:IABDLR]
+        # §5). A pending RUNNING PREFIX holds only its own scope's next PREFIX and
+        # FINAL (UnitSpec §6.5; Ledger U1-C3-R2-H1): its in_scope is the checkpoint's
+        # own scope alone, never a child scope's consolidation and never a later
+        # sibling — the child reach belongs to the plain pending PREFIX and to the
+        # owed barrier alone.
+        in_scope = (path[-1]["id"] == scope["id"]) if running else t.below(path[-1], scope)
         if kind == "owed":
             # §5's owed barrier also reaches a planned dispatch at the owed
             # scope's own unit — the unit's next whole-unit or closure audit,
@@ -2753,7 +3313,11 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
 
 
 def _open_prefix_sizes(context):
-    """Use the existing frontier walk; unavailable measurement data never gates a stop."""
+    """Use the existing frontier walk; open units are enumerated through the scope
+    classifier (`tree.is_unit`, the anchored kind word — Ledger U1-A4-F9: every
+    uncompleted title containing the word Unit read KAGHVA's helper sockets and
+    DECISION titles as phantom open units with null bytes); unavailable measurement
+    data never gates a stop."""
     if context["state"]["kind"] == "quick":
         return []
     tree = _Tree(context["tree"])
@@ -2761,11 +3325,11 @@ def _open_prefix_sizes(context):
         return [{"unit": tree.ref(unit), "prefix": None, "bytes": None, "basis": "PREFIX note subtree UTF-8",
                  "reason": "The PREFIX measurement is unavailable: moved rows lack recorded placement."}
                 for unit in tree.nodes
-                if re.search(r"\bUnit\b", unit["title"]) and not unit.get("completed")]
+                if tree.is_unit(unit) and not unit.get("completed")]
     history = _History(tree, {}, context["policy"])
     out = []
     for unit in tree.nodes:
-        if not re.search(r"\bUnit\b", unit["title"]) or unit.get("completed"):
+        if not tree.is_unit(unit) or unit.get("completed"):
             continue
         row = {"unit": tree.ref(unit), "prefix": None, "bytes": None, "basis": "PREFIX note subtree UTF-8"}
         try:

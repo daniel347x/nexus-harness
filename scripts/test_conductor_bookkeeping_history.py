@@ -1112,7 +1112,13 @@ def test_mixed_implementation_dispatch_stays_activity():
     assert {"[ap:PF9S5H]", "[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]", "[ap:593XI7]",
             "[ap:49YDWV]", "[ap:9LOMET]"} <= covered
     assert not covered & {"[ap:CI97G5]", "[ap:3UWHGC]"}
-    assert [i["ap"] for i in got["frontier"][0]["leaves"]] == ["[ap:034D3A]", "[ap:HTAWA2]"]
+    # [ap:HTAWA2] is the RESULT recipe's canonical in-flight socket
+    # (`⚖️ DISPATCHED · RESULT · …`), so it is dispatched work, not a frontier
+    # leaf — an in-flight socket is neither a skipped row nor a leaf (C4-1 of
+    # [ap:4KJOJA]; WorkOrder [ap:LWFDUA] WO-2; Conductor answer of 2026-12-05,
+    # receipt d0da8a93). It still counts as dispatched work for the checks:
+    assert [i["ap"] for i in got["frontier"][0]["leaves"]] == ["[ap:034D3A]"]
+    assert t.row_in_flight(t.resolve("[ap:HTAWA2]")) and not t.result(t.resolve("[ap:HTAWA2]"))
 
     # Strict controls: the passes above cannot come from ignoring coverage or
     # acceptance errors. A span that omits a mixed row still skips activity;
@@ -2883,3 +2889,1816 @@ def test_chain3r2leg2_an_owed_barrier_still_holds_a_later_sibling_unit():
                           {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
     assert got["history_status"] == "owed" and not got["permitted"], got
     assert got["diagnostics"] == [], got
+# --- E7PRVF item 2 (a): sealed accounts behind the leading edge -----------------
+# An accepted account that another accepted account at the same scope absorbs is
+# behind the leading edge: sealed history, never edited, an error there goes to the
+# Ledger (CONSOLIDATION §3). Its own findings are reported as history_note, never a
+# stop; its span is still checked, and refused, through the absorbing account's
+# transitive coverage. The absorption chain's own integrity findings (coverage():
+# a wrong covers scope, an unresolvable covers handle, an absorption cycle) are
+# history_invalid for every account, wherever the account sits in its scope's
+# order: they are part of judging the leading edge's transitive coverage. The
+# leading-edge account's own findings keep refusing, and a closed scope's FINAL
+# still has to cover its scope.
+# [ap:PBK29N] Desk-160 DR-20261205-028 item 2 (a); [ap:FF76ZT] §Handover for item 2;
+# WorkOrder [ap:7HAQOY] item 1.
+
+def sealed_prefix_tree(p1_rows, p2_rows, p3_rows=None):
+    """A leading-edge PREFIX chain over rows R1..R4, accounts and their acceptance
+    DECISIONs appended after the rows (house style): P1, then P2 absorbing P1,
+    then an optional P3 absorbing P2. covers.rows choose the shape per test."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             result("[ap:R3]", "[ap:PROG]"),
+             result("[ap:R4]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", list(p1_rows)),
+             accept("[ap:P1]", "[ap:PROG]"),
+             consolidation("[ap:P2]", "[ap:PROG]", list(p2_rows), absorbs=["[ap:P1]"]),
+             accept("[ap:P2]", "[ap:PROG]")]
+    if p3_rows is not None:
+        nodes += [consolidation("[ap:P3]", "[ap:PROG]", list(p3_rows), absorbs=["[ap:P2]"]),
+                  accept("[ap:P3]", "[ap:PROG]")]
+    nodes += [node("[ap:OWN]", "📁 Chain 1", "[ap:PROG]")]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+
+
+def test_sealed_absorbed_prefix_own_skip_reads_valid():
+    # F5V4YD's shape ([ap:FF76ZT] §Handover for item 2): an absorbed PREFIX whose own
+    # span skips R2 that the absorbing, leading-edge PREFIX covers. On main the reader
+    # re-judges the absorbed account against today's rows and stops the program; with
+    # part (a) the sealed account's finding is a history_note and only the leading
+    # edge is validated. [ap:PBK29N] item 2 (a).
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R3]"], ["[ap:R1]", "[ap:R2]", "[ap:R3]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+    notes = [d for d in got["diagnostics"] if d["code"] == "history_note"]
+    assert any(d["message"] == "The covers span skips an activity row." and d["scope"] == "[ap:PROG]"
+               for d in notes), got["diagnostics"]
+    assert not any(d["code"] == "history_invalid" for d in got["diagnostics"]), got["diagnostics"]
+    # Derived inputs are exactly the leading-edge account's plus the next uncovered
+    # leaf (R4 lies beyond P2's named boundary); the sealed account adds nothing.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:P2]", "[ap:R4]"], got["inputs"]
+    assert got["frontier"][0]["prefix"] == "[ap:P2]"
+    assert set(got["frontier"][0]["covered"]) == {"[ap:R1]", "[ap:R2]", "[ap:R3]", "[ap:P1]"}
+
+
+def test_sealed_two_absorbed_prefixes_read_valid():
+    # F5V4YD's real shape: two absorbed PREFIXes each skipping the same row (G118XN,
+    # via MQDMBT and HZGI5N), repaired only at the leading edge. Both sealed findings
+    # come back as history_note; the program reads valid.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R3]"], ["[ap:R1]", "[ap:R3]", "[ap:R4]"],
+                              p3_rows=["[ap:R1]", "[ap:R2]", "[ap:R3]", "[ap:R4]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+    notes = [d for d in got["diagnostics"] if d["code"] == "history_note"]
+    assert len(notes) == 2 and all(d["message"] == "The covers span skips an activity row."
+                                   for d in notes), got["diagnostics"]
+    assert not any(d["code"] == "history_invalid" for d in got["diagnostics"]), got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:P3]"], got["inputs"]
+    assert got["frontier"][0]["prefix"] == "[ap:P3]"
+
+
+def test_sealed_leading_edge_and_absorbed_skip_still_refuse():
+    # A row no account speaks for keeps refusing: R2 is skipped by the absorbed PREFIX
+    # and by the leading-edge account too. Sealing changes nothing here.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R3]"], ["[ap:R1]", "[ap:R3]", "[ap:R4]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["message"] == "The covers span skips an activity row."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_leading_edge_own_skip_still_refuses():
+    # A clean absorbed PREFIX produces no findings at all; the leading-edge account's
+    # own skip (R3) refuses, and is never turned into a note.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R2]"], ["[ap:R1]", "[ap:R4]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["message"] == "The covers span skips an activity row."
+               for d in got["diagnostics"]), got["diagnostics"]
+    assert not any(d["code"] == "history_note" for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_closed_scope_final_must_cover_its_scope():
+    # A closed scope's FINAL that skips an activity row of its own scope refuses,
+    # whatever later accounts may cover: the FINAL is its scope's leading edge.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:FINAL]", "[ap:UNIT]", ["[ap:R1]"], kind="FINAL"),
+             accept("[ap:FINAL]", "[ap:UNIT]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["message"] == "A FINAL does not cover the whole scope."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def sealed_patch_gate(consolidation_node, **changes):
+    """Rewrite fields of one consolidation node's covers gate record. WorkOrder
+    [ap:7HAQOY] item 1's fixtures need a covers.scope naming another scope and a
+    covers.absorbs naming an unresolvable handle; the shared consolidation helper
+    always writes the account's own scope and clean rows."""
+    gate = yaml.safe_load(consolidation_node["note"].split("```yaml\n", 1)[1].split("```", 1)[0])
+    gate["gate_record"].update(changes)
+    consolidation_node["note"] = block(gate)
+    return consolidation_node
+
+
+def test_sealed_leading_edge_wrong_covers_scope_still_refuses():
+    # WorkOrder [ap:7HAQOY] item 1 (a), the review's probe E7b: the leading edge,
+    # third of three (P1 <- P2 <- P3), names another scope in covers.scope. The
+    # absorption chain is what the edge's transitive coverage is built from, so the
+    # fault is part of judging the edge wherever the account sits: it refuses, never
+    # a note. At 32df0177 the flag leaked into coverage() from the previous account
+    # and the tree read valid, the fault a note.
+    B = engine()
+    p3 = sealed_patch_gate(
+        consolidation("[ap:P3]", "[ap:PROG]", ["[ap:R3]"], absorbs=["[ap:P2]"]),
+        covers={"scope": "[ap:OWN]", "rows": ["[ap:R3]"], "absorbs": ["[ap:P2]"]})
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             result("[ap:R3]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R1]"]),
+             accept("[ap:P1]", "[ap:PROG]"),
+             consolidation("[ap:P2]", "[ap:PROG]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
+             accept("[ap:P2]", "[ap:PROG]"),
+             p3,
+             accept("[ap:P3]", "[ap:PROG]"),
+             node("[ap:OWN]", "📁 Chain 1", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["code"] == "history_invalid"
+               and d["message"] == "The consolidation covers a different scope."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_leading_edge_unresolvable_absorbs_still_refuses():
+    # WorkOrder [ap:7HAQOY] item 1 (b), the review's probe E8b: the leading edge,
+    # third of three, whose covers.absorbs is [P2, a handle that resolves to no
+    # node]. The unresolvable handle is a fault in the chain the edge stands for:
+    # it refuses. At 32df0177 the tree read valid, the finding labelled with the
+    # previous account's sealed flag.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]"], ["[ap:R2]"], p3_rows=["[ap:R3]"])
+    p3 = next(n for n in tree["nodes"] if n["id"] == "[ap:P3]")
+    sealed_patch_gate(p3, covers={"scope": "[ap:PROG]", "rows": ["[ap:R3]"],
+                                  "absorbs": ["[ap:P2]", "[ap:GONE]"]})
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["code"] == "history_invalid"
+               and d["message"] == "History handle [ap:GONE] resolves to 0 nodes."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_leading_edge_absorption_cycle_still_refuses():
+    # WorkOrder [ap:7HAQOY] item 1 (c), the review's probe E4b: an absorption cycle
+    # at the tail of a chain — P0 <- P1, P2 absorbs [P1, P3], P3 absorbs [P2]. The
+    # cycle closes inside the leading edge's transitive coverage: it refuses. At
+    # 32df0177 every row was delivered as a leaf and the tree read valid, the cycle
+    # finding a note.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             result("[ap:R3]", "[ap:PROG]"),
+             result("[ap:R4]", "[ap:PROG]"),
+             consolidation("[ap:P0]", "[ap:PROG]", ["[ap:R1]"]),
+             accept("[ap:P0]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R2]"], absorbs=["[ap:P0]"]),
+             accept("[ap:P1]", "[ap:PROG]"),
+             consolidation("[ap:P2]", "[ap:PROG]", ["[ap:R3]"], absorbs=["[ap:P1]", "[ap:P3]"]),
+             accept("[ap:P2]", "[ap:PROG]"),
+             consolidation("[ap:P3]", "[ap:PROG]", ["[ap:R4]"], absorbs=["[ap:P2]"]),
+             accept("[ap:P3]", "[ap:PROG]"),
+             node("[ap:OWN]", "📁 Chain 1", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["code"] == "history_invalid"
+               and d["message"] == "A consolidation absorption cycle exists."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+# ---------------------------------------------------------------------------
+# Chain 4 round 1, Leg 1 · one row kind × status (C4-1 of [ap:4KJOJA]; WorkOrder
+# [ap:LWFDUA] WO-2 and WO-5, with Ledger U1-A4-F7 and U1-C3-R2-H1). Everything in
+# this block probes the shared status predicate and its consumers; the census
+# table pins every canonical title head the four real snapshots carry. The WO-2
+# and WO-5 probes were copied from general audit 4's probe files (u1-findings-4,
+# u1-adjudication-4) as maintained tests; the H1 shapes are probes_r2's Q2i/Q2j.
+# ---------------------------------------------------------------------------
+
+
+def socket_note(**dispatch):
+    """A note that is still only its dispatch — the block `oc.sh step` writes
+    into a fresh socket (kind, covers and sources inside it)."""
+    return block({"dispatch": dispatch})
+
+
+def probe_derive(nodes, scope="[ap:OWN]", **assignment):
+    B = engine()
+    return B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                           {"scope": scope, **assignment}, {})
+
+
+# Every distinct canonical ⚖️ title head (kind × status prefix) found in the four real
+# step programs' snapshots (6MU3WV, FEJ9TL, F5V4YD, KAGHVA — the reconnaissance census
+# [ap:5NEYEF] §4 and this leg's census run), plus the recipes' other canonical in-flight
+# forms, plus the corpus's non-canonical heads — every shape in the corpus classified on
+# purpose. Leg 2 extends this table for exits and authoring.
+CENSUS_STATUS_ROWS = [
+    # (title, expected kind, expected status, source)
+    ("⚖️ DECISION · whole program accepted · Desk-190 acting as the Manager · no automatic seal",
+     "DECISION", None, "F5V4YD real title"),
+    ("📦 ⚖️ DECISION · enable U18 running PREFIX cadence · three RESULT legs now need one current account",
+     "DECISION", None, "6MU3WV archived title: 📦 mark, RESULT only in the interior"),
+    ("⚖️ RESULT · Desk card explanations · B1 report leads · Leg 1 · continues · @3acd9161 (base aaa05f95) · contract [ap:IXMNL0]",
+     "RESULT", None, "F5V4YD real title"),
+    ("⚖️ CONSOLIDATION · accepted · PREFIX through B1 report leads · covers Desk card explanations (design, promotion, B1)",
+     "CONSOLIDATION", None, "F5V4YD real title"),
+    ("⚖️ GO · R1 @eabe47f0 · focused r1 · VERIFICATION",
+     "GO", None, "canonical focused-GO verdict title"),
+    ("⚖️ AMEND · fidelity · U6 FINAL @rev 1",
+     "AMEND", None, "canonical fidelity-AMEND verdict title"),
+    ("⚖️ DISPATCHED · RESULT · stage 0 · contract [ap:SPEC] · a model",
+     "RESULT", "DISPATCHED", "6MU3WV: the corpus's one in-flight socket"),
+    ("⚖️ PARTIAL · RESULT · interrupted leg",
+     "RESULT", "PARTIAL", "RESULT recipe's interrupted form"),
+    ("⚖️ DRAFT · RESULT · held leg",
+     "RESULT", "DRAFT", "the third canonical status prefix"),
+    ("⚖️ DISPATCHED · CONSOLIDATION · PREFIX · covers U1 through Leg 1 · a model",
+     "CONSOLIDATION", "DISPATCHED", "CONSOLIDATION §3 socket; audit 4 A3"),
+    ("⚖️ PARTIAL · CONSOLIDATION · FINAL · rev 2",
+     "CONSOLIDATION", "PARTIAL", "an interrupted consolidation"),
+    ("⚖️ Adjudication · U60 · S1",
+     None, None, "6MU3WV ×14: no canonical kind word — unplaced by the head"),
+    ("🗣️ For the human · ⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:LUMDJS] · conductor",
+     None, None, "human copy: letters before ⚖️ — never an anchored head"),
+]
+
+
+@pytest.mark.parametrize("title, kind, status", [(t, k, s) for t, k, s, _src in CENSUS_STATUS_ROWS],
+                         ids=[src for *_x, src in CENSUS_STATUS_ROWS])
+def test_census_table_status_axis(title, kind, status):
+    # The census guard (C4-1 acceptance): every canonical title head in the corpus,
+    # and the recipes' in-flight forms, classified on purpose by the one status
+    # predicate — a title head the predicate cannot place is named here, not matched
+    # somewhere in a title.
+    B = engine()
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": [node("[ap:PROG]", "PROGRAM"),
+                                                   node("[ap:ROW]", title, "[ap:PROG]")]})
+    row = tree.nodes[1]
+    got_kind, got_status = tree.record_row(row)
+    assert (got_kind, got_status) == (kind, status), (title, got_kind, got_status)
+    assert tree.result(row) is (got_kind == "RESULT" and got_status is None)
+    assert tree.row_in_flight(row) is (got_kind == "RESULT" and got_status is not None)
+
+
+@pytest.mark.parametrize("title", [
+    "⚖️ DECISION · accept the RESULT from the first leg",
+    "⚖️ DECISION · RESULT classification and next assignment",
+])
+def test_a_decision_that_mentions_result_is_not_a_leaf(title):
+    # WO-2 (F3): a DECISION is never a RESULT, whatever words its title carries;
+    # an uncovered DECISION at the frontier is neither a leaf nor an input.
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:D1]", title, "[ap:PROG]",
+                  {"artifact": "Decision", "decision": "Continue the existing job.",
+                   "on": "[ap:R1]"}),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:OWN]")
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"]
+
+
+def test_result_in_a_decision_gate_only_does_not_retype_the_decision():
+    # WO-2's gate-only contrast: the word RESULT in a DECISION's typed ruling
+    # never retypes the decision either.
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:D1]", "⚖️ DECISION · continue the existing job", "[ap:PROG]",
+                  {"artifact": "Decision", "decision": "The RESULT needs another leg.",
+                   "on": "[ap:R1]"}),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:OWN]")
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"]
+
+
+def test_a_partial_result_is_not_a_completed_frontier_leaf():
+    # WO-2 (F3): the RESULT recipe's interrupted form is dispatched work, not a
+    # landed row — neither a leaf nor an input.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:INTERRUPTED]", "⚖️ PARTIAL · RESULT · interrupted leg", "[ap:PROG]",
+                  {"artifact": "Result", "status": "PARTIAL"}),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:OWN]")
+    assert "[ap:INTERRUPTED]" not in [i["ap"] for i in got["inputs"]]
+
+
+def test_an_in_flight_canonical_socket_above_a_covered_leg_is_not_skipped():
+    # WO-2 (F3 (i)), the adjudicator's probe: the RESULT recipe's canonical socket
+    # `⚖️ DISPATCHED · RESULT · …` is still in flight when the second leg lands and
+    # its running PREFIX covers that completed leg — not a row the span skips.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             node("[ap:A]", "⚖️ DISPATCHED · RESULT · stage 0 · contract [ap:SPEC] · a model", "[ap:IMPL]"),
+             result("[ap:B]", "[ap:IMPL]"),
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:B]"], running=True),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    got = probe_derive(nodes, "[ap:UNIT]", role="IMPLEMENTER")
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+
+def test_an_in_flight_result_socket_after_an_owed_child_is_still_invalid():
+    # WO-2's control: an in-flight `⚖️ DISPATCHED · RESULT · …` socket after a child
+    # scope whose handoff is owed is still dispatched work — execution has advanced
+    # past the owed handoff.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:CHILD]", "📁 Chain 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:CHILD]"),
+             node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHILD]",
+                  {"artifact": "Decision", "decision": "Exit at the chain bound.",
+                   "target": "[ap:CHILD]"}),
+             node("[ap:SOCKET]", "⚖️ DISPATCHED · RESULT · stage 2 · contract [ap:SPEC] · a model",
+                  "[ap:PROG]"),
+             node("[ap:OWN]", "📁 Unit 2 · the next unit", "[ap:PROG]")]
+    got = probe_derive(nodes, "[ap:PROG]", role="IMPLEMENTER")
+    assert got["history_status"] == "history_invalid", got
+    assert any("advanced past the owed handoff" in d["message"] for d in got["diagnostics"]), got
+
+
+DISPATCH_SOCKET_NOTE = {
+    "role": "CONSOLIDATOR", "kind": "PREFIX", "form": "SYNTHESIZE",
+    "covers": {"scope": "[ap:UNIT]", "absorbs": [], "rows": ["[ap:R1]"]},
+    "sources": ["[ap:R1]"]}
+
+
+@pytest.mark.parametrize("policy, expect_permitted", [({}, False), ({"running_prefix": "on"}, True)],
+                         ids=["non-running", "running"])
+def test_a_dispatched_prefix_socket_is_a_pending_prefix(policy, expect_permitted):
+    # WO-5 (A3): IABDLR §5 counts a mid-scope PREFIX as pending while it is
+    # DISPATCHED, DRAFT or PARTIAL. CONSOLIDATION §3: the socket is
+    # `⚖️ DISPATCHED · CONSOLIDATION · ‹kind› · covers …`, its note the dispatch
+    # (kind, covers and sources inside it) until the consolidator fills it — the
+    # barrier applies from the moment the socket exists, and a dispatch is never
+    # read as an accepted account.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:PSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX · covers U1 through Leg 1 · a model",
+                  "[ap:IMPL]", None, note=socket_note(**DISPATCH_SOCKET_NOTE))]
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          {"scope": "[ap:UNIT]", "role": "IMPLEMENTER"}, policy)
+    assert got["history_status"] == "pending PREFIX", got
+    assert got["permitted"] is expect_permitted
+
+
+def test_a_second_prefix_consolidator_is_refused_while_the_running_prefix_socket_is_dispatched():
+    # WO-5's control: with the running PREFIX socket still only its dispatch, a
+    # second PREFIX consolidator at that scope is refused.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:PSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX · covers U1 through Leg 1 · a model",
+                  "[ap:IMPL]", None, note=socket_note(**DISPATCH_SOCKET_NOTE))]
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          {"scope": "[ap:UNIT]", "role": "CONSOLIDATOR", "kind": "PREFIX",
+                           "target": {"ap": "[ap:PSOCK2] a new PREFIX socket"}},
+                          {"running_prefix": "on"})
+    assert got["history_status"] == "pending PREFIX", got
+    assert not got["permitted"], got
+
+
+def running_prefix_units(running=True):
+    # probes_r2 Q2d/Q2e/Q2i/Q2j's shape: U1's PREFIX is still a DRAFT checkpoint at
+    # its Implementation dock; a child chain holds its own RESULT.
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UN1]", "Unit U1 · the parser", "[ap:PROG]"),
+            node("[ap:IM1]", "📁 Implementation", "[ap:UN1]"),
+            result("[ap:LEG1]", "[ap:IM1]"),
+            node("[ap:CH3]", "📁 Chain 3", "[ap:IM1]"),
+            result("[ap:CR1]", "[ap:CH3]"),
+            consolidation("[ap:PK1]", "[ap:IM1]", ["[ap:LEG1]"], status="DRAFT", running=running)]
+
+
+def test_a_pending_running_prefix_holds_only_its_own_scopes_next_prefix_and_final():
+    # Ledger U1-C3-R2-H1 (probes_r2 Q2i/Q2j, with the Q2d/Q2e controls): a pending
+    # *running* PREFIX holds only its own scope's next PREFIX and FINAL — a child
+    # chain's own consolidations are permitted, while the checkpoint's own scope
+    # stays held for both.
+    for kind in ("PREFIX", "FINAL"):
+        child = probe_derive(running_prefix_units(), "[ap:CH3]", role="CONSOLIDATOR", kind=kind,
+                             target={"ap": f"[ap:{kind}X] a new socket"})
+        assert child["history_status"] == "pending PREFIX", (kind, child)
+        assert child["permitted"], (kind, child)
+        own = probe_derive(running_prefix_units(), "[ap:UN1]", role="CONSOLIDATOR", kind=kind,
+                           target={"ap": f"[ap:{kind}X] a new socket"})
+        assert own["history_status"] == "pending PREFIX", (kind, own)
+        assert not own["permitted"], (kind, own)
+
+
+def test_a_pending_plain_prefix_still_holds_a_child_scope():
+    # The other half of Ledger U1-C3-R2-H1's exactness: a plain pending PREFIX keeps
+    # its "scope or a child" reach — the child chain's consolidation stays held.
+    got = probe_derive(running_prefix_units(running=False), "[ap:CH3]", role="CONSOLIDATOR",
+                       kind="PREFIX", target={"ap": "[ap:PKX] a new PREFIX socket"})
+    assert got["history_status"] == "pending PREFIX", got
+    assert not got["permitted"], got
+
+
+@pytest.mark.parametrize("next_row", ["audit", "decision"])
+def test_a_dispatch_past_a_pending_nonrunning_prefix_is_invalid(next_row):
+    # Ledger U1-A4-F7: the retrospective pending-PREFIX check counts later audit
+    # docks and dispatching DECISIONs as dispatched work, not only landed RESULT
+    # rows and scopes.
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             consolidation("[ap:PENDING]", "[ap:PROG]", ["[ap:R1]"], status="DRAFT")]
+    if next_row == "audit":
+        nodes.append(node("[ap:AUDIT]", "📁 Build audit", "[ap:PROG]", None,
+                          note=block({"dispatch": {"role": "CLOSURE_AUDITOR",
+                                                   "target": {"ap": "[ap:R1]",
+                                                              "version": "29210edd"}}})))
+    else:
+        nodes.append(node("[ap:DECISION]", "⚖️ DECISION · implementation calibration",
+                          "[ap:PROG]", None, note=block({"dispatch": {
+                              "role": "IMPLEMENTER",
+                              "target": {"ap": "[ap:R1]", "version": "29210edd"}}})))
+    got = probe_derive(nodes, "[ap:PROG]", role="CONSOLIDATOR", kind="PREFIX",
+                       target={"ap": "[ap:PENDING]", "version": "rev 2"})
+    assert got["history_status"] == "history_invalid", got
+    assert not got["permitted"]
+# --- piece 7: Dan's M4 "once frozen" --------------------------------------------
+# Once a scope is frozen — its node, or an ancestor through the virtual placement
+# model (a moved root's recorded original parent chain, so archived records count:
+# the archive cut moves only frozen pages) — carries the #frozen tag, its account
+# cannot change: the check reads it and never judges it again. Every finding raised
+# while judging inside a frozen scope — its accounts, spans, exit witness, competing
+# consolidations, unresolvable handles, at any scope kind (a frozen chain as well as
+# a frozen unit) — is a history_note, never a stop; a problem found there goes to the
+# Ledger. A frozen scope whose final account is owed lifts its own owed barrier once
+# execution has already advanced past it (U17 [ap:PWI0GY]); while nothing has been
+# dispatched past it, it stays a barrier. The advancement note names the frozen scope
+# and its missing final account in words a Conductor can copy into a Ledger row
+# (DR-20261205-111). What stays judged: the leading edge of every open scope exactly
+# as before, a parent's "covers a child without its accepted FINAL" in the parent's
+# frame, and the absorption chain's integrity for every account. Tags are read from
+# the inventory's own name parse of the same snapshot: no kinds store, no new read.
+# [ap:9I6ZUZ]; [ap:4KJOJA] §3; Ledger SHA-L1 [ap:SM7WLR].
+
+ONCE_FROZEN_NOTE = "A FINAL does not cover the whole scope."
+
+
+def once_frozen_fault_unit(frozen):
+    """PROGRAM › Unit 1 whose accepted FINAL omits the unit's certification row from
+    its covers span (a span fault): optionally the unit page itself is frozen (the
+    tag in the name, the inventory's own parse)."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1" + (" #frozen" if frozen else ""), "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:FINAL1]", "[ap:UNIT]", ["[ap:R1]", "[ap:R2]"], kind="FINAL"),
+             accept("[ap:FINAL1]", "[ap:UNIT]")]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+
+
+def test_once_frozen_unit_final_span_fault_is_a_note_and_reads_valid():
+    # A frozen unit whose FINAL has a span fault: the account is read, and its fault
+    # goes to the Ledger as a history_note; the program reads valid and permitted.
+    B = engine()
+    got = B.derive_inputs(once_frozen_fault_unit(frozen=True), assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:UNIT]", ONCE_FROZEN_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_the_same_unit_unfrozen_still_refuses():
+    # The identical tree without the tag: the unit's leading edge (its own FINAL is
+    # the leading edge of a closed scope) refuses exactly as before, never a note.
+    B = engine()
+    got = B.derive_inputs(once_frozen_fault_unit(frozen=False), assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:UNIT]", ONCE_FROZEN_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_chain_inside_an_open_unit_reports_notes():
+    # Reading 1 at chain kind: a frozen chain's own span fault is a Ledger note; the
+    # open unit around it stays valid. A frozen chain is judged like a frozen unit.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1 #frozen", "[ap:UNIT]"),
+             result("[ap:CR1]", "[ap:CHAIN]"),
+             result("[ap:CR2]", "[ap:CHAIN]"),
+             node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHAIN]"),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", ["[ap:CR1]"], kind="FINAL"),
+             accept("[ap:CFINAL]", "[ap:CHAIN]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:CHAIN]", ONCE_FROZEN_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_owed_final_advanced_past_is_a_note_and_permitted():
+    # Reading 2, U17's shape ([ap:PWI0GY]): a frozen unit owes its FINAL, later units
+    # have already run past it. The advancement is a history_note judged in the frozen
+    # child's frame, the unit's owed barrier lifts (its reach to the later sibling's
+    # dispatch with it), and the program reads valid and permitted. Before this rule
+    # the same tree refused with history_invalid at the open parent's frame.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             node("[ap:UNIT2]", "📁 Unit 2", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:UNIT2]"),
+             node("[ap:OWN]", "📁 Chain 1", "[ap:UNIT2]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:PROG]",
+          "Frozen scope [ap:UNIT] closed without its final account; execution has moved "
+          "past it: record in the Ledger.")], got["diagnostics"]
+    # DR-20261205-111: the note is a Ledger row in waiting — it names the frozen
+    # scope and says its final account is missing, in copyable words.
+    assert all("[ap:UNIT]" in d["message"] and "final account" in d["message"]
+               and "record in the Ledger" in d["message"] for d in got["diagnostics"]), \
+        got["diagnostics"]
+    # The frozen unit contributes nothing to the reading set; the live frontier (U2's
+    # leaf) is all that is derived.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R2]"], got["inputs"]
+
+
+def test_once_frozen_owed_final_with_nothing_dispatched_past_stays_a_barrier():
+    # Reading 2's other half: while nothing has been dispatched past a frozen scope's
+    # owed FINAL, it stays a barrier — the classifier's owed state, not invalid.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "owed" and not got["permitted"], got["diagnostics"]
+    assert got["diagnostics"] == [], got["diagnostics"]
+
+
+def test_once_frozen_open_leading_edge_skip_beside_a_frozen_sibling_still_refuses():
+    # The frozen sibling (processed first, its own fault a note) neither launders the
+    # open unit's real leading-edge skip nor catches its refusal: the open unit's
+    # frame is restored exactly, and the skip refuses as before.
+    B = engine()
+    frozen_sibling = once_frozen_fault_unit(frozen=True)["nodes"][1:]
+    nodes = [node("[ap:PROG]", "PROGRAM"), *frozen_sibling,
+             node("[ap:UNIT2]", "📁 Unit 2", "[ap:PROG]"),
+             result("[ap:R4]", "[ap:UNIT2]"),
+             result("[ap:R5]", "[ap:UNIT2]"),
+             result("[ap:R6]", "[ap:UNIT2]"),
+             consolidation("[ap:P1]", "[ap:UNIT2]", ["[ap:R4]", "[ap:R6]"]),
+             accept("[ap:P1]", "[ap:UNIT2]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert ("history_invalid", "[ap:UNIT2]", "The covers span skips an activity row.") \
+        in [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]], got["diagnostics"]
+    assert ("history_note", "[ap:UNIT]", ONCE_FROZEN_NOTE) \
+        in [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]], got["diagnostics"]
+
+
+def test_once_frozen_parent_covering_frozen_child_without_final_still_refuses():
+    # What stays judged (B.4): a parent account whose covers span names a child
+    # without its accepted FINAL refuses in the parent's own frame, even when the
+    # child is frozen — with nothing dispatched past it, the child's owed barrier
+    # stands too.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R0]", "[ap:PROG]"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R0]", "[ap:UNIT]"]),
+             accept("[ap:P1]", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:PROG]",
+          "The covers span contains a child without its accepted FINAL.")], got["diagnostics"]
+
+
+def test_once_frozen_sha_l1_duplicate_two_finals_note_is_gone():
+    # Ledger SHA-L1 ([ap:SM7WLR], probe E5b): an absorbed PREFIX covers a child scope
+    # with two accepted FINALs. The child scope's own frame reports the duplicate
+    # FINALs once, as history_invalid; the duplicate read from the sealed parent
+    # frame adds no second, note-labelled line beside it.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R0]", "[ap:PROG]"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:EXITP]", "⚖️ DECISION · exit · bound reached", "[ap:PROG]"),
+             result("[ap:UR1]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:F1]", "[ap:UNIT]", ["[ap:UR1]", "[ap:EXIT]"], kind="FINAL"),
+             accept("[ap:F1]", "[ap:UNIT]"),
+             consolidation("[ap:F2]", "[ap:UNIT]", ["[ap:UR1]", "[ap:EXIT]"], kind="FINAL"),
+             accept("[ap:F2]", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R0]", "[ap:UNIT]"]),
+             accept("[ap:P1]", "[ap:PROG]"),
+             sealed_patch_gate(
+                 consolidation("[ap:P2]", "[ap:PROG]", [], absorbs=["[ap:P1]"], kind="FINAL"),
+                 covers={"scope": "[ap:PROG]", "rows": ["[ap:EXITP]"], "absorbs": ["[ap:P1]"]},
+                 evidence=["[ap:EXITP]"]),
+             accept("[ap:P2]", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:UNIT]", "Two accepted FINALs exist in one scope.")], \
+        got["diagnostics"]
+
+
+def test_once_frozen_broken_absorption_chain_inside_a_frozen_scope_is_a_note():
+    # The coverage() seam between B.2 and B.4: an unresolvable covers handle inside a
+    # frozen scope's absorption chain is a Ledger note, like every finding there; the
+    # identical chain at an open scope still refuses for every account ([ap:7HAQOY]
+    # item 1 unchanged there). The reconnaissance's probe could not see this seam: it
+    # ran on the pin's reader, before item 2 (a) gave coverage() its explicit codes.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]"]),
+             accept("[ap:P1]", "[ap:UNIT]"),
+             sealed_patch_gate(
+                 consolidation("[ap:P2]", "[ap:UNIT]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
+                 covers={"scope": "[ap:UNIT]", "rows": ["[ap:R2]"],
+                         "absorbs": ["[ap:P1]", "[ap:GONE]"]}),
+             accept("[ap:P2]", "[ap:UNIT]")]
+
+    def tree_with(tag):
+        rows = [n for n in nodes]
+        rows[1] = node("[ap:UNIT]", "📁 Unit 1" + tag, "[ap:PROG]")
+        return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": rows}
+
+    frozen = B.derive_inputs(tree_with(" #frozen"), assignment(scope="[ap:PROG]"), {})
+    assert frozen["history_status"] == "valid" and frozen["permitted"], frozen["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in frozen["diagnostics"]] == \
+        [("history_note", "[ap:UNIT]", "History handle [ap:GONE] resolves to 0 nodes.")], \
+        frozen["diagnostics"]
+    unfrozen = B.derive_inputs(tree_with(""), assignment(scope="[ap:PROG]"), {})
+    assert unfrozen["history_status"] == "history_invalid" and not unfrozen["permitted"], \
+        unfrozen["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in unfrozen["diagnostics"]] == \
+        [("history_invalid", "[ap:UNIT]", "History handle [ap:GONE] resolves to 0 nodes.")], \
+        unfrozen["diagnostics"]
+
+
+# ---------------------------------------------------------------------------
+# Chain 4 round 1, Leg 2 · exits, authoring at the leading edge, and the
+# leading-edge window (C4-2, C4-3 and C4-4 of [ap:4KJOJA]; WorkOrder
+# [ap:LWFDUA] WO-4, WO-3 and WO-1, with Ledger U1-A4-F5 and U1-A4-F9).
+# The WO-4 and WO-3 probes were copied from general audit 4's probe files
+# (u1-adjudication-4, u1-findings-4) as maintained tests; the census table
+# extends Leg 1's with every exit-bearing DECISION head and every
+# pre-Implementation authoring shape the four real snapshots carry.
+# ---------------------------------------------------------------------------
+
+
+def authoring_unit(extra_pre_impl=(), *, closed=True):
+    """A unit whose spec lineage (LOCK) and other authoring-phase records sit
+    before its Implementation dock, then one RESULT leg; closed by a
+    CERTIFIED DECISION and a SELECT FINAL over that RESULT, or left open (the
+    frontier) when closed=False — general audit 4's probe fixture shape."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
+             node("[ap:LOCK]", "⚖️ DECISION · tail cut + LOCK · UnitSpec U1 rev 1", "[ap:UNIT]",
+                  {"artifact": "Decision", "on": "[ap:SPEC]"}),
+             node("[ap:WN]", "📁 Working notes", "[ap:UNIT]"),
+             node("[ap:JOB]", "↪ Job 2 · U1 F5: the file lines (series author seat 2)", "[ap:WN]")]
+    nodes += list(extra_pre_impl)
+    nodes += [node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+              result("[ap:R1]", "[ap:IMPL]"),
+              node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]",
+                   {"artifact": "Decision", "decision": "CERTIFIED"})]
+    if closed:
+        nodes.append(consolidation("[ap:FINAL]", "[ap:UNIT]", ["[ap:R1]", "[ap:EXIT]"],
+                                   kind="FINAL", form="SELECT",
+                                   reads=[{"ap": "[ap:R1]", "how": "note"}]))
+    return nodes
+
+
+AUTHORING_SHAPES = [
+    # U60's WEFM9I shape: a test-author correction ruled between spec LOCKs.
+    (node("[ap:TA]", "⚖️ DECISION · U1 test author corrects R26's write check as T′ · on [ap:JOB] · Conductor 287 L1",
+          "[ap:UNIT]", {"artifact": "Decision", "on": "[ap:JOB] U1 F5 (series author seat 2)",
+                        "decision": "The U1 test author makes exactly the four changes F5 lists."}),
+     "test-author-correction"),
+    # U60's NGYI8Y shape: the typed `on` names the LOCKED spec after a title word.
+    (node("[ap:SA]", "⚖️ DECISION · U1 runs as one relay series; a lean new pre-pass seats its series author · Conductor 285 L1",
+          "[ap:UNIT]", {"artifact": "Decision",
+                        "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:LOCK]; its §8 relay note (no selection)",
+                        "decision": "Run U1 as one relay series; seat its series author."}),
+     "series-author-seating"),
+    # U25's XA2QSU shape: contract readings confirmed, an acceptance pass granted.
+    (node("[ap:CR]", "⚖️ DECISION · confirm the three U1 contract readings and grant acceptance tests pass 2 (T25 on S) · on [ap:JOB] · Conductor 242",
+          "[ap:UNIT]", {"artifact": "Decision", "target": "[ap:JOB]",
+                        "decision": "Confirm the readings; the test author runs pass 2."}),
+     "contract-readings"),
+]
+
+
+@pytest.mark.parametrize("decision, shape", AUTHORING_SHAPES, ids=[s for _d, s in AUTHORING_SHAPES])
+def test_pre_implementation_authoring_decisions_are_not_activity_rows(decision, shape):
+    B = engine()
+    # C4-3 (WO-3, A1), the adjudicator's probe: rulings placed at unit level
+    # before the unit's Implementation dock are authoring lineage — placement
+    # is the structural fact — never activity rows their accounts must cover.
+    # The derivation reads the next unit, whose only predecessor handoff is
+    # U1's FINAL; the authoring rows appear in no input and skip no span.
+    nodes = authoring_unit([decision]) + [node("[ap:NEXT]", "📁 Unit U2 · next", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:NEXT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"], got["inputs"]
+
+
+def test_an_open_units_running_prefix_does_not_cover_its_authoring_phase():
+    B = engine()
+    # C4-3's open-unit shape, copying U60: the spec-phase rulings sit before the
+    # Implementation dock, the unit's running PREFIX covers only the landed leg,
+    # and the derivation reads valid with the spec and the PREFIX as inputs —
+    # the authoring rows are neither skipped rows nor inputs.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
+             node("[ap:WN]", "📁 Working notes", "[ap:UNIT]"),
+             node("[ap:JOB]", "↪ Job 2 · U1 F5: the file lines (series author seat 2)", "[ap:WN]")]
+    nodes += [d for d, _s in AUTHORING_SHAPES]
+    nodes += [node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+              result("[ap:R1]", "[ap:IMPL]"),
+              consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]"], running=True),
+              accept("[ap:P1]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"]
+    # The spec is the path artifact; the running PREFIX is the unit frontier's
+    # member (the reader's own-scope semantics) — the authoring rows are in
+    # neither, and skip no span.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:SPEC]"], got["inputs"]
+    unit_frontier = next(f for f in got["frontier"] if f["scope"] == "[ap:UNIT]")
+    assert unit_frontier["prefix"] == "[ap:P1]", got["frontier"]
+
+
+def test_the_authoring_lineage_control_survives_inside_implementation():
+    B = engine()
+    # WO-3's maintained control, with C4-3's route split made exact: inside the
+    # Implementation dock a target citation is the contract (the DECISION stays
+    # an activity row its account may cover), while an `on` naming the
+    # spec-class artifact anywhere in its value is authoring lineage by the
+    # typed route — placement never reaches inside the dock.
+    contract_cited = node("[ap:IC]", "⚖️ DECISION · implement §6.5's classifier · conductor", "[ap:IMPL]",
+                          {"artifact": "Decision", "target": "[ap:SPEC]",
+                           "decision": "Build to the LOCKED spec."})
+    on_named = node("[ap:IO]", "⚖️ DECISION · the classifier follows UnitSpec U1 §6.5 · on UnitSpec U1 [ap:SPEC] rev 1 · conductor",
+                    "[ap:IMPL]", {"artifact": "Decision",
+                                  "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:SEAL]"})
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             contract_cited, on_named,
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", "[ap:IC]"], running=True),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    row_ids = [n["id"] for n in tree.rows(tree.resolve("[ap:UNIT]"))]
+    assert "[ap:IC]" in row_ids, row_ids  # the contract citation stays activity
+    assert "[ap:IO]" not in row_ids, row_ids  # the `on` naming the spec is authoring lineage
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+
+INCIDENTAL_EXIT_TITLES = [
+    # 6MU3WV [ap:A79G5U] and [ap:3MBBWY], with the unit numbers changed.
+    "⚖️ DECISION · U1 S1 gains P5.5 (the 22 Node test files that load m.js, 13 base reds skipped by name, exit 0) and S10 names the Node lane's base reds",
+    "⚖️ DECISION · U1 S1's second stop ruled: after the cancelled exit the relay re-ran leg 2's already-credited landing; nothing changed",
+]
+
+
+def test_an_accepted_account_names_a_lifted_authoring_ruling_and_reads_valid():
+    # WO-r2-1 ([ap:DR2ULZ], the u04_probe shape; FEJ9TL's [ap:NAC4AJ] and the
+    # one engine's [ap:B31ZYM]): the build-opening contract citation sits
+    # before the Implementation dock like every other pre-dock ruling — it is
+    # authoring lineage by placement, never a row an account's span must
+    # cover, whatever its typed `target` names — and an accepted account that
+    # names it in covers.rows is not refused for naming it, with the ruling
+    # listed or not.
+    B = engine()
+    build_open = node("[ap:OPEN]", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:SEAL]",
+                      "[ap:UNIT]", {"artifact": "Decision", "target": "[ap:SPEC]",
+                                    "target_version": "rev 3 · LOCKED", "on": "[ap:SEAL]"})
+    seating = node("[ap:SA]", "⚖️ DECISION · U1 runs as one relay series; a lean new pre-pass seats its series author",
+                   "[ap:UNIT]", {"artifact": "Decision",
+                                 "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:SEAL]"})
+    base = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+            node("[ap:SPEC]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
+            node("[ap:SEAL]", "⚖️ DECISION · tail cut + LOCK · UnitSpec U1 rev 3", "[ap:UNIT]",
+                 {"artifact": "Decision", "on": "[ap:SPEC]"}),
+            seating, build_open,
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            result("[ap:R1]", "[ap:IMPL]")]
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": base})
+    row_ids = [n["id"] for n in tree.rows(tree.resolve("[ap:UNIT]"))]
+    assert "[ap:OPEN]" not in row_ids and "[ap:SA]" not in row_ids, row_ids
+    # The accepted running PREFIX covers the landed leg; it names the lifted
+    # ruling or not — both read valid.
+    for listed in (["[ap:R1]"], ["[ap:OPEN]", "[ap:R1]"]):
+        nodes = base + [consolidation("[ap:P1]", "[ap:UNIT]", listed, running=True),
+                        accept("[ap:P1]", "[ap:UNIT]")]
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "valid", (listed, got["diagnostics"])
+        assert got["permitted"], (listed, got["diagnostics"])
+    # A unit FINAL over the same rows with a certification DECISION for its
+    # evidence reads valid too (the probe's FINAL variant), and a successor
+    # unit derives from it.
+    nodes = base + [node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1]", "[ap:UNIT]",
+                         {"artifact": "Decision", "decision": "CERTIFIED"}),
+                    node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers U1 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+                         {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 2,
+                          "status": "accepted",
+                          "covers": {"scope": "[ap:UNIT]", "absorbs": [],
+                                     "rows": ["[ap:OPEN]", "[ap:R1]", "[ap:CERT]"]},
+                          "sources": ["[ap:R1]"], "evidence": ["[ap:CERT]"],
+                          "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+                    accept("[ap:UF]", "[ap:UNIT]", version="rev 2"),
+                    node("[ap:NEXT]", "📁 Unit U2 · next", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:NEXT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    # A SYNTHESIZE FINAL transmits as its root: the successor reads the handoff,
+    # never the closed unit's internals.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:UF]"], got["inputs"]
+
+
+INCIDENTIAL_EXIT_TITLES = [
+    # 6MU3WV [ap:A79G5U] and [ap:3MBBWY], with the unit numbers changed.
+    "⚖️ DECISION · U1 S1 gains P5.5 (the 22 Node test files that load m.js, 13 base reds skipped by name, exit 0) and S10 names the Node lane's base reds",
+    "⚖️ DECISION · U1 S1's second stop ruled: after the cancelled exit the relay re-ran leg 2's already-credited landing; nothing changed",
+]
+
+
+@pytest.mark.parametrize("title", INCIDENTIAL_EXIT_TITLES, ids=["exit-0", "cancelled-exit"])
+def test_an_incidental_exit_word_does_not_close_an_open_unit(title):
+    B = engine()
+    # C4-2 (WO-4, A2), the adjudicator's probe: an incidental exit word in a
+    # DECISION title never states the record's act — the open unit keeps its
+    # frontier and stays dispatchable.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:D]", title, "[ap:IMPL]",
+                  {"artifact": "Decision", "decision": "Add the piece to the running series."})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got
+    assert got["permitted"]
+
+
+@pytest.mark.parametrize("title", INCIDENTIAL_EXIT_TITLES, ids=["exit-0-sibling", "cancelled-exit-sibling"])
+def test_an_incidental_exit_word_does_not_invalidate_a_parallel_sibling(title):
+    B = engine()
+    # C4-2's sibling control: the owed barrier's reach never fires on an
+    # incidental word — the next unit is dispatched normally.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNITA]", "📁 Unit U1 · open", "[ap:PROG]"),
+             node("[ap:IMPLA]", "📁 Implementation · U1", "[ap:UNITA]"),
+             result("[ap:R1A]", "[ap:IMPLA]"),
+             node("[ap:DA]", title, "[ap:IMPLA]",
+                  {"artifact": "Decision", "decision": "Add the piece to the running series."}),
+             node("[ap:UNITB]", "📁 Unit U2 · parallel", "[ap:PROG]"),
+             result("[ap:RB]", "[ap:UNITB]"),
+             node("[ap:OWN]", "📁 Unit U3 · next", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:OWN]", role="IMPLEMENTER"), {})
+    assert got["history_status"] != "history_invalid", got["diagnostics"]
+
+
+@pytest.mark.parametrize("title", [
+    "⚖️ DECISION · bound reached",
+    "⚖️ DECISION · abandon this chain",
+    "⚖️ DECISION · sizing · route the remaining work",
+])
+def test_a_select_cannot_close_on_an_exit_decision_without_the_word_exit(title):
+    B = engine()
+    # C4-2 (WO-4, F2), the finder's probe: the SELECT restriction reads the
+    # shared exit predicate — an exit DECISION placed as the row before the
+    # handoff forces a SYNTHESIZE so the ruling travels, whatever its words.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:CHAIN]", "📁 Chain 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:CHAIN]"),
+             consolidation("[ap:P1]", "[ap:CHAIN]", ["[ap:R1]"], running=True),
+             accept("[ap:P1]", "[ap:CHAIN]"),
+             node("[ap:EXIT]", title, "[ap:CHAIN]",
+                  {"artifact": "Decision", "decision": "Close this chain.",
+                   "target": "[ap:CHAIN]"}),
+             consolidation("[ap:FINAL]", "[ap:CHAIN]", ["[ap:EXIT]"], kind="FINAL",
+                           absorbs=["[ap:P1]"], form="SELECT",
+                           reads=[{"ap": "[ap:P1]", "how": "note"}]),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert got["history_status"] == "history_invalid", got["diagnostics"]
+    assert any("cannot use SELECT" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_an_in_place_recharter_does_not_close_the_continuing_chain():
+    B = engine()
+    # C4-2 (WO-4, F4), the finder's probe: an in-place re-charter followed by
+    # more work is not an exit (R6 placement) — the chain keeps its frontier.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:CHAIN]"),
+             node("[ap:D1]", "⚖️ DECISION · re-charter Chain 1 in place · continue",
+                  "[ap:CHAIN]", {"artifact": "Decision",
+                                 "decision": "Revise the charter and continue this chain.",
+                                 "target": "[ap:CHAIN]"}),
+             result("[ap:R2]", "[ap:CHAIN]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:CHAIN]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"]
+
+
+REAL_CERT_TITLE = ("⚖️ DECISION · U17 CERTIFIED · program split-GO route satisfied "
+                   "@c584bfd9 · FINAL owed · conductor 205")  # 6MU3WV [ap:U2PEDW]
+
+
+def test_a_real_certified_unit_decision_still_exits():
+    B = engine()
+    # C4-2's positive control, the corpus's real certification head with no
+    # typed record at all: the CERTIFIED DECISION witnesses the unit's SELECT
+    # FINAL, and an open certified unit reads owed (legal, its handoff next).
+    nodes = authoring_unit()
+    exit_i = next(i for i, n in enumerate(nodes) if n["id"] == "[ap:EXIT]")
+    nodes[exit_i] = node("[ap:EXIT]", REAL_CERT_TITLE, "[ap:UNIT]")
+    nodes.append(node("[ap:NEXT]", "📁 Unit U2 · next", "[ap:PROG]"))
+    closed = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                             assignment(scope="[ap:NEXT]", role="IMPLEMENTER"), {})
+    assert closed["history_status"] == "valid", closed["diagnostics"]
+    assert [i["ap"] for i in closed["inputs"]] == ["[ap:R1]"], closed["inputs"]
+    open_nodes = authoring_unit(closed=False)
+    open_i = next(i for i, n in enumerate(open_nodes) if n["id"] == "[ap:EXIT]")
+    open_nodes[open_i] = node("[ap:EXIT]", REAL_CERT_TITLE, "[ap:UNIT]")
+    open_nodes.append(node("[ap:NEXT]", "📁 Unit U2 · next", "[ap:PROG]"))
+    opened = B.derive_inputs({"root": "[ap:PROG]", "nodes": open_nodes},
+                             assignment(scope="[ap:NEXT]", role="IMPLEMENTER"), {})
+    assert opened["history_status"] == "owed", opened["diagnostics"]
+    assert not opened["permitted"], opened["diagnostics"]
+
+
+def test_a_select_on_a_go_closed_chain_with_a_cancelled_exit_mention_stays_valid():
+    B = engine()
+    # C4-2's F2 control: the GO-closed chain's covered DECISION says "the
+    # cancelled exit" — an incidental word, not an act — and the SELECT stands.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:CHAIN]", "📁 Chain 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:CHAIN]"),
+             node("[ap:D]", "⚖️ DECISION · U1 S1's second stop ruled: after the cancelled exit the relay re-ran leg 2's landing",
+                  "[ap:CHAIN]", {"artifact": "Decision"}),
+             node("[ap:AD]", "📁 Audit 1 · focused · @ce8bdffe", "[ap:CHAIN]"),
+             go_node("[ap:GO]", "[ap:AD]", "[ap:R1]"),
+             select_final("[ap:F1]", "[ap:CHAIN]", ["[ap:R1]", "[ap:D]", "[ap:AD]"], "[ap:R1]", "[ap:GO]"),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"], got["inputs"]
+
+
+def test_a_later_filled_reserved_socket_is_not_an_older_prefix_omission():
+    B = engine()
+    # C4-4 (WO-1, F1), the finder's probe: a held socket created before the
+    # checkpoint and filled in place afterwards is judged by the activity rows
+    # that existed when the PREFIX was accepted — not a skipped row; until a
+    # later account covers it, it is an uncovered leaf of the frontier.
+    placeholder = node("[ap:RESERVED]", "⚡ QUICK · held later job", "[ap:PROG]",
+                       created_at=10, modified_at=10)
+    checkpoint = consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R1]"])
+    checkpoint.update(created_at=20, modified_at=21)
+    nodes = [node("[ap:PROG]", "PROGRAM"), placeholder, result("[ap:R1]", "[ap:PROG]"),
+             checkpoint, accept("[ap:P1]", "[ap:PROG]"), node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    before = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert before["history_status"] == "valid", before
+    placeholder["name"] = "[ap:RESERVED] ⚖️ RESULT · later job completed"
+    placeholder["note"] = block({"gate_record": {"artifact": "Result", "rev": 1}})
+    placeholder["modified_at"] = 30
+    after = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert after["history_status"] == "valid", after
+    assert [i["ap"] for i in after["inputs"]] == ["[ap:P1]", "[ap:RESERVED]"], after["inputs"]
+
+
+def test_a_prefix_span_skipping_a_row_completed_before_acceptance_is_still_refused():
+    B = engine()
+    # C4-4's control: the same held socket, completed BEFORE the checkpoint's
+    # acceptance clock — the account omitted a completed activity row when it
+    # was written, and the refusal stands.
+    placeholder = node("[ap:RESERVED]", "[ap:RESERVED] ⚖️ RESULT · completed before the checkpoint",
+                       "[ap:PROG]", {"artifact": "Result", "rev": 1},
+                       created_at=10, modified_at=15)
+    checkpoint = consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R1]"])
+    checkpoint.update(created_at=20, modified_at=21)
+    nodes = [node("[ap:PROG]", "PROGRAM"), placeholder, result("[ap:R1]", "[ap:PROG]"),
+             checkpoint, accept("[ap:P1]", "[ap:PROG]"), node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert got["history_status"] == "history_invalid", got
+    assert any("skips an activity row" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_a_final_omitting_a_row_completed_before_its_acceptance_is_still_refused():
+    B = engine()
+    # C4-4's whole-scope control: the FINAL's acceptance clock is the witness —
+    # a row completed before it that the FINAL does not cover is still refused.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:R0]", "⚖️ RESULT · early row · @25c090b2", "[ap:UNIT]",
+                  created_at=5, modified_at=5),
+             result("[ap:R1]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]")]
+    final = consolidation("[ap:FINAL]", "[ap:UNIT]", ["[ap:R1]", "[ap:EXIT]"], kind="FINAL",
+                          form="SELECT", reads=[{"ap": "[ap:R1]", "how": "note"}])
+    final.update(created_at=20, modified_at=21)
+    nodes.append(final)
+    nodes.append(node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]"))
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert got["history_status"] == "history_invalid", got
+    assert any("does not cover the whole scope" in d["message"] for d in got["diagnostics"]), \
+        got["diagnostics"]
+
+
+def test_a_final_whose_span_gained_a_row_after_acceptance_stays_valid():
+    B = engine()
+    # C4-4's FINAL shape: the span gained a completed row after the FINAL's
+    # acceptance clock (a held socket filled in place) — not a whole-scope
+    # fault; the row is the frontier's uncovered leaf until a later account
+    # covers it.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]")]
+    final = consolidation("[ap:FINAL]", "[ap:UNIT]", ["[ap:R1]", "[ap:EXIT]"], kind="FINAL",
+                          form="SELECT", reads=[{"ap": "[ap:R1]", "how": "note"}])
+    final.update(created_at=20, modified_at=21)
+    nodes.append(node("[ap:R2]", "⚖️ RESULT · landed after the acceptance · @25c090b2",
+                      "[ap:UNIT]", created_at=30, modified_at=30))
+    nodes.append(final)  # the row precedes the FINAL; its landing postdates its clock
+    nodes.append(node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]"))
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    # The row is the unit frontier's uncovered leaf until a later account covers
+    # it; the closed unit hands its parent the FINAL's SELECT read alone.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"], got["inputs"]
+    unit_frontier = next(f for f in got["frontier"] if f["scope"] == "[ap:UNIT]")
+    assert "[ap:R2]" in [leaf["ap"] for leaf in unit_frontier["leaves"]], got["frontier"]
+
+
+@pytest.mark.parametrize("label", ["S1", "S02", "S120"])
+def test_multi_digit_session_scopes_contribute_their_closed_handoff(label):
+    B = engine()
+    # Ledger U1-A4-F5: `Session S\d+` — two- and three-digit legacy session
+    # numbers scope like S1, and their closed handoff reaches the derivation.
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:SESS]", f"📁 Session {label}", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:SESS]"),
+             node("[ap:EXIT]", "⚖️ DECISION · session CERTIFIED", "[ap:SESS]"),
+             consolidation("[ap:FINAL]", "[ap:SESS]", ["[ap:R1]", "[ap:EXIT]"], kind="FINAL",
+                           form="SELECT", reads=[{"ap": "[ap:R1]", "how": "note"}]),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R1]"], got["inputs"]
+
+
+
+# The census table, exits: every distinct exit-bearing DECISION head in the four
+# real snapshots (6MU3WV, FEJ9TL, F5V4YD, KAGHVA — this leg's census run) with
+# its expected reading: the record's own act, and whether it witnesses its
+# scope's exit. Exits are by scope kind (WO-r2-2 of [ap:DR2ULZ]): a chain on its
+# R6-placed exit DECISION, a unit only on a certification act, a wave only on
+# its certification, the program root never — an exit act at a unit, a wave or
+# the root is an ordinary row there (the three unit/wave/root rows below). Future
+# and negative certification titles (`→ … then CERTIFIED`, `not certified`, a
+# CERTIFIED routed after an arrow) and incidental exit words (`exit 0` mid-title,
+# `the cancelled exit`) are None on purpose; the in-place re-charter is an
+# exit act whose witness R6 placement refuses because execution rows follow it.
+CENSUS_EXIT_ROWS = [
+    # (id, title, scope title, expected act, expected witness, an execution row follows it)
+    ("cert-unit-name", "⚖️ DECISION · U60 Read Aloud upkeep and Starred listening CERTIFIED @bc684f88 · on [ap:HL5IL1] · conductor",
+     "📁 Unit U1", "certified", True, False),
+    ("cert-unit-first", "⚖️ DECISION · unit CERTIFIED · U07 @61f08508 · conductor 191 · Audit 3 + focused GO + final event",
+     "📁 Unit U1", "certified", True, False),
+    ("cert-final-owed", "⚖️ DECISION · U17 CERTIFIED · program split-GO route satisfied @c584bfd9 · FINAL owed · conductor 205",
+     "📁 Unit U1", "certified", True, False),
+    ("cert-on-target", "⚖️ DECISION · unit CERTIFIED · on [ap:C1PM7F] · conductor L1 · config D met @ae1ccd19",
+     "📁 Unit U1", "certified", True, False),
+    ("cert-bare-commit", "⚖️ DECISION · U09 CERTIFIED @d30a969b · on [ap:BRSTTJ] · conductor 180 · integration delta GO → unit FINAL owed",
+     "📁 Unit U1", "certified", True, False),
+    ("cert-session", "⚖️ DECISION · session CERTIFIED", "📁 Session S1", "certified", True, False),
+    ("cert-wave", "⚖️ DECISION · wave certified · evidence per WAVE row 7", "📁 Wave 1", "certified", True, False),
+    ("exit-bound", "⚖️ DECISION · bound reached · non-monotonic, read as a red flag → HALT · the human adjudicated",
+     "📁 Chain 1", "exit", True, False),
+    ("exit-abandon", "⚖️ DECISION · abandon this chain", "📁 Chain 1", "exit", True, False),
+    ("exit-sizing", "⚖️ DECISION · sizing · route the remaining work", "📁 Chain 1", "exit", True, False),
+    ("exit-exit-form", "⚖️ DECISION · exit · bound reached", "📁 Chain 1", "exit", True, False),
+    ("exit-recharter-in-place", "⚖️ DECISION · re-charter Chain 3: O1 and O2 join round 2 as Leg 2, after Leg 1 · on [ap:55N1NH]",
+     "📁 Chain 3", "exit", False, True),
+    # WO-r2-2: exit acts at a unit, a wave and the root, and a certification at
+    # the root, are ordinary rows — never their scope's exit (exit_probe.py
+    # cases A, B and D, and the acceptance's certification case).
+    ("unit-sizing-chain-opening", "⚖️ DECISION · sizing · on [ap:AMEND] · WO = 2 items → one CHAIN · bound 6 · conductor L1",
+     "📁 Unit U1", "exit", False, False),
+    ("wave-recharter", "⚖️ DECISION · re-charter U2 as two units · on [ap:R1] · conductor L1",
+     "📁 Wave 1", "exit", False, False),
+    ("root-sizing-desk-canonical", "⚖️ DECISION · sizing · post-U04 work → U05 and U06 as two units · on [ap:HKH07P] · Desk-196 under [ap:9CZAZP]",
+     "PROGRAM", "exit", False, False),
+    ("root-certification", "⚖️ DECISION · unit CERTIFIED · on [ap:C1PM7F] · conductor L1 · config D met",
+     "PROGRAM", "certified", False, False),
+    ("word-cancelled-exit", "⚖️ DECISION · U28 S1's second stop ruled: after the cancelled exit the relay re-ran leg 2's already-credited landing",
+     "📁 Unit U28", None, False, False),
+    ("word-exit-0", "⚖️ DECISION · U29 S1 gains P5.5 (the 22 Node test files that load m.js, 13 base reds skipped by name, exit 0)",
+     "📁 Unit U29", None, False, False),
+    ("word-not-certified", "⚖️ DECISION · U32 not certified on its full event: test fixtures and test pages that load the desktop or phone code",
+     "📁 Unit U32", None, False, False),
+    ("future-then-certified", "⚖️ DECISION · calibrate the Leg 2 focused GO: U27 certifiable · → publication catch-up Leg 3, then CERTIFIED at its head",
+     "📁 Unit U27", None, False, False),
+    ("future-arrow-certified", "⚖️ DECISION · U06 Audit 7 GO taken; no sixth chain → U06 integration onto current main fd254255, full event, CERTIFIED",
+     "📁 Unit U06", None, False, False),
+    ("root-sizing-desk", "⚖️ DECISION · accept Neon native-watch follow-up after U04 · on [ap:8J97Q7] · Desk-194 · sizing before any build",
+     "PROGRAM", None, False, False),
+    ("root-sizing-include", "⚖️ DECISION · include Neon standing-seat adoption in post-U04 sizing · on [ap:DZ4VWL] · Desk-195",
+     "PROGRAM", None, False, False),
+]
+
+
+@pytest.mark.parametrize("title, scope_title, act, witness, followed",
+                         [(t, s, a, w, f) for _i, t, s, a, w, f in CENSUS_EXIT_ROWS],
+                         ids=[i for i, *_x in CENSUS_EXIT_ROWS])
+def test_census_exit_acts(title, scope_title, act, witness, followed):
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM")]
+    if scope_title == "PROGRAM":
+        scope_id = "[ap:PROG]"
+    else:
+        scope_id = "[ap:SCOPE]"
+        nodes.append(node("[ap:SCOPE]", scope_title, "[ap:PROG]"))
+    nodes.append(node("[ap:D]", title, scope_id))
+    if followed:  # an execution row after the DECISION: R6 placement refuses it
+        nodes.append(result("[ap:R1]", scope_id))
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    row = tree.nodes[-2] if followed else tree.nodes[-1]
+    assert tree.exit_decision(row) == act, (title, tree.exit_decision(row))
+    history = B._History(tree, {}, {})
+    scope = tree.root if scope_title == "PROGRAM" else tree.nodes[1]
+    assert history.exit_witness(row, scope) is witness, (title, witness)
+
+
+# The census table, authoring — rebuilt from the real records (WO-r2-1
+# acceptance 3 of [ap:DR2ULZ]): every pre-Implementation unit-level DECISION in
+# the four real snapshots (6MU3WV, FEJ9TL, F5V4YD, KAGHVA), each with its real
+# title and the real typed `on` / `target` / `target_version` read from the
+# indented `gate_record` fields (the census script `census_authoring.py` reads
+# them through the reader's own gate parser), asserting the round's reading:
+# never a row an account's span must cover, whatever its typed facts name —
+# including the build-opening contract citations ([ap:NAC4AJ], [ap:PMDZD7])
+# and the one engine's U04 spec revision ([ap:B31ZYM], the 39b34e24
+# exception's own record). Backing nodes below carry the real spec titles the
+# `target` values name, so the typed routes resolve as they do in the
+# snapshots. The Implementation-dock controls stay activity: the contract
+# citation in `target`, and a ruling whose edges name no spec at all.
+CENSUS_SPEC_BACKING = [
+    # (handle, the real title the record's typed target names in its snapshot)
+    ("[ap:2UPBBM]", "Spec · Program Core paused state · rev 2 · LOCKED"),
+    ("[ap:06TT8A]", "UnitSpec · Program Core waits, milestones and shape · rev 3 · LOCKED"),
+    ("[ap:GPD1Z1]", "UnitSpec · U1 · the Conductor's bookkeeping by script · rev 3 · LOCKED"),
+    ("[ap:1AJIEE]", "UnitSpec · U3 · forks and the minimal base · rev 3 · LOCKED"),
+    ("[ap:7RTAGW]", "UnitSpec · U60 · Read Aloud upkeep and Starred listening · rev 3 · LOCKED"),
+]
+
+CENSUS_AUTHORING_ROWS = [
+    # (id, real title, real typed gate facts, placed before the dock, never a row)
+    # --- KAGHVA · U03 ---
+    ("u03-pause-preconditions", "⚖️ DECISION · U03 pause preconditions · on [ap:2UPBBM] · conductor · done may pause; sealed, left, unreadable or working may not",
+     {"target": "[ap:2UPBBM]", "target_version": "rev 0 precondition question"}, True, True),
+    ("u03-tail-cut-lock", "⚖️ DECISION · tail cut + LOCK at rev 1 · cites [ap:2UPBBM] rev 1 (acceptor read; no audit, Dan [ap:P0HFP0]) · conductor · U03 Program Core paused state",
+     {"target": "[ap:2UPBBM]", "target_version": "rev 1"}, True, True),
+    # --- KAGHVA · U04 ---
+    ("u04-seam-settled", "⚖️ DECISION · U04 seam settled for authoring · on [ap:HOVHQ1] · conductor · durable stop in the card, activity unchanged, canonical writer named",
+     {"target": "[ap:HOVHQ1]"}, True, True),
+    ("u04-revise-rev1", "⚖️ DECISION · revise U04 rev 1 · on [ap:06TT8A] · conductor · preserve full-program new-question and coverage endings",
+     {"target": "[ap:06TT8A]", "target_version": "rev 1"}, True, True),
+    ("u04-tail-cut-lock-rev2", "⚖️ DECISION · tail cut + LOCK at rev 2 · cites [ap:06TT8A] rev 2 (acceptor's applied-diff read; no audit, Dan [ap:P0HFP0]) · conductor · with U04's build plan",
+     {"target": "[ap:06TT8A]", "target_version": "rev 2"}, True, True),
+    ("u04-revise-rev2-rev3", "⚖️ DECISION · revise U04 rev 2 → rev 3 · on [ap:LH3KNH] · conductor L1 · anchors, milestone evidence identity and first reconciliation",
+     {"target": "[ap:06TT8A]", "target_version": "rev 2"}, True, True),
+    # --- FEJ9TL · U1 ---
+    ("u1-accept-a1-a4", "⚖️ DECISION · accept A1–A4, fold in F4 as A5 · → rev 2 · on [ap:X4YS3E] · conductor · every change inside the plan's Program 1 row; adjudicator conf high",
+     {"on": "[ap:X4YS3E]", "target": "[ap:GPD1Z1]", "target_version": "rev 1"}, True, True),
+    ("u1-accept-a7", "⚖️ DECISION · accept A7, fold in O1(ii) as A8 · → rev 3, then a tail cut on a hand-checked diff · on [ap:F93W78] · conductor L1 · confidence judgment (conf: medium) · editorial, the plan's §3.2 item 7",
+     {"on": "[ap:F93W78]", "target": "[ap:GPD1Z1]", "target_version": "rev 2"}, True, True),
+    ("u1-tail-cut-lock-rev3", "⚖️ DECISION · tail cut · LOCK at rev 3 · on [ap:G6HWZV] · conductor L1 · the acceptor verified the applied diffs · editorial only · cites [ap:F93W78]",
+     {"on": "[ap:G6HWZV]", "target": "[ap:GPD1Z1]", "target_version": "rev 3"}, True, True),
+    ("u1-open-build", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:IVTF89] · conductor · one Sol xhigh line on prompts the Conductor writes (allocator advice); one worktree; each gate merged to main",
+     {"on": "[ap:IVTF89]", "target": "[ap:GPD1Z1]", "target_version": "rev 3 · LOCKED"}, True, True),
+    # --- FEJ9TL · U2 ---
+    ("u2-accept-a1-a4", "⚖️ DECISION · accept A1–A4, F5 as a consistency edit · → rev 3 · on [ap:89GL85] · Inbox-050 under [ap:9YT8P2] · absent fork field is U3's",
+     None, True, True),
+    ("u2-lock-rev3", "⚖️ DECISION · LOCK at rev 3 · on [ap:YTGG90] · Inbox-050 under [ap:77Z2U6] · cites [ap:M3ZV3R]",
+     None, True, True),
+    # --- FEJ9TL · U4 ---
+    ("u4-defer-rs-27", "⚖️ DECISION · defer RS-27 · on [ap:FPB305] · Manager-Session-347 under [ap:77Z2U6] · U4 does not change check_due",
+     None, True, True),
+    ("u4-lock-rev1", "⚖️ DECISION · LOCK at rev 1 · on [ap:FPB305] · Inbox-050 under [ap:DMAEQD] · cites [ap:UBBZJ2]",
+     None, True, True),
+    # --- FEJ9TL · U3 ---
+    ("u3-accept-the-amend", "⚖️ DECISION · accept the amend · → rev 3 · on [ap:2XH77D] · conductor L1 · high-confidence exception (conf: high)",
+     None, True, True),
+    ("u3-lock-rev3", "⚖️ DECISION · LOCK at rev 3 · on [ap:1AJIEE] · Manager-Session-348 · cites [ap:E6N11M]",
+     None, True, True),
+    ("u3-open-build", "⚖️ DECISION · open U3's build · Leg 1 is P1 · on [ap:G43DN2] · conductor · leftovers and the resident-set choice ride P1",
+     {"on": "[ap:G43DN2]", "target": "[ap:1AJIEE]", "target_version": "rev 3 · LOCKED"}, True, True),
+    # --- 6MU3WV · U60 ---
+    ("u60-tail-cut-lock-rev1", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 1 · Conductor 285 L1 · acceptor's read of spec, rows and trace; no open fundamental cell",
+     {"on": "[ap:7RTAGW] rev 1 DRAFT (fork cc-3df3038c of [ap:3TGH2K], RESUME of the cc-0d393480 PARTIAL), register [ap:BJWU92] rev 1, trace [ap:7YY540] rev 1",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 1"}, True, True),
+    ("u60-series-author-seating", "⚖️ DECISION · U60 runs as one relay series on DeepSeek legs; a lean new pre-pass seats its series author · Conductor 285 L1 · speed-up [ap:611CZL]",
+     {"on": "UnitSpec U60 [ap:7RTAGW] rev 1 LOCKED by [ap:S1M6X3]; its §8 relay note (no selection)"}, True, True),
+    ("u60-revise-rev1-rev2", "⚖️ DECISION · REVISE UnitSpec U60 rev 1 → rev 2: accept the pre-pass's C1–C14 source corrections · on [ap:Y1P3NX] · Conductor 285 L1 · reviser: the series author",
+     {"on": "[ap:Y1P3NX] ## Result · What the reads contradict in the UnitSpec, C1–C14 and the README below/more note (read live at main 6557f8b7)",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 1 LOCKED ([ap:S1M6X3])"}, True, True),
+    ("u60-tail-cut-lock-rev2", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 2 · Conductor 286 L1 · acceptor's read of the C1–C14 revision; rows and trace unchanged; no open fundamental cell",
+     {"on": "[ap:7RTAGW] rev 2 DRAFT by series author fork cc-2df25f2e ([ap:KRA4OZ] Result turn 1), contract [ap:WLXSEC]; register [ap:BJWU92] rev 1 and trace [ap:7YY540] rev 1 unchanged",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 2"}, True, True),
+    ("u60-test-author-correction", "⚖️ DECISION · U60 test author corrects R26's own-Unstar write check as T′ · on [ap:NXE71H] · Conductor 287 L1 · the check expects a flat body the real marks client never posts",
+     {"on": "[ap:NXE71H] U60 F5 (series author seat 2): file lines at T f3399fc6 — read-aloud.test.cjs matches, run_browser_checks.py matches, starred-listening.html differs in R26 only"}, True, True),
+    ("u60-revise-rev2-rev3", "⚖️ DECISION · REVISE UnitSpec U60 rev 2 → rev 3: the batched amendments A1–A4 and the readiness answers · on [ap:US0NMO] · Conductor 288 L1 · reviser: the series author (seat 3)",
+     {"on": "[ap:US0NMO] U60 S1 readiness reading: READINESS · pieces 8 · yes 6 · unsure 1 · no 1 · cannot paraphrase 0 · tests read 32 · tests differing 1"}, True, True),
+    ("u60-tail-cut-lock-rev3", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 3 · Conductor 288 L1 · acceptor's read of the A1–A4 + readiness revision; tests, rows and trace unchanged; no open fundamental cell",
+     {"on": "[ap:7RTAGW] rev 3 DRAFT by series author seat 3 (Jobs [ap:L3DDGU] and [ap:KDRHQU] of [ap:KRA4OZ]), contract [ap:EPZC58]; readings [ap:US0NMO] and [ap:ZOREJH], both with the author's Dispositions; acceptance files at T f3399fc6 unchanged",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 3"}, True, True),
+    # --- 6MU3WV · U25 ---
+    ("u25-contract-readings", "📦 ⚖️ DECISION · confirm the three U25 contract readings and grant acceptance tests pass 2 (T25 on S) · on [ap:SFTWMX] · Conductor 242",
+     {"target": "[ap:UPD1P1]", "target_version": "pass 1 at T 5c2bd99d with Dispositions by [ap:SFTWMX]"}, True, True),
+    # --- the Implementation-dock controls (kept rows) ---
+    ("control-target-citation", "⚖️ DECISION · open the build · conductor · the spec is the contract",
+     {"target": "[ap:SPEC]"}, False, False),
+    ("control-plain-ruling", "⚖️ DECISION · implementation calibration · on [ap:JOB] · conductor",
+     {"on": "[ap:JOB]"}, False, False),
+]
+
+
+@pytest.mark.parametrize("title, gate, pre_impl, lifted",
+                         [(t, g, p, l) for _i, t, g, p, l in CENSUS_AUTHORING_ROWS],
+                         ids=[i for i, *_x in CENSUS_AUTHORING_ROWS])
+def test_census_authoring_shapes(title, gate, pre_impl, lifted):
+    B = engine()
+    decision = node("[ap:D]", title, "[ap:UNIT]", gate)
+    backing = [node(h, spec_title, "[ap:UNIT]") for h, spec_title in CENSUS_SPEC_BACKING]
+    nodes = authoring_unit([decision] + backing if pre_impl else backing)
+    if not pre_impl:  # the control rows sit inside the Implementation dock
+        impl_i = next(i for i, n in enumerate(nodes) if n["id"] == "[ap:IMPL]")
+        decision["parent"] = "[ap:IMPL]"
+        nodes.insert(impl_i + 2, decision)  # after the dock's RESULT leg
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    row_ids = [n["id"] for n in tree.rows(tree.resolve("[ap:UNIT]"))]
+    assert ("[ap:D]" in row_ids) is not lifted, (title, lifted, row_ids)
+    if not lifted:  # a kept control row may be covered: its account reads valid
+        nodes = [node("[ap:PROG]", "PROGRAM"),
+                 node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+                 node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
+                 node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+                 result("[ap:R1]", "[ap:IMPL]")]
+        decision["parent"] = "[ap:IMPL]"
+        nodes.insert(5, decision)  # after the dock's RESULT leg
+        nodes += [consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", "[ap:D]"], running=True),
+                  accept("[ap:P1]", "[ap:UNIT]")]
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "valid", got["diagnostics"]
+# --- piece 7 round 2: a frozen scope's SELECT FINAL is never judged from an open frame ---
+# WorkOrder [ap:PXZX3O] item 1, discharging the focused review's F1 ([ap:GWJB6N]): reads()
+# labels its findings as if the frame were the account's own scope's frozen state —
+# self.frozen or self.is_frozen(scope) — restored before it returns. The two re-read sites
+# (scope()'s child loop, validate_consolidation's SELECT branch) pass the child scope as
+# `scope`, so a frozen chain's accepted SELECT FINAL judged again from an open parent
+# reports its read-level findings as history_note exactly as the chain's own frame did,
+# never a second refusal over finished history ([ap:9I6ZUZ]); an unfrozen scope's account
+# keeps today's label — history_invalid at an open scope, the sealed rule ([ap:7HAQOY])
+# untouched. Reference shapes: the review's p7probes.py select_child (E5a–E5d) and
+# p7probe_e5e.py (E5e), read only.
+
+SELECT_READS_NOTE = "A SELECT must transmit all of at most two leaves."
+REPORT_DETAIL_NOTE = "A SELECT loses a leaf's report-detail subtree."
+DEAD_HANDLE_NOTE = "History handle [ap:GONE] resolves to 0 nodes."
+NORMALIZED_NOTE = "A SELECT omits, chooses or reorders a normalized leaf."
+
+
+def frozen_select_chain(reads, n_results=3, chain_tag=" #frozen"):
+    """PROG › open Unit 1 › Chain 1 (#frozen by default) holding RESULT rows, a focused GO
+    verdict node as its exit witness, and an accepted SELECT FINAL covering them whose
+    `reads` is `reads` — the review's probe select_child shape (p7probes.py E5a–E5d)."""
+    rows = [f"[ap:CR{i}]" for i in range(1, n_results + 1)]
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1" + chain_tag, "[ap:UNIT]"),
+             *[result(r, "[ap:CHAIN]") for r in rows],
+             node("[ap:EXIT]", "⚖️ GO · focused r1", "[ap:CHAIN]", {"artifact": "Verdict", "verdict": "GO"}),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", rows, kind="FINAL", form="SELECT", reads=reads)]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+
+
+def test_once_frozen_r2_frozen_chain_three_reads_read_from_open_unit_are_notes():
+    # (a) The child-loop site: a frozen chain's accepted SELECT FINAL names three leaves.
+    # Its own frame records the finding as a history_note; the open unit's re-read of the
+    # same FINAL (scope()'s child loop) must not raise it again as history_invalid.
+    B = engine()
+    got = B.derive_inputs(frozen_select_chain(["[ap:CR1]", "[ap:CR2]", "[ap:CR3]"]),
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:CHAIN]", SELECT_READS_NOTE),
+         ("history_note", "[ap:CHAIN]", SELECT_READS_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_r2_frozen_chain_dead_read_handle_from_open_unit_is_a_note():
+    # (b) The child-loop site with a read handle that resolves to nothing: the chain's own
+    # frame notes the dead handle and the normalized-leaf mismatch it causes; the open
+    # unit's re-read must note the dead handle too, never refuse over it.
+    B = engine()
+    got = B.derive_inputs(frozen_select_chain(["[ap:CR1]", "[ap:GONE]"], n_results=1),
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:CHAIN]", DEAD_HANDLE_NOTE),
+         ("history_note", "[ap:CHAIN]", NORMALIZED_NOTE),
+         ("history_note", "[ap:CHAIN]", DEAD_HANDLE_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_r2_select_branch_site_reports_notes_for_the_frozen_chain():
+    # (c) The SELECT-branch site (probe E5e): an open unit closed by its own accepted
+    # SELECT FINAL whose covers names the frozen chain and the unit's CERTIFIED exit
+    # witness; the chain's SELECT reads its leaf as how: note although the leaf has a
+    # report-detail child. The chain's own frame notes the subtree loss; the unit's two
+    # re-reads (the expected loop and scope()'s child loop) must be notes as well, so no
+    # history_invalid names the frozen chain. The unit's own SELECT reads the same leaf
+    # as how: subtree and stays clean.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1 #frozen", "[ap:UNIT]"),
+             result("[ap:CR1]", "[ap:CHAIN]", children=True),
+             node("[ap:CRD]", "register detail", "[ap:CR1]"),
+             node("[ap:EXIT]", "⚖️ GO · focused r1", "[ap:CHAIN]", {"artifact": "Verdict", "verdict": "GO"}),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", ["[ap:CR1]"], kind="FINAL", form="SELECT",
+                           reads=[{"ap": "[ap:CR1]", "how": "note"}]),
+             accept("[ap:CFINAL]", "[ap:CHAIN]"),
+             node("[ap:UEXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             sealed_patch_gate(
+                 consolidation("[ap:UFINAL]", "[ap:UNIT]", ["[ap:CHAIN]", "[ap:UEXIT]"], kind="FINAL",
+                               form="SELECT", reads=[{"ap": "[ap:CR1]", "how": "subtree"}]),
+                 evidence=["[ap:UEXIT]"]),
+             accept("[ap:UFINAL]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes},
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    codes = [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]]
+    assert not any(code == "history_invalid" and scope == "[ap:CHAIN]" for code, scope, _m in codes), codes
+    assert codes == [("history_note", "[ap:CHAIN]", REPORT_DETAIL_NOTE),
+                     ("history_note", "[ap:CHAIN]", REPORT_DETAIL_NOTE),
+                     ("history_note", "[ap:CHAIN]", REPORT_DETAIL_NOTE)], codes
+
+
+def test_once_frozen_r2_control_the_same_chain_unfrozen_still_refuses():
+    # Control: the identical three-reads SELECT with no #frozen tag anywhere refuses
+    # today, from both frames, and must keep refusing — the fix quieted nothing here.
+    B = engine()
+    got = B.derive_inputs(frozen_select_chain(["[ap:CR1]", "[ap:CR2]", "[ap:CR3]"], chain_tag=""),
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:CHAIN]", SELECT_READS_NOTE),
+         ("history_invalid", "[ap:CHAIN]", SELECT_READS_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_r2_control_clean_frozen_chain_contributes_its_two_leaves():
+    # Control: a frozen chain whose SELECT is clean (exactly two reads) is read, not
+    # judged: valid and permitted, no diagnostics anywhere, and its two leaves stand in
+    # the derived inputs of the walk at the open parent's working chain unchanged (the
+    # parent's scope cache carries them up; the owed-final test's tree shape).
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1 #frozen", "[ap:UNIT]"),
+             result("[ap:CR1]", "[ap:CHAIN]"),
+             result("[ap:CR2]", "[ap:CHAIN]"),
+             node("[ap:EXIT]", "⚖️ GO · focused r1", "[ap:CHAIN]", {"artifact": "Verdict", "verdict": "GO"}),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", ["[ap:CR1]", "[ap:CR2]"], kind="FINAL", form="SELECT",
+                           reads=["[ap:CR1]", "[ap:CR2]"]),
+             accept("[ap:CFINAL]", "[ap:CHAIN]"),
+             node("[ap:OWN]", "📁 Chain 2", "[ap:UNIT]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert got["diagnostics"] == [], got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:CR1]", "[ap:CR2]"], got["inputs"]
+    assert [i["how"] for i in got["inputs"]] == ["note", "note"], got["inputs"]
+
+
+# ---------------------------------------------------------------------------
+# Chain 4 round 2 (WorkOrder [ap:DR2ULZ]): exits by scope kind, the authoring
+# placement without the 39b34e24 exception, and consolidation sockets whose
+# kind does not depend on where its dispatch writes it. The audit's probes
+# (u04_probe.py, exit_probe.py, handoff_lineage_probe.py, light_prefix_probe.py,
+# authoring_probe.py in cost-plan-043/chain4-r1-focused/) are the acceptance
+# shapes; these maintained tests pin them.
+# ---------------------------------------------------------------------------
+
+
+def test_a_root_sizing_ruling_never_owes_the_program():
+    # WO-r2-2 acceptance 1 (exit_probe.py case A, KAGHVA's real root): one Desk
+    # ruling in the DECISION block's canonical sizing form at the program root
+    # never makes the root owed — no title, act, typed ruling or GO closes the
+    # root — and an implementer at its open unit stays permitted.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U04 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U04", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:SIZE]", "⚖️ DECISION · sizing · post-U04 work → U05 and U06 as two units "
+                               "· on [ap:HKH07P] · Desk-196 under [ap:9CZAZP]", "[ap:PROG]",
+                  {"artifact": "Decision", "on": "[ap:HKH07P]", "verdict": "DECISION"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_a_units_chain_opening_sizing_decision_does_not_close_the_unit():
+    # WO-r2-2 acceptance 2 (exit_probe.py cases B and C): a unit whose
+    # Implementation dock ends in the canonical chain-opening sizing DECISION,
+    # before any chain dock exists, is not owed; with the chain dock after it,
+    # the same. An exit act at a unit is an ordinary row there.
+    B = engine()
+    for label, chain_dock in (("before the chain dock", False), ("with the chain dock after", True)):
+        nodes = [node("[ap:PROG]", "PROGRAM"),
+                 node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+                 node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+                 result("[ap:R1]", "[ap:IMPL]"),
+                 node("[ap:A1]", "📁 Audit 1 · whole-unit · early", "[ap:IMPL]"),
+                 node("[ap:AM1]", "⚖️ AMEND · @25c090b2 · ↑2 ↓0 · conf: high", "[ap:A1]",
+                      {"artifact": "Verdict", "verdict": "AMEND", "target": "[ap:R1]"}),
+                 node("[ap:SZ]", "⚖️ DECISION · sizing · on [ap:AM1] · WO = 2 items → one CHAIN "
+                                 "· bound 6 · conductor L1", "[ap:IMPL]",
+                      {"artifact": "Decision", "on": "[ap:AM1]"})]
+        if chain_dock:
+            nodes.append(node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"))
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "valid", (label, got["diagnostics"])
+        assert got["permitted"], (label, got["diagnostics"])
+
+
+def test_a_wave_recharter_ruling_does_not_close_the_wave():
+    # WO-r2-2 acceptance 3 (exit_probe.py case D): a wave whose last row is a
+    # `re-charter` ruling is not owed — an exit act at a wave is an ordinary
+    # row; only its certification closes it.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:WAVE]", "📁 Wave 1", "[ap:PROG]"),
+             node("[ap:U1]", "📁 Unit U1 · open", "[ap:WAVE]"),
+             result("[ap:R1]", "[ap:U1]"),
+             node("[ap:RECH]", "⚖️ DECISION · re-charter U2 as two units · on [ap:R1] · conductor L1",
+                  "[ap:WAVE]", {"artifact": "Decision", "on": "[ap:R1]"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:U1]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_a_certification_decision_at_the_root_owes_nothing():
+    # WO-r2-2 acceptance 4: a unit's certification DECISION placed at the
+    # program root is an ordinary row there; the root is never owed, and the
+    # implementer at the open unit is permitted.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1] · conductor L1", "[ap:PROG]",
+                  {"artifact": "Decision", "on": "[ap:R1]"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_an_exit_closed_chain_owes_its_final_and_refuses_a_select():
+    # WO-r2-2 acceptance 5 controls: a chain closed by an R6-placed `bound
+    # reached` DECISION still reads owed, and its accepted SELECT FINAL still
+    # refuses — the kind rule narrows what exits, never the barriers the
+    # Toolkit requires.
+    B = engine()
+    rows = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:EXIT]", "⚖️ DECISION · bound reached · non-monotonic → HALT · the human adjudicated",
+                 "[ap:CH1]", {"artifact": "Decision", "on": "[ap:R1]"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": rows},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+    nodes = rows + [consolidation("[ap:SEL]", "[ap:CH1]", ["[ap:R1]", "[ap:EXIT]"], kind="FINAL",
+                                  form="SELECT", reads=[{"ap": "[ap:R1]", "how": "note"}]),
+                    accept("[ap:SEL]", "[ap:CH1]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert any("cannot use SELECT" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+
+
+def exit_lineage_chain(tail):
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:EXIT]", "⚖️ DECISION · bound reached · non-monotonic → HALT · the human adjudicated",
+                 "[ap:CH1]", {"artifact": "Decision", "on": "[ap:R1]"})] + list(tail)
+
+
+def test_an_exit_chains_owed_barrier_holds_until_its_final_is_accepted():
+    # WO-r2-3 acceptance 1 (handoff_lineage_probe.py): the exit-closed chain's
+    # owed FINAL barrier holds from the socket's creation — the typed socket,
+    # the light prose socket with no typed dispatch, and the DRAFT with its
+    # fidelity audit and adjudication all keep the chain owed — while an exit
+    # DECISION followed by more work is not an exit.
+    B = engine()
+    typed_socket = node("[ap:FS]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model", "[ap:CH1]",
+                        note=block({"dispatch": {"role": "CONSOLIDATOR", "kind": "FINAL",
+                                                 "covers": {"scope": "[ap:CH1]",
+                                                            "rows": ["[ap:R1]", "[ap:EXIT]"]}}}))
+    prose_socket = node("[ap:FS]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model", "[ap:CH1]",
+                        note="session_role: CONSOLIDATOR\n\n## Task\n\nWrite the chain's FINAL over "
+                             "[ap:R1] and [ap:EXIT].\n")
+    draft = node("[ap:FD]", "⚖️ CONSOLIDATION · DRAFT · FINAL · covers Chain 1 · rev 1 · SYNTHESIZE", "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1,
+                  "status": "DRAFT",
+                  "covers": {"scope": "[ap:CH1]", "rows": ["[ap:R1]", "[ap:EXIT]"], "absorbs": []},
+                  "evidence": ["[ap:EXIT]"]})
+    fidelity = node("[ap:FA]", "📁 Fidelity audit 1 · @rev 1", "[ap:CH1]",
+                    note=block({"dispatch": {"role": "CONSOLIDATION_AUDITOR",
+                                             "target": {"ap": "[ap:FD]", "version": "rev 1"}}}))
+    adjudication = node("[ap:ADJ]", "⚖️ DECISION · adjudicate · on [ap:FD] · → rev 2", "[ap:CH1]",
+                        {"artifact": "Decision", "on": "[ap:FD]", "target": "[ap:FD]"})
+    for label, tail in (("the typed socket", [typed_socket]),
+                        ("the prose socket, no typed dispatch", [prose_socket]),
+                        ("the DRAFT, its fidelity audit and adjudication", [draft, fidelity, adjudication])):
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": exit_lineage_chain(tail)},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "owed", (label, got["diagnostics"])
+        assert not got["permitted"], (label, got["diagnostics"])
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": exit_lineage_chain([result("[ap:R2]", "[ap:CH1]")])},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]  # more work: not an exit
+
+
+def test_a_prefix_socket_after_an_exit_decision_means_the_scope_continues():
+    # WO-r2-3 acceptance 3: an exit DECISION followed only by a PREFIX socket
+    # is not its chain's exit (a PREFIX never closes a scope, [ap:IABDLR] §1);
+    # the chain continues, the socket stays pending, nothing is owed.
+    B = engine()
+    prefix_socket = node("[ap:PS]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX through Leg 1 · covers Chain 1 · a model",
+                         "[ap:CH1]",
+                         note=block({"dispatch": {"role": "CONSOLIDATOR", "kind": "PREFIX",
+                                                  "covers": {"scope": "[ap:CH1]", "rows": ["[ap:R1]"]}}}))
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": exit_lineage_chain([prefix_socket])},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "pending PREFIX", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+@pytest.mark.parametrize("note_form", ["typed", "light-prose", "consolidation-request"])
+@pytest.mark.parametrize("policy", [{}, {"running_prefix": "on"}], ids=["plain", "running"])
+def test_light_prefix_sockets_are_pending_prefixes(policy, note_form):
+    # WO-r2-3 acceptance 2 (light_prefix_probe.py): a prose PREFIX socket and
+    # an F5V4YD-form socket (consolidation_request: beside dispatch:) are
+    # pending PREFIXes exactly as the typed form is — the barrier applies from
+    # the socket's creation whatever form the dispatch takes, refusing an
+    # implementer at its unit, while a running PREFIX admits the unit's next
+    # leg.
+    B = engine()
+    notes = {
+        "typed": block({"dispatch": {"role": "CONSOLIDATOR", "kind": "PREFIX",
+                                     "covers": {"scope": "[ap:UNIT]", "rows": ["[ap:R1]"]}}}),
+        "light-prose": "session_role: CONSOLIDATOR\n\n## Task\n\nWrite U1's PREFIX through Leg 1 over [ap:R1].\n",
+        "consolidation-request": block({"dispatch": {"role": "CONSOLIDATOR"},
+                                        "consolidation_request": {"kind": "PREFIX",
+                                                                  "covers": {"scope": "[ap:UNIT]",
+                                                                             "rows": ["[ap:R1]"]}}}),
+    }
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:PSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX through Leg 1 · covers U1 · a model",
+                  "[ap:UNIT]", None, note=notes[note_form])]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), policy)
+    assert got["history_status"] == "pending PREFIX", (note_form, policy, got["diagnostics"])
+    assert got["permitted"] is bool(policy.get("running_prefix") == "on"), (note_form, policy)
+
+
+def test_the_consolidation_kind_title_route_reads_real_socket_titles():
+    # WO-r2-3's kind resolution on real title shapes: the typed record first,
+    # then the dispatch block, then the canonical socket title — the socket's
+    # kind never depends on where it is written, and a bare CONSOLIDATION
+    # head names no kind at all.
+    B = engine()
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model",
+                                                  "[ap:P]", note="session_role: CONSOLIDATOR\n")]})
+    got = t.consolidation(t.resolve("[ap:S]"))
+    assert got and got.get("kind") == "FINAL", got  # the light socket's title names its kind
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "📦 ⚖️ DISPATCHED · CONSOLIDATION · PREFIX through Leg 1 · covers U1",
+                                                  "[ap:P]", note="session_role: CONSOLIDATOR\n")]})
+    got = t.consolidation(t.resolve("[ap:S]"))
+    assert got and got.get("kind") == "PREFIX", got  # decorated, the same route
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 2 · SYNTHESIZE",
+                                                  "[ap:P]")]})
+    got = t.consolidation(t.resolve("[ap:S]"))
+    assert got and got.get("kind") == "FINAL", got  # the landed account's title form
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "⚖️ CONSOLIDATION · DRAFT · covers Chain 1 · rev 1",
+                                                  "[ap:P]")]})
+    assert not t.consolidation(t.resolve("[ap:S]"))  # no kind anywhere: not a consolidation record
+
+
+def prefix_after_exit_rows(tail=(), acceptance_before_exit=False):
+    # The probe's chain (prefix_lineage_after_exit_probe.py): a chain under
+    # running_prefix: on whose last leg's running PREFIX was commissioned
+    # before the focused audit (CONSOLIDATION §3a), closed by an exit DECISION
+    # (`bound reached`, the DECISION block's canonical example) while that
+    # PREFIX was still in flight, so the PREFIX's acceptance DECISION
+    # (FEJ9TL's real form) lands after the exit DECISION.
+    head = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:P1]", "⚖️ CONSOLIDATION · accepted · PREFIX through r6 · covers Chain 1 · rev 1 · SYNTHESIZE",
+                 "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX",
+                  "covers": {"scope": "[ap:CH1]", "absorbs": [], "rows": ["[ap:R1]"]},
+                  "rev": 1, "status": "accepted",
+                  "accepted": {"by": "C", "decision": "[ap:ACCP1]", "cites": "none"}}),
+            node("[ap:AUD6]", "📁 Audit 6 · Chain 1 r6 · focused", "[ap:CH1]"),
+            node("[ap:AMEND6]", "⚖️ AMEND · Chain 1 r6 @25c090b2 · focused · VERIFICATION · ↑3 ↓0 · conf: high",
+                 "[ap:AUD6]", {"artifact": "Verdict", "verdict": "AMEND", "target": "[ap:R1]"})]
+    exit_row = node("[ap:EXIT1]", "⚖️ DECISION · bound reached · non-monotonic, read as a red flag → HALT · the human adjudicated",
+                    "[ap:CH1]", {"artifact": "Decision", "on": "[ap:AMEND6]"})
+    acceptance = node("[ap:ACCP1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:P1] · running_prefix: on",
+                      "[ap:CH1]", {"artifact": "Decision", "target": "[ap:P1]", "on": "[ap:P1]",
+                                   "decision": "ACCEPT the running PREFIX [ap:P1] at rev 1"})
+    middle = [acceptance, exit_row] if acceptance_before_exit else [exit_row, acceptance]
+    return head + middle + list(tail)
+
+
+def synthesize_final_tail():
+    return [node("[ap:FIN1]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 1 · SYNTHESIZE", "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1, "status": "accepted",
+                  "covers": {"scope": "[ap:CH1]", "absorbs": ["[ap:P1]"], "rows": ["[ap:AUD6]", "[ap:EXIT1]"]},
+                  "evidence": ["[ap:EXIT1]"], "accepted": {"by": "C/H", "decision": "[ap:ACCF1]", "cites": "none"}}),
+            node("[ap:ACCF1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:FIN1] · the human ruled", "[ap:CH1]",
+                 {"artifact": "Decision", "target": "[ap:FIN1]", "on": "[ap:FIN1]",
+                  "decision": "ACCEPT the chain's FINAL at rev 1"})]
+
+
+def test_the_running_prefix_accepted_after_an_exit_keeps_the_exit_witnessing():
+    # WO-r3-1 acceptance 1, V1 (prefix_lineage_after_exit_probe.py): the
+    # review lineage of a consolidation placed before the exit DECISION — in
+    # practice a running PREFIX commissioned before the exit and accepted
+    # after it ([ap:IABDLR] §5, CONSOLIDATION §3a: a pending running PREFIX
+    # holds back its scope's FINAL, so its acceptance lands after the exit
+    # ruling) — does not un-place the exit: the chain still owes its FINAL
+    # (c9476bc5 read the chain valid, the F4 regression; 803b1c40 read owed).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows()},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+
+
+def test_the_final_socket_after_the_later_prefix_acceptance_keeps_the_owed_barrier():
+    # WO-r3-1 acceptance 1, V2: V1 plus the typed FINAL socket — the owed
+    # barrier holds from the socket's creation beside the later acceptance
+    # DECISION (c9476bc5 read the chain valid).
+    B = engine()
+    socket = node("[ap:FSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model", "[ap:CH1]",
+                  note=block({"dispatch": {"role": "CONSOLIDATOR", "kind": "FINAL",
+                                           "covers": {"scope": "[ap:CH1]", "absorbs": ["[ap:P1]"],
+                                                      "rows": ["[ap:AUD6]", "[ap:EXIT1]"]}}}))
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows([socket])},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+
+
+def test_a_chain_dispatched_past_the_exit_closed_chain_is_refused_as_advanced_past():
+    # WO-r3-1 acceptance 1, V4: V1 plus Chain 2 holding a RESULT at the unit's
+    # Implementation — the owed FINAL barrier refuses the later chain
+    # (c9476bc5 admitted it, never flagging the advance).
+    B = engine()
+    nodes = prefix_after_exit_rows() + [node("[ap:CH2]", "📁 Chain 2", "[ap:IMPL]"),
+                                        result("[ap:RES21]", "[ap:CH2]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "history_invalid", got["diagnostics"]
+    assert any("advanced past the owed handoff of [ap:CH1]" in d["message"] for d in got["diagnostics"]), \
+        got["diagnostics"]
+
+
+def test_the_exit_closed_chain_accepts_its_synthesize_final_with_the_exit_as_evidence():
+    # WO-r3-1 acceptance 1, V5: V1 plus the accepted SYNTHESIZE FINAL whose
+    # evidence is the exit DECISION and its acceptance DECISION — the chain
+    # closes valid (c9476bc5 refused this FINAL, "A FINAL has no exit witness
+    # for its scope."; 803b1c40 accepted it).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows(synthesize_final_tail())},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_the_prefix_accepted_before_the_exit_control_reads_owed():
+    # WO-r3-1 acceptance 1, control V3: the PREFIX accepted before the exit
+    # DECISION, nothing after it — the chain reads owed (green at both pins).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows(acceptance_before_exit=True)},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+
+
+def test_the_prefix_accepted_before_the_exit_with_final_control_reads_valid():
+    # WO-r3-1 acceptance 1, control V6: V5 ordered as V3 — the chain closes
+    # valid (green at both pins).
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]",
+                           "nodes": prefix_after_exit_rows(synthesize_final_tail(), acceptance_before_exit=True)},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_a_select_on_the_exit_closed_chain_with_the_later_acceptance_refuses_as_select():
+    # WO-r3-1 acceptance 2, V8b (select_and_fidelity_go_probe.py): the same
+    # chain closed by a SELECT FINAL, the PREFIX accepted after the exit —
+    # refused as "A scope closed by an exit DECISION cannot use SELECT.",
+    # never as "A FINAL has no exit witness for its scope." (the SELECT
+    # restriction reads the same placement the owed barrier reads; at
+    # c9476bc5 the refusal named the wrong reason).
+    B = engine()
+    select_final = node("[ap:SEL]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 1 · SELECT [ap:P1]",
+                        "[ap:CH1]",
+                        {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 1,
+                         "status": "accepted",
+                         "covers": {"scope": "[ap:CH1]", "absorbs": ["[ap:P1]"], "rows": ["[ap:AUD6]", "[ap:EXIT1]"]},
+                         "reads": [{"ap": "[ap:P1]", "how": "note"}], "evidence": ["[ap:EXIT1]"],
+                         "accepted": {"by": "C", "decision": "none (SELECT)", "cites": "none"}})
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": prefix_after_exit_rows([select_final])},
+                          assignment(scope="[ap:CH1]", role="IMPLEMENTER"), {"running_prefix": "on"})
+    assert any("cannot use SELECT" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+    assert not any("no exit witness" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
