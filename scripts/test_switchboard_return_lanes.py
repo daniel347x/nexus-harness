@@ -76,6 +76,13 @@ def no_live_return_evidence(monkeypatch):
                         lambda series, *, program, observed_at=None: None)
 
 
+@pytest.fixture(autouse=True)
+def no_live_observation_file(tmp_path, monkeypatch):
+    """No child of these tests may reach the live projection under HOME: the seam (production None) is pointed at
+    the test's own temporary path (contract §6.12's gotcha)."""
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
+
+
 def owned_turn(last="an outcome no rule names"):
     """A completed OpenCode-style turn whose idle marker and awaited input the identity fixtures mirror."""
     return TurnEnd("done", None, (), {"messages": [{"id": "u-owned", "type": "user", "text": "the awaited input"},
@@ -1030,3 +1037,226 @@ def test_p22_return_snapshot_dispatches_three_backends_and_preserves_waiting_gon
     monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: oc_done)
     snap_oc = return_lanes._snapshot(None, {"target": "ses_oc_1", "socket": None, "return_arms": {}}, now=T0)
     assert snap_oc["identity"] == {"kind": "seat", "backend": "opencode", "idle": "m2", "last_user": "m1"}
+
+
+# ---------------------------------------------------------------- them: the authored scheduled clock starts
+
+def clock_rule(rule_id, at_epoch, *, action):
+    """One authored clock rule at an exact epoch, as an author writes it (contract §6.2, §6.8)."""
+    from datetime import datetime, timezone
+    at_text = datetime.fromtimestamp(at_epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+    return {"id": rule_id, "after": {"at": at_text}, "when": {"source": "clock", "equals": "due"},
+            "action": action}, at_text
+
+
+def clock_items(store, program=P):
+    """Every scheduled item the program's return watches carry, closed rows included."""
+    found = {}
+    for r in store.read("SELECT * FROM sb_watches WHERE rule='return_route'"):
+        w = watches.view(r)
+        if return_lanes._core(w.get("program")) != return_lanes._core(program):
+            continue
+        for key, item in (w.get("scheduled") or {}).items():
+            found[key] = {**item, "watch": w["id"]}
+    return found
+
+
+def test_authored_clock_page_is_stored_at_arm(lanes_board):
+    """An authored `after: {at}` page rule is stored on the program's return watch at arm time, with the plan its
+    execution needs (contract §6.8); a fresh board reading the same rows sees it; an identical re-arm adopts and a
+    different plan under the same clock identity is an input conflict."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    rule, at_text = clock_rule("offpeak page", T0 + 3600, action={"kind": "page", "page": "[ap:CLOCKPAGE]"})
+    got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
+    items = clock_items(store)
+    assert len(items) == 1 and got["watches"]
+    key, item = next(iter(items.items()))
+    assert key.startswith("at-") and ":" not in key       # colon-free, so clock:KEY:JOB tags split cleanly
+    assert item["state"] == "waiting" and item["watch"] == got["watches"][0]
+    assert item["action"] == {"kind": "page", "page": "[ap:CLOCKPAGE]"}
+    assert item["operation"] == "op-1" and item["rule_id"] == "offpeak page" and item["at_text"] == at_text
+    from datetime import datetime
+    assert item["at"] == datetime.fromisoformat(at_text.replace("Z", "+00:00")).timestamp()
+
+    # the restart read: a fresh board on the same rows sees the same waiting item
+    sb2 = Switchboard(store, sb.seats, sb.meta, world=sb.world)
+    assert clock_items(sb2.store)[key]["state"] == "waiting"
+
+    # the identical re-arm adopts the whole request; the stored item is untouched
+    again = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0 + 1)
+    assert again["receipts"][0].get("adopted") == "op-1:job:main"
+    assert len(clock_items(store)) == 1 and clock_items(store)[key]["state"] == "waiting"
+
+    # a different plan under the same clock identity (operation + rule id) is refused, never a second schedule
+    other, _ = clock_rule("offpeak page", T0 + 7200, action={"kind": "page", "page": "[ap:CLOCKPAGE]"})
+    from relay_piece_checks import ReturnRuleError
+    with pytest.raises(ReturnRuleError) as conflict:
+        sb.returns.arm(arm_request(
+            targets=[{"job": "second", "label": "job:second", "kind": "seat", "socket": S, "session": "ses_second"}],
+            then={"schema_version": 1, "waits": [], "rules": [other]}), by=COND, now=T0 + 2)
+    assert conflict.value.code == "input_conflict"
+    assert len(clock_items(store)) == 1 and clock_items(store)[key]["state"] == "waiting"
+
+
+def test_waiting_schedule_survives_watch_closure(lanes_board, child_on_lanes_board, monkeypatch):
+    """A return completes and its watch would close while an authored item waits: the item holds the watch open and
+    still fires on its clock — never dropped by closure (contract §6.8)."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [matching_rule()]}),
+                         by=COND, now=T0)
+    watch_id = got["watches"][0]
+    sb.returns.schedule(P, "at-survive", {"at": T0 + 500, "action": {"kind": "page", "page": "[ap:CLOCKPAGE]"},
+                                          "operation": "op-1", "rule_id": "scheduled", "target": S}, now=T0)
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda session: done_turn())
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    route_child(store, return_actions._row(store, spawns[0]["id"], by_id=True))
+    w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
+    assert w.get("state") != "closed"                     # the waiting item holds the watch open
+    assert w["scheduled"]["at-survive"]["state"] == "waiting"
+    sb.step(T0 + 510)
+    fired = [s for s in spawns if s["rule"] == "clock:at-survive"]
+    assert len(fired) == 1                                # the item still fires, once
+    w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
+    assert w["scheduled"]["at-survive"]["state"] == "fired"
+
+
+def test_authored_clock_start_arms_its_commitment_and_fires_once(lanes_board, monkeypatch):
+    """An authored `after: {at}` start rule arms one `return_start` commitment with no after-session and one waiting
+    item (contract §6.8); an identical re-arm joins; the due pass fires it once through `fire_start`; a failed check
+    reaches lane 2 once; the commitment never rides the arm record's commitments map."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    S6 = "[ap:WORK06]"
+    start = {"kind": "start", "socket": S6,
+             "start": {"command": "seat.quick",
+                       "argv": ["--agent", "quick-opus55-max", "--socket", "$socket", "--program", "$program",
+                                "--no-wait"]}}
+    rule, _ = clock_rule("offpeak start", T0 + 120, action=start)
+    got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
+    assert got["commitments"], "an authored clock start arms no commitment"   # the base bytes: none
+    cid, = got["commitments"]
+    c = commitments.get(store, cid)
+    assert c["rule"] == "return_start" and c.get("after") is None and c["state"] == "armed"
+    items = clock_items(store)
+    (key, item), = items.items()
+    assert item["commitment"] == cid and item["action"] == {"kind": "start", "socket": S6}
+    assert item["state"] == "waiting"
+    # never in the arm record's commitments map: `_matched`'s start branch can never reach it
+    record = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (got["watches"][0],))[0])
+    assert cid not in ((record["return_arms"]["op-1:job:main"].get("commitments") or {}).values())
+    # an identical re-arm joins the same arrangement: no second commitment, the one waiting item untouched
+    again = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0 + 1)
+    assert again["commitments"] == []
+    assert commitments.armed_on(store, S6)["id"] == cid   # the same arrangement, never a second owner
+    assert len(clock_items(store)) == 1 and clock_items(store)[key]["state"] == "waiting"
+    # before the instant nothing fires
+    sb.step(T0 + 90)
+    assert [s for s in spawns if s["kind"] == "run_return_start"] == []
+    # at the instant the clock fires it once; missed passes and a restart never fire it again
+    notes[S6] = "session_role: IMPLEMENTER\nOff-peak build."
+    meta.sockets[S6] = {"status": "done"}
+    sb.step(T0 + 130)
+    starts = [s for s in spawns if s["kind"] == "run_return_start"
+              and return_actions._row(store, s["id"], by_id=True).get("commitment") == cid]
+    assert len(starts) == 1
+    assert clock_items(store)[key]["state"] == "fired"
+    sb.step(T0 + 140)
+    sb2 = Switchboard(store, sb.seats, sb.meta, world=sb.world)
+    sb2.step(T0 + 150)
+    starts = [s for s in spawns if s["kind"] == "run_return_start"
+              and return_actions._row(store, s["id"], by_id=True).get("commitment") == cid]
+    assert len(starts) == 1
+    # a check failure (this socket holds no prompt) reaches lane 2 once, with the failed check
+    S7 = "[ap:WORK07]"
+    meta.sockets[S7] = {"status": "dispatched"}
+    rule2, _ = clock_rule("offpeak start 2", T0 + 180, action={**start, "socket": S7})
+    got2 = sb.returns.arm(arm_request(operation="op-2", input_sha256="c" * 64,
+                                      then={"schema_version": 1, "waits": [], "rules": [rule2]}),
+                          by=COND, now=T0 + 170)
+    cid2, = got2["commitments"]
+    before = len(adapter.sent)
+    sb.step(T0 + 185)
+    assert len(adapter.sent) == before + 1 and "did not start" in adapter.sent[-1][1]
+    sb.step(T0 + 195)
+    assert len(adapter.sent) == before + 1                # lane 2, once
+    assert clock_items(store)[[k for k in clock_items(store) if k != key][0]]["state"] == "fired"
+
+
+def test_scheduled_start_fires_only_on_its_clock(lanes_board, child_on_lanes_board, monkeypatch):
+    """Guard: an authored scheduled start is clock-only. A seat's turn end — including the exact awaited session's —
+    and the commitment's own arming event fire nothing before the instant, and a completed return whose arm carries
+    the clock rule cannot match it (the clock source never reads a return snapshot). At the base bytes this passes
+    vacuously (no commitment exists): it is a guard, not a fixed defect."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    S8 = "[ap:WORK08]"
+    notes[S8] = "session_role: IMPLEMENTER\nOff-peak only."
+    meta.sockets[S8] = {"status": "done"}
+    rule, _ = clock_rule("offpeak start", T0 + 400, action={
+        "kind": "start", "socket": S8,
+        "start": {"command": "seat.quick",
+                  "argv": ["--agent", "quick-opus55-max", "--socket", "$socket", "--program", "$program",
+                           "--no-wait"]}})
+    got = sb.returns.arm(arm_request(then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
+    assert got["commitments"], "an authored clock start arms no commitment (guard: vacuous at base)"
+    cid, = got["commitments"]
+    # turn ends of any session, and the arming event the commitment itself journaled, fire nothing
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    base.ended(store, "ses_other", subject="WORK01", at=T0 + 61)
+    sb.step(T0 + 62)
+    assert [s for s in spawns if s["kind"] == "run_return_start"] == []
+    # a completed return cannot match the clock rule: the route runs, the commitment stays armed
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda session: done_turn())
+    route_child(store, return_actions._row(store, spawns[0]["id"], by_id=True))
+    assert commitments.get(store, cid)["state"] == "armed"
+    assert [s for s in spawns if s["kind"] == "run_return_start"] == []
+    # only its clock fires it
+    sb.step(T0 + 410)
+    starts = [s for s in spawns if s["kind"] == "run_return_start"]
+    assert len(starts) == 1 and return_actions._row(store, starts[0]["id"], by_id=True).get("commitment") == cid
+
+
+def test_cannot_run_due_item_is_one_visible_notice(lanes_board):
+    """A due start item whose commitment is gone is one visible lane-2 notice with the exact failure (contract
+    §6.8: never silently postponed forever) — never the old queued line alone, never a repeat on later passes."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    sb.returns.arm(arm_request(), by=COND, now=T0)        # the watch the schedule lives on
+    sb.returns.schedule(P, "at-gone", {"at": T0 + 100, "at_text": "2026-12-05T08:00:00Z",
+                                       "action": {"kind": "start", "socket": S}, "operation": "op-1",
+                                       "rule_id": "gone", "commitment": 424242, "target": S}, now=T0)
+    before_sent = len(adapter.sent)
+    sb.step(T0 + 110)
+    items = clock_items(store)
+    assert items["at-gone"]["state"] == "failed"
+    assert len(adapter.sent) == before_sent + 1
+    text = adapter.sent[-1][1]
+    assert (f"{P}'s scheduled start at-gone (rule gone, due 2026-12-05T08:00:00Z) could not run" in text
+            and "Nothing was started." in text)
+    # later passes add no notice, line or child for that key
+    sb.step(T0 + 120)
+    sb.step(T0 + 130)
+    assert len(adapter.sent) == before_sent + 1
+    assert digest.queued(store, P) == []
+    assert [s for s in spawns if s.get("rule") == "clock:at-gone"] == []
+
+
+def test_one_item_per_clock_rule_across_fanout_and_rearm(lanes_board):
+    """One authored clock rule holds exactly one stored item across a two-target fan-out, and a later partial re-arm
+    never resets a fired item (contract §6.8: one key, one fire)."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    rule, _ = clock_rule("offpeak page", T0 + 300, action={"kind": "page", "page": "[ap:CLOCKPAGE]"})
+    sb.returns.arm(arm_request(
+        targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": "ses_worker"},
+                 {"job": "second", "label": "job:second", "kind": "seat", "socket": "[ap:WORK05]",
+                  "session": "ses_second"}],
+        then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0)
+    items = clock_items(store)
+    assert len(items) == 1                                # one item per authored clock rule, not per target
+    (key, item), = items.items()
+    sb.step(T0 + 310)
+    assert clock_items(store)[key]["state"] == "fired"
+    # a partial re-arm under the same operation adopts the same item; a fired item is never reset
+    sb.returns.arm(arm_request(
+        targets=[{"job": "third", "label": "job:third", "kind": "seat", "socket": S, "session": "ses_third"}],
+        then={"schema_version": 1, "waits": [], "rules": [rule]}), by=COND, now=T0 + 320)
+    items = clock_items(store)
+    assert len(items) == 1 and items[key]["state"] == "fired"

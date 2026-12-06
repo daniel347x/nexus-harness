@@ -27,6 +27,13 @@ from engine.switchboard import return_actions, return_lanes
 from test_engine_switchboard import Adapter, Meta, Seats, S, T0
 from test_switchboard_return_lanes import (  # noqa: F401 — the lanes file's fixtures travel with the moved tests
     _QuietDoor, arm_request, child_on_lanes_board, done_turn, lanes_board, no_live_return_evidence)
+
+
+@pytest.fixture(autouse=True)
+def no_live_observation_file(tmp_path, monkeypatch):
+    """No child of these tests may reach the live projection under HOME: the seam (production None) is pointed at
+    the test's own temporary path (contract §6.12's gotcha)."""
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
 from test_oc_claude import FakeHost
 from test_oc_seat_first_input import OpenCodeWire
 
@@ -881,6 +888,133 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
     assert json.loads(finished["page:op-fan:main"]["evidence"]).get("target") == "cc-created-1"
     assert finished["page:op-fan:second"]["state"] == "done"
 
+
+
+# ---------------------------------------------------------------- them: the authored scheduled PAGE child
+
+def test_scheduled_page_runs_the_stored_operation_once(lanes_board, child_on_lanes_board, monkeypatch):
+    """An authored scheduled PAGE runs its whole stored U1 operation once (contract §6.8): the due pass spawns one
+    clock-tagged child carrying the stored plan; the child executes the whole operation through the real U1 bridge,
+    never its start separately, with its per-job rows under the row's own tag; a restart and missed passes never run
+    it again; an unproved job keeps no once outcome."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    from datetime import datetime, timezone
+    at_text = datetime.fromtimestamp(T0 + 200, timezone.utc).isoformat().replace("+00:00", "Z")
+    rule = {"id": "offpeak page", "after": {"at": at_text}, "when": {"source": "clock", "equals": "due"},
+            "action": {"kind": "page", "page": "[ap:PAGE]"}}
+    sb.returns.arm(arm_request(page="[ap:PAGE]", then={"schema_version": 1, "waits": [], "rules": [rule]}),
+                   by=COND, now=T0)
+    sb.step(T0 + 210)
+    page_rows = [s for s in spawns if s["kind"] == "run_page"]
+    assert len(page_rows) == 1 and page_rows[0]["rule"].startswith("clock:at-")
+    page_row = return_actions._row(store, page_rows[0]["id"], by_id=True)
+    process = (page_row.get("evidence") or {}).get("process") or {}
+    assert process.get("page") == "[ap:PAGE]" and process.get("operation") == "op-1"
+    assert process.get("scheduled") == page_rows[0]["rule"][len("clock:"):]
+
+    # a restart and missed passes spawn no second child: one key, one fire
+    sb.step(T0 + 220)
+    sb2 = Switchboard(store, sb.seats, sb.meta, world=sb.world)
+    sb2.step(T0 + 230)
+    assert len([s for s in spawns if s["kind"] == "run_page"]) == 1
+
+    # the real bridge: the whole stored operation runs once through U1's own executor
+    from test_oc_step import StepRuntime, full_job, install as u1_install, start_for
+    from test_conductor_bookkeeping_forms import run_block
+
+    import tempfile
+    page_rsb, page_adapter, page_spawns = routing_board(store)
+    page_rsb.on(by="test", why="a fixture program", program=P)
+    monkeypatch.setattr(return_lanes, "BOARD", lambda s: page_rsb)
+    monkeypatch.setattr(return_lanes, "NOTE_READER", lambda h: base.NOTES.get(h, ""))
+    bridge_runtime = StepRuntime(tempfile.mkdtemp(prefix="u1-clock-"))
+    u1_install(bridge_runtime, run_block(next=full_job(), start=start_for()))
+
+    class Seal:
+        """``oc_seal.SealClient``, replaced: the real U1 executor enters it and receives the fixture runtime."""
+
+        async def __aenter__(self):
+            return bridge_runtime
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("oc_seal.SealClient", Seal)
+    monkeypatch.setattr("conductor_bookkeeping.BookkeepingRuntime", lambda wf: bridge_runtime)
+    got = return_actions.run(page_row["id"], store=page_rsb.store)
+    assert len(bridge_runtime.started) == 1 and bridge_runtime.events.count("start main") == 1
+    assert got["did"].startswith("ran:")
+    tag = page_row["rule"]
+    job_row, = page_rsb.store.read("SELECT * FROM sb_actions WHERE rule=?", (f"{tag}:main",))
+    assert job_row["state"] == "done" and json.loads(job_row["evidence"]).get("target") == "cc-created-1"
+    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (page_row["key"],))[0]["outcome"] == "done"
+    got = return_actions.run(page_row["id"], store=page_rsb.store,
+                             settle_dispatch=return_actions.SETTLE, alive=lambda claim: False)
+    assert len(bridge_runtime.started) == 1 and "nothing done" in got["did"]     # a restart replays nothing
+
+    # an unproved job keeps no once outcome and no second operation run
+    at2 = datetime.fromtimestamp(T0 + 300, timezone.utc).isoformat().replace("+00:00", "Z")
+    rule2 = {"id": "offpeak page 2", "after": {"at": at2}, "when": {"source": "clock", "equals": "due"},
+             "action": {"kind": "page", "page": "[ap:CLOCKPAGE]"}}
+    sb.returns.arm(arm_request(operation="op-2", input_sha256="b" * 64, page="[ap:CLOCKPAGE]",
+                               then={"schema_version": 1, "waits": [], "rules": [rule2]}), by=COND, now=T0 + 240)
+    sb.step(T0 + 310)
+    row2, = [s for s in spawns if s["kind"] == "run_page" and s["id"] != page_row["id"]]
+    row2 = return_actions._row(store, row2["id"], by_id=True)
+    calls = []
+
+    def run_operation(page, facts):
+        calls.append(page)
+        return {"outcome": "completed", "starts": {"main": {"status": "unknown"}}}
+
+    def handler(store_, row_, act_, **kw):
+        return return_lanes.page_action(store_, row_, act_, run_operation=run_operation, **kw)
+
+    return_actions.run(row2["id"], store=store, dispatch={"run_page": handler}, now=T0 + 320)
+    assert calls == ["[ap:CLOCKPAGE]"]                    # the whole stored operation, once
+    job_rows = store.read("SELECT * FROM sb_actions WHERE rule LIKE ?", (f"{row2['rule']}:%",))
+    assert job_rows and job_rows[0]["state"] == "intended"
+    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (job_rows[0]["key"],))[0]["outcome"] is None
+    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (row2["key"],))[0]["outcome"] is None
+
+
+def test_scheduled_page_missing_plan_is_one_visible_notice(lanes_board, child_on_lanes_board):
+    """A scheduled PAGE row whose stored plan names no page or operation ran nothing: one exact lane-2 notice, then
+    the once outcome proved failed because nothing ran — never the base bytes' silent close (contract §6.8, §7)."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    row = actions.intend(store, "run_page", event=None, rule="clock:at-legacy", program=P, target=S, now=T0)
+    return_actions.intend_once(store, return_actions._row(store, row["id"], by_id=True))   # the pass's durable intent
+    before = len(adapter.sent)
+    with store.once(row["key"]) as act:
+        return_lanes.page_action(store, return_actions._row(store, row["id"], by_id=True), act, now=T0 + 1)
+    assert len(adapter.sent) == before + 1
+    assert (f"{P}'s scheduled page at-legacy could not run: its stored plan names no page or operation. "
+            "Nothing was started.") in adapter.sent[-1][1]
+    fresh = return_actions._row(store, row["id"], by_id=True)
+    assert fresh["state"] == "failed"
+    assert store.read("SELECT outcome FROM engine_once WHERE key=?", (row["key"],))[0]["outcome"] == "failed"
+    got = return_actions.run(row["id"], store=store)
+    assert "nothing done" in got["did"]                   # its once outcome is proved: never re-run
+
+
+def test_scheduled_per_job_rows_resolve_to_their_page_row(lanes_board, child_on_lanes_board):
+    """A scheduled page's per-job start rows (``clock:KEY:JOB``) resolve to their ``run_page`` row through the one
+    parent reader and are U2-owned for the settler (contract §6.8, §6.11); a dead child is settled under that
+    parent, never re-run as a fresh start."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    page = actions.intend(store, "run_page", event=None, rule="clock:at-resolve", program=P, target=S, now=T0)
+    return_actions.annotate(store, page["id"], process={"intent": "spawn", "scheduled": "at-resolve",
+                                                        "page": "[ap:PAGE]", "operation": "op-1", "rule": "offpeak"})
+    job = actions.intend(store, "start_seat", event=None, rule="clock:at-resolve:main", program=P, target=S, now=T0)
+    job_row = return_actions._row(store, job["id"], by_id=True)
+    parent = return_actions._parent(store, job_row)
+    assert parent is not None and parent["id"] == page["id"] and parent["kind"] == "run_page"
+    assert return_actions.owned(store, job["key"]) is not None
+    said = return_actions.settle(store, job["key"], alive=lambda claim: False,
+                                 spawner=lambda store_, row_, **kw:
+                                 return_actions.annotate(store_, row_["id"], spawn={"pid": 700000, "start": 1})
+                                 or row_)
+    assert "spawned again" in said
 
 
 def test_the_registered_names_exist_before_the_rules_load():
