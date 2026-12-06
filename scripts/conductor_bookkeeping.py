@@ -118,6 +118,12 @@ _UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _u
 _UniqueLoader.add_constructor("tag:yaml.org,2002:timestamp", lambda loader, node: loader.construct_scalar(node))
 
 
+# The plain (duplicable) fenced-YAML reads: libyaml's CSafeLoader when the
+# interpreter has it, the pure-Python SafeLoader otherwise — chosen once at import,
+# so a Python without libyaml falls back instead of breaking ([ap:KFRCJ7] R1).
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _yaml(text):
     try:
         return yaml.load(text, Loader=_UniqueLoader)
@@ -214,7 +220,7 @@ def _verdict_record(note):
     for info, body, *_ in _fence_blocks(note):
         if info in RECORD_INFOS and re.search(r"\bverdict\s*:", body):
             try:
-                value = yaml.safe_load(body)
+                value = yaml.load(body, Loader=_SAFE_LOADER)
             except yaml.YAMLError:
                 continue
             if isinstance(value, dict) and "verdict" in value:
@@ -567,6 +573,14 @@ class _Tree:
         for node in self.nodes:
             self.children[node["parent_id"]].append(node)
         self._typed_cache = {}
+        # Per-instance memo of the five pure reads (gate, dispatch, administrative,
+        # rows, top-level lineage) — never module level ([ap:KFRCJ7] R1): only a
+        # successful read enters a cache, and dict/list values are handed out as copies.
+        self._gate_cache = {}
+        self._dispatch_cache = {}
+        self._administrative_cache = {}
+        self._rows_cache = {}
+        self._lineage_cache = {}
         root = tree.get("root")
         self.root = self.resolve(root.get("id") if isinstance(root, dict) else root)
         self._build_placements(tree)
@@ -913,17 +927,20 @@ class _Tree:
         return node.get("ap_id") or node["id"]
 
     def gate(self, node):
+        cached = self._gate_cache.get(node["id"])
+        if cached is not None:
+            return dict(cached)  # a copy; the memo value itself is never handed out
         from oc_archive_inventory import decode_record
         record = decode_record(node["note"], "gate_record")
-        if record:
-            return record
-        return _verdict_record(node["note"]) or {}
+        value = record if record else (_verdict_record(node["note"]) or {})
+        self._gate_cache[node["id"]] = value  # only a successful read enters the memo
+        return dict(value)
 
     # @beacon[
     #   id=conductor-bookkeeping@typed_record,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Read one record's own typed payload in the forms its writer left: the strict gate_record or top-level verdict record, then a genuine consolidation: record, then a bare unlabelled YAML fence carrying kind and covers — preferring an accepted record when several candidates exist; never a dispatch's consolidation_assignment, quoted prose or a title.,
+    #   comment=Read one record's own typed payload in the forms its writer left: the strict gate_record or top-level verdict record, then a genuine consolidation: record, then a bare unlabelled YAML fence carrying kind and covers — preferring an accepted record when several candidates exist; plain fenced bodies parse through libyaml's CSafeLoader when the interpreter has it; never a dispatch's consolidation_assignment, quoted prose or a title.,
     # ]
     def typed_record(self, node):
         """A record's own typed payload, in the forms its writer left (Chain 3 WO-3
@@ -949,7 +966,7 @@ class _Tree:
                         or not re.search(r"\bcovers\s*:", body):
                     continue
                 try:
-                    value = yaml.safe_load(body)
+                    value = yaml.load(body, Loader=_SAFE_LOADER)
                 except yaml.YAMLError:
                     continue
                 if isinstance(value, dict) and value.get("kind") in ("FINAL", "PREFIX") \
@@ -1117,6 +1134,13 @@ class _Tree:
         return None
 
     def administrative(self, node):
+        cached = self._administrative_cache.get(node["id"])
+        if cached is None:
+            cached = self._administrative_read(node)
+            self._administrative_cache[node["id"]] = cached  # only a successful read
+        return cached
+
+    def _administrative_read(self, node):
         if str(self.gate(node).get("artifact", "")).lower() in ("result", "consolidation", "decision", "verdict"):
             return False  # An administrative type never launders an execution record.
         for key in ("conductor_report", "program_seal", "conductor_log", "conductor_run", "conductor_return"):
@@ -1167,6 +1191,13 @@ class _Tree:
                     or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I))
 
     def rows(self, scope):
+        cached = self._rows_cache.get(scope["id"])
+        if cached is None:
+            cached = self._rows_walk(scope)
+            self._rows_cache[scope["id"]] = cached  # only a successful walk enters the memo
+        return list(cached)  # a copy; the memo list itself is never handed out
+
+    def _rows_walk(self, scope):
         out = []
         def visit(parent):
             for node in self.children[parent["id"]]:
@@ -1227,8 +1258,15 @@ class _Tree:
         `dispatch:` key lines all carry inline quoted scalars is a pointer at the dispatch
         preserved elsewhere in the note (a consolidation's account-metadata block), never a
         dispatch record, and is not parsed here; every other candidate keeps the strict
-        read's outcomes, including its malformed and one-record-only failures."""
-        return _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
+        read's outcomes, including its malformed and one-record-only failures. Memoized
+        per node id: only a successful read enters the memo, so a malformed block keeps
+        raising on every call, and the dict is returned as a copy."""
+        cached = self._dispatch_cache.get(node["id"])
+        if cached is not None:
+            return dict(cached)
+        value = _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
+        self._dispatch_cache[node["id"]] = value
+        return dict(value)
 
     def record_role(self, node, dispatch=None):
         """A record's own typed role, in the forms real records use (Chain 3 O1
@@ -1290,6 +1328,16 @@ class _Tree:
         return False
 
     def lineage(self, node, consolidation, seen=()):
+        if seen:  # recursion beneath a top-level read always walks uncached
+            return self._lineage_walk(node, consolidation, seen)
+        key = (node["id"], consolidation["id"])
+        cached = self._lineage_cache.get(key)
+        if cached is None:
+            cached = self._lineage_walk(node, consolidation, seen)
+            self._lineage_cache[key] = cached  # only a successful read enters the memo
+        return cached
+
+    def _lineage_walk(self, node, consolidation, seen=()):
         gate = self.gate(node)
         dispatch = self.dispatch(node)
         review = bool(self.record_role(node, dispatch) in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER") or
