@@ -4,6 +4,7 @@
     "model": "gemini-4-neon",
     "effort": "xhigh",
     "family": "neon",
+    "launch": ["quick", "conductor"],
     "quota_note": "Unmetered; quota is unknown, not free or unlimited. Dan switches the native accounts by hand.",
     "doctrine_source": "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md",
     "context_reference": {

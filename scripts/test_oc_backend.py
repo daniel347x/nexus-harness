@@ -43,6 +43,7 @@ def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_rou
     assert B.backend_for("quick-neon-xhigh", settings=S(OC_CLAUDE_BACKEND="opencode")) == "antigravity"
     choice = B.native_quick_worker("quick-neon-xhigh")
     assert (choice["model"], choice["effort"]) == ("gemini-4-neon", "xhigh")
+    assert choice["launch"] == ["quick", "conductor"]
     assert not (B.AGENT_DIR / "quick-neon-xhigh.md").exists()
     assert B.backend_for("google/gemini-4-neon") == "opencode"
     assert B.backend_for("openrouter/google/gemini-4-neon") == "opencode"

@@ -220,11 +220,66 @@ def _role(value) -> str:
     return " ".join(str(value).replace("_", " ").casefold().split())
 
 
+def _launch_modes(value) -> tuple[str, ...]:
+    """Normalize a native entry's launch declaration to an ordered tuple of non-empty mode names."""
+    if value is None:
+        return ("quick",)
+    raw = [value] if isinstance(value, str) else value
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"native launch must be a string or list of strings, got {value!r}")
+    modes = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"native launch mode must be a non-empty string, got {item!r}")
+        mode = item.strip()
+        if mode not in modes:
+            modes.append(mode)
+    if not modes:
+        raise ValueError("native launch must name at least one launch mode")
+    return tuple(modes)
+
+
+def _route_launch(value, mode: str | None = None):
+    """Project a native route's declared launch modes for an optional requested launch mode.
+
+    With mode=None, returns the catalog declaration (a scalar string for one mode, a list of
+    strings for multiple modes). With a mode (such as 'conductor' or 'quick'), returns that
+    mode when the entry declares it, else the entry's declared launch unchanged.
+    """
+    modes = _launch_modes(value)
+    if mode is not None and mode in modes:
+        return mode
+    return modes[0] if len(modes) == 1 else list(modes)
+
+
+def _ladder_launch_mode(ladder_name: str, mapped_roles: list[str]) -> str:
+    if _role(ladder_name) == "conductor" or any(_role(role) == "conductor" for role in mapped_roles):
+        return "conductor"
+    return "quick"
+
+
+def _cast_launch_mode(row: dict, roles: dict | None = None) -> str:
+    role = _role(row.get("role"))
+    if role == "conductor":
+        return "conductor"
+    if roles and any(role == _role(r) and _role(ladder) == "conductor" for r, ladder in roles.items()):
+        return "conductor"
+    return "quick"
+
+
+# @beacon[
+#   id=oc-allocator-compile@SeatCatalog,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Resolves agent names, quick twins, model@level routes, and host-only native entries from config/native-quick-workers.json with each native entry's declared launch modes and optional role-specific launch projection.,
+# ]
 class SeatCatalog:
     """Resolve names exactly, then quick-NAME, or every route of model@level.
 
     Agents owns the model reader and the allocator's existing provider-prefix
     mapping owns the pools, including registry-defined ledger providers.
+    Host-only native entries read their eligible launch modes from
+    config/native-quick-workers.json instead of hard-coding quick-only.
     """
 
     def __init__(self, directory):
@@ -237,28 +292,31 @@ class SeatCatalog:
                              for prefix in prefixes), key=lambda item: (-len(item[0]), item))
         self.cache = {}
 
-    def route(self, name):
+    def route(self, name, *, launch=None):
         if name in self.cache:
-            return self.cache[name]
-        from oc_backend import native_quick_worker
-        native = native_quick_worker(name)
-        if native:
-            result = {"agent": name, "seat": f"{native['model']}@{native['effort']}",
-                      "model": f"{native['backend']}/{native['model']}", "pool": native["family"],
-                      "launch": "quick"}
-            self.cache[name] = result
-            return result
-        model = self.agents.model(name, "seat")
-        text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
-        line = re.search(r"^model:\s*(\S+)", text, re.M)
-        ref = line.group(1).strip("'\"")
-        level = ref.partition("#")[2] or "default"
-        result = {"agent": name, "seat": f"{model.partition('/')[2] or model}@{level}",
-                  "model": model, "pool": _group_of(self.table, model)}
-        self.cache[name] = result
+            cached = self.cache[name]
+        else:
+            from oc_backend import native_quick_worker
+            native = native_quick_worker(name)
+            if native:
+                cached = {"agent": name, "seat": f"{native['model']}@{native['effort']}",
+                          "model": f"{native['backend']}/{native['model']}", "pool": native["family"],
+                          "launch": _route_launch(native.get("launch"))}
+            else:
+                model = self.agents.model(name, "seat")
+                text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
+                line = re.search(r"^model:\s*(\S+)", text, re.M)
+                ref = line.group(1).strip("'\"")
+                level = ref.partition("#")[2] or "default"
+                cached = {"agent": name, "seat": f"{model.partition('/')[2] or model}@{level}",
+                          "model": model, "pool": _group_of(self.table, model)}
+            self.cache[name] = cached
+        result = dict(cached)
+        if "launch" in result:
+            result["launch"] = _route_launch(result["launch"], launch)
         return result
 
-    def resolve(self, entry):
+    def resolve(self, entry, *, launch=None):
         if not isinstance(entry, str):
             return []
         if "@" in entry:
@@ -267,7 +325,7 @@ class SeatCatalog:
             names = sorted({file.stem for file in self.directory.glob("*.md")} | native_quick_workers().keys())
             for name in names:
                 try:
-                    route = self.route(name)
+                    route = self.route(name, launch=launch)
                 except (ValueError, OSError):
                     continue
                 if route["seat"] == entry:
@@ -275,23 +333,23 @@ class SeatCatalog:
             return routes
         for name in (entry, f"quick-{entry}"):
             try:
-                return [self.route(name)]
+                return [self.route(name, launch=launch)]
             except (ValueError, OSError):
                 continue
         return []
 
 
-def _listed(block, catalog, unresolved, where):
+def _listed(block, catalog, unresolved, where, *, launch=None):
     """Canonical seats, with ratings overriding tiers even across route aliases."""
     rows = {}
     for tier, language in LANGUAGE["tiers"].items():
         entries = block.get(tier, [])
         entries = [entries] if isinstance(entries, str) else entries or []
         for entry in entries:
-            _enter(rows, entry, language["rating"], catalog, unresolved, where, "ladder")
+            _enter(rows, entry, language["rating"], catalog, unresolved, where, "ladder", launch=launch)
     for entry, rating in (block.get("ratings") or {}).items():
         rating_tier(rating)
-        routes = catalog.resolve(entry)
+        routes = catalog.resolve(entry, launch=launch)
         if not routes:
             unresolved.append({"entry": entry, "where": where})
         for route in routes:
@@ -300,7 +358,7 @@ def _listed(block, catalog, unresolved, where):
                 old["rating"] = rating
                 _add_route(old, route)
             else:
-                _enter(rows, entry, rating, catalog, unresolved, where, "ladder")
+                _enter(rows, entry, rating, catalog, unresolved, where, "ladder", launch=launch)
     return rows
 
 
@@ -312,8 +370,8 @@ def _add_route(row, route):
         row["routes"].append(out)
 
 
-def _enter(rows, entry, rating, catalog, unresolved, where, source):
-    routes = catalog.resolve(entry)
+def _enter(rows, entry, rating, catalog, unresolved, where, source, *, launch=None):
+    routes = catalog.resolve(entry, launch=launch)
     if not routes:
         unresolved.append({"entry": entry, "where": where})
     for route in routes:
@@ -344,9 +402,10 @@ def _cast_rows(data, supplied):
     return rows if isinstance(rows, list) else []
 
 
-def _cast_identity(row, catalog):
+def _cast_identity(row, catalog, *, launch=None, roles=None):
     row = copy.deepcopy(row)
-    resolved = catalog.resolve(row["agent"]) if row.get("agent") else []
+    mode = launch if launch is not None else _cast_launch_mode(row, roles)
+    resolved = catalog.resolve(row["agent"], launch=mode) if row.get("agent") else []
     model = row.get("model")
     if model:
         level = row.get("variant") or row.get("level") or model.partition("#")[2]
@@ -362,12 +421,12 @@ def _cast_identity(row, catalog):
     return row
 
 
-def _strict_seats(rows, roles, catalog, unresolved, where, fallback):
+def _strict_seats(rows, roles, catalog, unresolved, where, fallback, *, launch=None):
     result = {}
     for row in rows:
         if not isinstance(row, dict) or _role(row.get("role")) not in {_role(r) for r in roles}:
             continue
-        row = _cast_identity(row, catalog)
+        row = _cast_identity(row, catalog, launch=launch)
         if row.get("seat"):
             result[row["seat"]] = {"agent": row.get("agent"), "seat": row["seat"], "rating": 1,
                                    "routes": row.get("routes", []), "source": "cast",
@@ -400,10 +459,11 @@ def _exceptions(policy, block, roles, groups):
 #   id=oc-allocator-compile@admit,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=A named only list overrides care including strict and carries that fact to the fit check; never entries and standing rules still filter it while unnamed blocks retain their exact output.,
+#   comment=A named only list overrides care including strict and carries that fact to the fit check; never entries and standing rules still filter it while unnamed blocks retain their exact output and native routes project their declared launch mode for the block.,
 # ]
 def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
-           where, company, deciding, cash_routes, sensitive=False, *, notes=None, program_words=None):
+           where, company, deciding, cash_routes, sensitive=False, *, notes=None, program_words=None,
+           launch=None):
     """A named list binds under every care word; never and standing rules still win."""
     care, importance = care_value(exception.get("care", importance), where)
     strict = importance == 10 and "only" not in exception
@@ -412,7 +472,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
         care, importance = "careful", LANGUAGE["care"]["careful"]["importance"]
         exception = {}
     if strict:
-        seats = _strict_seats(strict_rows, roles, catalog, unresolved, where, base)
+        seats = _strict_seats(strict_rows, roles, catalog, unresolved, where, base, launch=launch)
     else:
         seats = copy.deepcopy(base)
         lowest = max((row["rating"] for row in base.values()
@@ -420,7 +480,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
         if "only" in exception:
             only = {}
             for entry in exception["only"] or []:
-                _enter(only, entry, lowest, catalog, unresolved, where, "exception")
+                _enter(only, entry, lowest, catalog, unresolved, where, "exception", launch=launch)
             for key, row in only.items():
                 if key in base:
                     row.update(rating=base[key]["rating"])
@@ -428,7 +488,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
         never = _keys(exception.get("never"), catalog, unresolved, where)
         for entry in exception.get("add") or []:
             additions = {}
-            _enter(additions, entry, lowest, catalog, unresolved, where, "exception")
+            _enter(additions, entry, lowest, catalog, unresolved, where, "exception", launch=launch)
             for key, row in additions.items():
                 if "only" not in exception or key in seats:
                     seats.setdefault(key, row)
@@ -465,7 +525,7 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles unchanged cast and label rules plus an optional resolved demand block; unreadable first-home sections add one note and error marker while absent sections and LANGUAGE keep today's bytes.,
+#   comment=Compiles unchanged cast and label rules plus an optional resolved demand block and role-aware native launch modes from SeatCatalog; unreadable first-home sections add one note and error marker while absent sections and LANGUAGE keep today's bytes.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -532,7 +592,7 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
             notes.append("No roles mapping: every program keeps its cast as written (strict).")
         if not deciding:
             notes.append("No rules.deciding_ladders designation; no ladder is inferred from a role name.")
-        rows = [_cast_identity(row, catalog) for row in _cast_rows(data, (cast or {}).get(root))]
+        rows = [_cast_identity(row, catalog, roles=roles) for row in _cast_rows(data, (cast or {}).get(root))]
         company = bool(data.get("company_facing"))
         program = {
             "key": key, "program": root, "words": entry.get("words") or data.get("title") or key,
@@ -563,21 +623,23 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
         for name, raw in ladders.items():
             definition = raw or {}
             mapped = [role for role, ladder in roles.items() if ladder == name]
+            launch = _ladder_launch_mode(name, mapped)
             tiers = definition.get("company_facing", definition) if company else definition
-            base = _listed(tiers or {}, catalog, unresolved, f"seat_ladders.{name}")
+            base = _listed(tiers or {}, catalog, unresolved, f"seat_ladders.{name}", launch=launch)
             exception = _exceptions(policy, name, [], groups)
             if not roles or not mapped:
                 exception = {**exception, "care": "strict"}
             args = (rows, mapped, catalog, unresolved, f"{key}.{name}",
                     company, name in deciding, cash_routes)
-            admitted = _admit(base, exception, importance, *args, notes=notes, program_words=program["words"])
+            admitted = _admit(base, exception, importance, *args, notes=notes, program_words=program["words"],
+                              launch=launch)
             admitted["exposure"] = definition.get("exposure", 1.0)
             admitted["text"] = {k: copy.deepcopy(v) for k, v in definition.items()
                                 if k not in {*LANGUAGE["tiers"], "ratings", "company_facing", "exposure"}}
             program["ladders"][name] = admitted
             if program["sensitive"]:
                 program["sensitive_ladders"][name] = {
-                    **_admit(base, {}, importance, *args, sensitive=True),
+                    **_admit(base, {}, importance, *args, sensitive=True, launch=launch),
                     "exposure": admitted["exposure"],
                 }
             for role in mapped:
@@ -587,7 +649,8 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
                                  company, name in deciding, cash_routes)
                     program["role_overrides"][role] = {
                         **_admit(base, specific, importance, *role_args,
-                                 notes=notes, program_words=program["words"]), "ladder": name,
+                                 notes=notes, program_words=program["words"],
+                                 launch=_ladder_launch_mode(name, [role])), "ladder": name,
                         "exposure": admitted["exposure"],
                     }
         for row in rows:

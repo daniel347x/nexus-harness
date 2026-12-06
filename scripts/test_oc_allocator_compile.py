@@ -60,27 +60,121 @@ def seats(program, ladder="builders"):
     return [row["seat"] for row in program["ladders"][ladder]["seats"]]
 
 
-def test_native_quick_alias_compiles_as_a_quick_only_route(statements, agents):
+def test_native_alias_compiles_conductor_and_quick_launch_modes(statements, agents):
+    import oc_backend
+
     catalog = compile.SeatCatalog(agents)
     assert catalog.agents.model("quick-neon-xhigh", "test") == "antigravity/gemini-4-neon"
     assert ("antigravity/gemini-4-neon", "neon") in catalog.table
-    route = {"agent": "quick-neon-xhigh", "seat": "gemini-4-neon@xhigh",
-             "model": "antigravity/gemini-4-neon", "pool": "neon", "launch": "quick"}
-    assert catalog.resolve("neon-xhigh") == [route]
-    assert catalog.resolve("quick-neon-xhigh") == [route]
-    assert catalog.resolve("gemini-4-neon@xhigh") == [route]
+    declared = {"agent": "quick-neon-xhigh", "seat": "gemini-4-neon@xhigh",
+                "model": "antigravity/gemini-4-neon", "pool": "neon", "launch": ["quick", "conductor"]}
+    assert catalog.resolve("neon-xhigh") == [declared]
+    assert catalog.resolve("quick-neon-xhigh") == [declared]
+    assert catalog.resolve("gemini-4-neon@xhigh") == [declared]
+    # Mutating a returned launch list must not corrupt the catalog cache.
+    catalog.resolve("neon-xhigh")[0]["launch"].append("mutated")
+    assert catalog.resolve("neon-xhigh") == [declared]
+
+    conductor_route = {**declared, "launch": "conductor"}
+    quick_route = {**declared, "launch": "quick"}
+    assert catalog.resolve("neon-xhigh", launch="conductor") == [conductor_route]
+    assert catalog.resolve("quick-neon-xhigh", launch="conductor") == [conductor_route]
+    assert catalog.resolve("gemini-4-neon@xhigh", launch="conductor") == [conductor_route]
+    assert catalog.resolve("neon-xhigh", launch="quick") == [quick_route]
+    assert catalog.resolve("quick-neon-xhigh", launch="quick") == [quick_route]
+    # The Conductor route's model and effort match oc_backend's Antigravity Conductor path.
+    model_id, effort = conductor_route["seat"].split("@", 1)
+    assert oc_backend.backend_for(conductor_route["model"]) == "antigravity"
+    assert oc_backend.agy_launch_choice(conductor_route["model"], effort) == {
+        "model": model_id, "effort": effort, "variant": effort,
+        "agent": conductor_route["agent"], "model_ref": f"{conductor_route['model']}#{effort}",
+    }
+
+    # Quick/non-Conductor ladders and strict implementer casts stay launch: quick (unchanged).
     statements["ladders"]["block"]["seat_ladders"]["builders"]["acceptable"] = ["neon-xhigh", "glm"]
+    statements["ladders"]["block"]["seat_ladders"]["conductor"] = {
+        "preferred": ["opus"], "acceptable": ["sol"], "last_resort": ["grok", "neon-xhigh"],
+    }
+    statements["ladders"]["block"]["roles"]["Conductor"] = "conductor"
     statements["programs"]["[ap:P]"]["company_facing"] = True
+    statements["programs"]["[ap:P]"]["policy"]["care"] = "open"
     result = run(statements, agents)
     assert not result["unresolved"]
-    neon = next(r for r in result["programs"][0]["ladders"]["builders"]["seats"]
-                if r["seat"] == "gemini-4-neon@xhigh")
-    assert neon["family"] == "gemini"
-    assert neon["routes"] == [{"agent": "quick-neon-xhigh", "pool": "neon", "launch": "quick"}]
+    prog = result["programs"][0]
+    neon_quick = next(r for r in prog["ladders"]["builders"]["seats"] if r["seat"] == "gemini-4-neon@xhigh")
+    assert neon_quick["family"] == "gemini"
+    assert neon_quick["routes"] == [{"agent": "quick-neon-xhigh", "pool": "neon", "launch": "quick"}]
+    # Conductor ladder compiles neon-xhigh to launch: conductor (including under company_facing).
+    neon_conductor = next(r for r in prog["ladders"]["conductor"]["seats"] if r["seat"] == "gemini-4-neon@xhigh")
+    assert neon_conductor["family"] == "gemini"
+    assert neon_conductor["routes"] == [{"agent": "quick-neon-xhigh", "pool": "neon", "launch": "conductor"}]
+    # File-backed seats on the conductor ladder remain unaffected (no launch key added).
+    opus_conductor = next(r for r in prog["ladders"]["conductor"]["seats"] if r["seat"] == "claude-test@max")
+    assert opus_conductor["routes"] == [{"agent": "opus", "pool": "claude"}]
+
+    # Ratings overrides and exceptions preserve the role-appropriate launch mode without duplicating routes.
+    statements["ladders"]["block"]["seat_ladders"]["conductor"]["ratings"] = {"neon-xhigh": 8}
+    statements["programs"]["[ap:P]"]["policy"]["exceptions"] = {
+        "Conductor": {"only": ["neon-xhigh"]},
+        "implementer": {"only": ["quick-neon-xhigh"]},
+    }
+    prog_exc = run(statements, agents)["programs"][0]
+    assert prog_exc["ladders"]["conductor"]["seats"][-1]["routes"] == [
+        {"agent": "quick-neon-xhigh", "pool": "neon", "launch": "conductor"}]
+    assert prog_exc["role_overrides"]["Conductor"]["seats"][0]["routes"] == [
+        {"agent": "quick-neon-xhigh", "pool": "neon", "launch": "conductor"}]
+    assert prog_exc["role_overrides"]["implementer"]["seats"][0]["routes"] == [
+        {"agent": "quick-neon-xhigh", "pool": "neon", "launch": "quick"}]
+
+    # Strict casts: implementer stays launch: quick; Conductor compiles to launch: conductor.
     statements["programs"]["[ap:P]"].update(
-        policy={"care": "strict"}, cast=[{"role": "implementer", "agent": "quick-neon-xhigh"}])
-    strict = run(statements, agents)["programs"][0]["ladders"]["builders"]["seats"][0]
-    assert strict["routes"] == neon["routes"]
+        policy={"care": "strict"},
+        cast=[{"role": "implementer", "agent": "quick-neon-xhigh"}, {"role": "Conductor", "agent": "neon-xhigh"}])
+    strict_prog = run(statements, agents)["programs"][0]
+    assert strict_prog["ladders"]["builders"]["seats"][0]["routes"] == [
+        {"agent": "quick-neon-xhigh", "pool": "neon", "launch": "quick"}]
+    assert strict_prog["ladders"]["conductor"]["seats"][0]["routes"] == [
+        {"agent": "quick-neon-xhigh", "pool": "neon", "launch": "conductor"}]
+    cast_by_role = {row["role"]: row["routes"] for row in strict_prog["cast"]}
+    assert cast_by_role["implementer"] == [{"agent": "quick-neon-xhigh", "pool": "neon", "launch": "quick"}]
+    assert cast_by_role["Conductor"] == [{"agent": "quick-neon-xhigh", "pool": "neon", "launch": "conductor"}]
+
+
+@pytest.mark.parametrize("declared", [None, "quick", ["quick"]])
+def test_quick_only_native_entry_stays_quick_even_on_conductor_ladder(statements, agents, monkeypatch, declared):
+    import oc_backend
+
+    entry = {"backend": "antigravity", "model": "gemini-4-quickonly", "effort": "high", "family": "neon"}
+    if declared is not None:
+        entry["launch"] = declared
+    registry = {"quick-only-seat": entry}
+    monkeypatch.setattr(oc_backend, "native_quick_workers", lambda: copy.deepcopy(registry))
+    monkeypatch.setattr(oc_backend, "native_quick_worker", lambda name: dict(registry[name]) if name in registry else None)
+
+    catalog = compile.SeatCatalog(agents)
+    expected = {"agent": "quick-only-seat", "seat": "gemini-4-quickonly@high",
+                "model": "antigravity/gemini-4-quickonly", "pool": "neon", "launch": "quick"}
+    assert catalog.resolve("quick-only-seat") == [expected]
+    assert catalog.resolve("quick-only-seat", launch="conductor") == [expected]
+
+    statements["ladders"]["block"]["seat_ladders"]["conductor"] = {"preferred": ["quick-only-seat"]}
+    statements["ladders"]["block"]["roles"]["Conductor"] = "conductor"
+    statements["programs"]["[ap:P]"]["policy"]["care"] = "open"
+    prog = run(statements, agents)["programs"][0]
+    assert prog["ladders"]["conductor"]["seats"][0]["routes"] == [
+        {"agent": "quick-only-seat", "pool": "neon", "launch": "quick"}]
+
+
+@pytest.mark.parametrize("bad_launch", [[], "", ["quick", ""], 42])
+def test_invalid_native_launch_declaration_is_rejected(agents, monkeypatch, bad_launch):
+    import oc_backend
+
+    entry = {"backend": "antigravity", "model": "gemini-4-bad", "effort": "high", "family": "neon", "launch": bad_launch}
+    monkeypatch.setattr(oc_backend, "native_quick_worker", lambda name: dict(entry) if name == "quick-bad" else None)
+    catalog = compile.SeatCatalog(agents)
+    with pytest.raises(ValueError, match="native launch"):
+        catalog.route("quick-bad")
+    assert catalog.resolve("quick-bad") == []
 
 
 @pytest.mark.parametrize(("word", "number", "count"), [("careful", 8, 1), ("flexible", 5, 2), ("open", 2, 3)])

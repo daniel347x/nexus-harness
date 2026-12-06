@@ -2301,7 +2301,7 @@ set once: its posture lines name a closed family and where it was read, and neve
 program closes moves by room as above, but only to another open DeepSeek pool (none open: nothing starts). Any other
 worker choice starts as asked.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
-Compiled routes carry `launch: quick`; dispatch, manifest bases, native forks and Conductor launches cannot use it.
+`config/native-quick-workers.json` declares each native entry's eligible `launch` modes (`["quick", "conductor"]` for `quick-neon-xhigh`); `SeatCatalog` compiles Conductor selections to `launch: conductor` and non-Conductor quick selections to `launch: quick`, while dispatch and manifest bases remain unsupported.
 Posture reads its `neon` family from a labelled local estimate of completed native planner calls, with provisional
 Ultra $200 allowances and assumed first-use resets, never a measured Google quota. Unknown or failed reads give
 no room or band. `oc.sh usage_neon [--json]` reads the same meter; `docs/usage-db.md` explains its coverage and
