@@ -21,11 +21,27 @@ seconds; health deltas include every other live client, not just this probe.
 Native stdout and transcript files are read only. Their compact observations carry
 byte offsets and SHA-256 witnesses, not copies of prompts or tool-result bodies.
 The census subcommand is read only, including for sessions this probe did not start.
+
+Prepared measurements for [ap:E7O4O0] rev 1, section 8.2 (run only after the hold):
+    python3 scripts/lifecycle_probes/claude_probe.py run --assert L1 \
+        --output /absolute/scratch/L1 --program '[ap:PROGRAM]' \
+        --socket '[ap:FIRST]' --resume-socket '[ap:SECOND]'
+    python3 scripts/lifecycle_probes/claude_probe.py run --assert L5 \
+        --output /absolute/scratch/L5 --program '[ap:PROGRAM]' \
+        --socket '[ap:FIRST]' --resume-socket '[ap:SECOND]' --neon-socket '[ap:NEON]'
+
+L1 adds a post-close native resume and final close, and writes verdict.json.
+L5 alone starts and warm-replaces a throwaway host, with a unique state directory
+and OC_CLAUDE_HOST_SOCKET used by every child command. It never invokes a service
+restart command. Its only signals are SIGTERM to the host subprocess it owns;
+native sessions are closed through their runtime's ordinary close. Both modes
+record owned IDs before follow-up work and attempt cleanup on a discarded run.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -208,6 +224,7 @@ class Sampler:
                       "metrics_since": (health.get("verbs") or {}).get("since"),
                       "source_commit": (health.get("source") or {}).get("commit")}
         self.tracked: dict[int, str] = {}
+        self.extra_roots: dict[int, str] = {}
         self.socket_inodes: set[str] = set()
         self.tape = NativeTape(output / "native_events.jsonl")
         self.lock = threading.RLock()
@@ -241,6 +258,8 @@ class Sampler:
             uuid = self.sid.removeprefix("cc-") if self.sid else None
             roots = {pid for pid, row in table.items()
                      if uuid and is_claude_print(row) and native_id(row) == uuid}
+            roots |= {pid for pid, start in self.extra_roots.items()
+                      if pid in table and table[pid]["start_ticks"] == start}
             selected = roots | {pid for pid, start in self.tracked.items()
                                 if pid in table and table[pid]["start_ticks"] == start}
             while True:
@@ -332,6 +351,9 @@ class Sampler:
                       "host_target_fds": host_target_fds, "files": files, "stores": stores,
                       "native_counts": dict(self.tape.counts), "sockets": sockets, "owner_lock": owner_lock,
                       "epoch": dict(self.epoch),
+                      "host_defunct_children": [row for row in table.values()
+                                               if row["ppid"] == self.health["host_pid"]
+                                               and row["state"] == "Z"],
                       "host_observation": "The last explicit phase health witness, not an inferred replacement"}
             if self.transcript:
                 try:
@@ -363,6 +385,11 @@ class Probe:
         self.phase_epochs = []
         self.last_command = 0.0
         self.sampler = None
+        self.env = dict(os.environ)
+        self.owned = []
+        self.launch_candidates = []
+        self.isolated_host = None
+        self.assertion_checks = []
         source = Path(__file__).resolve()
         identity = {"path": str(source), "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                     "recorded_at": utc()}
@@ -383,7 +410,7 @@ class Probe:
             row["epoch"] = dict(self.sampler.epoch)
         self.commands.append(row)
         with stdout.open("w") as out, stderr.open("w") as err:
-            child = subprocess.Popen(words, cwd=self.args.companion, stdin=subprocess.PIPE,
+            child = subprocess.Popen(words, cwd=self.args.companion, env=self.env, stdin=subprocess.PIPE,
                                      stdout=out, stderr=err, text=True)
             row["caller_pid"] = child.pid
             if launch and self.sampler:
@@ -414,7 +441,9 @@ class Probe:
                             launch=launch)
 
     def host(self, label: str, method: str, **params) -> dict:
-        return self.command(label, ["bash", str(self.args.companion / "scripts/claude_host.sh"),
+        socket_args = (["--socket-path", self.env["OC_CLAUDE_HOST_SOCKET"]]
+                       if self.env.get("OC_CLAUDE_HOST_SOCKET") else [])
+        return self.command(label, ["bash", str(self.args.companion / "scripts/claude_host.sh"), *socket_args,
                                    "call", method], params)
 
     def begin_phase(self, label: str) -> None:
@@ -524,14 +553,409 @@ class Probe:
         write_json(self.output / "session_row_counts.json", result)
         return result
 
+    def check(self, name: str, passed: bool, **evidence) -> None:
+        self.assertion_checks.append({"name": name, "passed": bool(passed), "evidence": evidence})
+
+    def owned_record(self, session: str) -> dict:
+        if session.startswith("cc-"):
+            return self.host("Owned Claude record", "state", execution_id=session)["value"] or {}
+        # L5 needs stored ownership, not Neon's observing state read.
+        with sqlite3.connect((self.sampler.root / "host.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+            row = db.execute("SELECT body FROM agy_records WHERE kind='execution' "
+                             "AND host_uuid=? AND record_key=''", (session[4:],)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def remember_owned(self, session: str, backend: str) -> None:
+        if not any(row["session"] == session for row in self.owned):
+            self.owned.append({"session": session, "backend": backend, "started_at": utc()})
+            write_json(self.output / "owned_sessions.json", self.owned)
+
+    def executions_on_socket(self, backend: str, socket: str) -> list[dict]:
+        """Exact launch attribution also finds a discarded native preload attempt."""
+        with sqlite3.connect((self.sampler.root / "host.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+            if backend == "claude":
+                rows = db.execute("SELECT record FROM sessions WHERE json_extract(record,'$.socket')=?",
+                                  (socket,))
+            else:
+                rows = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND record_key='' "
+                                  "AND json_extract(body,'$.socket')=?", (socket,))
+            return [json.loads(row[0]) for row in rows]
+
+    def discover_owned_launches(self) -> None:
+        for launch in self.launch_candidates:
+            for record in self.executions_on_socket(launch["backend"], launch["socket"]):
+                session = record["execution_id"]
+                if session not in launch["before"]:
+                    self.remember_owned(session, launch["backend"])
+                    witness = record.get("process_witness") or {}
+                    if record.get("pid") is not None and witness.get("start_ticks") is not None:
+                        with self.sampler.lock:
+                            self.sampler.extra_roots[int(record["pid"])] = str(witness["start_ticks"])
+
+    def launch_owned(self, backend: str, socket: str) -> str:
+        agent = "quick-haiku55-low" if backend == "claude" else "quick-neon-xhigh"
+        self.launch_candidates.append({"backend": backend, "socket": socket,
+                                       "before": [row["execution_id"] for row in
+                                                  self.executions_on_socket(backend, socket)]})
+        try:
+            reply = self.oc("Owned " + backend + " launch", "seat", "quick", "--agent", agent,
+                            "--socket", socket, "--program", self.args.program, "--no-map", "--no-wait",
+                            launch=backend == "claude")
+        finally:
+            self.discover_owned_launches()
+        found = re.search(rf"\b({'cc' if backend == 'claude' else 'agy'}-{UUID})\b", reply["text"])
+        if found:
+            session = found.group(1)
+            self.remember_owned(session, backend)
+            if backend == "claude":
+                self.sampler.sid = session
+            else:
+                record = self.owned_record(session)
+                witness = record.get("process_witness") or {}
+                with self.sampler.lock:
+                    self.sampler.extra_roots[int(record["pid"])] = str(witness["start_ticks"])
+            self.sampler.sample()
+        if not found or reply["command"]["returncode"] != 0:
+            raise RuntimeError("The owned launch did not return a successful exact session receipt")
+        return session
+
+    def wait_owned_turn(self, session: str) -> dict:
+        deadline = time.monotonic() + self.args.turn_budget
+        while time.monotonic() < deadline:
+            reply = self.oc("Owned turn observation", "seat", "state", session, "--json")
+            state = reply["value"] or {}
+            if state.get("phase") == "done":
+                return self.owned_record(session)
+            if state.get("phase") in ("attention", "gone"):
+                raise RuntimeError(f"The owned turn did not end cleanly: {state}")
+        raise TimeoutError("The owned turn observation budget expired")
+
+    def semantic_inputs(self, record: dict) -> dict:
+        """Hash native semantic writes, excluding initialize/readback traffic on warm adoption."""
+        path = Path(record["run_dir"]) / "stdin.bin"
+        frames = []
+        offset = 0
+        for line in path.read_bytes().splitlines(keepends=True):
+            value = json.loads(line)
+            if value.get("type") == "user" or value.get("method") == "session/prompt":
+                frames.append({"offset": offset, "sha256": hashlib.sha256(line).hexdigest()})
+            offset += len(line)
+        return {"path": str(path), "frames": frames}
+
+    def close_owned(self, session: str) -> dict:
+        """Normal runtime close, then exact incarnation/tree absence; never a close acknowledgement alone."""
+        before = self.owned_record(session)
+        self.sampler.sample()  # remember descendants before either runtime closes
+        if before.get("owner") != "gone":
+            if session.startswith("cc-"):
+                note = self.output / "assert_close_note.txt"
+                note.write_text("Close the session started by this lifecycle measurement.\n")
+                reply = self.oc("Owned Claude close", "seat", "cancel", session, "--note-file", str(note))
+            else:
+                reply = self.host("Owned Neon close", "antigravity", operation="close",
+                                  execution_id=session, generation=before["generation"], only_if_idle=True)
+            if reply["command"]["returncode"] != 0:
+                raise RuntimeError("The runtime refused the owned normal close; inspect its saved receipt")
+        deadline = time.monotonic() + self.args.command_budget
+        while time.monotonic() < deadline:
+            sample = self.sampler.sample()
+            record = self.owned_record(session)
+            # During L5 the other owned tree can still be alive; test this
+            # generation's root here, and every tracked descendant at final cleanup.
+            pid, witness = before.get("pid"), before.get("process_witness") or {}
+            table = proc_table()
+            gone = (witness.get("boot_id") == BOOT_ID and pid is not None
+                    and (pid not in table or table[pid]["start_ticks"] != str(witness.get("start_ticks"))))
+            if gone and record.get("owner") == "gone":
+                return {"session": session, "generation": before.get("generation"), "gone": True,
+                        "process_witness": witness, "sample_at": sample["at"]}
+            time.sleep(self.args.poll)
+        raise TimeoutError("The owned process exit was not proved within the observation budget")
+
+    def replay_owned(self, session: str) -> list[dict]:
+        events, cursor = [], None
+        while True:
+            page = self.host("Owned Claude event evidence", "replay", execution_id=session,
+                             cursor=cursor, limit=500)["value"]
+            if not isinstance(page, dict):
+                raise RuntimeError("The owned event page was unavailable")
+            events.extend(page.get("events", []))
+            if not page.get("has_more"):
+                return events
+            cursor = page["cursor"]
+
+    @staticmethod
+    def lock_is_free(path: Path) -> bool:
+        with path.open("rb") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            return True
+
+    # @beacon[
+    #   id=claude-probe@Probe.assert_close,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Prepare L1 with two native Claude turns normal close and exact tree drain descriptor lock and retained-row proofs; assert the installed launch is collectable and resume the same conversation as a new generation before final cleanup closes it again.,
+    # ]
+    def assert_close(self) -> None:
+        """L1: two turns, close, tree/drain/row proof, resume the retained conversation, close again."""
+        baseline = self.sampler.sample()
+        session = self.launch_owned("claude", self.args.socket)
+        first = self.wait_owned_turn(session)
+        self.oc("Owned second turn", "seat", "resume", session,
+                "--socket", self.args.resume_socket, "--no-wait")
+        second = self.wait_owned_turn(session)
+        self.check("Two distinct inputs ended in the same native generation",
+                   bool(first.get("last_input_uuid"))
+                   and first.get("last_input_uuid") != second.get("last_input_uuid")
+                   and first.get("generation") == second.get("generation"), first=first.get("last_input_uuid"),
+                   second=second.get("last_input_uuid"), generation=second.get("generation"))
+        self.check("A fresh installed Claude seat is collectable",
+                   second.get("collection_eligible") is True and second.get("collection_refusal") is None,
+                   refusal=second.get("collection_refusal"),
+                   envelope=(second.get("launch") or {}).get("collector_envelope"))
+        transcript = Path(second["native_transcript_path_expected"])
+        prefix = transcript.read_bytes()
+        counts_before = self.row_counts()
+        self.close_owned(session)
+        self.assert_closed_tree("First close", baseline)
+        events = self.replay_owned(session)
+        write_json(self.output / "assert_host_events.json", events)
+        kinds = {event.get("kind") for event in events}
+        self.check("Exit and drain witnesses are retained",
+                   {"process_exit", "process_drains_settled"} <= kinds, kinds=sorted(kinds))
+        rows = self.host("Rows retained after close", "rows", execution_id=session, limit=1)["value"] or {}
+        drains_through = max((int(event["cursor"].rsplit(":", 1)[1]) for event in events
+                              if event.get("kind") == "process_drains_settled"), default=0)
+        self.check("The retained row set is complete after close",
+                   rows.get("status") == "complete" and rows.get("source_complete") is True
+                   and drains_through > 0 and rows.get("built_through", 0) >= drains_through,
+                   status=rows.get("status"), source_complete=rows.get("source_complete"),
+                   built_through=rows.get("built_through"), drains_through=drains_through)
+        counts_after = self.row_counts()
+        self.check("Close preserves receipts results and conversation rows",
+                   all(isinstance(counts_before.get(db, {}).get(table), int)
+                       and counts_before[db][table] > 0
+                       and isinstance(counts_after.get(db, {}).get(table), int)
+                       and counts_after[db][table] >= counts_before[db][table]
+                       for db, table in (("host.sqlite3", "receipts"), ("host.sqlite3", "results")))
+                   and any(isinstance(counts_before.get(db, {}).get("rows"), int)
+                           and counts_before[db]["rows"] > 0 for db in counts_before)
+                   and all(isinstance(counts_after.get(db, {}).get("rows"), int)
+                           and counts_after[db]["rows"] >= value["rows"]
+                           for db, value in counts_before.items()
+                           if isinstance(value.get("rows"), int) and value["rows"] > 0),
+                   before=counts_before, after=counts_after)
+        self.check("The closed generation owner lock is free",
+                   self.lock_is_free(self.sampler.root / session[3:] / "owner.lock"))
+        resumed = self.oc("Owned post-close resume", "seat", "resume", session,
+                          "--socket", self.args.resume_socket, "--no-wait")
+        third = self.wait_owned_turn(session)
+        self.check("The retained conversation resumes as a new generation",
+                   resumed["command"]["returncode"] == 0
+                   and third.get("native_uuid") == second.get("native_uuid")
+                   and third.get("generation", 0) > second.get("generation", 0)
+                   and transcript.read_bytes().startswith(prefix),
+                   before_generation=second.get("generation"), after_generation=third.get("generation"),
+                   transcript_prefix_sha256=hashlib.sha256(prefix).hexdigest())
+
+    def assert_closed_tree(self, label: str, baseline: dict | None) -> None:
+        sample = self.sampler.sample()
+        self.check(label + ": every recorded descendant is absent", not sample["processes"],
+                   remaining=sample["processes"], missing=sample["missing"], boot_id=BOOT_ID)
+        self.check(label + ": no defunct child belongs to the host", not sample["host_defunct_children"],
+                   defunct=sample["host_defunct_children"])
+        if baseline is None:  # L5 specifies native continuity, not a shared-host FD comparison.
+            return
+        same_host = (sample.get("host") or {}).get("pid") == (baseline.get("host") or {}).get("pid") \
+            and (sample.get("host") or {}).get("start_ticks") == (baseline.get("host") or {}).get("start_ticks")
+        before_fds = (baseline.get("host") or {}).get("fd_count")
+        after_fds = (sample.get("host") or {}).get("fd_count")
+        self.check(label + ": host descriptors return to baseline",
+                   same_host and type(before_fds) is int and type(after_fds) is int
+                   and after_fds <= before_fds and not sample["host_target_fds"],
+                   before=before_fds, after=after_fds, target_fds=sample["host_target_fds"],
+                   qualification="The shared host's unrelated descriptor changes are recorded, not excused")
+
+    def start_isolated_host(self) -> dict:
+        """Start only the throwaway host constructed by L5, never an installed service."""
+        log = (self.output / "isolated_host.log").open("ab")
+        try:
+            self.isolated_host = subprocess.Popen(
+                ["bash", str(self.args.companion / "scripts/claude_host.sh"),
+                 "--socket-path", self.env["OC_CLAUDE_HOST_SOCKET"],
+                 "--state-root", str(self.isolated_root), "serve"],
+                cwd=self.args.companion, env=self.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        finally:
+            log.close()
+        append_json(self.output / "isolated_hosts.jsonl", {
+            "at": utc(), "action": "Started the owned throwaway host", "pid": self.isolated_host.pid,
+            "state_root": str(self.isolated_root), "socket": self.env["OC_CLAUDE_HOST_SOCKET"]})
+        deadline = time.monotonic() + self.args.command_budget
+        while time.monotonic() < deadline:
+            reply = self.host("Isolated host readiness", "health")
+            health = reply["value"]
+            if isinstance(health, dict) and health.get("host_pid") == self.isolated_host.pid:
+                return health
+        raise TimeoutError("The throwaway host did not publish its own health witness")
+
+    def stop_isolated_host(self) -> None:
+        # Popen owns this child until wait reaps it; no PID search or service stop.
+        self.isolated_host.terminate()
+        self.isolated_host.wait(timeout=self.args.command_budget)
+        append_json(self.output / "isolated_hosts.jsonl", {
+            "at": utc(), "action": "Graceful departure of the owned throwaway host",
+            "pid": self.isolated_host.pid, "exit_code": self.isolated_host.returncode})
+
+    # @beacon[
+    #   id=claude-probe@Probe.assert_restart,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Prepare L5 on a uniquely isolated host socket and state directory: retain one owned Claude and Neon generation across graceful host departure and attachment, compare process witnesses settlement and semantic input hashes, then close only the owned sessions.,
+    # ]
+    def assert_restart(self) -> None:
+        """L5: the same two native processes survive an owned warm host replacement without input replay."""
+        claude = self.launch_owned("claude", self.args.socket)
+        neon = self.launch_owned("antigravity", self.args.neon_socket)
+        self.wait_owned_turn(claude)
+        self.wait_owned_turn(neon)
+        # Capture settlement after both turns, immediately before host departure.
+        before = {session: self.owned_record(session) for session in (claude, neon)}
+        inputs = {session: self.semantic_inputs(record) for session, record in before.items()}
+        old_host = self.sampler.health
+        self.sampler.sample()
+        self.stop_isolated_host()
+        between = proc_table()
+        health = self.start_isolated_host()
+        with self.sampler.lock:
+            self.sampler.health = health
+            self.sampler.epoch = {"host_pid": health["host_pid"], "process_witness": health["process_witness"],
+                                  "metrics_since": (health.get("verbs") or {}).get("since"),
+                                  "source_commit": (health.get("source") or {}).get("commit")}
+        # Claude catch-up can issue readbacks; it must not issue semantic inputs.
+        self.wait_owned_turn(claude)
+        after = {session: self.owned_record(session) for session in (claude, neon)}
+        self.check("Only the throwaway host was replaced",
+                   old_host["host_pid"] != health["host_pid"]
+                   and Path(health["state_root"]) == self.isolated_root,
+                   before=old_host["process_witness"], after=health["process_witness"],
+                   socket=self.env["OC_CLAUDE_HOST_SOCKET"], state_root=str(self.isolated_root))
+        self.check("Both isolated host incarnations ran the same published source",
+                   bool((old_host.get("source") or {}).get("commit"))
+                   and (old_host.get("source") or {}).get("commit")
+                   == (health.get("source") or {}).get("commit"),
+                   before=old_host.get("source"), after=health.get("source"))
+        for session in (claude, neon):
+            prior, current = before[session], after[session]
+            pid, witness = prior["pid"], prior["process_witness"]
+            observed = between.get(pid) or {}
+            self.check("The native generation survived host departure: " + session,
+                       witness.get("boot_id") == BOOT_ID and observed.get("state") not in (None, "Z")
+                       and observed.get("start_ticks") == str(witness.get("start_ticks"))
+                       and current.get("process_witness") == witness
+                       and current.get("pid") == pid and current.get("generation") == prior.get("generation"),
+                       before=witness, between=observed, after=current.get("process_witness"))
+            after_inputs = self.semantic_inputs(current)
+            self.check("Warm attachment did not replay semantic input: " + session,
+                       bool(inputs[session]["frames"]) and inputs[session] == after_inputs
+                       and prior.get("last_input_uuid") == current.get("last_input_uuid"),
+                       before=inputs[session], after=after_inputs)
+            self.check("The same generation is attached to the replacement host: " + session,
+                       current.get("owner") == ("host" if session.startswith("cc-") else "owned"),
+                       owner=current.get("owner"), warm=health.get("warm"),
+                       antigravity_warm=health.get("antigravity_warm"))
+        self.check("Claude's monotonic settled span survives",
+                   before[claude].get("settled_since") is not None
+                   and before[claude].get("settled_since") == after[claude].get("settled_since"),
+                   before=before[claude].get("settled_since"), after=after[claude].get("settled_since"))
+        write_json(self.output / "restart_evidence.json", {
+            "before": before, "after": after, "semantic_inputs_before": inputs,
+            "host_before": old_host, "host_after": health})
+
+    # @beacon[
+    #   id=claude-probe@Probe.run_assertions,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Run the requested L1 or isolated L5 measurement on demand and write one JSON verdict with individual evidence checks owned session IDs exact cleanup results and source identity; failed and discarded runs still attempt each owned runtime close without signalling native sessions or forgetting data.,
+    # ]
+    def run_assertions(self) -> dict:
+        """One JSON verdict, including cleanup failures; never used by the unit test runner."""
+        started, errors, cleanup = utc(), [], []
+        baseline = None
+        if self.args.assertion == "L5":
+            self.isolated_root = self.output / f"isolated-state-{os.getpid()}"
+            self.env["OC_CLAUDE_HOST_SOCKET"] = f"/tmp/opencode/re7euz-l5-{os.getpid()}.sock"
+        try:
+            health = (self.start_isolated_host() if self.args.assertion == "L5"
+                      else self.host("Initial assertion health", "health")["value"])
+            self.sampler = Sampler(self.output, health, self.args.poll)
+            baseline = self.sampler.sample()
+            self.sampler.thread.start()
+            if self.args.assertion == "L1":
+                self.assert_close()
+            else:
+                self.assert_restart()
+        except Exception as error:
+            errors.append({"at": utc(), "error": repr(error)})
+        finally:
+            if self.sampler:
+                self.sampler.discover()
+                if self.sampler.sid:
+                    self.remember_owned(self.sampler.sid, "claude")
+                try:
+                    self.discover_owned_launches()
+                    # A discarded L5 may have stopped between hosts. Reattach
+                    # its own state so ordinary native closes still have an owner.
+                    if self.owned and self.isolated_host and self.isolated_host.poll() is not None:
+                        self.sampler.health = self.start_isolated_host()
+                except Exception as error:
+                    errors.append({"at": utc(), "error": repr(error)})
+                for owned in self.owned:
+                    try:
+                        cleanup.append(self.close_owned(owned["session"]))
+                    except Exception as error:
+                        cleanup.append({"session": owned["session"], "gone": False, "error": repr(error)})
+                try:
+                    self.assert_closed_tree("Final cleanup", baseline if self.args.assertion == "L1" else None)
+                except Exception as error:
+                    errors.append({"at": utc(), "error": repr(error)})
+                self.sampler.stop_event.set()
+                self.sampler.thread.join(timeout=self.args.poll + 5)
+            if self.isolated_host and self.isolated_host.poll() is None and all(
+                    item["gone"] for item in cleanup):
+                try:
+                    self.stop_isolated_host()
+                    Path(self.env["OC_CLAUDE_HOST_SOCKET"]).unlink(missing_ok=True)
+                except Exception as error:
+                    errors.append({"at": utc(), "error": repr(error)})
+        passed = (not errors and bool(self.assertion_checks)
+                  and all(check["passed"] for check in self.assertion_checks)
+                  and bool(cleanup) and all(item["gone"] for item in cleanup))
+        verdict = {"schema": "session-lifecycle-verdict/1", "measurement": self.args.assertion,
+                   "contract": "[ap:E7O4O0] rev 1, section 8.2",
+                   "started_at": started, "finished_at": utc(), "status": "pass" if passed else "fail",
+                   "checks": self.assertion_checks, "sessions": self.owned, "cleanup": cleanup, "errors": errors,
+                   "isolation": {"socket": self.env.get("OC_CLAUDE_HOST_SOCKET"),
+                                 "state_root": str(self.isolated_root) if self.args.assertion == "L5" else None,
+                                 "host_pid": self.isolated_host.pid if self.isolated_host else None,
+                                 "host_running": self.isolated_host.poll() is None if self.isolated_host else None},
+                   "source": json.loads((self.output / "probe_source.json").read_text())}
+        write_json(self.output / "verdict.json", verdict)
+        return verdict
+
     # @beacon[
     #   id=claude-probe@Probe.run,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Measure quick launch or native reattachment of one owned Haiku seat through idle follow-up and normal close; reread and tag host epochs before each phase and preserve native process memory descriptor transcript and store evidence without signalling or forgetting.,
+    #   comment=Own the Claude lifecycle measurement entry: dispatch explicit L1 or isolated L5 assertions when requested, otherwise measure quick launch or native reattachment through idle follow-up and normal close with phase epochs process memory descriptors transcript and store evidence; never forget data or signal a native session.,
     # ]
     def run(self) -> dict:
-        """Run an owned lifecycle or reattachment with explicit phase epochs and exact input receipts."""
+        """Run the requested assertion scenario or the original epoch-tagged owned lifecycle measurement."""
+        if getattr(self.args, "assertion", None):
+            return self.run_assertions()
         health = self.host("Initial host health", "health")["value"]
         if not isinstance(health, dict):
             raise RuntimeError("Initial host health was unavailable")
@@ -631,17 +1055,20 @@ class Probe:
 #   id=claude-probe@main,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Entry point for an owned Claude lifecycle measurement or a read-only process and host census; writes only explicit evidence files outside runtime stores and uses published launchers for host operations.,
+#   comment=Entry point for an owned Claude lifecycle measurement a read-only census or prepared L1 and isolated L5 assertions; writes a JSON verdict for assertion runs and uses published launchers with an explicit isolated socket for every L5 child operation.,
 # ]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("operation", choices=("run", "resume", "census"))
+    parser.add_argument("--assert", dest="assertion", choices=("L1", "L5"),
+                        help="run the requested section 8.2 measurement and write verdict.json")
     parser.add_argument("--companion", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--program")
     parser.add_argument("--socket")
     parser.add_argument("--resume-socket")
     parser.add_argument("--session", help="exact owned seat ID for native reattachment")
+    parser.add_argument("--neon-socket", help="the trivial Neon assignment used only by isolated L5")
     parser.add_argument("--not-before", help="ISO timestamp of the measurement validity boundary")
     parser.add_argument("--poll", type=float, default=5)
     parser.add_argument("--idle-seconds", type=float, default=30)
@@ -653,11 +1080,19 @@ def main() -> int:
         parser.error("run and resume need --program, --socket, and --resume-socket")
     if args.operation == "resume" and not args.session:
         parser.error("resume needs --session")
+    if args.assertion and args.operation != "run":
+        parser.error("--assert is a fresh run, not a census or a pre-existing session resume")
+    if args.assertion == "L5" and not args.neon_socket:
+        parser.error("L5 needs --neon-socket")
     if args.not_before:
         boundary = datetime.fromisoformat(args.not_before.replace("Z", "+00:00")).timestamp()
         time.sleep(max(0, boundary - time.time()))
     probe = Probe(args)
     try:
+        if args.assertion:
+            verdict = probe.run()
+            print(json.dumps({"status": verdict["status"], "verdict": str(args.output / "verdict.json")}))
+            return 0 if verdict["status"] == "pass" else 1
         if args.operation == "census":
             result = probe.census("Read only census")
             print(json.dumps({"processes": len(result["processes"]), "output": str(args.output)}))
