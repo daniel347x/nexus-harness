@@ -68,12 +68,15 @@ def scopes(*rows):
 
 class Host:
     socket_path = "/not-a-host/socket"
-    health = {"seat_interface": 1}
+    health = {"seat_interface": 1, "antigravity_interface": 1}
 
     def __init__(self, rows=(), snapshot=None):
         self.rows, self.snapshot, self.calls = list(rows), snapshot, []
 
     def call(self, method, *, wait=None, **params):
+        if method == "antigravity":
+            assert params == {"operation": "select", "by": "role", "value": "Manager"}
+            return {"store": "fixture store", "rows": []}
         # Any accidental launch, observer_inventory (which writes), register, send, or control fails. The question
         # verbs are answered as an older host does (items 55-56), so the client helpers take their old way.
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):

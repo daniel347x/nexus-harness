@@ -3317,8 +3317,28 @@ PLAN_THEN_READ = (
 
 
 def _native(text: str, runtime: str, *, tools: bool = True) -> str:
-    """A fork text in its runtime's tool spelling: Claude's as written; OpenCode's names its own tools. `tools` adds
-    the closing sentence on the tools an OpenCode fork actually has (its first message only)."""
+    """The shared fork text in native tool spelling; one runtime overlay, never another fork prompt owner."""
+    if runtime == "antigravity":
+        text = (text.replace("the Claude Manager conversation", "the Antigravity Manager conversation")
+                .replace("role worker, Claude Code", "role worker, Antigravity")
+                .replace("Leave the Agent and SendMessage tools unused",
+                         "Leave native subagent and swarm tools unused")
+                .replace("Bash `timeout` 300000", "`run_command` with a foreground wait for this bounded launch")
+                .replace("in one Bash call", "in one `run_command` call")
+                .replace("In one Bash call", "In one `run_command` call")
+                .replace("(Read with `allow_large: true`)", "(`view_file`, using line windows for long files)")
+                .replace("one `node.edit` search/replace", "one `mcp_workflowy_node` (`verb: edit`) search/replace")
+                .replace("`node.append_note`", "`mcp_workflowy_node` (`verb: append_note`)")
+                .replace("`context_status`", "`mcp_context_context_status`")
+                .replace("only when you are approaching 70%", "when your native advisory landing guidance calls for it"))
+        if tools:
+            text += (
+                " Use the native tools actually exposed: `mcp_workflowy_node`, `mcp_workflowy_anchor`, "
+                "`run_command`, `manage_task` and `mcp_context_context_status` (no arguments). "
+                "A long wait runs as a tracked background `run_command`, not a daemon or a detached shell; "
+                "keep its task for the completion wake. Your private workspace is not a project: use absolute "
+                "repository paths. The parent's running tasks and pending input are not new work in this child.")
+        return text
     if runtime != "opencode":
         return text
     text = (text.replace("the Claude Manager conversation", "the OpenCode Manager conversation")
@@ -3342,12 +3362,11 @@ def _native(text: str, runtime: str, *, tools: bool = True) -> str:
 #   id=oc-seat@launch_doctrine,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork launches each program by oc.sh quick (a full program job-seeded, --full, with Dan's shape words in a shape Brief file), writes only the job and Brief files with a Readings block, the seed step and queue words into the job, and stays available to a full program's Conductor; under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
+#   comment=The shared launch-read doctrine for Claude OpenCode and native Manager forks: keep the existing job and shape Brief launch obligations and auto RING rule, adapting tool spelling in place; held-back reads remain separate from the first message.,
 # ]
 def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell: str,
                     runtime: str = "claude") -> str:
-    """The launch group's doctrine for each program: the fork writes a job and optional shape Brief, never a seed,
-    launches through oc.sh quick, and stays available to a full Conductor. The existing auto RING rule is unchanged."""
+    """The one launch doctrine with runtime wording adapted by _native; launch scope and auto RING remain unchanged."""
     ring = (
         "\n\n**Your RING line, when you launched exactly one quick program: does your report wake the Manager now?** "
         "A ring wakes the Manager, which then reads its whole conversation again, so ring at your own end only when "
@@ -3379,12 +3398,12 @@ In your report, each program you launched has its `- created` line and, below th
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every fork's one first-message text: the reader-keyed FORK head and call line, its low-context choice, the job, quick-worker rules, routing and launch reads, overlap routing, and helper pools chosen by room left at start with later outage fallbacks. Preserve ROUTE, the Worker line, a Purpose per launch, the Programs block and seat report's human child; --forklift only asks for both read groups in the first batch.,
+#   comment=Every Manager fork's one first message and inherited-read menu across runtimes: preserve the FORK identity call and Result contract, routing and launch authority, and native advisory context or tool spelling through _native rather than a separate prompt engine.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
                         receipt: str | None = None) -> str:
-    """One text for every Manager fork, in the runtime's tool spelling. No socket or job is passed: the fork's
+    """One text for every Manager fork, including native tool and advisory wording. No socket or job is passed: the fork's
     assignment is the conversation up to its creating call, named by title and tool_use id. Its result lives in one
     local AP; `receipt` is that AP when the call pre-created it (fork_receipt): seat report appends below its stub
     rather than replacing it; None keeps create-your-own. The fork decides as it goes: do the job, run a boom, steer,

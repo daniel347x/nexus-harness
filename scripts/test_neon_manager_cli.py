@@ -20,8 +20,9 @@ from test_oc_steer_ask_agy import EID, EID2, FakeAgyHost, make_record, make_seat
 
 
 def manager_record(**extra):
-    return make_record(role="Manager", program=None, labels={"manager_session": "260", "result_required": "false"},
-                       **extra)
+    return make_record(**{"role": "Manager", "program": None, "id": EID, "created": 100.0,
+                          "recency": 200.0, "first_launched_at": 100.0, "busy": False, "occupied": False,
+                          "labels": {"manager_session": "260", "result_required": "false"}, **extra})
 
 
 class ManagerHost(FakeAgyHost):
@@ -35,9 +36,9 @@ class ManagerHost(FakeAgyHost):
         op = params.get("operation")
         if op == "select":
             self.calls.append((op, copy.deepcopy(params)))
-            assert params["by"] == "role" and params["value"] == "Manager"
+            assert params["by"] in ("role", "parent")
             return {"store": "fixture store", "rows": [
-                r for r in self.records.values() if r.get("role") == "Manager"]}
+                r for r in self.records.values() if r.get(params["by"]) == params["value"]]}
         if op == "resume":
             self.calls.append((op, copy.deepcopy(params)))
             rec = self.records[params["execution_id"]]
@@ -149,7 +150,8 @@ def test_native_manager_queue_retries_typed_busy_with_same_composed_message(monk
     context = {"message": "A retained Manager notice", "header": [], "kind": "notice"}
     result = asyncio.run(oc_steer.run_agy(
         args(queue=True), {"host": host, "id": EID, "title": "Native Manager", "record": rec},
-        "Manager-Session-260", None, "body", None, manager=context, who={"kind": "session"}))
+        "Manager-Session-260", None, "body", None, manager=context,
+        who={"kind": "session", "label": "session ses_fixture"}))
     assert result == 0 and len(host.sent) == 1
     assert waits[0]["manager"] is True
     assert host.sent[0]["submitted"] == context["message"] and host.sent[0]["only_if_idle"]
@@ -184,3 +186,25 @@ def test_native_manager_doorbell_identity_and_selection_do_not_promote_its_worke
     selection.manager = None
     assert oc_doorbells.select_managers(selection, None, [], scopes, env, runtime="antigravity") == ([EID], {"260"})
     assert oc_doorbells.command_calls(f"bash oc.sh seat wait --fork {EID2} --max 3000")[0]["target"] == EID2
+
+
+def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_targets(monkeypatch, capsys):
+    from test_oc_doorbells import Host
+    import oc_backend
+    import sys
+    sys.path.append(str(oc_doorbells.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+    host = ManagerHost()
+    host.records[EID]["tasks"] = {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: Host())
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(oc_doorbells, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(oc_doorbells, "oc_get", lambda *a, **k: {})
+    monkeypatch.setattr(SessionNames, "all", lambda _: {})
+    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {})
+    monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: {})
+    code = oc_doorbells.main(["--manager", EID[:12]], environ={"AGY_CONTEXT_EXECUTION_ID": EID})
+    output = capsys.readouterr().out
+    assert code == 0 and EID in output
+    assert "task-1" in output and "native task command is not exposed" in output
+    assert not host.sent
