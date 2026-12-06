@@ -867,7 +867,7 @@ class AccountUsage(ReadingCache):
 
 # @beacon[
 #   id=opc-pane@UsageReadings,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-neon-usage,
 #   kind=ast,
 #   comment=Share one cache per Claude label across named and selected views, rechecking the selector only for the unqualified response. An enrolled label can consume the CLI's exact annual fallback even when its monthly login is unavailable. GPT binding and explicit renewal remain independent.,
 # ]
@@ -1000,6 +1000,12 @@ class UsageReadings:
                 self.named[label] = cache
             return cache
 
+    # @beacon[
+    #   id=opc-pane@UsageReadings.snapshot,
+    #   slice_labels=opc-pane,opc-neon-usage,
+    #   kind=ast,
+    #   comment=Compose cached selected Claude and active GPT usage without changing accounts; named Claude reads remain isolated from the combined response.,
+    # ]
     def snapshot(self, force=False, account=None, renew=False):
         selected = self._selector()
         if account is not None:

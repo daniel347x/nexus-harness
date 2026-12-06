@@ -578,7 +578,7 @@ def _band(ratio, logins, aim, peak_now) -> str | None:
 
 # @beacon[
 #   id=oc-posture@neon_logins,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
 #   comment=Project the labelled local Neon estimate onto existing login_line and family band arithmetic with assumed resets and measured completed-call burn; an unknown read contributes no room line or burn.,
 # ]
@@ -860,7 +860,7 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 
 # @beacon[
 #   id=oc-posture@build_posture,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
 #   comment=Assemble measured burn and the explicitly estimated local Neon meter through existing window pacing; failed native reads are unknown and replay never imports live estimates. Govern programs with recent calls or live busy witnesses and preserve cards holds pauses drift and runaway contributors.,
 # ]

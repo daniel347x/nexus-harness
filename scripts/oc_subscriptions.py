@@ -825,7 +825,7 @@ def _wake_renew(provider: str) -> str:
 
 # @beacon[
 #   id=oc-subscriptions@conform,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Conform one provider reading to the normalized envelope, filling missing fields and dropping non-allowlisted provider data without inventing zero quota.,
 # ]
@@ -1209,7 +1209,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@ADAPTERS,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Built-in adapters in display order with saved credential references; OpenCode Go and Command Code read their actual account windows and Open Design uses the Vela control login. The final ledger adapter remains an explicitly estimated source for configured coverage only.,
 # ]
@@ -1333,7 +1333,7 @@ def read_usage(ref: str, *, force: bool = False, renew: str = "auto") -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@read_all,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Read every selected account with providers concurrent and each provider's accounts sequential, sharing one per-call Context and fixed output order.,
 # ]

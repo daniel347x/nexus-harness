@@ -126,7 +126,7 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
 
 # @beacon[
 #   id=oc-usage-neon@read_calls,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Read hook-recorded native token scalars with conversation and step deduplication; strict meter reads include DONE and ERROR planners on known Neon models and admit tokenless ERROR_MESSAGE/SYSTEM rows while ledger recovery also retains separately typed checkpoints with unknown model, launch metadata and explicit partial-source errors, never transcript content.,
 # ]
@@ -234,7 +234,7 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
 
 # @beacon[
 #   id=oc-usage-neon@read_history,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Share the scalar-only native file cache between the strict Neon estimate and token-ledger recovery; every read rechecks the host inventory and file identities, and incomplete recovery is returned with explicit errors rather than a fresh quota value.,
 # ]
@@ -313,7 +313,7 @@ def _calibration(directory):
 
 # @beacon[
 #   id=oc-usage-neon@import_manual_reading,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Import a hand-recorded Gemini Models fraction reset time and taker, fit n=1 allowances from known native calls in the exact reported windows, and save only the calibration; never run agy usage or schedule a quota read.,
 # ]
@@ -328,6 +328,12 @@ def import_manual_reading(payload, *, cache_dir=api._CACHE_DEFAULT, path=None):
     return result
 
 
+# @beacon[
+#   id=oc-usage-neon@parse_neon,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Price the host's pooled native calls into provisional or hand-calibrated five-hour and weekly estimates with explicit account uncertainty and reset provenance.,
+# ]
 def parse_neon(calls, now, calibration=None):
     """Price native counts at or before now; bounded post-now calls are pending, farther ones fail unknown."""
     if calibration and calibration["observed_at"] > now:
@@ -432,6 +438,12 @@ def parse_neon(calls, now, calibration=None):
             "notes": notes, "provider_data": data}
 
 
+# @beacon[
+#   id=oc-usage-neon@read_neon,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Read local token history and the saved hand calibration through the existing provider seam; failures yield unknown rather than fresh cached room.,
+# ]
 def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False, **_):
     spec = api.PROVIDERS["neon"]
     account = api._account(label="host", active=None, binding="Account identity unknown; this host's Neon calls")
@@ -452,6 +464,12 @@ def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False
         return reading
 
 
+# @beacon[
+#   id=oc-usage-neon@render_neon,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Render the pooled account-unknown estimate with its allowance and reset assumptions; no provider read or account action occurs.,
+# ]
 def render_neon(reading):
     lines = ["Neon · estimated · account identity unknown", *api.source_lines(reading)]
     if not reading.get("ok"):
@@ -468,7 +486,7 @@ def render_neon(reading):
 
 # @beacon[
 #   id=oc-usage-neon@neon_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
 #   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; count errored known-model planner debits, admit tokenless ERROR_MESSAGE/SYSTEM rows, exclude bounded post-clock calls as pending, preserve the manual reading's true age, fail unknown on bad or far-future sources, and never run a native quota command or alter a host.,
 # ]
