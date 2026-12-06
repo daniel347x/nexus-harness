@@ -193,7 +193,8 @@ def test_a_routed_conductor_steer_carries_the_close_line_once(env):
     assert oc_steer.close_relayed_ask("an ordinary correction") == "an ordinary correction"
 
 
-def test_a_conductor_is_still_steered_as_a_conductor(env):
+def test_a_conductor_is_still_steered_as_a_conductor(env, monkeypatch):
+    paused_program_meta(monkeypatch, paused=False)         # an unpaused program: its ruling stamps (A2 as amended)
     c = {"id": "ses_cond0000000000000001", "title": "Conductor -003", "metadata": {"kind": "conductor"},
          "time": {"created": 1, "updated": 1}}
     env.sessions = [c]
@@ -302,6 +303,7 @@ def test_explicit_legacy_registry_conductor_stamps_without_extra_root_read(env, 
             reads.append(root)
             return PROG, root_note()
     monkeypatch.setattr(oc_steer, 'Workflowy', WF)
+    paused_program_meta(monkeypatch, paused=False)         # an unpaused program: its ruling stamps (A2 as amended)
     env.sessions = [{'id': 'ses_old1', 'title': PROG + '-001 · old unlabelled Conductor'}]
     assert steer(env, sid='ses_old1')[0] == 0
     assert reads == [PROG] and env.resumed == [(PROG, {'halted_only': True})]
