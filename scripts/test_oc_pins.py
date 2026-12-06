@@ -59,7 +59,8 @@ def test_settings_path_and_set_unset(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('key', [SESSION, SESSION + '/agent-a9bc_123-xyz',
-                               'session:opencode:ses_12345678', 'program:5CKYAT'])
+                               'session:opencode:ses_12345678', 'program:5CKYAT',
+                               'session:antigravity:agy-01234567-89ab-cdef-0123-456789abcdef'])
 def test_contract_key_forms(tmp_path, key):
     pins = SessionPins(tmp_path / 'pins.json')
     pins.set(key)
@@ -67,8 +68,10 @@ def test_contract_key_forms(tmp_path, key):
 
 
 @pytest.mark.parametrize('key', ['', None, '5CKYAT', 'program:bad', 'program:abcdef',
-                               'session:claude:cc-NOT-A-UUID', 'session:opencode:ses_',
-                               SESSION.upper(), SESSION + '/agent-'])
+                                'session:claude:cc-NOT-A-UUID', 'session:opencode:ses_',
+                                'session:antigravity:agy-NOT-A-UUID',
+                                'session:antigravity:agy-01234567-89ab-cdef-0123-456789abcdef/agent-x',
+                                SESSION.upper(), SESSION + '/agent-'])
 def test_bad_key_raises_before_writing(tmp_path, key):
     pins = SessionPins(tmp_path / 'pins.json')
     with pytest.raises(ValueError):

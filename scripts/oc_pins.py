@@ -14,18 +14,21 @@ import oc_history_settings
 
 _UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-9]+'
-                      r'|claude:cc-' + _UUID + r'(?:/agent-[A-Za-z0-9_-]+)?))')
+                      r'|claude:cc-' + _UUID + r'(?:/agent-[A-Za-z0-9_-]+)?'
+                      r'|antigravity:agy-' + _UUID + r'))')
 
 
 # @beacon[
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one Library star store with its WSL lock: strict mutations verify preservation of malformed or non-object JSON before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read. apply_batch is the marks layer's one promised batch: one lock/read, per-key changes in order, one publication, replying each key's prior and result entries with the committed document captured under the same locks; a failed publication answers uncertain, never a partial commit. A no-effect batch over a damaged document answers read_failure instead of confirming the empty working copy.,
+#   comment=The one Library star store accepts existing program and session keys including exact Antigravity host execution keys, without History ingestion. Its WSL lock and strict mutations preserve damaged documents before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read. apply_batch retains one lock/read, ordered changes and one publication with exact prior/result entries; a failed publication is uncertain, never a partial commit. A no-effect batch over a damaged document answers read_failure.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
 
+    Native Neon sessions use their permanent ``antigravity:agy-UUID`` host key,
+    not a native conversation ID, generation or History record.
     ``set(key, False)`` and ``remove_many`` remove active membership, retaining
     whole program entries under ``retained`` in this same file. ``set(key)``
     restores that exact entry, or creates a new timestamp if never starred;
