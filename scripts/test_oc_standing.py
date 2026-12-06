@@ -255,6 +255,30 @@ def test_ensure_json_reports_the_one_recovery_pass_as_strings(recovery, capsys):
                for line in output["recovery"])
 
 
+def test_ensure_keeps_the_keepers_deadline_so_an_unreachable_workflowy_before_any_write_waits(
+        recovery, monkeypatch, capsys):
+    """[ap:RKOXZ0]: the keeper runs its recovery look as this command in its own child, so the look keeps the pass's
+    reading: a Workflowy call with no answer before anything was written is "waits" (no attempt recorded, nobody
+    told), never "failed, told the primary". The template read stands in for a real client's: under a pass it trips the
+    PassDeadline (WorkflowyUnreachable), outside one the client's own timeout is all there is."""
+    from engine.seats import Seats, handover, recover
+    from workflowy_invocation import current_pass_deadline
+
+    class Unanswered(handover.RealStarter):           # the fixture's starter, its template read unanswered
+        def template(self, role):
+            deadline = current_pass_deadline()
+            if deadline is None:
+                raise TimeoutError("the daemon did not answer the node read")
+            raise deadline.expire("node read")
+    monkeypatch.setattr(handover, "RealStarter", Unanswered)
+    assert standing.main(["ensure"]) == 0
+    text = capsys.readouterr().out
+    assert "allocator: Allocator-001 its Claude session is gone; recovery waits: " in text and "node read" in text
+    store = Seats.open().store
+    assert recover.attempts(store, "allocator") == [] and recovery == []   # no attempt, no page, no start
+    assert Seats.open().holder("allocator").session == ALLOCATOR_ID
+
+
 def test_apply_hands_a_proved_dead_allocator_over_and_leaves_the_living_inbox(recovery, capsys):
     from engine.seats import Seats
 

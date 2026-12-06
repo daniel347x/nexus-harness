@@ -167,12 +167,18 @@ def wait_ready(probe=readiness, *, seconds=90, clock=time.monotonic, sleep=time.
 #   id=oc-standing@ensure,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing ensure: one pass of the keeper's recovery step by hand (engine.seats.recover.step_result): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab. ensure_result returns the typed StepResult; ensure returns its lines.,
+#   comment=oc.sh standing ensure: one pass of the keeper's recovery step (engine.seats.recover.step_result), by hand or as the keeper's own detached recovery look ([ap:RKOXZ0]): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. It runs under the keeper's PassDeadline (its Workflowy and Claude host bounds), so a recovery that cannot reach Workflowy before writing anything waits for the next look exactly as in the keeper's pass, never read as a failed start. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab. ensure_result returns the typed StepResult; ensure returns its lines.,
 # ]
 def ensure_result(dry_run: bool):
-    """One recovery pass (§14.2) as a typed ``recover.StepResult``."""
+    """One recovery pass (§14.2) as a typed ``recover.StepResult``, under the keeper's own deadline (a
+    ``PassDeadline`` with the keeper's bounds): a Workflowy call with no answer before anything was written reads
+    "waits" (no attempt recorded, nobody told), as the keeper's pass reads it, since the keeper now runs this look in
+    its own child."""
+    from engine.keeper import WORKFLOWY_DEADLINE, WORKFLOWY_TOTAL
     from engine.seats import Seats, recover
-    result = recover.step_result(Seats.open(), dry_run=dry_run)
+    from workflowy_invocation import PassDeadline, pass_deadline
+    with pass_deadline(PassDeadline(WORKFLOWY_DEADLINE, total=WORKFLOWY_TOTAL)):
+        result = recover.step_result(Seats.open(), dry_run=dry_run)
     lines = result.lines or ["every held role's holder is alive: nothing to recover"]
     return recover.StepResult(lines=lines, failed=result.failed, outcomes=result.outcomes)
 

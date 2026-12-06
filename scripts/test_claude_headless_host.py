@@ -716,7 +716,9 @@ def test_raw_frames_exact_whole_bytes_one_head_query_and_one_open_per_stream(raw
         change.setattr(Path, 'open', counted_open)
         result = store.raw_frames(cursors)
     store.db.set_trace_callback(None)
-    assert sum('MAX(seq)' in sql for sql in statements) == 1
+    # One head query: the allocation high-water event_head reads sqlite_sequence ([ap:DFA71G] §6.3), never MAX(seq).
+    assert sum('sqlite_sequence' in sql for sql in statements) == 1
+    assert not any('MAX(seq)' in sql for sql in statements)
     assert len(opens) == len(set(opens)) == 2
     assert not result['remaining'] and not result['skipped']
     for cursor, data in zip(cursors, originals):

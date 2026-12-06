@@ -43,6 +43,12 @@ def json_file(path, value):
     return put(path, json.dumps(value, ensure_ascii=False))
 
 
+def text_tables(a):
+    """The fixture's host tables with a text payload: every FORGET_TABLES table but the two counted by rows only. The
+    fixture builds one table per entry, so its sums follow the owner's list (U01 Host line A added working_store)."""
+    return sum(table not in ('stream_ends', 'task_inputs') for table in a.FORGET_TABLES)
+
+
 def log_line(when, text, *, category='CACHE_SYNC'):
     return f'[{when:%Y-%m-%d %H:%M:%S}] daemon [{category}] {text}\n'
 
@@ -314,16 +320,17 @@ def test_whole_fixture_schema_kinds_largest_watch_trimming_publication(env, caps
     assert host['auto_vacuum'] == 0 and host['free_bytes'] == host['freelist_count'] * host['page_size']
     assert host['file_bytes'] == e.host_db.stat().st_size
     forget = trim['forget_check']
-    assert forget['tombstoned'] == forget['forget_pending'] == 1 and forget['residual_rows'] == 15
+    # One 'gone' row per table; m1's 'é' (2 bytes) and m2's '🧪' (4 bytes) in each text table.
+    assert forget['tombstoned'] == forget['forget_pending'] == 1 and forget['residual_rows'] == len(a.FORGET_TABLES)
     assert all(forget[k] == 1 for k in ('residual_run_dirs', 'residual_transcripts', 'residual_subagent_dirs'))
     assert forget['tables'] == {table: 1 for table in a.FORGET_TABLES}
     managers = trim['managers']
-    assert managers['conversations'] == 2 and managers['db_bytes_total'] == 78
+    assert managers['conversations'] == 2 and managers['db_bytes_total'] == 6 * text_tables(a)
     assert managers['db_bytes']['events'] == {'rows': 2, 'bytes': 6}
     assert managers['db_bytes']['stream_ends'] == {'rows': 2, 'bytes': None}
     # Host.remove_forget_files' native folder also contains m1's tool-results.
     assert (managers['run_dir_bytes'], managers['transcript_bytes'], managers['subagent_bytes']) == (14, 18, 18)
-    assert managers['total_bytes'] == 128
+    assert managers['total_bytes'] == 6 * text_tables(a) + 14 + 18 + 18
     history = trim['history']
     assert history['conversations'] == 4 and history['trimmed'] == {'claude': 1, 'opencode': 1}
     assert history['managers'] == {'by_backend': {'claude': 1, 'opencode': 1},
@@ -648,7 +655,7 @@ def test_scale_5000_programs_1000_log_days_3000_managers_and_large_new_roots(env
     result = e.measure()
     assert result['cache']['kinds']['programs']['roots'] == 5003
     assert result['trimming']['managers']['conversations'] == 3002
-    assert result['trimming']['managers']['db_bytes_total'] == 6078
+    assert result['trimming']['managers']['db_bytes_total'] == 3000 * 2 + 6 * text_tables(a)  # 3,000 scale 'é' events
     assert len(result['cache']['largest']['programs']) == 10
     assert len(result['cache']['largest']['top_level']) == 2  # two roots, so no sole-root child expansion
     assert len(result['cache']['largest']['manager_sessions']) <= 5
@@ -706,8 +713,10 @@ def test_wal_committed_not_checkpointed_all_four_parts_independent_no_checkpoint
     assert len(connections) == 4
     assert all(result[k]['status'] == 'ok' and not result[k]['main_file_only'] and result[k]['wal_bytes'] > 0
                for k in ('host_db', 'forget_check', 'managers', 'history'))
-    assert result['forget_check']['tombstoned'] == 2 and result['forget_check']['residual_rows'] == 30
-    assert result['managers']['conversations'] == 3 and result['managers']['db_bytes_total'] == 104
+    # 'gone' and the archived 'new' Manager each keep one row per table; 'new' adds an 'é' (2 bytes) per text table.
+    tables = len(e.a.FORGET_TABLES)
+    assert result['forget_check']['tombstoned'] == 2 and result['forget_check']['residual_rows'] == 2 * tables
+    assert result['managers']['conversations'] == 3 and result['managers']['db_bytes_total'] == 8 * text_tables(e.a)
     assert result['history']['conversations'] == 5 and result['history']['trimmed']['claude'] == 2
     assert result['host_db']['page_count'] == writers[0].execute('PRAGMA page_count').fetchone()[0]
     assert result['host_db']['page_count'] > e.main_host_pages
@@ -1006,7 +1015,7 @@ def test_payload_physical_order_matches_without_rowid_tables_and_uses_no_temp_st
         return con
     e.monkeypatch.setattr(sqlite3, 'connect', traced)
     value = e.measure()['trimming']['managers']
-    assert value['db_bytes_total'] == 78 and value['db_bytes']['receipts'] == {'rows': 2, 'bytes': 6}
+    assert value['db_bytes_total'] == 6 * text_tables(a) and value['db_bytes']['receipts'] == {'rows': 2, 'bytes': 6}
     assert any('SELECT _rowid_' in sql for sql in statements)
     assert not any('temp_store' in sql.lower() or 'order by' in sql.lower() for sql in statements)
 

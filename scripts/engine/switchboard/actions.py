@@ -9,14 +9,27 @@ A *would-have* action (stage 1, P17: a mirrored watch, a program not opted in, t
 After a crash: a wake is the Door's (its intent holds the exact message id, settled by the keeper's first step and
 read back here by ``reconcile``); a start settles by the socket's sessions (``settle_start``): a session there is
 adopted, and none is ever started a second time.
+
+A start made inside a keeper pass runs detached (Desk-316's third part, [ap:RKOXZ0]), the way ``return_actions``
+spawns its children: its intent is durable first, then one ``oc_seat.sh`` child in its own session (capped at
+``START_LIMIT`` by ``timeout``, as the inline start was) writes its output and then its exit status into
+``seat-starts/`` beside the store, and its process witness goes on the action row. The pass returns at once with the
+outcome unknown; a later pass settles it under the same key (``reconcile`` as soon as the child has ended, the keeper's
+first step after a minute): its exit status, read exactly as the inline start's (0 done, else failed); killed at the
+cap, or dead with no exit written, the socket's sessions decide as after a crash; still running, unknown. It is never
+started a second time. Outside a pass (U2's start child, a test's runner) the start runs inline as before.
 """
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
 import time
+
+from workflowy_invocation import current_pass_deadline
 
 from ..store import Store
 
@@ -32,6 +45,13 @@ SCHEMA = (
 ACTIONS = ("start_seat", "wake", "write")
 START_PREFIX = "sb:start_seat:"
 SEAT_SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "oc_seat.sh")
+START_LIMIT = 600         # a start's own cap, inline or detached: past it the start is killed and its outcome unknown
+STARTS_DIR = "seat-starts"   # a detached start's output and exit status, beside the store (return_actions' rule)
+TIMED_OUT = (124, 137)    # timeout(1)'s exits at START_LIMIT (TERM, then KILL): unknown, never read as a failure
+# The detached child: the start under its cap, then its exit status written whole (renamed into place), so a reader
+# sees the status or nothing. $1 is oc_seat.sh; the rest is the commitment's own command.
+_DETACHED = ('seat="$1"; shift; timeout -k 10 "$OC_START_LIMIT" bash "$seat" "$@"; code=$?; '
+             'printf "%s\\n" "$code" > "$OC_START_EXIT.tmp" && mv -f "$OC_START_EXIT.tmp" "$OC_START_EXIT"')
 
 
 def ensure(store: Store) -> None:
@@ -146,20 +166,53 @@ def _sessions_on(socket: str, *, proof: bool = False) -> list[str]:
 
 def _run_seat(argv: list[str], env: dict) -> tuple[int, str]:
     done = subprocess.run(["bash", SEAT_SH, *argv], env={**os.environ, **env}, capture_output=True, text=True,
-                          timeout=600)
+                          timeout=START_LIMIT)
     return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def _launch(store: Store, row: dict, argv: list[str], env: dict, *, now: float | None = None) -> dict:
+    """One detached start for an action whose intent is already recorded: ``oc_seat.sh`` in its own session under
+    ``START_LIMIT``, its output to ``seat-starts/start-‹id›.log`` and then its exit status to ``start-‹id›.exit``
+    (written whole). → its process witness (``return_actions``' own: pid and process-start ticks) with both paths."""
+    from . import return_actions
+    folder = (Path(store.path).parent / STARTS_DIR if store.path else   # a store in memory: a folder of its own
+              Path(tempfile.mkdtemp(prefix="oc-seat-start-")))
+    folder.mkdir(parents=True, exist_ok=True)
+    log, status = folder / f"start-{row['id']}.log", folder / f"start-{row['id']}.exit"
+    status.unlink(missing_ok=True)          # once per row: a file left by an older store's row of this id is not its
+    with log.open("wb", buffering=0) as out:
+        child = subprocess.Popen(["bash", "-c", _DETACHED, "oc-seat-start", SEAT_SH, *argv], stdout=out, stderr=out,
+                                 stdin=subprocess.DEVNULL, start_new_session=True,
+                                 env={**os.environ, **env, "OC_START_LIMIT": str(int(START_LIMIT)),
+                                      "OC_START_EXIT": str(status)})
+    witness = return_actions._witness(child.pid) or {"pid": child.pid, "start": None}
+    return {**witness, "at": time.time() if now is None else now, "log": str(log), "exit": str(status)}
+
+
+def _ended(flight: dict) -> tuple[int, str] | None:
+    """A detached start's exit status and the tail of its output, once its child wrote the status; else None."""
+    try:
+        code = int(Path(flight["exit"]).read_text().strip())
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    try:
+        out = Path(flight["log"]).read_bytes()[-4000:].decode("utf-8", "replace")
+    except (OSError, KeyError, TypeError):
+        out = ""
+    return code, out
 
 
 # @beacon[
 #   id=engine-sb@start_seat,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The start action (spec VXED27 §14, P9, P14): runs the command the Conductor would have run (oc_seat.sh quick or dispatch --no-wait) with OC_SB_COMMITMENT=C-n, inside store.once(key); a session already on the socket is adopted, never a second start (P9's index plus the once key); the outcome names the session started or why not.,
+#   comment=The start action (spec VXED27 §14, P9, P14): runs the command the Conductor would have run (oc_seat.sh quick or dispatch --no-wait) with OC_SB_COMMITMENT=C-n, inside store.once(key); a session already on the socket is adopted, never a second start (P9's index plus the once key). Inside a keeper pass (a PassDeadline is current, no runner injected) the start is launched detached after its intent (_launch: capped at START_LIMIT, exit status written beside the store, its process witness on the row as in_flight) and the row returns unknown at once, settled later by settle_start under the same key; elsewhere (U2's start child, a test's runner) it runs inline and the outcome names the session started or why not.,
 # ]
 def start_seat(store: Store, row: dict, commitment: dict, *, sessions_on=None, runner=None,
                now: float | None = None) -> dict:
     socket = f"[ap:{commitment['socket']}]"
     sessions_on = sessions_on or _sessions_on
+    detached = runner is None and current_pass_deadline() is not None   # in the keeper's pass: never its wait
     with store.once(row["key"]) as act:
         if act.outcome is not None:
             return finish(store, row, act.outcome, evidence=act.evidence, now=now)
@@ -170,9 +223,18 @@ def start_seat(store: Store, row: dict, commitment: dict, *, sessions_on=None, r
             return finish(store, row, "done", evidence={"adopted": on[0], "why": "a session was already there"},
                           now=now)
         act.intend({"socket": socket, "command": commitment.get("command")})
+        env = {"OC_SB_COMMITMENT": commitment["label"]}
+        if detached:
+            try:
+                flight = _launch(store, row, list(commitment.get("command") or []), env, now=now)
+            except Exception as error:  # noqa: BLE001 — the outcome is unknown: the socket's sessions settle it
+                return finish(store, row, "intended", evidence={"unknown": f"{type(error).__name__}: {error}"[:300]},
+                              now=now)
+            from . import return_actions
+            noted = return_actions.annotate(store, row["id"], in_flight=flight)
+            return noted or {**row, "state": "intended", "evidence": {"in_flight": flight}}
         try:
-            code, out = (runner or _run_seat)(list(commitment.get("command") or []),
-                                              {"OC_SB_COMMITMENT": commitment["label"]})
+            code, out = (runner or _run_seat)(list(commitment.get("command") or []), env)
         except Exception as error:  # noqa: BLE001 — the outcome is unknown: the socket's sessions settle it
             return finish(store, row, "intended", evidence={"unknown": f"{type(error).__name__}: {error}"[:300]},
                           now=now)
@@ -181,29 +243,54 @@ def start_seat(store: Store, row: dict, commitment: dict, *, sessions_on=None, r
     return finish(store, row, state, evidence={"exit": code, "output": out[-600:]}, now=now)
 
 
-def settle_start(store: Store, key: str, *, sessions_on=None, now: float | None = None) -> str:
-    """A start's intent with no outcome (a crash between intent and outcome, or a lost reply): a session on its socket
-    is adopted; with none, the start is recorded failed, never made a second time; a socket whose sessions cannot be
-    listed whole settles nothing (it raises, and the intent waits). The Switchboard finishes the high-level hand-off
-    or the failure from this outcome (Switchboard._start_outcome: its Conductor is told by the failure)."""
+# @beacon[
+#   id=engine-sb@settle_start,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A start's intent with no outcome, settled under its own key and never started again: a detached start (in_flight on its row) is read first: its exit status once written (0 done, else failed, with its output's tail, exactly as the inline start), still running is unknown (nothing recorded), killed at START_LIMIT or dead with no status written falls to the socket's sessions; otherwise (a crash, a lost reply) the socket's sessions decide: a session there is adopted, none is failed; a socket that cannot be listed whole settles nothing (it raises, the intent waits).,
+# ]
+def settle_start(store: Store, key: str, *, sessions_on=None, alive=None, now: float | None = None) -> str:
+    """A start's intent with no outcome (a detached start, a crash between intent and outcome, or a lost reply). A
+    detached start is read first: its exit status, once its child wrote it, is the outcome exactly as the inline start
+    read it; a child still running leaves it unknown, recorded nowhere. Otherwise, and for a detached start killed at
+    its cap or dead with no status written: a session on its socket is adopted; with none, the start is recorded
+    failed, never made a second time; a socket whose sessions cannot be listed whole settles nothing (it raises, and
+    the intent waits). The Switchboard finishes the high-level hand-off or the failure from this outcome
+    (Switchboard._start_outcome: its Conductor is told by the failure). ``alive(witness)`` (tests) replaces the
+    child's liveness read."""
+    from . import return_actions
     sessions_on = sessions_on or (lambda socket: _sessions_on(socket, proof=True))
+    rows = store.read("SELECT * FROM sb_actions WHERE key=?", (key,))
+    flight = ((_view(rows[0]).get("evidence") or {}) if rows else {}).get("in_flight")
     with store.once(key) as act:
         if act.outcome is not None or act.intent is None:
             return f"{key}: {act.outcome or 'nothing intended'}"
         socket = act.intent.get("socket")
-        on = sessions_on(socket)
-        outcome, evidence = (("done", {"adopted": on[0]}) if on else
-                             ("failed", {"why": f"no session on {socket} after the crash: never started again"}))
+        ended = _ended(flight) if flight else None
+        if flight and ended is None and return_actions.claimant_alive(flight, alive=alive) is not False:
+            return (f"{key}: its start is still running (pid {flight.get('pid')}): unknown, never started again")
+        if ended is not None and ended[0] not in TIMED_OUT:
+            code, out = ended
+            outcome, evidence = ("done" if code == 0 else "failed"), {"exit": code, "output": out[-600:]}
+        else:
+            on = sessions_on(socket)
+            why = (f"its start was killed at its {START_LIMIT} s cap" if ended is not None else
+                   "its start ended with no exit status" if flight else "after the crash")
+            outcome, evidence = (("done", {"adopted": on[0]}) if on else
+                                 ("failed", {"why": f"no session on {socket} {why}: never started again"}))
         act.done(outcome, evidence)
-    rows = store.read("SELECT * FROM sb_actions WHERE key=?", (key,))
     if rows:
-        finish(store, _view(rows[0]), outcome, evidence=evidence, now=now)
-    return f"{key}: {outcome} ({evidence.get('adopted') or evidence.get('why')})"
+        finish(store, _view(rows[0]), outcome, evidence={**evidence, **({"in_flight": flight} if flight else {})},
+               now=now)
+    told = evidence.get("adopted") or evidence.get("why") or f"exit {evidence.get('exit')}"
+    return f"{key}: {outcome} ({told})"
 
 
 def reconcile(store: Store, now: float | None = None) -> list[str]:
     """Rows still ``intended`` whose once key has an outcome (a wake the Door settled by its message id after a
-    crash) are finished from that outcome."""
+    crash) are finished from that outcome; a detached start whose child has ended is settled now (``settle_start``),
+    so its hand-off follows in this same step, never a minute later: only from a status its child wrote (a file read),
+    never the socket's sessions, which the keeper's first step reads for the rest after a minute."""
     ensure(store)
     said = []
     for row in store.read("SELECT * FROM sb_actions WHERE state='intended'"):
@@ -213,4 +300,10 @@ def reconcile(store: Store, now: float | None = None) -> list[str]:
             state = {"delivered": "done", "pending": "done", "done": "done", "uncertain": "failed"}.get(outcome, outcome)
             finish(store, _view(row), state, evidence=evidence, now=now)
             said.append(f"{row['key']}: settled {state}")
+            continue
+        flight = (_view(row).get("evidence") or {}).get("in_flight")
+        ended = _ended(flight) if row["kind"] == "start_seat" and flight else None
+        if ended is None or ended[0] in TIMED_OUT:   # running, killed at its cap, or dead with no status: the keeper's
+            continue                                 # first step settles it after a minute, by the socket's sessions
+        said.append(settle_start(store, row["key"], now=now))
     return said
