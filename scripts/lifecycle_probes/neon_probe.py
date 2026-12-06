@@ -28,6 +28,8 @@ Example (all output belongs outside Git):
         --session agy-UUID
 
 Local samples default to five seconds; host reads default to thirty seconds.
+Each host sample refreshes the resident source and process identity, so a host
+replacement cannot leave descriptor measurements attached to an earlier PID.
 Write the output directory's stop file to end watch naturally. Raw observations
 are measurements, not test-suite receipts. Global health deltas include every
 client on the shared host and cannot by themselves attribute calls to this seat.
@@ -316,22 +318,27 @@ class Observer:
         return list(dict.fromkeys(found))
 
     def health(self, sample: dict) -> None:
-        if self.host_pid is None:
-            try:
-                raw = native_call("health")
-                self.host_pid = raw.get("pid") or raw.get("host_pid")
-                sample["host_identity_keys"] = sorted(raw)
-                sample["host_identity"] = {
-                    key: value for key, value in raw.items()
-                    if key in ("pid", "version", "started_at", "antigravity_operations",
-                               "antigravity_interface", "antigravity_warm", "source",
-                               "runtime_code", "published_source")
-                }
-            except Exception as error:
-                sample["host_identity_error"] = type(error).__name__ + ": " + str(error)
+        try:
+            raw = native_call("health")
+            self.host_pid = raw.get("pid") or raw.get("host_pid")
+            sample["host_identity_keys"] = sorted(raw)
+            sample["host_identity"] = {
+                key: value for key, value in raw.items()
+                if key in ("pid", "host_pid", "process_witness", "version", "started_at",
+                           "antigravity_operations", "antigravity_interface", "source",
+                           "runtime_code", "published_source")
+            }
+            sample["host_identity"]["metrics_since"] = (raw.get("verbs") or {}).get("since")
+        except Exception as error:
+            self.host_pid = None
+            sample["host_identity_error"] = type(error).__name__ + ": " + str(error)
         observation = command(["bash", str(self.args.launcher), "claude", "health", "--json"])
         sample["health"] = observation
         verbs = (observation.get("json") or {}).get("verbs") or {}
+        sample["health_epoch_matches_identity"] = bool(
+            verbs.get("since") is not None and
+            verbs.get("since") == (sample.get("host_identity") or {}).get("metrics_since")
+        )
         now = time.monotonic()
         sample["host_verb_delta"] = host_deltas(
             self.previous_verbs, verbs,
@@ -362,7 +369,7 @@ class Observer:
                 records[session] = {"record": record, "store_counts": counts}
                 run_dir = record.get("run_dir")
                 if run_dir:
-                    folders.append(run_dir)
+                    folders.append(str(Path(run_dir).parent))
                     records[session]["directory"] = tree_sizes(Path(run_dir).parent)
                     records[session]["acp"] = frame_metadata(run_dir)
                     artifact = (record.get("last_hook_reference") or {}).get("artifactDirectoryPath")
@@ -439,7 +446,7 @@ class Observer:
 #   id=opc@neon_lifecycle_probe,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Measure operator-started Neon seats through read-only process and store samples plus existing CLI state info and health; the separate close command invokes the host bounded close once and never signals leftovers.,
+#   comment=Measure operator-started Neon seats through read-only process and store samples plus existing CLI state info and health; refresh host incarnation evidence and retain execution-wide descriptor coverage across generations while bounded close invokes the existing owner once and never signals leftovers.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
