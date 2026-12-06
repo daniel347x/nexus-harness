@@ -1249,6 +1249,12 @@ const glimpseView = (() => {
       full: !state.rest, top: $('scroll').scrollTop, left: $('scroll').scrollLeft, rowsTop: $('rows').scrollTop}));
   }
   // Restore through the existing painters, not a new render request: Back works even while the daemon is unavailable.
+  // @beacon[
+  //   id=opc-view@restore-return-point,
+  //   slice_labels=opc-pane,opc-view,
+  //   kind=ast,
+  //   comment=Restores the existing report return point through held-document painters without a render; first retires pending refresh observation and invalidates the old render sequence so neither a late status nor an old body can overwrite the restored reading.,
+  // ]
   async function restorePoint(point) {
     pendingRefresh?.stop();
     const seq = ++state.seq;

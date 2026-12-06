@@ -219,6 +219,25 @@ test('refresh status: backward clocks become unavailable without failing or abor
   assert.equal(p.log.fetches.find(([url])=>url==='/api/glimpse/render')[1],'POST');
   p.api.shown(false);
 });
+
+test('refresh status: expiry remains live during a newer GET but an old revision cannot repaint a new sample',async()=>{
+  const clock=activityClock(),p=page({refreshClock:clock});await flush();
+  p.setReply(()=> 'defer');p.setStatus(()=>activity());void p.api.openHandle('[ap:WAIT01]');await flush();
+  const oldExpiry=[...clock.tasks.values()].find(task=>task.at>4000).fn;
+  p.setStatus(()=> 'defer');clock.advance(1000);await flush();
+  assert.equal(p.statusPending.length,1);
+  clock.advance(5000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/last reported/,'expiry is not invalidated merely by a newer GET');
+  p.statusPending[0](activity(2,{mapJobs:0,cache:'queued'}));await flush();
+  p.setStatus(()=>activity(3,{mapJobs:0,cache:'queued'}));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/work queued/);
+  const size=p.el('g-size');let writes=0,text=size.textContent;
+  Object.defineProperty(size,'textContent',{configurable:true,get:()=>text,set:value=>{writes++;text=String(value);}});
+  oldExpiry();
+  assert.equal(writes,0,'a stale observation revision cannot perform any status repaint');
+  assert.match(p.el('g-refresh-status').textContent,/work queued/);
+  p.api.shown(false);
+});
 const descendant=(el,cls)=>{
   if(String(el.className||'').split(' ').includes(cls))return el;
   for(const child of el.children||[]){const found=descendant(child,cls);if(found)return found;}
