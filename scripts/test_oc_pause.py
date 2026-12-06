@@ -213,6 +213,25 @@ def test_the_no_op_is_program_cores_answer_never_the_records(env, capsys):
     assert rules.pause_record(note(env))["paused_at"] == iso(NOW + 60) and env.wf.edits == 2
 
 
+def test_u03_a2_a_plain_ruling_leaves_dans_pause_for_his_unpause_and_the_follow_up_line(env, capsys):
+    """§6.4, A2 as amended ([ap:9JMZ9A]): while Dan's pause is in force, oc_steer's one rule lets a plain ruling stamp
+    no resume (its line names the follow-up line and this unpause) and lets the explicit follow-up line stamp one;
+    `oc.sh pause --undo --by Dan` still lifts the pause, after which the plain ruling stamps as for any program."""
+    import oc_steer
+    ruling, stay = SimpleNamespace(program=ROOT, rules=True), "Stay idle: start nothing until Dan says resume."
+    assert env.run("--by", "Dan", "--json") == 0 and reply(capsys)["result"] == "paused"
+    assert asyncio.run(oc_steer.may_resume(ruling, stay)) is False
+    said = capsys.readouterr().out
+    assert f"⏸ {ROOT} is paused (Program Core)" in said and "follow-up [ap:" in said
+    assert f'oc.sh pause "{ROOT}" --undo --by Dan' in said
+    assert asyncio.run(oc_steer.may_resume(ruling, "follow-up [ap:FOLLOW]: Resume it now.")) is True
+    env.state["now"] = NOW + 60
+    assert env.run("--undo", "--by", "Dan", "--json") == 0
+    r = reply(capsys)
+    assert r["result"] == "unpaused" and r["pause"]["ended"] == {"by": "unpause", "at": NOW + 60}
+    assert asyncio.run(oc_steer.may_resume(ruling, stay)) is True and capsys.readouterr().out == ""
+
+
 def test_a_full_program_whose_status_is_unknown_is_paused_with_underlying_unknown(env, capsys, monkeypatch):
     """§6.1 (A3 of [ap:INI0Z6]), §6.3: an UNKNOWN status is not a precondition. A full program whose halted Result
     predates its card's last resume reads UNKNOWN; quiet, live and unsealed, it is paused, underlying UNKNOWN."""

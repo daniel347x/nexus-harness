@@ -88,6 +88,10 @@ test("a possibly sent call is never retried and its failure reaches the caller u
     `${REFUSED} (retry)`,
     'MCP tool "node" on server "other" failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?',
     "Request timed out",
+    // OpenCode 2.4.5's final failures for a call that had been sent (core/src/mcp/index.ts MCP.callTool).
+    'MCP tool "node" on server "workflowy" lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling it again.',
+    'MCP tool "node" on client "workflowy" lost its reply before it finished. It may already have run, and OpenCode did not repeat it. Check before calling it again.',
+    'MCP tool "node" on server "workflowy" was interrupted when the connection was replaced. It may already have run, and OpenCode did not repeat it. Check before calling it again.',
   ]) {
     const failure = toolError(message)
     const node = scripted([failure, { content: [] }])

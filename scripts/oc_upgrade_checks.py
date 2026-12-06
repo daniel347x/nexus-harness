@@ -27,8 +27,13 @@ import re
 import sys
 from pathlib import Path
 
+# A locus upstream renamed with its behaviour unchanged: the same source under each release's name, newest first.
+# 2.4.5 renamed the step's provider-event publisher (createLLMEventPublisher → createStreamEventPublisher).
+STREAM_PUBLISHER = ("core/src/session/runner/publish-stream-event.ts", "core/src/session/runner/publish-llm-event.ts")
+
 # The completeness bar for the §9 checks. `ensure_clone` in oc_upgrade.sh owns acquisition; an existing
-# packages/core/src alone is NOT enough — the model-effort chain lives in packages/ai/src.
+# packages/core/src alone is NOT enough — the model-effort chain lives in packages/ai/src. A tuple entry is one locus
+# under its alternative names: any one of them present satisfies it.
 REQUIRED_SOURCE_FILES = (
     "protocol/openapi.json",
     "protocol/src/groups/session.ts",
@@ -70,7 +75,7 @@ REQUIRED_SOURCE_FILES = (
     "schema/src/event.ts",
     "schema/src/event-manifest.ts",
     "core/src/session/runner/step.ts",
-    "core/src/session/runner/publish-llm-event.ts",
+    STREAM_PUBLISHER,
     "core/src/session/message-updater.ts",
     "core/src/session/execution.ts",
     "core/src/bus.ts",
@@ -139,6 +144,25 @@ class Report:
 
 # ───────────────────────────── candidate source reading ─────────────────────────────
 
+# A pattern or marker is one string, or a tuple of the ways upstream has written the same thing (each release's shape):
+# any one of them satisfies it. Alternatives keep an older release's shape passing; they never widen what is asserted.
+def present(text: str, pattern) -> bool:
+    return pattern in text if isinstance(pattern, str) else any(p in text for p in pattern)
+
+
+def shown(pattern) -> str:
+    return " or ".join(f"`{p}`" for p in pattern) if isinstance(pattern, tuple) else f"`{pattern}`"
+
+
+def find_first(text: str, marker, after: int = 0) -> tuple[int, str]:
+    """The first alternative of `marker` found at or after `after` (tried in order), and where; (-1, "") if none."""
+    for candidate in ((marker,) if isinstance(marker, str) else marker):
+        at = text.find(candidate, after)
+        if at >= 0:
+            return at, candidate
+    return -1, ""
+
+
 class SourceTree:
     """Text access to the candidate clone's packages/ plus the companion repo's own guarded files."""
 
@@ -204,7 +228,7 @@ class SourceTree:
         text = self.read(rel)
         if text is None:
             return None, ""
-        at = text.find(marker)
+        at, marker = find_first(text, marker)
         if at < 0:
             return None, ""
         if body_marker is not None:
@@ -232,25 +256,26 @@ class SourceTree:
                    body_marker: str | None = None) -> str | None:
         chunk, locus = self.block(rel, marker, body_marker)
         if chunk is None:
-            check.need(False, f"{rel}: declaration `{marker}` not found — unrecognized source block")
+            check.need(False, f"{rel}: declaration {shown(marker)} not found — unrecognized source block")
             return None
         for pattern in patterns:
-            check.need(pattern in chunk, f"{locus}: missing `{pattern}`")
+            check.need(present(chunk, pattern), f"{locus}: missing {shown(pattern)}")
         return chunk
 
-    def window(self, rel: str, start: str, end: str | None = None) -> tuple[str | None, str]:
+    def window(self, rel: str, start, end=None) -> tuple[str | None, str]:
         """The named REGION from `start` through `end` (inclusive) — for expression-bodied declarations and
-        multi-declaration request paths where a brace block is not the right scope."""
+        multi-declaration request paths where a brace block is not the right scope. Either marker may be a tuple of
+        alternatives (the first one found is used)."""
         text = self.read(rel)
         if text is None:
             return None, ""
-        at = text.find(start)
+        at, start = find_first(text, start)
         if at < 0:
             return None, ""
         if end is None:
             stop = len(text)
         else:
-            end_at = text.find(end, at + len(start))
+            end_at, end = find_first(text, end, at + len(start))
             if end_at < 0:
                 return None, ""
             stop = end_at + len(end)
@@ -269,19 +294,23 @@ class SourceTree:
                     patterns: tuple[str, ...]) -> str | None:
         chunk, locus = self.window(rel, start, end)
         if chunk is None:
-            check.need(False, f"{rel}: region `{start}` … `{end}` not found — unrecognized source region")
+            check.need(False, f"{rel}: region {shown(start)} … {shown(end)} not found — unrecognized source region")
             return None
         for pattern in patterns:
-            check.need(pattern in chunk, f"{locus}: missing `{pattern}`")
+            check.need(present(chunk, pattern), f"{locus}: missing {shown(pattern)}")
         return chunk
 
-    def need_in(self, check: Check, rel: str, patterns: tuple[str, ...], root: str = "packages") -> None:
+    def need_in(self, check: Check, rel: str, patterns: tuple, root: str = "packages") -> None:
         text = self.read(rel, root)
         if text is None:
             check.need(False, f"{rel}: file not found")
             return
         for pattern in patterns:
-            check.need(pattern in text, f"{rel}: missing `{pattern}`")
+            check.need(present(text, pattern), f"{rel}: missing {shown(pattern)}")
+
+    def first_present(self, rels: tuple[str, ...]) -> str:
+        """The first of a renamed locus's names that exists in the candidate (else the first, so a miss names it)."""
+        return next((rel for rel in rels if self.read(rel) is not None), rels[0])
 
     def need_either(self, check: Check, rel: str, shapes: tuple[tuple[str, ...], ...]) -> None:
         """Like need_in, for a locus upstream has written more than one way: every pattern of ANY one shape."""
@@ -481,7 +510,8 @@ def check_up02(rep: Report, src: SourceTree) -> None:
         "is reported; oc_upgrade.sh's ensure_clone owns the fix",
         "this helper reads an existing clone only; the bash owner clones/updates it and reports the failure",
     )
-    missing = [rel for rel in REQUIRED_SOURCE_FILES if src.read(rel) is None]
+    missing = [" or ".join(rel) if isinstance(rel, tuple) else rel for rel in REQUIRED_SOURCE_FILES
+               if all(src.read(name) is None for name in ((rel,) if isinstance(rel, str) else rel))]
     c.need(not missing,
            "required source set present" if not missing
            else f"missing required candidate sources: {', '.join(missing)}")
@@ -823,6 +853,12 @@ def check_up08(rep: Report, src: SourceTree) -> None:
 
 # ───────────────────────────── UP-09: cache affinity in the request path ─────────────────────────────
 
+# Where SessionModelRequest.prepare reads the model's base URL for the model.request hook: the route's endpoint through
+# 2.4.2; from 2.4.5 ProviderShared.baseURL, the API record's base URL when it is a string (a configured one is).
+BASE_URL_READS = ("const baseURL = base.model.route.endpoint.baseURL",
+                  "const baseURL = ProviderShared.baseURL(base.model)")
+
+
 def check_up09(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-09", "SOURCE", "affinity rule used by the request path",
@@ -837,19 +873,28 @@ def check_up09(rep: Report, src: SourceTree) -> None:
     src.need_window(c, "core/src/session/affinity.ts", "export const get = (session:", None, (
         "session.parentID ?? session.fork?.sessionID ?? session.id",
     ))
-    src.need_order(c, "core/src/session/model-request.ts", 'Effect.fn("SessionModelRequest.prepare")',
+    request = "core/src/session/model-request.ts"
+    src.need_order(c, request, 'Effect.fn("SessionModelRequest.prepare")',
                    "const affinity = SessionAffinity.get(session)",
                    "the request affinity/headers must be built inside SessionModelRequest.prepare")
-    src.need_window(c, "core/src/session/model-request.ts",
-                    "const affinity = SessionAffinity.get(session)",
-                    "const baseURL = base.model.route.endpoint.baseURL", (
+    # 2.4.5 moves the headers under `http` and reads the base URL through ProviderShared; the region is the same.
+    region = src.need_window(c, request, "const affinity = SessionAffinity.get(session)", BASE_URL_READS, (
         "const affinity = SessionAffinity.get(session)",
         '"x-opencode-session-id": session.id',
         '"x-session-affinity": affinity',
         '"X-Session-Id": affinity',
         '"x-opencode-session": affinity',
-        "promptCacheKey:",
     ))
+    # The body's prompt-cache key is the affinity: `promptCacheKey` through 2.4.2, renamed `affinity` in 2.4.5.
+    need_match(c, region, request + ": request prompt-cache key",
+               r"\n[ \t]*(?:promptCacheKey|affinity):[^\n]*\baffinity\b",
+               "the request's prompt-cache key no longer derives from the session affinity")
+    if region is not None and re.search(r"\n[ \t]*affinity:", region):
+        # Renamed: follow `request.affinity` to the Responses body's prompt_cache_key, as promptCacheKey went before.
+        src.need_window(c, "ai/src/protocols/shared.ts", "export const promptCacheKey = (request: LLMRequest)", "\n}", (
+            "request.affinity === undefined) return undefined", "return request.affinity"))
+        src.need_block(c, "ai/src/protocols/open-responses.ts", "export const lowerGeneration = (", (
+            "const cacheKey = ProviderShared.promptCacheKey(request)", "prompt_cache_key: cacheKey"))
 
 
 # ───────────────────────────── UP-10: plugin hook fields and request construction ─────────────────────────────
@@ -858,7 +903,7 @@ def check_up09(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-hook-header-consumer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-10 checks mutable metadata-only model.request fields and session.get, and that the hook's headers reach the plain request object, prepareRequest's merge and the HTTP transport; no usage-tap dependency on replaceable HTTP responses remains.,
+#   comment=UP-10 checks mutable metadata-only model.request fields and session.get, and that the hook's headers reach the plain request object, prepareRequest's merge and the HTTP transport through one carrier end to end (request.headers through 2.4.2, request.http.headers from 2.4.5); no usage-tap dependency on replaceable HTTP responses remains.,
 # ]
 def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     """Check metadata hook fields and hook-result → request.headers → wire, not a retired body-hook contract."""
@@ -889,28 +934,31 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
         '| "get"',
         "readonly hook: ModelHooks<SessionHooks>",
     ))
-    src.need_window(c, "core/src/session/model-request.ts",
-                    "const baseURL = base.model.route.endpoint.baseURL",
-                     "const hasHttpHooks =", (
+    outgoing = src.need_block(c, "core/src/session/model-request.ts", "const request = {", (
+        "...base,",
+    ))
+    # The headers travel as `request.headers` through 2.4.2 and as `request.http.headers` from 2.4.5; one carrier is
+    # followed end to end (hook copy, outgoing request, prepareRequest's merge, the transport), never a mix.
+    http = outgoing is not None and "...base.http," in outgoing
+    carried = "http?.headers" if http else "headers"
+    src.need_window(c, "core/src/session/model-request.ts", BASE_URL_READS, "const hasHttpHooks =", (
         'const modelHook = yield* hooks.trigger("session", "model.request",',
-        "headers: { ...base.headers },",
+        f"headers: {{ ...base.{carried} }},",
         "modelHook.baseURL !== undefined",
         "modelHook.headers",
         "const request = {",
     ))
-    outgoing = src.need_block(c, "core/src/session/model-request.ts", "const request = {", (
-        "...base,",
-    ))
+    hook_headers = r"Object\.keys\(modelHook\.headers\)\.length\s*===\s*0\s*\?\s*undefined\s*:\s*modelHook\.headers"
     need_match(c, outgoing, "core/src/session/model-request.ts: SessionModelRequest.prepare outgoing request.headers",
-               r"headers:\s*Object\.keys\(modelHook\.headers\)\.length\s*===\s*0\s*\?\s*undefined\s*:\s*"
-               r"modelHook\.headers\s*,?\s*\}\Z",
+               rf"http:\s*\{{\s*\.\.\.base\.http,\s*headers:\s*{hook_headers}\s*\}}\s*,?\s*\}}\Z" if http
+               else rf"headers:\s*{hook_headers}\s*,?\s*\}}\Z",
                "model.request hook-result headers must reach outgoing HTTP headers, not just the emptiness test")
-    # The request's own headers (the hook's) win over route headers and are sent on the wire.
+    # The request's own headers (the hook's) win over route/API headers and are sent on the wire.
     src.need_block(c, "ai/src/route/client.ts", "const prepareRequest = (", (
-        "headers: { ...headers, ...resolved.headers }",
+        f"headers: {{ ...headers, ...resolved.{carried} }}",
     ))
     src.need_window(c, "ai/src/route/transport/http.ts", "headers: Headers.fromInput({", "return { url,", (
-        "...input.request.headers,",
+        f"...input.request.{carried},",
     ))
     try:
         info = props(spec, spec.response_schema("/api/session/{sessionID}", "get")).get("data", {})
@@ -923,7 +971,7 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=opc-stream@check_up16,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Observation SOURCE guard follows typed native step/tool/execution identities and clocks through publication and public scoped subscription, plus the metadata-only no-HTTP-bridge predicate; review only, never a runtime gate.,
+#   comment=Observation SOURCE guard follows typed native step/tool/execution identities and clocks through the step's stream publisher (publish-llm-event, renamed publish-stream-event in 2.4.5) and public scoped subscription, the parser and publisher sharing one native-id key, plus the metadata-only no-HTTP-bridge predicate; review only, never a runtime gate.,
 # ]
 def check_up16(rep: Report, src: SourceTree) -> None:
     """Check the actual observation consumer chain, including execution-end resolution (OS-05)."""
@@ -931,8 +979,8 @@ def check_up16(rep: Report, src: SourceTree) -> None:
         "UP-16", "SOURCE", "public native observation identities/phases, execution endings and scoped subscription",
         "stream observation consumes typed Step/Tool/Execution events and provider witnesses via Promise event.subscribe",
         "schema/src/{session-event,session-message,event,event-manifest}.ts; core/src/{bus,plugin/host}.ts; "
-        "core/src/session/{runner/step,runner/publish-llm-event,message-updater,execution,model-request}.ts; "
-        "plugin/src/promise/{event,plugin,adapter}.ts; ai/src/protocols/open-responses.ts",
+        "core/src/session/{runner/step,runner/publish-stream-event (2.4.2: publish-llm-event),message-updater,"
+        "execution,model-request}.ts; plugin/src/promise/{event,plugin,adapter}.ts; ai/src/protocols/open-responses.ts",
         "a consumed identity, boundary, public delivery or observer-disposal link changed; review the candidate "
         "through the existing exit-4/--force policy, not a new runtime version gate",
         "SOURCE is not candidate execution: isolated binary T01/T03/T19 must prove header/generation pickup; "
@@ -967,7 +1015,7 @@ def check_up16(rep: Report, src: SourceTree) -> None:
         src.need_window(c, events, f'type: "session.execution.{name}"', f"export type {name.title()} =", (shape,))
     src.need_window(c, events, 'type: "session.execution.interrupted"', "export type Interrupted =", ('reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"])',))
     src.need_window(c, "schema/src/event.ts", "export function durable<", "export function ephemeral<", ("id: ID,", "created: Schema.Finite,", "seq: DurableEnvelope.fields.seq,"))
-    src.need_window(c, "core/src/bus.ts", "const makePayload = (definition: Event.Definition", "function publishAll<", (
+    src.need_window(c, "core/src/bus.ts", "const makePayload = (", "function publishAll<", (
         "id: options?.id ?? Event.ID.create(),", "created: yield* Clock.currentTimeMillis,", "data,",
         "const event = (yield* makePayload(definition, data, options))"))
     execution = "core/src/session/execution.ts"
@@ -981,7 +1029,13 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     need_match(c, settled, execution + ": execution endings", r"SessionEvent\.Execution\.Failed,\s*\{\s*sessionID,",
                "Execution.Failed no longer carries its sessionID")
 
-    publisher = "core/src/session/runner/publish-llm-event.ts"
+    # 2.4.5 renamed the publisher (createLLMEventPublisher → createStreamEventPublisher, LLMEvent → StreamEvent) with
+    # the same publications; the step must create it from the file read here.
+    publisher = src.first_present(STREAM_PUBLISHER)
+    if publisher == STREAM_PUBLISHER[0]:
+        src.need_in(c, "core/src/session/runner/step.ts", (
+            'import { createStreamEventPublisher } from "./publish-stream-event.js"',
+            "const publisher = createStreamEventPublisher(bus, {"))
     src.need_window(c, publisher, "const startAssistant =", "const currentAssistantMessageID =", (
         "bus.publish(SessionEvent.Step.Started, {", "sessionID: input.sessionID,", "assistantMessageID,", "model: input.model,"))
     src.need_window(c, publisher, "const streamed =", "const native =", ("bus.publish(SessionEvent.Step.Streamed, {", "assistantMessageID: yield* startAssistant(),", "sessionID: input.sessionID,"))
@@ -993,7 +1047,9 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     src.need_window(c, publisher, "const contentFragments = (", "const text = contentFragments(", ("bus.publish(events.Ended, {", "assistantMessageID: yield* currentAssistantMessageID(),", "native,"))
     src.need_in(c, publisher, (
         "const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]",
-        'const text = contentFragments("text", SessionEvent.Text)',
+        # 2.4.5 passes a third argument, a callback that mirrors each published text delta into its live view.
+        ('const text = contentFragments("text", SessionEvent.Text)',
+         'const text = contentFragments("text", SessionEvent.Text, '),
         'const reasoning = contentFragments("reasoning", SessionEvent.Reasoning)'))
     step = "core/src/session/runner/step.ts"
     boundary = src.need_window(c, step, "const providerStream =", "const tools = classifyToolExits", ("Effect.ensuring(publisher.flush())",))
@@ -1013,9 +1069,19 @@ def check_up16(rep: Report, src: SourceTree) -> None:
         "OpenAIFreeform.metadata(item.id, custom)", "id: item.call_id,", "providerMetadata: metadata,"))
     src.need_in(c, "ai/src/protocols/openai-freeform.ts", (
         "export const metadata = (itemId: string, custom: boolean) => (custom ? { itemId, custom: true } : { itemId })",))
-    src.need_window(c, responses, "LLMEvent.toolInputStart({", "}),", ("id: item.call_id,",))
-    src.need_window(c, responses, "export const metadataKey = (", "export type StepResult =", (
-        'model.route.providerMetadataKey ?? "openresponses"', "[state.providerMetadataKey]: metadata,"))
+    src.need_window(c, responses, ("LLMEvent.toolInputStart({", "StreamEvent.toolInputStart({"), "}),",
+                    ("id: item.call_id,",))
+    keyed = src.need_window(c, responses, "export const metadataKey = (", "export type StepResult =", (
+        ('model.route.providerMetadataKey ?? "openresponses"', 'Api.record(model.api).metadataKey ?? "openresponses"'),
+        "[state.providerMetadataKey]: metadata,"))
+    if keyed is not None and "Api.record(model.api).metadataKey" in keyed:
+        # 2.4.5 keys native ids by the model API's metadataKey (the OpenAI route no longer names "openai" itself): a
+        # provider binding defaults it to the provider id, and the step's publisher reads them under that same key.
+        src.need_in(c, "ai/src/provider.ts", ("metadataKey: api.metadataKey ?? input.metadataKey ?? input.id",))
+        src.need_in(c, step, (
+            "const providerMetadataKey = Api.record(input.model.model.api).metadataKey ?? input.model.model.provider",))
+        src.need_window(c, step, ("const publisher = createStreamEventPublisher(bus, {",
+                                  "const publisher = createLLMEventPublisher(bus, {"), "})", ("providerMetadataKey,",))
     src.need_window(c, responses, "const onResponseFinish =", "/** Error code and message", ("responseId: event.response.id,",))
 
     src.need_in(c, "plugin/src/promise/event.ts", (
@@ -1080,7 +1146,7 @@ def check_up11(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-effort-chain,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-12 follows variant effort through filtering and resolution to the returned Responses input and the proxy fold; accepts the direct and prefixed input layouts only when both consume the same resolved message chain.,
+#   comment=UP-12 follows variant effort through filtering (route support, or the API protocol's from 2.4.5) and resolution to the compiled Responses input and the proxy fold; context management is read from the options carrier the session request fills (providerOptions, native from 2.4.5); accepts the direct and prefixed input layouts only when both consume the same resolved message chain.,
 # ]
 def check_up12(rep: Report, src: SourceTree) -> None:
     """Guard the consumed effort chain in both the direct and the prefixed Responses input layouts."""
@@ -1088,8 +1154,9 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "UP-12", "SOURCE", "first-turn variant → Message.effort → resolve/apply → configuration_update → proxy fold",
         "U public switchModel; core runner to-llm-message; ai route/client, effort-updates, openai-responses, "
         "open-responses; companion set_model/oc_switch_model and proxy/oc_payload_proxy.py transform_responses_body",
-        "core/src/session/runner/to-llm-message.ts variantEffort/modelSwitched; ai/src/route/client.ts "
-        "prepareRequest/compile; ai/src/effort-updates.ts; ai/src/protocols/openai-responses.ts; "
+        "core/src/session/runner/to-llm-message.ts variantEffort/modelSwitched; core/src/session/model-request.ts "
+        "options carrier; ai/src/route/client.ts prepareRequest/compile; ai/src/effort-updates.ts; "
+        "ai/src/protocols/openai-responses.ts; "
         "ai/src/protocols/open-responses.ts; proxy transform_responses_body",
         "the consumed effort chain changed (variant lowering, route support/filtering before body compilation, "
         "marker/current agreement, or the configuration_update wire shape) — a candidate cannot pass unqualifiedly "
@@ -1119,10 +1186,12 @@ def check_up12(rep: Report, src: SourceTree) -> None:
     src.need_block(c, "ai/src/effort-updates.ts", "export const stripEffortUpdates = (", (
         "effortUpdate(message) === undefined",
     ))
+    # The model's support decides whether markers survive: its route's through 2.4.2, its API protocol's from 2.4.5.
     src.need_window(c, "ai/src/effort-updates.ts", "export const applyEffortUpdates = (",
-                    "export const resolveEffortUpdates", (
+                    "export const resolveEffortUpdates", ((
         "request.model.route.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
-    ))
+        "Api.record(request.model.api).protocol.supportsEffortUpdates?.(request) ? request : stripEffortUpdates(request)",
+    ),))
     src.need_block(c, "ai/src/effort-updates.ts", "export const resolveEffortUpdates = (", (
         "if (updates.at(-1)?.effort !== current) return { request: stripEffortUpdates(request), effort: current }",
         "return { request, effort: updates[0]?.previous }",
@@ -1131,12 +1200,22 @@ def check_up12(rep: Report, src: SourceTree) -> None:
         "applyCachePolicy(",
         "applyEffortUpdates(",
     ))
-    src.need_block(c, "ai/src/route/client.ts", 'const compile = Effect.fn("LLM.compile")', (
-        "const resolved = prepareRequest(request)",
-        "route.body.from(resolved)",
+    # The body is compiled from the prepared request: the route's body through 2.4.2; from 2.4.5 the model API's
+    # protocol body, after resolveModel has read the base URL.
+    compiled = src.need_block(c, "ai/src/route/client.ts", 'const compile = Effect.fn("LLM.compile")', ((
+        "const resolved = prepareRequest(request)", "const resolved = prepareRequest(yield* resolveModel(request))"),
     ))
+    need_match(c, compiled, "ai/src/route/client.ts: compile body",
+               r"(?:route\.body\.from\(resolved\)"
+               r"|const api = Api\.record\(resolved\.model\.api\)\s*const body = yield\* api\.protocol\.body\.from\(resolved\))",
+               "the request body must be compiled from the prepared (effort-filtered) request")
+    # Context management turns updates off. Request options travel as `providerOptions` through 2.4.2 and as `native`
+    # from 2.4.5: the protocol must read the carrier the session request fills, or the option would go unseen.
+    session_request = src.read("core/src/session/model-request.ts") or ""
+    options = ("native" if re.search(r"\n[ \t]*native: Object\.keys\(native\)\.length === 0 \? undefined : native,",
+                                     session_request) else "providerOptions")
     src.need_block(c, "ai/src/protocols/openai-responses.ts", "const supportsEffortUpdates = (", (
-        "request.providerOptions?.contextManagement !== undefined",
+        f"request.{options}?.contextManagement !== undefined",
         'Schema.Literal("pro")',
         # Config's compatibility.supportsEffortUpdates is lifted here (core/src/model-resolver.ts).
         "request.model.capabilities?.reasoning?.updates",
@@ -1269,7 +1348,7 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up14,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Checks hooked input in direct execution and in Code Mode with or without its job callback, plus MCP fetch and replay. H4 binds the registered location-scoped bodyless connect route to its service handler.,
+#   comment=Checks hooked input in direct execution and in Code Mode with or without its job callback, the after hook's error and result reaching the caller, plus MCP fetch and the one same-call replay after a session expiry. H4 binds the registered location-scoped bodyless connect route to its service handler.,
 # ]
 def check_up14(rep: Report, src: SourceTree) -> None:
     """Guard Workflowy key carriage and H4's actual registered connect route on current OpenCode.
@@ -1318,16 +1397,47 @@ def check_up14(rep: Report, src: SourceTree) -> None:
                r"\? executeTool\(found\.registration, found\.id, event\.input, [^\n]*\n\s*"
                r": executeTool\(codemode\.tool, name, event\.input, ctx\)\s*"
                r"const background = yield\* CodeModeJob\.Current\s*"
-               r"return yield\* background\s*\?\s*background\(context, run[,)][^\n]*\n\s*:\s*run\(context\))",
+               r"return yield\* background\s*\?\s*background\(context, run[,)][^\n]*\n\s*:\s*run\(context\)"
+               # 2.4.5: every path (no job, a found tool's job, an execute program's job) still runs `run`, which
+               # executes the hook's event.input; the execute program's options are decoded from that same input.
+               r'|^[ \t]*if \(codemode && \(name === "execute" \|\| found\)\) \{[^\n]*\n(?:[ \t]*//[^\n]*\n)*'
+               r"[ \t]*const run = \(ctx: Tool\.Context\) =>\s*\(found\s*"
+               r"\? executeTool\(found\.registration, found\.id, event\.input, [^\n]*\n\s*"
+               r": executeTool\(codemode\.tool, name, event\.input, ctx, reachable\)\s*"
+               r"\)\.pipe\([^\n]*\n\s*"
+               r"const background = yield\* CodeModeJob\.Current\s*"
+               r"if \(!background\) return yield\* run\(context\)\s*"
+               r"if \(found\) return yield\* background\(context, run\)\s*"
+               r"(?://[^\n]*\n\s*)*"
+               r"const call: [^\n]*= Schema\.decodeUnknownOption\(\s*codemode\.tool\.input,\s*\)\(event\.input\)\s*"
+               r"if \(Option\.isNone\(call\) [^\n]*\) return yield\* run\(context\)\s*"
+               r"return yield\* background\(context, run, [^\n]*\n\s*\})",
                "Code Mode must execute the hook's event.input directly or through the callback used on both job paths")
-    src.need_window(c, "core/src/tool.ts", "const tool = direct.get(name)", 'message: `No tool named', (
-        "executeTool(tool, name, event.input, context)",
+    # 2.4.5 passes the reachable tools as a fifth argument.
+    src.need_window(c, "core/src/tool.ts", "const tool = direct.get(name)", 'message: `No tool named', ((
+        "executeTool(tool, name, event.input, context)", "executeTool(tool, name, event.input, context, reachable)"),
     ))
-    src.need_window(c, "core/src/tool.ts", 'if ("failure" in execution)', "const afterContent =", (
-        'status: "error"', 'hooks.trigger("tool", "execute.after", afterEvent)', "return yield* afterEvent.error",
-        'status: "completed"',
-    ))
-    src.need_window(c, "core/src/mcp/client.ts", 'const { McpOAuth } =', "const url = new URL(config.url)", (
+    if 'if ("failure" in execution)' in (src.read("core/src/tool.ts") or ""):
+        src.need_window(c, "core/src/tool.ts", 'if ("failure" in execution)', "const afterContent =", (
+            'status: "error"', 'hooks.trigger("tool", "execute.after", afterEvent)', "return yield* afterEvent.error",
+            'status: "completed"',
+        ))
+    else:
+        # 2.4.5 reports a failure through `fail`, which returns the after hook's error as a Tool.Error (a hook's own
+        # Tool.Error unchanged), and a success through `complete`, whose content is the after hook's result.
+        src.need_window(c, "core/src/tool.ts", "const fail = Effect.fnUntraced(function* (", "const afterContent =", (
+            'status: "error"', 'hooks.trigger("tool", "execute.after", afterEvent)',
+            "return yield* normalizeToolError(afterEvent.error)",
+            "if (Result.isFailure(execution)) return yield* fail(tool, name, input, context, execution.failure)",
+            'status: "completed"',
+        ))
+        src.need_block(c, "core/src/tool.ts", "function normalizeToolError(error: unknown): Tool.Error {", (
+            "if (error instanceof Tool.Error) return error",))
+        src.need_window(c, "core/src/tool.ts", 'const executeTool = Effect.fn("Tool.execute")(function* (',
+                        "return yield* complete(tool, name, input, context, execution)", (
+            "const execution = yield* execute(runnable, input,",))
+    src.need_window(c, "core/src/mcp/client.ts", 'const { McpOAuth } =',
+                    "McpOAuth.loggedFetch({ server, directory: options.directory }", (
         # 2.2.7 adds an optional OAuth refresh-lock argument after the fields; the fetch path is unchanged.
         'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory: options.directory }",
     ))
@@ -1347,14 +1457,32 @@ def check_up14(rep: Report, src: SourceTree) -> None:
         (f"const base: FetchLike = {unbounded}", "return base(url, init)")))
     src.need_in(c, "core/src/mcp/index.ts", (
         "const fetch = yield* FetchHttpClient.Fetch", "Effect.provideService(FetchHttpClient.Fetch, fetch)"))
-    src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(", "const watch =", (
-        "run(client).pipe(", 'error._tag === "MCP.SessionExpiredError"',
-        "state.client ? run(state.client) : Effect.fail(error)",
-    ))
-    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
+    # A session expiry reconnects and re-runs the same call (same input, so the same Workflowy key) once on the new
+    # client. 2.4.5 runs both attempts through `attempt` (a refused credential ends that client) and also reconnects on
+    # a request the reconnect itself cut off, which MCP.callTool turns into a final failure first (UP-17).
+    recovery = src.need_window(c, "core/src/mcp/connection.ts", "const recovering = <A, E extends Error>(",
+                               "const watch =", ())
+    if recovery is not None and "const attempt = (target: McpClient.Connection) =>" not in recovery:
+        for pattern in ("run(client).pipe(", 'error._tag === "MCP.SessionExpiredError"',
+                        "state.client ? run(state.client) : Effect.fail(error)"):
+            c.need(pattern in recovery, f"core/src/mcp/connection.ts: recovering: missing `{pattern}`")
+    else:
+        need_match(c, recovery, "core/src/mcp/connection.ts: recovering",
+                   r"const attempt = \(target: McpClient\.Connection\) =>\s*run\(target\)\.pipe\(.*?"
+                   r"return attempt\(client\)\.pipe\(\s*Effect\.catchIf\(\s*"
+                   r"\(error\) => error instanceof McpError\.SessionExpiredError\b.*?"
+                   r"replacement \? attempt\(replacement\) : Effect\.fail\(error\)",
+                   "a session expiry must reconnect and re-run the same call once on the replacement client")
+    called = src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")',
+                             "instructions: Effect.fn", (
         "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
-        "target.entry.connection.recovering(target.client, call)",
+        ("target.entry.connection.recovering(target.client, call)",
+         "target.entry.connection.recovering(target.client, once)"),
     ))
+    if called is not None and "recovering(target.client, once)" in called:
+        need_match(c, called, "core/src/mcp/index.ts: MCP.callTool",
+                   r"const once = \(connection: McpClient\.Connection\) =>\s*call\(connection\)\.pipe\(",
+                   "the recovered call must still be the same connection.callTool of the hook's input")
 
     # H4: bind the exported factory's own active expression chain, then its concrete registration in the API chain.
     factory, factory_locus = src.window("protocol/src/groups/mcp.ts", "export const makeMcpGroup")
@@ -1408,8 +1536,9 @@ def check_up14(rep: Report, src: SourceTree) -> None:
     handlers = src.need_block(c, "server/src/handlers/mcp.ts",
                               'export const McpHandler = HttpApiBuilder.group(Api, "server.mcp"', (),
                               body_marker="Effect.gen(function* () {") or ""
+    # 2.4.5 writes the handlers untraced (Effect.fnUntraced); the handler body is the same.
     operation = re.search(r'(?m)^[ \t]+\.handle\(\s*\n?[ \t]*"mcp\.connect",\s*\n?'
-                          r'[ \t]*Effect\.fn\(function\*\s*\(ctx\)\s*\{', handlers)
+                          r'[ \t]*Effect\.fn(?:Untraced)?\(function\*\s*\(ctx\)\s*\{', handlers)
     body = SourceTree._scan_block(handlers, operation.end() - 1) if operation else None
     c.need(body is not None, "McpHandler server.mcp must handle mcp.connect inside its own group")
     if body is not None:
@@ -1422,30 +1551,76 @@ def check_up14(rep: Report, src: SourceTree) -> None:
 #   id=oc-upgrade@check_up17,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-17 guards the seam of mcp-fetch-timeout's tool-layer not-sent retry on OpenCode 2.2: MCP tools registered through the tool editor, the promise adapter's update keeping a replaced execute, and the failure-message chain its exact connection-refused match reads.,
+#   comment=UP-17 guards the seam of mcp-fetch-timeout's tool-layer not-sent retry on OpenCode 2.2+: MCP tools registered through the tool editor, the promise adapter's update keeping a replaced execute, and the failure-message chain its exact connection-refused match reads; every message MCP.callTool can write is tried against the plugin's NOT_SENT_MESSAGE (the refusal must match, possibly-sent failures such as 2.4.5's lost reply never).,
 # ]
 def check_up17(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-17", "SOURCE", "Workflowy not-sent retry at the tool layer",
         "mcp-fetch-timeout's retryNotSent (OpenCode 2.2: the fetch wrapper sees no MCP traffic)",
-        "core/src/tool/mcp.ts; plugin/src/promise/adapter.ts; core/src/mcp/{index,client}.ts",
+        "core/src/tool/mcp.ts; plugin/src/promise/adapter.ts; core/src/mcp/{index,client}.ts; "
+        "plugins/mcp-fetch-timeout.ts NOT_SENT_MESSAGE",
         "a refused Workflowy call may no longer be retried (the wrap is not applied or the refusal no longer "
-        "matches), never retried wrongly; review the plugin's NOT_SENT_MESSAGE and its wrap before upgrading",
+        "matches), or a failure of a call that may have been sent would match the retry; review the plugin's "
+        "NOT_SENT_MESSAGE and its wrap before upgrading",
         "source only: Bun's ECONNREFUSED text and the transform order are runtime facts, pinned by "
         "scripts/test_workflowy_notsent_retry.mjs and shown on a throwaway 2.2.6 server",
     )
-    src.need_window(c, "core/src/tool/mcp.ts", "yield* tools.transform((editor) => {", "Effect.forkScoped", (
-        "editor.add({", "options: { namespace: namespace(tool.server)", "execute: (input, context) =>",
+    registration = src.need_window(c, "core/src/tool/mcp.ts", "yield* tools.transform((editor) => {",
+                                   "Effect.forkScoped", (
+        "editor.add({", "execute: (input, context) =>",
         '"MCP.ToolCallError": (error) => new ToolFailure({ message: error.message })',
     ))
+    # 2.4.5 writes the options over several lines (Code Mode now marks read-only and idempotent tools repeatable).
+    need_match(c, registration, "core/src/tool/mcp.ts: MCP tool registration",
+               r"options: \{\s*namespace: namespace\(tool\.server\)",
+               "MCP tools must still be registered under their server's namespace")
     src.need_window(c, "plugin/src/promise/adapter.ts", "host.tool.transform((editor) =>", "remove: editor.remove,", (
         "update: (id, update) =>", "execute: promiseExecutor(tool.execute)",
         "executePromiseTool(value, input, context)",
     ))
-    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
-        'message: `MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`',
-        '.recovering(target.client, call).pipe(failed("server"))',
+    called = src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")',
+                             "instructions: Effect.fn", (
+        NOT_SENT_TEMPLATE,
+        ('.recovering(target.client, call).pipe(failed("server"))',
+         '.recovering(target.client, once).pipe(failed("server"))'),
     ))
+    if called is not None:
+        check_not_sent_messages(c, src, called)
+
+
+# The one generic ToolCallError message; a refused connection reaches the tool layer as this text alone.
+NOT_SENT_TEMPLATE = '`MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`'
+# Bun's refusal as describe() renders it: a runtime fact, pinned by scripts/test_workflowy_notsent_retry.mjs.
+REFUSED_DETAIL = "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+
+
+def check_not_sent_messages(c: Check, src: SourceTree, called: str) -> None:
+    """Every ToolCallError message MCP.callTool can write, against the plugin's NOT_SENT_MESSAGE: a refused Workflowy
+    call (the generic message with the refusal) is still retried, and no other message is, since those calls may have
+    been sent (2.4.5's "lost its reply" and "interrupted when the connection was replaced" say so)."""
+    plugin = src.read("plugins/mcp-fetch-timeout.ts", root="repo") or ""
+    found = re.search(r"^const NOT_SENT_MESSAGE = /(.+)/$", plugin, re.M)
+    if not found:
+        c.need(False, "plugins/mcp-fetch-timeout.ts: `const NOT_SENT_MESSAGE = /…/` not found")
+        return
+    not_sent = re.compile(found.group(1))
+    templates = re.findall(r'`MCP tool "\$\{input\.name\}"[^`]*`', called)
+
+    def say(template: str, owner: str, detail: str) -> str:
+        text = (template.strip("`").replace("${input.name}", "node").replace("${owner}", owner)
+                .replace("${server}", "workflowy").replace("${error.message}", detail))
+        return re.sub(r"\$\{[^}]*\}", "x", text)
+
+    for template in templates:
+        if template == NOT_SENT_TEMPLATE:
+            c.need(not_sent.search(say(template, "server", REFUSED_DETAIL)) is not None,
+                   "core/src/mcp/index.ts: a refused Workflowy call's message no longer matches "
+                   "plugins/mcp-fetch-timeout.ts NOT_SENT_MESSAGE: it would not be retried")
+        else:
+            for owner in ("server", "client"):
+                c.need(not_sent.search(say(template, owner, REFUSED_DETAIL)) is None,
+                       f"core/src/mcp/index.ts: {template} matches NOT_SENT_MESSAGE: a call that may have been sent "
+                       "would be retried")
     src.need_window(c, "core/src/mcp/client.ts", "const describe = (error: unknown) => {", "const isTransient", (
         '"code" in error && typeof error.code === "string"',
         "return detail && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message",
@@ -1457,7 +1632,8 @@ def check_up18(rep: Report, src: SourceTree) -> None:
     c = rep.check(
         "UP-18", "SOURCE", "GET /api/debug/location lists loaded {directory} records without booting",
         "the Manager App activity sweep reads loaded locations only through this endpoint",
-        "protocol/src/groups/debug.ts; server/src/handlers/debug.ts; schema/src/location.ts",
+        "protocol/src/groups/debug.ts; server/src/handlers/debug.ts; schema/src/location.ts; "
+        "core/src/location-service{-map,s}.ts (2.4.5's keys)",
         "loaded directories may disappear, or listing may boot a location; the sweep fails safe "
         "(unknown shell marks, never the old all-folders sweep) but review before upgrading",
         "source only: not a live GET; a newly named boot call kept beside RcMap.keys would not be caught",
@@ -1475,8 +1651,17 @@ def check_up18(rep: Report, src: SourceTree) -> None:
         c.need(False, 'server/src/handlers/debug.ts: region `"debug.location",` … '
                '`"debug.location.evict",` not found — unrecognized source region')
     else:
-        c.need("return Array.from(yield* RcMap.keys(locations.rcMap))" in handler,
-               f"{locus}: missing `return Array.from(yield* RcMap.keys(locations.rcMap))`")
+        listed = ("return Array.from(yield* RcMap.keys(locations.rcMap))", "return yield* locations.keys")
+        c.need(present(handler, listed), f"{locus}: missing {shown(listed)}")
+        if listed[1] in handler:
+            # 2.4.5 lists through the map's own `keys`: the Locations with a cached instance, read from the resource
+            # cache's keys, so listing still boots nothing.
+            src.need_in(c, "core/src/location-service-map.ts", (
+                "/** The Locations with any cached instance, each once. */\n  readonly keys: Effect.Effect<readonly Location.Ref[]>",))
+            src.need_window(c, "core/src/location-services.ts", "const cached = ", "\n", (
+                "const cached = Effect.map(RcMap.keys(inner.rcMap), (keys) => Array.from(keys))",))
+            src.need_in(c, "core/src/location-services.ts", (
+                "keys: Effect.map(cached, (keys) => Array.from(MutableHashSet.fromIterable(keys.map((key) => key.ref)))),",))
         for forbidden in ("locations.get(", "contextEffect(", "LocationServiceMap.get(", "invalidate("):
             c.need(forbidden not in handler,
                    f"{locus}: `{forbidden}` is present and must not be (listing must not boot or evict)")
@@ -1503,7 +1688,8 @@ def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
         'the catalog may no longer exclude an old account or refresh on read; review switch readiness before upgrading',
         'source only: status is catalog-only; the Manager owns the next real switch and exact-model acceptance',
     )
-    src.need_block(c, 'server/src/handlers/model.ts', 'Effect.fn(function* (ctx)', (
+    # 2.4.5 writes the handler untraced (Effect.fnUntraced); its body is the same.
+    src.need_block(c, 'server/src/handlers/model.ts', ('Effect.fn(function* (ctx)', 'Effect.fnUntraced(function* (ctx)'), (
         'const models = yield* Model.Service', 'response(models.available(ctx.query.types))',
     ))
     src.need_block(c, 'server/src/location.ts', 'export function requestRef(', (
@@ -1546,23 +1732,38 @@ def check_restart_continuity(rep: Report, src: SourceTree) -> None:
         'const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS',
         'The server restarted while you were working. Continue from where you left off without repeating completed work.',
     ))
-    src.need_block(c, 'core/src/session/execution/restart.ts',
-                   'const prepareResume = Effect.fnUntraced(function*', (
+    prepare = src.need_block(c, 'core/src/session/execution/restart.ts',
+                             'const prepareResume = Effect.fnUntraced(function*', (
         'const attempts = yield* store.countResume(sessionID)',
         'if (attempts > maxAttempts)',
-        'SessionEvent.Execution.Failed', 'store.release(sessionID)',
+        'SessionEvent.Execution.Failed',
         'text: CONTINUE_AFTER_SERVER_RESTART', 'metadata: { notice: "restart" }',
     ))
+    # The exhausted turn's claim is released atomically with its Failed event (2.4.5 passes the event's seq).
+    need_match(c, prepare, 'core/src/session/execution/restart.ts prepareResume',
+               r'\{ commit: \((?:seq)?\) => store\.release\(sessionID(?:, seq)?\) \}',
+               'an exhausted turn must release its claim in the commit of its Execution.Failed event')
     # The sweep runs to the module's node; 2.3 also clears `suspended` in a finalizer before the resumes.
     resume, locus = src.window('core/src/session/execution/restart.ts',
                                'resumeSuspendedSessions: Effect.gen(function*', 'export const node = makeGlobalNode(')
     # Each resume is gated by its own counted attempt (2.2), or only the suspended sessions prepareResume admits
-    # are resumed (2.3).
+    # are resumed (2.3). 2.4.5 filters through a predicate that keeps Code Mode children out (their script's wait
+    # resumes them) and otherwise returns prepareResume's verdict.
     need_match(c, resume, locus or 'core/src/session/execution/restart.ts',
                r'store\.listSuspended\(\).*?execution\s*\.resume\(sessionID\).*?Effect\.when\(prepareResume\(sessionID\)\)'
                r'|const (\w+) = yield\* Effect\.filter\(\s*\(yield\* store\.listSuspended\(\)\).*?,\s*prepareResume,?\s*\)'
-               r'.*?Effect\.forEach\(\s*\1,.*?execution\.resume\(sessionID\)',
+               r'.*?Effect\.forEach\(\s*\1,.*?execution\.resume\(sessionID\)'
+               r'|const (\w+) = yield\* Effect\.filter\(\s*\(yield\* store\.listSuspended\(\)\)[^\n]*\n\s*'
+               r'Effect\.fnUntraced\(function\* \(sessionID\) \{.*?return yield\* prepareResume\(sessionID\)\s*\}\),?\s*\)'
+               r'.*?Effect\.forEach\(\s*\2,.*?execution\.resume\(sessionID[,)]',
                'suspended turns must reach execution.resume through the counted prepareResume consumer')
+    predicate = re.search(r'Effect\.filter\(\s*\(yield\* store\.listSuspended\(\)\)[^\n]*\n\s*'
+                          r'Effect\.fnUntraced\(function\* \(sessionID\) \{', resume or '')
+    if predicate is not None:
+        body = SourceTree._scan_block(resume, predicate.end() - 1) or ''
+        admitted = {value.strip() for value in re.findall(r'\breturn\b([^\n]*)', body)}
+        c.need(admitted <= {'false', 'yield* prepareResume(sessionID)'},
+               f"{locus}: the resume filter must admit a session only through prepareResume (returns {sorted(admitted)})")
     src.need_block(c, 'server/src/process.ts', 'const installRestartContinuity = Effect.fnUntraced(function*', (
         'Effect.forkScoped(restart.resumeSuspendedSessions)',
     ))
@@ -1650,8 +1851,10 @@ def check_pty_handoff(rep: Report, src: SourceTree) -> None:
         'record !== undefined && record.expiresAt > Date.now() && (current === undefined || same(record.source, current))',
         'OPENCODE_PTY_HANDOFF: handoff == null ? undefined : JSON.stringify(handoff)',
         'return left.id === right.id && left.pid === right.pid && left.url === right.url'))
-    src.need_in(c, 'client/src/service-probe.ts', (
-        'join(process.env["XDG_STATE_HOME"] ?? join(homedir(), ".local", "state"), "opencode", "service.json")',))
+    # 2.4.5 reads an empty XDG_STATE_HOME as unset (`||`), as service_registration() in our script always has.
+    src.need_in(c, 'client/src/service-probe.ts', ((
+        'join(process.env["XDG_STATE_HOME"] ?? join(homedir(), ".local", "state"), "opencode", "service.json")',
+        'join(process.env["XDG_STATE_HOME"] || join(homedir(), ".local", "state"), "opencode", "service.json")'),))
     src.need_in(c, 'client/src/effect/service.ts', (
         'const env = yield* Effect.tryPromise(() => PtyHandoff.environment(options.file ?? fallback(), options.env))',
         'return spawnServiceContender(command, args, env)'))
@@ -1662,8 +1865,32 @@ def check_pty_handoff(rep: Report, src: SourceTree) -> None:
     # The old server leaves handed shells running; the new one takes them back and notifies their owners.
     src.need_in(c, 'core/src/persistent-pty/index.ts', ('handoffPrepared: () => Date.now() < handoffExpiresAt,',
                                                        'if (prepared) handoffExpiresAt = prepared.expiresAt'))
-    src.need_in(c, 'core/src/tool/plugin/shell.ts', ('shell.handoffPrepared() ? Effect.void : shell.stop(info.id, "killed")',
-                                                    'shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id)'))
+    plugin = src.read('core/src/tool/plugin/shell.ts') or ''
+    if 'shell.handoffPrepared(info.id)' not in plugin:
+        src.need_in(c, 'core/src/tool/plugin/shell.ts', (
+            'shell.handoffPrepared() ? Effect.void : shell.stop(info.id, "killed")',
+            'shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id)'))
+    else:
+        # 2.4.5 asks per shell (a daemon-run shell while the daemon holds a ticket), and the call's interrupt runs the
+        # durable shell's cancel, which returns before stopping a shell being handed over.
+        src.need_in(c, 'core/src/shell.ts', (
+            'handoffPrepared: (id) => daemonRuns?.get(id) !== undefined && daemon.handoffPrepared(),',))
+        interrupted, _ = src.window('core/src/tool/plugin/shell.ts', 'shell.handoffPrepared(info.id)',
+                                    'shell.stop(info.id, "killed")')
+        need_match(c, interrupted, 'core/src/tool/plugin/shell.ts: job interrupt',
+                   r'\Ashell\.handoffPrepared\(info\.id\)\s*\?\s*Effect\.void\s*:\s*shell\.stop\(info\.id, "killed"\)\Z',
+                   'an interrupted job must leave a shell being handed over running')
+        cancel = src.need_window(c, 'core/src/tool/plugin/shell.ts', 'const cancel = (data: Data) =>',
+                                 'const decodeData', ())
+        need_match(c, cancel, 'core/src/tool/plugin/shell.ts: call cancel',
+                   r'if \(!data\.automation && shell\.handoffPrepared\(data\.shellID\)\) return\n.*?'
+                   r'jobs\.cancel\(data\.shellID\)',
+                   'a cancelled call must return before stopping a shell being handed over')
+        durable, _ = src.window('core/src/tool/plugin/shell.ts', 'const execute = Tool.durable<', 'onSome: cancel,')
+        need_match(c, durable, 'core/src/tool/plugin/shell.ts: durable shell call',
+                   r'\n[ \t]*cancel: \(data, _context\) =>\s*'
+                   r'Option\.match\(decodeData\(data\), \{\s*onNone: \(\) => Effect\.void,\s*onSome: cancel,\Z',
+                   "the durable shell call's cancel must be the handoff-aware cancel")
     src.need_window(c, 'core/src/session/runner/step.ts', 'input.handoffPrepared?.() === true',
                     'return yield* Effect.interrupt', ())
     src.need_window(c, 'core/src/session/execution/restart.ts', 'const recoverShellJob = Effect.fnUntraced(function* (',
