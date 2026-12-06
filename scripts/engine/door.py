@@ -80,9 +80,9 @@ class Adapter(Protocol):
 
 # @beacon[
 #   id=engine@Door,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The engine's single keyed delivery door composes shared labels and stamps, retains store.once intent before sending through the Claude OpenCode or Antigravity adapter, and reconciles the exact message id and body; pending or uncertain input is never replaced, while a definite first-attempt refusal frees its key for the existing caller retry.,
+#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry. Callers own settlement and retry cadence.,
 # ]
 class Door:
     """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy."""
@@ -361,9 +361,9 @@ def _claude_native(receipt: dict) -> Native:
 
 # @beacon[
 #   id=engine@AgyAdapter,
-#   slice_labels=opc-engine,opc-manager,opc-claude-seats,
+#   slice_labels=opc-engine,opc-manager,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=The single native Door adapter for Managers and future standing consumers: exact UUID lookup before idle admission, shared agy_send and same-execution resume, typed busy as unsent retry, and consumed completed uncertain or accepted receipt translation without replay or a current-generation lookup gate.,
+#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup, observing idle admission and the shared same-execution send or resume path. Busy first attempts remain unsent for caller retry; accepted, completed and uncertain receipts retain their original identity across generations without replay. Receipt settlement is an exact lookup, not a new send or current-generation-only query.,
 # ]
 class AgyAdapter:
     """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""

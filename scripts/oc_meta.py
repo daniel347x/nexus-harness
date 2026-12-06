@@ -100,9 +100,9 @@ def members(handles, *, meta=None) -> tuple[set, list]:
 
 # @beacon[
 #   id=oc-meta@members_now,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-host-callers,
 #   kind=ast,
-#   comment=Who is in this program and how each one is now, for a reader about to act on the answer (the seal's quiescence, spec VXED27 §5 M7): Meta's program(p, fresh=True) (its members: both backends' sessions under its key, its registry's, the ones its index links to them, the sessions History pruned) and sessions(members and also, fresh=True) (each read from its backend now), asked on a worker thread so a caller inside a running event loop is safe. → (ProgramView, {id: SessionView}); raises as the questions do.,
+#   comment=Read fresh program membership, then fresh state for those members and explicit extra ids on one worker thread, safely outside a running caller event loop. Program discovery spans all three backends plus indexed and History members; state refresh can read each native member again. Return the ProgramView and per-id SessionViews with their source coverage; fresh answers do not persist the index.,
 # ]
 def members_now(handle, also=(), *, meta=None):
     """(``program(handle, fresh=True)``, ``sessions(its members and also, fresh=True)``) from ``meta`` (default:
@@ -121,7 +121,7 @@ def members_now(handle, also=(), *, meta=None):
 #   id=oc-meta@on_sockets,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=Which sessions were ever on these sockets, for a command-line reader that shows them (spec VXED27 §5 "sessions on a socket": telemetry's job family): Meta's socket(s).sessions (its index, else both backends read now; oc_seat.socket_rows' rule behind it), asked on a worker thread as members is. → (session ids, the sockets it could not answer whole: a lower bound, never none); a socket no source has is none.,
+#   comment=Read sessions attributed to named AP sockets through Meta on one worker thread: indexed membership first, with cold discovery across all three offered backends when needed. Return ids and the sockets whose membership could not be read whole as a lower bound, never an empty proof. Handles without a socket core are not queried.,
 # ]
 def on_sockets(handles, *, meta=None) -> tuple[set, list]:
     """(the ids of every session ever on these sockets, ``[[handle], …]`` for each socket Meta could not answer whole)
@@ -157,7 +157,7 @@ def kinds(handles, *, meta=None) -> dict:
 #   id=oc-meta@lines,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The line each of these sessions is on, for a display reader (spec VXED27 §25 M2: the usage ledger's session lines): Meta's session(s).line from one batch read of its index (sessions(ids): the line its start or a later follow-up stamped, else its socket's title through Meta's one parser), never a fresh read. → {id: line}; a session Meta places on no line, or Meta unreadable, is absent (the reader keeps its own reading for unstamped history, never a guess).,
+#   comment=Read indexed session lines in one non-fresh Meta batch for display and usage attribution. Lines come from typed launch or follow-up stamps and indexed leg evidence, not socket-title parsing. Omit sessions with no known line or an unavailable Meta answer so the reader can retain its own unstamped-history evidence.,
 # ]
 def lines(ids, *, meta=None) -> dict:
     """{session id: its line} for each of ``ids`` Meta's index places on a line, from ``meta`` (default:
@@ -1091,9 +1091,9 @@ def kindless(meta, since=None) -> dict:
 
 # @beacon[
 #   id=oc-meta@main,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=oc.sh meta: overview me session program socket changes rebuild backfill export and compare plus stored record kind and kinds intentional retype with prose file twins backfill-kinds and the journal's kindless births grouped by creator; every verb supports JSON and every read or dry run opens the store read-only.,
+#   comment=Route the Meta CLI's overview, session, socket, program, changes, rebuild, backfill, export and comparison questions. Kind and kinds read stored record classifications, retype records an intentional kind change, backfill-kinds types absent records, and kindless audits journal births by creator; these are not socket landing queries. Every verb supports JSON, and reads or dry runs open the store read-only.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):

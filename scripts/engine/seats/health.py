@@ -80,9 +80,9 @@ def keeper(store) -> dict | None:
 
 # @beacon[
 #   id=engine-seats@health,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=One reading per role (§16): unknown when the keeper's last pass is over five minutes old; else from the open tenure (an elected role's derived holder, the watch's being the inbox's while no page holds it), the queue (an item new past the nudge time, a batch due and not out), the wake duties (not done ten minutes after due) and, with check_host, the holder's liveness: covering · starting (within grace) · overdue (the one reason) · stopped · unknown. Feeds oc.sh managers, standing health, the App, the agents' status shims and the manager address.,
+#   comment=Read one role's tenure, queue and duty health, qualifying every role as unknown when the keeper heartbeat is stale. Explicit check_host reads that holder's shared lifecycle even while idle; separate roles can observe the same elected holder again. The keeper coverage step disables host checks. Return covering, starting, overdue, stopped or unknown for standing displays and routing.,
 # ]
 def health(seats, role: str, *, now: float | None = None, check_host: bool = True, alive=None) -> Health:
     """The role's one reading. ``alive(session) → (bool | None, why)`` replaces the backend read (tests)."""

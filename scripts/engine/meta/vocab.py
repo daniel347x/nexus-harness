@@ -71,9 +71,9 @@ LINE_MAX = 200     # characters of a line kept (a label or a send stamp's value 
 
 # @beacon[
 #   id=engine-meta@Start,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=Where a new session stands, stated once by the script that starts it (spec VXED27 §25 M2): kind, the launch stamp its launcher decided, program, socket, line (--line, else its socket's title at that moment), the seat that started it, its program's Conductor (id and number; a Conductor's own number), Manager Session, quick, seat role, fresh, pre-pass and a fork's lineage. vocab.opencode and vocab.claude spell it for the backend.,
+#   comment=Carry the launcher's typed kind, launch stamp, program, socket, parent, Conductor identity and number, Manager Session, seat role, freshness and fork relationships into each backend's vocabulary. Line comes from explicit --line or typed dispatch.line, never socket-title text. This records launch attribution, not native liveness or result completion.,
 # ]
 @dataclass(frozen=True)
 class Start:
@@ -84,7 +84,7 @@ class Start:
     stamp: dict = field(default_factory=dict)
     program: str | None = None             # [ap:CORE]
     socket: str | None = None              # the socket whose note is its job
-    line: str | None = None                # the line its work is on (spec §1): --line, else its socket's title's
+    line: str | None = None                # the work line: explicit --line or typed dispatch.line, never socket-title text
     parent: str | None = None              # the seat that started it (a helper's lead), its exact id
     conductor: tuple | None = None         # (id or None, number)
     manager_session: str | None = None     # the Manager Session that launched it
@@ -249,7 +249,7 @@ def metadata_of(record: dict) -> dict:
 #   id=engine-meta@line_of,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The line a session's start stamped (spec VXED27 §4 its socket, line and leg: the stamp first), from an OpenCode session or its metadata, a Claude record or its labels; None when its start stamped none (Meta then reads its socket's title).,
+#   comment=Read and normalize a typed line from session metadata, host launch labels or the source record itself. Return none when no line was stamped; this helper never derives a line from socket-title text.,
 # ]
 def line_of(source) -> str | None:
     """The stamped line of a session (OpenCode: ``metadata.line``; Claude: ``labels.line``), given the session, the

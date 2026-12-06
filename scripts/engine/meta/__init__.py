@@ -130,7 +130,7 @@ class NoSuchSocket(LookupError):
 #   id=engine-meta@Meta,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses (a program's status paused, and its pause, from rules.pause_now: U03 2UPBBM; what it waits on, its milestones and its stop episode in records.waits, .milestones and .stop: rules.program_records at index time from the same card read, rules.finish_records at view time with the optional waits hand-in, U04 06TT8A); step(now) is the keeper's one look at the four feeds (Claude cards, OpenCode sessions, Antigravity cards, the write journal; Neon Piece 1: an agy- session is a first-class session, UNKNOWN while its host is silent, unsure or does not offer the feed) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone · pause.changed in the same meta transaction.,
+#   comment=Answer session, socket, program, overview and change questions from the rebuildable index with explicit coverage and problems. The keeper ingests three runtime feeds and the Workflowy journal; shared rules derive ownership, lifecycle, pause, waits, milestones and stop records. Cold and fresh views can read sources without persisting their answers; stored Antigravity cards are not live transcript observations.,
 # ]
 class Meta:
     """The read model over one store. ``feeds`` (tests): ``{claude, opencode, journal, records}`` adapters (default:
@@ -175,9 +175,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@step,
-    #   slice_labels=opc-engine,
+    #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Read the four feeds once per keeper pass with independent failure reporting (Claude cards, OpenCode sessions, Antigravity stored cards — not offered without an error when the host predates antigravity_feed and phase changes while idle emit seat.ended with stored native facts — and the Workflowy write journal). Journal births become source birth rows before the existing first-sight inference in the same meta transaction; births replace guesses only and unreadable facts leave inference running. Existing ownership input phase registry card children socket history rehydration turn-end pause and export rules remain with their original owners; unread Workflowy observations retain their cursor. Returns did and errors.,
+    #   comment=Poll Claude cards, OpenCode sessions and active ids, Antigravity stored cards, and the Workflowy journal once per keeper pass with bounded paging and independent coverage. Plan changed-session detail reads and commit ownership, leg observations, kind births and cursors through one Meta transaction. Empty feeds are polled too; one logical read can make several requests. Births replace inference only; caught per-record errors remain findings rather than a universal completion receipt, and keeper deadline misses retain unread journal work.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once; persist birth kinds before fallback inference in the same meta transaction.
@@ -551,6 +551,12 @@ class Meta:
             report["did"].append(f"opencode history: {said['indexed']} older session(s) indexed; {_whole(whole)}")
         return said
 
+    # @beacon[
+    #   id=engine-meta@_plan,
+    #   slice_labels=opc-engine,opc-host-callers,
+    #   kind=ast,
+    #   comment=Plan ownership and events for changed sessions. Read new inputs when due and recheck non-busy turn ends after busy, input, waiting, unknown or native phase changes; retain unread phases for the next pass. First-sight history establishes a baseline without announcing old work. Detail reads scale with affected sessions; only OpenCode input reads have the per-pass session budget.,
+    # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
         A session seen for the first time is news (``seat.started``, its inputs) only when it is new since the
@@ -655,7 +661,7 @@ class Meta:
     #   id=engine-meta@_owners,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one place Meta builds the ownership ladder (spec VXED27 §4 a session's program: registry binding, launch stamp, parent link, title flagged; point 2 of XIQ2GU), for the step and every cold read alike: over these sessions, their linked ancestors (the index's; with fetch, a cold read's, each read from its backend when the index lacks it) and every program's registry bindings (the index's, overlaid by the registries read now). → rules.RunningOwners; _own turns its Owner into a session's answers.,
+    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors from their backends through the bounded link walk; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
     # ]
     def _owners(self, rows: dict[str, dict], *, roots: dict[str, list] | None = None,
                 fetch: bool = False) -> rules.RunningOwners:
@@ -730,6 +736,12 @@ class Meta:
                 out.setdefault(tenure.session, role)
         return out
 
+    # @beacon[
+    #   id=engine-meta@_records,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=Re-read tracked roots, direct-child arrivals and already indexed socket nodes on accepted journal writes, coalescing each affected record within the pass. Child writes refresh local card files. Ordinary read errors remain reported findings; only the keeper deadline explicitly holds this journal cursor for retry.,
+    # ]
     def _records(self, lines: list[dict], now: float, report: dict, *, infer=None) -> "_Plan":
         """Journal lines under a tracked root: its registry and records, its children or one socket re-read once this
         pass; a write to one of the root's children (its 📇 card among them) re-reads the card's local file only. An
@@ -884,6 +896,12 @@ class Meta:
         out.programs[handle] = {**row, "records": {**records, **fresh, "read_at": now}, "updated_at": now}
         out.touched.add(handle)
 
+    # @beacon[
+    #   id=engine-meta@_read_children,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=Discover AP-bearing direct root children with prog-result in their names as initially dispatched legs, retaining indexed status for known rows. Optionally infer absent AP kinds in the same loop. This is not recursive nested-socket discovery, and title status words never establish completion.,
+    # ]
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
                        every: bool = False, infer=None) -> None:
         """A root's children by title: a child with its own leading AP and ``#prog-result`` is a leg (its title's
@@ -924,6 +942,12 @@ class Meta:
                                                         "previous": None, "line": row["line"], "leg": row["leg"]}))
             out.touched.add(handle)
 
+    # @beacon[
+    #   id=engine-meta@_read_socket,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=Read a socket note and project its newest literal report marker, human pointer, node identity and observation clocks into a leg row. Announce status changes only when requested; history reads invent no start or landing time. Heading-based landing is neither a note revision hash nor a native terminal receipt.,
+    # ]
     def _read_socket(self, socket: str, out: "_Plan", now: float, *, announce: bool = True) -> bool:
         """One socket re-read (over the row this pass already holds, else the index's): its status and heading from its
         real marker headings, its landing marks (R7), and its node as the read names it (W6: a row an earlier engine
@@ -1077,9 +1101,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@Meta.session,
-    #   slice_labels=opc-seat-lifecycle,
+    #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Backing read for oc.sh meta session [--fresh]: reads cached SQLite index by default, cold-reads on index miss, and when fresh=True reads the single session directly via feed.phase (seat_turn.turn_end) for 100% parity with oc.sh seat state without mutating SQLite.,
+    #   comment=Read one session from SQLite or a cold source. Fresh mode reads backend phase and source facts without updating the index, then applies Meta vocabulary and coverage rules. Antigravity phase and record questions each select a stored card, making two exact-id reads without live transcript observation; this is not an atomic snapshot or universal seat-state parity.,
     # ]
     def session(self, id: str | None = None, *, fresh: bool = False) -> SessionView:  # noqa: A002 — §3's name
         sid = id or calling_session()
@@ -1169,7 +1193,7 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Question 1 for many sessions at once (a reader that shows thousands: the snapshot): the index read in chunks of BATCH, the coverage and the four standing holders read once, never one session() per session (each reads the holders); an id the index does not hold answers place and state UNKNOWN with its coverage (never a cold read per session, never idle). fresh=True (a reader about to act on a session's state: a delete's last look, the seal's quiescence) reads every asked session from its backend now: an indexed one's busy (OpenCode's active set once, a Claude session by id), one the index lacks read whole by id (place UNKNOWN; ended when no backend has it, as for a session History pruned); a backend unread then reads silent, so its sessions read UNKNOWN. → {id: SessionView}.,
+    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
     # ]
     def sessions(self, ids, *, fresh: bool = False) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
@@ -1195,9 +1219,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@Meta._busy_now,
-    #   slice_labels=opc-seat-lifecycle,
+    #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Batch fresh refresh for Meta.sessions(fresh=True): checks OpenCode active + batch shells() (fail-closed to silent) + owned_watches (confirming waiting exit via feed.phase), Claude card is_waiting + owned_watches, and Antigravity stored Runtime.card updating busy, archived, phase, phase_at, and facts on indexed rows so stale gone/UNREAD never override fresh cards.,
+    #   comment=Refresh an in-memory session batch: share OpenCode active and shell reads, use owned watches and phase checks to confirm waiting exits, and read Claude cards per id with waiting classification. Select one stored Antigravity card per id and replace phase and facts without observing live transcripts. Backend failures qualify coverage rather than proving idle; no index row is persisted here.,
     # ]
     def _busy_now(self, ids, rows: dict) -> dict:
         """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place:
@@ -1283,6 +1307,12 @@ class Meta:
                 rows[sid] = {**rows.get(sid, {}), **said}
         return read
 
+    # @beacon[
+    #   id=engine-meta@socket,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=Read an indexed socket and its attributed sessions or make an unindexed read-only source observation. A cold socket without known sessions selects every offered backend and can hydrate missing ancestors. Preserve coverage and unknown evidence; returning a view does not persist a leg row.,
+    # ]
     def socket(self, handle: str) -> SocketView:
         socket = rules.program_handle(handle) or str(handle)
         leg = index.leg(self.store, socket)
@@ -1331,9 +1361,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@program,
-    #   slice_labels=opc-engine,
+    #   slice_labels=opc-engine,opc-program-core,
     #   kind=ast,
-    #   comment=Question 3 (spec VXED27 §3): one program from the index, or read fresh from its sources (fresh=True, or a program the index lacks). Its members on both paths: the index's, those a fresh read finds now, and the sessions History pruned from their backends (Meta's History adapter, M8; coverage history). A cold read's sessions known only through a link (a child by its parent) come from the index, so its coverage linked says whether that index is current (ok · stale since T · silent: never read): the seal reads it before trusting the members whole.,
+    #   comment=Read one program from the index or its sources when fresh or unindexed. Join indexed members, freshly discovered sessions and History-pruned members through shared ownership rules, with linked-index coverage qualifying cold membership. Return records, tenures, legs and optional shape without persisting fresh source answers.,
     # ]
     def program(self, handle: str, *, shape: bool = False, fresh: bool = False) -> ProgramView:
         p = rules.program_handle(handle) or str(handle)
@@ -1617,9 +1647,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@_fresh_program,
-    #   slice_labels=opc-engine,
+    #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its legs, and its members judged by the same ladder as the index (point 2 of XIQ2GU). Its legs (W6): every #prog-result child the listing gives now, an indexed one over its index row (its title's status, else the index's), and the index's legs the listing no longer has; an open leg's note decides its status, at most FRESH_NOTES read, those whose status is still their title's first, then newest first; one left unread keeps noted empty, so the view says it may have landed. Its members: the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first), the index's own members and every session the index links to those (a child by its parent, transitively: the step may have judged it before its parent's binding was read), through _owners with this registry read now; only a session the ladder gives this program is a member (a child stamped for another program stays there). Its records, waits, milestones and stop included (U04), are _program_row's over this read's one card read, the index row's records as their previous. Nothing is written.,
+    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder; the program view subsequently adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving coverage for unavailable evidence. Fresh source answers never write the index.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
@@ -1971,7 +2001,7 @@ def _gone(sid: str, backend: str) -> dict:
 #   id=engine-meta@_state,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Meta session state projection (UNKNOWN on silent/not_offered coverage or UNREAD phase, else ended, busy, waiting, or idle); delegates Antigravity rows to _agy_state.,
+#   comment=Project Meta session rows into ended, busy, waiting, idle or UNKNOWN. Silent coverage is unknown for every backend; not-offered coverage is unknown specifically for Antigravity. Native rows delegate to _agy_state; non-native unread phases remain unknown rather than idle.,
 # ]
 def _state(row: dict | None, coverage: dict | None = None) -> Reading:
     if not row:
@@ -1997,7 +2027,7 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
 #   id=engine-meta@_agy_state,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Meta Antigravity state projection from stored card facts: maps archived/gone to ended; for owner==gone distinguishes unproved absence (occupied!=False -> busy), settled done (-> ended), crashed unsettled attention (-> attention), and unknown; for owned maps attention to attention (Bug-2 occupied mask deleted) and preserves waiting distinct from busy and idle.,
+#   comment=Project Antigravity stored cards into Meta state: archived or missing records end; gone owners remain busy without positively released occupancy, otherwise settled done ends and faults need attention. Owned waiting, attention and unknown stay distinct from busy and idle. These are stored source facts, not a fresh process-exit observation.,
 # ]
 def _agy_state(row: dict) -> Reading:
     """An Antigravity session's state from the host's stored facts on its row."""

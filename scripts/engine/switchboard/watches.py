@@ -631,6 +631,12 @@ class Watches:
             self._native(w, facts, pending or {})
         return facts
 
+    # @beacon[
+    #   id=engine-sb@Watches._native,
+    #   slice_labels=opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Qualify Antigravity landings only after the stored event phase proves a done turn. Apply the shared exact execution-and-input attributed socket collection rule to stored native facts and the Meta note reader, with no live host state or receipt read. Unread delivery, boundary or note evidence remains doubt; a failed collection never counts the landing.,
+    # ]
     def _native(self, w: dict, facts: dict, pending: dict) -> None:
         """An Antigravity seat's turn end, checked as its own collection checks it (``oc_agy.collection``: one rule with
         ``seat wait``, its attribution ``oc_agy.read_result_attribution``) over the stored host facts Meta journalled

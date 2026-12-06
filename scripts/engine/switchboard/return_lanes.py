@@ -1367,9 +1367,9 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
 
 # @beacon[
 #   id=engine-sb@return_snapshot,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Switchboard return-lane evidence gatherer calling seat_turn.turn_end directly (via module _turn_end): preserves waiting and gone alongside ended/owner/delivery_attention and dispatches completion identity across all three backends (claude, antigravity, opencode) via rules.backend_of.,
+#   comment=Gather lifecycle, note and gate evidence in the detached return-routing child, not on every empty keeper pass. Read the shared turn adapter and preserve raw phase, ownership and delivery attention while mapping stopped phases to ended. Retain the backend's input, generation or cursor witness for exact completion identity; a current native snapshot alone does not prove the awaited input completed.,
 # ]
 def _snapshot(sb, w: dict, *, now: float) -> dict:
     """The awaited episode's fixed evidence, gathered here in the child (contract §6.11): the native turn end of the

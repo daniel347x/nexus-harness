@@ -400,7 +400,7 @@ def _reach_host(client, start_host, clock, sleep):
 
 # @beacon[
 #   id=opc-pane@launch_manager,
-#   slice_labels=opc-pane,opc-manager,
+#   slice_labels=opc-pane,opc-manager,opc-host-callers,
 #   kind=ast,
 #   comment=New Manager for Claude or Antigravity (Neon): names the browser-allocated UUID (recording any typed manager_session in SessionNames and host launch labels), then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then runs the Claude operator launcher or Antigravity Manager launch with role Manager and result_required=false. A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
 # ]

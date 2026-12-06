@@ -451,6 +451,12 @@ class MemoryHistory:
 
 # ------------------------------------------------------------------ production adapters (read-only, lazy imports)
 
+# @beacon[
+#   id=engine-meta@_ended,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Translate TurnEnd into Meta event phases: recorded non-interruption errors become failed, deliberate interruptions retain their attention phase, and other lifecycle phases and reasons pass through. This is vocabulary translation, not another backend observation.,
+# ]
 def _ended(turn) -> tuple[str, list[str]]:
     """A ``seat_turn.TurnEnd`` in Meta's words, for ``seat.ended``: its phase, except that a turn its backend ended on
     an error is ``failed`` ([ap:Q6S2S2]: the watches ring it ``seat.failed``) unless that backend recorded a deliberate
@@ -460,6 +466,12 @@ def _ended(turn) -> tuple[str, list[str]]:
     return ("failed" if failed else turn.phase), list(turn.reasons)
 
 
+# @beacon[
+#   id=engine-meta@HostClaude,
+#   slice_labels=opc-engine,opc-host-callers,
+#   kind=ast,
+#   comment=Read Claude catalog cards through one lazy host connection wrapper per Meta lifetime. Changes and keyed inventory are stored-card questions; input recovery walks receipts and replay pages, while phase delegates to the shared lifecycle reader and can observe native state. Each IPC request opens its own socket; no polling loop lives in this adapter.,
+# ]
 class HostClaude:
     """The live Claude host: one connection per pass, a view's single fast attempt (``wait=False``)."""
 
@@ -647,6 +659,12 @@ def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, afte
     return f"{identity}:{floor}" if floor is not None else None
 
 
+# @beacon[
+#   id=engine-meta@ServerOpenCode,
+#   slice_labels=opc-engine,opc-host-callers,
+#   kind=ast,
+#   comment=Read OpenCode session pages and the active set for Meta. Keyed selection filters a full session listing; fresh batches share active and shell reads, while per-session phase delegates to the common lifecycle reader. Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
+# ]
 class ServerOpenCode:
     """The live OpenCode server: the session list page by page (newest updated first), the active set."""
 
@@ -710,9 +728,9 @@ class ServerOpenCode:
 
 # @beacon[
 #   id=engine-meta@HostAntigravity,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Meta's Antigravity adapter over the live host (Neon Piece 1 IA22MR §3.3, contract BSHD66 and the owner's stored-only rulings): one host connection per Meta, a view's single fast attempt; antigravity_feed feature-detected from the connection's health before every read, a host without it read for health again (a restart may bring it) and then refused with FeedUnsupported (the feed is not offered). Stored facts only, never the host's state or receipt, which observe: changes; select (cards by program, socket, parent or exact execution id); inputs (the stored receipts after the last seen, each stamp read; an unknown boundary is the doubt rule); session (select by execution id) and phase (that stored card through seat_turn.turn_end, in Meta's words: a structured non-interrupted terminal_error is failed, a legacy string or interrupted attention, an absent id gone).,
+#   comment=Read stored Antigravity cards and input boundaries through one lazy connection wrapper per Meta lifetime: changes is paged by the feed reader, select answers keyed membership, and inputs reads stored receipts. Session is an exact-id select; phase selects a card and uses the shared lifecycle projection without observing state. Missing feed capability is rechecked through health and reported as not offered; each IPC request still opens its own socket.,
 # ]
 class HostAntigravity:
     """The live host's stored Antigravity cards (one connection per Meta, as ``HostClaude``); ``host``: a connection
@@ -788,6 +806,12 @@ class LibraryJournal:
         return self._journal().read(cursor)
 
 
+# @beacon[
+#   id=engine-meta@WorkflowyRecords,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Adapt root, full registry, direct-child and socket-note reads through separate lightweight Workflowy clients, with local card and seal files supplying their own cached records. The adapter reads authored records and listings, not kinds from a NEXUS node-kind getter; source failures retain their existing caller coverage and deadline semantics.,
+# ]
 class WorkflowyRecords:
     """A program's records through the Workflowy client (reads only: ``node.read``, the registry reader, a
     headings-only child listing), and its 📇 card from the Library's local file."""

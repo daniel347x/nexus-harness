@@ -56,9 +56,9 @@ def scan_note(note: str):
 
 # @beacon[
 #   id=oc-landing@read_landing,
-#   slice_labels=opc-basic,opc-claude-seats,opc-history,opc-relay-series,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,opc-relay-series,opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=Shared socket-note landing rule used by oc_socket_wait, oc_agy.collection and Meta: matches literal column-zero ## Result, ## PARTIAL, and ## Continuation headings outside CF-12 code fences (newest wins; Continuation resets to none; first=True finds earliest report boundary).,
+#   comment=Shared socket-note landing rule used by socket waits, native collection and Meta: match literal column-zero Result, PARTIAL and Continuation headings outside code fences; newest wins, Continuation resets to none and first=True finds the earliest report boundary. Record kind and title words never establish landing.,
 # ]
 def read_landing(note: str | None, *, first: bool = False) -> Landing:
     """Return result, partial or none and its original zero-based heading line.

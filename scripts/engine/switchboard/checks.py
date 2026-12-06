@@ -58,6 +58,12 @@ def _note(ctx: Ctx, handle: str) -> str:
     return asyncio.run(go())
 
 
+# @beacon[
+#   id=engine-sb@context_of,
+#   slice_labels=opc-host-callers,
+#   kind=ast,
+#   comment=Read the context watchdog's fraction and handoff target for one Conductor: Claude uses state and its context report, while the other branch reads OpenCode session and recent messages. The opted-in watchdog calls this every five minutes, even for resting turns. There is no Antigravity branch; native ids currently fall through to OpenCode, and unread evidence cannot satisfy the check.,
+# ]
 def context_of(session: str) -> tuple[float | None, float]:
     """(the window fraction in use, the role's hand-off target) for one session, the measure context_status uses
     (``oc_ask.context_reading``): Claude from the host's context report, OpenCode from its newest assistant message's
@@ -150,9 +156,9 @@ def within_cap(ctx: Ctx) -> Check:
 
 # @beacon[
 #   id=engine-sb@no_live_conductor,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=conductor_gone's one check (spec VXED27 §13, §20): the program's Conductor reads None in Meta's index and again after a fresh read, and the program has an open watch or a live commitment; silence is scoped to Workflowy plus the deciding Conductor tenure's own backend via the one typed coverage reader (a Claude-only decision is not held by an Antigravity-only outage, while an Antigravity-dependent decision or whole-host outage stays unknown; not_offered stays non-blocking unless the deciding tenure is Antigravity).,
+#   comment=Recheck a program with no cached Conductor through a fresh Meta program view before declaring nobody live; cold discovery can select all backends and hydrate missing linked records. Scope deciding silence to Workflowy and the newest bound tenure's backend, retaining unknown liveness. An unrelated Antigravity outage does not hold Claude decisions; not-offered evidence still cannot prove an Antigravity tenure gone. Optional open-work evidence must also permit the alert.,
 # ]
 def no_live_conductor(ctx: Ctx) -> Check:
     program = ctx.program

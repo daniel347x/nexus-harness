@@ -274,9 +274,9 @@ def add_turn(reduced, value):
 
 # @beacon[
 #   id=opc-history@reduce_antigravity,
-#   slice_labels=opc-history,opc-memory,
+#   slice_labels=opc-history,opc-memory,opc-host-callers,
 #   kind=ast,
-#   comment=Share the native host stored-events classifier between History and live memory; capture one committed prefix with exact row UUIDs and clocks, exclude meta bodies, retain positively stamped automation as synthetic and witness the same stored prefix without observing or waking native execution.,
+#   comment=Shared History and memory reducer reads every stored Neon events page of 200 rows then inputs and one receipt per automation-stamped input before comparing the archive witness; retains exact committed-prefix identities clocks and synthetic attribution without live state observation or native wake.,
 # ]
 def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
     """Reduce stored host pages, never parse native transcripts or reinterpret native row types."""
@@ -338,6 +338,12 @@ def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
     return reduced
 
 
+# @beacon[
+#   id=opc-history@antigravity_session,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Project one stored Neon execution into its permanent History identity and program or parent links, preserving native clocks and source metadata for archival capture and live Manager memory.,
+# ]
 def antigravity_session(record):
     """One shared stored execution-to-session projection for History and live Manager memory."""
     from claude_live import host_row_fields
@@ -875,9 +881,9 @@ class Sources:
 
     # @beacon[
     #   id=opc@history_host_list,
-    #   slice_labels=opc-history,
+    #   slice_labels=opc-history,opc-host-callers,
     #   kind=ast,
-    #   comment=History's one host reader, as summary rows and always fast (no wait on a host restart, even on a supplied required connection; no health probe): one id through the host's session question, several through inventory by ids, each program through inventory by program, and every record (all=True) as trim rows (the keys the trim rules read) from History's own remembered rows brought current by the changes question (RememberedHostRows), never a whole-inventory list. An unreadable host raises, so callers record a source failure, never an empty set. Retains per-selection timing and metrics.,
+    #   comment=History Claude summaries use session for one id, paged inventory for ids or programs, and remembered changes for all records; no whole-inventory list, health probe or wait for a host restart. Preserve per-selection metrics and raise unreadable sources rather than inventing an empty inventory.,
     # ]
     def host_list(self, **selector):
         """The selected host records: ``execution_ids=[…]`` or ``programs=[…]`` (CORE or [ap:CORE]) as summary rows,
@@ -934,6 +940,12 @@ class Sources:
             self._host = HostConnection(host_socket())
         return self._host.call(method, wait=False, **params)
 
+    # @beacon[
+    #   id=opc-host-callers@Sources.antigravity_list,
+    #   slice_labels=opc-host-callers,
+    #   kind=ast,
+    #   comment=History native census uses stored select for one role or drains changes pages of 200 from version zero on each archive run; no retained Neon cursor no live state observation and no native process wake.,
+    # ]
     def antigravity_list(self, role=None):
         """List committed execution cards, optionally by typed role; drain the existing changes pages."""
         if role is not None:
@@ -1360,9 +1372,9 @@ def session_times(created_at, last_at, source_file):
 
 # @beacon[
 #   id=opc-history@archive,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-host-callers,
 #   kind=ast,
-#   comment=Archive Claude transcripts, OpenCode messages and committed Antigravity conversation pages through their existing read owners; native memory shares the same reducer and stored-prefix witness. Defer locked keys without waiting, retain explicit source failures and source clocks, and atomically publish each session body and unit without replacing newer overlapping captures.,
+#   comment=Capture sweep seal and explicit archive runs census Claude OpenCode and Neon through existing source readers; every selected Neon conversation is fully reduced before witness equality or the shared idle cutoff is checked. Publish per-session bodies and units without replacing newer captures and defer publication-locked keys without waiting.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
     """Archive selected Claude, OpenCode and committed Neon sources; defer only publication-locked keys."""

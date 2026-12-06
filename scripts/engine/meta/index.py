@@ -223,6 +223,12 @@ def drop(store) -> int:
         return sum(tx.execute(f"DELETE FROM {table}").rowcount for table in TABLES)
 
 
+# @beacon[
+#   id=engine-meta@index_prune,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Delete old quiet session index rows when their program is absent or its stored status is not running or halted. The SQL checks busy and age, not native phase or archived state; paused programs have no separate exemption. This prunes rebuildable index rows and never closes or reaps runtime sessions.,
+# ]
 def prune(store, now: float, *, days: float = 30) -> int:
     """Sessions archived or ended more than ``days`` ago that belong to no live program leave the index (§6)."""
     old = now - days * 86400

@@ -3672,9 +3672,9 @@ function applyClaudeSendReceipt(op, data) {
 
 // @beacon[
 //   id=opc-pane@pollClaudeManager,
-//   slice_labels=opc-pane,
+//   slice_labels=opc-pane,opc-host-callers,
 //   kind=ast,
-//   comment=Reconciles durable caller IDs query-only and delegates OpenCode to its ordinary observer. The tick mints its recovery ticket before any await; an automatic selection retry carries its target message's ticket instead. Selection work remains on its selected backend. The same Claude journal and receipt handler also settle origin-bound Sends while an OpenCode Manager is selected, retaining exact UUID and release evidence; the ordinary repaint wakes staged Reply.,
+//   comment=Observe the selected Manager and every unresolved durable Send or control receipt on the 2 s composer clock without a hidden-document pause; origin-bound Sends still settle while OpenCode is selected. Mint the recovery ticket before awaiting and retain target-specific retries exact UUIDs and release evidence without resending intents.,
 // ]
 async function pollClaudeManager() {
   const ticket = choiceTicket(state.targetRevision);

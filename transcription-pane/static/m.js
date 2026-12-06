@@ -4758,9 +4758,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@phoneReadContexts,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-host-callers,
   //   kind=ast,
-  //   comment=Context view: reads each live (or selected) Claude Manager's desktop contextReadout every 10 s from an exact-execution events page that starts past the last row (no rows, the same figure the desktop gauge shows), and each OpenCode Manager's own measured native context from GET /api/opencode/manager in a separate section; the open chat's own pages feed Claude's figure too, and an OpenCode unknown stays unknown without ever blocking Send.,
+  //   comment=Context view fans out one empty events page per live or selected Claude Manager every 10 s after completion; Neon Managers are excluded. OpenCode meters use their separate manager API and unknown stays unknown without blocking Send; the open chat also feeds Claude context readout.,
   // ]
   async function phoneReadContexts() {
     const now=Date.now();
@@ -4794,9 +4794,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@phoneReadUsage,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=The default/active usage poll (every 15 s in Context, every 90 s in Chat) supplies Claude banked resets and the chips' quota shading (each landed reading repaints the strip); the separate native GPT controller owns viewed-account quota and banked resets so late default polls cannot overwrite it. Ordinary reads never force and deliberate Refresh remains cache/backoff bounded.,
+  //   comment=Poll the shared usage route for Claude banked resets, strip shading and the cached Neon batch every 15 s in Context or 90 s in Chat; viewed GPT quota stays with its own controller and explicit refresh uses the existing server cache policy.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
@@ -4987,6 +4987,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (Date.now() < state.observeNext) return;
     state.observeNext=Date.now()+OBSERVE_AWAY_MS; void observeState();
   }
+  // @beacon[
+  //   id=opc-host-callers@phoneManager.poll,
+  //   slice_labels=opc-host-callers,
+  //   kind=ast,
+  //   comment=On the visible one-second phone clock read Chat and selected Manager state together; outside Chat observe selected state every 3 s while Manager list controls quota and Context fan-out keep their separate cadences.,
+  // ]
   async function poll() {
     if (state.pollBusy) return;
     state.pollBusy=true;

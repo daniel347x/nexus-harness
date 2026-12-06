@@ -96,7 +96,7 @@ def socket_core(handle) -> str | None:
 
 # @beacon[
 #   id=engine-meta@session_socket,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
 #   comment=A session's socket by §4's row (its socket, line and leg): reads only the typed launch stamp / metadata / record socket (an [ap:] handle, or a node's UUID or 8-hex prefix); never parses prompt prose. → (handle or None, False).,
 # ]
@@ -264,9 +264,9 @@ class Owner:
 
 # @beacon[
 #   id=engine-meta@RunningOwners,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Meta's ownership ladder (spec VXED27 §4-§5 M1, moved in from oc_running; its callers import it here, the old name gone): a session's program or Manager from the registry binding, then the launch stamp's program, then the parent link (parentID, parent_seat, conductor_sid, conductor), the native Manager agent/role, the fork source and the manager_session stamp (no title ownership fallback); disagreements become a problem on the Owner, never a silent pick; label() is the one Program/Group header.,
+#   comment=Resolve program or Manager ownership from registry bindings, typed launch metadata and parent links, then native Manager identity, fork source and Manager Session stamps. Registry or parent disagreements remain explicit problems rather than a silent choice. Titles can supply display names but never ownership; label supplies the shared Program or Group header.,
 # ]
 class RunningOwners:
     def __init__(self, sessions, roots=None):
@@ -441,7 +441,7 @@ class Entry:
 #   id=engine-meta@ViewEntries,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The ownership ladder's grouping (moved in from oc_view_entries, a module now gone; its callers import it here): every observed session keyed to its program, Manager job, Manager conversation or lone session before any recent limit; a program's Conductors by registry binding or title; identified Manager conversations left out of the default recent jobs but kept for explicit selection.,
+#   comment=Group observed sessions into programs, Manager jobs, Manager conversations and independent sessions through typed ownership and parent or fork links before recent selection. Keep ambiguous families visible and omit positively identified Manager conversations only from the default job list. Titles are display text, not ownership evidence.,
 # ]
 class ViewEntries:
     def __init__(self, sessions, roots=None):
@@ -635,7 +635,7 @@ def backend_of(session: str | None) -> str:
 #   id=engine-meta@agy_session,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Antigravity adapter's twin of session_of (Neon Piece 1 IA22MR §3.3): one host AgyCard as an OpenCode-shaped session, its relationships in OpenCode's spelling through the one vocabulary (vocab.metadata_of over the card's stored launch labels and launch facts: program, socket, parent seat, kind, quick, Conductor, Manager Session, seat role, line), backend antigravity, model antigravity/‹model› with its effort, created and updated in ms. Never a Manager (is_manager).,
+#   comment=Project one stored Antigravity card into the shared session vocabulary, preserving typed launch labels, relationships, role and standing-role identity, model, effort and source recency. Common ownership and role readers decide its place, including native Managers; this adapter does not infer identity from its title.,
 # ]
 def agy_session(card: dict) -> dict:
     """One host AgyCard → an OpenCode-shaped session dict (backend ``antigravity``)."""
@@ -690,9 +690,9 @@ class ConductorUnknown(LookupError):
 
 # @beacon[
 #   id=engine-meta@conductor_now,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=The one current-Conductor rule (spec VXED27 §4, R9 as amended by S0QDQS): a sealed program has none (ConductorStatus.SEALED); otherwise its newest registry row bound to a session (none -> NO_ROW), if its backend reports that session live (LIVE); not live -> NOT_LIVE, never an older row; its backend cannot say (live -> None) -> UNKNOWN. Returns a ConductorReading (2-tuple of (tenure or None, why) with typed .status) so callers decide from the enum instead of string prefixes.,
+#   comment=Read the current Conductor from the newest registry tenure bound to a session, never an older row. Sealed programs have none; backend liveness yields LIVE, NOT_LIVE or UNKNOWN, and no binding yields NO_ROW. Without a live callback use the view's explicit live evidence, not authored row state as proof of native liveness. Return a typed ConductorReading with its reason.,
 # ]
 def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
     """→ ``ConductorReading(tenure or None, why, status)`` (unpacks as ``(tenure, why)``; ``.status`` is a
@@ -1045,7 +1045,7 @@ LEG_STATES = ("dispatched", "running", "done", "continues", "partial", "failed",
 
 # @beacon[
 #   id=engine-meta@leg_status,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
 #   comment=A leg's status and its newest marker heading (§4) through the shared oc_landing.read_landing reader (no title-word status fallback): Result → done, PARTIAL → partial, none (including a later Continuation) → running once a session started, dispatched before. → (status, heading).,
 # ]

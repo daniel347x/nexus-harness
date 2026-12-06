@@ -936,7 +936,7 @@ class Switchboard:
 #   id=engine-sb@owned_watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Stage 2's "has open watches counts as working" on both runtimes (spec VXED27 §18, §22 item 5): how many open delivered watches of a program opted in and switched on a session owns now (session:‹id›, or conductor:[ap:P] while it is P's current Conductor in Meta's index; a commitment's own watch only while that commitment is armed; U2's open return watches count as owned work themselves, contract YTGG90 §6.11; never the Manager on duty's rows nor a waiter's mirrored row). Read inside TE's two turn-end adapters (oc_claude.busy_reasons, oc_seat.wait_phase), so a session owning one reads exactly as one holding a background wait. 0 when there is no store or it cannot be read: a watch nobody can confirm never hides a stop.,
+#   comment=Count a session's open delivered watches and return watches as owned background work, using indexed current-Conductor ownership and switch state. Commitment watches count only while armed; Manager-duty and mirrored waiter rows do not count. Claude, OpenCode and Antigravity lifecycle adapters consume this count. An unavailable store contributes no confirmed watch rather than hiding a stop.,
 # ]
 def owned_watches(session: str | None, *, store: Store | None = None, meta=None) -> int:
     """How many open stage-2 watches ``session`` owns now (see the beacon); reads only, never raises. ``store`` and

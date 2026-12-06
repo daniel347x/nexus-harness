@@ -2840,9 +2840,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Claude accounts controls and viewer reads share their origin funnel. Host lists come from ClaudeList snapshots with since and exact-row selectors; native rows keep their own display attachments. Timed list lines separate delta bytes App time host age and per-tab full-list counts; client departure is checked before sending so delivered replies never log client_gone true; conversation locking and native execution stay unchanged.,
+    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots while non-lean event replies separately recheck target state after rendering. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -4908,6 +4908,12 @@ class Handler(BaseHTTPRequestHandler):
                    'fileEpoch': None, 'leaf': leaf}
         return self._binding_reply(200, 'ok', descriptor, binding)
 
+    # @beacon[
+    #   id=opc-host-callers@Handler._binding_host,
+    #   slice_labels=opc-host-callers,
+    #   kind=ast,
+    #   comment=Resolve one permanent host identity through exact Claude list or Neon select on each binding request then mint generation-bound view handles; no sidebar scan or native wake.,
+    # ]
     def _binding_host(self, session, identity, scope, leaf):
         claude = getattr(self.server, 'claude_reader', _claude_reader)
         is_agy = identity['kind'] == 'antigravity'

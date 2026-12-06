@@ -297,9 +297,9 @@
 
   // @beacon[
   //   id=opc-pane@readInspection,
-  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   slice_labels=opc-pane,opc-codenomad-tools,opc-host-callers,
   //   kind=ast,
-  //   comment=Read exact snapshots/shared UTF-8 sizes with cached views; explicit host-live calls poll through partial/final and history/settled calls stop. Carries the server's normalized diff (native snapshot.diff; OpenCode data.diff beside part) for render's one shared diff reader above Input/Output. Timestamp each good read for the qualified elapsed-since-call caption: an unsettled record is not proof of live process execution.,
+  //   comment=Refresh one held live nonterminal tool snapshot after 2 s on the 700 ms inspection tick with exponential failure waits from 3 to 15 s; terminal history disconnected or hidden views stop. Preserve cached UTF-8 views normalized diffs and observation clocks; unsettled data is not proof of live process execution.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;

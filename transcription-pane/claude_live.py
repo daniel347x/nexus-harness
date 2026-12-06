@@ -219,9 +219,9 @@ class _ListLookup:
 
 # @beacon[
 #   id=opc-pane@ClaudeList,
-#   slice_labels=opc-pane,opc-manager,
+#   slice_labels=opc-pane,opc-manager,opc-host-callers,
 #   kind=ast,
-#   comment=One App store and one daemon follow the host changes; only the follower builds rows and closes membership over program and parent selectors. Immutable published snapshots and a ten-minute App change log answer every tab without host reads or the conversation lock. Manager fill publishes before the week; warm refills diff without changing the App instance.,
+#   comment=One pane-server list mirror shared by every tab; only its follower reads host changes and builds rows closing membership over program and parent selectors. Immutable snapshots and a ten-minute change log answer warm list requests without host reads or the conversation lock; Manager fill publishes before the week and warm refills preserve the App instance.,
 # ]
 class ClaudeList:
     """The App's single list owner (contract [ap:FVLKUJ]).
@@ -318,6 +318,12 @@ class ClaudeList:
             self.thread = threading.Thread(target=self._run, daemon=True, name='claude-list-follower')
             self.thread.start()
 
+    # @beacon[
+    #   id=opc-host-callers@ClaudeList._run,
+    #   slice_labels=opc-host-callers,
+    #   kind=ast,
+    #   comment=Run one list follower at most once a second while list or row demand is recent; sleep after 60 s without a request while held views retain their separate ten-minute lifetime.,
+    # ]
     def _run(self):
         while True:
             with self.condition:
@@ -724,9 +730,9 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-pane@ClaudeList.follow,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=The sole list writer: exhaust changes since the held host version then rebuild admitted dirty rows once. Input-driven universe closure handles new stars parents and shared OpenCode units; clock Meta and idle evidence refresh on their own cadences. Warm host refills publish Managers first and diff the held snapshot; a failed reader keeps its last list and time.,
+    #   comment=The sole list writer drains Claude changes and Neon changes once per follower lap with health every 10 s; an ordinary quiet lap is one changes request per backend not per session. Rebuild admitted dirty rows once resolve new view and exact-row membership and retain the last list and time on failure; clock Meta and idle evidence keep their own cadences.,
     # ]
     def follow(self):
         with self.follow_lock:
@@ -1148,9 +1154,9 @@ def host_row_fields(record, placed=None) -> dict:
 
 # @beacon[
 #   id=opc-pane@PaneHostClient,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-host-callers,
 #   kind=ast,
-#   comment=Read-only local host IPC (Claude and Antigravity) with a per-call observer deadline and a fresh socket. ReaderUnavailable is a host gap, never an empty answer. The single App list follower reads changes and program activity through this transport; required controls keep their own connect wait and an observer disconnect never changes native work.,
+#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget and no logical caller or browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
@@ -3639,9 +3645,9 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,
-    #   slice_labels=opc-pane,opc-rows,
+    #   slice_labels=opc-pane,opc-rows,opc-host-callers,
     #   kind=ast,
-    #   comment=Render one addressed conversation page from complete stored rows or retained forward replay under schema-1 rows coverage and own-sid revision invalidation. Both paths hydrate prose and thinking from validated raw witnesses, keep unfinished partials and collected finals intact, surface typed event_not_retained/raw_unavailable without fallback loops, expose honest sourceComplete alongside status, and run _rows_activity_tail with activity coverage. Shared in-flight reads, scoped cursors and permanent star references retain their existing behavior.,
+    #   comment=Render one addressed conversation page under schema-1 rows coverage and own-sid revision invalidation with validated raw witnesses, intact partials and finals, typed event_not_retained/raw_unavailable, honest sourceComplete and activity coverage. Neon delegates to _agy_events with state plus stored events; the non-lean HTTP route separately rechecks target state after rendering. Shared in-flight reads retain scoped cursors and permanent star references.,
     # ]
     @shared_history_read
     @reader_operation
@@ -4496,9 +4502,9 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.manager_operation,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Control-lane Send/state/control/receipts and incident disposition never wait for history; exact execution+generation and UUID/text receipt binding still bracket the one native intent, with nested validation sharing only this operation's observer. Send, control and disposition wait out a host gap outside lane and budget; state and receipts stay fast observers. A receipt says accepted, withheld (nothing reached the agent) or uncertain, as the host answered; none is resent.,
+    #   comment=Own Manager state Send controls and receipts on the control lane without waiting for history; identity state precedes each receipt query and a new intent retains its separate validation reads. Exact execution generation and UUID/text bind one intent; required commands wait out a host gap outside lane and budget while state and receipts stay fast observers with no uncertain resend.,
     # ]
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
         """One Manager operation; a required one waits out a host gap with its same IDs."""
@@ -4785,6 +4791,12 @@ class ClaudeFacade:
                             lifecycle=self._lifecycle(state),
                             capabilities=self._capabilities(state))
 
+    # @beacon[
+    #   id=opc-host-callers@ClaudeFacade._agy_context,
+    #   slice_labels=opc-host-callers,
+    #   kind=ast,
+    #   comment=Acquire every stored Neon events page of 200 rows between two exact-generation state checks before selecting whole or budgeted Refine prose; no native wake and no conversation-length page cap.,
+    # ]
     def _agy_context(self, targetRef, targetRevision, execution, generation, archived, mode, budgetBytes, before):
         """Exact-generation Antigravity Refine context from stored Host events; admits only genuine prose."""
         self._authority_state(execution, generation, archived)

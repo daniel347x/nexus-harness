@@ -7467,9 +7467,9 @@
     }
     // @beacon[
     //   id=opc-pane@pollClaudeHistory,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-host-callers,
     //   kind=ast,
-    //   comment=The existing poll clock follows Claude list changes on one three-second lane, with cards Manager-family and trimmed on a separate ten-second cycle. Conversation model renewal, Running progress, marks, OpenCode activity, glances and optional details retain their own owners and cadences; History reads no live sidebar data.,
+    //   comment=Schedule visible conversation and list observations independently: host conversation pages every 600 ms with linear failure backoff from 3 to 15 s list deltas every 3 s and Manager family plus local cards every 10 s; hidden documents or frames pause this clock and History reads no live sidebar data.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();

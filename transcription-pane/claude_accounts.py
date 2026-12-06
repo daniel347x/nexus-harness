@@ -316,6 +316,12 @@ class AccountSwitch:
         return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'ready', 'available': True,
                 **body, 'action': 'default_only', 'changed': answer.get('changed') is True, 'restarted': False}
 
+    # @beacon[
+    #   id=opc-host-callers@AccountSwitch._snapshot,
+    #   slice_labels=opc-host-callers,
+    #   kind=ast,
+    #   comment=Share one account-status child observation with 20 s reuse or 3 s while a switch is pending; the browser normally asks every 60 s and this account inventory is not a per-session state walk.,
+    # ]
     def _snapshot(self, force=False, pending=False):
         with self.lock:
             now = self.clock()

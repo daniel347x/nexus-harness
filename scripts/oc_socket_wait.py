@@ -132,9 +132,9 @@ def _boom_waiter(marker, add):
 
 # @beacon[
 #   id=oc-socket-wait@boom_wait,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=The existing socket wait follows a typed common boom receipt before native allocation; local cache publication (an ordinary or a tool answer) is the one ready proof, with failed pending and unknown states.,
+#   comment=Observe a typed boom run before native allocation by reading its local receipt every 5 s and the socket if that receipt is absent; publication proves readiness while failed pending and unknown remain distinct from native session idleness.,
 # ]
 def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="oc_seat.sh", out=print,
               sleep=time.sleep, clock=time.monotonic, poll=LAP_S, register=None):
@@ -298,9 +298,9 @@ def _first_prompt(sid: str) -> str:
 
 # @beacon[
 #   id=oc-socket-wait@watch,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Case 3 socket doorbell for ID-less Claude manager-quick subagents: polls socket note every 90s under one observer budget, deciding done only when read_landing finds Result/PARTIAL unchanged across two reads and needs-attention via weak subagent_holders liveness.,
+#   comment=ID-less socket doorbell reads the Workflowy note and possible Claude Manager holders every 90 s under one observer budget with local handover checks every 5 s; stable Result or PARTIAL on two reads proves collection not process exit and weak holder absence can only request attention.,
 # ]
 def watch(socket: str, max_s: float, *, read: Callable[[], str], holders: Callable[[], list[tuple[str, str]]],
           created: float | None = None, quota: Callable[[], str | None] | None = None,

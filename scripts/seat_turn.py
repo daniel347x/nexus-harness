@@ -62,7 +62,7 @@ class HandleError(ValueError):
 #   id=seat-turn@TurnEnd,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Frozen cross-backend lifecycle verdict (phase, live, owner, resumable, delivery_attention, error, reasons, evidence) plus read_state, state_dict, and format_state_line; word waiting-erasure property deleted.,
+#   comment=Frozen cross-backend lifecycle verdict carrying phase, ownership, resumability, delivery attention, errors, reasons and source evidence; live is derived from LIVE_PHASES and remains unknown when phase is unknown.,
 # ]
 @dataclass(frozen=True)
 class TurnEnd:
@@ -84,9 +84,9 @@ class TurnEnd:
 
 # @beacon[
 #   id=seat-turn@turn_end,
-#   slice_labels=opc-engine,opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-engine,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Shared cross-backend lifecycle oracle backing oc.sh seat state, seat info, oc_standing.read_session, Meta.session(fresh=True), Meta feeds, Switchboard return_lanes, and preflight: routes agy- to oc_agy._turn_end, cc- to oc_claude._turn_end, else oc_seat._turn_end; never raises (unreadable backends return unknown).,
+#   comment=One lifecycle observation for CLI state and info, fresh Meta reads, standing holders, return lanes and preflight; routes agy- and cc- to their host adapters and other ids to OpenCode. Callers own cadence and supplied host records avoid rereads; incompatible explicit OpenCode evidence raises TypeError.,
 # ]
 def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None) -> TurnEnd:
     """How ``session_id``'s newest turn ended (see the module's docstring for the shape and what may be passed)."""
@@ -104,6 +104,12 @@ def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt:
     return oc_seat._turn_end(session_id)
 
 
+# @beacon[
+#   id=seat-turn@read_state,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Resolve backend handles into canonical identity and one TurnEnd without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError while unavailable backend observations remain unknown.,
+# ]
 def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
     """Resolve ``handle`` across all three backends without word-matching prose or OpenCode full-list fetches.
 

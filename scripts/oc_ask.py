@@ -770,9 +770,9 @@ def agy_answer(host, eid: str, receipt: dict, mid: str, *, record: dict | None =
 
 # @beacon[
 #   id=oc_ask@wait_agy,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Poll an Antigravity question receipt until completed and read the answer via oc_agy.turn_reply (never ~/.gemini), returning answered, attention, not yet, or unknown.,
+#   comment=Poll one Neon question receipt and unfinished state with 2 s sleeps until its deadline; completed receipts read stored turn_reply instead. Direct asks own this loop while keeper batch reads pass an immediate deadline for one observation; preserve exact answer identity and unknown rather than infer completion from silence.,
 # ]
 def wait_agy(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic,
              sleep=time.sleep) -> tuple[str, str]:

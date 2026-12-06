@@ -89,9 +89,9 @@ class StepResult:
 
 # @beacon[
 #   id=engine-seats@recover,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing, nor does a hand-over that could not reach Workflowy under the keeper's deadline before it wrote anything (it waits for the next look); a stood-down role is left alone. step_result returns the typed StepResult; step returns its lines.,
+#   comment=Observe each held-role holder through the shared liveness reader when the keeper's minute recovery clock is due, or on explicit ensure. Proved non-resumable absence or a family wall can hand over with tenure compare-and-swap, at most once per role per 30 minutes. Unknown liveness and stood-down roles stay untouched; failed starts or repeat failures tell the primary. Return typed outcomes, retaining the keeper's Workflowy deadline semantics.,
 # ]
 def step_result(seats, *, now: float | None = None, alive=None, wall=None, starter=None,
                 dry_run: bool = False) -> StepResult:

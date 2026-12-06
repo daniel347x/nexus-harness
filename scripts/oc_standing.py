@@ -90,9 +90,9 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 
 # @beacon[
 #   id=oc-standing@read_session,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Standing-seat liveness reader (used by keeper, seats/recover, seats/health) collapsed onto seat_turn.turn_end across Claude, OpenCode, and Antigravity using only TurnEnd.phase/owner/resumable (zero raw record inspection): treats LIVE_PHASES (including Claude draining) as alive and handles Antigravity owned vs gone cleanly without OpenCode 404 false gone.,
+#   comment=Read standing-holder liveness from TurnEnd phase, owner and resumability and extract agent/model identity from evidence; unknown stays undecided and live phases stay alive. Held-role recovery asks once a minute while explicit health displays read each holder on demand; this reader has no polling loop of its own.,
 # ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
     """One backend-agnostic liveness read via ``seat_turn.turn_end``, using only ``phase``/``owner``/``resumable``."""

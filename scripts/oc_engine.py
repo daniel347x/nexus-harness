@@ -489,9 +489,9 @@ def export_positions() -> dict:
 
 # @beacon[
 #   id=oc-engine@answer,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The minute check's real answers: OpenCode API info and daemon control latency; Claude host health and one paged live inventory for live excess, busy/idle facts and owners overdue under the existing collection policy, judged separately as health and leaks; the broker's registered pages under the workspace seam. job_readings bounds the entire read at REAL_ANSWER_WAIT. Other ports stay connection-only and task files stay mtime checks. Never closes or restarts anything.,
+#   comment=Observe component answers for the external minute check: OpenCode info, daemon control, broker pages, and host health with one paged live Claude inventory for separate latency and leak verdicts. The two Claude rows share this answer; no per-Neon state scan is requested here. job_readings bounds the whole answer through its read thread. Other ports stay connection-only and task files use mtimes; this reader never closes or restarts execution.,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
