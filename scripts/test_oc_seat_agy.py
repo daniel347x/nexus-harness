@@ -600,21 +600,21 @@ def attention_record(**changes):
     return record
 
 
-@pytest.mark.parametrize("work", [
-    {"own_turn": "running", "active_response": "A native response is active"},
-    {"active_response": "A native response is active"},
-    {"tasks": {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}},
-    {"wake_pending": True},
-    {"fully_idle": False},
-    {"pending_inputs": ["input-1"]},
-    {"pending_message_uuids": ["input-1"]},
-    {"owner": "unknown"},
-    {"tasks": {"coverage": "unknown", "items": []}},
+@pytest.mark.parametrize("work, expected_phase", [
+    ({"own_turn": "running", "active_response": "A native response is active"}, "running"),
+    ({"active_response": "A native response is active"}, "running"),
+    ({"tasks": {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}}, "waiting"),
+    ({"wake_pending": True}, "waiting"),
+    ({"fully_idle": False}, "waiting"),
+    ({"pending_inputs": ["input-1"]}, "attention"),
+    ({"pending_message_uuids": ["input-1"]}, "attention"),
+    ({"owner": "unknown"}, "unknown"),
+    ({"tasks": {"coverage": "unknown", "items": []}}, "attention"),
 ], ids=["own turn", "response", "task", "wake", "not fully idle", "input", "input alias",
         "unknown owner", "unknown task coverage"])
-def test_attention_keeps_independent_live_or_uncertain_socket_occupancy(host, monkeypatch, work):
+def test_attention_keeps_independent_live_or_uncertain_socket_occupancy(host, monkeypatch, work, expected_phase):
     record = attention_record(**work)
-    assert record["phase"] in ("attention", "unknown")
+    assert record["phase"] == expected_phase
     monkeypatch.setattr(oc_agy, "sessions_on_socket", lambda socket: [record])
     row, = oc_seat.agy_session_rows(SOCKET)
     assert row["busy"] and row["phase"] == record["phase"]
@@ -775,5 +775,35 @@ def test_collection_reads_structured_result_header_fields_and_rejects_fakes(host
 def test_oc_agy_wait_has_no_terminal_side_channel():
     import inspect
     assert "terminal" not in inspect.signature(oc_agy.wait).parameters
+    assert not hasattr(oc_agy, "_live_work")
     with pytest.raises(TypeError):
         oc_agy.wait("agy-" + str(uuid.uuid4()), max_s=0, terminal={})
+
+
+def test_p22_agy_seat_state_and_single_read_info(host, capsys):
+    eid = launch()
+    host.rows[eid].update(phase="waiting", owner="owned", delivery_attention=True,
+                          reasons=["1 background task(s) running"])
+    capsys.readouterr()
+    assert oc_seat.main(["state", eid[:12], "--json"]) == 0
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
+    assert len(lines) == 1
+    doc = json.loads(lines[0])
+    assert (doc["schema"], doc["session"], doc["backend"], doc["phase"], doc["live"], doc["owner"],
+            doc["delivery_attention"]) == ("seat-state/1", eid, "antigravity", "waiting", True, "owned", True)
+
+    # oc.sh seat info on agy- calls Runtime.state exactly ONCE (no double-read)
+    state_before = sum(1 for op, _ in host.calls if op == "state")
+    assert oc_seat.main(["info", eid]) == 0
+    info_out = capsys.readouterr().out
+    state_after = sum(1 for op, _ in host.calls if op == "state")
+    assert state_after - state_before == 1
+    assert info_out.splitlines()[0].startswith(f"⏳ {eid} · waiting · live · antigravity (owner=owned) · delivery_attention")
+
+    # Missing exact agy- -> gone (exit 0); unreachable host -> unknown (exit 5)
+    missing = "agy-" + str(uuid.uuid4())
+    assert oc_seat.main(["state", missing, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out.strip())["phase"] == "gone"
+    host.fail["state"] = oc_backend.SeatError("Host down", 5)
+    assert oc_seat.main(["state", eid, "--json"]) == 5
+    assert json.loads(capsys.readouterr().out.strip())["phase"] == "unknown"

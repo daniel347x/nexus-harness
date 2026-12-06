@@ -36,7 +36,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 PROJECTS = Path.home() / ".claude" / "projects"
 _CANONICAL = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool-calls", "max_tokens": "length"}
-BACKGROUND_BUSY_KINDS = frozenset({"background_tasks", "wake_pending", "watches"})
 STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')
 # The current oc_steer sender vocabulary, moved from History without relabelling stored turns.
 STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
@@ -61,22 +60,22 @@ def _ms(epoch) -> int:
 from engine.meta import rules as meta_rules  # noqa: E402
 
 
-def _turn_info(record: dict) -> tuple[str, str, list[str], tuple[str, ...]]:
-    """``(turn.phase, turn.word, reasons, busy_kinds)`` from the list record alone via ``seat_turn.turn_end``."""
+def _turn_info(record: dict) -> tuple[str, list[str], tuple[str, ...]]:
+    """``(turn.phase, reasons, busy_kinds)`` from the list record alone via ``seat_turn.turn_end``."""
     import seat_turn
     try:
         turn = seat_turn.turn_end(record["execution_id"], record=record)
     except Exception as e:  # noqa: BLE001 — one malformed record never hides the others
-        return "unknown", "unknown", [f"phase unreadable ({type(e).__name__})"], ()
+        return "unknown", [f"phase unreadable ({type(e).__name__})"], ()
     kinds = tuple((turn.evidence or {}).get("busy_kinds") or ())
-    return turn.phase, turn.word, list(turn.reasons), kinds
+    return turn.phase, list(turn.reasons), kinds
 
 
 def phase_of(record: dict) -> tuple[str, list[str]]:
     """The session's turn end from its list record alone (seat_turn.turn_end given the record: nothing more is read,
-    so an error only its receipt holds is not seen), in the words `oc.sh seat wait` prints (running for waiting)."""
-    _turn_phase, word, reasons, _kinds = _turn_info(record)
-    return word, reasons
+    so an error only its receipt holds is not seen)."""
+    phase, reasons, _kinds = _turn_info(record)
+    return phase, reasons
 
 
 def status_token(phase: str, reasons: list[str] = (), *, busy_kinds=None) -> str | None:
@@ -85,6 +84,7 @@ def status_token(phase: str, reasons: list[str] = (), *, busy_kinds=None) -> str
     if phase == "waiting":
         return "bg-wait"
     if phase == "running":
+        from oc_claude import BACKGROUND_BUSY_KINDS
         kinds = tuple(busy_kinds or ())
         return "bg-wait" if (kinds and set(kinds) <= BACKGROUND_BUSY_KINDS) else "busy"
     return phase if phase in ("starting", "recovering", "unknown") else None
@@ -179,7 +179,7 @@ def program_members(call, core, known=()) -> dict[str, dict]:
 
 def fault_rows(call) -> list[dict]:
     """The sessions with a host durability failure, at any age, through `inventory by fault` (Conductor ruling 51: line
-    A's card fact `fault`, set exactly when oc_claude._seat_phase calls the record `unknown` for its
+    A's card fact `fault`, set exactly when oc_claude._seat_phase_typed calls the record `unknown` for its
     `infrastructure_error`, with its partial index), every page, so a durability failure stays visible however old, as
     a full read showed it.
 
@@ -299,10 +299,9 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), f
             continue
         _records[record["execution_id"]] = record
         s = meta_rules.session_of(record)
-        turn_phase, phase, reasons, busy_kinds = _turn_info(record)
-        s["claude"] = {"phase": phase, "turn_phase": turn_phase, "reasons": list(reasons),
-                       "busy_kinds": list(busy_kinds)}
-        token = status_token(turn_phase, reasons, busy_kinds=busy_kinds)
+        phase, reasons, busy_kinds = _turn_info(record)
+        s["claude"] = {"phase": phase, "reasons": list(reasons), "busy_kinds": list(busy_kinds)}
+        token = status_token(phase, reasons, busy_kinds=busy_kinds)
         if token:
             status[s["id"]] = token
         sessions.append(s)

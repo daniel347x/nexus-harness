@@ -1079,15 +1079,68 @@ class Meta:
     #   id=engine-meta@Meta.session,
     #   slice_labels=opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Backing read for oc.sh meta session: reads the cached SQLite index by default (no --fresh flag), cold-reading the session's backend only on an index miss, and projects state through _state with typed coverage.,
+    #   comment=Backing read for oc.sh meta session [--fresh]: reads cached SQLite index by default, cold-reads on index miss, and when fresh=True reads the single session directly via feed.phase (seat_turn.turn_end) for 100% parity with oc.sh seat state without mutating SQLite.,
     # ]
-    def session(self, id: str | None = None) -> SessionView:  # noqa: A002 — §3's name
+    def session(self, id: str | None = None, *, fresh: bool = False) -> SessionView:  # noqa: A002 — §3's name
         sid = id or calling_session()
         if not sid:
             raise NoSuchSession("no session id given, and this process names none (CC_CONTEXT_EXECUTION_ID, "
                                 "OPENCODE_SESSION_ID)")
         row = index.session(self.store, sid)
         coverage = self._coverage()
+        if fresh:
+            backend = rules.backend_of(sid)
+            try:
+                port = self._port(backend)
+                phase, _reasons = port.phase(sid)
+                found = port.session(sid)
+            except _feeds.FeedUnsupported as why:   # not offered: its session reads UNKNOWN (§3)
+                coverage = {**coverage, backend: coverage_entry("not_offered", why=str(why), fresh=True)}
+                if row is None:
+                    coverage["index"] = coverage_entry("not_indexed", why="its backend does not offer this feed",
+                                                       fresh=True)
+                return self._session_view(row or {"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
+                                          self._holds().get(sid), coverage)
+            except Exception as error:  # noqa: BLE001 — its backend unread: an answer with its coverage (§3)
+                coverage = {**coverage, backend: coverage_entry("silent", why=type(error).__name__, fresh=True)}
+                if row is None:
+                    coverage["index"] = coverage_entry("not_indexed", why="its backend could not be read now",
+                                                       fresh=True)
+                return self._session_view(row or {"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
+                                          self._holds().get(sid), coverage)
+            if row is None and found is None:
+                raise NoSuchSession(f"no source has the session {sid}")
+            now = self.clock()
+            if found is not None:
+                fresh_row = _row_of(backend, found)
+                if row is None:
+                    view_row = _own(fresh_row, self._owners({sid: fresh_row}, fetch=True).owner(sid),
+                                    self._holds().get(sid))
+                    view_row["line"] = vocab.line_of(view_row.get("facts"))
+                    stamp = oc_stamp.read_launch_stamp(view_row.get("facts")) or {}
+                    if view_row.get("leg") is None and isinstance(stamp.get("leg"), int):
+                        view_row["leg"] = stamp["leg"]
+                else:
+                    view_row = {**row, "busy": fresh_row["busy"], "archived": fresh_row["archived"],
+                                "facts": fresh_row["facts"]}
+            else:
+                view_row = {**row, "busy": 0, "phase": "gone"}
+            if phase in ("starting", "running", "recovering"):
+                view_row.update(busy=1, phase=phase, phase_at=now)
+            elif phase == "waiting":
+                view_row.update(busy=0, phase="waiting", phase_at=now)
+            elif phase == "gone":
+                view_row.update(busy=0, phase="gone", phase_at=now)
+            elif phase == "unknown":
+                view_row.update(busy=0, phase=UNREAD, phase_at=now)
+            else:
+                view_row.update(busy=0, phase=phase, phase_at=now)
+            if backend == "antigravity":
+                view_row["facts"] = {**(view_row.get("facts") or {}), "phase": phase}
+            coverage = {**coverage, backend: coverage_entry("ok", fresh=True)}
+            if row is None:
+                coverage["index"] = coverage_entry("not_indexed", why="read from its backend now", fresh=True)
+            return self._session_view(view_row, self._holds().get(sid), coverage)
         if row is None:
             backend = rules.backend_of(sid)
             try:
@@ -1144,13 +1197,12 @@ class Meta:
     #   id=engine-meta@Meta._busy_now,
     #   slice_labels=opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Fresh backend refresh for Meta.sessions(fresh=True) returning typed per-backend coverage (ok/silent/not_offered). Checks OpenCode /api/session/active only (skipping shells and watches), Claude card_of/is_busy, and Antigravity stored Runtime.card without transcript observe; on indexed agy- rows updates only busy and facts (leaving stale row.phase untouched so stale gone or UNREAD can override fresh cards in _agy_state).,
+    #   comment=Batch fresh refresh for Meta.sessions(fresh=True): checks OpenCode active + batch shells() (fail-closed to silent) + owned_watches (confirming waiting exit via feed.phase), Claude card is_waiting + owned_watches, and Antigravity stored Runtime.card updating busy, archived, phase, phase_at, and facts on indexed rows so stale gone/UNREAD never override fresh cards.,
     # ]
     def _busy_now(self, ids, rows: dict) -> dict:
-        """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place: an
-        indexed one's busy (a Claude session its host no longer knows is gone), one the index lacks read whole by id
-        (its place UNKNOWN: no ladder here; gone when no backend has it) → each backend's typed coverage entry
-        (``ok`` · ``silent`` · ``not_offered``)."""
+        """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place:
+        OpenCode active + batch shells() (fail-closed) + owned_watches, Claude card is_waiting + owned_watches, and
+        Antigravity stored Runtime.card refreshing busy/archived/phase/phase_at/facts → typed coverage entry."""
         read = {}
         for backend in ("opencode", "claude", "antigravity"):
             mine = [sid for sid in ids if rules.backend_of(sid) == backend]
@@ -1158,30 +1210,68 @@ class Meta:
                 continue
             try:
                 now = {}
-                if backend == "antigravity":    # its stored card: busy, and the host's facts the state reads
+                if backend == "antigravity":
                     for sid in mine:
                         card = self._port(backend).session(sid)
-                        now[sid] = ((({**_antigravity_row(card), "place": UNKNOWN}) if sid not in rows else
-                                     {k: v for k, v in _antigravity_row(card).items() if k in ("busy", "facts")})
-                                    if card else (_gone(sid, backend) if sid not in rows else
-                                                  {"busy": 0, "phase": "gone"}))
+                        if card:
+                            arow = _antigravity_row(card)
+                            phase_val = card.get("phase") or UNREAD
+                            if sid not in rows:
+                                now[sid] = {**arow, "phase": phase_val, "phase_at": card.get("updated_at"),
+                                            "place": UNKNOWN}
+                            else:
+                                now[sid] = {"busy": arow["busy"], "archived": arow["archived"], "phase": phase_val,
+                                            "phase_at": card.get("updated_at"), "facts": arow["facts"]}
+                        else:
+                            now[sid] = _gone(sid, backend) if sid not in rows else {"busy": 0, "phase": "gone"}
                 elif backend == "opencode":
-                    active = set(self.feeds["opencode"].active())
+                    feed = self.feeds["opencode"]
+                    active = set(feed.active())
+                    shells = feed.shells() if hasattr(feed, "shells") else {}
+                    shells = shells if isinstance(shells, dict) else {}
                     for sid in mine:
                         if sid in rows:
-                            now[sid] = {"busy": 1 if sid in active else 0}
+                            if sid in active:
+                                now[sid] = {"busy": 1}
+                            elif shells.get(sid) or _owned_watches(sid) > 0:
+                                now[sid] = {"busy": 0, "phase": "waiting"}
+                            elif rows[sid].get("phase") == "waiting":
+                                p, _ = feed.phase(sid)
+                                if p in ("starting", "running", "recovering"):
+                                    now[sid] = {"busy": 1, "phase": p}
+                                elif p == "waiting":
+                                    now[sid] = {"busy": 0, "phase": "waiting"}
+                                elif p == "unknown":
+                                    now[sid] = {"busy": 0, "phase": UNREAD}
+                                else:
+                                    now[sid] = {"busy": 0, "phase": p}
+                            else:
+                                now[sid] = {"busy": 0}
                             continue
-                        found = self.feeds["opencode"].session(sid)
-                        now[sid] = {**_opencode_row(found, active), "place": UNKNOWN} if found else _gone(sid, backend)
+                        found = feed.session(sid)
+                        if found:
+                            orow = _opencode_row(found, active)
+                            if not orow["busy"] and (shells.get(sid) or _owned_watches(sid) > 0):
+                                orow["phase"] = "waiting"
+                            now[sid] = {**orow, "place": UNKNOWN}
+                        else:
+                            now[sid] = _gone(sid, backend)
                 else:
                     for sid in mine:
                         card = self.feeds["claude"].session(sid)
                         if sid not in rows:
                             now[sid] = {**_claude_row(card), "place": UNKNOWN} if card else _gone(sid, backend)
+                        elif card:
+                            waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(sid) > 0)
+                            patch = {"busy": 0 if waiting else (1 if card.get("busy") else 0),
+                                     "archived": 1 if card.get("archived") else 0}
+                            if waiting:
+                                patch["phase"] = "waiting"
+                            elif rows[sid].get("phase") in ("gone", "waiting"):
+                                patch["phase"] = "running" if patch["busy"] else "done"
+                            now[sid] = patch
                         else:
-                            now[sid] = ({"busy": 1 if card.get("busy") else 0,
-                                         "archived": 1 if card.get("archived") else 0}
-                                        if card else {"busy": 0, "phase": "gone"})
+                            now[sid] = {"busy": 0, "phase": "gone"}
             except _feeds.FeedUnsupported as why:   # not offered: its sessions read UNKNOWN by the index's coverage
                 read[backend] = coverage_entry("not_offered", why=str(why), fresh=True)
                 continue
@@ -1685,21 +1775,34 @@ class _Plan:
 
 # ---------------------------------------------------------------------- rows from the feeds
 
+def _owned_watches(sid: str | None) -> int:
+    """engine.switchboard.owned_watches for one session (0 when unavailable)."""
+    try:
+        from engine.switchboard import owned_watches
+        return owned_watches(sid)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _claude_row(card: dict) -> dict:
     s = rules.card_session(card)
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     md = s.get("metadata") or {}
     stamp = oc_stamp.read_launch_stamp(labels) or {}
     leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
+    waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(card.get("id")) > 0)
     return {"id": card.get("id"), "backend": "claude", "socket": _core(card.get("socket") or md.get("socket")),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
             "line": vocab.line_of(labels), "leg": leg,
             "title": s.get("title"), "created": card.get("created"), "last_input": card.get("last_input_uuid"),
             "last_input_at": card.get("last_input_at"), "recency": card.get("recency"),
-            "archived": 1 if card.get("archived") else 0, "busy": 1 if card.get("busy") else 0,
+            "archived": 1 if card.get("archived") else 0,
+            "busy": 0 if waiting else (1 if card.get("busy") else 0),
+            **({"phase": "waiting"} if waiting else {}),
             "facts": {**s, "state": card.get("state"), "owner": card.get("owner"),
                       "native_session_state": card.get("native_session_state"),
+                      "waiting": bool(card.get("waiting")),
                       "exit_code": card.get("exit_code"), "close_reason": card.get("close_reason")}}
 
 
@@ -1719,9 +1822,9 @@ def _opencode_row(s: dict, active) -> dict:
 
 
 # the host's stored native facts an Antigravity row keeps verbatim (its card's names), with their freshness
-AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "occupied", "own_turn", "fully_idle",
-             "wake_pending", "tasks", "pending_inputs", "delivery", "terminal_error", "reasons", "native_session_id",
-             "generation", "agy_version", "updated_at", "last_input_uuid")
+AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "delivery_attention", "occupied", "own_turn",
+             "fully_idle", "wake_pending", "tasks", "pending_inputs", "delivery", "terminal_error", "reasons",
+             "native_session_id", "generation", "agy_version", "updated_at", "last_input_uuid")
 
 
 # @beacon[
@@ -1859,23 +1962,31 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
 #   id=engine-meta@_agy_state,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Meta Antigravity state projection from stored card facts: maps phase==attention with facts.occupied!=False (computed via Runtime.card and oc_agy.socket_occupied over own_turn, active_response, pending_inputs, tasks, wake_pending, fully_idle) to busy; short-circuits owner==gone (and not busy) or row.phase==gone BEFORE occupied and facts.phase, collapsing settled, crashed, and unverified-absence gone seats into ended; stale row.phase UNREAD overrides fresh waiting or done cards to UNKNOWN.,
+#   comment=Meta Antigravity state projection from stored card facts: maps archived/gone to ended; for owner==gone distinguishes unproved absence (occupied!=False -> busy), settled done (-> ended), crashed unsettled attention (-> attention), and unknown; for owned maps attention to attention (Bug-2 occupied mask deleted) and preserves waiting distinct from busy and idle.,
 # ]
 def _agy_state(row: dict) -> Reading:
-    """An Antigravity session's state from the host's stored facts on its row (Neon Piece 1): ended when the host no
-    longer holds it, it is archived, or its owner is gone and it is not busy; busy while starting or running, and while
-    its card reads attention with its writer not proved settled (occupied: never idle); UNKNOWN while its phase is
-    unread or the host's phase is unknown; waiting on its own background work; else idle (done, or attention settled)."""
+    """An Antigravity session's state from the host's stored facts on its row."""
     facts = row.get("facts") or {}
-    phase, at = facts.get("phase"), row.get("phase_at") or row.get("updated_at")
-    if row.get("archived") or row.get("phase") == "gone" or (facts.get("owner") == "gone" and not row.get("busy")):
+    phase, row_phase = facts.get("phase"), row.get("phase")
+    at = row.get("phase_at") or row.get("updated_at")
+    if row.get("archived") or row_phase == "gone" or phase == "gone":
         return Reading("ended", at)
-    if row.get("busy") or (phase == "attention" and facts.get("occupied") is not False):
-        return Reading("busy", row.get("updated_at"))
-    if row.get("phase") == UNREAD or phase in (None, "unknown"):
+    if facts.get("owner") == "gone":
+        if facts.get("occupied") is not False:
+            return Reading("busy", row.get("updated_at"))    # absence unproved; matches Switchboard LIVE
+        if phase == "done":
+            return Reading("ended", at)                      # cleanly settled exit with proved absence
+        if phase in ("attention", "failed"):
+            return Reading("attention", at)                  # crashed/unsettled exit — never collapsed into ended
         return Reading(UNKNOWN, at)
-    if phase == "waiting" or row.get("phase") == "waiting":
+    if row.get("busy") or phase in ("starting", "running"):
+        return Reading("busy", row.get("updated_at"))
+    if phase == "waiting" or row_phase == "waiting":
         return Reading("waiting", at)
+    if row_phase == UNREAD or phase in (None, "unknown"):
+        return Reading(UNKNOWN, at)
+    if phase in ("attention", "failed"):
+        return Reading("attention", at)                      # stopped/faulted owned seat is attention, never busy!
     return Reading("idle", at)
 
 

@@ -266,59 +266,106 @@ def _validate_result_boundary(boundary, execution_id, message_uuid):
     return copy.deepcopy(boundary)
 
 
+_TERMINAL_TASK_STATES = frozenset({
+    'completed', 'finished', 'done', 'canceled', 'cancelled', 'killed', 'failed', 'error',
+})
+
+
+def has_background_work(record):
+    """True when an Antigravity record has running background tasks or fully_idle is False."""
+    tasks = record.get('tasks')
+    items = tasks.get('items') if isinstance(tasks, dict) else None
+    return bool((isinstance(items, list) and items) or record.get('fully_idle') is False)
+
+
+# @beacon[
+#   id=opc@agy_idle_blocker,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole pure Antigravity send-admission and bounded-close idle gate shared by Native.idle_blocker and oc_steer.agy_gate: admits steers while own_turn is idle and background tasks run (waiting), blocking on not_ready, own_turn, active_response, pending_inputs, wake_pending, or native_retry_active (include_tasks=True adds background work for close).,
+# ]
+def idle_blocker(record, *, include_tasks=False, process_exited=False):
+    """Shared pure idle gate for only_if_idle send, oc_steer.agy_gate, and bounded close."""
+    if (record.get('state') != 'ready' or not record.get('setup_complete') or
+            not (record.get('choices') or {}).get('verified') or process_exited):
+        return ('not_ready', 'native frontend is not ready')
+    if record.get('own_turn') != 'idle' or record.get('active_response'):
+        return ('own_turn', 'the native session is working on its own turn')
+    if record.get('pending_inputs') or record.get('pending_message_uuids'):
+        return ('pending_input', 'an earlier input is still unresolved')
+    if record.get('wake_pending') is True:
+        return ('wake_due', 'a background task wake-up turn is due')
+    if record.get('native_retry_active'):
+        return ('retry', 'native retry unsettled')
+    if include_tasks and has_background_work(record):
+        return ('wake_due', 'background work is still running')
+    return None
+
+
+def _phase_with_flags(record, delivery):
+    """Sole six-value Antigravity lifecycle oracle returning ``(phase, delivery_attention)``."""
+    if record.get('owner') not in ('owned', 'gone') or record.get('durability') != 'verified':
+        return 'unknown', False
+    if record.get('terminal_error') or record.get('native_model_mismatch'):
+        return 'attention', False
+    bad = [r for r in delivery['results'] if r.get('required') and _is_current_turn_result(record, r) and
+           r['state'] in ('incomplete', 'unknown', 'compacted')]
+    tasks = record.get('tasks') or {}
+    items = tasks.get('items') or []
+    if record.get('owner') == 'gone':
+        settled = bool(record.get('final_response') and record.get('own_turn') == 'idle' and
+                       tasks.get('coverage') == 'complete' and not items and
+                       record.get('wake_pending') is False and record.get('fully_idle') is True and
+                       not record.get('pending_inputs') and not record.get('active_response') and
+                       not delivery.get('observation_pending') and not delivery['required_incomplete'] and
+                       delivery['complete'] and not bad)
+        if settled and not record.get('protocol_unknown_reason') and (
+                not record.get('setup_complete') or record.get('choices', {}).get('verified')):
+            return 'done', False
+        return 'attention', False
+    # Live work on an owned frontend — AHEAD of delivery compaction, protocol_unknown_reason, and unverified choices.
+    if record.get('own_turn') == 'running':
+        return 'running', bool(bad)
+    if items or record.get('wake_pending') is True or record.get('fully_idle') is False:
+        return 'waiting', bool(bad)
+    if record.get('active_response'):
+        return 'running', bool(bad)
+    if (record.get('state') in ('registered', 'starting', 'initializing')
+            and not record.get('protocol_unknown_reason')
+            and not record.get('start_failure')):
+        return 'starting', bool(bad)
+    # Post-work faults (evaluated ONLY once no live work is in flight).
+    if bad:
+        return 'attention', False
+    if record.get('protocol_unknown_reason'):
+        return 'unknown', False
+    if record.get('setup_complete') and not record.get('choices', {}).get('verified'):
+        return 'unknown', False
+    if record.get('pending_inputs'):
+        return 'unknown', False
+    # Delivery & final settlement (owner == 'owned', idle, no faults).
+    if delivery.get('observation_pending'):
+        return 'unknown', False
+    if delivery['required_incomplete']:
+        return ('attention', False) if record.get('final_response') else ('unknown', False)
+    if not delivery['complete']:
+        return 'unknown', False
+    if (record.get('final_response') and record.get('own_turn') == 'idle' and
+            tasks.get('coverage') == 'complete' and not items and
+            record.get('wake_pending') is False and record.get('fully_idle') is True):
+        return 'done', False
+    return 'unknown', False
+
+
 # @beacon[
 #   id=opc@agy_phase,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Six-value Antigravity lifecycle oracle (starting, running, waiting, done, attention, unknown). Checks current-turn compacted/incomplete required delivery (attention) and protocol_unknown_reason or unverified choices (unknown) BEFORE own_turn and waiting, masking live work; pending_inputs with active_response returns running. Any manage_task(TaskId=...) upserts state=unknown while only Action=list sets coverage=complete, wake_pending is never set True, and Transcript.background_settlement is unwired.,
+#   comment=Sole six-value Antigravity lifecycle oracle (via _phase_with_flags): checks ownership/durability, terminal_error/model_mismatch, and owner==gone settlement first, then owned live work (own_turn==running, reconciled tasks.items, wake_pending, fully_idle==False, active_response, clean starting) AHEAD of mid-turn compaction delivery_attention, protocol_unknown_reason, and unverified choices.,
 # ]
 def phase(record, delivery):
     """One native oracle: a gone owner's stored turn is history, never live work."""
-    if record.get('owner') not in ('owned', 'gone') or record.get('durability') != 'verified':
-        return 'unknown'
-    if record.get('terminal_error'):
-        return 'attention'
-    if record.get('native_model_mismatch'):
-        return 'attention'
-    bad = [r for r in delivery['results'] if r.get('required') and _is_current_turn_result(record, r) and
-           r['state'] in ('incomplete', 'unknown', 'compacted')]
-    if bad:
-        return 'attention'
-    if record.get('owner') == 'gone':
-        tasks = record.get('tasks') or {}
-        settled = bool(record.get('final_response') and record.get('own_turn') == 'idle' and
-                       tasks.get('coverage') == 'complete' and not tasks.get('items') and
-                       record.get('wake_pending') is False and record.get('fully_idle') is True and
-                       not record.get('pending_inputs') and not record.get('active_response') and
-                       not delivery.get('observation_pending') and not delivery['required_incomplete'] and
-                       delivery['complete'])
-        return 'done' if settled and not record.get('protocol_unknown_reason') and (
-            not record.get('setup_complete') or record.get('choices', {}).get('verified')) else 'attention'
-    if record.get('protocol_unknown_reason'):
-        return 'unknown'
-    if record.get('setup_complete') and not record.get('choices', {}).get('verified'):
-        return 'unknown'
-    if record.get('state') in ('registered', 'starting', 'initializing'):
-        return 'starting'
-    if record.get('own_turn') == 'running':
-        return 'running'
-    tasks = record.get('tasks') or {}
-    if tasks.get('items') or record.get('wake_pending') is True or record.get('fully_idle') is False:
-        return 'waiting'
-    pending = record.get('pending_inputs') or []
-    if pending:
-        return 'running' if record.get('active_response') else 'unknown'
-    if delivery.get('observation_pending'):
-        return 'unknown'  # No active work or complete evidence proves an outcome yet.
-    if delivery['required_incomplete']:
-        return 'attention' if record.get('final_response') else 'unknown'
-    if not delivery['complete']:
-        return 'unknown'
-    if (record.get('final_response') and record.get('own_turn') == 'idle' and
-            tasks.get('coverage') == 'complete' and not tasks.get('items') and
-            record.get('wake_pending') is False and record.get('fully_idle') is True):
-        return 'done'
-    return 'unknown'
+    return _phase_with_flags(record, delivery)[0]
 
 
 def terminal_error(value, category='runtime'):
@@ -338,16 +385,30 @@ def terminal_error(value, category='runtime'):
 def work_status(record, report):
     """Shared state/card projection; phase remains the sole lifecycle oracle."""
     error = terminal_error(record.get('terminal_error'))
-    status = phase(record, report)
+    status, delivery_attention = _phase_with_flags(record, report)
     reasons = [reason for reason in (
         error['message'] if error else None, record.get('protocol_unknown_reason'),
         record.get('ownership_reason'), (record.get('native_model_mismatch') or {}).get('reason')) if reason]
+    if status == 'waiting':
+        tasks = record.get('tasks') or {}
+        items = tasks.get('items') or []
+        bits = []
+        if items:
+            names = ', '.join(str(t.get('id') or '?') for t in items[:3] if isinstance(t, dict))
+            more = f' (+{len(items) - 3} more)' if len(items) > 3 else ''
+            bits.append(f"{len(items)} native background task{'s' if len(items) != 1 else ''} running ({names}{more})")
+        if record.get('wake_pending') is True:
+            bits.append('background task wake-up turn pending')
+        if record.get('fully_idle') is False:
+            bits.append('fully_idle is false')
+        if bits:
+            reasons.append('; '.join(bits))
     if record.get('owner') == 'gone' and status == 'attention':
         reasons.append(GONE_UNSETTLED_REASON)
     reasons.extend(row['reason'] for row in report['results'] if row.get('required') and
                    _is_current_turn_result(record, row) and
                    row['state'] in ('incomplete', 'unknown', 'compacted'))
-    return {'phase': status, 'terminal_error': error, 'reasons': reasons,
+    return {'phase': status, 'delivery_attention': delivery_attention, 'terminal_error': error, 'reasons': reasons,
             'ready': bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
                           record.get('owner') == 'owned' and record.get('durability') == 'verified' and not error)}
 
@@ -922,23 +983,60 @@ class Native:
         if call.get('name') != 'manage_task' or not isinstance(args, dict):
             return
         tasks = copy.deepcopy(self.record.get('tasks') or {'coverage': 'unknown', 'items': []})
-        task_id = args.get('TaskId')
-        if isinstance(task_id, str):
-            known = {task['id']: task for task in tasks['items']}
-            known[task_id] = {'id': task_id, 'state': 'unknown', 'observed_action': args.get('Action'),
-                              'source_call': call.get('id'), 'cursor': cursor}
-            tasks['items'] = list(known.values())
+        action = args.get('Action')
+        step_index = payload.get('stepIdx')
+        if type(step_index) is not int:
+            step_index = self.transcript.source().get('last_step', -1)
         try:
             result = json.loads(text) if isinstance(text, str) else None
         except ValueError:
             result = None
-        if args.get('Action') == 'list' and isinstance(result, dict) and isinstance(result.get('tasks'), list):
+        cleared = dict(self.record.get('tasks_cleared') or {})
+        if action == 'list' and isinstance(result, dict) and isinstance(result.get('tasks'), list):
             rows = result['tasks']
             if all(isinstance(row, dict) and isinstance(row.get('id'), str) and
                    isinstance(row.get('status'), str) for row in rows):
-                tasks.update(coverage='complete', items=[
-                    {'id': row['id'], 'state': row['status'], 'cursor': cursor} for row in rows])
+                live_items = []
+                live_ids = set()
+                for row in rows:
+                    norm_status = row['status'].strip().lower()
+                    if norm_status in _TERMINAL_TASK_STATES:
+                        cleared[row['id']] = max(cleared.get(row['id'], -1), step_index)
+                    else:
+                        live_ids.add(row['id'])
+                        live_items.append({'id': row['id'], 'state': row['status'], 'source': 'manage_task',
+                                           'step_index': step_index, 'cursor': cursor})
+                for old_item in tasks.get('items') or []:
+                    if isinstance(old_item, dict) and isinstance(old_item.get('id'), str) and old_item['id'] not in live_ids:
+                        cleared[old_item['id']] = max(cleared.get(old_item['id'], -1), step_index)
+                tasks.update(coverage='complete', items=live_items)
+        elif action in ('status', 'kill', 'send_input') and isinstance(args.get('TaskId'), str):
+            task_id = args['TaskId']
+            observed_raw = None
+            if isinstance(result, dict):
+                for key in ('status', 'state'):
+                    if isinstance(result.get(key), str) and result[key].strip():
+                        observed_raw = result[key].strip()
+                        break
+            observed_norm = observed_raw.lower() if observed_raw else None
+            is_error = boundary['original_error']['state'] == 'error'
+            is_terminal = (
+                (observed_norm in _TERMINAL_TASK_STATES)
+                or (action == 'kill' and not is_error and isinstance(result, dict) and result.get('killed') is True)
+            )
+            known = {task['id']: task for task in tasks.get('items') or [] if isinstance(task, dict) and task.get('id')}
+            if is_terminal:
+                known.pop(task_id, None)
+                cleared[task_id] = max(cleared.get(task_id, -1), step_index)
+            else:
+                known[task_id] = {'id': task_id, 'state': observed_raw or 'unknown', 'observed_action': action,
+                                  'source': 'manage_task', 'source_call': call.get('id'),
+                                  'step_index': step_index, 'cursor': cursor}
+                tasks['coverage'] = 'unknown'
+            tasks['items'] = list(known.values())
         self.record['tasks'] = tasks
+        if cleared:
+            self.record['tasks_cleared'] = cleared
 
     def project(self, frame, cursor):
         """Bind session/new in frame order; ACP updates never establish native identity or acknowledge input."""
@@ -1061,31 +1159,145 @@ class Native:
                 future.set_exception(RuntimeError('native process exited; uncertain input is not replayed'))
         self.pending.clear()
 
-    # @beacon[
-    #   id=opc@Native.idle_blocker,
-    #   slice_labels=opc-seat-lifecycle,
-    #   kind=ast,
-    #   comment=Host-side send-admission and bounded-close idle gate (mirrored by oc_steer.agy_gate): with include_tasks=False admits steers while own_turn is idle and background tasks run (blocking only on not_ready, own_turn, active_response, pending_inputs, wake_pending, or native_retry_active); include_tasks=True adds tasks.items and fully_idle==False for close.,
-    # ]
     def idle_blocker(self, *, include_tasks=False):
-        """Shared idle gate for only_if_idle send and bounded close; mirrors Claude host's SendBusy reasons plus not_ready."""
-        if (self.record.get('state') != 'ready' or not self.record.get('setup_complete') or
-                not (self.record.get('choices') or {}).get('verified') or
-                (self.process is not None and self.process.returncode is not None)):
-            return ('not_ready', 'native frontend is not ready')
-        if self.record.get('own_turn') != 'idle' or self.record.get('active_response'):
-            return ('own_turn', 'the native session is working on its own turn')
-        if self.record.get('pending_inputs'):
-            return ('pending_input', 'an earlier input is still unresolved')
-        if self.record.get('wake_pending') is True:
-            return ('wake_due', 'a background task wake-up turn is due')
-        if self.record.get('native_retry_active'):
-            return ('retry', 'native retry unsettled')
-        if include_tasks:
-            tasks = self.record.get('tasks') or {}
-            if tasks.get('items') or self.record.get('fully_idle') is False:
-                return ('wake_due', 'background work is still running')
-        return None
+        """Thin 1-line delegate to pure module-level idle_blocker."""
+        return idle_blocker(self.record, include_tasks=include_tasks,
+                            process_exited=bool(self.process is not None and self.process.returncode is not None))
+
+    # @beacon[
+    #   id=opc@agy_reconcile_background_tasks,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Reconciles committed transcript background_settlement starts, SYSTEM_MESSAGE task_completion rows, manage_task observations, and Stop(fullyIdle=True) into record.tasks and record.wake_pending after hook handlers and on live state() reads so background tasks and pending wakes stay deterministic without manage_task(list).,
+    # ]
+    def reconcile_background_tasks(self, *, save=True):
+        """Reconcile committed transcript async starts/completions and manage_task items into record.tasks & wake_pending."""
+        generation = self.record.get('generation')
+        entries = sorted(
+            (e for e in self.store.agy_records('native', self.sid) if e.get('generation') == generation),
+            key=lambda e: (e.get('normalized') or {}).get('step_index', -1),
+        )
+        started = {}
+        completed = {}
+        latest_model_step = -1
+        max_entry_step = -1
+        for entry in entries:
+            norm = entry.get('normalized') or {}
+            step = norm.get('step_index')
+            if type(step) is not int:
+                continue
+            if step > max_entry_step:
+                max_entry_step = step
+            if (norm.get('type') == 'PLANNER_RESPONSE' and norm.get('source') == 'MODEL'
+                    and entry.get('status') == 'DONE'):
+                if step > latest_model_step:
+                    latest_model_step = step
+            settlement = entry.get('background_settlement')
+            if isinstance(settlement, dict) and isinstance(settlement.get('task_id'), str):
+                tid = settlement['task_id']
+                kind = settlement.get('kind')
+                if kind == 'native async start':
+                    prev = started.get(tid)
+                    if prev is None or step >= prev['step']:
+                        started[tid] = {'step': step, 'cursor': norm.get('cursor')}
+                elif kind == 'matching task completion':
+                    prev = started.get(tid)
+                    if prev is None or step >= prev['step']:
+                        started[tid] = {'step': step, 'cursor': norm.get('cursor')}
+                    cstep = settlement.get('step_index')
+                    if type(cstep) is int:
+                        cprev = completed.get(tid)
+                        if cprev is None or cstep >= cprev['step']:
+                            completed[tid] = {
+                                'step': cstep,
+                                'outcome': settlement.get('outcome') or 'finished',
+                                'cursor': settlement.get('cursor'),
+                            }
+            comp = entry.get('task_completion')
+            if isinstance(comp, dict) and isinstance(comp.get('task_id'), str):
+                tid = comp['task_id']
+                cstep = comp.get('step_index', step)
+                if type(cstep) is int:
+                    cprev = completed.get(tid)
+                    if cprev is None or cstep >= cprev['step']:
+                        completed[tid] = {
+                            'step': cstep,
+                            'outcome': comp.get('outcome') or 'finished',
+                            'cursor': comp.get('cursor', norm.get('cursor')),
+                        }
+
+        if self.record.get('fully_idle') is True:
+            raw_idle = self.record.get('fully_idle_step')
+            idle_step = raw_idle if type(raw_idle) is int else max_entry_step
+        else:
+            idle_step = None
+        cleared = self.record.get('tasks_cleared') or {}
+
+        active_transcript = {}
+        for tid, info in started.items():
+            comp = completed.get(tid)
+            if comp is not None and comp['step'] >= info['step']:
+                continue
+            cleared_step = cleared.get(tid)
+            if type(cleared_step) is int and cleared_step >= info['step']:
+                continue
+            if idle_step is not None and info['step'] <= idle_step:
+                continue
+            active_transcript[tid] = {
+                'id': tid,
+                'state': 'running',
+                'source': 'transcript',
+                'start_step': info['step'],
+                'cursor': info['cursor'],
+            }
+
+        old_tasks = self.record.get('tasks') or {'coverage': 'unknown', 'items': []}
+        old_items = old_tasks.get('items') if isinstance(old_tasks.get('items'), list) else []
+        merged = dict(active_transcript)
+        for item in old_items:
+            if not isinstance(item, dict) or not isinstance(item.get('id'), str):
+                continue
+            tid = item['id']
+            if item.get('source') == 'transcript':
+                continue
+            item_step = item.get('step_index')
+            item_step_int = item_step if type(item_step) is int else -1
+            comp = completed.get(tid)
+            if comp is not None and comp['step'] >= item_step_int:
+                continue
+            if idle_step is not None and idle_step >= item_step_int:
+                continue
+            merged.setdefault(tid, item)
+
+        coverage = old_tasks.get('coverage', 'unknown')
+        if coverage == 'complete' and active_transcript:
+            old_ids = {i.get('id') for i in old_items if isinstance(i, dict)}
+            if any(tid not in old_ids for tid in active_transcript):
+                coverage = 'unknown'
+
+        new_tasks = {'coverage': coverage, 'items': list(merged.values())}
+
+        old_wake = self.record.get('wake_pending')
+        own_turn = self.record.get('own_turn')
+        if own_turn == 'running':
+            new_wake = None
+        elif idle_step is not None and not any(info['step'] > idle_step for info in completed.values()):
+            new_wake = False
+        elif any(info['outcome'] == 'finished' and info['step'] > latest_model_step
+                 and (idle_step is None or info['step'] > idle_step)
+                 for info in completed.values()):
+            new_wake = True
+        elif old_wake is True:
+            new_wake = None
+        else:
+            new_wake = old_wake
+
+        changed = (new_tasks != old_tasks) or (new_wake != old_wake)
+        if changed:
+            self.record['tasks'] = new_tasks
+            self.record['wake_pending'] = new_wake
+            if save:
+                self.save()
 
     def reconcile_receipts(self):
         """Reconcile input receipts strictly inside each receipt's own turn; consumed identity and completed receipts are immutable."""
@@ -1222,7 +1434,8 @@ class Native:
         receipt.update(admitted=True, status='admitted')
         self.store.agy_put('receipt', self.sid, receipt, mid)
         self.record.update(own_turn='running', active_response=receipt['rpc_id'], final_response=None,
-                           fully_idle=None, wake_pending=None, tasks={'coverage': 'unknown', 'items': []})
+                           fully_idle=None, fully_idle_step=None, wake_pending=None,
+                           tasks={'coverage': 'unknown', 'items': []}, tasks_cleared={})
         self.record['prompt_hook_baseline'] = dict(self.record['hook_coverage']['counts'])
         self.save()
         try:
@@ -1485,7 +1698,7 @@ class Runtime:
     #   id=opc@agy_state,
     #   slice_labels=opc-seat-lifecycle,opc-manager,
     #   kind=ast,
-    #   comment=Live Antigravity host state read (used by oc_agy.wait, info, and _turn_end): observes transcript_full.jsonl, reconciles delivery and receipts, projects phase via work_status, and attaches work, delivery, context, and usage fields.,
+    #   comment=Live Antigravity host state read (used by oc_agy.wait, info, and _turn_end): observes transcript_full.jsonl, reconciles delivery, receipts, and background tasks/wakes, projects phase and delivery_attention via work_status, and attaches work, delivery, context, and usage fields.,
     # ]
     def state(self, execution_id):
         sid = host_id(execution_id)
@@ -1501,6 +1714,10 @@ class Runtime:
                    for call in self.store.agy_records('call', sid)):
                 self.missing_hooks(session, 0)
             session.reconcile_receipts()
+            if hasattr(session, 'reconcile_background_tasks'):
+                session.reconcile_background_tasks()
+            else:
+                Native.reconcile_background_tasks(session)
             record = session.record
         delivery = session.delivery if session else Delivery(self.store, record)
         answer = copy.deepcopy(record)
@@ -1532,7 +1749,7 @@ class Runtime:
     #   id=opc@agy_card,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Stored-only native card with explicit host UUID and role for Meta and the shared Manager bridge; no transcript observe or receipt reconciliation. Projects phase via work_status and occupancy via socket_occupied, setting busy only for starting/running.,
+    #   comment=Stored-only native card with explicit host UUID and role for Meta and the shared Manager bridge; no transcript observation or receipt reconciliation. Projects phase and delivery_attention from hook-reconciled tasks and wakes through work_status, and writer-exclusion occupancy through socket_occupied; busy covers starting/running while waiting stays distinct.,
     # ]
     def card(self, record, version, updated_at):
         """Stored host identity and role with native work facts, never state()'s observation path."""
@@ -1762,13 +1979,18 @@ class Runtime:
                         prior['invocation'] = copy.deepcopy(observed_invocation)
                     self.store.agy_put('call', sid, prior, call.get('id'))
                 elif event == 'PreInvocation':
-                    session.record.update(own_turn='running', fully_idle=None)
+                    session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None)
                     self.missing_hooks(session, cursor)
                     response = session.delivery.prepare(payload, key, continuity=source, watermark=cursor)
                 elif event == 'Stop':
                     session.record.update(own_turn='idle', fully_idle=payload.get('fullyIdle'))
                     if payload.get('fullyIdle') is True:
-                        session.record.update(tasks={'coverage': 'complete', 'items': []}, wake_pending=False)
+                        session.record.update(
+                            tasks={'coverage': 'complete', 'items': []},
+                            tasks_cleared={},
+                            wake_pending=False,
+                            fully_idle_step=session.transcript.source().get('last_step', -1),
+                        )
                     else:
                         session.record.update(wake_pending=None)
                     if session.record.get('protocol_unknown_reason') == (
@@ -1787,6 +2009,8 @@ class Runtime:
                 hook.update(state='incomplete', reason=type(error).__name__ + ': ' + str(error))
                 session.delivery.failure(payload, hook['reason'], cursor)
                 response, response_text = {}, None
+            if session.record.get('native_session_id'):
+                session.reconcile_background_tasks(save=False)
             session.save()
         hook['response_text'] = response_text if response_text is not None else canonical(response)
         hook['response_sha256'] = sha(hook['response_text'].encode())

@@ -213,8 +213,11 @@ class MemoryClaude:
         record = self.records.get(sid)
         if record is None:
             card = self.cards.get(sid) or {}
-            return ("gone", ["unknown to the host"]) if not card else (
-                ("running", []) if card.get("busy") else ("done", []))
+            if not card:
+                return "gone", ["unknown to the host"]
+            if card.get("waiting"):
+                return "waiting", []
+            return ("running", []) if card.get("busy") else ("done", [])
         return record.get("phase", "done"), list(record.get("reasons") or [])
 
     def session(self, sid: str) -> dict | None:
@@ -237,6 +240,7 @@ class MemoryOpenCode:
     def __init__(self, sessions=(), *, page_size: int = 200):
         self.sessions = {s["id"]: s for s in sessions}
         self.busy: set = set()
+        self.running_shells: dict[str, list[dict]] = {}
         self.messages: dict[str, list[dict]] = {}
         self.phases: dict[str, tuple[str, str | None]] = {}
         self.page_size = page_size
@@ -255,6 +259,9 @@ class MemoryOpenCode:
     def active(self):
         return set(self.busy)
 
+    def shells(self) -> dict[str, list[dict]]:
+        return {sid: list(items) for sid, items in self.running_shells.items() if items}
+
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         order = [m for m in self.messages.get(sid, []) if seen is not None or _after(m, after)]
         ids = [m["id"] for m in order]
@@ -265,7 +272,9 @@ class MemoryOpenCode:
     def phase(self, sid: str) -> tuple[str, list[str]]:
         if sid not in self.sessions:
             return "gone", ["its OpenCode session is gone"]
-        phase, reason = self.phases.get(sid, ("running" if sid in self.busy else "done", None))
+        default_phase = ("running" if sid in self.busy else
+                         "waiting" if self.running_shells.get(sid) else "done")
+        phase, reason = self.phases.get(sid, (default_phase, None))
         return phase, [reason] if reason else []
 
     def session(self, sid: str) -> dict | None:
@@ -277,9 +286,9 @@ class MemoryOpenCode:
 
 AGY_CARD = ("id", "execution_id", "backend", "native_session_id", "generation", "version", "agy_version", "updated_at",
             "role", "agent", "model", "effort", "program", "socket", "parent", "labels", "created", "recency",
-            "last_input_uuid", "last_input_at", "owner", "durability", "state", "phase", "occupied", "busy", "ready",
-            "archived", "own_turn", "fully_idle", "wake_pending", "tasks", "pending_inputs", "delivery",
-            "terminal_error", "reasons")   # the merged host's AgyCard (Runtime.card), key for key
+            "last_input_uuid", "last_input_at", "owner", "durability", "state", "phase", "delivery_attention",
+            "occupied", "busy", "ready", "archived", "own_turn", "fully_idle", "wake_pending", "tasks",
+            "pending_inputs", "delivery", "terminal_error", "reasons")   # the merged host's AgyCard (Runtime.card), key for key
 
 
 # @beacon[
@@ -365,7 +374,8 @@ def _agy_card(eid: str) -> dict:
             "version": 0, "agy_version": 0, "updated_at": None, "role": "worker", "agent": "quick-neon-xhigh",
             "model": "gemini-4-neon", "effort": "xhigh", "program": None, "socket": None, "parent": None,
             "labels": {}, "created": None, "recency": None, "last_input_uuid": None, "last_input_at": None,
-            "owner": "owned", "durability": "verified", "state": "ready", "phase": "running", "occupied": True,
+            "owner": "owned", "durability": "verified", "state": "ready", "phase": "running",
+            "delivery_attention": False, "occupied": True,
             "busy": True, "ready": True, "archived": False, "own_turn": "running", "fully_idle": False,
             "wake_pending": None, "tasks": {"coverage": "complete", "count": 0}, "pending_inputs": [],
             "delivery": {"complete": False, "required_incomplete": False, "observation_pending": False,
@@ -605,6 +615,10 @@ class ServerOpenCode:
     def active(self):
         from oc_client import oc_get
         return set((oc_get("/api/session/active", timeout=20) or {}).keys())
+
+    def shells(self) -> dict[str, list[dict]]:
+        from oc_client import oc_running_shells
+        return oc_running_shells()
 
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         from oc_client import oc_recent_messages

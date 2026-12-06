@@ -1352,12 +1352,6 @@ def _is_agy_conductor(record: dict, *, row: dict | None = None, target: dict | N
     )
 
 
-def _agy_waiting_in_background(record: dict) -> bool:
-    tasks = record.get("tasks")
-    items = tasks.get("items") if isinstance(tasks, dict) else None
-    return bool((isinstance(items, list) and items) or record.get("fully_idle") is False)
-
-
 def _agy_busy_detail(error: oc_backend.SeatError) -> str:
     """Extract the typed SendBusy reason (own_turn, pending_input, wake_due, retry, not_ready) and detail."""
     reason = getattr(error, "reason", None) or (getattr(error, "extra", None) or {}).get("reason") or ""
@@ -1393,11 +1387,12 @@ def agy_target(handle: str) -> dict:
 #   id=oc_steer@agy_gate,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=Read-only native idle-send gate shared by steer ask and Door: Manager authority is explicit opt-in, a proved-ended Manager route may resume, background tasks alone do not block input, and typed ownership durability readiness or own-turn facts retain their existing admission meanings.,
+#   comment=Read-only native gate shared by steer ask and Door: explicit Manager opt-in and same-execution resume remain local, while live work admission delegates to antigravity.idle_blocker and has_background_work. Waiting background tasks alone do not block input; typed ownership durability readiness and own-turn facts retain their existing meanings.,
 # ]
 def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
-    """Can an idle-only steer reach this Antigravity session now? Mirrors Native.idle_blocker(include_tasks=False)
+    """Can an idle-only steer reach this Antigravity session now? Uses shared idle_blocker(include_tasks=False)
     -> ('open' | 'resume' | 'wait' | 'refuse', reason). Manager routes opt in; inbound ask never does."""
+    from claude_headless import antigravity
     owner, state = record.get("owner"), record.get("state")
     if record.get("role") == "Manager" and not manager:
         return "refuse", "a Manager conversation: only `oc.sh steer --manager` reaches one (`oc.sh managers`)"
@@ -1420,21 +1415,17 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     if state in ("closing", "closed"):
         return "refuse", f"not_ready: native frontend is {state}"
     choices = record.get("choices")
-    if (state in ("launching", "initializing") or record.get("ready") is False
+    if (state in ("launching", "initializing", "registered", "starting") or record.get("ready") is False
             or record.get("setup_complete") is False
             or (isinstance(choices, dict) and choices.get("verified") is False)):
         return "wait", "not_ready: native frontend is not ready yet (initialize and model/effort readback)"
     if state != "ready":
         return "refuse", f"state {state}, owner {owner}"
-    if record.get("own_turn") != "idle" or record.get("active_response"):
-        return "wait", "own_turn: the native session is working on its own turn"
-    if record.get("pending_inputs") or record.get("pending_message_uuids"):
-        return "wait", "pending_input: an earlier input is still unresolved"
-    if record.get("wake_pending") is True:
-        return "wait", "wake_due: a background task wake-up turn is due"
-    if record.get("native_retry_active"):
-        return "wait", "retry: native retry is unsettled"
-    if _agy_waiting_in_background(record):
+    blocker = antigravity.idle_blocker(record, include_tasks=False)
+    if blocker is not None:
+        code, detail = blocker
+        return "wait", f"{code}: {detail}"
+    if antigravity.has_background_work(record):
         tasks = record.get("tasks") or {}
         items = tasks.get("items") if isinstance(tasks, dict) else None
         count = len(items) if isinstance(items, list) and items else "active"
@@ -1564,8 +1555,9 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
     refusal = None if manager or relay or not args.rules else rules_refusal(
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
+    from claude_headless import antigravity
     verdict, reason = agy_gate(record, manager=bool(manager))
-    in_background = _agy_waiting_in_background(record)
+    in_background = antigravity.has_background_work(record)
     worker_socket, socket_note = None, ""
     if is_worker:
         if args.socket:

@@ -32,32 +32,78 @@ def test_the_launch_prompt_is_filled_from_the_role_template():
 
 
 def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatch):
+    import oc_agy
     import oc_backend
     import oc_client
+    import oc_seat
 
-    record = {"actual_model": "claude-fable-5-2", "requested_model": "claude-opus-5-5", "owner": "gone",
-              "state": "exited", "last_input_uuid": "test"}
-    monkeypatch.setattr(oc_backend, "connect", lambda **_k: SimpleNamespace(call=lambda *_a, **_k: record))
+    # Claude: gone/resumable, archived, draining (alive=True!), unknown
+    record = {"execution_id": ALLOCATOR_ID, "actual_model": "claude-fable-5-2", "requested_model": "claude-opus-5-5",
+              "owner": "gone", "state": "exited", "last_input_uuid": "test", "native_session_state": "idle"}
+    fake_host = SimpleNamespace(call=lambda method, **_k: dict(record) if method == "state"
+                                else ({"completed": True, "status": "completed", "results": []} if method == "receipt" else []))
+    monkeypatch.setattr(oc_backend, "connect", lambda **_k: fake_host)
     claude = standing.read_session(ALLOCATOR_ID)
     assert claude.alive is False and claude.can_resume and claude.model == "anthropic/claude-fable-5-2"
     assert standing.read_session(ALLOCATOR_ID, resumable=True).alive
     record["archived"] = {"at": 10}
     assert not standing.read_session(ALLOCATOR_ID, resumable=True).can_resume
     record["archived"] = None
+    record["owner"] = "draining"
+    record["state"] = "exited_draining"
+    assert standing.read_session(ALLOCATOR_ID).alive is True
     record["owner"] = "unknown"
+    record["state"] = "ownership_unknown"
     assert standing.read_session(ALLOCATOR_ID).alive is None
 
-    def fake_request(verb, path, timeout):
-        assert (verb, path, timeout) == ("GET", f"/api/session/{INBOX_ID}", 5)
-        return 200, {"id": INBOX_ID, "metadata": {"agent": "quick-grok47sub-high", "model": "xai/grok-4.7"}}
+    # OpenCode: single read through seat_turn.turn_end (running carries evidence.session -> zero second GET)
+    oc_calls = []
+    oc_session = {"id": INBOX_ID, "metadata": {"agent": "quick-grok47sub-high", "model": "xai/grok-4.7"},
+                  "time": {"created": int(time.time() * 1000)}}
+    active_map = {INBOX_ID: {}}
 
-    monkeypatch.setattr(oc_client, "oc_request", fake_request)
-    assert standing.read_session(INBOX_ID) == standing.SessionReading(
-        True, "alive (OpenCode)", "quick-grok47sub-high", "xai/grok-4.7")
-    monkeypatch.setattr(oc_client, "oc_request", lambda *_a, **_k: (404, {}))
+    def fake_get(path, timeout=20):
+        oc_calls.append(path)
+        if path == f"/api/session/{INBOX_ID}":
+            return dict(oc_session)
+        if path == "/api/session/active":
+            return dict(active_map)
+        if path == "/api/debug/location":
+            return []
+        raise AssertionError(path)
+
+    monkeypatch.setattr(oc_seat, "oc_get", fake_get)
+    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
+    got_running = standing.read_session(INBOX_ID)
+    assert got_running == standing.SessionReading(True, "alive (running)", "quick-grok47sub-high", "xai/grok-4.7")
+    assert oc_calls.count(f"/api/session/{INBOX_ID}") == 1
+
+    active_map.clear()
+    got_done = standing.read_session(INBOX_ID)
+    assert got_done == standing.SessionReading(True, "alive (done)", "quick-grok47sub-high", "xai/grok-4.7")
+
+    monkeypatch.setattr(oc_seat, "oc_get", lambda *_a, **_k: (_ for _ in ()).throw(
+        oc_client.OpenCodeError(404, "SessionNotFoundError", "gone")))
     assert standing.read_session(INBOX_ID).alive is False
-    monkeypatch.setattr(oc_client, "oc_request", lambda *_a, **_k: (503, {}))
+    monkeypatch.setattr(oc_seat, "oc_get", lambda *_a, **_k: (_ for _ in ()).throw(ConnectionError("503")))
     assert standing.read_session(INBOX_ID).alive is None
+
+    # Antigravity: owned live, owner=gone, absent, unreachable (never falls into OpenCode 404!)
+    agy_id = "agy-11111111-1111-4111-8111-111111111111"
+    agy_rec = {"execution_id": agy_id, "owner": "owned", "phase": "waiting", "agent": "quick-neon-xhigh",
+               "model": "gemini-4-neon", "reasons": ["1 background task"]}
+    monkeypatch.setattr(oc_agy, "connect", lambda **_k: SimpleNamespace(call=lambda *_a, **_k: agy_rec))
+    got_agy = standing.read_session(agy_id)
+    assert got_agy == standing.SessionReading(True, "alive (waiting)", "quick-neon-xhigh", "antigravity/gemini-4-neon")
+    agy_rec["owner"], agy_rec["phase"] = "gone", "done"
+    gone_agy = standing.read_session(agy_id)
+    assert gone_agy.alive is False and gone_agy.can_resume is False
+    monkeypatch.setattr(oc_agy, "connect", lambda **_k: SimpleNamespace(call=lambda *_a, **_k: None))
+    assert standing.read_session(agy_id).alive is False
+    monkeypatch.setattr(oc_agy, "connect", lambda **_k: (_ for _ in ()).throw(
+        oc_backend.SeatError("❌ no host", oc_backend.EXIT_NO_HOST)))
+    assert standing.read_session(agy_id).alive is None
 
 
 # --------------------------------------------------------------------- the native Antigravity identity

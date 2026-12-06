@@ -263,10 +263,15 @@ def test_steer_resolve_conductor_meta_acting_conductor_and_clean_degradation(mon
 
 
 def test_agy_gate_covers_open_background_wait_and_refuse_states():
+    from claude_headless import antigravity
+    assert not hasattr(oc_steer, "_agy_waiting_in_background")
     # Idle -> open
     assert oc_steer.agy_gate(make_record())[0] == "open"
-    # Own turn idle with background task -> open
-    v, reason = oc_steer.agy_gate(make_record(tasks={"coverage": "complete", "items": [{"id": "t1"}]}, fully_idle=False))
+    # Own turn idle with background task -> open (via shared antigravity.idle_blocker + has_background_work)
+    waiting_rec = make_record(tasks={"coverage": "complete", "items": [{"id": "t1"}]}, fully_idle=False, phase="waiting")
+    assert antigravity.idle_blocker(waiting_rec, include_tasks=False) is None
+    assert antigravity.has_background_work(waiting_rec) is True
+    v, reason = oc_steer.agy_gate(waiting_rec)
     assert v == "open" and "background" in reason
     # Wait reasons matching Native.idle_blocker
     assert oc_steer.agy_gate(make_record(own_turn="running"))[0] == "wait"

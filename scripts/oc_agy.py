@@ -15,7 +15,7 @@ from typing import Callable
 
 import oc_backend
 from oc_backend import SeatError, EXIT_ERROR, EXIT_RUNNING, EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_NO_HOST
-from seat_turn import TurnEnd, PHASES
+from seat_turn import LIVE_PHASES, PHASES, TurnEnd
 
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
 
@@ -92,14 +92,17 @@ def resolve_id(handle: str, host) -> str:
     h = str(handle or "").strip().strip("`'\"").lower()
     flat = h[4:].replace("-", "") if h.startswith("agy-") else ""
     if not re.fullmatch(r"[0-9a-f]{8,}", flat):
-        raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters")
+        raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters",
+                        code="invalid_handle")
     hits = sorted({r["execution_id"] for r in records(host)
                    if exact_id(r.get("execution_id")) and r["execution_id"][4:].replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return hits[0]
     if not hits:
-        raise SeatError(f"❌ no Antigravity host session matches {handle!r}")
-    raise SeatError(f"❌ {handle!r} is ambiguous; give more characters:\n" + "\n".join(f"   {i}" for i in hits))
+        from claude_headless.errors import EXECUTION_NOT_FOUND
+        raise SeatError(f"❌ no Antigravity host session matches {handle!r}", code=EXECUTION_NOT_FOUND)
+    raise SeatError(f"❌ {handle!r} is ambiguous; give more characters:\n" + "\n".join(f"   {i}" for i in hits),
+                    code="ambiguous_handle")
 
 
 def state(host, eid: str) -> dict | None:
@@ -340,11 +343,20 @@ def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.
         sleep(poll)
 
 
+def _owned_watches(execution_id: str | None) -> int:
+    """engine.switchboard.owned_watches for one session (0 without the engine, or a store it cannot read)."""
+    try:
+        from engine.switchboard import owned_watches
+        return owned_watches(execution_id)
+    except Exception:  # noqa: BLE001 — a watch nobody can confirm never hides a stop
+        return 0
+
+
 # @beacon[
 #   id=oc-agy@_turn_end,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Antigravity adapter for seat_turn.turn_end: reads live Runtime.state unless a record is supplied, maps missing record to gone, and projects record phase verbatim without _live_work (so mid-turn compaction attention still masks running or waiting).,
+#   comment=Antigravity adapter for seat_turn.turn_end: reads live Runtime.state unless a record is supplied, maps missing record to gone, checks Switchboard owned_watches on owned done seats (promoting to waiting), and propagates phase, owner, delivery_attention, and normalized {category, text} error.,
 # ]
 def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
     """Project the host phase verbatim; never infer lifecycle from a socket or silence."""
@@ -360,12 +372,24 @@ def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
         phase = record.get("phase")
         phase = phase if phase in PHASES else "unknown"
         reasons = record.get("reasons") or []
-        if isinstance(reasons, str):
-            reasons = [reasons]
-        error = record.get("terminal_error")
-        return TurnEnd(phase, error if isinstance(error, dict) else None, tuple(map(str, reasons)),
-                       {"record": record, "receipt": receipt})
+        reasons = [reasons] if isinstance(reasons, str) else list(reasons)
+        owner = record.get("owner")
+        if owner == "owned" and phase == "done":
+            watched = _owned_watches(eid)
+            if watched > 0:
+                phase = "waiting"
+                reasons.append(f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it")
+        raw_err = record.get("terminal_error")
+        error = ({"category": str(raw_err.get("category") or "unknown"),
+                  "text": str(raw_err.get("text") or raw_err.get("message") or "")}
+                 if isinstance(raw_err, dict) else None)
+        delivery_attention = bool(record.get("delivery_attention")) and phase in LIVE_PHASES
+        return TurnEnd(phase, error, tuple(map(str, reasons)), {"record": record, "receipt": receipt},
+                       owner=owner, resumable=False, delivery_attention=delivery_attention)
     except (SeatError, OSError) as error:
+        from claude_headless.errors import EXECUTION_NOT_FOUND
+        if isinstance(error, SeatError) and error.code == EXECUTION_NOT_FOUND and not error.lost:
+            return TurnEnd("gone", reasons=(str(error),))
         return TurnEnd("unknown", reasons=(str(error),))
 
 
@@ -489,7 +513,7 @@ def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
 #   id=oc-agy@socket_occupied,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Fail-closed Antigravity writer-exclusion predicate over stored facts (used by Runtime.card, Meta._agy_state, oc_preflight._agy_state_busy, oc_launch, oc_optimizer, oc_freeze, oc_seat): gone releases only on matching checked process_absent and unheld lock_held; owned releases only when own_turn==idle, no active_response/pending_inputs, tasks coverage==complete and items==[], wake_pending==False, and fully_idle==True.,
+#   comment=Fail-closed Antigravity writer-exclusion predicate over stored facts (used by Runtime.card, Meta._agy_state, oc_preflight, oc_launch, oc_optimizer, oc_freeze, oc_seat): gone releases only on matching checked process_absent and unheld lock_held; owned releases only when own_turn==idle, no active_response/pending_inputs, tasks coverage==complete and items==[], wake_pending==False, and fully_idle==True.,
 # ]
 def socket_occupied(record: dict) -> bool:
     """Project socket occupancy, not lifecycle: attention can coexist with a live writer.
@@ -541,27 +565,6 @@ def result_instructions(boundary: dict) -> str:
 def _result_not_required(record: dict) -> bool:
     value = (record.get("labels") or {}).get("result_required")
     return value is False or (isinstance(value, str) and value.strip().lower() == "false")
-
-
-# @beacon[
-#   id=oc-agy@_live_work,
-#   slice_labels=opc-seat-lifecycle,
-#   kind=ast,
-#   comment=Private wait-only workaround checking owner==owned with no terminal error and live own_turn, active_response, wake_pending, fully_idle==False, or tasks.items. Keeps oc_agy.wait and wait_turn alive when antigravity.phase masks live work as attention, but is invisible to seat_turn, oc_agy.info, and Meta.,
-# ]
-def _live_work(record: dict | None) -> bool:
-    """True while an owned native session is still running a turn or background work with no terminal error."""
-    if not isinstance(record, dict):
-        return False
-    if record.get("owner") != "owned" or record.get("terminal_error") or record.get("start_failure"):
-        return False
-    tasks = record.get("tasks")
-    items = tasks.get("items") if isinstance(tasks, dict) else None
-    return bool(
-        record.get("own_turn") == "running" or record.get("active_response")
-        or record.get("wake_pending") is True or record.get("fully_idle") is False
-        or (isinstance(items, list) and items)
-    )
 
 
 _RESULT_FIELD_LINE = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9_ -]{0,31}):[ \t]*(\S.*)$")
@@ -704,7 +707,7 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Antigravity blocking wait loop polling Runtime.state via _turn_end: overrides phase==attention with private _live_work so active turns/background waits keep running, runs collection on done, and prints bounded wait_summary (sibling wait_turn handles socketless forks via turn_reply).,
+#   comment=Antigravity blocking wait loop polling Runtime.state via _turn_end (relies directly on antigravity.phase keeping live work in running/waiting), runs collection on done, and prints bounded wait_summary (sibling wait_turn handles socketless forks via turn_reply).,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
@@ -743,16 +746,6 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
                 result_text.append(text)
             return code
         if phase == "attention":
-            if _live_work(record) and max_s > 0:
-                if clock() - start < max_s:
-                    sleep(max(0, min(poll, max_s - (clock() - start))))
-                    continue
-                for line in wait_summary(record, socket_collection="not checked; native running (attention recorded)"):
-                    out(line)
-                out(f"⏳ Still running (attention recorded while turn runs): {eid or execution_id}"
-                    f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
-                    "Native work was not stopped.")
-                return EXIT_RUNNING
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
             for line in wait_summary(record, socket_collection="not checked; native attention"):
                 out(line)
@@ -831,13 +824,6 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
                 result_text.append(text)
             return 0
         if phase == "attention":
-            if _live_work(record) and max_s > 0:
-                if clock() - start < max_s:
-                    sleep(max(0, min(poll, max_s - (clock() - start))))
-                    continue
-                out(f"⏳ Still running (attention recorded while turn runs): {eid or execution_id}"
-                    f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait --fork {eid or execution_id} --max {max_s:.0f}`.")
-                return EXIT_RUNNING
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
             for line in wait_summary(record, socket_collection="socketless turn; native attention"):
                 out(line)
@@ -850,30 +836,46 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
         sleep(max(0, min(poll, max_s - (clock() - start))))
 
 
-# @beacon[
-#   id=oc-agy@info,
-#   slice_labels=opc-seat-lifecycle,
-#   kind=ast,
-#   comment=Antigravity seat info handler: prints raw record phase plus raw JSON blobs for work (own_turn, tasks, wake_pending, fully_idle), delivery, hook_coverage, and context with no unified lifecycle verdict and no _live_work check.,
-# ]
-def info(execution_id: str, *, host=None, out=print, tail=1500) -> dict:
-    host = host or connect(wait=False)
-    eid = resolve_id(execution_id, host)
-    record = state(host, eid)
-    if record is None:
-        raise SeatError(f"❌ no Antigravity host session {eid}")
-    out(f"{eid} · {record.get('phase') or 'unknown'} · native id {record.get('native_session_id') or 'unknown'}")
-    out(f"socket {record.get('socket')} · generation {record.get('generation')} · cwd {record.get('cwd')}")
-    for key in ("reasons", "choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
+def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print, tail=1500) -> dict | None:
+    """Secondary diagnostic formatter for an Antigravity execution; Line 1 verdict comes from seat_turn.read_state."""
+    import seat_turn
+    from claude_headless.errors import EXECUTION_NOT_FOUND
+    if turn is None:
+        try:
+            eid, backend, turn = seat_turn.read_state(execution_id, host=host)
+        except seat_turn.HandleError as e:
+            raise SeatError(e.message, code=e.code) from None
+        out(seat_turn.format_state_line(eid, backend, turn))
+        for reason in turn.reasons:
+            out(f"   - {reason}")
+        record = (turn.evidence or {}).get("record")
+        if record is None:
+            if turn.phase == "gone":
+                raise SeatError(f"❌ no Antigravity host session {eid}", code=EXECUTION_NOT_FOUND)
+            return None
+    else:
+        eid = exact_id(execution_id) or execution_id
+        record = (turn.evidence or {}).get("record")
+        if record is None:
+            return None
+    out("--- diagnostics ---")
+    out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
+        f"generation {record.get('generation')} · cwd {record.get('cwd')}")
+    for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
         out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
     for line in delivery_lines(record):
         out(line)
-    try:
-        out("context: " + json.dumps(call(host, "context", execution_id=eid, generation=record["generation"]),
-                                    ensure_ascii=False, sort_keys=True))
-    except SeatError as error:
-        out(f"context: unknown ({error})")
-    if record.get("phase") not in ("done", "attention", "gone"):
+    ctx = record.get("context")
+    if ctx is not None:
+        out("context: " + json.dumps(ctx, ensure_ascii=False, sort_keys=True))
+    else:
+        try:
+            conn = host or connect(wait=False)
+            out("context: " + json.dumps(call(conn, "context", execution_id=eid, generation=record["generation"]),
+                                        ensure_ascii=False, sort_keys=True))
+        except SeatError as error:
+            out(f"context: unknown ({error})")
+    if turn.phase in seat_turn.BLOCKING_PHASES:
         import oc_doorbell
         out(oc_doorbell.seat_wake_line(eid, oc_doorbell.ONLY_LOOKS))
     return record

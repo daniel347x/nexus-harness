@@ -254,6 +254,7 @@ def observation_owner(tmp_path):
                               delivery=delivery, last_hook_reference=payload, store=store)
     session.save = lambda: store.agy_put('execution', record['host_uuid'], record)
     session.reconcile_receipts = lambda: Native.reconcile_receipts(session)
+    session.reconcile_background_tasks = lambda save=True: Native.reconcile_background_tasks(session, save=save)
     runtime = Runtime(SimpleNamespace(store=store))
     runtime.sessions[record['host_uuid']] = session
     session.save()
@@ -380,7 +381,22 @@ def test_pending_observation_never_hides_real_failure_or_unknown(
         suffix = (b'{"step_index":4,broken}\n' if failure == 'malformed row' else
                   (json.dumps(model_row(4, status='ERROR')) + '\n').encode())
         owner.path.write_bytes(stable + suffix)
-    assert wait() == expected
+    if failure in ('required delivery', 'lost prefix', 'malformed row', 'model ERROR'):
+        # P22 live-work precedence: while own_turn is still running, phase stays 'running' (exit 2)
+        # with delivery_attention=True rather than masking live work as stopped 'attention'.
+        state = owner.runtime.state(owner.record['execution_id'])
+        assert state['phase'] == 'running' and state['delivery_attention'] is True
+        assert wait() == 2
+        # Once own_turn finishes, the fault immediately surfaces as 'attention' (exit 4), never 'done'.
+        owner.record.update(own_turn='idle', active_response=None, fully_idle=True, wake_pending=False,
+                            final_response={'stopReason': 'end_turn'}, tasks={'coverage': 'complete', 'items': []})
+        receipt = owner.runtime.store.agy_get('receipt', owner.record['host_uuid'], owner.mid)
+        receipt['responded'] = True
+        owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
+        owner.session.save()
+        assert wait() == 4
+    else:
+        assert wait() == expected
 
 
 def test_settled_pending_frontier_is_unknown_not_done(observation_owner, monkeypatch, tmp_path):
@@ -449,7 +465,8 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
     with owner.path.open('ab') as file:
         file.write((json.dumps(rows[3]) + '\n').encode())
     assert wait() == 2
-    owner.record.update(wake_pending=False, fully_idle=True)
+    owner.record.update(wake_pending=False, fully_idle=True, fully_idle_step=rows[3]['step_index'],
+                        tasks={'coverage': 'complete', 'items': []})
     assert wait() == 0
     assert len(owner.runtime.store.agy_records('batch', owner.record['host_uuid'])) == 2
 
@@ -862,3 +879,238 @@ def test_native_launch_reuses_broker_binding_without_parent_or_api_identity(tmp_
 
 def health_operations(host):
     return host.antigravity.health()['antigravity_operations']
+
+
+def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
+    """Mandatory P22 [ap:2TH7E9] 3-window regression:
+    Window 1: GENERIC/MODEL/RUNNING tail + compacted delivery -> running + delivery_attention=True.
+    Window 2: PLANNER_RESPONSE + Stop(fullyIdle=False) + compacted delivery (NO manage_task(list)) ->
+      Runtime.hook('Stop') runs reconcile_background_tasks AFTER handler -> record.tasks has task-110 ->
+      phase, seat_turn.turn_end, oc.sh seat state --json (exit 0, 1 JSON line, ZERO Contract C receipt),
+      oc.sh seat info (Line 1 waiting), and Meta._agy_state ALL report waiting.
+    Window 3: SYSTEM_MESSAGE finished -> Runtime.state() clears task-110, sets wake_pending=True -> waiting
+      (Runtime.card() also waiting) -> PreInvocation -> running -> Stop(fullyIdle=True) + end_turn ->
+      attention on compacted delivery or done when clean; oc_agy.wait operates without _live_work."""
+    import oc_agy
+    import oc_seat
+    import seat_turn
+    from claude_headless.antigravity import Native, Runtime, phase as agy_phase, sha
+    from engine.meta import _agy_state
+
+    store = Store(tmp_path / 'store')
+    try:
+        native_id = '11111111-2222-4333-8444-555555555555'
+        record = record_at(tmp_path, native=native_id)
+        mid = str(uuid.uuid4())
+        boundary = oc_agy.result_boundary(record['execution_id'], '[ap:SOCK22]', mid)
+        record.update(
+            state='ready', setup_complete=True, own_turn='running', active_response='rpc-1',
+            tasks={'coverage': 'unknown', 'items': []}, wake_pending=False, fully_idle=None,
+            pending_inputs=[mid], pending_message_uuids=[mid], last_input_uuid=mid,
+            context_binding_hash=sha(b'bind-2th7e9'),
+            socket='[ap:SOCK22]', labels={'result_boundary': json.dumps(boundary)},
+            hook_coverage={'state': 'observed', 'counts': {'PreInvocation': 1}},
+        )
+        prefix = [
+            {'step_index': 0, 'status': 'DONE', 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': 'start'},
+            model_row(1),
+        ]
+        payload = source_at(tmp_path, record, prefix)
+        transcript, delivery = Transcript(store, record), Delivery(store, record)
+        source = transcript.observe(payload)
+        # Retain + mark a current-turn required delivery compacted (the 2TH7E9 condition)
+        delivery.retain(post(tmp_path, record, b'large workflowy note', step=1), 1)
+        res = delivery.results()[0]
+        res.update(state='compacted', reason='native checkpoint changed residency')
+        delivery.put(res)
+        receipt = {'generation': 1, 'message_uuid': mid, 'submitted': 'start',
+                   'native_before_step': -1, 'responded': False}
+        store.agy_put('receipt', record['host_uuid'], receipt, mid)
+
+        runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None))
+        session = Native(runtime, record, None, None)
+        session.binding = 'bind-2th7e9'
+        session.last_hook_reference = payload
+        runtime.sessions[record['host_uuid']] = session
+        session.save()
+
+        # Window 1: GENERIC/MODEL/RUNNING tail (task-2) before PLANNER_RESPONSE at step 3
+        bg_rows = background_rows()
+        task_id = f'{native_id}/task-2'
+        start_row = {
+            **bg_rows[17], 'step_index': 2,
+            'content': bg_rows[17]['content']
+            .replace('00000000-0000-4000-8000-000000000001/task-17', task_id),
+        }
+        source_at(tmp_path, record, [*prefix, start_row])
+        w1 = runtime.state(record['execution_id'])
+        assert w1['phase'] == 'running' and w1['delivery_attention'] is True
+
+        # Window 2: PLANNER_RESPONSE at step 3 + Stop(fullyIdle=False); agent NEVER called manage_task(list)
+        planner_row = model_row(3, content='waiting on background task')
+        source_at(tmp_path, record, [*prefix, start_row, planner_row])
+        stop_payload = {
+            **payload, 'hookEventName': 'Stop', 'fullyIdle': False,
+        }
+        asyncio.run(runtime.hook(
+            execution_id=record['execution_id'], generation=1, binding='bind-2th7e9',
+            raw=json.dumps(stop_payload), instance_id='stop-w2',
+        ))
+        assert any(it.get('id') == task_id for it in record['tasks']['items'])
+        assert agy_phase(record, delivery.report()) == 'waiting'
+
+        class OfflineHost:
+            health = {'antigravity_interface': 1}
+            def call(self, method, **params):
+                assert method == 'antigravity'
+                op = params.pop('operation')
+                if op == 'state':
+                    return runtime.state(**params)
+                if op == 'context':
+                    return {'ok': False, 'reason': 'fixture'}
+                raise AssertionError(op)
+
+        monkeypatch.setattr(oc_agy, 'connect', lambda **kw: OfflineHost())
+        turn_w2 = seat_turn.turn_end(record['execution_id'], host=OfflineHost())
+        assert (turn_w2.phase, turn_w2.live, turn_w2.owner, turn_w2.delivery_attention) == (
+            'waiting', True, 'owned', True)
+
+        capsys.readouterr()
+        assert oc_seat.main(['state', record['execution_id'], '--json']) == 0
+        out_lines = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
+        assert len(out_lines) == 1
+        doc = json.loads(out_lines[0])
+        assert (doc['schema'], doc['phase'], doc['live'], doc['owner'], doc['delivery_attention']) == (
+            'seat-state/1', 'waiting', True, 'owned', True)
+
+        assert oc_seat.main(['info', record['execution_id']]) == 0
+        info_out = capsys.readouterr().out
+        assert info_out.splitlines()[0].startswith(f"⏳ {record['execution_id']} · waiting · live")
+
+        card_w2 = runtime.card(record, 1, 1000.0)
+        assert card_w2['phase'] == 'waiting' and card_w2['delivery_attention'] is True
+        meta_row_w2 = {
+            'id': record['execution_id'], 'backend': 'antigravity', 'busy': int(card_w2['busy']),
+            'archived': 0, 'phase': card_w2['phase'], 'facts': {
+                'owner': card_w2['owner'], 'occupied': card_w2['occupied'],
+                'phase': card_w2['phase'], 'delivery_attention': card_w2['delivery_attention'],
+            },
+        }
+        assert _agy_state(meta_row_w2).value == 'waiting'
+
+        # Window 3: SYSTEM_MESSAGE completion arrives before wake-up PreInvocation
+        comp_row = {
+            **bg_rows[20], 'step_index': 4,
+            'content': bg_rows[20]['content']
+            .replace('00000000-0000-4000-8000-000000000001/task-17', task_id),
+        }
+        source_at(tmp_path, record, [*prefix, start_row, planner_row, comp_row])
+        w3 = runtime.state(record['execution_id'])
+        assert w3['phase'] == 'waiting' and w3['wake_pending'] is True
+        assert not any(it.get('id') == task_id for it in w3['tasks']['items'])
+        # Stored card also returns waiting (reconcile persisted wake_pending)
+        session.save()
+        assert runtime.card(record, 2, 1001.0)['phase'] == 'waiting'
+
+        # Wake-up PreInvocation flips to running
+        pre_payload = {**payload, 'hookEventName': 'PreInvocation', 'invocationNum': 2}
+        asyncio.run(runtime.hook(
+            execution_id=record['execution_id'], generation=1, binding='bind-2th7e9',
+            raw=json.dumps(pre_payload), instance_id='pre-w3',
+        ))
+        assert runtime.state(record['execution_id'])['phase'] == 'running'
+
+        # Wake-up finishes: Stop(fullyIdle=True) + end_turn -> attention while delivery compacted
+        wake_planner = model_row(5, content='final after wake')
+        source_at(tmp_path, record, [*prefix, start_row, planner_row, comp_row, wake_planner])
+        stop_final = {**payload, 'hookEventName': 'Stop', 'fullyIdle': True}
+        asyncio.run(runtime.hook(
+            execution_id=record['execution_id'], generation=1, binding='bind-2th7e9',
+            raw=json.dumps(stop_final), instance_id='stop-final',
+        ))
+        record.update(active_response=None, final_response={'stopReason': 'end_turn'},
+                      pending_inputs=[], pending_message_uuids=[])
+        rec_rcpt = store.agy_get('receipt', record['host_uuid'], mid)
+        rec_rcpt['responded'] = True
+        store.agy_put('receipt', record['host_uuid'], rec_rcpt, mid)
+        session.save()
+        assert runtime.state(record['execution_id'])['phase'] == 'attention'
+        assert oc_agy.wait(record['execution_id'], host=OfflineHost(), max_s=0, out=lambda _: None) == 4
+
+        # With clean delivery -> done
+        res = delivery.results()[0]
+        res.update(state='delivered', reason='clean')
+        delivery.put(res)
+        assert runtime.state(record['execution_id'])['phase'] == 'done'
+    finally:
+        store.db.close()
+
+
+def test_p22_manage_task_terminal_and_protocol_unknown_precedence(tmp_path):
+    """manage_task kill/status/list terminal handling + protocol_unknown_reason/unverified choices precedence."""
+    from claude_headless.antigravity import Native, Runtime, phase as agy_phase
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        record.update(
+            state='ready', setup_complete=True, own_turn='idle', active_response=None,
+            tasks={'coverage': 'complete', 'items': [
+                {'id': 't1', 'state': 'running'}, {'id': 't2', 'state': 'running'},
+            ]},
+            wake_pending=False, fully_idle=True, pending_inputs=[],
+            final_response={'stopReason': 'end_turn'},
+        )
+        runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None))
+        session = Native(runtime, record, None, None)
+
+        # kill removes t1
+        session.observe_other_boundary({
+            'hookEventName': 'PostToolUse',
+            'toolCall': {'name': 'manage_task', 'args': {'Action': 'kill', 'TaskId': 't1'}},
+            'result': json.dumps({'taskId': 't1', 'status': 'KILLED'}),
+        }, 'cursor-1')
+        assert [it['id'] for it in record['tasks']['items']] == ['t2']
+
+        # status with non-terminal RUNNING stays fail-closed coverage='unknown'
+        session.observe_other_boundary({
+            'hookEventName': 'PostToolUse',
+            'toolCall': {'name': 'manage_task', 'args': {'Action': 'status', 'TaskId': 't2'}},
+            'result': json.dumps({'taskId': 't2', 'status': 'RUNNING'}),
+        }, 'cursor-2')
+        assert record['tasks']['coverage'] == 'unknown' and [it['id'] for it in record['tasks']['items']] == ['t2']
+
+        # status with terminal COMPLETED clears t2
+        session.observe_other_boundary({
+            'hookEventName': 'PostToolUse',
+            'toolCall': {'name': 'manage_task', 'args': {'Action': 'status', 'TaskId': 't2'}},
+            'result': json.dumps({'taskId': 't2', 'status': 'COMPLETED'}),
+        }, 'cursor-3')
+        assert record['tasks']['items'] == []
+
+        # list filters terminal rows and keeps only active ones
+        session.observe_other_boundary({
+            'hookEventName': 'PostToolUse',
+            'toolCall': {'name': 'manage_task', 'args': {'Action': 'list'}},
+            'result': json.dumps({'tasks': [
+                {'id': 't3', 'status': 'FINISHED'},
+                {'id': 't4', 'status': 'RUNNING'},
+            ]}),
+        }, 'cursor-4')
+        assert record['tasks']['coverage'] == 'complete'
+        assert [it['id'] for it in record['tasks']['items']] == ['t4']
+
+        # protocol_unknown_reason & unverified choices: live running/waiting win, idle surfaces unknown,
+        # abandoned setup (state='starting' + protocol_unknown_reason) still returns unknown.
+        clean_delivery = {'results': [], 'complete': True, 'required_incomplete': False, 'observation_pending': False}
+        rec_proto = {**record, 'protocol_unknown_reason': 'transient frame', 'tasks': {'coverage': 'complete', 'items': []}}
+        assert agy_phase({**rec_proto, 'own_turn': 'running'}, clean_delivery) == 'running'
+        assert agy_phase({**rec_proto, 'own_turn': 'idle', 'wake_pending': True}, clean_delivery) == 'waiting'
+        assert agy_phase({**rec_proto, 'own_turn': 'idle', 'wake_pending': False}, clean_delivery) == 'unknown'
+        assert agy_phase({**rec_proto, 'state': 'starting', 'own_turn': 'idle'}, clean_delivery) == 'unknown'
+
+        rec_unv = {**record, 'choices': {'verified': False}, 'tasks': {'coverage': 'complete', 'items': []}}
+        assert agy_phase({**rec_unv, 'own_turn': 'running'}, clean_delivery) == 'running'
+        assert agy_phase({**rec_unv, 'own_turn': 'idle', 'fully_idle': False}, clean_delivery) == 'waiting'
+        assert agy_phase({**rec_unv, 'own_turn': 'idle', 'fully_idle': True}, clean_delivery) == 'unknown'
+    finally:
+        store.db.close()

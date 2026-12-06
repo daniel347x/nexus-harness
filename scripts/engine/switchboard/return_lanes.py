@@ -1042,15 +1042,16 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
 #   id=engine-sb@return_snapshot,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Switchboard return-lane evidence gatherer calling seat_turn._turn_end directly: collapses done, attention, and failed into ended (leaving waiting and gone unmapped) and branches only cc- vs OpenCode else for completion identity, so agy- sessions fall into the OpenCode idle/messages branch.,
+#   comment=Switchboard return-lane evidence gatherer calling seat_turn.turn_end directly (via module _turn_end): preserves waiting and gone alongside ended/owner/delivery_attention and dispatches completion identity across all three backends (claude, antigravity, opencode) via rules.backend_of.,
 # ]
 def _snapshot(sb, w: dict, *, now: float) -> dict:
     """The awaited episode's fixed evidence, gathered here in the child (contract §6.11): the native turn end of the
     exact awaited input, the current output note, and its gate records — absence stays unavailable, never an empty
     success. The claim's own completion witness rides in ``identity`` (the stable return id is read from U1's
-    existing owners against it, never re-derived): Claude's ``record.last_input_uuid`` and ``result.cursor``, an
-    OpenCode closing idle marker's id with the newest user message before it; a relay retains the SeriesStore
-    terminal series, outcome and ended witness already claimed by its observer. The extraction keys stay P2's."""
+    existing owners against it, never re-derived): Claude's ``record.last_input_uuid`` and ``result.cursor``,
+    Antigravity's ``record.last_input_uuid``, ``generation`` and ``last_rpc_cursor``, an OpenCode closing idle
+    marker's id with the newest user message before it; a relay retains the SeriesStore terminal series, outcome and
+    ended witness already claimed by its observer. The extraction keys stay P2's."""
     session = ((w.get("return_target") or {}).get("session")) or w.get("target")
     turn = _turn_end(str(session)) if session and not str(session).startswith("[ap:") else None
     native = {"phase": "unobserved", "messages": [], "input_id": None}
@@ -1058,12 +1059,20 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
     if turn is not None:
         ended = {"done": "ended", "attention": "ended", "failed": "ended"}.get(turn.phase, turn.phase or "unknown")
         evidence = getattr(turn, "evidence", None) or {}
-        native = {"phase": ended, "raw_phase": turn.phase, "error": turn.error, "reasons": list(turn.reasons),
+        native = {"phase": ended, "raw_phase": turn.phase, "owner": getattr(turn, "owner", None),
+                  "delivery_attention": bool(getattr(turn, "delivery_attention", False)),
+                  "error": turn.error, "reasons": list(turn.reasons),
                   "messages": _final_messages(turn), "input_id": _input_id(turn)}
-        if str(session).startswith("cc-"):
+        from engine.meta import rules as meta_rules
+        backend = meta_rules.backend_of(str(session))
+        if backend == "claude":
             record = evidence.get("record") or {}
             identity = {"kind": "seat", "backend": "claude", "input": record.get("last_input_uuid"),
                         "cursor": (evidence.get("result") or {}).get("cursor")}
+        elif backend == "antigravity":
+            record = evidence.get("record") or {}
+            identity = {"kind": "seat", "backend": "antigravity", "input": record.get("last_input_uuid"),
+                        "generation": record.get("generation"), "cursor": record.get("last_rpc_cursor")}
         else:
             idle = evidence.get("idle") or {}
             messages = evidence.get("messages") or []
@@ -1094,7 +1103,7 @@ def _final_messages(turn) -> list[str]:
             out.append(text if isinstance(text, str) else "")
     record = evidence.get("record") or {}
     result = evidence.get("result") or {}
-    text = result.get("text") or record.get("last_message") or ""
+    text = result.get("text") or record.get("last_message") or record.get("last_words") or ""
     if text:
         out.append(text if isinstance(text, str) else "")
     return [m for m in out if isinstance(m, str) and m.strip()]

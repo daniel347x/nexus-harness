@@ -74,10 +74,20 @@ def native(monkeypatch):
         return (200, copy.deepcopy(sessions[sid])) if sid in sessions else (404, {})
 
     def get(path, **kw):
-        assert path == "/api/session/active"
         if state.phase_error:
             raise state.phase_error
-        return state.active
+        if path == "/api/session/active":
+            return state.active
+        if path.startswith("/api/session/"):
+            sid = path.removeprefix("/api/session/")
+            if sid in sessions:
+                return copy.deepcopy(sessions[sid])
+            raise oc_client.OpenCodeError(404, "SessionNotFoundError", "not found")
+        if path == "/api/debug/location":
+            return []
+        if path.startswith("/api/shell"):
+            return []
+        raise AssertionError(path)
 
     def fork(sid, before=None):
         assert before is None
@@ -135,7 +145,7 @@ def native(monkeypatch):
 
 def test_full_native_fork_restamps_every_identity_and_uses_new_socket_authority(native):
     before = copy.deepcopy((native.sessions[BASE], native.messages[BASE]))
-    code, out = run(S.cmd_fork, fork_args(base=BASE[:12]))
+    code, out = run(S.cmd_fork, fork_args(base=BASE))
     assert code == 0
     sid = native.events[0][3]
     assert native.events[0] == ("native_fork", BASE, None, sid)
@@ -167,12 +177,12 @@ def test_full_native_fork_restamps_every_identity_and_uses_new_socket_authority(
 
 def test_correction_output_and_explicit_parent_target_current_owner_clearing(native, capsys, monkeypatch):
     monkeypatch.setattr(S, "conductor_of", lambda p: None)
-    args = fork_args(base=BASE[:-1], parent_seat=BASE, target=.4)
+    # Exact-ID resolver (dc67c20d) rejects prefixes and dropped characters loudly.
+    for bad in (BASE[:-1], BASE[:17] + BASE[18:]):
+        with pytest.raises(SystemExit, match="no session on the server matches"):
+            S.cmd_fork(fork_args(base=bad, parent_seat=BASE, target=.4))
+    args = fork_args(base=BASE, parent_seat=BASE, target=.4)
     S.cmd_fork(args)
-    # A clean prefix resolves without a correction; a true dropped character gets the existing correction line.
-    args.base = BASE[:17] + BASE[18:]
-    S.cmd_fork(args)
-    assert "session id corrected" in capsys.readouterr().err
     md = native.sessions[native.events[-1][1]]["metadata"]
     assert md["parent_seat"] == BASE and md["context_target"] == .4
     assert all(md[k] is None for k in ("conductor_sid", "conductor_n", "conductor_id", "conductor", "owning_conductor"))
@@ -398,5 +408,5 @@ def test_public_messages_paging_idle_and_pending_inbox_are_the_completion_owner(
     monkeypatch.setattr(S, "oc_inbox", lambda sid: inbox)
     assert S.wait_phase(BASE)[0] == "running" and pages == []
     inbox.clear()
-    phase, msgs, _ = S.wait_phase(BASE)
+    phase, msgs, _, _ = S.wait_phase(BASE)
     assert phase == "done" and msgs[-1]["type"] == "idle" and len(pages) == 2

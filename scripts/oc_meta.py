@@ -1107,6 +1107,7 @@ def main(argv=None) -> int:
     verbs.add_parser("me").add_argument("--json", action="store_true")
     s = verbs.add_parser("session")
     s.add_argument("id")
+    s.add_argument("--fresh", action="store_true")
     s.add_argument("--json", action="store_true")
     p = verbs.add_parser("program")
     p.add_argument("handle")
@@ -1262,7 +1263,7 @@ def main(argv=None) -> int:
                 print(f"cursor {v.cursor}" + (" · RESET: re-read the overview" if v.reset else ""))
             return 0
         if verb in ("me", "session"):
-            v = meta.session(None if verb == "me" else args.id)
+            v = meta.session(None if verb == "me" else args.id, fresh=bool(getattr(args, "fresh", False)))
             print(json.dumps(as_json(v), default=str) if args.json else show_session(v))
             return 3 if _silent(v, v.backend) else 0
         if verb == "socket":

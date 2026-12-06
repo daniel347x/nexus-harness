@@ -173,7 +173,7 @@ def test_u11_idle_closed_turn_reports_unnamed_delivered_input_stale_not_complete
     assert receipt['settlement_evidence']['delivery_cursor'] == delivery_cursor
     assert receipt['settlement_evidence']['result_cursor'] == cursor
     assert len(events(host, 'input_stale')) == 1
-    assert oc_claude._seat_phase(session.record, receipt=receipt)[0] == 'attention'  # honest, never busy/done
+    assert oc_claude._seat_phase_typed(session.record, receipt=receipt)[0] == 'attention'  # honest, never busy/done
     clear(session.record)
 
 

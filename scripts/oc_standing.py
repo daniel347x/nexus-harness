@@ -55,90 +55,62 @@ def one_line(value, limit=240) -> str:
     return " ".join(str(value).split())[:limit] or type(value).__name__
 
 
+def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str | None]:
+    """Extract display/wall metadata ``(agent, model)`` from ``TurnEnd.evidence`` across all three backends."""
+    ev = evidence or {}
+    record = ev.get("record")
+    if isinstance(record, dict):
+        agent = record.get("agent")
+        if session.startswith("agy-"):
+            model = record.get("model")
+            model = model if isinstance(model, str) and model else None
+            if model and "/" not in model:
+                model = f"antigravity/{model}"
+        else:
+            model = record.get("actual_model") or record.get("requested_model")
+            model = model if isinstance(model, str) and model else None
+            if model and "/" not in model:
+                model = f"anthropic/{model}"
+        return agent, model
+    sess = ev.get("session")
+    if isinstance(sess, dict):
+        meta = sess["metadata"] if isinstance(sess.get("metadata"), dict) else {}
+        identities = sess.get("model")
+        model = identities if isinstance(identities, str) and "/" in identities else None
+        if isinstance(identities, dict):
+            provider, identifier = identities.get("providerID"), identities.get("id") or identities.get("modelID")
+            if provider and identifier:
+                model = f"{provider}/{identifier}"
+        if not model and isinstance(meta.get("model"), str):
+            model = meta["model"]
+        agent = meta.get("agent") or sess.get("agent")
+        return agent, model
+    return None, None
+
+
 # @beacon[
 #   id=oc-standing@read_session,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Read liveness from each runtime's existing owner: native agy ids never fall through to OpenCode 404, unknown remains unknown, and a proved-ended native execution can be addressed through the shared resume path when the caller asks for resumable liveness; no holder adoption or lifecycle owner is added.,
+#   comment=Standing-seat liveness reader (used by keeper, seats/recover, seats/health) collapsed onto seat_turn.turn_end across Claude, OpenCode, and Antigravity using only TurnEnd.phase/owner/resumable (zero raw record inspection): treats LIVE_PHASES (including Claude draining) as alive and handles Antigravity owned vs gone cleanly without OpenCode 404 false gone.,
 # ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
-    """One runtime-owner read for liveness; native unknown is never absence or an OpenCode fallback."""
-    if session.startswith("agy-"):
-        import oc_agy
-        try:
-            record = oc_agy.state(oc_agy.connect(wait=False), session)
-        except Exception as exc:  # noqa: BLE001 — an unreadable owner is not gone
-            return SessionReading(None, f"native host unreadable ({one_line(exc)})")
-        if record is None:
-            return SessionReading(False, "its Antigravity execution is gone")
-        owner, state = record.get("owner"), record.get("state")
-        agent, model = record.get("agent"), record.get("model")
-        if model and "/" not in model:
-            model = f"antigravity/{model}"
-        if owner == "owned" and state in ("registered", "ready", "launching", "initializing"):
-            return SessionReading(True, f"alive ({state})", agent, model)
-        if owner == "unknown" or owner not in ("owned", "gone"):
-            return SessionReading(None, f"native ownership unknown ({owner or 'no owner'})", agent, model)
-        if owner == "gone":
-            can_resume = bool(record.get("native_session_id")) and not record.get("start_failure")
-            if can_resume:
-                return SessionReading(resumable, "its native process ended; a message resumes it",
-                                      agent, model, can_resume=True)
-            return SessionReading(False, "its native process ended without a resumable conversation", agent, model)
-        return SessionReading(None, f"native liveness unknown ({owner} · {state})", agent, model)
-    if session.startswith("cc-"):
-        from oc_backend import connect
-
-        try:
-            host = connect(require_seats=False, wait=False)
-            record = host.call("state", execution_id=session, wait=False)
-        except Exception as exc:  # noqa: BLE001 — a failed observation is not a missing session
-            from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
-            if error_code(exc) == EXECUTION_NOT_FOUND and not getattr(exc, "lost", False):
-                return SessionReading(False, "its Claude session is gone")
-            return SessionReading(None, f"host unreadable ({one_line(exc)})")
-        if not isinstance(record, dict):
-            return SessionReading(None, "host returned an unreadable session record")
-        owner, state = record.get("owner"), record.get("state")
-        model = record.get("actual_model") or record.get("requested_model")
-        model = model if isinstance(model, str) else None
-        if model and "/" not in model:
-            model = f"anthropic/{model}"
-        agent = record.get("agent")
-        if owner == "host" and state in ("ready", "launching", "initializing"):
-            return SessionReading(True, f"alive ({state})", agent, model)
-        if record.get("archived"):
-            return SessionReading(False, "its Claude session is archived", agent, model)
-        if owner == "gone" and record.get("last_input_uuid") and state not in ("launch_failed", "launch_blocked"):
-            return SessionReading(resumable, "its process ended; a message resumes it", agent, model, can_resume=True)
-        if owner in (None, "unknown", "draining") or state == "ownership_unknown":
-            return SessionReading(None, f"host session liveness unknown ({owner or 'no owner'} · {state or 'no state'})",
-                                  agent, model)
-        return SessionReading(False, f"the host has no live session ({owner} · {state})", agent, model)
-
-    from oc_client import oc_request
-
-    try:
-        code, record = oc_request("GET", f"/api/session/{session}", timeout=5)
-    except Exception as exc:  # noqa: BLE001 — a failed observation is not a missing session
-        return SessionReading(None, f"OpenCode unreadable ({one_line(exc)})")
-    if code == 404:
-        return SessionReading(False, "its OpenCode session is gone")
-    if code != 200 or not isinstance(record, dict) or not record.get("id"):
-        return SessionReading(None, f"OpenCode session unreadable (HTTP {code})")
-    meta = record["metadata"] if isinstance(record.get("metadata"), dict) else {}
-    identities = record.get("model")
-    model = identities if isinstance(identities, str) and "/" in identities else None
-    if isinstance(identities, dict):
-        provider, identifier = identities.get("providerID"), identities.get("id") or identities.get("modelID")
-        if provider and identifier:
-            model = f"{provider}/{identifier}"
-    if not model and isinstance(meta.get("model"), str):
-        model = meta["model"]
-    agent = meta.get("agent") or record.get("agent")
-    if isinstance(record.get("time"), dict) and record["time"].get("archived"):
-        return SessionReading(False, "its OpenCode session is archived", agent, model)
-    return SessionReading(True, "alive (OpenCode)", agent, model)
+    """One backend-agnostic liveness read via ``seat_turn.turn_end``, using only ``phase``/``owner``/``resumable``."""
+    import seat_turn
+    turn = seat_turn.turn_end(session)
+    agent, model = _seat_identity(session, turn.evidence)
+    if turn.phase == "unknown":
+        return SessionReading(None, "; ".join(turn.reasons) or "session liveness unknown", agent, model)
+    if turn.phase == "gone":
+        return SessionReading(False, "; ".join(turn.reasons) or "session is gone", agent, model, can_resume=False)
+    if turn.phase in seat_turn.LIVE_PHASES:
+        return SessionReading(True, f"alive ({turn.phase})", agent, model)
+    if turn.owner == "gone" and turn.resumable:
+        return SessionReading(resumable, "its process ended; a message resumes it", agent, model, can_resume=True)
+    if turn.owner == "gone":
+        return SessionReading(False, "; ".join(turn.reasons) or f"its process ended ({turn.phase})",
+                              agent, model, can_resume=False)
+    return SessionReading(True, f"alive ({turn.phase})", agent, model)
 
 
 def boot_time() -> int | None:

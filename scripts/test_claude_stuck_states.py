@@ -147,7 +147,7 @@ def test_a_stored_records_durability_marker_is_cleared_and_journaled(tmp_path):
             record = host.store.get('sessions', session.sid)
             record.update(infrastructure_error='OSError', incident_unpersisted=True)
             host.store.put('sessions', session.sid, record)
-            assert oc_claude._seat_phase({**record, 'last_input_uuid': 'm'})[0] == 'unknown'
+            assert oc_claude._seat_phase_typed({**record, 'last_input_uuid': 'm'})[0] == 'unknown'
             row = host.clear_infrastructure_error(session.sid, 'the old generation lost bytes; reviewed')
             assert row['cleared'] and not row.get('infrastructure_error') and not row.get('incident_unpersisted')
             assert row['state'] == 'exited' and row['retention_gap']['infrastructure_error'] == 'OSError'
