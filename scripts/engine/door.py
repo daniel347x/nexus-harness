@@ -22,6 +22,10 @@ A receipt's ``state``:
   uncertain  the session's record contradicts the intent, or the host could not confirm delivery: never replayed.
   refused    nothing was sent (the session refused it before anything was written): the key is free again.
 
+A refused receipt's ``code`` types the refusal (design [ap:E7O4O0] §6.3): ``SEND_BUSY`` when the holder is busy (the
+host's typed SendBusy or a host refusal coded busy, an idle send meeting an open Claude turn, an Antigravity gate's
+``wait``), else None. Callers read the code, never the detail's words.
+
 What it hides: runtime adapters (native host exact UUIDs, Send gates, same-execution resume and idle admission;
 OpenCode caller-chosen ``msg_`` ids and exact evidence), reached through the existing send owners and ``oc_steer``'s
 exact-receipt sends, so labels and send stamps stay that one composer's (``oc_steer.compose``, ``steer_stamp``); the
@@ -43,25 +47,30 @@ WHEN = ("now", "idle")
 SENDS_ENV = "OC_ENGINE_SENDS"   # "off": a Door built without adapters refuses every send (the test suite sets it)
 ENGINE_WHO = {"conversation": "engine", "kind": "script"}   # the send stamp's sender of the engine's own messages
 VOICE = ("sender", "rules", "nnn", "under", "reply", "via", "adds", "reminder", "worker_reminder", "who")
+SEND_BUSY = "send_busy"   # a refusal's typed code: the holder is busy, nothing was sent (the host's own SendBusy code)
 
 
 @dataclass(frozen=True)
 class Receipt:
-    """What became of one keyed send."""
+    """What became of one keyed send. ``code`` types a first refusal (``SEND_BUSY``: the holder is busy; None
+    otherwise, and on every other state)."""
     key: str
     state: str
     session: str
     message_id: str | None
     detail: str
+    code: str | None = None
 
 
 @dataclass(frozen=True)
 class Native:
     """What an adapter saw of one message id on its backend: a state of ``STATES`` and, when readable, the body the
-    backend holds for that id (compared with the intent's; a different body is never acknowledged)."""
+    backend holds for that id (compared with the intent's; a different body is never acknowledged). ``code`` types a
+    refusal the adapter classified (``SEND_BUSY``), carried onto the Door's receipt."""
     state: str
     detail: str
     text: str | None = None
+    code: str | None = None
 
 
 class Adapter(Protocol):
@@ -82,7 +91,7 @@ class Adapter(Protocol):
 #   id=engine@Door,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry. Callers own settlement and retry cadence.,
+#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence.,
 # ]
 class Door:
     """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy."""
@@ -196,14 +205,15 @@ class Door:
         return self._adapters[backend]
 
     def _settle(self, act, native: Native, *, retry: bool) -> Receipt:
-        """Record what the backend said. A refusal frees the key only on its first attempt: once an attempt's outcome
-        was unknown, that intent is kept until the session's own record settles it."""
+        """Record what the backend said. A refusal frees the key only on its first attempt, its receipt carrying the
+        adapter's typed code (``SEND_BUSY``); once an attempt's outcome was unknown, that intent is kept until the
+        session's own record settles it."""
         native = _checked(native, act.intent)
         if native.state == "refused":
             if not retry:
                 session = act.intent["session"]
                 act.release()
-                return Receipt(act.key, "refused", session, None, native.detail)
+                return Receipt(act.key, "refused", session, None, native.detail, native.code)
             return _receipt(act, "pending", f"not admitted yet ({native.detail}); this message id is tried again, "
                                             "never a new one")
         act.done(native.state, {"detail": native.detail})
@@ -298,7 +308,9 @@ class ClaudeAdapter:
     Nothing of the message reaching the host (``oc_claude.NotSent``: a resume still not ready at the end of its watch,
     or a Send or steer never written) is refused: the Door's refusal path frees a first attempt's key for its caller's
     retry, and keeps a retried intent pending under the same id. Never a pending reading for a message the host never
-    had: no caller would send it again."""
+    had: no caller would send it again. A busy holder's refusal is typed ``SEND_BUSY``: the host's SendBusy, a host
+    refusal whose own code is busy (``_busy``), or an idle send meeting an open turn; the gate's other ``wait`` reasons
+    (starting, closing, a recovery or settings readback in progress) are not."""
     backend = "claude"
     STEER_WATCH = 5.0   # seconds a send's acknowledgement is watched before it is reported pending (observation only;
     #                     S-0's point 8b: a keeper pass never waits oc_claude.deliver's 120 s; the receipt reads it later)
@@ -324,7 +336,7 @@ class ClaudeAdapter:
         if verdict in ("refuse", "wait"):
             return Native("refused", f"{verdict}: {reason}")
         if verdict == "steer" and when == "idle":
-            return Native("refused", f"busy ({reason}): never sent into a turn in progress")
+            return Native("refused", f"busy ({reason}): never sent into a turn in progress", code=SEND_BUSY)
         stamp = stamp if oc_claude.host_send_stamps(host) else None
         try:
             with contextlib.redirect_stdout(out):
@@ -336,14 +348,15 @@ class ClaudeAdapter:
                                                    stamp=stamp, only_if_idle=when == "idle", message_uuid=message_id,
                                                    budget=self.STEER_WATCH)
         except oc_backend.SeatBusy as busy:
-            return Native("refused", f"busy ({busy.reason}): nothing was delivered")
+            return Native("refused", f"busy ({busy.reason}): nothing was delivered", code=SEND_BUSY)
         except oc_claude.NotSent as error:   # nothing of it reached the host: no look needed, none could find it
-            return Native("refused", f"nothing was sent: {_one_line(error)}")
+            return Native("refused", f"nothing was sent: {_one_line(error)}", code=_busy(error))
         except oc_backend.SeatError as error:
             if error.exit_code == oc_backend.EXIT_UNKNOWN:
                 raise   # the host may have it: the Door looks by the UUID
             seen = self.look(session, message_id)
-            return seen if seen is not None else Native("refused", f"the host refused it: {_one_line(error)}")
+            return seen if seen is not None else Native("refused", f"the host refused it: {_one_line(error)}",
+                                                        code=_busy(error))
         return _claude_native(receipt)
 
     def look(self, session: str, message_id: str) -> Native | None:
@@ -351,6 +364,13 @@ class ClaudeAdapter:
         host = oc_claude.connect(require_seats=False, wait=False)
         receipt = host.call("receipt", execution_id=session, message_uuid=message_id, wait=False)
         return _claude_native(receipt) if receipt else None
+
+
+def _busy(error: BaseException) -> str | None:
+    """``SEND_BUSY`` for a host refusal whose own code says its holder is busy (``claude_headless.errors.BUSY_CODES``:
+    send_busy, own_turn_busy, input_pending, retry_active, recovery_active, control_busy), else None."""
+    from claude_headless.errors import BUSY_CODES
+    return SEND_BUSY if getattr(error, "code", None) in BUSY_CODES else None
 
 
 def _claude_native(receipt: dict) -> Native:
@@ -370,7 +390,7 @@ def _claude_native(receipt: dict) -> Native:
 #   id=engine@AgyAdapter,
 #   slice_labels=opc-engine,opc-manager,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup, observing idle admission and the shared same-execution send or resume path. Busy first attempts remain unsent for caller retry; accepted, completed and uncertain receipts retain their original identity across generations without replay. Receipt settlement is an exact lookup, not a new send or current-generation-only query.,
+#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup, observing idle admission and the shared same-execution send or resume path. Busy first attempts (the gate's wait, the host's SendBusy or a host refusal coded busy) remain unsent for caller retry and are typed send_busy on the receipt; accepted, completed and uncertain receipts retain their original identity across generations without replay. Receipt settlement is an exact lookup, not a new send or current-generation-only query.,
 # ]
 class AgyAdapter:
     """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""
@@ -380,7 +400,8 @@ class AgyAdapter:
         return str(uuid.uuid4())
 
     def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
-        """Admit one exact input; a busy first attempt is unsent and the existing Door caller may retry its key."""
+        """Admit one exact input; a busy first attempt (the gate's ``wait``, a frontend not ready yet included, or the
+        host's SendBusy) is unsent, typed ``SEND_BUSY``, and the existing Door caller may retry its key."""
         import oc_agy
         import oc_backend
         import oc_steer
@@ -396,18 +417,19 @@ class AgyAdapter:
         except Exception as error:  # noqa: BLE001 — no Send was attempted
             return Native("refused", f"the Antigravity host could not be read before the send: {_one_line(error)}")
         if verdict in ("refuse", "wait"):
-            return Native("refused", f"{'busy' if verdict == 'wait' else 'refuse'}: {reason}")
+            return Native("refused", f"{'busy' if verdict == 'wait' else 'refuse'}: {reason}",
+                          code=SEND_BUSY if verdict == "wait" else None)
         try:
             receipt = oc_steer.agy_send(host, session, record, message, stamp=stamp, message_uuid=message_id)
         except oc_backend.SeatBusy as busy:
-            return Native("refused", f"busy ({busy.reason}): nothing was delivered")
+            return Native("refused", f"busy ({busy.reason}): nothing was delivered", code=SEND_BUSY)
         except oc_backend.SeatError as error:
             seen = _quietly(self.look, session, message_id)
             if isinstance(seen, Native):
                 return seen
             if error.lost or error.exit_code == oc_backend.EXIT_UNKNOWN or isinstance(seen, str):
                 return Native("uncertain", f"native input outcome unknown ({_one_line(error)}); query only, never replayed")
-            return Native("refused", f"the native host refused it: {_one_line(error)}")
+            return Native("refused", f"the native host refused it: {_one_line(error)}", code=_busy(error))
         return _agy_native(receipt, session, message_id)
 
     def look(self, session: str, message_id: str) -> Native | None:

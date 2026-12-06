@@ -96,7 +96,7 @@ import time
 from workflowy_invocation import (ClaudeHostUnreachable, WorkflowyUnreachable, host_missed_since, missed_since,
                                   pass_host_mark, pass_mark)
 
-from ..door import SENDS_ENV
+from ..door import SEND_BUSY, SENDS_ENV
 from . import policy, queue
 from .address import Unheld, elsewhere
 from .clock import RETRY_AFTER
@@ -895,7 +895,9 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
 
 def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
-    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. The relay's own
+    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. A standing holder
+    the Door's receipt types busy (``code`` ``SEND_BUSY``, never the detail's words) is held, ``sent: "busy"``, and tried
+    again after RETRY_AFTER until its delivery window, as a target still starting is. The relay's own
     receipt boundary says what became of it (``_sent``; oc_steer's dispatch and delivery hooks): sent counts as sent
     whatever became of its record (a failed record is record debt, kept visible on the entry, never a reason to send
     again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
@@ -925,7 +927,7 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
         except Unheld as why:
             return {**entry, "rc": 1, "output": str(why)}
         ok = got.state in ("delivered", "pending")
-        if got.state == "refused" and "busy" in (got.receipt.detail or "").lower():
+        if got.state == "refused" and got.receipt.code == SEND_BUSY:   # the Door's typed busy holder: held
             return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect,
                     "sent": "busy", "output": got.receipt.detail}
         if got.state == "refused" and host_missed_since(hosted):   # the Door freed its key: nothing went out

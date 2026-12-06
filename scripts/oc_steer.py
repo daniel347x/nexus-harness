@@ -2310,7 +2310,7 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,opc-desk-delivery,
 #   kind=ast,
-#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (idle-only through the Door, queuing busy holders for 30s arrival retry in the role queue), and OpenCode. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded on delivery or busy-retry admission.,
+#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (idle-only through the Door, queuing busy holders, by the receipt's typed send_busy code, for 30s arrival retry in the role queue), and OpenCode. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded on delivery or busy-retry admission.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None, delivery: tuple | None = None) -> int:
@@ -2409,6 +2409,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
         target["title"] = target["title"] or short
         return await run_claude(args, target, short, None, text, sender, manager=ctx, who=who)
     if agent["backend"] == "antigravity":
+        from engine.door import SEND_BUSY
         from engine.seats import Seats, clock as seats_clock
         print("=" * 96)
         print(f"STEER → {short}   [Antigravity]")
@@ -2436,7 +2437,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
                 return await record_delivered(args, short, None, agent["session"], message, receipt.state,
                                               receipt.detail, worker_socket=None, is_worker=False, manager=ctx)
             return 0
-        if receipt.state == "refused" and "busy" in (receipt.detail or "").lower():
+        if receipt.state == "refused" and receipt.code == SEND_BUSY:   # the Door's typed busy holder, never its words
             retry_at = time.time() + seats_clock.RETRY_AFTER
             oc_inbox_agent.arrived(
                 n, message_id=None, conversation=agent["session"],

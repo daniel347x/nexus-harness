@@ -3991,11 +3991,32 @@ def _print_restore(result):
     print(compact(result))
 
 
+def _moved_since_verified(con, sources, rows, removed):
+    """The first OpenCode member of ``removed`` whose time.updated, read again now, is no longer the one its stored
+    witness holds (the witness the final verification just matched), else None. Children first and the root last, as
+    ``removed`` runs, so the root's read is the one nearest its DELETE. A read that fails proves no move: the DELETE
+    then reports for itself, as before. Ledger CF-01 as CF-04 corrects it: this narrows the window to the moment
+    between this read and the DELETE; OpenCode's Session.remove deletes unconditionally, so it cannot close it."""
+    for member in removed:
+        row = rows.get(member) or {}
+        stored = con.execute('SELECT witness FROM sessions WHERE key=?', (member,)).fetchone()
+        if row.get('backend') != 'opencode' or not stored or not stored[0]:
+            continue
+        try:
+            judged = json.loads(stored[0]).get('time_updated')
+            info = sources.opencode_session(row['id'])
+        except Exception:  # noqa: BLE001 — unread proves nothing; the DELETE's own answer stands, as before
+            continue
+        if ((info or {}).get('time') or {}).get('updated') != judged:
+            return member
+    return None
+
+
 # @beacon[
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each planned removal closure before fresh R3/R4/R7 through originals/deletion/stamping, reusing the one verification gate again after original creation; changed sources or enlarged closures stay live. Capture defers only locked keys. Reuse relay extraction only for freshly read identical bytes, never verification. Carry automatic hand-restore protection, children-first actions, observed completion and snapshot exports; explicit forget waits, tombstone observations stay fast.,
+#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each planned removal closure before fresh R3/R4/R7 through originals/deletion/stamping, reusing the one verification gate again after original creation, then rereading each OpenCode session's time.updated just before its native DELETE (a session that moved is kept; this narrows, never closes, the window: OpenCode deletes unconditionally); changed sources or enlarged closures stay live. Capture defers only locked keys. Reuse relay extraction only for freshly read identical bytes, never verification. Carry automatic hand-restore protection, children-first actions, observed completion and snapshot exports; explicit forget waits, tombstone observations stay fast.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
@@ -4018,6 +4039,13 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     Ended/idle eligibility and fresh witnesses retain the existing live-source
     race boundary: no History lock can atomically stop a backend resuming after
     the final witness check.
+    Just before each OpenCode DELETE, every OpenCode session it removes has its
+    time.updated read again (_moved_since_verified); one that moved since the
+    final witness check is kept, skipped, never deleted (Ledger CF-01). This
+    only narrows the window, to the moment between that read and the DELETE:
+    OpenCode's Session.remove takes the id alone and deletes unconditionally,
+    so nothing History does can close it (CF-04). A re-read that fails leaves
+    the DELETE to report for itself, as before.
     """
     from oc_backend import HostConnection, host_socket
     from oc_sessions import _delete
@@ -4135,6 +4163,10 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                     if changed:
                         continue
                     if row['backend'] == 'opencode':
+                        if moved := _moved_since_verified(con, sources, rows, removed):
+                            skip(key, 'updated since its final verification (time.updated re-read just before '
+                                      'the DELETE): kept', moved)
+                            continue
                         done, failed = _delete([row['id']])
                         if failed or not done:
                             result['failures'].append({'key': key, 'reason': 'OpenCode DELETE failed'})

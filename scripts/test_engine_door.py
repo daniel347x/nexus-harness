@@ -12,7 +12,7 @@ import oc_backend
 import oc_claude
 import oc_client
 import oc_steer
-from engine.door import ClaudeAdapter, Door, Native, OpenCodeAdapter, Receipt
+from engine.door import SEND_BUSY, ClaudeAdapter, Door, Native, OpenCodeAdapter, Receipt
 from engine.store import FILE_NAME, Store
 
 CLAUDE, OPENCODE = "cc-11111111-2222-3333-4444-555555555555", "ses_fakeopencode0001"
@@ -31,7 +31,7 @@ class FakeBackend:
         self.admitted: dict[str, dict] = {}   # message id → {session, message, stamp, when, state}
         self.sends: list[str] = []            # every send call's message id
         self.ids = itertools.count(1)
-        self.script: list[str] = []           # what the next sends do: admit · refuse · lost · fail · crash · crash-after
+        self.script: list[str] = []           # the next sends: admit · refuse · busy · lost · fail · crash · crash-after
         self.on_send = None
         self.look_fails = False
         self.body: str | None = None          # a different body the backend claims to hold
@@ -46,6 +46,8 @@ class FakeBackend:
         step = self.script.pop(0) if self.script else "admit"
         if step == "refuse":
             return Native("refused", "busy: its own turn is open")
+        if step == "busy":                    # the adapter's typed busy holder, in prose without the word
+            return Native("refused", "its own turn is open", code=SEND_BUSY)
         if step == "fail":
             raise ConnectionError("reply lost before admission")
         if step == "crash":
@@ -240,6 +242,7 @@ class FakeHost:
         self.receipts: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
         self.refuse_busy = False
+        self.refuse_code: str | None = None   # a coded host refusal before any write (HostConnection's SeatError)
 
     def call(self, method, *, wait=None, **params):
         self.calls.append((method, params))
@@ -252,6 +255,9 @@ class FakeHost:
         if method in ("send", "steer"):
             if self.refuse_busy:
                 raise oc_backend.SeatBusy("busy", "own_turn")
+            if self.refuse_code:
+                raise oc_backend.SeatError(f"❌ Claude host {method}: mid-turn: working on its own turn; wait or "
+                                           "interrupt", oc_backend.EXIT_ERROR, code=self.refuse_code)
             mid = params["mid"]
             self.receipts.setdefault(mid, {"message_uuid": mid, "submitted": params["submitted"],
                                            "acknowledged": method == "send", "delivered": method == "steer"})
@@ -436,6 +442,62 @@ def test_the_antigravity_hosts_own_busy_refusal_frees_the_key_and_sends_nothing(
     host.busy = False
     assert door.send(AGY, "x", key="k", label="Inbox-037", when="idle").state == "delivered"
     assert len(host.send_calls) == 1
+
+
+# ------------------------------------------------------------- the typed busy code (design [ap:E7O4O0] §6.3)
+
+def test_a_first_refusal_carries_the_adapters_typed_code_and_a_retried_one_stays_pending_without_it():
+    from claude_headless.errors import SEND_BUSY as HOST_SEND_BUSY
+    assert SEND_BUSY == HOST_SEND_BUSY == "send_busy"                   # the host's own word for it, one code
+    backend = FakeBackend("claude")
+    door = Door(Store.memory(), {"claude": backend, "opencode": FakeBackend("opencode")})
+    backend.script = ["busy", "refuse"]
+    busy = door.send(CLAUDE, "x", key="busy", label="Inbox-037")
+    assert (busy.state, busy.code, busy.detail) == ("refused", SEND_BUSY, "its own turn is open")
+    assert door.receipt("busy") is None                                  # the key is free for the caller's retry
+    other = door.send(CLAUDE, "x", key="other", label="Inbox-037")
+    assert (other.state, other.code) == ("refused", None) and "busy" in other.detail   # the word alone types nothing
+    backend.script = ["fail", "busy"]                                    # an unknown outcome, then a busy refusal
+    assert door.send(CLAUDE, "y", key="retried", label="Inbox-037").state == "pending"
+    retried = door.send(CLAUDE, "y", key="retried", label="Inbox-037")
+    assert (retried.state, retried.code) == ("pending", None)            # its intent is kept: never a refusal
+    assert door.send(CLAUDE, "z", key="sent", label="Inbox-037").code is None
+
+
+def test_the_claude_adapter_types_every_busy_holder_send_busy_and_nothing_else(host, monkeypatch):
+    door = Door(Store.memory(), {"claude": ClaudeAdapter(), "opencode": FakeBackend("opencode")})
+    host.refuse_busy = True                                              # the host's own SendBusy
+    assert door.send(CLAUDE, "x", key="a", label="Inbox-037", when="idle").code == SEND_BUSY
+    host.refuse_busy, host.refuse_code = False, "own_turn_busy"          # a host refusal coded busy (NotSent)
+    coded = door.send(CLAUDE, "x", key="b", label="Inbox-037")
+    assert (coded.state, coded.code) == ("refused", SEND_BUSY) and "busy" not in coded.detail.lower()
+    host.refuse_code = "settings_pending"                                # coded, and not busy
+    unbusy = door.send(CLAUDE, "x", key="c", label="Inbox-037")
+    assert (unbusy.state, unbusy.code) == ("refused", None)
+    host.refuse_code = None
+    monkeypatch.setattr(oc_steer, "claude_gate", lambda record, recovery, **kw: ("steer", "mid-turn"))
+    assert door.send(CLAUDE, "x", key="d", label="Inbox-037", when="idle").code == SEND_BUSY   # never into a turn
+    monkeypatch.setattr(oc_steer, "claude_gate", lambda record, recovery, **kw: ("wait", oc_steer.CLAUDE_STARTING))
+    starting = door.send(CLAUDE, "x", key="e", label="Inbox-037")
+    assert (starting.state, starting.code) == ("refused", None)          # still starting: its own reading, not busy
+
+    def unreadable(**kw):
+        raise oc_backend.SeatError("sqlite3.OperationalError: database is busy", oc_backend.EXIT_NO_HOST)
+    monkeypatch.setattr(oc_claude, "connect", unreadable)
+    down = door.send(CLAUDE, "x", key="f", label="Inbox-037")
+    assert down.state == "refused" and "busy" in down.detail and down.code is None
+
+
+def test_the_antigravity_adapter_types_its_busy_refusals_send_busy_and_its_other_refusals_none(monkeypatch):
+    door, host = agy_door(monkeypatch, {"execution_id": AGY, "owner": "owned", "state": "ready", "role": "Manager",
+                                        "generation": 3, "durability": "verified", "own_turn": "running",
+                                        "setup_complete": True, "choices": {"verified": True}})
+    assert door.send(AGY, "x", key="a", label="Inbox-037").code == SEND_BUSY          # the gate's wait
+    host.record["own_turn"], host.busy = "idle", True
+    assert door.send(AGY, "x", key="b", label="Inbox-037").code == SEND_BUSY          # the host's SendBusy
+    host.busy, host.record["durability"] = False, "unverified"
+    refused = door.send(AGY, "x", key="c", label="Inbox-037")
+    assert (refused.state, refused.code) == ("refused", None) and host.send_calls == []   # the gate's refuse
 
 
 @pytest.mark.parametrize("flags, state", [

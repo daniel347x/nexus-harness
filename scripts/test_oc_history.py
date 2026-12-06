@@ -3040,3 +3040,31 @@ def test_in_program_state_names_a_session_by_id_prefix_socket_or_in_a_conductor_
         assert rows[ids['old_worker']]['reason'] == "named by its program's state (root note or ConductorState)"
         assert rows[ids['finished']]['reason'] == "its socket is named by its program's state (root note or ConductorState)"
         assert rows[ids['old_conductor']]['eligible'] and rows[ids['author']]['eligible']
+
+
+def test_prune_keeps_an_opencode_session_updated_between_its_final_verification_and_the_delete(trim_env, monkeypatch):
+    """CF-01, as CF-04 corrects it (Ledger [ap:BTDR9K]): a message that lands after History's final verification moves
+    the session's time.updated; the re-read just before the native DELETE keeps the session. Base: deleted."""
+    e = trim_env
+    calls = fake_oc_delete(e, monkeypatch)
+    verify, originals, armed, moved = h.verified, h.write_originals, [], []
+
+    def written(con, settings, decision, removed, **kw):
+        if OC in removed:
+            armed.append(OC)
+        return originals(con, settings, decision, removed, **kw)
+
+    def verified(key, **kw):
+        ok, reason = verify(key, **kw)
+        if key == OC and ok and armed and not moved:   # the final gate passed: a message lands now
+            next(i for i in e.sources.infos if i['id'] == SID)['time']['updated'] += 1
+            moved.append(OC)
+        return ok, reason
+
+    monkeypatch.setattr(h, 'write_originals', written)
+    monkeypatch.setattr(h, 'verified', verified)
+    result = e.run()
+    assert moved == [OC] and calls == [] and OC not in result['deleted'] and not result['failures']
+    skipped, = [r for r in result['skipped'] if r['key'] == OC]
+    assert skipped['blocked_by'] == OC and 'updated since its final verification' in skipped['reason']
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is None

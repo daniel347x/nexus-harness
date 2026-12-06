@@ -7,6 +7,7 @@ itself is the day's digest ([ap:LIXS1L]) — counts, failures by name, log.jsonl
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -1564,3 +1565,44 @@ def test_a_relay_line_held_past_its_delivery_window_fails_and_its_item_rides_the
     doc = queue.read(s.store, "inbox")
     assert doc["batches"]["B0002"]["items"] == [n] and len(backend.sent) == sends + 1
     assert len(starting.calls) == calls                   # the failed line is never relayed again
+
+
+# ------------------------------------------------------------------ the Door's typed busy code (design [ap:E7O4O0] §6.3)
+
+def door_said(detail, code=None):
+    """``seats.deliver`` as a standing-role relay meets the Door's refusal: the receipt's prose and its typed code."""
+    receipt = SimpleNamespace(state="refused", detail=detail, code=code, message_id=None)
+    return lambda target, text, **kw: SimpleNamespace(state="refused", receipt=receipt, session=ALLOCATOR_1,
+                                                      resolved=SimpleNamespace(redirect=None))
+
+
+def an_allocator_line(s):
+    """One allocator item sent to the primary and answered with one line to the allocator: its relay is next."""
+    s.hand_over("allocator", to=ALLOCATOR_1, page="[ap:GZEQFC]", now=T0)
+    hold(s, {"sender": "Seat allocator", "sender_kind": "allocator", "reply": "role:allocator",
+             "summary": "Top-up question"}, at=T0)
+    assert advance(s, T0 + 900).startswith("B0001 composed")
+    assert advance(s, T0 + 901).startswith("B0001 sent")
+    assert advance(s, T0 + 902, reader=answered("B0001.1 → allocator: Top-up confirmed.")) == "B0001 answered: 1 line"
+
+
+def test_a_busy_holder_whose_receipt_lacks_the_word_is_held_by_the_doors_typed_code(monkeypatch):
+    from engine.seats.clock import RETRY_AFTER
+    s, _ = seated()
+    an_allocator_line(s)
+    monkeypatch.setattr(s, "deliver", door_said("its own turn is open (own_turn): nothing was delivered", "send_busy"))
+    said = advance(s, T0 + 903)                          # base: "settled: 0 sent, 0 noted, 1 failed", the line failed
+    assert said == "B0001 relay waits: allocator · its own turn is open (own_turn): nothing was delivered", said
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert row["state"] == "replied" and row["relay_retry_at"] == T0 + 903 + RETRY_AFTER and not row.get("relays")
+
+
+def test_a_refusal_that_merely_says_busy_without_the_typed_code_is_not_held(monkeypatch):
+    s, _ = seated()
+    an_allocator_line(s)
+    monkeypatch.setattr(s, "deliver", door_said("the Claude host could not be read before the send: "
+                                                "OperationalError: database is busy"))
+    said = advance(s, T0 + 903)                          # base: "relay waits", held as a busy holder
+    assert said == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open", said
+    entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
+    assert (entry["sent"], entry["rc"]) == ("not sent", 1) and "database is busy" in entry["output"]

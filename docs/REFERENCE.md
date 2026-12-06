@@ -1496,7 +1496,7 @@ engine check.
 pass every five seconds: it settles a send whose outcome a crash left unknown, looks at every watched program (the
 Switchboard's step, *The inbox agent*, Watches), wakes each due duty on the role's holder now, sends and collects the
 inbox's batch (retrying busy standing-role relays and busy inbox arrivals every 30 s rather than failing or dropping
-them), re-nudges an item left undisposed, tells the primary when the watch's
+them; busy is the Door receipt's typed `send_busy` code, never its words), re-nudges an item left undisposed, tells the primary when the watch's
 coverage changes, and **recovers** a standing seat proved dead: a holder its backend calls gone (OpenCode 404, the host's
 gone or archived with nothing to resume; Antigravity standing holders follow Claude's same-execution resume rule when
 proved gone on an active tenure, stay owned across warm restarts, and hand over cleanly after explicit `stop` + bounded
