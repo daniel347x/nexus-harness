@@ -448,7 +448,7 @@ def _set_reader(store, sid):
 #   id=opc@projector.answer,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=The one read path of the four row verbs (and row_state) for the core and the Reader: today's bodies and SQL, pure, no awaits or writes. Inline reads legacy rows exactly as before; file mode reads the rows file's set when it has one, else legacy, in one read-only snapshot, with as_of = built_through and a trailing complete set answered queued.,
+#   comment=Answer row pages through one read-only path for the core and Reader. Inline reads legacy tables; file mode uses the rows-file set when present, otherwise legacy. File answers are complete through built_through, and excessive projection lag answers queued.,
 # ]
 def answer(store, method, params):
     """One row verb's answer on ``store`` (the core's ``Store`` or a Reader's read-only stand-in); ``params`` are the
@@ -939,7 +939,7 @@ class _Projector:
     #   id=opc@projector._Projector.open,
     #   slice_labels=opc-rows,opc-claude-restart,
     #   kind=ast,
-    #   comment=Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1): a few rows_meta keys and the store's sequence, never a whole-file read. A file of another store, schema or store_epoch, not in WAL mode, or ahead of its store (W2 c: its newest projected event past the store's newest, or another event at its mark) is set aside, never deleted, and made again. A kept file's quick_check starts beside the passes (_Check); a new one starts the rebuild walk; the start walk reads the sets' statuses beside them too. Every open is a fresh connection, so the carried store data_version is dropped: the idle wake always runs one pass before it trusts the per-connection counter again.,
+    #   comment=Open or rebuild rows.sqlite3 from bounded metadata reads. Foreign, damaged, non-WAL or ahead-of-store files are set aside, never deleted; a kept file is checked beside projection. A new file schedules reconstruction from retained source events and raw bytes.,
     # ]
     def open(self):
         """Open the rows file, or make it, in bounded time whatever its size (Audit 2's F1, WorkOrder [ap:P6XFH2] W1):
@@ -1163,7 +1163,7 @@ class _Projector:
     #   id=opc@projector._Projector.run_pass,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=One pass = one rows-file transaction within 50 ms, every projection under its stop: forget deletions first; then at most 2,000 new store events grouped by conversation, each seeded if the rows file lacks its set and projected by Host.append_rows run unbound (at most 250 events, else queued; a page the budget cuts stays complete and its conversation is read again next pass); queued sets continued live first by backfill_rows_page; then, while fewer than 64 sets are catching up, the start walk, legacy debt and the rebuild walk (a new file made whole again, Audit 2's F2); each conversation's work isolated, its own failure saving its set unreadable (F3); events_through, legacy_seen, the walks and the high-water mark written; forget confirmations and every in-memory consequence only after the commit (F4). The read-only live proof's pass takes its named conversations instead, each from an empty set, with no debt or walk.,
+    #   comment=One bounded rows-file transaction: forget sets first, consume new event pages, continue queued conversations live first, then advance legacy and rebuild walks. Shared row interpretation isolates per-session failures; watermarks, in-memory consequences and forget confirmations become authoritative only after commit.,
     # ]
     def run_pass(self, now=time.monotonic):
         from .host import Host

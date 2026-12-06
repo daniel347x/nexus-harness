@@ -891,9 +891,9 @@ class ClaudePhaseParser:
 
 # @beacon[
 #   id=oc-telemetry@claude_phase_steps,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-rows,
 #   kind=ast,
-#   comment=Read-only incremental Claude phase loader over host SQLite event cursors and exact stdout byte ranges; caches compact parser state separately from transcript/job-context history, never imports Store or copied base turns, and reports absent stream recordings explicitly.,
+#   comment=Read native phase clocks from event arrival times and exact stdout frames, including stream boundaries and tool-input deltas. Cache parser state by host file identity and event head; absent recordings report unavailable. Compact History and the native transcript do not supply these clocks.,
 # ]
 def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
     """(own host steps, unavailable reason); no host IPC/migration/configuration or token-rate inference."""

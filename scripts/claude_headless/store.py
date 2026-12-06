@@ -395,7 +395,7 @@ class Store:
     #   id=opc@Store.migrate_rows,
     #   slice_labels=opc-rows,opc-basic,
     #   kind=ast,
-    #   comment=Startup metadata only: a primary-key event watermark detects older writers and invalidates only the derived stream-end cache before its lazy per-stream seed, and marks older_writer so that start walks every record (no finished skip). The legacy row sets are requeued (one indexed head per known sid, unusable sets isolated) only when they can be behind: inline, at the rows schema's first registration, after an older writer or after a file-mode run ([ap:BQKQDF] 87(6)); never in file mode (R1.10), never at an ordinary open.,
+    #   comment=Detect older event writers and invalidate only derived stream ends for lazy reseeding. Requeue legacy row sets only on inline activation, after an older writer or after file mode; ordinary opens and file-mode starts do not scan event history.,
     # ]
     def migrate_rows(self):
         """Distrust stream ends after an older writer; requeue the legacy row sets only when they can be behind.
@@ -1090,7 +1090,7 @@ class Store:
     #   id=opc@Store.event,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=The one event insert: stream end, writer watermark and rows hook share the caller's batch and rollback; inline, a row-health touch publishes exact per-session event debt only after commit (file mode tracks none: R1.10), and a rolled-back cursor is never reused.,
+    #   comment=Insert event metadata and raw byte coordinates, not frame bodies. Stream ends, task pointers, writer watermark and the optional inline row hook share the caller's batch; file mode projects separately. Commit publishes row debt, and rolled-back cursors are never reused.,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None, _task_frame=None):
@@ -1142,6 +1142,12 @@ class Store:
             raise ValueError('cursor ahead of durable log (gap)')
         return seq
 
+    # @beacon[
+    #   id=opc@Store.replay,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read up to 500 event metadata records strictly after a store-identity cursor, optionally for one session. Global sequence gaps are allowed and the reply currently always reports gap false; raw bodies are fetched separately.,
+    # ]
     def replay(self, cursor=None, sid=None, limit=100):
         seq = self.parse_cursor(cursor)
         limit = min(max(int(limit), 1), 500)
@@ -1160,6 +1166,12 @@ class Store:
         return {'events': result, 'cursor': result[-1]['cursor'] if result else self.cursor(seq),
                 'has_more': len(rows) > limit, 'gap': False}
 
+    # @beacon[
+    #   id=opc@Store.raw,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Resolve one event cursor to an exact slice of its generation's raw file. Missing event coordinates refuse, missing files raise and short reads report ENODATA; no transcript or derived row substitutes for those bytes.,
+    # ]
     def raw(self, cursor, start=0, length=1024*1024):
         seq = self.parse_cursor(cursor)
         row = self.db.execute('SELECT * FROM events WHERE seq=?', (seq,)).fetchone()

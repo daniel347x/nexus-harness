@@ -55,7 +55,7 @@ def _row_json(value):
 #   id=opc@SqliteRows,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable positions, raw witnesses and watermark; saves touch committed row-health counters, reload undoes rollback or ownership changes, and one persisted unreadable status/reason/time names projection failures or unusable startup metadata.,
+#   comment=Persist row structure, scoped positions, raw cursor/hash witnesses and the projection watermark in one batch. Append-only row_parts retain even superseded stream witnesses; decoding loads only active lists and verifies their counts. Projection failures persist an unreadable set.,
 # ]
 class SqliteRows:
     def __init__(self, store, sid):
@@ -610,12 +610,6 @@ def frame_prose(fields, content, row):
     return value if permitted(value) else ''
 
 
-# @beacon[
-#   id=opc@join_status,
-#   slice_labels=opc-rows,
-#   kind=ast,
-#   comment=Pure call-entry join status from its registered peer count and retained result witnesses; no rendering-time lookup into an index.,
-# ]
 def join_status(call):
     outputs = call['results']
     if call['peers'] != 1 or len(outputs) > 1:
@@ -712,7 +706,7 @@ def project_through(store, sid, projector, frames=None, *, limit=None, stop=None
 #   id=opc@RowProjector,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=The single block-witnessed stream/final and native-task row interpreter over a backend; preserves the existing lexical parsing, receipt proof, replay aliases and diagnostic behaviour.,
+#   comment=Interpret native events into scoped rows shared by inline projection, file projection and App replay. Stream deltas create raw witnesses for live text, thinking and tool input; witnessed final blocks replace active partial lists without collecting old row_parts.,
 # ]
 class RowProjector:
     def __init__(self, backend):

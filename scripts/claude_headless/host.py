@@ -1306,9 +1306,9 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.frame,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Journal and project one stdout frame with its raw reference and arrival. Unknown malformed or incomplete frames invalidate zero-effect annual replay proof; activity timestamps still exclude control replies and readback snapshots.,
+    #   comment=Journal one stdout frame's metadata and raw byte location before projecting native state and call clocks. Raw bytes remain in the generation folder; stream events also feed durable display rows. Unknown or incomplete frames invalidate zero-effect annual replay proof.,
     # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -2828,9 +2828,9 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.forget,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Admit exact ended conversations using only owner_proved_gone: commit each exited/gone tombstone through Store.batch before queueing the single background deleter; empty_sid instead persists its restart marker and queues exactly the six junk row tables. Unknown and already-archived ids are reported, never an eligibility policy or bulk deletion on the request lane.,
+    #   comment=Admit exact proved-gone conversations by committing an archived tombstone and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
     # ]
     async def forget(self, params):
         """Answer with admissions, not deletion completion; no cap on requested IDs.
@@ -4923,6 +4923,12 @@ class Host:
                     return task.result()  # parameter/busy refusal before any write
                 await asyncio.sleep(0)
 
+    # @beacon[
+    #   id=opc@Host.tool_snapshot,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read final tool inputs and model-facing results from generation-scoped event pointers and exact raw frames. Deduplicate native identities and require a frame cursor for ambiguous calls; an absent input or output remains explicitly unavailable.,
+    # ]
     def tool_snapshot(self, execution_id, tool_use_id, generation, frame_cursor=None):
         # Indexed native frames, exact raw JSON input; no provider-ID-only identity.
         sid = native_id(execution_id)

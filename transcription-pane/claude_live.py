@@ -3471,9 +3471,9 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Identical in-flight pages share this history-lane witnessed renderer and operation-local raw batches; explicit unreadable rows carry one per-conversation notice on the unchanged raw path, while frozen paths and Refine checks never gate Manager selection or Send. Every stamped ☆ star on the page gets its ref (this session/scope + the row's seq).,
+    #   comment=Render one addressed conversation page from complete stored rows or retained forward replay. Both paths hydrate prose and thinking from validated raw witnesses, including unfinished stream deltas. Shared in-flight reads, scoped cursors and permanent star references retain their existing behavior.,
     # ]
     @shared_history_read
     @reader_operation
@@ -4818,6 +4818,12 @@ class ClaudeFacade:
                         workspaceName='host-owned', provenance='host-durable-feed')
 
     @reader_operation
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.snapshot,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read one selected call's exact raw input and joined model-facing output. Unfinished input needs every retained stream fragment; finalized input uses its witnessed final block. Missing raw data stays an explicit read failure rather than a fabricated tool result.,
+    # ]
     def snapshot(self, callRef, fileEpoch):
         """Read one selected call's exact input/output through the existing parser, with optional frame hints."""
         if not self._has_live(callRef):
