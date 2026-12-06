@@ -85,7 +85,8 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       (Claude Code holds it), then `delivered` when Claude's echo shows the model received it; watched up to
       --deliver-wait seconds (default 120), else "queued, not yet delivered" with its receipt id, exit 0 (never resent)
     · its own turn closed (idle, or a Conductor waiting on its workers in background Bash) → sent now, then confirmed by
-      Claude's exact echo of the message (acknowledged); a still-scheduled automatic recovery is superseded by it
+      Claude's exact echo of the message (acknowledged, watched up to the same --deliver-wait, else "accepted and
+      durable, not yet acknowledged", never resent); a still-scheduled automatic recovery is superseded by it
     · its process ended (collected, or closed) → the host resumes the same conversation (same id), then the send
     · --queue: deliver only after its current turn ends instead: watches HERE (no hidden host queue) and sends the
       moment its own turn ends, printing as it waits (--max seconds, default 3000; exit 2 = still mid-turn, nothing
@@ -181,7 +182,7 @@ STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the 
 STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a delivered steer (oc_doorbell)
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
 CLAUDE_POLL = 3.0           # seconds between host observations while --queue waits
-CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery is watched (observation only)
+CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery, or a send's acknowledgement, is watched (observation only)
 MANAGER_CAP = 1500          # characters of a message from a non-Manager sender to a Manager (detail goes by handle)
 WORKER_REMINDER = (
     "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
@@ -1090,7 +1091,7 @@ async def may_resume(args: argparse.Namespace) -> bool:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only a ruling or its resume line does: may_resume, U03 A2); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line.,
+#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only a ruling or its resume line does: may_resume, U03 A2); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds); unconfirmed then is reported with its receipt id, never resent.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1254,6 +1255,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             return 1
         try:
             receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp,
+                                  budget=getattr(args, "deliver_wait", None),   # its acknowledgement's watch too
                                   **dispatch_hook(manager or program_hooks(args), eid, "claude"))
             break
         except oc_backend.SeatError as e:
@@ -2660,8 +2662,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"Claude Code targets with --queue: seconds to watch for the turn to end (default {CLAUDE_QUEUE_MAX:.0f}); "
                          "exit 2 = still mid-turn, nothing sent; exit 5 = UNKNOWN, host unavailable at the deadline, nothing sent")
     ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT,
-                    help=f"Claude Code targets steered mid-turn: seconds to watch for delivery (default "
-                         f"{CLAUDE_DELIVER_WAIT:.0f}); still queued after it = exit 0 with the receipt id, never resent")
+                    help=f"Claude Code targets: seconds to watch a mid-turn steer's delivery, or an idle send's "
+                         f"acknowledgement (default {CLAUDE_DELIVER_WAIT:.0f}); still queued or unacknowledged after "
+                         "it = exit 0 with the receipt id, never resent")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
     ap.add_argument("--model", help="Claude Code targets: switch the same conversation to anthropic/M[#level] first "
                                     "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")

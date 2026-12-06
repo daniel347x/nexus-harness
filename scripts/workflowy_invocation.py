@@ -269,6 +269,16 @@ class WorkflowyUnreachable(RuntimeError):
         self.outcome_unknown = bool(sent and not read_safe)
 
 
+class ClaudeHostUnreachable(RuntimeError):
+    """A Claude host call made under a keeper pass's deadline (``PassDeadline``'s Claude host leg) that got no answer
+    in time, or one not made because an earlier one got none or the leg's total is spent. It is never an answer:
+    nothing may be decided from it, and the pass's next attempt is the next pass."""
+
+    def __init__(self, message, *, what=None):
+        super().__init__(message)
+        self.what = what
+
+
 CANCEL_GRACE = 2.0   # seconds an abandoned call's own cleanup may take once cancelled (a pass's deadline only)
 
 
@@ -276,7 +286,7 @@ CANCEL_GRACE = 2.0   # seconds an abandoned call's own cleanup may take once can
 #   id=workflowy-invocation@PassDeadline,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The keeper pass's one Workflowy deadline: at most `seconds` per call and `total` seconds of Workflowy waiting across the pass (handshakes, sends, reconnects and recovery pauses; overlapping waits, including existing reader threads, count once; work between calls costs nothing). Both bounds clamp the existing wait; a miss or spent total trips the same WorkflowyUnreachable path and refuses later calls without touching the daemon. Clients made outside a pass stay unbounded; mark/missed_since detect swallowed misses.,
+#   comment=The keeper pass's one deadline, in two legs with the same bounds. Workflowy: at most `seconds` per call and `total` seconds of Workflowy waiting across the pass (handshakes, sends, reconnects and recovery pauses; overlapping waits, including existing reader threads, count once; work between calls costs nothing); a miss or spent total trips the same WorkflowyUnreachable path and refuses later calls without touching the daemon. The Claude host (oc_backend.HostConnection.call, host_begin/host_expire): the same per-call and total bounds on its own ledger and trip, so a stalled host refuses the rest of the pass's host calls and never Workflowy's (nor the reverse). Clients made outside a pass stay unbounded; mark/missed_since and host_mark/host_missed_since detect swallowed misses.,
 # ]
 class PassDeadline:
     """One keeper pass's bound on the Workflowy daemon calls it makes. Opt-in: only a pass opens one
@@ -288,7 +298,13 @@ class PassDeadline:
     still in flight is abandoned (``WorkflowyUnreachable``). The first miss or spent total trips the pass: every later
     call is refused at once without touching the daemon. ``first`` names the cause; ``misses`` counts calls abandoned
     or refused, so a step can detect its own miss (``missed_since(mark())``) even where a caller below swallowed it.
-    With no ``total``, only the per-call bound applies, as before."""
+    With no ``total``, only the per-call bound applies, as before.
+
+    The Claude host's leg (``host_*``) bounds every Claude host call the pass makes (``oc_backend.HostConnection.call``,
+    its connect waits and Reader retries included) with the same ``seconds`` and ``total``, on its own ledger and its
+    own trip: ``host_first`` names its first miss, ``host_misses`` counts its calls abandoned or refused. A host miss
+    never refuses a Workflowy call, nor a Workflowy miss a host call: the pass goes on with what still answers. Its
+    times are ``time.monotonic()``, the clock the host client's own deadline reads."""
 
     def __init__(self, seconds, *, total=None, clock=None):
         self.seconds = float(seconds)
@@ -300,6 +316,11 @@ class PassDeadline:
         self._waiting = 0
         self._since = None
         self._time_lock = threading.Lock()   # existing run_bounded readers may share the pass across threads
+        self.host_first = None
+        self.host_misses = 0
+        self._host_spent = 0.0
+        self._host_waiting = 0
+        self._host_since = None
 
     def remaining(self):
         """Workflowy time left, including a wait in progress; unrelated work never spends it."""
@@ -388,6 +409,59 @@ class PassDeadline:
         if self.clock() >= until or self.remaining() <= 0:
             raise self.expire(what, sent=sent, read_safe=read_safe)
 
+    # ------------------------------------------------------------------ the Claude host's leg
+
+    def host_remaining(self):
+        """Claude host time left in this pass, including a wait in progress; unrelated work never spends it."""
+        with self._time_lock:
+            spent = self._host_spent + (time.monotonic() - self._host_since if self._host_waiting else 0.0)
+        return float("inf") if self.total is None else max(0.0, self.total - spent)
+
+    @contextmanager
+    def host_timed(self):
+        """Account for the union of Claude host waits (a reconnect's health refresh inside its call counts once)."""
+        with self._time_lock:
+            if not self._host_waiting:
+                self._host_since = time.monotonic()
+            self._host_waiting += 1
+        try:
+            yield
+        finally:
+            with self._time_lock:
+                self._host_waiting -= 1
+                if not self._host_waiting:
+                    self._host_spent += time.monotonic() - self._host_since
+                    self._host_since = None
+
+    def host_mark(self):
+        return self.host_misses
+
+    def host_missed_since(self, mark):
+        return self.host_misses > (mark or 0)
+
+    def host_begin(self, what):
+        """One Claude host call's end, on ``time.monotonic()``: at most ``seconds`` from now and the leg's total left.
+        A tripped or spent leg refuses at once (``ClaudeHostUnreachable``), touching no host."""
+        if self.host_first is not None:
+            self.host_misses += 1
+            raise ClaudeHostUnreachable(f"Claude host unreachable this pass ({self.host_first}): {what} not made",
+                                        what=what)
+        left = self.host_remaining()
+        if left <= 0:
+            raise self.host_expire(what)
+        return time.monotonic() + min(self.seconds, left)
+
+    def host_expire(self, what, *, total=None):
+        """Trip the host leg (its first miss names the cause, a spent total or a call with no answer) → the error.
+        ``total``: whether the call's window was the leg's total left (None: read from the ledger now)."""
+        self.host_misses += 1
+        spent = self.host_remaining() <= 0 if total is None else total
+        said = (f"total Claude host time reached {self.total:g} s during {what}" if spent
+                else f"no answer to {what} within {self.seconds:g} s")
+        if self.host_first is None:
+            self.host_first = said
+        return ClaudeHostUnreachable(f"Claude host unreachable: {said}", what=what)
+
 
 _pass_deadline = None   # the open pass's deadline: process-wide, so a reader on another thread (run_bounded) has it too
 
@@ -423,6 +497,18 @@ def missed_since(mark):
     """Whether a daemon call of the open pass was abandoned or refused since ``mark`` (``pass_mark()``)."""
     deadline = _pass_deadline
     return deadline is not None and mark is not None and deadline.missed_since(mark)
+
+
+def pass_host_mark():
+    """The open pass's Claude host miss count now (None outside a pass), for ``host_missed_since``."""
+    deadline = _pass_deadline
+    return None if deadline is None else deadline.host_mark()
+
+
+def host_missed_since(mark):
+    """Whether a Claude host call of the open pass was abandoned or refused since ``mark`` (``pass_host_mark()``)."""
+    deadline = _pass_deadline
+    return deadline is not None and mark is not None and deadline.host_missed_since(mark)
 
 
 async def finish(task, seconds):

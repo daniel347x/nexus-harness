@@ -442,7 +442,7 @@ def host_socket(environ: dict | None = None) -> Path:
 #   id=oc-backend@HostConnection,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; a ReaderUnavailable answer (a read never run) is waited out by a required call and is UNKNOWN (never no host, never lost) to an observer; transport flags never enter host params and no possibly written request is retried.,
+#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; a ReaderUnavailable answer (a read never run) is waited out by a required call and is UNKNOWN (never no host, never lost) to an observer; transport flags never enter host params and no possibly written request is retried. Inside a keeper pass every call, its connect wait, Reader retries and health refresh included, ends by the pass's Claude host bound (PassDeadline host leg, the client's own deadline): a miss keeps its not-sent or possible-write class and trips the leg, and every later call of the pass is refused at once (EXIT_ERROR, nothing written, never a host gap).,
 # ]
 class HostConnection:
     """One endpoint with an explicit required/observer policy, never a post-write retry.
@@ -450,6 +450,11 @@ class HostConnection:
     Raw connections default to fast observation. ``connect`` opts required commands into
     indefinite connect-only waits; an observer lap passes ``wait=False``. Health is
     refreshed after a gap, not before each healthy call.
+
+    Inside a keeper pass (``workflowy_invocation.pass_deadline``) each call has an end: the pass's Claude host leg
+    (``PassDeadline.host_begin``), handed to the client as its deadline, so a stalled host answers "unknown, the next
+    pass asks again", never a frozen keeper. Outside a pass nothing changes. An injected call adapter (a test double)
+    is called as it is: only the socket client takes the deadline.
     """
 
     def __init__(self, socket_path: Path, client: Any = None, *, wait: bool = False):
@@ -464,12 +469,13 @@ class HostConnection:
         self.require_seats = False
         self._health_stale = False
 
-    def _request(self, method, *, wait, on_reconnect=None, **params):
+    def _request(self, method, *, wait, on_reconnect=None, until=None, **params):
         from claude_headless.client import Client, ReaderUnavailable
         from claude_headless.errors import READER_UNAVAILABLE, error_code
         try:
-            if isinstance(self.client, Client):
-                return self.client.request(method, connect_wait=wait, on_reconnect=on_reconnect, **params)
+            if isinstance(self.client, Client):   # ``until``: a keeper pass's bound, the client's own deadline
+                return self.client.request(method, connect_wait=wait, on_reconnect=on_reconnect,
+                                           **({} if until is None else {"deadline": until}), **params)
             # Existing injected clients are exact call adapters, not socket implementations.
             return self.client.call(method, **params)
         except Exception as error:   # noqa: BLE001 - only the Reader's refusal is recognized here; all else unchanged
@@ -488,10 +494,10 @@ class HostConnection:
                             "seats need Dan's guarded host restart at a settled moment "
                             "(scripts/claude_restart.sh). Use the cast row's fallback until then.", EXIT_NO_HOST)
 
-    def _refresh_health(self, wait):
+    def _refresh_health(self, wait, until=None):
         from claude_headless.client import HostNotSent, HostReplyLost
         try:
-            self._accept_health(self._request('health', wait=wait))
+            self._accept_health(self._request('health', wait=wait, until=until))
         except HostReplyLost as error:
             # Only the capability read was attempted; the caller's packet is still local.
             raise HostNotSent(error) from error
@@ -500,30 +506,39 @@ class HostConnection:
         """One host call under the caller's policy. A ``ReaderUnavailable`` answer ([ap:BQKQDF] item 22; contract §6)
         is a read the core never ran: a required call waits it out and asks again, like a host gap (no elapsed
         cutoff, the same notices); an observer reports the host unavailable (UNKNOWN), as for a gap. Nothing else is
-        ever retried, and a call that may have written never is."""
+        ever retried, and a call that may have written never is. Inside a keeper pass the call, all of it, ends by
+        the pass's Claude host bound (``_pass_window``)."""
         from claude_headless.client import host_wait_notice
         policy = self.wait if wait is None else wait
+        window = _pass_window(method)
         started, notice = time.monotonic(), 5.0
-        while True:
-            try:
-                return self._call_once(method, policy, params)
-            except _ReaderGap as gap:
-                if not policy:
-                    raise SeatError(f"❌ Claude host {method}: its Reader is unavailable ({gap}); nothing was read",
-                                    EXIT_UNKNOWN, lost=False) from None   # item 92: unknown, never no host
-                waited = time.monotonic() - started
-                if waited >= notice:
-                    host_wait_notice(self.socket_path, waited)
-                    notice += 30
-                time.sleep(0.25)
+        with window[0].host_timed() if window else _unbounded():
+            while True:
+                try:
+                    return self._call_once(method, policy, params, window)
+                except _ReaderGap as gap:
+                    if not policy:
+                        raise SeatError(f"❌ Claude host {method}: its Reader is unavailable ({gap}); nothing was read",
+                                        EXIT_UNKNOWN, lost=False) from None   # item 92: unknown, never no host
+                    if window is not None:   # the client waited the Reader out to this call's bound: nothing was read
+                        missed = window[0].host_expire(_host_what(method), total=window[2])
+                        raise SeatError(f"❌ Claude host {method}: its Reader is unavailable ({gap}); {missed} (the "
+                                        "keeper pass's bound); nothing was read", EXIT_UNKNOWN, lost=False) from None
+                    waited = time.monotonic() - started
+                    if waited >= notice:
+                        host_wait_notice(self.socket_path, waited)
+                        notice += 30
+                    time.sleep(0.25)
 
-    def _call_once(self, method: str, policy: bool, params: dict):
+    def _call_once(self, method: str, policy: bool, params: dict, window=None):
         from claude_headless.client import HostError, HostNotSent, HostReplyLost
+        until = None if window is None else window[1]
         try:
             if method != 'health' and self._health_stale:
-                self._refresh_health(policy)
-            value = self._request(method, wait=policy,
-                                  on_reconnect=(lambda: self._refresh_health(policy)) if method != 'health' else None,
+                self._refresh_health(policy, until)
+            value = self._request(method, wait=policy, until=until,
+                                  on_reconnect=((lambda: self._refresh_health(policy, until)) if method != 'health'
+                                                else None),
                                   **params)
             if method == 'health':
                 self._accept_health(value)
@@ -531,10 +546,19 @@ class HostConnection:
         except (HostNotSent, FileNotFoundError, ConnectionRefusedError) as e:
             self._health_stale = True
             cause = e.cause if isinstance(e, HostNotSent) else e
+            missed = _bound_missed(window, method, e)
+            if missed:
+                raise SeatError(f"❌ Claude host {method}: not sent: {missed} (the keeper pass's bound); nothing was "
+                                "written", EXIT_NO_HOST) from None
             raise SeatError(f"❌ no Claude host at {self.socket_path} ({type(cause).__name__}). Start it with `{HOST_START}`, "
                              "or use the cast row's fallback.", EXIT_NO_HOST) from None
         except HostReplyLost as e:
             self._health_stale = True
+            missed = _bound_missed(window, method, e)
+            if missed:
+                raise SeatError(f"❌ Claude host {method}: {missed} (the keeper pass's bound), after a possible write: "
+                                "query the exact receipt; NEVER repeat an uncertain Send", EXIT_UNKNOWN,
+                                lost=True) from None
             raise SeatError(f"❌ Claude host {method}: {e}", EXIT_UNKNOWN, lost=True) from None
         except HostError as e:
             from claude_headless.errors import SEND_BUSY, error_code, error_dict, error_extra
@@ -544,8 +568,61 @@ class HostConnection:
                 raise SeatBusy(f"❌ Claude host {method}: {text}", reason, error=error_dict(e)) from None
             raise SeatError(f"❌ Claude host {method}: {text}", EXIT_ERROR, lost=False, error=error_dict(e)) from None
         except OSError as e:
-            raise SeatError(f"❌ Claude host {method}: connection failed mid-call ({type(e).__name__}); the outcome is "
-                            "unknown — inspect, never repeat blindly", EXIT_UNKNOWN, lost=True) from None
+            missed = _bound_missed(window, method, e)
+            raise SeatError(f"❌ Claude host {method}: " + (f"{missed} (the keeper pass's bound), mid-call" if missed
+                            else f"connection failed mid-call ({type(e).__name__})") + "; the outcome is unknown — "
+                            "inspect, never repeat blindly", EXIT_UNKNOWN, lost=True) from None
+
+
+@contextmanager
+def _unbounded():
+    yield
+
+
+def _host_what(method: str) -> str:
+    return f"the Claude host's {method}"
+
+
+# @beacon[
+#   id=oc-backend@_pass_window,
+#   slice_labels=opc-engine,opc-host-callers,
+#   kind=ast,
+#   comment=The keeper pass's bound on one Claude host call (PassDeadline's host leg: the pass's per-call seconds and total, on its own trip), or None outside a pass (unbounded, as before). A tripped or spent leg refuses the call here, before any socket: SeatError EXIT_ERROR, nothing written, never a host gap, so a watch that waits gaps out (wait_ready, a receipt loop) stops instead of spinning to its own budget.,
+# ]
+def _pass_window(method: str):
+    """→ (the open pass's PassDeadline, this call's end on time.monotonic()), or None outside a keeper pass."""
+    from workflowy_invocation import ClaudeHostUnreachable, current_pass_deadline
+    deadline = current_pass_deadline()
+    if deadline is None:
+        return None
+    left = deadline.host_remaining()
+    try:
+        until = deadline.host_begin(_host_what(method))
+    except ClaudeHostUnreachable as refused:
+        raise SeatError(f"❌ Claude host {method} not made: {refused}; the keeper's next pass asks again",
+                        EXIT_ERROR, lost=False) from None
+    return deadline, until, left < deadline.seconds   # the third: its window is the leg's total left
+
+
+def _bound_missed(window, method: str, error: BaseException) -> str | None:
+    """This call's failure was its window closing (the client's deadline: a timeout, or a connect wait that reached
+    it) → the leg's words, now tripped; None for any other failure, which keeps its own words and class."""
+    if window is None:
+        return None
+    deadline, until, by_total = window
+    seen, chain = set(), [error]
+    while chain:
+        link = chain.pop()
+        if link is None or id(link) in seen:
+            continue
+        seen.add(id(link))
+        if isinstance(link, TimeoutError):
+            break
+        chain += [getattr(link, "cause", None), link.__cause__, link.__context__]
+    else:
+        if time.monotonic() < until:
+            return None
+    return str(deadline.host_expire(_host_what(method), total=by_total))
 
 
 # @beacon[

@@ -30,9 +30,11 @@ Desk's first: the allocator's own notices, a program's questions):
 Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the Door's and
 the store's once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and
 ``replied`` never send it again. A relay that went out counts as sent whatever became of its record (a failed record is
-record debt, kept visible); one that sent nothing frees its key, and one that met the keeper's Workflowy deadline
-leaves the batch ``replied``, settled again next pass; one whose outcome is unknown keeps the exact message id it was
-handed over as, reconciled by that id and never sent again. Every window the batch opens (items found waiting
+record debt, kept visible); one that sent nothing frees its key, and one that met the keeper's Workflowy deadline or
+its Claude host bound (the pass's ``PassDeadline``) leaves the batch ``replied``, settled again next pass; one whose
+outcome is unknown keeps the exact message id it was handed over as, reconciled by that id and never sent again. A
+relay through oc_steer watches its delivery only briefly (``relay_send``'s ``--deliver-wait``, the Door's
+``STEER_WATCH``): still queued then is sent, with its receipt id. Every window the batch opens (items found waiting
 without one, carried over, or
 unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
@@ -86,7 +88,8 @@ import re
 import tempfile
 import time
 
-from workflowy_invocation import WorkflowyUnreachable, missed_since, pass_mark
+from workflowy_invocation import (ClaudeHostUnreachable, WorkflowyUnreachable, host_missed_since, missed_since,
+                                  pass_host_mark, pass_mark)
 
 from ..door import SENDS_ENV
 from . import policy, queue
@@ -882,12 +885,14 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     receipt boundary says what became of it (``_sent``; oc_steer's dispatch and delivery hooks): sent counts as sent
     whatever became of its record (a failed record is record debt, kept visible on the entry, never a reason to send
     again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
-    WorkflowyUnreachable so the batch is settled again next pass); unknown keeps the exact message id oc_steer bound
-    before its first write as the key's intent, which the keeper reconciles by that id (the Door's receipt): settled,
-    never sent again. The entry's ``sent`` says which."""
+    WorkflowyUnreachable, and one that met its Claude host bound ClaudeHostUnreachable, so the batch is settled again
+    next pass, the line sent then, once); unknown keeps the exact message id oc_steer bound before its first write as
+    the key's intent, which the keeper reconciles by that id (the Door's receipt): settled, never sent again. The
+    entry's ``sent`` says which."""
     target = line["target"]
     entry = {"target": target, "kind": line["kind"], "under": line.get("under"), "text": line["text"],
              **({"adds": line["adds"]} if line.get("adds") else {})}
+    hosted = pass_host_mark()
     resolved = seats.resolve(target)
     if resolved.kind == "role":
         import oc_steer
@@ -905,6 +910,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
         if got.state == "refused" and "busy" in (got.receipt.detail or "").lower():
             return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect,
                     "sent": "busy", "output": got.receipt.detail}
+        if got.state == "refused" and host_missed_since(hosted):   # the Door freed its key: nothing went out
+            raise ClaudeHostUnreachable(f"the relay to {target} could not reach the Claude host: the batch settles "
+                                        "next pass", what=f"relay to {target}")
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
@@ -936,6 +944,9 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             if missed_since(mark):   # it met the keeper's Workflowy deadline: the batch settles again next pass
                 raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles "
                                            "next pass", what=f"relay to {target}")
+            if host_missed_since(hosted):   # it met the pass's Claude host bound: likewise
+                raise ClaudeHostUnreachable(f"the relay to {target} could not reach the Claude host: the batch "
+                                            "settles next pass", what=f"relay to {target}")
             return {**entry, "sid": sid, "rc": rc or 1, "sent": sent, "output": out[-1500:].strip()}
         if act.intent is None:   # a relay that reported its send without binding its message id first
             act.intend({"target": target, "text": line["text"]})

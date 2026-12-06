@@ -834,8 +834,12 @@ def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str
     line's `(adds)` lines) goes below his words in the same message, labelled as the primary's own reading.
     `on_dispatch` and `on_delivered` are oc_steer's exact-receipt hooks (the batch's: the message id bound before the
     first possible write, then its delivery), so the caller tells sent, not sent and unknown apart without reading the
-    exit code, which a failed --record capture alone makes 1."""
+    exit code, which a failed --record capture alone makes 1. The relay runs inside the keeper's pass, so it watches
+    a Claude target's delivery only as long as the Door does (``--deliver-wait`` ``ClaudeAdapter.STEER_WATCH``, not
+    oc_steer's 120 s): still queued then is sent with its receipt id, read later, never resent."""
+    from engine.door import ClaudeAdapter
     argv = [target, "--record", "--file", str(_tmp(state_dir, "relay", text))] + (["--sid", sid] if sid else [])
+    argv += ["--deliver-wait", f"{ClaudeAdapter.STEER_WATCH:g}"]
     argv += ["--asks"] if kind == "writes" else ["--rules"] + (["--under", under] if under else [])
     if adds and kind == "dan":
         argv += ["--adds-file", str(_tmp(state_dir, "adds", adds))]

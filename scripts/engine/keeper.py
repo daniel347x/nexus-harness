@@ -45,6 +45,12 @@ runs (the allocator's wake, the inbox's nudge and its batch to the last adopted 
 watches' rings from Meta's index); what does need it waits whole for the next pass (Meta's journal lines, a
 Switchboard event a rule must read for, a relay, the mirror, a recovery), and the pass's errors say ``workflowy:
 unreachable``, on its end beat and on the first beat of the passes after it, until one ends without a miss.
+**So has the Claude host** (Desk-316): every Claude host call a pass makes (``oc_backend.HostConnection``: the Door's
+sends and receipts, the batch's relay through oc_steer and its reply read, Meta's Catalog, a check, a ring's look) gets
+the same per-call seconds and total, on the same PassDeadline's own host leg. A host call with no answer, or the spent
+total, makes every later host call of that pass refused at once, never a Workflowy call (nor the reverse); what needs
+the host waits for the next pass, nothing is resent, and the pass's errors say ``claude host: unreachable`` the same
+way. A stalled host costs a pass one bound, never the keeper.
 """
 from __future__ import annotations
 
@@ -70,6 +76,7 @@ WORKFLOWY_DEADLINE = 25.0
 # on a pass's Workflowy waiting. The choice and broader journal evidence are recorded at [ap:ORH7AS], on [ap:XIMNDR].
 WORKFLOWY_TOTAL = 60.0
 WORKFLOWY = health.WORKFLOWY   # the pass's error key while Workflowy cannot be reached
+CLAUDE_HOST = "claude host"    # ... and while the Claude host cannot be (the same PassDeadline's host leg)
 JOURNAL_DAYS = 30         # the journal's rows (engine_events) are kept this long; `inbox_agent log` reads them
 SETTLE_AFTER = 60.0       # an intent younger than this may still be another process's send in flight
 RECOVERY_EVERY = 60.0     # recovery's liveness look, per pass at most this often
@@ -100,7 +107,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery runs once a minute after boot readiness; housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets; native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery runs once a minute after boot readiness; housekeeping runs hourly. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and so do Claude host calls on the same PassDeadline's own host leg (a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -143,7 +150,8 @@ class Keeper:
         in an outage writes at once (no pause after a pass that waited out the deadline); a pass that ends without a
         miss clears it. So the heartbeat says it for as long as no pass reaches Workflowy. Every other error of a pass
         (a step that raised) is said on its end beat and on the next pass's first beat too, so a reader that looks
-        mid-pass never sees it cleared; what that pass finds replaces it at its end."""
+        mid-pass never sees it cleared; what that pass finds replaces it at its end. Its Claude host calls get the same
+        bounds on that deadline's host leg, said the same way under ``errors["claude host"]``."""
         now = self.clock() if now is None else now
         start = time.monotonic()
         self.number += 1
@@ -167,13 +175,15 @@ class Keeper:
                 self.next_housekeeping = now + HOUSEKEEPING_EVERY
                 self._step(report, "housekeeping", lambda: self._housekeeping(now))
         self.carried = {name: said for name, said in report["errors"].items() if name != health.TABLE}
-        if reach.first:
-            later = reach.misses - 1
-            report["errors"][WORKFLOWY] = [f"unreachable: {reach.first}"
-                                           + (f"; {later} later call(s) this pass not made" if later else "")
-                                           + "; what needs it waits for the next pass"]
-            self.carried[WORKFLOWY] = [f"unreachable at pass {self.number}, the last to end: {reach.first}; this pass "
-                                       "tries again"]
+        for key, first, misses in ((WORKFLOWY, reach.first, reach.misses),
+                                   (CLAUDE_HOST, reach.host_first, reach.host_misses)):
+            if not first:
+                continue
+            later = misses - 1
+            report["errors"][key] = [f"unreachable: {first}"
+                                     + (f"; {later} later call(s) this pass not made" if later else "")
+                                     + "; what needs it waits for the next pass"]
+            self.carried[key] = [f"unreachable at pass {self.number}, the last to end: {first}; this pass tries again"]
         report["ended_at"] = now + (time.monotonic() - start)
         self._beat(now, report["ended_at"], report)
         return report
@@ -194,16 +204,20 @@ class Keeper:
         thread, perhaps mid-pass): the pass, when it began, the step it is in (None between steps), and that pass's
         Workflowy deadline as it stands (None between passes): its bounds, the waiting spent, the calls waiting now and
         its first miss. Plain attributes only, never a method that takes the deadline's lock: the pass a capture
-        interrupts may hold it."""
+        interrupts may hold it. ``claude_host``: the same deadline's Claude host leg, read the same way."""
         deadline = current_pass_deadline()
-        reach = None
+        reach = host = None
         if deadline is not None:
             since, waiting = deadline._since, deadline._waiting
             spent = deadline._spent + (deadline.clock() - since if waiting and since is not None else 0.0)
             reach = {"per_call": deadline.seconds, "total": deadline.total, "spent": round(spent, 3),
                      "waiting_calls": waiting, "first_miss": deadline.first, "misses": deadline.misses}
+            since, waiting = deadline._host_since, deadline._host_waiting
+            spent = deadline._host_spent + (time.monotonic() - since if waiting and since is not None else 0.0)
+            host = {"per_call": deadline.seconds, "total": deadline.total, "spent": round(spent, 3),
+                    "waiting_calls": waiting, "first_miss": deadline.host_first, "misses": deadline.host_misses}
         return {"pass": self.number, "pass_started_at": self.pass_started_at, "step": self.step_now,
-                "workflowy": reach}
+                "workflowy": reach, "claude_host": host}
 
     def heartbeat(self) -> dict | None:
         rows = self.store.read("SELECT * FROM engine_heartbeat WHERE id=1")

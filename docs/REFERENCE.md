@@ -1510,7 +1510,12 @@ and names the cause on the same `workflowy` line. The duties that need no Workfl
 a nudge, the batch to the last adopted primary, the coverage notice); what needs one waits for the next pass, never
 decided from the missing answer, and the pass's errors say `workflowy: unreachable`, on its end beat and on the first
 beat of every pass after it until one ends without a miss (so the heartbeat says it all through an outage, though each
-such pass begins as soon as the last ends). A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
+such pass begins as soon as the last ends). Every Claude host call a pass makes (the Door's sends and receipts, the
+inbox batch's relay and reply read, Meta's Catalog, a check, a ring) gets the same 25 s and 60 s on that
+`PassDeadline`'s own Claude host leg (Desk-316): a host call with no answer, or the spent total, refuses the rest of
+that pass's host calls (never its Workflowy calls), and the errors say `claude host: unreachable` the same way. A relay
+not sent then waits whole for the next pass, one handed over keeps its receipt id, and nothing is resent; the batch's
+relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
 the engine check's last look, alarm and recovery, and the daily pass's newest run; `oc.sh engine pass` runs one pass by
 hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer and
 the daily pass's), reloads systemd, enables the keeper at boot without starting it and starts both timers (`--print`
