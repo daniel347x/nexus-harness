@@ -86,7 +86,8 @@ UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer",
          f"{DAILY}.service", f"{DAILY}.timer")                      # what install writes, in this order
 UNIT_DIR = Path("/etc/systemd/system")
 SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState", "NRestarts", "Result",
-         "ActiveEnterTimestamp", "ExecMainStartTimestamp", "MainPID")      # unit_state's one systemctl reading
+         "ActiveEnterTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp", "ExecMainStatus",
+         "MainPID")      # unit_state's one systemctl reading
 RESTART_WAIT = 180.0   # seconds `engine restart` gives systemctl (a hung Python ends at SIGTERM; systemd's stop wait)
 CAPTURE_FIRST = ("hung", "unreadable")   # outages whose remedy restarts a live keeper: `engine restart` captures first
 PATIENCE = 5.0     # seconds the check waits for the store: its own look, and every store read on its send path
@@ -168,13 +169,14 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
 #   id=oc-engine@unit_state,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix; a user unit through systemctl --user, its manager found at XDG_RUNTIME_DIR, which a system unit's environment lacks): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active), started (when its current or last run began), main_pid (MainPID, None when there is none: for oc-engine the keeper's Python, since oc.sh execs it, which engine capture verifies); a failed reading says so in error. Read by engine status, the engine check (the keeper's unit, and each background job's service and timer) and engine capture/restart.,
+#   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix; a user unit through systemctl --user, its manager found at XDG_RUNTIME_DIR, which a system unit's environment lacks): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active), started (when its current or last run began), exited and status (ExecMainExitTimestamp, ExecMainStatus: when its last run's main process ended and its exit status, None while a run goes or before any: the engine check's record of a job whose journal holds no runs), main_pid (MainPID, None when there is none: for oc-engine the keeper's Python, since oc.sh execs it, which engine capture verifies); a failed reading says so in error. Read by engine status, the engine check (the keeper's unit, and each background job's service and timer) and engine capture/restart.,
 # ]
 def unit_state(name: str = f"{UNIT}.service", *, user: bool = False) -> dict:
     """systemctl's reading of one unit (``user``: of the user's own manager): installed, enabled, active, sub, frozen,
     restarts (systemd's automatic restarts since the unit's last start), result, since (when it last became active),
-    started (when its current or last run began; both epoch seconds), main_pid (its main process, None when none: a
-    candidate engine.capture verifies from /proc, never trusted alone); or error."""
+    started (when its current or last run began; both epoch seconds), exited and status (when its last run's main
+    process ended, and its exit status; None while a run goes, systemd clears them at a start), main_pid (its main
+    process, None when none: a candidate engine.capture verifies from /proc, never trusted alone); or error."""
     try:
         done = subprocess.run(["systemctl", *(["--user"] if user else []), "show", name, "--timestamp=unix",
                                "--property=" + ",".join(SHOWN)], capture_output=True, text=True, timeout=20,
@@ -189,12 +191,14 @@ def unit_state(name: str = f"{UNIT}.service", *, user: bool = False) -> dict:
     def stamp(key):
         value = seen.get(key, "").lstrip("@")
         return float(value) if value.replace(".", "", 1).isdigit() else None
-    restarts, main = seen.get("NRestarts", ""), seen.get("MainPID", "")
+    restarts, main, status = seen.get("NRestarts", ""), seen.get("MainPID", ""), seen.get("ExecMainStatus", "")
+    exited = stamp("ExecMainExitTimestamp")
     return {"installed": seen.get("LoadState") not in (None, "", "not-found"),
             "enabled": seen.get("UnitFileState") or "?", "active": seen.get("ActiveState") or "?",
             "sub": seen.get("SubState") or "?", "frozen": seen.get("FreezerState") in ("frozen", "freezing"),
             "restarts": int(restarts) if restarts.isdigit() else None, "result": seen.get("Result") or None,
             "since": stamp("ActiveEnterTimestamp"), "started": stamp("ExecMainStartTimestamp"),
+            "exited": exited or None, "status": int(status) if exited and status.isdigit() else None,
             "main_pid": int(main) if main.isdigit() and int(main) > 0 else None}
 
 
@@ -470,6 +474,21 @@ def job_runs(name: str, *, user: bool = False) -> dict:
     return {"last_good": last_good, "last_failure": failed[-1][0] if failed else None,
             "result": failed[-1][1] if failed else None, "failed": len(streak),
             "failing_since": streak[0] if streak else None, "more": len(streak) >= RUNS_READ}
+
+
+def unit_last_run(service: dict) -> dict:
+    """systemd's own record of a unit's newest run, from its one systemctl reading (unit_state: Result,
+    ExecMainExitTimestamp, ExecMainStatus), for a unit whose journal holds no run records (its LogLevelMax keeps
+    systemd's catalogued messages out, as oc-vitals' notice does) → job_runs' shape for that one run: {last_good}, or
+    {last_failure, result, failed: 1, failing_since}; {} while a run goes (systemd clears them at a start) or before
+    any has ended."""
+    ended = service.get("exited")
+    if not ended:
+        return {}
+    if service.get("result") == "success":
+        return {"last_good": ended}
+    word = service.get("result") or f"status {service.get('status')}"
+    return {"last_failure": ended, "result": word, "failed": 1, "failing_since": ended}
 
 
 def export_positions() -> dict:
@@ -846,7 +865,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: Claude health judges answer latency; its count row judges live excess plus policy-overdue owners, never busy/idle retention. CLAUDE_PROCESS_EXCESS, the three-look climb and retelling measure that leak population. Missing counts hold the episode, not a second host outage; old raw-count memory adopts the new basis without a ring. Other jobs retain their existing rules.,
+#   comment=One job's verdict under judge_jobs: Claude health judges answer latency; its count row judges live excess plus policy-overdue owners, never busy/idle retention. CLAUDE_PROCESS_EXCESS, the three-look climb and retelling measure that leak population. Missing counts hold the episode, not a second host outage; old raw-count memory adopts the new basis without a ring. Other jobs retain their existing rules; a timer's job whose journal holds no run records (oc-vitals' LogLevelMax=notice) reads systemd's own last result instead (unit_last_run: Result, ExecMainExitTimestamp, ExecMainStatus), its last good run remembered across looks because systemd clears it while a run goes.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict at this look (judge_jobs, the rules)."""
@@ -854,7 +873,7 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
     service, timer, runs = seen.get("service") or {}, seen.get("timer") or {}, seen.get("runs") or {}
     switch = timer if job.every else service       # what says whether it should run: its timer, or the service itself
     carry = {"first_look_at": memory.get("first_look_at") or now, "trouble_since": None, "restarts": None,
-             "bookmark": None, "bookmark_since": None}
+             "bookmark": None, "bookmark_since": None, "unit_good": None}
     launch = None    # the workspace tab row's one act, the route to open: judged here, done by check's replace_workspace_tab
 
     def said(state, reason, *, kind=None, since=None, good=None, **facts):
@@ -996,6 +1015,10 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
         return said(kind, words, kind=kind, since=since, **facts)
     if not job.every:
         return said(OK, f"running since {_when(service.get('since'), now)}", good=service.get("since") or now)
+    if not runs.get("last_good") and not runs.get("last_failure"):   # its journal holds no run: systemd's own last
+        runs = {**runs, **unit_last_run(service)}                    # result is its newest run, the journal first
+        good = [t for t in (runs.get("last_good"), memory.get("unit_good")) if t]
+        runs["last_good"] = carry["unit_good"] = max(good, default=None)   # remembered: cleared while a run goes
     last_good, last_bad, streak = runs.get("last_good"), runs.get("last_failure"), runs.get("failing_since")
     started = service.get("started") if service.get("active") in ("activating", "active", "deactivating") else None
     since = max([t for t in (last_good, timer.get("since")) if t], default=None) or carry["first_look_at"]
