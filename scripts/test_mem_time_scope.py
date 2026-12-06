@@ -117,7 +117,7 @@ def test_event_since_applies_to_named_expansion_and_live_admission(db, monkeypat
         index.live_info = {"on": True, "turns": 2, "sessions": [session["chosen_name"]]}
         return transient
     monkeypatch.setattr(l1_history, "live_turns", live)
-    answer = search.search(db, search.Query("quasar", levels=[1, 3], for_="decide",
+    answer = search.search(db, search.Query("quasar", levels=[1, 3], for_="decide", bar=[1, 2],
                                            event_since="1d", no_vectors=True, now_ms=NOW))
     docs = {h["doc"] for h in answer.levels["1"]}
     assert docs == {current["doc_key"], transient[1]["key"]}
