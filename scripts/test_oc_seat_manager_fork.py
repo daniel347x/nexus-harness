@@ -337,7 +337,7 @@ def test_the_launch_doctrine_lives_in_the_launch_group_for_each_program_launched
                    "**Stay available to a full program's Conductor:**", "Q1 · the fork's reading:",
                    "Q1 · not settled: Dan's", "Never answer for what was said after your copy ends",
                   "never run it again", "its `- created` line",
-                  "`## Readings (the Manager's or the fork's, not Dan's)` block",
+                  "`## Readings` block (readings that are the Manager's or the fork's, not Dan's)",
                   "so none of them reaches the program as his"):
         assert words in doctrine, words
         assert words not in first, words

@@ -124,6 +124,14 @@ default assignment. Replace every handle, native id, agent, job and ruling with
 the program's actual authored values. It shows a quick self-mode socket; a full
 self-mode socket instead keeps its complete `dispatch` at the top, once.
 
+Its seven `### …` labels under `## For the next seat` are grammar, not
+illustration: `oc.sh step` checks a quick assignment, and an existing quick
+socket it adopts, for `Task`, `Purpose`, `Materials`, `Known`, `Readings`,
+`May change` and `Bring back` as literal headings (any level, exact text) and
+refuses the step without them. What goes under each stays free, a line or a
+page; explanations and extra subheadings go beneath the heading, never into its
+text, so `### Purpose and definition of done` is refused.
+
 <!-- return-example:start -->
 ````markdown
 session_role: IMPLEMENTER
