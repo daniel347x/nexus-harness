@@ -295,23 +295,45 @@ def same_login_folder(account):
 
 
 def login_expiry_key(binding):
-    """One key per actual login grant, independent of the new-work selector epoch."""
+    """One key per grant; an annual revision stays retired across native folder or identity changes."""
+    if binding.get('mode') == ANNUAL_OAUTH:
+        binding = {key: binding[key] for key in ('mode', 'label', 'revision')}
     return 'login-expiry:' + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
 def known_login_expiry(binding, *, db=None, root=None):
-    """Read the host's committed matching fact; no host contact and no refusal on missing evidence."""
+    """Read the committed grant fact, including pre-revision-key annual failures; never contact the host."""
     if not binding:
         return None
     key = login_expiry_key(binding)
     sql = 'SELECT value FROM meta WHERE key=?'
     try:
-        if db is not None:
-            row = db.execute(sql, (key,)).fetchone()
-        else:
+        def read(con):
+            row = con.execute(sql, (key,)).fetchone()
+            if row or binding.get('mode') != ANNUAL_OAUTH:
+                return row
+            # Before annual keys were revision-scoped, the hash also included native
+            # folder/identity evidence. Recover its exact binding from the existing
+            # recovery journal, then require the matching committed meta fact.
+            legacy = con.execute("""SELECT json_extract(body, '$.expiry.binding') FROM recoveries
+                WHERE json_extract(body, '$.expiry.binding.mode')=?
+                  AND json_extract(body, '$.expiry.binding.label')=?
+                  AND json_extract(body, '$.expiry.binding.revision')=?""",
+                (ANNUAL_OAUTH, binding['label'], binding['revision']))
+            for (raw,) in legacy:
+                old_key = 'login-expiry:' + hashlib.sha256(
+                    json.dumps(json.loads(raw), sort_keys=True).encode()).hexdigest()
+                row = con.execute(sql, (old_key,)).fetchone()
+                if row and row[0] == ANNUAL_AUTH_FAILED:
+                    return row
+            return None
+
+        if db is None:
             path = (Path(root) if root is not None else selector_path().parent / 'claude-headless') / 'host.sqlite3'
             with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as con:
-                row = con.execute(sql, (key,)).fetchone()
+                row = read(con)
+        else:
+            row = read(db)
         return row[0] if row and row[0] in EXPIRY_BASES.get(binding['mode'], ()) else None
     except (OSError, sqlite3.Error, ValueError):
         return None

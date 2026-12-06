@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
+import sqlite3
 import sys
 import textwrap
 from types import SimpleNamespace
@@ -192,6 +193,34 @@ def test_private_launch_capture_is_owner_only_and_keeps_the_exact_revision(home,
     path.symlink_to(other)
     with pytest.raises(annual.AnnualCredentialUnavailable):
         annual.capture_launch_credential('third')
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_recorded_auth_failure_retires_only_that_revision_for_capture_and_status(home, legacy):
+    first = annual._store('third', 'inert annual credential')['revision']
+    binding = {'mode': accounts.ANNUAL_OAUTH, 'label': 'third', 'revision': first,
+               'config_dir': '/old native folder', 'identity': None}
+    path = accounts.selector_path().parent / 'claude-headless/host.sqlite3'
+    path.parent.mkdir()
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)')
+        db.execute('CREATE TABLE recoveries(sid TEXT, rid TEXT, body TEXT)')
+        key = ('login-expiry:' + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+               if legacy else accounts.login_expiry_key(binding))
+        db.execute('INSERT INTO meta VALUES (?, ?)', (key, accounts.ANNUAL_AUTH_FAILED))
+        db.execute('INSERT INTO recoveries VALUES (?, ?, ?)',
+                   ('old session', 'login-expiry:1', json.dumps({'expiry': {'binding': binding}})))
+    reading = annual.status('third')
+    assert reading['phase'] == 'revoked' and reading['revision'] == first
+    assert 'monthly sign-in' in reading['warning'] and 'setup-token third' in reading['warning']
+    for revision in (None, first):
+        with pytest.raises(annual.AnnualCredentialUnavailable) as error:
+            annual.capture_launch_credential('third', revision)
+        assert error.value.revoked
+    replacement = annual._store('third', 'replacement inert credential')['revision']
+    assert replacement != first
+    assert annual.status('third')['phase'] == 'stored'
+    assert annual.capture_launch_credential('third').revision == replacement
 
 
 @pytest.mark.parametrize('layout', ['plain', 'ink', 'adjacent'])

@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -252,6 +253,9 @@ def recovery_escalations(store, record, recovery):
     related = []
     for key in record.get('pending_escalations') or []:
         body = store.get('incidents', sid, key) or {}
+        if (body.get('category') == 'execution_model_mismatch'
+                and (body.get('detail') or {}).get('execution_model') == '<synthetic>'):
+            continue  # A retained pre-fix CLI diagnostic never witnessed an execution model.
         if (recovery.get('reason') == 'login_expiry' and body.get('category') == 'auth'
                 and body.get('generation') == recovery['expiry']['generation']):
             continue  # This recovery is already replacing that failed login, not continuing on it.
@@ -412,15 +416,42 @@ class Supervisor:
                 and (record.get('annual_initialize') or {}).get('accepted') is True
                 and not record.get('financial_route_attention')):
             session.update(annual_auth_candidate={'generation': session.generation, 'binding': dict(binding),
-                                                   'turn_start': turn_start, 'assistant_cursor': cursor})
+                'turn_start': turn_start, 'assistant_cursor': cursor,
+                'unreached': record.get('annual_turn_unreached') is True and self.synthetic_auth_error(event)})
         elif record.get('annual_auth_candidate'):
             session.update(annual_auth_candidate=None)  # The most recent primary assistant evidence wins.
+
+    @staticmethod
+    def zero_usage(usage):
+        """Require explicit zero input/output counts, not missing or unknown usage."""
+        if not (isinstance(usage, dict) and all(type(usage.get(key)) in (int, float) and usage[key] == 0
+                for key in ('input_tokens', 'output_tokens'))):
+            return False
+        nested = [usage]
+        while nested:
+            for key, value in nested.pop().items():
+                if isinstance(value, dict):
+                    nested.append(value)
+                elif ((type(value) in (int, float) and value != 0)
+                      or ('tokens' in key and type(value) not in (int, float))
+                      or isinstance(value, list)):
+                    return False
+        return True
+
+    @classmethod
+    def synthetic_auth_error(cls, event):
+        """The CLI's zero-token local auth diagnostic, never native assistant content."""
+        message = event.get('message') or {}
+        blocks = message.get('content')
+        return (event.get('error') == 'authentication_failed' and message.get('model') == '<synthetic>'
+                and cls.zero_usage(message.get('usage')) and isinstance(blocks, list)
+                and all(isinstance(block, dict) and block.get('type') == 'text' for block in blocks))
 
     # @beacon[
     #   id=opc@Supervisor.result,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Classifies terminal results with current-generation and same-turn typed primary assistant and rate facts. Stored sign-in expiry and confirmed annual auth retain exact recovery; unknown errors escalate and weekly lockout keeps its existing halt.,
+    #   comment=Classifies terminal results from same-generation primary assistant and rate facts. Confirmed annual failure retains exact recovery and explicit zero-result proof for a never-reached input; unknown effects never replay and weekly lockout keeps its halt.,
     # ]
     def result(self, session, event, cursor, mids, summary, *, turn_start=None):
         from .accounts import ANNUAL_AUTH_FAILED, ANNUAL_OAUTH
@@ -467,6 +498,10 @@ class Supervisor:
             if self.host.sessions.get(session.sid) is not session:
                 return  # a detached generation's late frame has no authority over the current owner
             native_basis = classification.get('expiry_basis')
+            if candidate:
+                candidate['zero_result'] = (self.zero_usage(event.get('usage'))
+                    and not event.get('modelUsage') and not event.get('permission_denials')
+                    and not event.get('queued_turn_count') and user_origin(event.get('origin')))
             named = [row for mid in mids if (row := self.store.get('receipts', session.sid, mid))]
             if named and all(row.get('generation') != session.generation for row in named):
                 # A result that only names inputs of an earlier incarnation cannot
@@ -538,7 +573,7 @@ class Supervisor:
     #   id=opc@Supervisor.login_expiry,
     #   slice_labels=opc-claude-restart,opc-claude-seats,
     #   kind=ast,
-    #   comment=Bind stored expiry or typed annual auth failure to the exact generation and credential revision. Retain one factual handoff with its terminal cursor. Unknown evidence, manual close and quota are not recovery authority.,
+    #   comment=Bind expiry or typed annual auth failure to the exact generation and revision. Retire that annual revision and retain a one-shot handoff; only an explicit zero-token synthetic turn with no model or tool activity carries proof for original-input re-delivery.,
     # ]
     def login_expiry(self, record, cursor, mids, native_basis=None, *, terminal=False, interrupted=False,
                      annual_proof=None):
@@ -578,7 +613,18 @@ class Supervisor:
                     self.cancel_recovery(session, 'superseded by proved login expiry')
             # One recovery row per generation. Further native frames can refresh the evidence
             # while that row is scheduled, but cannot rearm a cancelled or claimed action.
-            self.schedule(record, incident, 'login_expiry', mids, self.clock(), basis)
+            recovery = self.schedule(record, incident, 'login_expiry', mids, self.clock(), basis)
+            if (recovery and typed_annual and annual_proof.get('unreached')
+                    and record.get('annual_turn_unreached') is True and len(mids) == 1):
+                receipt = self.store.get('receipts', sid, mids[0])
+                if (receipt and receipt.get('generation') == generation and receipt.get('kind') != 'steer'
+                        and record.get('last_input_uuid') == mids[0] and receipt.get('acknowledged')
+                        and annual_proof.get('zero_result')):
+                    recovery.update(original_replay=True, replay_source_uuid=mids[0],
+                        submitted=receipt['submitted'], effects='proved not reached model; no tool effects',
+                        replay_proof={key: annual_proof[key] for key in
+                                      ('generation', 'turn_start', 'assistant_cursor')})
+                    self.store.put('recoveries', sid, recovery, recovery['recovery_id'])
         return incident
 
     def expiry_binding_matches(self, record, expected):
@@ -1153,7 +1199,7 @@ class Supervisor:
     #   id=opc@Supervisor.execute,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Claims the existing receipt before resume or Send. Annual auth failure pins one verified stored route for the proved-gone owner; stored expiry still chooses a peer. Failed handoffs never retry or replay the original input.,
+    #   comment=Claims the exact recovery before resume or Send. Annual failure pins a verified monthly route and re-delivers only an input proved never to have reached a model; all other recoveries reconcile without replay. Failure stages and controlled reasons are logged to service.log.,
     # ]
     async def execute(self, recovery):
         """Run one claimed continuation; a transition-gate refusal before resume is still scheduled work."""
@@ -1169,6 +1215,7 @@ class Supervisor:
         # Durable claim precedes ANY launch/write: restart cannot repeat an uncertain action.
         recovery['status'] = 'claimed'
         self.store.put('recoveries', sid, recovery, rid)
+        stage = 'choose recovery route'
         try:
             if record.get('owner') == 'gone':
                 try:
@@ -1187,8 +1234,10 @@ class Supervisor:
                             return
                         recovery['destination'] = peer['label']
                         self.store.put('recoveries', sid, recovery, rid)
+                        stage = 'capture monthly recovery grant'
                         admission = self.host.bind_account(sid, peer, recovery_id=rid)
                         try:
+                            stage = 'resume same conversation'
                             resumed = await self.host.resume_snapshot(sid, admission_id=admission['admission_id'])
                         finally:
                             self.host.account_admissions.pop(admission['admission_id'], None)
@@ -1208,34 +1257,54 @@ class Supervisor:
                     recovery['destination_mode'] = (resumed.get('credential_binding') or {}).get('mode')
                 self.store.put('recoveries', sid, recovery, rid)
             session = self.host.sessions[sid]
+            stage = 'initialize recovered conversation'
             while not session.record.get('initialized') or session.record.get('setting_control_pending'):
                 if session.process.returncode is not None or session.record.get('state') == 'launch_blocked':
                     raise RuntimeError('recovery initialization failed')
                 await asyncio.sleep(.05)  # pending native initialize/readback has no deadline
             if session.record.get('native_retry_active') or session.record.get('background_unsettled'):
                 raise RuntimeError('native work became unsettled; no recovery input sent')
+            stage = 'reconcile recovery settings and escalations'
             if session.record.get('settings_mismatch') or recovery_escalations(self.store, session.record, recovery):
                 raise RuntimeError('settings mismatch or an escalation about this recovery; recovery input withheld')
             for mid in recovery['source_message_uuids']:
                 receipt = self.store.get('receipts', sid, mid)
+                if receipt and recovery.get('original_replay') and mid == recovery.get('replay_source_uuid'):
+                    receipt.update(replayed_by_recovery=recovery['action_uuid'], effects='proved not reached model')
+                    self.store.put('receipts', sid, receipt, mid)
                 if receipt and not receipt.get('completed'):
                     receipt['superseded_by_recovery'] = recovery['action_uuid']
                     receipt['effects'] = 'uncertain'
                     self.store.put('receipts', sid, receipt, mid)
                 session.pending.discard(mid)
             session.update(pending_message_uuids=sorted(session.pending))
-            receipt = await session.send(recovery['action_uuid'], recovery['submitted'], recovery['submitted'], recovery_id=rid,
-                                         stamp={'v': 1, 'kind': 'recovery', 'sender': 'host', 'sender_kind': 'host'},
+            source = (self.store.get('receipts', sid, recovery['replay_source_uuid'])
+                      if recovery.get('original_replay') else None)
+            stage = 'send recovered input'
+            receipt = await session.send(recovery['action_uuid'], recovery['submitted'],
+                                         source['original'] if source else recovery['submitted'], recovery_id=rid,
+                                         stamp=source.get('stamp') if source else {
+                                             'v': 1, 'kind': 'recovery', 'sender': 'host', 'sender_kind': 'host'},
                                          **({'only_if_idle': True} if expiry else {}))
             recovery.update(status='accepted', message_receipt=receipt['message_uuid'], generation=session.generation)
             self.store.put('recoveries', sid, recovery, rid)
             self.incident(session.record, 'recovery_continue', 'inspect_then_continue', receipt['intent_cursor'],
-                          [receipt['message_uuid']], {'recovery_id': rid, 'original_replay': False})
+                          [receipt['message_uuid']], {'recovery_id': rid,
+                                                     'original_replay': recovery.get('original_replay', False)})
         except Exception as error:
             if (self.store.get('sessions', sid) or {}).get('archived'):
                 return  # forget may have committed while auth yielded; do not recreate its journal
             if expiry:
-                self.expiry_failed(self.host.state(sid), recovery, 'resume or reconciliation failed: ' + type(error).__name__)
+                # Only host-owned messages enter the log, never native diagnostics or credentials.
+                known = {
+                    'The chosen monthly recovery route no longer has its verified grant.',
+                    'The exact monthly recovery grant changed before spawn.',
+                    'recovery initialization failed',
+                    'native work became unsettled; no recovery input sent',
+                    'settings mismatch or an escalation about this recovery; recovery input withheld',
+                }
+                reason = str(error) if isinstance(error, RuntimeError) and str(error) in known else type(error).__name__
+                self.expiry_failed(self.host.state(sid), recovery, f'{stage}: {reason}')
                 return
             recovery.update(status='blocked', failure=type(error).__name__)
             self.store.put('recoveries', sid, recovery, rid)
@@ -1253,6 +1322,11 @@ class Supervisor:
     def expiry_failed(self, record, recovery, failure):
         """One final outcome, with no fallback loop or write to an unrelated owner."""
         sid, rid = recovery['execution_id'][3:], recovery['recovery_id']
+        try:
+            print(f'{datetime.now().astimezone().isoformat(timespec="seconds")} Claude login recovery failed: '
+                  f'cc-{sid}; recovery {rid}; {failure}', file=sys.stderr, flush=True)
+        except OSError:
+            pass  # A diagnostic write cannot alter the committed recovery outcome.
         with self.store.batch():
             recovery.update(status='blocked', failure=failure)
             self.store.put('recoveries', sid, recovery, rid)

@@ -202,6 +202,31 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(code, 200, page)
         return page
 
+    def test_synthetic_auth_is_a_plain_recovery_notice_and_keeps_exact_raw(self):
+        self.host.user()
+        diagnostic = 'Failed to authenticate: OAuth token revoked. Please log in again.'
+        self.host.add({'type': 'assistant', 'uuid': 'synthetic', 'session_id': UUID, 'parent_tool_use_id': None,
+            'error': 'authentication_failed', 'is_api_error_message': True,
+            'message': {'id': 'synthetic-message', 'role': 'assistant', 'model': '<synthetic>',
+                        'content': [{'type': 'text', 'text': diagnostic}],
+                        'usage': {'input_tokens': 0, 'output_tokens': 0}}})
+        page = self.page(self.address())
+        reply = next(row for row in page['events'] if row['kind'] == 'assistant')
+        self.assertTrue(reply['text'].startswith('Sign-in recovery:'))
+        self.assertIn('answered below', reply['text'])
+        self.assertNotIn(diagnostic, reply['text'])
+        self.assertIn(diagnostic.encode(), b''.join(self.host.raw.values()))
+
+    def test_old_synthetic_model_alarm_is_not_a_separate_manager_alarm(self):
+        self.host.record['pending_escalations'] = ['synthetic-model', 'real-model']
+        def incident(method, **params):
+            self.assertEqual(method, 'incident')
+            return {'category': 'execution_model_mismatch', 'detail': {
+                'execution_model': '<synthetic>' if params['incident_id'] == 'synthetic-model' else 'real-other-model'}}
+        with patch.object(self.reader, '_call', side_effect=incident):
+            shown = self.reader._open_incidents(self.host.record)
+        self.assertEqual([row['incidentId'] for row in shown], ['real-model'])
+
     def inspect(self, page, call):
         code, _, ack = self.request('/api/claude/inspect', 'POST', {
             'schemaVersion': 1, 'backend': 'claude', 'callRef': call['callRef'], 'fileEpoch': page['fileEpoch'],

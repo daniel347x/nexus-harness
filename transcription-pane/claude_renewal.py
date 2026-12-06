@@ -44,11 +44,11 @@ def _annual_fields(value):
 
 
 def public_annual(value, label):
-    """Project named annual metadata and its warning threshold, not a provider expiry."""
+    """Project named annual metadata, retained revocation and the estimated warning threshold."""
     if not isinstance(value, dict) or value.get('label') != label:
         value = {}
     phase = value.get('phase')
-    reading = {'phase': phase if phase in ('stored', 'expired', 'not_enrolled') else 'unknown',
+    reading = {'phase': phase if phase in ('stored', 'expired', 'revoked', 'not_enrolled') else 'unknown',
                **_annual_fields(value), 'minted_at': _date(value.get('minted_at'))}
     warn_at = _iso(annual_warning_at(reading))
     if phase in ('stored', 'expired') and warn_at is None:

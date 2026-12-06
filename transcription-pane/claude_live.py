@@ -2957,7 +2957,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._event,
     #   slice_labels=opc-pane,opc-rounds,
     #   kind=ast,
-    #   comment=One host row as a conversation event: prose, thinking, calls and turn facts; a result row's fixed receipt fields (origin, subtype, usage, cost); a native task row's labelled observation text plus its run id as its own runId field (a wake-up receipt's origin.runId names that task, so the rounds pop-up says what woke a round from the rows alone, across reloads). A settled main-scope prose row and each call with final input carry star {key} (item_keys: an assistant message by its provider message id, a user message by its record uuid); events adds the page's ref. conversation_rows.make_row_record then merges the row's semantic facts (rowId, semanticKind, prose availability/hasProse) beside these legacy fields; events adds the page's ref.,
+    #   comment=One host row as conversation prose, thinking, calls and turn facts with fixed result telemetry and labelled task run ids. Synthetic auth diagnostics display a plain recovery explanation rather than a raw assistant error; raw inspection stays exact. Preserve semantic rows and permanent star keys.,
     # ]
     def _event(self, idx, row, cache, turns=None):
         receipt = run_id = None
@@ -3003,6 +3003,15 @@ class ClaudeFacade:
         else:
           try:
             prose = self._prose(row, cache)
+            if row['kind'] == 'assistant' and row['scope'] == 'main' and row.get('frame'):
+                _, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
+                fields = root.members()
+                message = fields.get('message')
+                if (scalar(fields, 'error', 'string') == 'authentication_failed' and message
+                        and message.kind == 'object'
+                        and scalar(message.members(), 'model', 'string') == '<synthetic>'):
+                    prose = ('Sign-in recovery: Claude could not authenticate this request. The host reports '
+                             'recovery status with this session; an automatically re-sent message is answered below.')
             size = len(prose.encode())
             status = 'body-limit' if size > BODY_LIMIT else row['status']
           except ReaderError as error:
@@ -3815,6 +3824,8 @@ class ClaudeFacade:
                             self.incident_cache.popitem(last=False)
             body = body if isinstance(body, dict) else {}
             detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
+            if body.get('category') == 'execution_model_mismatch' and detail.get('execution_model') == '<synthetic>':
+                continue  # A local diagnostic was never a positive execution-model witness.
             what = next((detail[k] for k in ('disclosure', 'terminal_error', 'message', 'reason', 'error')
                          if isinstance(detail.get(k), str) and detail[k].strip()), None)
             if what is None and detail:

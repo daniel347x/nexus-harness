@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -151,6 +152,28 @@ def turn(frame):
     if text == 'hold':
         wait(sid + '-release')
     case = text.removeprefix('fault:') if text.startswith('fault:') else None
+    if case and case.startswith('synthetic') and credential:
+        zero = {'input_tokens': 0, 'output_tokens': 0, 'cache_read_input_tokens': 0,
+                'cache_creation_input_tokens': 0}
+        if case == 'synthetic-after-content':
+            emit({'type': 'assistant', 'message': {'model': model,
+                  'content': [{'type': 'text', 'text': 'A real model response already arrived.'}]}})
+        if case == 'synthetic-after-tool':
+            emit({'type': 'assistant', 'message': {'model': model,
+                  'content': [{'type': 'tool_use', 'id': 'effect', 'name': 'Bash', 'input': {}}]}})
+        if case == 'synthetic-after-stream':
+            emit({'type': 'stream_event', 'event': {'type': 'message_start',
+                  'message': {'id': 'real-stream', 'model': model, 'usage': {'input_tokens': 1}}}})
+        emit({'type': 'assistant', 'error': 'authentication_failed', 'is_api_error_message': True,
+              'api_error_status': 401, 'session_id': sid, 'message': {'model': '<synthetic>', 'usage': zero,
+              'content': [{'type': 'text', 'text': 'Failed to authenticate: OAuth token revoked.'}]}})
+        usage = None if case == 'synthetic-unknown-usage' else {
+            **zero, 'input_tokens': 1} if case == 'synthetic-used-result' else zero
+        complete(frame, 'Failed to authenticate: OAuth token revoked.', True,
+                 terminal_reason='api_error', api_error_status=401, usage=usage, modelUsage={})
+        return
+    if case and case.startswith('synthetic'):
+        case = None  # Monthly recovery can answer the identical submitted text.
     if case:
         if case not in ('generic', 'monthly'):
             emit({'type': 'assistant', 'error': 'authentication_failed', 'session_id': sid,
@@ -460,7 +483,7 @@ def test_contradictions_and_unreadable_native_status_are_not_expiry(native_lane,
 
 
 @pytest.mark.parametrize('destination', ['personal', 'work', None], ids=['monthly-same', 'monthly-peer', 'no-peer'])
-def test_terminal_annual_auth_failure_recovers_only_the_exact_owner(native_lane, destination):
+def test_terminal_annual_auth_failure_recovers_only_the_exact_owner(native_lane, destination, capsys):
     lane = native_lane
     if destination:
         grant(lane, destination)
@@ -530,7 +553,145 @@ def test_terminal_annual_auth_failure_recovers_only_the_exact_owner(native_lane,
             await settled_result(host, healthy, hold)
             assert_private(lane, action)
     asyncio.run(scenario())
+    if destination is None:
+        assert 'Claude login recovery failed:' in capsys.readouterr().err
 
+
+@pytest.mark.parametrize('channels', [False, True], ids=['pipe', 'channels'])
+@pytest.mark.parametrize('case,replay', [
+    ('synthetic', True), ('synthetic-after-content', False), ('synthetic-after-tool', False),
+    ('synthetic-after-stream', False), ('synthetic-unknown-usage', False), ('synthetic-used-result', False)])
+def test_synthetic_auth_recovery_replays_only_a_proved_unreached_turn(native_lane, channels, case, replay):
+    lane = native_lane
+    grant(lane, 'personal')
+
+    async def scenario():
+        async with running(lane, channels=channels) as (host, client):
+            selector = accounts.selector_path().read_bytes()
+            sid = str(uuid.uuid4())
+            await client.acall('launch', **request(sid, lane, role='Manager'))
+            failed = await ready(host, sid)
+            mid, _ = await send(client, failed, 'fault:' + case, original='The original human message.')
+            await settled_result(host, failed, mid)
+            action, = host.store.records('recoveries', sid)
+            assert action['original_replay'] is replay
+            assert not any(row['category'] == 'execution_model_mismatch'
+                           for row in host.store.records('incidents', sid))
+            assert annual.status('personal')['phase'] == 'revoked'
+            for _ in range(200):
+                await host.supervisor.tick()
+                action = host.store.get('recoveries', sid, action['recovery_id'])
+                if action['status'] in ('completed', 'blocked'):
+                    break
+                await asyncio.sleep(.025)
+            assert action['status'] == 'completed', action.get('failure')
+            assert action['destination'] == 'personal' and action['destination_mode'] == 'stored_oauth'
+            receipt = host.store.get('receipts', sid, action['action_uuid'])
+            assert receipt['submitted'] == ('fault:' + case if replay else action['submitted'])
+            if replay:
+                assert receipt['original'] == 'The original human message.'
+                assert host.store.get('receipts', sid, mid)['replayed_by_recovery'] == action['action_uuid']
+            assert accounts.selector_path().read_bytes() == selector
+            assert len([row for row in observed(lane, 'user') if row['sid'] == sid]) == 2
+            # New work on the label bypasses the failed annual revision, without another model failure.
+            fresh = str(uuid.uuid4())
+            await client.acall('launch', **request(fresh, lane, role='helper'))
+            row = await ready(host, fresh)
+            assert row['credential_binding']['mode'] == 'stored_oauth'
+            assert 'unavailable or revoked' in row['admission_warning']
+            assert observed(lane, 'spawn')[-1]['source'] == 'stored'
+            assert_private(lane, action)
+    asyncio.run(scenario())
+
+
+def test_retired_annual_revision_is_bypassed_for_fork_and_ordinary_resume(native_lane, monkeypatch):
+    lane = native_lane
+    grant(lane, 'personal')
+    monkeypatch.setattr(accounts, 'fork_login_room', lambda _: (True, 'fixture weekly room'))
+
+    async def scenario():
+        async with running(lane) as (host, client):
+            sid = str(uuid.uuid4())
+            base = await client.acall('launch', **request(sid, lane))
+            await ready(host, sid)
+            mid, _ = await send(client, base, 'base reading')
+            await settled_result(host, base, mid)
+            assert base['credential_binding']['mode'] == 'annual_oauth'
+            with host.store.batch():
+                host.store.db.execute('INSERT INTO meta VALUES (?, ?)',
+                    (accounts.login_expiry_key(base['credential_binding']), accounts.ANNUAL_AUTH_FAILED))
+            fork_sid = str(uuid.uuid4())
+            admission = await client.acall('admit_account', execution_id=fork_sid, fork_from=sid, model='haiku')
+            assert admission['fork_login']['source'] == 'parent'
+            assert admission['credential_binding']['mode'] == 'stored_oauth'
+            fork = await client.acall('launch', **request(fork_sid, lane, fork_from=sid,
+                admission_id=admission['admission_id']))
+            await ready(host, fork_sid)
+            assert fork['credential_binding']['mode'] == 'stored_oauth'
+            host.sessions[sid].close_input()
+            await until(lambda: sid not in host.sessions)
+            resumed = await client.acall('resume', execution_id=sid)
+            await ready(host, sid)
+            assert resumed['credential_binding']['mode'] == 'stored_oauth'
+            annual._store('personal', lane.canaries['replacement'])
+            fresh_sid = str(uuid.uuid4())
+            fresh = await client.acall('launch', **request(fresh_sid, lane))
+            await ready(host, fresh_sid)
+            assert fresh['credential_binding']['mode'] == 'annual_oauth'
+            assert fresh['credential_binding']['revision'] != lane.original
+    asyncio.run(scenario())
+
+
+def test_recovery_logs_its_real_reconciliation_failure_without_suppressing_a_real_model_alarm(native_lane, capsys):
+    lane = native_lane
+    grant(lane, 'personal')
+
+    async def scenario():
+        async with running(lane) as (host, client):
+            sid = str(uuid.uuid4())
+            await client.acall('launch', **request(sid, lane, role='Manager'))
+            failed = await ready(host, sid)
+            mid, _ = await send(client, failed, 'fault:synthetic')
+            await settled_result(host, failed, mid)
+            host.supervisor.incident(failed, 'execution_model_mismatch', 'escalate', mids=[mid],
+                detail={'expected_applied_model': 'haiku', 'execution_model': 'real-other-model'}, attention=True)
+            action, = host.store.records('recoveries', sid)
+            for _ in range(200):
+                await host.supervisor.tick()
+                action = host.store.get('recoveries', sid, action['recovery_id'])
+                if action['status'] == 'blocked':
+                    break
+                await asyncio.sleep(.025)
+            assert action['status'] == 'blocked'
+            assert action['failure'].startswith('reconcile recovery settings and escalations:')
+            assert 'settings mismatch or an escalation about this recovery' in action['failure']
+            assert len([row for row in observed(lane, 'user') if row['sid'] == sid]) == 1
+    asyncio.run(scenario())
+    logged = capsys.readouterr().err
+    assert 'Claude login recovery failed:' in logged
+    assert 'reconcile recovery settings and escalations:' in logged
+
+
+def test_startup_keeps_a_legacy_revocation_after_its_recovery_is_forgotten(native_lane):
+    lane = native_lane
+    binding = {'mode': accounts.ANNUAL_OAUTH, 'label': 'personal', 'revision': lane.original,
+               'config_dir': None, 'identity': None}
+    legacy_key = 'login-expiry:' + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+    async def scenario():
+        async with running(lane) as (host, _):
+            with host.store.batch():
+                host.store.db.execute('INSERT INTO meta VALUES (?, ?)', (legacy_key, accounts.ANNUAL_AUTH_FAILED))
+                host.store.put('recoveries', 'old-session', {
+                    'execution_id': 'cc-old-session', 'recovery_id': 'login-expiry:1',
+                    'reason': 'login_expiry', 'status': 'completed', 'expiry': {'binding': binding},
+                    'generation': 1, 'source_message_uuids': [], 'due_at': 0}, 'login-expiry:1')
+        async with running(lane) as (host, _):
+            with host.store.batch():
+                host.store.db.execute('DELETE FROM recoveries WHERE sid=?', ('old-session',))
+            assert accounts.known_login_expiry(binding, db=host.store.db) == accounts.ANNUAL_AUTH_FAILED
+            assert annual.status('personal')['phase'] == 'revoked'
+    asyncio.run(scenario())
 
 @pytest.mark.parametrize('case', ['generic', 'transport', 'monthly', 'child', 'stale', 'quota'])
 def test_no_annual_handoff_for_unconfirmed_or_nonprimary_auth(native_lane, case):

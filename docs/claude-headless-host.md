@@ -763,8 +763,9 @@ uncertain, the host leaves it alone. Once the old owner and drains are gone, the
 recovery journal claims one same-UUID resume. Admission pins a different enrolled Max login,
 preferring current weekly headroom when available; unknown quota or expiry does not exclude
 an otherwise verified login. The selector is unchanged. The affected conversation, including
-a Manager where applicable, gets one labelled reconciliation input under an exact receipt, not
-the failed input. A cancelled or superseded handoff is never rearmed. No peer or a failed
+a Manager where applicable, normally gets one labelled reconciliation input under an exact receipt, not
+the failed input. The sole original-input exception is the annual zero-effect proof below.
+A cancelled or superseded handoff is never rearmed. No peer or a failed
 handoff is retained for inspection, not retried. The Manager on duty or inbox gets one labelled
 outcome per failed grant without reopening an unrelated Claude recipient. Read individual
 recovery receipts for other affected UUIDs.
@@ -777,6 +778,22 @@ same account, then a usable authorized stored OAuth peer. It admits that route o
 settlement and proved exit. The duty notice distinguishes a same-account fallback, recovery on
 another account, and an unsuccessful handoff. Enrollment replacement never relabels the old
 process or changes which revision its failure belongs to.
+
+An annual failure retires that revision for future launches, forks and resumes. The same
+account's monthly sign-in is verified instead, with one fallback warning; selection is unchanged.
+`claude_accounts status` and the App show **annual token revoked**, the monthly route and
+`oc.sh claude_accounts setup-token LABEL` to re-mint it. Only a newly stored annual revision
+re-enables annual launches; monthly renewal does not clear the failed revision.
+
+When the exact failed input has an acknowledged receipt, its only assistant output is a
+zero-token `<synthetic>` auth diagnostic, the terminal usage is explicitly zero, and no
+native assistant, stream, tool or background activity occurred, recovery re-delivers its exact
+submitted text once under the recovery's retained action UUID. Its original text and sender
+stamp are preserved. Any model or tool activity, unknown usage or uncertain effects keeps the
+existing no-replay reconciliation. A synthetic diagnostic is not an execution-model witness
+and cannot raise a separate model-mismatch alarm. The App labels it as sign-in recovery
+rather than presenting a raw error as the answer. A failed handoff records its stage and
+controlled reason in the recovery and the host's `service.log`.
 
 ### Watch coverage: the engine's, not the host's
 
@@ -885,8 +902,9 @@ argv or the session record. First-party annual route evidence does not assert an
 native email or Max plan that was not reported, and a contradiction is not accepted. A
 working annual route does not depend on monthly sign-in or meter health. If the annual
 credential cannot be captured, admission explicitly chooses same-account monthly OAuth,
-which must pass native verification before spawn. It does not infer revocation or
-select a different label.
+which must pass native verification before spawn. A committed auth failure makes its exact
+annual revision unavailable in that same capture path; a missing file or estimated date alone
+does not establish revocation. This fallback never selects a different label.
 
 Stored OAuth preflight still uses the captured folder's `claude auth status --json` and any exact
 expiry fact for that stored grant. Its JSON expiry is the late edge of Claude Code's

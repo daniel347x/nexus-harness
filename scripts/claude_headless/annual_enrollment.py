@@ -71,10 +71,11 @@ class _LaunchCredential:
 
 
 class AnnualCredentialUnavailable(ValueError):
-    """The local capture failed; nothing was learned about auth at the provider."""
+    """Capture is unavailable, or this exact revision has a committed native auth failure."""
 
-    def __init__(self, label, expected_email):
+    def __init__(self, label, expected_email, *, revoked=False):
         self.expected_email = expected_email
+        self.revoked = revoked
         super().__init__(f'Claude {label}: the registered annual credential is not available in its private store.')
 
 
@@ -82,10 +83,10 @@ class AnnualCredentialUnavailable(ValueError):
 #   id=opc@capture_launch_credential,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Capture one registered label's owner-only annual revision and private value from the same open file. A later replace cannot change the capture; the local end estimate is not an auth verdict.,
+#   comment=Capture one registered label's private annual revision from one open file unless its committed auth failure retired it. Replacement admits a new revision; the local end estimate is not an auth verdict.,
 # ]
 def capture_launch_credential(label, revision=None):
-    """Take the current revision, or match an exact revision, without a status-then-secret read."""
+    """Take an unretired exact revision, without a status-then-secret read."""
     path = _record_path(label)
     expected_email = accounts._read(accounts.registry_path()).get('emails', {}).get(label)
     if not isinstance(expected_email, str) or not expected_email:
@@ -99,7 +100,12 @@ def capture_launch_credential(label, revision=None):
             if stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid() and not mode.st_mode & 0o077:
                 fields = _record_fields(json.load(stream), label)
                 if fields and (revision is None or fields[2] == revision):
+                    if accounts.known_login_expiry(
+                            {'mode': accounts.ANNUAL_OAUTH, 'label': label, 'revision': fields[2]}):
+                        raise AnnualCredentialUnavailable(label, expected_email.casefold(), revoked=True)
                     return _LaunchCredential(label, fields[2], expected_email.casefold(), fields[3])
+    except AnnualCredentialUnavailable:
+        raise
     except (OSError, ValueError, AttributeError, OverflowError):
         pass
     raise AnnualCredentialUnavailable(label, expected_email.casefold())
@@ -109,10 +115,10 @@ def capture_launch_credential(label, revision=None):
 #   id=opc@claude_annual_enrollment_status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Project the annual enrollment metadata only. The private launch read owns its separate capture. The 365 day estimate is not a launch rule and a stored revision proves neither native identity nor access.,
+#   comment=Project annual metadata and the committed revocation of its exact revision. Revoked work uses verified monthly sign-in until setup-token stores a replacement; a date estimate alone is not an auth verdict.,
 # ]
 def status(label):
-    """Read just the persisted enrollment metadata; never echo a record or a read error."""
+    """Read public enrollment and revision revocation facts, never a token or native diagnostic."""
     path = _record_path(label)
     missing = object()
     try:
@@ -123,6 +129,13 @@ def status(label):
         if fields:
             minted, deadline, revision, _ = fields
             phase = 'expired' if _utc_now() >= deadline else 'stored'
+            revoked = accounts.known_login_expiry(
+                {'mode': accounts.ANNUAL_OAUTH, 'label': label, 'revision': revision})
+            if revoked:
+                return {**_view(label, 'revoked', deadline=accounts._iso(deadline), revision=revision),
+                        'minted_at': accounts._iso(minted),
+                        'warning': (f"Claude {label}: annual token revoked. New work uses this account's verified "
+                                    f'monthly sign-in. Re-mint it with oc.sh claude_accounts setup-token {label}.')}
             return {**_view(label, phase, deadline=accounts._iso(deadline), revision=revision),
                     'minted_at': accounts._iso(minted)}
     except (OSError, ValueError, AttributeError, OverflowError):

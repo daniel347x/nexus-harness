@@ -287,7 +287,8 @@ def _annual_initialize(body, auth):
 
 
 def _annual_fallback_warning(label):
-    return f'Claude {label}: annual credential could not be captured; this launch uses same-account monthly verification.'
+    return (f'Claude {label}: annual credential could not be captured (unavailable or revoked); this launch uses same-account monthly '
+            f'verification. Re-mint with oc.sh claude_accounts setup-token {label}.')
 
 
 # @beacon[
@@ -1307,7 +1308,7 @@ class NativeSession:
     #   id=opc@NativeSession.frame,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Journals one stdout frame (unsupported, malformed, native or unknown) with its raw reference and arrival, then projects it; fix θ: a frame that is the session's own activity (supervision.activity_event: not a control_response or a readback's task snapshot) sets last_activity_at to its arrival, the event's own time.,
+    #   comment=Journal and project one stdout frame with its raw reference and arrival. Unknown malformed or incomplete frames invalidate zero-effect annual replay proof; activity timestamps still exclude control replies and readback snapshots.,
     # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -1315,7 +1316,8 @@ class NativeSession:
         if unsupported:
             detail = {'reason': 'over 64 MiB parsing limit; raw retained', 'unterminated': unterminated}
             self.event('unsupported_frame', detail, **raw_ref)
-            self.update(protocol_attention=True, **self.dated('unsupported_frame', detail, raw_ref))
+            self.update(protocol_attention=True, annual_turn_unreached=False,
+                        **self.dated('unsupported_frame', detail, raw_ref))
             return
         try:
             text = data.decode('utf-8')
@@ -1325,7 +1327,8 @@ class NativeSession:
         except (UnicodeError, ValueError, RecursionError):
             detail = {'unterminated': unterminated}
             self.event('malformed_frame', detail, **raw_ref)
-            self.update(protocol_attention=True, **self.dated('malformed_frame', detail, raw_ref))
+            self.update(protocol_attention=True, annual_turn_unreached=False,
+                        **self.dated('malformed_frame', detail, raw_ref))
             return
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
@@ -1334,14 +1337,14 @@ class NativeSession:
         self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
-            self.update(protocol_attention=True)
+            self.update(protocol_attention=True, annual_turn_unreached=False)
         if unterminated:
             self.event('unterminated_frame', {'frame_cursor': cursor})
         try:
             self.project(event, text, cursor)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
             self.event('protocol_attention', {'frame_cursor': cursor, 'error': type(error).__name__})
-            self.update(protocol_attention=True)
+            self.update(protocol_attention=True, annual_turn_unreached=False)
         # usage_db's speed clocks; never raises. Bytes a channel reader found already written read late.
         self.call_timings.observe(event, raw_ref['arrival_time'], offset,
             getattr(getattr(self.process, 'stdout', None), 'backlog_end', 0))
@@ -1362,7 +1365,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Retains typed assistant errors with their generation and turn for terminal supervision; rate observations keep their generation and account. Initialized route evidence is distinct from native Max proof and extra usage is not API billing.,
+    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Tracks whether an annual auth turn had any model or tool activity so only a proved zero-effect synthetic failure can be re-delivered. Synthetic diagnostics are not model or usage witnesses.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1412,6 +1415,10 @@ class NativeSession:
         # result, so the Send gate needs this witness to tell the two apart.
         if typ == 'system' and event.get('subtype') == 'init':
             self.update(primary_turn_open=True, primary_turn_cursor=cursor, native_wake_pending=False)
+            if annual:
+                self.update(annual_turn_unreached=not (
+                    self.record.get('background_unsettled') or self.record.get('background_tasks')
+                    or self.record.get('retention_gap')))
             if self.record.get('annual_auth_candidate'):
                 self.update(annual_auth_candidate=None)
         elif typ == 'result':
@@ -1420,6 +1427,14 @@ class NativeSession:
             self.bash_done.clear()
             self.root_search_calls.clear()
             self.adopted_turn = False
+        if annual and turn_start and (
+                typ == 'stream_event' or typ == 'control_request'
+                or (typ == 'assistant' and not self.host.supervisor.synthetic_auth_error(event))
+                or (typ == 'user' and isinstance((event.get('message') or {}).get('content'), list)
+                    and any(isinstance(block, dict) and block.get('type') == 'tool_result'
+                            for block in event['message']['content']))
+                or (task_lifecycle and (event.get('subtype') != 'background_tasks_changed' or event.get('tasks')))):
+            self.update(annual_turn_unreached=False)
         if typ == 'system' and event.get('subtype') == 'session_state_changed':
             state = event.get('state')
             if state not in ('idle', 'running', 'requires_action'):
@@ -1684,7 +1699,8 @@ class NativeSession:
                     self.update(background_tasks={task_id: {**task, 'tool_input': tool_input}
                         if task.get('tool_use_id') == tool_id and 'tool_input' not in task else task
                         for task_id, task in tasks.items()})
-            if (message.get('stop_reason') and not event.get('parent_tool_use_id') and not event.get('isSidechain')
+            if (message.get('model') != '<synthetic>' and message.get('stop_reason')
+                    and not event.get('parent_tool_use_id') and not event.get('isSidechain')
                     and input_tokens(message.get('usage')) is not None):
                 prior = self.record.get('last_completed_model_call') or {}
                 same = message.get('id') and prior.get('message_id') == message['id']
@@ -1695,7 +1711,7 @@ class NativeSession:
                     'cursor': cursor, 'source': 'host completed assistant model-call usage'})
             self.update(last_assistant_model=event.get('message', {}).get('model'),
                         last_assistant_cursor=cursor, last_assistant_error=assistant_error)
-            self.verify_model_witness(event.get('message', {}).get('model'), cursor)
+            self.verify_model_witness(event.get('message', {}).get('model'), cursor, api_error=bool(assistant_error))
         elif typ == 'rate_limit_event':
             if (annual and (not (self.record.get('annual_initialize') or {}).get('accepted')
                          or self.record.get('financial_route_attention'))):
@@ -1850,8 +1866,10 @@ class NativeSession:
                                                                         'cursor': cursor})
                             self.store.put('receipts', self.sid, receipt, mid)
 
-    def verify_model_witness(self, model, cursor):
+    def verify_model_witness(self, model, cursor, *, api_error=False):
         from .controls import compare_model
+        if api_error or model == '<synthetic>':
+            return  # A local CLI diagnostic names no executed model.
         expected = (self.record.get('controls_effective') or {}).get('model')
         # Only a model the native positively names differently blocks (cost and billing); one the
         # comparison cannot place (an alias, an empty value) is not a difference.
@@ -2520,7 +2538,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open the exclusive Store and attach existing Catalog, metrics, front door, Reader, agenda, rows and sync lifecycle before Claude reconstruction; attach fresh Antigravity ownership on the same socket and connection with dedicated tables outside every Claude walk. Claude startup retains its indexed settled-card skips, per-key reads, undecodable-row disclosure and frozen startup heap. Only the primary host routes live sign-in notices.,
+    #   comment=Open the exclusive Store and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader rows sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2554,6 +2572,18 @@ class Host:
         self.loop_lag_task = None
         self.publish_start_receipt('initializing')  # BEFORE Store open/reconstruction, never an early endpoint
         self.store = Store(self.root)
+        from .accounts import ANNUAL_AUTH_FAILED, ANNUAL_OAUTH, known_login_expiry, login_expiry_key
+        # Preserve old exact-binding failures before History can forget their recovery
+        # rows. Only already committed auth facts become revision-scoped meta facts.
+        with self.store.batch():
+            for (raw,) in self.store.db.execute("""SELECT DISTINCT json_extract(body, '$.expiry.binding')
+                    FROM recoveries WHERE json_valid(body)
+                    AND json_extract(body, '$.expiry.binding.mode')=?""", (ANNUAL_OAUTH,)).fetchall():
+                binding = json.loads(raw)
+                if (isinstance(binding.get('label'), str) and isinstance(binding.get('revision'), str)
+                        and known_login_expiry(binding, db=self.store.db) == ANNUAL_AUTH_FAILED):
+                    self.store.db.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)',
+                                         (login_expiry_key(binding), ANNUAL_AUTH_FAILED))
         self.startup.update(self.store.startup_timings)
         self.sessions = {}
         # Line E (slice 6): no record is held at open. Under group sync the store keeps the last write of each session
