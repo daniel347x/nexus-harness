@@ -4053,7 +4053,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
       const d=await request('/api/claude/launch-defaults');
-      if (!$('new-name').value) $('new-name').value=typeof d.name === 'string' ? d.name : '';
+      if (!$('new-name').value) {
+        $('new-name').value=typeof d.name === 'string' ? d.name : '';
+        if ($('new-form')?.dataset) $('new-form').dataset.managerSession=typeof d.managerSession === 'string' ? d.managerSession : '';
+      } else if ($('new-form')?.dataset && !$('new-form').dataset.managerSession && typeof d.managerSession === 'string') {
+        $('new-form').dataset.managerSession=d.managerSession;
+      }
       if (typeof d.model === 'string' && !$('new-model').dataset.chosen) $('new-model').value=d.model;
       if (typeof d.effort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=d.effort;
     } catch (e) { if (!$('new-name').value) newStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.',true); }
@@ -4063,14 +4068,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Native Start uses the core's captured name runtime model effort and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep the form's words and an immediate refusal also hands its unsent opening to a Sendable main pill without touching the current draft. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
+  //   comment=Native Start uses the core's captured name runtime model effort typed managerSession and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep the form's words and an immediate refusal also hands its unsent opening to a Sendable main pill without touching the current draft. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
     if ((given.runtime || newRuntime()) === 'opencode') return phoneLaunchOpenCode(given);
     const setForm=given.sub ? setSubForm : setNewForm;
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
-    const name=String(given.name ?? $('new-name').value).trim(), model=given.model || $('new-model').value.trim() || 'claude-opus-5-5', effort=given.effort || $('new-effort').value || 'xhigh';
+    const name=String(given.name ?? $('new-name').value).trim(), model=given.model || $('new-model').value.trim() || 'claude-opus-5-5', effort=given.effort || $('new-effort').value || 'xhigh',
+      managerSession=String(('managerSession' in given ? given.managerSession : (given.sub ? $('sub-form') : $('new-form'))?.dataset?.managerSession) || '').trim() || undefined;
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     if (!globalThis.crypto?.randomUUID) { newStatus('This browser cannot allocate a session UUID; nothing was launched.',true); return false; }
     $('new-name').blur();
@@ -4088,7 +4094,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     let accepted=false, held=false;
     try {
-      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:null});
+      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort,...(managerSession ? {managerSession} : {})},{budget:null});
       if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
       launch.phase='waiting'; accepted=true;
       newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
@@ -4250,7 +4256,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     launch.polling=true; // the one adoption owns readiness until Send journals or hands back
     if (opening) await phoneSendOpeningOpenCode(sid,opening,selectedRecord);
     else ocApi.save({...selectedRecord,handledLaunch:true});
-    if (state.launch === launch) state.launch=null; renderNewManager(); $('new-name').value='';
+    if (state.launch === launch) state.launch=null; renderNewManager(); $('new-name').value=''; if ($('new-form')?.dataset) $('new-form').dataset.managerSession='';
   }
   // @beacon[
   //   id=opc-pane@adoptOcLaunched,
@@ -4344,7 +4350,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       forgetNativeLaunch(launch); state.launch=null; renderNewManager();
       return newStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and Manager are unchanged.',true);
     }
-    launch.adopting=true; $('new-name').value='';
+    launch.adopting=true; $('new-name').value=''; if ($('new-form')?.dataset) $('new-form').dataset.managerSession='';
     newStatus(''); setNewForm(false);
     void selectManager(row.executionId);
     notice(launch.name+' is selected'+(launch.opening ? ' · its first message goes out as soon as it is ready.' :
@@ -4412,7 +4418,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const remembered=state.claudeListError && !state.managers.some(t=>backendOf(t) === 'claude') ? rememberedClaudeNames() : [];
     const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames).concat(remembered), next=order?.nextSub?.(names), form=$('sub-form');
     if (!next) {
-      text($('sub-title'),'New sub-session'); form.dataset.name='';
+      text($('sub-title'),'New sub-session'); form.dataset.name=''; form.dataset.managerSession='';
       return subStatus(names.some(n=>order?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
         'No numbered Manager-Session in the list yet: nothing to start a sub-session of.',true);
     }
@@ -4422,7 +4428,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       try { box.value=order.opening((await loadFirstMessages()).subSession,next.name); }
       catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
     }
-    form.dataset.name=next.name;
+    form.dataset.name=next.name; form.dataset.managerSession=next.id || '';
     // An OpenCode catalog failure already said so here (newStatus writes this box while it is open): keep it in view.
     if ($('sub-status').dataset.error !== 'true')
       subStatus((remembered.length ? state.claudeListError+' · the number also counts the Managers this phone last saw. ' : '')+
@@ -4455,9 +4461,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
   }
   function captureLaunch(which) {
-    const sub=which==='sub', name=String((sub ? $('sub-form').dataset.name : $('new-name').value) || '').trim(), runtime=newRuntime();
+    const sub=which==='sub', form=$(sub ? 'sub-form' : 'new-form'), name=String((sub ? form.dataset.name : $('new-name').value) || '').trim(), runtime=newRuntime();
+    const managerSession=String(form?.dataset?.managerSession || '').trim() || undefined;
     const template=sub ? $('sub-text').value : null;
     return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
+      ...(managerSession ? {managerSession} : {}),
       openingSendId:crypto.randomUUID(),manager:capturedManager(),
       ...(runtime==='opencode' ? {agent:$('new-agent').value || 'manager',model:newRef()} :
         {model:$('new-model').value.trim() || 'claude-opus-5-5',effort:$('new-effort').value || 'xhigh'})};

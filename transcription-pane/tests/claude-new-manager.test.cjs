@@ -30,7 +30,7 @@ function oldTarget() {
     cwd:'/w',executionId:'cc-'+OLD,generation:3,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
 }
 
-function setup({launchError = null, ready = true, managerNames = [], order = true, storage} = {}) {
+function setup({launchError = null, ready = true, managerNames = [], order = true, storage, defaults = null} = {}) {
   const f = pane({storage});
   // The sessions frame's manager-order.js and its Manager list (opcSidebar.managerNames), as on the real page.
   if (order) vm.runInContext(ORDER, f.ctx);
@@ -48,7 +48,7 @@ function setup({launchError = null, ready = true, managerNames = [], order = tru
     const body = options?.body && JSON.parse(options.body);
     server.calls.push({url, body});
     if (url === '/api/claude/launch-defaults')
-      return response({schemaVersion:1,backend:'claude',name:'Manager-Session-183',model:'claude-opus-5-5',effort:'xhigh'});
+      return response({schemaVersion:1,backend:'claude',name:'Manager-Session-183',model:'claude-opus-5-5',effort:'xhigh',...(defaults || {})});
     if (url === '/api/claude/first-messages') {
       if (body) for (const k of ['manager','subSession']) if (k in body) server.messages[k] = body[k] || 'default '+k;
       return response({schemaVersion:1,backend:'claude',...server.messages,defaults:{},custom:{}});
@@ -206,6 +206,7 @@ test('↳ Sub-session names the newest primary’s next letter, fills the saved 
   await settle();
   const post = server.calls.find(c => c.url === '/api/claude/launch-manager').body;
   assert.equal(post.name, 'Manager-Session-219-d');
+  assert.equal(post.managerSession, '219-d');
   assert.equal(post.effort, 'xhigh');
   assert.equal(f.el('claude-new-sub-form').hidden, true);
   assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-219-d');
@@ -598,4 +599,69 @@ test('phone OpenCode launch exits also hand back the opening on failure or anoth
     assert.equal(saved.sendId,sending.sendId,outcome+': the same entry retains the attempted Send id');
     assert.deepEqual([saved.to.executionId,saved.to.generation],['cc-'+real,1],outcome+': the saved destination stays captured');
   }
+});
+
+test('desktop New Manager and ↳ Sub-session forward typed managerSession without leaking between forms', async () => {
+  let defaultSession = {name: 'Manager-Session-364', managerSession: '364'};
+  const {f, server} = setup({managerNames: [['Manager-Session-363']], defaults: defaultSession});
+  // 1) Primary New Manager forwards typed managerSession even when Dan customizes the display title.
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, 'Manager-Session-364');
+  f.el('claude-new-name').value = 'Billing cleanup';
+  await f.api.launchNewManager();
+  await settle();
+  const primaryPost = server.calls.find(c => c.url === '/api/claude/launch-manager').body;
+  assert.equal(primaryPost.name, 'Billing cleanup');
+  assert.equal(primaryPost.managerSession, '364');
+  // Adoption clears the stored default managerSession so the next New Manager picks up fresh defaults.
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '');
+  defaultSession.name = 'Manager-Session-365'; defaultSession.managerSession = '365';
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '365');
+  // 2) Opening ↳ Sub-session after New Manager sends the sub-session id (363-a), never the primary's 365.
+  await f.api.openNewSub();
+  await f.api.launchNewSub();
+  await settle();
+  const subPost = server.calls.filter(c => c.url === '/api/claude/launch-manager').at(-1).body;
+  assert.equal(subPost.name, 'Manager-Session-363-a');
+  assert.equal(subPost.managerSession, '363-a');
+  assert.equal(f.el('claude-new-sub-form').dataset.managerSession, '');
+});
+
+test('phone New Manager and ↳ Sub-session forward typed managerSession through captureLaunch without leaking', async () => {
+  const p = phone();
+  vm.runInContext(ORDER, p.ctx);
+  const origFetch = p.ctx.fetch;
+  p.ctx.fetch = async (url, options) => {
+    if (url === '/api/claude/launch-defaults')
+      return response({schemaVersion:1,backend:'claude',name:'Manager-Session-364',managerSession:'364',model:'claude-opus-5-5',effort:'xhigh'});
+    if (url === '/api/claude/first-messages')
+      return response({schemaVersion:1,backend:'claude',manager:'Hi Manager-Session-{N}',subSession:'Hi sub-session {N}-{letter}',defaults:{},custom:{}});
+    return origFetch(url, options);
+  };
+  p.api.state.managers = [{id:'cc-'+OLD,executionId:'cc-'+OLD,backend:'claude',role:'Manager',title:'Manager-Session-363',sessionLabel:'Manager-Session-363'}];
+  await p.api.openNewManager();
+  assert.equal(p.el('m-new-name').value, 'Manager-Session-364');
+  p.el('m-new-name').value = 'Custom phone title';
+  await p.api.launchManager();
+  await settle();
+  const primaryPost = p.server.calls.find(c => c.url === '/api/claude/launch-manager').body;
+  assert.equal(primaryPost.name, 'Custom phone title');
+  assert.equal(primaryPost.managerSession, '364');
+  // Simulate adoption clearing the launch and form stamp.
+  p.server.ready = true; p.server.visible = true;
+  await p.api.test.adoptLaunched(new Map([['cc-'+p.server.launched, p.row()]]));
+  await settle();
+  assert.equal(p.el('m-new-form').dataset.managerSession, '');
+  // Now open New Manager again (stamps '364'), then open ↳ Sub-session and launch it: must send '363-a', not '364'.
+  await p.api.openNewManager();
+  assert.equal(p.el('m-new-form').dataset.managerSession, '364');
+  p.api.state.managers = [{id:'cc-'+OLD,executionId:'cc-'+OLD,backend:'claude',role:'Manager',title:'Manager-Session-363',sessionLabel:'Manager-Session-363'}];
+  await p.api.openNewSub();
+  assert.equal(p.el('m-sub-form').dataset.managerSession, '363-a');
+  await p.api.launchNewSub();
+  await settle();
+  const subPost = p.server.calls.filter(c => c.url === '/api/claude/launch-manager').at(-1).body;
+  assert.equal(subPost.name, 'Manager-Session-363-a');
+  assert.equal(subPost.managerSession, '363-a');
 });

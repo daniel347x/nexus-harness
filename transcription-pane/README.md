@@ -2182,7 +2182,8 @@ current behavior only.
   (default Opus 5.5 / xhigh; an explicit choice is kept). An accepted **Launch & select** or sub-session **Send**
   closes its box immediately, with status still visible; a refusal reopens the draft, but a waiting launch
   stays closed. **Launch & select** posts
-  `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
+  `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort, managerSession?}`
+  (forwarding the typed `managerSession` from `GET /api/claude/launch-defaults` or `↳ Sub-session`'s `next.id`);
   the server (`claude_launch.py`) runs the operator launcher's exact `run_launch` (compose, publish,
   one host `launch` with role Manager, nothing sent), starting a stopped host first with
   `claude_host.py start` (its own lock refuses a second host) only when nobody owns it. During a
@@ -2191,7 +2192,7 @@ current behavior only.
   repeat or lost reply answers the first launch, never a second conversation. The current Manager
   is never touched; the new one becomes the Send target when ready (Dan picking another target
   first wins) and the right pane shows it. A reload keeps watching for it. Names live in
-  `app-marks/session-names.json` in the Manager Library (display only; lock in WSL `lock_dir`).
+  `app-marks/session-names.json` in the Manager Library (display names plus optional typed `manager_session`; lock in WSL `lock_dir`).
 * **The first message.** Once the new Manager is the Send target, the pane sends it Dan's default
   first message (his Manager Sessions opener, `Manager-Session-{N}` filled in from the name) as one
   journaled Send, exactly as Send journals one (OpenCode: one journaled intent), never the draft; its

@@ -2365,7 +2365,7 @@ function placeNewBox(choicesSlot, here = false) {
 //   id=opc-pane@openNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Opens the existing New Manager form and reads its suggested name and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page. The parallel default-first-message fill does not replace a destination edited during that read.,
+//   comment=Opens the existing New Manager form and reads its suggested name, typed managerSession and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page. The parallel default-first-message fill does not replace a destination edited during that read.,
 // ]
 async function openNewManager(here = false) {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
@@ -2379,7 +2379,12 @@ async function openNewManager(here = false) {
   void loadFirstMessages(true).catch(e => newManagerStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.', true));
   try {
     const d = await claudeRequest('/api/claude/launch-defaults');
-    if (!nm('claude-new-name').value) nm('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
+    if (!nm('claude-new-name').value) {
+      nm('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
+      if (form.dataset) form.dataset.managerSession = typeof d.managerSession === 'string' ? d.managerSession : '';
+    } else if (form.dataset && !form.dataset.managerSession && typeof d.managerSession === 'string') {
+      form.dataset.managerSession = d.managerSession;
+    }
     if (typeof d.model === 'string' && !nm('claude-new-model').dataset?.chosen) nm('claude-new-model').value = d.model;
     if (typeof d.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = d.effort;
   } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
@@ -2499,7 +2504,7 @@ async function adoptOpenCodeLaunch(given=null) {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Closes the New Manager or ↳ box synchronously and records its origin ticket with the launch watch before any opening or POST await; persists its UUID and opening before the POST so reload observes it even without a reply. Replacing or refusing a launch hands its opening back; a waiting launch keeps it for the launch decision's fenced adoption and the one Send route. given = {name, opening, form} from ↳.,
+//   comment=Closes the New Manager or ↳ box synchronously and records its origin ticket with the launch watch before any opening or POST await; persists its UUID and opening before the POST so reload observes it even without a reply. Forwards any typed managerSession from launch-defaults or ↳ into POST /api/claude/launch-manager without parsing display names. Replacing or refusing a launch hands its opening back; a waiting launch keeps it for the launch decision's fenced adoption and the one Send route. given = {name, opening, form, managerSession} from ↳.,
 // ]
 async function launchNewManager(given={}) {
   if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager(given);
@@ -2507,7 +2512,8 @@ async function launchNewManager(given={}) {
   const form = given.form || nm('claude-new-manager-form');
   // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
   const name = String(given.name ?? nm('claude-new-name').value ?? '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
-    effort = nm('claude-new-effort').value || 'xhigh';
+    effort = nm('claude-new-effort').value || 'xhigh',
+    managerSession = String(('managerSession' in given ? given.managerSession : form?.dataset?.managerSession) || '').trim() || undefined;
   if (!name) { if (form) form.hidden=false; newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
   if (!globalThis.crypto?.randomUUID) { if (form) form.hidden=false; newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
@@ -2521,7 +2527,7 @@ async function launchNewManager(given={}) {
   newManagerStatus('Launching '+name+' …'+(previous ? ' '+previous+' keeps running untouched.' : ''));
   try {
     const data = await claudeRequest('/api/claude/launch-manager',
-      {schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort}, null);
+      {schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort,...(managerSession ? {managerSession} : {})}, null);
     if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
     launch.phase = 'waiting';
     newManagerStatus(name+' launched'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
@@ -2612,7 +2618,7 @@ async function openNewSub(here = false) {
   form.hidden = false;
   const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   if (!next) {
-    nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = '';
+    nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = ''; form.dataset.managerSession = '';
     return newManagerStatus(names.some(n => managerOrder()?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
       'No numbered Manager-Session in the list yet: nothing to start a sub-session of.', true);
   }
@@ -2628,7 +2634,7 @@ async function openNewSub(here = false) {
     }
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
   }
-  form.dataset.name = next.name;
+  form.dataset.name = next.name; form.dataset.managerSession = next.id || '';
   if (!keptNewerOpening && !windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) {
     // Dan dictates the reason into its own box (a page without it: at the end of the first message, as before).
     const words = nm('claude-new-sub-added') || box;
@@ -2645,12 +2651,12 @@ async function openNewSub(here = false) {
 //   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The launch journal owns that text while waiting, and every unsent exit hands it back to a Sendable draft without replacing Dan's other draft; an accepted launch empties both boxes, a refusal keeps them.,
 // ]
 async function launchNewSub() {
-  const form = nm('claude-new-sub-form'), name = form?.dataset?.name, reason = nm('claude-new-sub-added');
+  const form = nm('claude-new-sub-form'), name = form?.dataset?.name, managerSession = form?.dataset?.managerSession || undefined, reason = nm('claude-new-sub-added');
   const text = firstOpening(nm('claude-new-sub-text')?.value || '', reason?.value || '', true);
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
-  if (await launchNewManager({name, opening:text, form}) && form.hidden) {
-    nm('claude-new-sub-text').value = ''; form.dataset.name = '';
+  if (await launchNewManager({name, opening:text, form, managerSession}) && form.hidden) {
+    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = '';
     if (reason) { reason.value = ''; addedAlt.delete('sub'); paintAdded('sub'); }
   }
 }
@@ -3052,7 +3058,10 @@ async function adoptLaunchedManager() {
     await acceptClaudeTarget(target.targetRef, ticket.revision, () => state.claudeLaunch === launch, false, ticket);
     status('Ready: sending to '+launch.name+(previous ? ' · '+previous+' keeps running and stays in the list' : ''),'ok');
     newManagerStatus(launch.name+' is ready and selected for Send'+(launch.opening ? '; its first message is going out.' : '.'));
-    if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
+    if (nm('claude-new-manager-form')) {
+      nm('claude-new-manager-form').hidden = true;
+      if (nm('claude-new-manager-form').dataset) nm('claude-new-manager-form').dataset.managerSession = '';
+    }
     if (nm('claude-new-name')) nm('claude-new-name').value = '';
     notifySessions({type:'browse-session', uuid:launch.uuid});
     newStatusDone();
