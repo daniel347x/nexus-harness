@@ -1634,9 +1634,9 @@ class _Tree:
 
     # @beacon[
     #   id=conductor-bookkeeping@record_row,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-program-core,
     #   kind=ast,
-    #   comment=One predicate gives a row's kind and status: the typed record first (an artifact and its status), then the canonical title head anchored at the title's start — ⚖️, an optional DISPATCHED/PARTIAL/DRAFT prefix, one kind word; a kind or status word anywhere later in a title never counts, so a DECISION is never a RESULT; result, row_in_flight, consolidation, rows and the pending-PREFIX loop all read it.,
+    #   comment=Classify a bookkeeping activity row by its own typed artifact and status, else the anchored canonical title head; DISPATCHED PARTIAL and DRAFT remain open records and later title words never turn a DECISION into a RESULT.,
     # ]
     def record_row(self, node):
         """A row's kind and status, in one read (C4-1 of [ap:4KJOJA]; WorkOrder
@@ -2679,9 +2679,9 @@ def _state_edits(state, changes, removals=()):
 
 # @beacon[
 #   id=conductor-bookkeeping@state_adapter,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Select canonical full state through state_record or the existing quick-policy home and retain the exact note and owned source window for targeted edits.,
+#   comment=Select canonical ConductorState or the quick root state and retain its exact authored note and owned YAML window; this is assignment bookkeeping rather than a native session inventory.,
 # ]
 def state_adapter(root, nodes):
     """Select the existing state owner and retain its exact note/window for later edits."""
@@ -2783,9 +2783,9 @@ def _assignment_source(state, socket, fallback, same=None):
 
 # @beacon[
 #   id=conductor-bookkeeping@project_state,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Plan explicit Now memory and tidy dispositions while preserving unknown fields and unreviewed arrivals; match returned sockets by resolved node identity through the plan tree and retain exact prior facts for the frozen log before any replacement or removal.,
+#   comment=Project explicit memory and returned-work dispositions by socket identity; only resolved removes a full-program in_flight row while partial and draft retain it, with prior facts preserved for copy-before-retire and no inferred runtime completion.,
 # ]
 def project_state(state, change=None, *, returned=(), tidy=None, now=None, tree=None):
     """Plan explicit changes, retaining prior replaced/retired content for copy-before-remove.
@@ -4911,6 +4911,12 @@ async def _step_record(journal, *, runtime):
                          search=search, replacement=replacement)
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_record_start_id,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Publish a native start receipt's exact session or series id into authored state immediately; keep full-program rows starting until the accepted start batch settles and use the existing verified state phase without resending work.,
+# ]
 async def _record_start_id(journal, job, receipt, *, runtime):
     target = receipt.get("target")
     if not target:
