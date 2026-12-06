@@ -79,8 +79,11 @@ ENGINE_SCHEMA: tuple = (
 # An unknown kind is refused, and so is a kind recorded by a module that is not its writer (the guard §9).
 # Meta's observations: what a feed showed it. pause.changed (U03, [ap:2UPBBM] §5.2): a root re-read found its pause
 # record changed ({now, before}), never at a program's first sight.
+# session.closed, session.captured, session.forgotten (U05, [ap:E7O4O0] §3.3): the coarse lifecycle facts the state
+# machine reads, each close and forget with its typed decider (engine.meta.holds.decider) beside its proof; records only,
+# never rung and never in the inbox's log.
 META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone",
-                     "pause.changed")
+                     "pause.changed", "session.closed", "session.captured", "session.forgotten")
 # The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
 # turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
 # an action's outcome.

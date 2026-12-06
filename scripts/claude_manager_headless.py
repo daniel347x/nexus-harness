@@ -98,11 +98,14 @@ def drift_labels(prompt: dict) -> dict | None:
 
 
 def launch_labels(prompt: dict, manager_session: str | None = None) -> dict | None:
-    """Immutable launch labels for a native Manager: prompt drift (when any) plus typed manager_session."""
+    """Immutable launch labels for a native Manager: prompt drift (when any), typed manager_session, and its lifetime
+    class ``manager`` under the launch vocabulary's own key ([ap:E7O4O0] §3.1; ``engine.meta.vocab.class_of`` reads it)."""
+    from engine.meta import vocab
     labels = dict(drift_labels(prompt) or {})
     stamped = valid_manager_session(manager_session)
     if stamped is not None:
         labels["manager_session"] = stamped
+    labels[vocab.SPELLINGS["lifetime_class"][1]] = "manager"
     return labels or None
 
 

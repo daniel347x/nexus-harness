@@ -4,10 +4,10 @@ lifetime-class stamp of [ap:E7O4O0] section 3.1.
 Every start built through ``engine.meta.vocab`` now stamps its class beside the
 other launch facts, derived from typed facts (kind, standing_role, launcher):
 job, base, standing, conductor. It is a label or metadata key, never a host
-record field. The Manager's launch labels are built outside vocab
-(``claude_manager_headless``) and are still unstamped: Meta reads a Manager by
-its place. The host's one global collection threshold is unchanged: section
-4.2's grace per class is the host build's.
+record field. The Manager's launch labels (``claude_manager_headless``) stamp
+``manager`` under the same vocab key (U05 Job 2); a Manager launched before
+that still reads ``manager`` by its place. The host's one global collection
+threshold is unchanged: section 4.2's grace per class is the host build's.
 The test invokes pure metadata/label builders only, never launch itself.
 """
 from dataclasses import fields
@@ -40,7 +40,6 @@ def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
     assert (standing["kind"], standing["standing_role"], standing["result_required"]) == ("seat", "watch", "false")
     assert standing["lifetime_class"] == "standing"
     records.append(provenance)
-    payloads = []
 
     # Actual Conductor builders, with caller/config reads supplied in memory.
     monkeypatch.setattr(oc_launch, "load_config", lambda: {"manager_session": "001"})
@@ -66,9 +65,11 @@ def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
         "A fixture Manager prompt", native_uuid="00000000-0000-4000-8000-000000000001",
         cwd="/fixture/work", model="fixture model", effort="high", labels=labels)
     assert params["role"] == "Manager" and params["labels"]["manager_session"] == "1"
-    payloads.extend((labels, params))
-    # Still unstamped: the Manager's launcher builds its labels outside vocab (named in U05's Result).
-    assert all("lifetime_class" not in payload for payload in payloads)
+    # Flipped on purpose by U05 Job 2: the Manager's launch labels stamp manager under vocab's key; the host's
+    # launch request carries it as a label, never as a request field.
+    assert labels["lifetime_class"] == params["labels"]["lifetime_class"] == "manager"
+    assert vocab.class_of({"labels": params["labels"]}) == "manager" and "lifetime_class" not in params
+    assert manager.launch_labels({"drifted": []}) == {"lifetime_class": "manager"}   # no Manager Session: still stamped
     assert all("lifetime_class" not in record for record in records)        # a label, never a host record field
     # No implicit job-class 15-minute default exists here today: Claude's host
     # still has one global three-hour default. Section 4.2's grace is the host build's.

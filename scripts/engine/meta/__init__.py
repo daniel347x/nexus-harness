@@ -74,6 +74,7 @@ from workflowy_invocation import missed_since, pass_mark
 from ..store import Store
 from . import feeds as _feeds
 from . import index, kinds, records as record_kinds, rules, vocab
+from .holds import decider
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
                     RunningLeg, SessionView, SocketSession, SocketView, any_silent, as_json, coverage_entry,
                     coverage_state, format_coverage, is_incomplete, is_not_offered, is_silent, source_silent, unread)
@@ -114,6 +115,9 @@ NOT_INDEXED = "not indexed: the keeper's Meta step has not seen it (a batch neve
 UNNOTED = "not yet read from the socket's note"
 # a leg row's attributed landing ([ap:E7O4O0] §3.2): the episode its landing belongs to, how, and the note's revision
 ATTRIBUTION = ("execution_id", "message_uuid", "attributed", "note_revision")
+# meta_cursors' row for History's facts (§3.3: captured, forgotten): the newest History time (ms) already recorded
+HISTORY_FACTS = "history.facts"
+HISTORY_LIMIT = 500          # History rows one hourly read records at most (the rest next hour)
 
 
 class NoSuchProgram(LookupError):
@@ -406,6 +410,12 @@ class Meta:
                 report["did"].append(f"meta: {pruned} old session row(s) pruned")
         except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
             report["errors"].append(f"meta prune: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        if index.present(self.store):   # §3.3: History's captured and forgotten facts, past their cursor
+            try:
+                self._history_facts(now, report)
+            except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
+                report["errors"].append(f"meta history facts: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
         try:
             _, nodes = (self.snapshot or record_kinds.read_snapshot)()
         except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
@@ -595,6 +605,8 @@ class Meta:
                 plan.touched.add(program)
             who = {"program": program, "session": sid, "subject": row.get("socket")}
             backend = _backend(row)
+            if old is not None and not _closed(old) and _closed(row):    # §3.3: a process was closed, with its proof
+                plan.events.append(("session.closed", now, {**who, "backend": row["backend"], **_close_fact(row)}))
             previous = looked.get(backend)
             baseline = old is None and (bool(row.get("backfill")) or previous is None
                                         or float(row.get("created") or 0) < float(previous))
@@ -668,9 +680,76 @@ class Meta:
                                                             "reasons": list(reasons),
                                                             **({"native": _native(row)} if backend == "antigravity"
                                                                else {})}))
+                    if phase == "gone" and backend != "antigravity":   # §2.6: its records deleted (404 / tombstone)
+                        self._forgotten_outside_history(sid, row, who, plan, now, report)
                 else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
                     row["phase"], row["phase_at"] = UNREAD, now
         return plan
+
+    # @beacon[
+    #   id=engine-meta@_forgotten_outside_history,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=E7O4O0 §2.6/§3.3: a session the step finds gone (OpenCode's 404, Claude's tombstone) is forgotten; when History's own record shows it pruned, that record's fact is the forgetting (session.forgotten with decider history, from the hourly History read), so nothing is recorded here; with no such record (deleted outside History) session.forgotten is recorded now with decider unknown. History unread: nothing recorded, named.,
+    # ]
+    def _forgotten_outside_history(self, sid: str, row: dict, who: dict, plan: "_Plan", now: float,
+                                   report: dict) -> None:
+        """A gone session forgotten outside History (§2.6 of [ap:E7O4O0]: a 404 without History's deletion record is
+        forgotten, its decider unknown). One that History pruned is recorded from History's own record instead
+        (``_history_facts``, decider ``history``), so it is never recorded twice."""
+        port = self.feeds.get("history")
+        reader = getattr(port, "session", None) if port is not None else None
+        if reader is None:
+            return
+        try:
+            held = reader(sid)
+        except Exception as error:  # noqa: BLE001 — History unread: no decider can be told, nothing recorded
+            report["errors"].append(f"history {sid}: {type(error).__name__}")
+            return
+        if held and held.get("pruned_at"):
+            return
+        plan.events.append(("session.forgotten", now, {**who, "backend": row.get("backend"),
+                                                       "decider": decider("unknown"),
+                                                       "proof": "its backend no longer has it (no History prune)"}))
+
+    # @beacon[
+    #   id=engine-meta@_history_facts,
+    #   slice_labels=opc-program-core,opc-history,
+    #   kind=ast,
+    #   comment=E7O4O0 §3.3's History facts, read hourly from History's own archive past a cursor (meta_cursors history.facts, ms; the first read starts now, replaying nothing): session.captured for each session filed under a program whose capture moved (archived_at), session.forgotten for each pruned one with its typed decider history (ref its pruned_at). Read-only on History; an unread archive is a named error and moves nothing.,
+    # ]
+    def _history_facts(self, now: float, report: dict) -> None:
+        """The facts History alone holds (§3.3 of [ap:E7O4O0]): a conversation captured (its archive written again) and
+        a conversation forgotten (pruned from its backend on History's plan, decider ``history``), from the History
+        port's ``changes`` past this store's cursor, at most ``HISTORY_LIMIT`` a read. The first read on a store
+        records its cursor only (no history is news)."""
+        port = self.feeds.get("history")
+        if port is None or not hasattr(port, "changes"):
+            return
+        since = _num((index.cursors(self.store).get(HISTORY_FACTS) or {}).get("cursor"))
+        try:
+            rows = [] if since is None else list(port.changes(since, HISTORY_LIMIT))
+        except Exception as error:  # noqa: BLE001 — History unread: nothing moves, read again next hour
+            report["errors"].append(f"history facts: {type(error).__name__}: {' '.join(str(error).split())[:160]}")
+            return
+        newest, events = since if since is not None else now * 1000, []
+        for r in rows:
+            sid, program = r.get("id"), (f"[ap:{r['program_core']}]" if r.get("program_core") else None)
+            pruned, archived = _num(r.get("pruned_at")), _num(r.get("archived_at"))
+            who = {"program": program, "session": sid, "backend": r.get("backend")}
+            if pruned is not None and pruned > since:
+                events.append(("session.forgotten", pruned / 1000, {
+                    **who, "decider": decider("history", f"pruned_at:{int(pruned)}"), "proof": "History's prune"}))
+            if archived is not None and archived > since and program:
+                events.append(("session.captured", archived / 1000, {**who, "archive_version": r.get(
+                    "archive_version")}))
+            newest = max(newest, pruned or 0, archived or 0)
+        with self.store.write("meta") as tx:
+            for kind, at, fields in sorted(events, key=lambda e: e[1]):
+                tx.event(kind, at=at, **fields)
+            index.set_cursor(tx, HISTORY_FACTS, str(int(newest)), now=now)
+        if events:
+            report["did"].append(f"meta: {len(events)} History fact(s) recorded")
 
     # @beacon[
     #   id=engine-meta@_parked,
@@ -2020,7 +2099,8 @@ def _claude_row(card: dict, *, store: Store | None = None, meta: "Meta | None" =
             "facts": {**s, "state": card.get("state"), "owner": card.get("owner"),
                       "native_session_state": card.get("native_session_state"),
                       "waiting": bool(card.get("waiting")),
-                      "exit_code": card.get("exit_code"), "close_reason": card.get("close_reason")}}
+                      "exit_code": card.get("exit_code"), "close_reason": card.get("close_reason"),
+                      "decider": card.get("decider")}}   # the host's typed close decider, when it records one
 
 
 # @beacon[
@@ -2046,7 +2126,8 @@ def _opencode_row(s: dict, active) -> dict:
 # the host's stored native facts an Antigravity row keeps verbatim (its card's names), with their freshness
 AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "delivery_attention", "occupied", "own_turn",
              "fully_idle", "wake_pending", "tasks", "pending_inputs", "delivery", "terminal_error", "reasons",
-             "native_session_id", "generation", "agy_version", "updated_at", "last_input_uuid")
+             "native_session_id", "generation", "agy_version", "updated_at", "last_input_uuid",
+             "decider")   # the host's typed close decider, when its card records one (E7O4O0 §2.6)
 
 
 # @beacon[
@@ -2079,6 +2160,45 @@ def _row_of(backend: str, found: dict, active=()) -> dict:
     if backend == "antigravity":
         return _antigravity_row(found)
     return _opencode_row(found, set(active))
+
+
+def _closed(row: dict | None) -> bool:
+    """Whether a row's card says its process is closed, with the proof its owner keeps: Claude's owner ``gone`` (the
+    host's exited generation); Antigravity's owner ``gone`` with its absence proved (``occupied`` False). An OpenCode
+    session has no process, by nature: never."""
+    facts = (row or {}).get("facts") or {}
+    backend = (row or {}).get("backend")
+    if backend == "claude":
+        return facts.get("owner") == "gone"
+    if backend == "antigravity":
+        return facts.get("owner") == "gone" and facts.get("occupied") is False
+    return False
+
+
+# @beacon[
+#   id=engine-meta@_close_fact,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=session.closed's proof and typed decider from the card that proved the close (E7O4O0 §3.3): the owner's own facts as the card states them, and the decider the card records (a typed {kind, ref}, the host build's to write), else the collector when Claude's typed close_reason is collected, else unknown. Never read from prose.,
+# ]
+def _close_fact(row: dict) -> dict:
+    """``session.closed``'s fields: ``proof`` (the card's owner facts) and ``decider`` (``holds.decider``): the card's
+    own typed decider when it carries one, else ``collector`` for Claude's typed ``close_reason`` ``collected``, else
+    ``unknown``."""
+    facts = row.get("facts") or {}
+    keys = (("state", "owner", "exit_code", "close_reason") if row.get("backend") == "claude"
+            else ("owner", "occupied", "generation", "agy_version"))
+    held = facts.get("decider")
+    try:
+        if isinstance(held, dict):
+            told = decider(held.get("kind"), held.get("ref"))
+        elif facts.get("close_reason") == "collected":
+            told = decider("collector", "close_reason:collected")
+        else:
+            told = decider("unknown")
+    except ValueError:            # a decider the card cannot type is no decider
+        told = decider("unknown")
+    return {"proof": {k: facts.get(k) for k in keys}, "decider": told}
 
 
 def _location(row: dict) -> str | None:

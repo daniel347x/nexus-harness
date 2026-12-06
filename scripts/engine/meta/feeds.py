@@ -456,9 +456,18 @@ class MemoryHistory:
 
     def __init__(self, pruned=None):
         self.rows = {_handle(h): list(rows) for h, rows in (pruned or {}).items()}
+        self.archive: dict[str, dict] = {}   # by session id: {id, backend, program_core, archived_at, pruned_at} (ms)
 
     def pruned(self, handle: str) -> list[dict]:
         return list(self.rows.get(_handle(handle)) or [])
+
+    def session(self, sid: str) -> dict | None:
+        return self.archive.get(sid)
+
+    def changes(self, since: float, limit: int) -> list[dict]:
+        moved = [r for r in self.archive.values()
+                 if float(r.get("archived_at") or 0) > since or float(r.get("pruned_at") or 0) > since]
+        return sorted(moved, key=lambda r: max(float(r.get("archived_at") or 0), float(r.get("pruned_at") or 0)))[:limit]
 
 
 # ------------------------------------------------------------------ production adapters (read-only, lazy imports)
@@ -924,7 +933,7 @@ class WorkflowyRecords:
 #   id=engine-meta@LibraryHistory,
 #   slice_labels=opc-engine,opc-history,
 #   kind=ast,
-#   comment=Meta's History adapter (spec VXED27 §5 M8, §30.8): the sessions History pruned from their backends (pruned_at set, not restored), each under the program History archived it under, read-only from the Library's History archive; the members of a program no backend can list any more. An archive absent or unreadable raises: the caller's coverage reads history silent.,
+#   comment=Meta's History adapter (spec VXED27 §5 M8, §30.8): the sessions History pruned from their backends (pruned_at set, not restored), each under the program History archived it under, read-only from the Library's History archive; the members of a program no backend can list any more. Also one session's record (session) and the captures and prunes past a time (changes), E7O4O0 §3.3's History facts. An archive absent or unreadable raises: the caller's coverage reads history silent.,
 # ]
 class LibraryHistory:
     """History's archive in the Manager Library (``oc_history``, opened read-only, never migrated)."""
@@ -943,6 +952,31 @@ class LibraryHistory:
             con.close()
         return [{"id": r[0], "backend": r[1], "kind": r[2], "title": r[3], "created": (r[4] or 0) / 1000 or None,
                  "pruned_at": (r[5] or 0) / 1000 or None} for r in rows]
+
+    _FACTS = "SELECT id, backend, program_core, archived_at, pruned_at, archive_version FROM sessions"
+
+    def _query(self, sql: str, args) -> list[dict]:
+        import oc_history
+        import oc_history_settings
+        con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
+        if con is None:
+            raise FileNotFoundError("History's archive is absent")
+        try:
+            rows = con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+        keys = ("id", "backend", "program_core", "archived_at", "pruned_at", "archive_version")
+        return [dict(zip(keys, r)) for r in rows]
+
+    def session(self, sid: str) -> dict | None:
+        """History's record of one session (its newest capture, ms; ``pruned_at`` when History pruned it), or None."""
+        rows = self._query(self._FACTS + " WHERE id=? ORDER BY archived_at DESC LIMIT 1", (sid,))
+        return rows[0] if rows else None
+
+    def changes(self, since: float, limit: int) -> list[dict]:
+        """Sessions captured or pruned after ``since`` (ms), oldest first, at most ``limit`` (§3.3's History facts)."""
+        return self._query(self._FACTS + " WHERE id IS NOT NULL AND (archived_at > ? OR pruned_at > ?) ORDER BY "
+                           "max(archived_at, coalesce(pruned_at, 0)) LIMIT ?", (since, since, int(limit)))
 
 
 def production() -> dict:

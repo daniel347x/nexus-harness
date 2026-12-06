@@ -1655,10 +1655,18 @@ def render_event(e: dict) -> str:
     return f"{t} · {ev} · {clip(json.dumps({k: v for k, v in e.items() if k not in ('at', 'event')}))}"
 
 
+# Program Core's records that this log never shows (they are read by meta changes and the state machine, never news for
+# the Manager): a pause's record (U03) and the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3)
+RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.forgotten")
+
+
 def render_journal(e: dict) -> str | None:
-    """One journal event (engine_events) as a log line, or None for a kind this log does not show."""
+    """One journal event (engine_events) as a log line, or None for a kind this log does not show (``RECORD_ONLY``
+    among them)."""
     t = hhmm(e.get("at") or 0)
     ev, who = e.get("event"), e.get("program") or e.get("target") or e.get("key")
+    if ev in RECORD_ONLY:
+        return None
     cause = CAUSE_WORDS.get(e.get("cause") or "", e.get("cause") or "?")
     if ev == "steer.arrived":
         sender = " ".join(str(x) for x in (e.get("stamp_kind"), e.get("sender_kind")) if x)

@@ -487,10 +487,11 @@ def test_launch_stamps_typed_manager_session_label_and_merges_with_drift(fake_ho
     client = fake_host({"launch": {"execution_id": "cc-" + CANONICAL, "generation": 1}})
     assert launcher.main(["launch", "--model", "claude-opus-5-5", "--effort", "xhigh",
                           "--uuid", CANONICAL, "--manager-session", "0364"]) == 0
-    assert client.calls[0][1]["labels"] == {"manager_session": "364"}
+    # every Manager also carries its lifetime class (E7O4O0 §3.1, U05 Job 2)
+    assert client.calls[0][1]["labels"] == {"manager_session": "364", "lifetime_class": "manager"}
     assert launcher.main(["launch", "--model", "claude-opus-5-5", "--effort", "xhigh",
                           "--uuid", CANONICAL, "--manager-session", "364-A"]) == 0
-    assert client.calls[1][1]["labels"] == {"manager_session": "364-a"}
+    assert client.calls[1][1]["labels"] == {"manager_session": "364-a", "lifetime_class": "manager"}
     # Combines with drift_labels when doctrine drift also occurs.
     fake = tmp_path / "manager.md"
     fake.write_text("---\nname: fake\n---\n# BODY\nNo anchor.\n", encoding="utf-8")
