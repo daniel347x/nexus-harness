@@ -4,13 +4,14 @@ Beacon topic: `opc-host-store`. Related topics: `opc-rows` for the detailed
 [raw-backed row projection](opc-rows.md), `opc-history` for permanent
 conversation copies and trimming, and `opc-seat-lifecycle` for runtime state.
 
-This describes the existing implementation. Closing a process, retaining a
-conversation, deleting its working journal and shrinking a database file are
-different operations. The host's `events` table is a working journal inside
-`host.sqlite3`, not a separate events database on the current source baseline.
-Neon shares this SQLite connection and durability machinery, but not Claude's
-session tables, event cursors, row projector or forget operation. OpenCode's
-native database belongs to its own service.
+This describes the existing implementation on `main`. Closing a process, retaining a
+conversation, retiring closed-stream event deltas, deleting a conversation's
+working journal and shrinking a database file are different operations. The
+host's `events` table is a working journal inside `host.sqlite3`, not a separate
+events database. Neon shares `host.sqlite3`'s physical file, SQLite connection,
+durability machinery and physical page-reclamation/compaction path, but not
+Claude's logical working-store retirement, v2 payload slimming, row projector
+or `forget` operation. OpenCode's native database belongs to its own service.
 
 ## Stores and write owners
 
@@ -28,15 +29,18 @@ flowchart TB
         Derived["stream_ends, task_inputs<br/>byte ends and task frame pointers"]
         Catalog["cards, catalog_meta<br/>indexed Claude inventory and versions"]
         Agenda["agenda<br/>only journal work still owed"]
-        Legacy["Six legacy row tables<br/>frozen in file mode"]
-        Meta["meta, sqlite_sequence<br/>identity, modes, epochs and watermarks"]
-        NeonDB["agy_records, agy_events,<br/>agy_versions, agy_meta<br/>independent Neon records and change feed"]
+        Legacy["Six legacy row tables<br/>temporary seed/fallback in file mode,<br/>retired once file replacement commits"]
+        Working["working_store<br/>per-sid local revisions, retired_through,<br/>counters, continuations and limitations"]
+        Meta["meta, sqlite_sequence<br/>identity, modes, epochs, compaction gen,<br/>global revision and non-retreating event_head"]
+        NeonDB["agy_records, agy_events,<br/>agy_versions, agy_meta<br/>independent Neon records and change feed<br/>(no logical retirement or forget)"]
     end
     Neon["Neon Runtime / Native / Delivery / Transcript<br/>ACP, hooks and native source observation"]
     NFiles["antigravity execution folders<br/>ACP captures, delivery chunks,<br/>native source and transcript evidence"]
     Projection["Inline Host.append_rows / backfill_rows<br/>or separate file Projector"]
-    Rows["rows.sqlite3<br/>rows, row_parts, row_keys,<br/>row_diagnostics, row_incidents, row_sets<br/>plus rows_meta"]
-    Reads["Core or read-only Reader processes<br/>Catalog questions, replay, raw,<br/>receipts and projector.answer"]
+    Rows["rows.sqlite3<br/>rows, row_parts, row_keys,<br/>row_diagnostics, row_incidents, row_sets<br/>plus rows_meta (incremental auto_vacuum)"]
+    Maintain["Host.maintain_working_store<br/>20 ms / 250-entry slice per 1 s tick<br/>delta retirement, legacy delete, parts, reclaim"]
+    Compact["Guarded claude_restart --compact-store<br/>offline auto_vacuum=INCREMENTAL + VACUUM<br/>(never --warm; Claude native_absence only)"]
+    Reads["Core or read-only Reader processes<br/>Catalog questions, replay, raw, receipts,<br/>working_store_status and projector.answer"]
     App["Manager App<br/>ClaudeFacade, conversation_rows,<br/>lean_rows and selected-call readers"]
     OC["OpenCode service<br/>opencode.db sessions, messages and parts<br/>separate native storage owner"]
 
@@ -48,6 +52,7 @@ flowchart TB
     Store --> Effects
     Store --> Service
     Store --> Derived
+    Store --> Working
     Store --> Meta
     Sessions -->|"record_hook, same transaction"| Catalog
     Effects -->|"journal_hook, same transaction"| Agenda
@@ -60,10 +65,19 @@ flowchart TB
     Raw --> Projection
     Projection -->|"inline only"| Legacy
     Projection -->|"file mode only"| Rows
-    Legacy -->|"seed copy, not a move"| Rows
+    Legacy -->|"seed copy (incl. complete idle), then retired"| Rows
+    Rows -->|"working_store_candidates over _Link"| Maintain
+    Legacy -->|"inline candidates"| Maintain
+    Maintain -->|"retire closed-stream deltas, deferred"| Journal
+    Maintain -->|"delete obsolete legacy sets"| Legacy
+    Maintain -->|"local/global revisions and counters"| Working
+    Maintain -->|"reclaim_pages(64), deferred"| Store
+    Compact -->|"offline VACUUM on shared file"| HostDB
+    Compact -->|"offline VACUUM"| Rows
     Catalog --> Reads
     Journal --> Reads
     Effects --> Reads
+    Working --> Reads
     Legacy --> Reads
     Rows --> Reads
     Raw --> Reads
@@ -73,20 +87,36 @@ flowchart TB
     OC -->|"native API reader"| App
 ```
 
-`Store.__init__` creates the base tables and indexes. Catalog and Agenda attach
-their derived tables separately. The six row tables are `rows`, `row_parts`,
-`row_keys`, `row_diagnostics`, `row_incidents` and `row_sets`; their file-mode
-schema is copied from the host's own `sqlite_master`, not maintained twice.
-`rows_meta` identifies the store, epoch and reconstruction progress.
-An older live store can also retain `watch_coverage` and `watch_notices`
-tables even though the current source does not create or reference them.
-Their presence is not proof of a current writer or an automatic cleanup
-path; published source and the resident host's source can differ.
+`Store.__init__` creates the base tables and indexes, including `working_store`,
+and sets `PRAGMA auto_vacuum = INCREMENTAL` on fresh `host.sqlite3` files.
+Catalog and Agenda attach their derived tables separately. The six row tables
+are `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents` and
+`row_sets`; their file-mode schema is copied from the host's own
+`sqlite_master`, not maintained twice, and `_Projector._make` enables
+`PRAGMA auto_vacuum = INCREMENTAL` on fresh `rows.sqlite3` files. `rows_meta`
+identifies the store, epoch, reconstruction progress, legacy-debt version,
+`compaction_generation` and persisted `parts_cursor`. An older live store can
+also retain `watch_coverage` and `watch_notices` tables even though the current
+source does not create or reference them. Their presence is not proof of a
+current writer or an automatic cleanup path; published source and the resident
+host's source can differ.
 
-`events.detail` for a native frame is small metadata, not its entire body.
-That is not true of every event: incident bodies are also stored in
-`incidents.body`, and permission records currently duplicate raw request,
-input and response material. See `opc-rows` for the exact payload seams.
+`events.detail` for a native frame is small metadata (including
+`detail.source_index` via `stream_header` on new ingress), not its full JSON
+body. New Claude `permissions` writes persist compact canonical v2
+(`response_raw`, original Workflowy `association` once, and typed outer-frame
+`request_ref` + SHA-256 instead of duplicated `request_raw` / `input_raw` /
+`updated_input_raw`), decoded via `view='decision'` without raw reads and
+hydrated via `view='receipt'` + `Store.request_raw` on public reads. New
+`incidents` writes persist canonical v2 atomically in one `Store.batch` (flat
+current SQL routing fields + immutable `_event` + one immutable `detail` with
+`request_ref` on permission requests, and a tiny reference event in
+`events.detail`); default `Store.replay` and `Store.incidents` are
+metadata-only while explicit `Store.incident(..., include_request_raw=True)`
+hydrates raw. Pre-existing v1 permission and incident rows stay readable
+without write-on-read migration until whole-conversation `forget`. See
+[opc-rows.md](opc-rows.md) for the exact v2 payload seams, stream-closure
+rules, local revision coverage and coded unavailable responses.
 
 ## Commit is not always durable acceptance
 
@@ -123,6 +153,14 @@ reads coalesce for 100 ms; control frames and results wake promptly.
 flushing within about 250 ms. It does not suppress Neon record writes.
 Projection passes into the separate rows file use WAL with `synchronous=NORMAL`:
 those rows are derived, not the acceptance journal.
+
+Under group sync, Claude working-store maintenance (`Host.maintain_working_store`,
+`Host._delete_legacy_set_slice`, `Store.retire_stream_batch(defer_sync=True)`
+and `Store.reclaim_pages(defer_sync=True)`) runs through **deferred**
+`Store.batch` / tracked commits so it rides on `Syncer`'s background log round
+and existing `PASSIVE` checkpoint / `_finish_log` tail without inline
+core-thread `fsync` (file-mode maintenance awaits `Syncer.durable()` once per
+pass before mutating `host.sqlite3`).
 
 The important Neon path is still synchronous:
 `Runtime.state` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`
@@ -182,21 +220,51 @@ another display-row database or permanent archive. The App's
 after source readers; reducing wire bodies does not avoid their upstream
 raw reads or reclaim persistent storage.
 
-Claude forget retains the session tombstone and deletes exactly the
-per-session tables in `FORGET_TABLES`. It does not delete global
-`quota_checks`, `observations` or `observer_recoveries`; those service journals
-have no age cleanup here. The separate empty-sid selector deletes only the
-six derived row tables. Interrupted deletion retains its pending marker.
-The Projector confirms file-set deletion after its commit before the core
-removes source-side data. Full originals do not contain the deleted host
-database rows; restoring files and the host record is not restoration of
-the former event replay, stream clocks or display-row identities.
+Claude forget retains the session tombstone (stamped via
+`Store.record_forget_tombstone` with the final local `working_store` revision
+and `reason: 'conversation_forgotten'` loss fact with all domain flags `false`,
+and advancing the global `forgotten_through` frontier) and deletes exactly the
+16 per-session tables in `FORGET_TABLES` (now including `working_store`).
+`Host.reinstate` clears any tombstone `working_store` field when restoring a
+record. Forget does not delete global `quota_checks`, `observations` or
+`observer_recoveries`; those service journals have no age cleanup here. The
+separate empty-sid selector deletes only the six derived row tables.
+Interrupted deletion retains its pending marker. The Projector confirms
+file-set deletion after its commit before the core removes source-side data.
+Full originals do not contain the deleted host database rows; restoring files
+and the host record is not restoration of the former event replay, stream
+clocks or display-row identities.
 
-There is no ordinary event-age pruning, obsolete-part collection, Neon
-record expiry or database VACUUM on this baseline. Superseded `row_parts`
-and file-mode legacy rows remain until whole-conversation deletion.
-SQLite can reuse freed pages without shrinking the file. A checkpoint
-only transfers WAL pages; it is not logical retention or compaction.
+There is still no arbitrary event-age pruning and no Neon logical record/event
+expiry. For Claude conversations, bounded working-store maintenance now runs
+continuously on `main`: `Host.maintain_working_store` (20 ms / 250-entry
+cooperative slice on each 1 s `Host.lifecycle_tick`) retires closed-stream
+content-block deltas and coalesces `system/thinking_tokens` runs via
+`Store.retire_stream_batch` once stop + matching finals commit in the selected
+projection, deletes superseded file-mode legacy row copies (`legacy_deleting`
+mark first, `row_sets` last) after `_Projector.legacy_debt` seeds every
+readable non-tombstoned legacy set (including complete idle sets) and
+`_Projector.working_store_candidates` / `legacy_collectible` confirm replacement
+over `_Link`, and collects obsolete `row_parts` (`SqliteRows.collect_parts`
+inline on core and in `_Projector.run_pass` in file mode, both with persisted
+within-origin `after` cursors). `Store.event_head()` reads committed
+`sqlite_sequence` so cursor ceilings never retreat and retired cursors are
+never reused; detailed projection and reader-coverage contracts live in
+[opc-rows.md](opc-rows.md).
+
+Physical space reclamation is distinct from logical deletion. Fresh
+`host.sqlite3` and `rows.sqlite3` enable `PRAGMA auto_vacuum = INCREMENTAL`,
+and ongoing bounded `Store.reclaim_pages(64)` (core, deferred under group sync)
+and `_Projector.reclaim_pages(64)` (Projector idle path) run
+`PRAGMA incremental_vacuum(64)`. A `PASSIVE` checkpoint still only transfers
+WAL pages and never deletes rows or runs `VACUUM`; after `incremental_vacuum`,
+`Syncer._checkpoints` and `_finish_log` publish OS file truncation once held
+readers release snapshots (so `working_store_status` and `reclaim_pages` report
+logical freed pages, `checkpoint_pending`, and main/WAL bytes separately).
+Pre-incremental databases convert and shrink on disk only via an explicitly
+approved guarded `claude_restart --compact-store` boundary
+(`RestartLifecycle.compact_store`, invalid with `--warm`, once-only forward
+path, bypassed on recovery).
 
 ## What must survive a reap
 
@@ -204,48 +272,63 @@ only transfers WAL pages; it is not logical retention or compaction.
   transcript, launch prompt/settings and attribution, committed Send and
   permission decisions, outstanding control/recovery obligations and
   generation/ownership evidence. Closing a process does not archive these.
-- **Existing raw-backed conversation readers and reconstruction:** event
-  coordinates and retained raw bytes, stream skeleton and active fragments,
-  receipt witnesses and row identity/epoch metadata. A complete row set
-  alone does not replace its source; the detailed dependencies are in
-  `opc-rows`.
+- **Existing raw-backed conversation readers and reconstruction:** retained
+  stream skeleton (message/block starts and stops, final frames, coalesced
+  thinking notices) and active fragments, event coordinates and intact raw
+  generation files, operating/receipt/permission/incident records, local
+  `source_revision` and explicit `source_complete`, and row identity/epoch
+  metadata. Closed-stream deltas may leave `events` once committed closure is
+  proved, while raw bytes survive until whole `forget`; see
+  [opc-rows.md](opc-rows.md).
 - **Permanent conversation after deliberate trim:** verified reduced History,
   native item keys, ownership and source clocks, a current Library image,
   plus a verified full original when native restoration is supported.
   Native files and host record alone do not reproduce old host arrival clocks.
 - **Neon:** committed conversation rows, native/source continuity, execution
   and receipt identities, delivery evidence and native transcript/capture
-  files currently remain live. History supports its compact conversation,
-  not an implemented universal original/restore/delete cycle.
+  files remain live. History supports its compact conversation copy, not an
+  implemented universal original/restore/delete cycle.
 
-## In-flight working-store cleanup, not this baseline
+## Runtime lifecycle matrix (Claude vs Neon vs OpenCode)
 
-The separate events-cleanup implementation adds Claude stream retirement,
-collection of superseded parts and obsolete legacy copies, explicit replay
-retention/completeness metadata, canonical permission/incident references
-and a `working_store` ledger. Its guarded compaction step is separate from
-ongoing maintenance. Raw source files still matter and are not deleted by
-stream-row retirement. The physical database and common Host durability
-and reclamation infrastructure are shared by Claude and Neon; that does
-not make their logical retention paths identical. This does not implement
-compaction of `agy_records`
-or OpenCode's native messages, Neon full originals, or idle Neon process
-reaping. The same create → retain → compact → delete lifecycle therefore
-does not yet exist for all three runtimes.
+What is now true on `main` after the working-store cleanup:
+
+| Capability | Claude (`cc-`) | Neon (`agy-`) | OpenCode (`ses_`) |
+|---|---|---|---|
+| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
+| Shared durability & physical compaction | `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `Store.reclaim_pages(64)`, guarded `--compact-store` `VACUUM` | **Shares the same physical `host.sqlite3` file**, `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `reclaim_pages(64)` and offline `--compact-store` `VACUUM` (note: `RestartLifecycle.native_absence()` checks Claude owners and `host.lock` only, not live Neon ACP processes) | Separate store; untouched by host reclamation or `--compact-store` |
+| Logical working-store retirement & v2 slimming | Yes: closed-stream delta retirement, thinking-token coalescing, `row_parts` & legacy-set deletion, canonical v2 permissions/incidents (`Store.retire_stream_batch`, `Host.maintain_working_store`) | **No:** zero logical retirement, slimming or `working_store` tracking of `agy_records`, `agy_events`, `agy_versions`, `agy_meta` or `antigravity/` artifacts | **No** (separate store; no host event-row cleanup) |
+| Idle process reaping | Yes: `collection.collect_session` (180 s cadence, 10,800 s settled threshold) | **No:** explicit close only, no idle reaper | Service-owned execution; no idle reaper in host |
+| Permanent compact History | Yes (`reduce_claude`) | Yes (`reduce_antigravity`) | Yes (`reduce_opencode`) |
+| Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **No:** trim-exempt in `oc_history.py`; no full original, no native restore, no `forget` / `agy_*` deletion | Yes: verified full originals, native `DELETE` (children first), restore |
+
+Claude and Neon therefore share `host.sqlite3`'s physical durability and
+page-reclamation/compaction infrastructure, **but still do not share one
+logical retention lifecycle**, and **Neon still has no full-original / restore
+/ delete cycle**. OpenCode remains in its separate native store. A universal
+create → retain → compact → delete lifecycle across all three runtimes does not
+yet exist on `main`.
 
 ## Source owners
 
 - `scripts/claude_headless/store.py`: `Store`, `batch`, `commit`, `put`,
-  `append_bytes`, `event`, `agy_put`, `agy_records`, `agy_event`,
-  `forget_batch`.
+  `append_bytes`, `event`, `event_head`, `replay`, `raw`, `raw_frames`,
+  `permission`, `incident`, `incidents`, `request_raw`, `retire_stream_batch`,
+  `working_store_status`, `reclaim_pages`, `agy_put`, `agy_records`,
+  `agy_event`, `record_forget_tombstone`, `forget_batch`.
 - `scripts/claude_headless/syncer.py`: `attach`, `_Records`, `Syncer`,
   `_sync_hook`, `_inline`, `_log_round`, `durable`, `reader_fence`,
   `wait_fence`, `_checkpoints`, `_fall_back`.
 - `scripts/claude_headless/rows.py` and `projector.py`: `SqliteRows`,
-  `RowProjector`, `project_through`, `attach`, `answer`, `_Projector._make`,
-  `run_pass`, `seed`, `rebuild_sets`.
-- `scripts/claude_headless/host.py`: `NativeSession.frame`, `Host.forget`,
-  `run_forgets`, `remove_forget_files`; `catalog/cards.py`: record hooks;
+  `SqliteRows.collect_parts`, `RowProjector`, `project_through`,
+  `stream_header`, `retirement_plan`, `replay_complete`, `attach`, `answer`,
+  `_Projector._make`, `run_pass`, `legacy_debt`, `seed`, `rebuild_sets`,
+  `working_store_candidates`, `legacy_collectible`, `_Projector.reclaim_pages`.
+- `scripts/claude_headless/host.py`: `NativeSession.frame`, `permission`,
+  `Host.maintain_working_store`, `Host.forget`, `run_forgets`,
+  `remove_forget_files`, `Host.reinstate`; `supervision.py`:
+  `Supervisor.incident`, `resolve_incident`; `restart.py`:
+  `RestartLifecycle.compact_store`; `catalog/cards.py`: record hooks;
   `agenda.py`: journal hooks and due work.
 - `scripts/oc_history.py`: `write_session`, `archive`, `verified`,
   `write_originals`, `trim_plan`, `prune`, `restore`, `export_archive`;
