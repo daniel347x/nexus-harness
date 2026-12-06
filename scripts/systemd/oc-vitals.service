@@ -1,0 +1,20 @@
+[Unit]
+Description=System vitals: one telemetry record a minute (opencode-companion oc.sh vitals --sample)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+# No PYTHONDONTWRITEBYTECODE here, unlike the other units: cached bytecode in the published snapshot keeps each
+# minute's imports cheap (the sampler must stay well under 1% of one core).
+# --slot 30 matches OnCalendar's second, so the record carries how late the sampler started (sampler.start_lag_ms).
+ExecStart=/bin/bash "@OC_SH@" vitals --sample --slot 30
+# Every source has its own short timeout and the sampler ends itself after about 12 s; this is the backstop. A oneshot
+# unit never overlaps itself: a tick that finds it still running starts nothing.
+TimeoutStartSec=55
+Nice=5
+ProtectSystem=full
+# Once a minute: keep the routine start/finish lines out of the journal; warnings and failures still reach it.
+LogLevelMax=notice

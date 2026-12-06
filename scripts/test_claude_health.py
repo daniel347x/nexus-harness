@@ -230,7 +230,8 @@ def test_health_load_is_additive_and_uses_existing_bound_receipt_instant(tmp_pat
                     SqliteRows(host.store, bad).mark_unreadable(ValueError('fixture'))
                 load = (await host.dispatch({'method': 'health'}))['load']
                 assert set(load) == {'loop_lag_ms_max_60s', 'rows_behind_sets', 'rows_behind_events',
-                                     'startup', 'wal_bytes', 'free_bytes'}
+                                     'startup', 'wal_bytes', 'free_bytes', 'sessions_held', 'sessions_running'}
+                assert load['sessions_held'] == load['sessions_running'] == 0   # nothing launched in this fixture
                 expected = recount(host)
                 assert load['rows_behind_sets'] == expected['behind_sets'] == 1
                 assert load['rows_behind_events'] == expected['behind_events'] == 7
