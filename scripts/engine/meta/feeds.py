@@ -370,7 +370,8 @@ class MemoryAntigravity:
 
 def _agy_card(eid: str) -> dict:
     """A fresh worker's stored card before its first write: running, owned, its writer live."""
-    return {"id": eid, "execution_id": eid, "backend": "antigravity", "native_session_id": None, "generation": 1,
+    return {"id": eid, "execution_id": eid, "host_uuid": eid[4:] if eid.startswith("agy-") else eid,
+            "backend": "antigravity", "native_session_id": None, "generation": 1,
             "version": 0, "agy_version": 0, "updated_at": None, "role": "worker", "agent": "quick-neon-xhigh",
             "model": "gemini-4-neon", "effort": "xhigh", "program": None, "socket": None, "parent": None,
             "labels": {}, "created": None, "recency": None, "last_input_uuid": None, "last_input_at": None,
