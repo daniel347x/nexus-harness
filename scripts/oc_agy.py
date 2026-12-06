@@ -487,9 +487,9 @@ def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
 
 # @beacon[
 #   id=oc-agy@socket_occupied,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Project socket occupancy from stored host facts only: gone releases solely on matching checked process absence and an unheld existing owner lock; unknown remains occupied and owned records retain their positive idle and empty-work rule.,
+#   comment=Fail-closed Antigravity writer-exclusion predicate over stored facts (used by Runtime.card, Meta._agy_state, oc_preflight._agy_state_busy, oc_launch, oc_optimizer, oc_freeze, oc_seat): gone releases only on matching checked process_absent and unheld lock_held; owned releases only when own_turn==idle, no active_response/pending_inputs, tasks coverage==complete and items==[], wake_pending==False, and fully_idle==True.,
 # ]
 def socket_occupied(record: dict) -> bool:
     """Project socket occupancy, not lifecycle: attention can coexist with a live writer.

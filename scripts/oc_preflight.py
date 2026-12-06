@@ -1105,6 +1105,12 @@ def check_agy_host(r: Report) -> None:
     r.ok("Antigravity host", f"{host.socket_path} · antigravity interface {h.get('antigravity_interface')} · host pid {h.get('host_pid', '?')}")
 
 
+# @beacon[
+#   id=oc_preflight@_agy_state_busy,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Preflight Antigravity liveness composition returning (busy, phase, detail): marks a seat busy whenever phase is in (starting, running, waiting, unknown) OR oc_agy.socket_occupied(rec) is True.,
+# ]
 def _agy_state_busy(rec: dict) -> tuple[bool, str, str]:
     """Read-only liveness of one Antigravity state record (no collection, no wait_ready) → (busy, phase, detail)."""
     import oc_agy

@@ -1038,6 +1038,12 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
 
 # --------------------------------------------------------------------------- the routing child
 
+# @beacon[
+#   id=engine-sb@return_snapshot,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Switchboard return-lane evidence gatherer calling seat_turn._turn_end directly: collapses done, attention, and failed into ended (leaving waiting and gone unmapped) and branches only cc- vs OpenCode else for completion identity, so agy- sessions fall into the OpenCode idle/messages branch.,
+# ]
 def _snapshot(sb, w: dict, *, now: float) -> dict:
     """The awaited episode's fixed evidence, gathered here in the child (contract §6.11): the native turn end of the
     exact awaited input, the current output note, and its gate records — absence stays unavailable, never an empty

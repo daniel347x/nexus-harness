@@ -349,7 +349,7 @@ def _input_turn(receipt: dict):
 #   id=oc-claude@_read_turn,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Full Claude turn-end oracle for seat_turn, status and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle-with-background-tasks or watches-only to waiting, and escalates recorded result errors via _turn_error to attention.,
+#   comment=Full Claude turn-end oracle for seat_turn, status and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle-with-background-tasks or watches-only to waiting (while leaving native_wake_pending as running), and escalates recorded result errors via _turn_error to attention.,
 # ]
 def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
     """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds

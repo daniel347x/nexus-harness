@@ -1391,9 +1391,9 @@ def agy_target(handle: str) -> dict:
 
 # @beacon[
 #   id=oc_steer@agy_gate,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Read-only idle-send gate over one Antigravity host record mirroring Native.idle_blocker: open (idle or own turn closed while background tasks run), wait (own_turn, pending_input, wake_due, retry, not_ready starting), or refuse (owner gone/unknown, durability unverified, failed/closing/closed, Manager).,
+#   comment=Read-only Antigravity send-admission gate (used by oc_steer and oc_ask) mirroring Native.idle_blocker(include_tasks=False): returns open while own_turn is idle even when background tasks run (waiting), wait on not_ready/own_turn/pending_input/wake_due/retry, and refuse on Manager, owner!=owned, durability!=verified, or failed/closing/closed.,
 # ]
 def agy_gate(record: dict) -> tuple[str, str]:
     """Can an idle-only steer reach this Antigravity session now? Mirrors Native.idle_blocker(include_tasks=False)

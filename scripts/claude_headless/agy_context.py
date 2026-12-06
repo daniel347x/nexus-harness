@@ -239,9 +239,9 @@ class Transcript:
 
     # @beacon[
     #   id=opc@agy_background_settlement,
-    #   slice_labels=opc-claude-seats,
+    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Settle only task-matched native async starts using typed task id/outcome fields first (with one flagged agy 1.5.25 SYSTEM_MESSAGE fallback) or later contiguous complete progress; retain the evidence cursor without treating sealed start bytes as finished background work.,
+    #   comment=Lookahead parser over transcript_full.jsonl for task-matched native async starts (GENERIC/MODEL/RUNNING): extracts native async starts and matching SYSTEM_MESSAGE task completions into entry.background_settlement to seal transcript offsets without falsely settling work; antigravity.py never wires these findings into record.tasks or wake_pending.,
     # ]
     def background_settlement(self, row, lines, position):
         """Prove immutable async start bytes, not background work settlement.

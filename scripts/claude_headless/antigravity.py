@@ -269,7 +269,7 @@ def _validate_result_boundary(boundary, execution_id, message_uuid):
 #   id=opc@agy_phase,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Six-value Antigravity lifecycle oracle (starting, running, waiting, done, attention, unknown). Checks current-turn compacted/incomplete required delivery BEFORE own_turn and waiting, so mid-turn compaction masks live work as attention; tasks.items updates only on manage_task(list) and wake_pending is never set True.,
+#   comment=Six-value Antigravity lifecycle oracle (starting, running, waiting, done, attention, unknown). Checks current-turn compacted/incomplete required delivery (attention) and protocol_unknown_reason or unverified choices (unknown) BEFORE own_turn and waiting, masking live work; pending_inputs with active_response returns running. Any manage_task(TaskId=...) upserts state=unknown while only Action=list sets coverage=complete, wake_pending is never set True, and Transcript.background_settlement is unwired.,
 # ]
 def phase(record, delivery):
     """One native oracle: a gone owner's stored turn is history, never live work."""
@@ -1060,6 +1060,12 @@ class Native:
                 future.set_exception(RuntimeError('native process exited; uncertain input is not replayed'))
         self.pending.clear()
 
+    # @beacon[
+    #   id=opc@Native.idle_blocker,
+    #   slice_labels=opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=Host-side send-admission and bounded-close idle gate (mirrored by oc_steer.agy_gate): with include_tasks=False admits steers while own_turn is idle and background tasks run (blocking only on not_ready, own_turn, active_response, pending_inputs, wake_pending, or native_retry_active); include_tasks=True adds tasks.items and fully_idle==False for close.,
+    # ]
     def idle_blocker(self, *, include_tasks=False):
         """Shared idle gate for only_if_idle send and bounded close; mirrors Claude host's SendBusy reasons plus not_ready."""
         if (self.record.get('state') != 'ready' or not self.record.get('setup_complete') or

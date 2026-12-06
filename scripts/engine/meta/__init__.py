@@ -1144,7 +1144,7 @@ class Meta:
     #   id=engine-meta@Meta._busy_now,
     #   slice_labels=opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Fresh backend refresh for Meta.sessions(fresh=True) returning typed per-backend coverage (ok/silent/not_offered). Checks OpenCode /api/session/active only (skipping own_shells and owned_watches), Claude card busy/archived, and Antigravity stored Runtime.card without transcript observation.,
+    #   comment=Fresh backend refresh for Meta.sessions(fresh=True) returning typed per-backend coverage (ok/silent/not_offered). Checks OpenCode /api/session/active only (skipping shells and watches), Claude card_of/is_busy, and Antigravity stored Runtime.card without transcript observe; on indexed agy- rows updates only busy and facts (leaving stale row.phase untouched so stale gone or UNREAD can override fresh cards in _agy_state).,
     # ]
     def _busy_now(self, ids, rows: dict) -> dict:
         """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place: an
@@ -1859,7 +1859,7 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
 #   id=engine-meta@_agy_state,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Meta Antigravity state projection from stored card facts only: collapses all owner==gone (both cleanly done and crashed unsettled) plus phase==gone into ended, treats occupied attention as busy, and ignores raw own_turn, fully_idle, wake_pending, and tasks.,
+#   comment=Meta Antigravity state projection from stored card facts: maps phase==attention with facts.occupied!=False (computed via Runtime.card and oc_agy.socket_occupied over own_turn, active_response, pending_inputs, tasks, wake_pending, fully_idle) to busy; short-circuits owner==gone (and not busy) or row.phase==gone BEFORE occupied and facts.phase, collapsing settled, crashed, and unverified-absence gone seats into ended; stale row.phase UNREAD overrides fresh waiting or done cards to UNKNOWN.,
 # ]
 def _agy_state(row: dict) -> Reading:
     """An Antigravity session's state from the host's stored facts on its row (Neon Piece 1): ended when the host no
