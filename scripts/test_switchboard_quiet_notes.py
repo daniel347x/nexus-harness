@@ -610,3 +610,96 @@ def test_rules_questions_and_queue_are_not_quiet(steer_env, monkeypatch, capsys)
     with pytest.raises(SystemExit) as stop:
         oc_ask.main([PROG, "--note"])
     assert stop.value.code == 2
+
+
+# ---------------------------------------------------------------- P5: the question boundary (§6.7)
+
+from test_oc_ask import IDLE as ASK_IDLE, claude, done as ask_done  # noqa: E402,F401  (claude: the ask's host)
+
+
+def test_question_wake_carries_digest_in_the_same_input(board, claude, tmp_path, capsys, monkeypatch):
+    """§9.1 row, at the real ask send and collection boundary (``oc.sh ask`` on the scripted Claude host): a question
+    to the program's current Conductor carries the prepared digest inside its one native input, and that snapshot is
+    taken under the same question receipt; the answer window is the question's own. Digest unavailability never holds
+    the question (it goes unchanged, its rows stay queued, the gap stays in the ask's ledger); a question to an
+    ordinary worker gets no digest; a lost receipt acknowledgement is reconciled by --wait-on on the same attachment,
+    never by a second question."""
+    import oc_ask
+    b = board
+
+    async def no_freeze(handle, *, by=None):
+        return None
+    monkeypatch.setattr(oc_steer, "freeze_record", no_freeze)
+    verbs, fail = [], {}
+
+    def verb(argv):
+        verbs.append(argv[0])
+        if argv[0] in fail:
+            return fail.pop(argv[0])
+        return in_process_verb(argv)
+    monkeypatch.setattr(oc_switchboard, "VERB", verb, raising=False)
+    question = "Which audit dock is ready for the adjudicator?"
+    claude.question.write_text(question, encoding="utf-8")
+
+    def ask(target=COND, *flags):
+        code = oc_ask.main([target, "--file", str(claude.question), "--no-record", *flags])
+        return code, capsys.readouterr().out
+
+    # (1) the current Conductor's question: one native input with the digest inside, taken under its own receipt
+    claude.record = {**ASK_IDLE, "execution_id": COND, "role": "conductor", "program": P, "socket": None}
+    ids = [digest.add(b.store, P, f"landed fact {i}", now=T0 + i) for i in range(2)]
+    claude.receipts["m1"] = ask_done("Reading B: the second dock.")
+    code, out = ask()
+    assert code == 0 and "Reading B: the second dock." in out, out
+    (kind, text), = claude.sent                               # one native send, never a second prompt
+    assert text.startswith(oc_ask.compose(question, None).split("\n\n")[0]) and question in text
+    assert digest.HEADER in text and "landed fact 0" in text and "landed fact 1" in text
+    assert oc_ask.question_of(text) == question               # the question read back without its digest
+    rows = b.store.read(f"SELECT id, taken_key FROM sb_digest WHERE id IN ({','.join('?' * len(ids))})", ids)
+    assert {r["taken_key"] for r in rows} == {"m1"} and digest.queued(b.store, P) == []   # the same native id
+    entry = oc_ask.ledger_entry(COND, "m1")
+    att = entry["attachment"]
+    assert att["digest_ids"] == ids and att["acknowledged"] is True and att["message_key"] == "m1"
+    prepared, = b.store.read("SELECT * FROM sb_actions WHERE kind='prepare_message' AND rule=?",
+                             (f"message:{att['id']}",))
+    assert json.loads(prepared["receipt"])["digest_ids"] == ids and verbs == ["return-message",
+                                                                             "return-message-receipt"]
+    assert b.adapter.sent == []                               # the engine itself sent nothing
+    assert "⚠️" not in out
+
+    # (2) the digest unavailable: the question still goes, once and unchanged; its rows stay queued
+    late = digest.add(b.store, P, "a fact while the queue is down", now=T0 + 50)
+    fail["return-message"] = (3, '{"incomplete": "the store is busy"}')
+    claude.sent.clear()
+    verbs.clear()
+    code, out = ask()
+    assert code == 0 and "Reading B" in out, out
+    (kind, text), = claude.sent
+    assert digest.HEADER not in text and text == oc_ask.compose(question, None)
+    assert [r["id"] for r in digest.queued(b.store, P)] == [late] and "⚠️" not in out
+    assert oc_ask.ledger_entry(COND, "m1")["attachment"]["gap"]
+
+    # (3) an ordinary worker's question: no program-Conductor digest, no verb at all
+    claude.record = {**ASK_IDLE, "execution_id": "cc-1", "role": "worker", "program": P}
+    claude.sent.clear()
+    verbs.clear()
+    code, out = ask("cc-1")
+    assert code == 0 and verbs == [] and digest.HEADER not in claude.sent[0][1]
+    assert [r["id"] for r in digest.queued(b.store, P)] == [late]
+
+    # (4) a lost receipt acknowledgement: --wait-on reconciles the same attachment, never a second question
+    claude.record = {**ASK_IDLE, "execution_id": COND, "role": "conductor", "program": P, "socket": None}
+    claude.sent.clear()
+    fail["return-message-receipt"] = (3, '{"incomplete": "the acknowledgement was lost"}')
+    code, out = ask()
+    assert code == 0 and digest.HEADER in claude.sent[0][1]
+    assert [r["id"] for r in digest.queued(b.store, P)] == [late]          # not taken without its receipt
+    assert oc_ask.ledger_entry(COND, "m1")["attachment"]["acknowledged"] is False
+    claude.receipts["m1"] = {**ask_done("Reading B: the second dock."), "original": claude.sent[0][1]}
+    code = oc_ask.main([COND, "--wait-on", "m1", "--no-record"])
+    out = capsys.readouterr().out
+    assert code == 0 and "Reading B" in out, out
+    assert len(claude.sent) == 1 and digest.queued(b.store, P) == []      # taken under m1, nothing resent
+    assert b.store.read("SELECT taken_key FROM sb_digest WHERE id=?", (late,))[0]["taken_key"] == "m1"
+    assert oc_ask.ledger_entry(COND, "m1")["attachment"]["acknowledged"] is True
+    assert b.adapter.sent == []

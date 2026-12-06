@@ -28,6 +28,10 @@
   context  before the send, the target's measured context against its profile (context_guard, [ap:1WSNYO]): at its
            handoff line one ⚠️ line, then it sends; at its land-by line refused (exit 4) unless --force-context.
   send     ONCE, never resent, never an interrupt.
+  digest   a question to a program's current Conductor carries its program's queued Switchboard lines inside that one
+           input (QuestionDigest, contract [ap:YTGG90] §6.7: `oc.sh switchboard return-message` just before the send,
+           `return-message-receipt` after it under the question's own receipt; a --wait-on repeats a lost one). Not
+           available: the question goes unchanged and its lines stay queued (the gap in the ledger only).
   answer   the window rule: from the question's own message (Claude: the receipt's message_uuid; OpenCode: its msg_
            in the history, never the send time) to the end of the turn it opened (Claude: the receipt's result;
            OpenCode: the next idle marker) or the next genuine prompt or steer, whichever comes first; a tool result or
@@ -176,9 +180,97 @@ def compose(question: str, who: dict | None = None) -> str:
 
 def question_of(message: str) -> str:
     """The question out of a sent message, under either head (a re-wait reads it back off the receipt or the
-    history)."""
+    history), without the Switchboard digest a question to a program's Conductor carried (QuestionDigest)."""
     head, sep, rest = (message or "").partition("\n\n")
-    return rest.strip() if sep and head.startswith(HEADS) else (message or "").strip()
+    text = rest.strip() if sep and head.startswith(HEADS) else (message or "").strip()
+    try:
+        from engine.switchboard.digest import HEADER, HELD
+    except Exception:  # noqa: BLE001 - no engine here: the text as sent
+        return text
+    for marker in (HEADER, HELD):
+        cut = text.find("\n\n" + marker)
+        text = text[:cut] if cut != -1 else text
+    return text.strip()
+
+
+# @beacon[
+#   id=oc_ask@QuestionDigest,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The question boundary's digest (contract YTGG90 §6.7): a question to a program's current Conductor carries the program's queued Switchboard lines inside its one native input. prepare() runs once, immediately before the actual send (after the gate and the context guard): its stable attachment id is persisted in the ask ledger first, then oc.sh switchboard return-message (through oc_switchboard.run_verb) returns the engine's own prepared message; take() sends return-message-receipt with the actual native message key after the send, and a --wait-on repeats an unacknowledged one. Unavailable: the question goes unchanged and the gap stays in the ledger only; a worker's question gets no digest. No formatter, taken writer or second prompt here.,
+# ]
+class QuestionDigest:
+    """One question attempt's digest attachment (contract [ap:YTGG90] §6.7). ``prepare(message, conductor=,
+    program=)`` → the message to send: the engine's prepared message when the target is a program's Conductor and
+    lines are queued, else ``message`` unchanged (no verb at all for a worker). A repeat (a busy look, then the send)
+    reuses the first answer. ``record()`` is what the ask ledger keeps; ``take(state, key)`` marks exactly the attached
+    snapshot through ``return-message-receipt`` once the native outcome is known."""
+
+    def __init__(self, sid: str, program: str | None = None):
+        self.sid, self.hint = sid, program
+        self.id = "ask-" + uuid.uuid4().hex
+        self.program: str | None = None
+        self.receipt: dict | None = None
+        self.gap: str | None = None
+
+    def prepare(self, message: str, *, conductor: bool, program: str | None) -> str:
+        if self.receipt is not None:
+            return self.receipt["message"] if self.receipt.get("digest_ids") else message
+        self.program = program or self.hint
+        if self.gap is not None or not self.program or not (conductor or self.hint):
+            return message
+        ledger_save({"sid": self.sid, "mid": self.id, "attachment": self.record()})   # persisted before the send
+        code, got = digest_verb("return-message", {"schema_version": 1, "attachment_id": self.id,
+                                                   "program": self.program, "session": self.sid, "text": message})
+        if code != 0 or not isinstance(got, dict) or got.get("attachment_id") != self.id \
+                or not isinstance(got.get("message"), str):
+            self.gap = f"return-message exit {code}: {' '.join(str(got).split())[:200]}"
+            return message
+        self.receipt = got
+        return got["message"] if got.get("digest_ids") else message
+
+    def record(self) -> dict | None:
+        """The ledger's view: the attachment id, its program, the attached ids and state, or the gap (None when no
+        attachment was tried: a worker, or no program)."""
+        if self.program is None:
+            return None
+        got = self.receipt or {}
+        return {"id": self.id, "program": self.program, "digest_ids": list(got.get("digest_ids") or []),
+                "state": got.get("state") or ("unattached" if self.gap else "preparing"), "gap": self.gap,
+                "acknowledged": None}
+
+
+def digest_verb(name: str, request: dict) -> tuple[int | None, dict | str]:
+    """One ``oc.sh switchboard NAME --file F`` through ``oc_switchboard.run_verb`` (never the engine store) → (exit
+    code, its parsed JSON or its words); a child that cannot run is (None, why)."""
+    import tempfile
+    import oc_switchboard
+    handle, path = tempfile.mkstemp(prefix=f"oc-ask-{name}-", suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(request, out, ensure_ascii=False)
+        code, text = oc_switchboard.run_verb([name, "--file", path])
+    except Exception as e:  # noqa: BLE001 - an unavailable digest never holds the question
+        return None, str(e)
+    finally:
+        Path(path).unlink(missing_ok=True)
+    try:
+        return code, json.loads(text)
+    except (TypeError, ValueError):
+        return code, text
+
+
+def take_digest(attachment: dict | None, state: str, key: str) -> dict | None:
+    """The attached snapshot taken under the actual native message key (``return-message-receipt``): exactly its ids,
+    on ``delivered`` or ``pending``. → the attachment with ``acknowledged`` (and ``state_sent``, ``message_key``); an
+    attachment with no ids sends nothing. A lost acknowledgement stays False for a later --wait-on to repeat."""
+    if not attachment or not attachment.get("digest_ids"):
+        return attachment
+    code, got = digest_verb("return-message-receipt", {"schema_version": 1, "attachment_id": attachment["id"],
+                                                       "state": state, "message_key": key})
+    ok = code == 0 and isinstance(got, dict) and got.get("attachment_id") == attachment["id"]
+    return {**attachment, "state_sent": state, "message_key": key, "acknowledged": ok,
+            **({} if ok else {"receipt_gap": f"exit {code}: {' '.join(str(got).split())[:200]}"})}
 
 
 def resolve(handle: str) -> tuple[str, str, str | None, str | None]:
@@ -225,7 +317,7 @@ def waited(state: str, seconds: float, laps: int) -> str:
 
 
 def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: float = 0.0, clock=time.monotonic,
-                sleep=time.sleep, stamp: dict | None = None, check_context=None):
+                sleep=time.sleep, stamp: dict | None = None, check_context=None, attach=None):
     """Send the question ONCE, never into a turn in progress → (receipt uuid, state at send, record, notes).
     The steer path's gate (oc_steer.claude_gate) decides: `open` (idle, or its own turn closed while background tasks
     run) or `resume` (its process ended) sends; anything else (its own turn open, an input pending, starting, closing,
@@ -234,8 +326,9 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
     sends pass only_if_idle (the host refuses atomically, SeatBusy, and writes the question with priority "later"); an
     older host gets the ordinary Send behind this client-side gate. A turn that begins between the look and the send
     is refused with nothing delivered, and counts as busy. `check_context(record)` (the context guard) runs once,
-    before the first send. `stamp` rides on whichever send it takes when the host takes it. Raises Refused, Busy or
-    SeatError; a delivered message is never sent twice."""
+    before the first send. `attach` (QuestionDigest.prepare) gives the message actually sent, immediately before the
+    send, for a Conductor record its program's digest inside it. `stamp` rides on whichever send it takes when the host
+    takes it. Raises Refused, Busy or SeatError; a delivered message is never sent twice."""
     notes: list[str] = []
     only = oc_claude.host_sends_only_if_idle(host)
     t0 = clock()
@@ -258,13 +351,15 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
                 if check_context and not checked:
                     check_context(record)
                     checked = True
+                text = attach(message, conductor=record.get("role") == "conductor",
+                              program=record.get("program")) if attach else message
                 try:
                     if verdict == "open" and oc_backend.seat_busy({**record, "pending_recovery": None}):
-                        receipt = oc_steer.claude_send(host, eid, "open", record, message, out=notes.append,
+                        receipt = oc_steer.claude_send(host, eid, "open", record, text, out=notes.append,
                                                        stamp=stamp, **({"only_if_idle": True} if only else {}))
                         return (receipt["message_uuid"], waited("waiting in background", clock() - t0, laps), record,
                                 notes)
-                    sent = oc_claude.follow_up(eid, message, host=host, force=True, out=notes.append,
+                    sent = oc_claude.follow_up(eid, text, host=host, force=True, out=notes.append,
                                                ready_budget=max(60.0, deadline - clock()), stamp=stamp,
                                                **({"only_if_idle": True} if only else {}))
                     state = "idle" + (", its process had ended: resumed" if sent["resumed"] else "")
@@ -674,10 +769,11 @@ def agy_context_line(host, eid: str, record: dict) -> str:
 #   comment=Send one question to a live Antigravity (Neon) session with only_if_idle=True, --when-idle polling, Neon context guard, and typed SendBusy -> BusyRefused; never resends on a lost reply.,
 # ]
 def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float = 0.0, clock=time.monotonic,
-             sleep=time.sleep, stamp: dict | None = None, check_context=None):
+             sleep=time.sleep, stamp: dict | None = None, check_context=None, attach=None):
     """Send the question ONCE to a live Antigravity session with only_if_idle=True, never into a turn in progress ->
     (message_uuid, state at send, record, notes). Uses oc_steer.agy_gate and oc_agy.deliver(..., only_if_idle=True);
-    a typed SendBusy refusal becomes Busy (turn=True -> BusyRefused) when --when-idle expires or is 0.
+    a typed SendBusy refusal becomes Busy (turn=True -> BusyRefused) when --when-idle expires or is 0. `attach`
+    (QuestionDigest.prepare) gives the message actually sent, immediately before the send.
     Raises Refused, Busy or SeatError; a delivered message is never sent twice."""
     notes: list[str] = []
     if not oc_agy.supports_only_if_idle(host):
@@ -702,8 +798,10 @@ def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float 
                     check_context(record)
                     checked = True
                 mid = str(uuid.uuid4())
+                text = attach(message, conductor=oc_steer._is_agy_conductor(record),
+                              program=record.get("program")) if attach else message
                 try:
-                    receipt = oc_agy.deliver(host, eid, record["generation"], message, mid, stamp=stamp,
+                    receipt = oc_agy.deliver(host, eid, record["generation"], text, mid, stamp=stamp,
                                              only_if_idle=True)
                     from claude_headless import antigravity
                     base = "waiting in background" if antigravity.has_background_work(record) else "idle"
@@ -803,13 +901,14 @@ def wait_agy(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic,
 
 def send_opencode(sid: str, message: str, *, deadline: float = float("inf"), when_idle: float = 0.0,
                   clock=time.monotonic, sleep=time.sleep, stamp: dict | None = None,
-                  check_context=None) -> tuple[str, str, dict]:
+                  check_context=None, attach=None) -> tuple[str, str, dict]:
     """Send the question ONCE, never into a turn in progress → (msg_ id, state at send, session). Busy = listed in
     /api/session/active (a session waiting on its own background shell is not, so it is askable): refused at once
     (Busy), or with `when_idle` looked at again every POLL seconds for up to that long, within the deadline. The send is
     delivery "queue" (OpenCode never takes it inside a running turn: it opens a turn of its own), under its own msg_ id
     chosen first (new_message_id), `stamp` in its metadata; a lost reply is read back by that id (prompt_evidence),
-    never resent. `check_context(session)` (the context guard) runs before the send."""
+    never resent. `check_context(session)` (the context guard) runs before the send; `attach` (QuestionDigest.prepare)
+    then gives the message actually sent (a Conductor session's: its program's digest inside it)."""
     from oc_running import is_manager_session
     try:
         session = oc_session(sid)
@@ -835,10 +934,12 @@ def send_opencode(sid: str, message: str, *, deadline: float = float("inf"), whe
     state = waited("idle" if ok else "status unknown (queued: it opens a turn of its own)", clock() - t0, laps)
     if check_context:
         check_context(session)
+    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    text = attach(message, conductor=md.get("kind") == "conductor", program=md.get("program")) if attach else message
     mid = new_message_id(time.time() * 1000)
     try:
-        code, item = oc_prompt(sid, message, delivery="queue", id=mid, **({"metadata": {"stamp": stamp}} if stamp
-                                                                           else {}))
+        code, item = oc_prompt(sid, text, delivery="queue", id=mid, **({"metadata": {"stamp": stamp}} if stamp
+                                                                        else {}))
     except OSError as error:   # the reply was lost: the question may be in; read it back by its own id
         where, _ = prompt_evidence(sid, mid)
         if where == "missing":
@@ -1381,6 +1482,15 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     copy = 'live'
     entry = None
     known: dict = {}   # this question's ledger entry as its send wrote it (a re-wait reads it back)
+    attaching: QuestionDigest | None = None   # this send's digest attachment (a program Conductor's question)
+
+    def retake(found: dict) -> None:
+        """--wait-on: a digest snapshot whose receipt acknowledgement was lost is taken now, under the same
+        attachment and native key; the question itself is never sent again."""
+        att = found.get("attachment")
+        if isinstance(att, dict) and att.get("digest_ids") and att.get("acknowledged") is False:
+            found["attachment"] = take_digest(att, att.get("state_sent") or "delivered", att.get("message_key"))
+            ledger_save(found)
 
     def checking() -> bool:
         return bool(a.check_answer or known.get("check"))
@@ -1413,6 +1523,9 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
               f"re-attach: {rewait_of(mid)}", flush=True)
         extra = {"opened_turn": opened, "whenIdle": when_idle,
                  "check": {"model": model, "effort": effort} if a.check_answer else None}
+        if attaching is not None and (att := attaching.record()) is not None:
+            # the native outcome is known: the attached snapshot is taken under this question's own key
+            extra["attachment"] = take_digest(att, "pending" if sid.startswith("ses") else "delivered", mid)
         if a.no_record:
             entry = send_entry(sid, mid, question, state, asking, asked, extra)
             ledger_save(entry)
@@ -1438,6 +1551,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                 raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
             mid, question = a.wait_on, question_of(receipt.get("original") or "")
             known = ledger_entry(sid, mid) or {}
+            retake(known)
             state = known.get("state") or "asked in its own turn"
             verdict, text = wait_agy(host, sid, mid, deadline=deadline)
         else:
@@ -1447,10 +1561,11 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                 except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
                     reading = None
                 context_guard(sid, reading, force=a.force_context)
+            attaching = QuestionDigest(sid, program)
             try:
                 mid, state, record, notes = send_agy(host, sid, compose(question, asking), deadline=deadline,
                                                      when_idle=when_idle, check_context=guard,
-                                                     stamp=question_stamp(asking))
+                                                     stamp=question_stamp(asking), attach=attaching.prepare)
             except Busy as busy:
                 raise refused_busy(busy) from None
             sent(mid, state, named_socket or record.get("socket"), record.get("program"), opened=True)
@@ -1475,6 +1590,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
             else:
                 mid, question = a.wait_on, question_of(receipt.get("original") or "")
                 known = ledger_entry(sid, mid) or {}
+                retake(known)
                 state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
                 verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
         else:
@@ -1484,11 +1600,12 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                 except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
                     reading = None
                 context_guard(sid, reading, force=a.force_context)
+            attaching = QuestionDigest(sid, program)
             try:
                 mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline,
                                                         when_idle=when_idle, check_context=guard,
                                                         stamp=question_stamp(asking) if oc_claude.host_send_stamps(host)
-                                                        else None)
+                                                        else None, attach=attaching.prepare)
             except Busy as busy:
                 raise refused_busy(busy) from None
             sent(mid, state, named_socket or record.get("socket"), record.get("program"))
@@ -1513,6 +1630,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
             else:
                 question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
                 known = ledger_entry(sid, mid) or {}
+                retake(known)
                 # A question sent with the queue opened its own turn (the ledger says so); one sent before it, unknown.
                 verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid),
                                                           opened=known.get("opened_turn"))
@@ -1524,10 +1642,11 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                 except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
                     reading = None
                 context_guard(sid, reading, force=a.force_context)
+            attaching = QuestionDigest(sid, program)
             try:
                 mid, state, session = send_opencode(sid, compose(question, asking), deadline=deadline,
                                                     when_idle=when_idle, stamp=question_stamp(asking),
-                                                    check_context=guard)
+                                                    check_context=guard, attach=attaching.prepare)
             except Busy as busy:
                 raise refused_busy(busy) from None
             md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
