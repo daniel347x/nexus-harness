@@ -5273,12 +5273,13 @@ def conductor_fork_exit(run: Callable[[], int]) -> int:
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude or Antigravity (via oc_agy.wait_turn) the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
+#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude or Antigravity (via oc_agy.wait_turn) the HIT/MISS cache line and its final context, on OpenCode (U2's door, dark until its release) do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. When the fork is attempt 1 of an adopted manual handling action (read-only in the engine store, _adopted_manual_action) and ends without a page, its 4 says the engine reconciles it, retries once and hands the returns back only by its own notice — never to fork again or take the return (U3F-W1); every other fork keeps today's words. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
     printed · 2 still running at `max_s` · 4 needs attention (no account: `oc.sh seat info`, then a fresh fork with the
-    same returns and a note) · 5 UNKNOWN. The wait's own progress lines are printed only when no account follows (on
+    same returns and a note; for attempt 1 of an adopted manual handling action, the engine's own retry instead,
+    [ap:1AJIEE] §6.3, §6.5) · 5 UNKNOWN. The wait's own progress lines are printed only when no account follows (on
     OpenCode do_wait's prints are held for that, and printed at once if the wait raises)."""
     rearm = f"--fork {fork} --max {FORK_WAIT_MAX}"
     final: list[str] = []
@@ -5304,6 +5305,17 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
                 raise
             lines = held.getvalue().splitlines()
     report = final[-1].strip() if final else ""
+    adopted = _adopted_manual_action(fork) if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION) else None
+    if adopted is not None and not (code == oc_backend.EXIT_DONE and _names_page(report)):
+        for line in lines:   # spec [ap:1AJIEE] §§6.3, 6.5: the engine owns these returns; one handler, the engine
+            print(line, flush=True)
+        print(f"⚠️ Conductor fork {fork} ended without a page. It is attempt 1 of the engine's return action "
+              f"{adopted['action']}, which holds these returns: the engine reconciles it (a page this attempt already "
+              "landed is used), otherwise retries once by itself (attempt 2, its packet naming what this attempt "
+              "produced), and hands the returns back to you only by its own notice. Nothing for you to run now: start "
+              f"no fork for these returns and leave them to the engine (`oc.sh seat info {fork}` shows what this "
+              "attempt did).", flush=True)
+        return oc_backend.EXIT_ATTENTION
     if code == oc_backend.EXIT_DONE and report:
         print("── account ──", flush=True)
         print(report, flush=True)
@@ -5325,6 +5337,30 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
         return rang(fork, code, wait=rearm)
     return code
+
+
+def _adopted_manual_action(fork: str) -> dict | None:
+    """The engine's adopted manual handling action whose attempt 1 is Conductor fork `fork` (spec [ap:1AJIEE] §6.3:
+    the fork --self call transferred its delivered returns there), read read-only from the engine's store; None (today's
+    wait words) when there is no store, no such action, or it cannot be read."""
+    try:
+        from engine.store import Store, default_path
+        if not default_path().exists():
+            return None
+        from engine.switchboard.conductor_forks import manual_attempt_of
+        store = Store.reader()
+        try:
+            return manual_attempt_of(store, fork)
+        finally:
+            store.close()
+    except Exception:  # noqa: BLE001 — unreadable proves no adoption: the wait keeps today's words
+        return None
+
+
+def _names_page(report: str) -> bool:
+    """Whether a fork's last message names its page with the transport line the engine reads (CONDUCTOR PAGE)."""
+    from engine.switchboard.conductor_forks import PAGE_LINE
+    return bool(PAGE_LINE.search(report or ""))
 
 
 def conductor_fork_of(sid: str, claude: bool) -> bool:

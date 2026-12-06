@@ -231,6 +231,44 @@ def has_deliveries(store: Store, program, base) -> bool:
     return False
 
 
+def manual_attempt_of(store: Store, native_id) -> dict | None:
+    """The adopted manual handling action whose attempt 1 is the native fork ``native_id`` (the manual door's own
+    launch receipt, ``manual_launched``), read-only → ``{action, state, phase}``, or None: the fork is not an adopted
+    manual action's attempt 1 (WorkOrder [ap:LPP1YU] U3F-W1: its call's own wait then keeps today's words)."""
+    if not native_id or not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_actions'"):
+        return None
+    for r in store.read("SELECT id, state, evidence FROM sb_actions WHERE kind=? ORDER BY id DESC", (KIND,)):
+        try:
+            ev = json.loads(r["evidence"] or "{}")
+        except ValueError:
+            continue
+        launched = (ev.get("manual_launch") or {}) if isinstance(ev, dict) else {}
+        if (ev.get("entry") == "manual" and launched.get("attempt") == 1
+                and launched.get("native_id") == str(native_id)):
+            return {"action": r["id"], "state": r["state"], "phase": ev.get("phase")}
+    return None
+
+
+def startup_record(store: Store, program, base) -> dict | None:
+    """The newest startup inventory ``record_base_inventory`` holds for ``base`` in ``program`` (only startup records,
+    never an earlier fork action's inventory), read-only, or None. ``oc.sh conductor_loads summary --record`` reads it
+    to add the parts this call printed to the parts the same base was already printed of the same material."""
+    if not base or not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_actions'"):
+        return None
+    core = _core(program)
+    for r in store.read("SELECT id, program, evidence FROM sb_actions WHERE kind=? AND target=? ORDER BY id DESC",
+                        (KIND, str(base))):
+        if _core(r["program"]) != core:
+            continue
+        try:
+            ev = json.loads(r["evidence"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("record") == "base_inventory" and isinstance(ev.get("base_inventory"), dict):
+            return ev["base_inventory"]
+    return None
+
+
 # @beacon[
 #   id=engine-sb@record_base_inventory,
 #   slice_labels=opc-engine,

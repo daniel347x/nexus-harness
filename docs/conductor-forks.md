@@ -168,8 +168,11 @@ In an adopted program, when the Conductor's current input carries returns lane 2
 delivered, `fork --self` hands them to the program's handling action (joining an
 action that already holds them) and launches attempt 1 itself with the engine's
 packet once the action's turn comes. The engine settles the page; a retry goes
-through the return door. With nothing delivered, or in an unadopted program, the
-call is the manual fork, unchanged.
+through the return door. The call still waits on its fork, but if attempt 1 ends
+without an account or a page, its words (exit 4) say the engine retries once and
+hands the returns back only by its own notice: never to fork again or to take the
+return. With nothing delivered, or in an unadopted program, the call is the
+manual fork, unchanged.
 
 ## Adoption
 

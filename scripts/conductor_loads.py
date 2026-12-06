@@ -736,16 +736,22 @@ def resident_set(context: dict, manifest: dict) -> dict:
 CARD = "generated_card"
 
 
+def _witness_line(span) -> str:
+    """One delivered span's exact witness line (source, selector, lines, digest, revision), without its newline."""
+    selector = span.get("selector") or {}
+    boundary = selector.get("heading") or ",".join(selector.get("keys") or selector.get("symbols") or []) or ""
+    return (f"### {span['source']} · {selector.get('kind', 'note')}{' · ' + boundary if boundary else ''} · "
+            f"lines {span['start_line']}–{span['end_line']} · sha256 {span['source_digest']} · "
+            f"revision {span['revision_or_modified']}")
+
+
 def _render(spans) -> str:
     """Delivered spans as text, each under its exact witness line (source, selector, lines, digest, revision)."""
-    out = []
-    for span in spans:
-        selector = span.get("selector") or {}
-        boundary = selector.get("heading") or ",".join(selector.get("keys") or selector.get("symbols") or []) or ""
-        out.append(f"### {span['source']} · {selector.get('kind', 'note')}{' · ' + boundary if boundary else ''} · "
-                   f"lines {span['start_line']}–{span['end_line']} · sha256 {span['source_digest']} · "
-                   f"revision {span['revision_or_modified']}\n{span.get('text', '')}")
-    return "\n".join(out)
+    return "\n".join(f"{_witness_line(span)}\n{span.get('text', '')}" for span in spans)
+
+
+def _lines(text: str, owner=None) -> list[tuple]:
+    return [(line, owner) for line in text.splitlines(keepends=True)]
 
 
 def _card_witness(card) -> str:
@@ -763,20 +769,30 @@ def _entry_key(source, selector) -> str:
 #   id=conductor-loads@startup_material,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=An adopted fresh minimal base's startup (contract 1AJIEE §6.7): the selected non_relay or running_relay profile resolved from recorded pointers to ordered deduplicated whole bodies and exact sections, the full baton, the whole-note decision set and the generated card, under INIT's substitution with its two titles-only peeks; returns the text and the base inventory of exact witnesses. Never the resident-set addition; gaps stay named.,
+#   comment=An adopted fresh minimal base's startup (contract 1AJIEE §6.7): the selected non_relay or running_relay profile resolved from recorded pointers to ordered deduplicated whole bodies and exact sections, the full baton, the whole-note decision set and the generated card, under INIT's substitution with its two titles-only peeks; returns the text, its line segments (each source line owned by its exact version, so startup_parts can cut it into parts that each arrive whole) and the base inventory of exact witnesses. Never the resident-set addition; gaps stay named, the two decision inputs the adapter does not read (the accepted-frontier chronology, memory-cited DECISIONs) included.,
 # ]
 def startup_material(context: dict, manifest: dict) -> dict:
     """§6.7's profile as delivered material plus the inventory a base that holds it can prove.
 
     ``context`` carries the recorded pointers ``profile_selectors`` reads and ``sources`` (documents by handle,
     including the card's canonical tables and heading sources). ``inventory`` lists each standing entry's exact
-    witness by source and selector, the baton's and the card's; nothing here decides what the base read."""
+    witness by source and selector, the baton's and the card's; nothing here decides what the base read.
+    ``segments`` is the text line by line, each source line owned by ``((source, digest, revision), line)``: what
+    ``startup_parts`` cuts into parts and ``printed_inventory`` reads back."""
     selection = profile_selectors(context, manifest)
     unavailable = list(selection["unavailable"])
     rows = selection["selectors"]
     requirements, delivery = _resolve(rows, context, [], manifest, unavailable)
     card = summary_card(_mapping(context.get("sources")), manifest)
     unavailable += [{**gap, "card": True} for gap in card["unavailable"]]
+    inputs = context.get("decision_inputs")
+    for key, what in (("unabsorbed", "the accepted-frontier chronology (the DECISION roots not yet absorbed by an "
+                                     "accepted PREFIX or FINAL)"),
+                      ("live_sources", "the DECISIONs cited as sources by live memory (threads, rules, owed items, "
+                                       "last_human_ruling, next_step, handoff)")):
+        if isinstance(inputs, dict) and key not in inputs:
+            unavailable.append({"source": "decisions", "reason": f"{what} was not read by this command; read those "
+                                                                 "DECISIONs whole as INIT's loading batches say."})
     state_handles = {_key(_reference(value)) for value in _items(context.get("state_source"))
                      if isinstance(value, (str, dict))}
     entries, baton = [], None
@@ -796,12 +812,24 @@ def startup_material(context: dict, manifest: dict) -> dict:
               "startup; the card supplies the row inventory and does not waive a required body's applicable read.",
               "INIT's titles-only peeks, unchanged: " + "; ".join(
                   f"{peek['handle']} (recursive, child Dock descent stopped)" for peek in selection["peeks"]), ""]
-    text = "\n".join(header) + _render(delivery) + "\n\n## Generated mechanical card\n" + card["text"] + "\n"
+    # the text, line by line: "\n".join(header) + _render(delivery) + the card + the named gaps, each source line owned
+    segments = _lines("\n".join(header))
+    for number, span in enumerate(delivery):
+        segments += ([("\n", None)] if number else []) + [(_witness_line(span) + "\n", None)]
+        version = (span["source"], span["source_digest"], span["revision_or_modified"])
+        segments += [(line, (version, span["start_line"] + offset))
+                     for offset, line in enumerate(span.get("text", "").splitlines(keepends=True))]
+    segments += _lines("\n\n## Generated mechanical card\n")
+    card_version = (CARD, card["source_digest"], card["source_digest"])
+    segments += [(line, (card_version, offset + 1)) for offset, line in enumerate(card["text"].splitlines(keepends=True))]
+    segments.append(("\n", None))
     if unavailable:
-        text += "\n## Not obtained (named gaps; read these before relying on them)\n" + "\n".join(
-            f"- {gap.get('source', gap.get('rule'))}: {gap.get('reason')}" for gap in unavailable) + "\n"
+        segments += _lines("\n## Not obtained (named gaps; read these before relying on them)\n" + "\n".join(
+            f"- {gap.get('source', gap.get('rule'))}: {gap.get('reason')}" for gap in unavailable) + "\n")
+    text = "".join(piece for piece, _ in segments)
     witnesses = [entry["witness"] for entry in entries] + [card_witness]
-    return {"profile": selection["profile"], "text": text, "delivery": delivery, "requirements": requirements,
+    return {"profile": selection["profile"], "text": text, "segments": segments, "delivery": delivery,
+            "requirements": requirements,
             "peeks": selection["peeks"], "card": {"source_digest": card["source_digest"], "witness": card_witness,
                                                   "text": card["text"], "sources": card["sources"]},
             "inventory": {"profile": selection["profile"], "entries": entries, "baton": baton,
@@ -809,6 +837,102 @@ def startup_material(context: dict, manifest: dict) -> dict:
                           "witnesses": witnesses},
             "decisions": [row.get("handle") for row in rows if row.get("id") == "decisions"],
             "unavailable": unavailable, "resolution": "supplied_sources" if context.get("sources") else "selectors_only"}
+
+
+PART_UNITS = 30_000
+"""Claude Code shows a Bash result inline up to 30,000 characters (counted here in UTF-16 units, as it counts them)."""
+PART_BYTES = 51_200
+"""The OpenCode tool-output guard stubs a result over 51,200 bytes ([ap:8U33GB])."""
+PART_RESERVE = 2_000
+"""Room in every part, under both limits, for its own header line, its next-part line and the record line."""
+
+
+def _units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _pieces(text: str, units: int, octets: int) -> list[str]:
+    """``text`` whole when it fits a part's body, else cut in order into pieces that each fit (a line longer than a
+    part is the only thing ever cut inside a line; nothing is dropped)."""
+    if _units(text) <= units and len(text.encode("utf-8")) <= octets:
+        return [text]
+    out, start, used_u, used_b = [], 0, 0, 0
+    for index, char in enumerate(text):
+        cu, cb = _units(char), len(char.encode("utf-8"))
+        if index > start and (used_u + cu > units or used_b + cb > octets):
+            out.append(text[start:index])
+            start, used_u, used_b = index, 0, 0
+        used_u, used_b = used_u + cu, used_b + cb
+    out.append(text[start:])
+    return out
+
+
+# @beacon[
+#   id=conductor-loads@startup_parts,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=U3F-W2 (WorkOrder LPP1YU, contract 1AJIEE §6.7): cuts a fresh base's startup material, in order and whole, into parts that each arrive whole in one tool result its runtime shows inline (Claude Code's 30,000 characters and the OpenCode guard's 51,200 bytes, less room for each part's own lines), at line boundaries; only a line longer than a part is cut inside itself. A delivery shape, not a limit: the total is never capped, the parts concatenate to the exact text, and each records which source lines it carries so printed_inventory names only spans printed whole.,
+# ]
+def startup_parts(material: dict, *, units: int = PART_UNITS, octets: int = PART_BYTES) -> dict:
+    """``startup_material``'s text as ordered parts → ``{material_sha256, count, parts: [{number, header, body}]}``
+    (plus the private ``_coverage``: each owned source line → the parts that carry it). The bodies concatenate to the
+    material's exact text; each part's header names its place, the material's digest and the span it continues."""
+    body_u, body_b = units - PART_RESERVE, octets - PART_RESERVE
+    cut: list[list[tuple]] = [[]]
+    used_u = used_b = 0
+    for text, owner in material["segments"]:
+        for piece in _pieces(text, body_u, body_b):
+            pu, pb = _units(piece), len(piece.encode("utf-8"))
+            if cut[-1] and (used_u + pu > body_u or used_b + pb > body_b):
+                cut.append([])
+                used_u = used_b = 0
+            cut[-1].append((piece, owner))
+            used_u, used_b = used_u + pu, used_b + pb
+    digest = hashlib.sha256(material["text"].encode("utf-8")).hexdigest()
+    coverage: dict = {}
+    parts = []
+    for number, pieces in enumerate(cut, 1):
+        for _, owner in pieces:
+            if owner is not None:
+                coverage.setdefault(owner, set()).add(number)
+        header = f"## Startup material · part {number} of {len(cut)} · material sha256 {digest[:16]}"
+        first = pieces[0][1] if pieces else None
+        before = cut[number - 2][-1][1] if number > 1 and cut[number - 2] else None
+        if first is not None and before is not None and first[0] == before[0]:
+            where = "within" if first == before else "at"
+            name = "the generated card" if first[0][0] == CARD else first[0][0]
+            header += f" · continues {name} {where} its line {first[1]}"
+        parts.append({"number": number, "header": header, "body": "".join(piece for piece, _ in pieces)})
+    return {"material_sha256": digest, "count": len(cut), "parts": parts, "_coverage": coverage}
+
+
+# @beacon[
+#   id=conductor-loads@printed_inventory,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=U3F-W2: the startup inventory a base holds after the given parts of startup_parts were printed into it: only standing spans every line of which a printed part carried, the baton only when its span is among them, the card only when all its lines were printed, with the parts named (material digest, count, printed). What summary --record records, so a fork's packet subtracts only what reached its base.,
+# ]
+def printed_inventory(material: dict, layout: dict, printed) -> dict:
+    """``material``'s inventory narrowed to what the printed parts carried whole (see ``startup_parts``)."""
+    printed = {int(p) for p in printed if 1 <= int(p) <= layout["count"]}
+    coverage = layout["_coverage"]
+    inventory = material["inventory"]
+
+    def whole(version, start, end) -> bool:
+        return all(coverage.get((version, line), {0}) <= printed for line in range(start, end + 1))
+    entries = [deepcopy(e) for e in inventory["entries"]
+               if whole((e["source"], e["source_digest"], e["revision_or_modified"]), e["start_line"], e["end_line"])]
+    card_version = (CARD, inventory["card"]["source_digest"], inventory["card"]["source_digest"])
+    card_lines = [parts for (version, _), parts in coverage.items() if version == card_version]
+    card = bool(card_lines) and all(parts <= printed for parts in card_lines)
+    baton = inventory.get("baton")
+    held = {"profile": inventory["profile"], "entries": entries,
+            "baton": deepcopy(baton) if baton and any(e["witness"] == baton["witness"] for e in entries) else None,
+            "witnesses": [e["witness"] for e in entries] + ([inventory["card"]["witness"]] if card else []),
+            "parts": {"material_sha256": layout["material_sha256"], "of": layout["count"], "printed": sorted(printed)}}
+    if card:
+        held["card"] = deepcopy(inventory["card"])
+    return held
 
 
 def chunk_text(chunk: dict, manifest: dict, retained: list[str]) -> str:
@@ -944,7 +1068,8 @@ def packet_material(context: dict, manifest: dict, *, base_inventory: dict | Non
         lines.append(f"The generated card is inherited unchanged (sha256 {card_now['source_digest']}).")
         card_state = "inherited"
     elif held:
-        lines.append(f"changed: the generated card · prior sha256 {str(card_before)} · current sha256 "
+        prior = f"prior sha256 {card_before}" if card_before else "prior none (your base's recorded inventory holds no card)"
+        lines.append(f"{'changed' if card_before else 'new'}: the generated card · {prior} · current sha256 "
                      f"{card_now['source_digest']} (a standing-source delta, whole)\n{card_now['text']}")
         card_state = "replaced"
     else:

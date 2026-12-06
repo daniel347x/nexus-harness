@@ -109,13 +109,19 @@ a fork's reads never update its sleeping base. If the
 material cannot be assembled, the packet names why and keeps the whole baton
 and the focused self-fetch.
 
-`oc.sh conductor_loads summary PROGRAM [--json]` prints the startup material
-(`--init-model-page` supplies INIT's model rule; `--running-relay` selects the
-second profile); `--json` adds the inventory. With `--record`, run in an
-adopted fresh base's own turn (or with `--base SESSION`), it also records the
-printed inventory as that base's startup record: one settled `fork_return` row
-in the engine store, keyed by the base's native session, never a handling
-action. `oc.sh conductor_loads chunk
+`oc.sh conductor_loads summary PROGRAM [--part N] [--json]` prints the startup
+material (`--init-model-page` supplies INIT's model rule; `--running-relay`
+selects the second profile); `--json` adds the inventory. It prints it in parts
+(`startup_parts`), each small enough to arrive whole in one tool result its
+runtime shows inline (Claude Code's 30,000 characters, the OpenCode guard's
+51,200 bytes): `--part N` prints part N (default 1), and every part but the last
+ends with the exact command for the next. The parts together are the whole
+material; nothing is capped. With `--record`, run in an adopted fresh base's own
+turn (or with `--base SESSION`), it records exactly the parts printed into that
+base, this one and those of the same material already recorded for it
+(`printed_inventory`: a span counts once every line of it was printed), as that
+base's startup record: one settled `fork_return` row in the engine store, keyed
+by the base's native session, never a handling action. `oc.sh conductor_loads chunk
 PROGRAM --context-file ABSOLUTE_JSON_PATH [--json]` prints one act chunk for the
 act context in the file (optionally with `retained` witnesses); off, lane 2 and
 an unknown act use this same command. Apart from `--record`, both only read
