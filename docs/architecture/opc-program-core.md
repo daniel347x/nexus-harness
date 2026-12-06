@@ -135,8 +135,10 @@ record or birth was projected successfully.
 
 The SQLite store uses WAL and `synchronous=FULL`; `Store.write` commits its
 transaction. The kind tables survive `meta rebuild`. Hourly index pruning removes
-old quiet ended / archived sessions outside live programs after thirty days;
-engine events have a thirty-day window. Neither operation reaps native sessions.
+quiet session rows older than thirty days when their program is absent or its
+stored status is neither `running` nor `halted`. The SQL does not additionally
+check native phase or archived state. Engine events have a thirty-day window.
+Neither operation reaps native sessions.
 Durable kinds and retype history have no automatic retention deletion here.
 Per-program diary and shape files are rebuildable exports, not decision inputs.
 
@@ -184,6 +186,8 @@ through ordinary node / Anchor Point reads. Ask Program Core:
 Stored rows carry AP, kind, vocabulary version, program, node / carrier count,
 refs, source / rule, typing actor and clocks. No row contains a Result-body hash,
 native terminal generation or joint history / rows ingestion receipt.
+`scripts/memory/labels.py:kind_of_title` projects these kinds onto the Desk's
+retrieval categories: its `socket` to `result` mapping is not completion evidence.
 
 Historical inference judges only absent APs, in the fixed order tag, exact title,
 gate facts, first YAML key, then position, otherwise unknown. Stored `source`
