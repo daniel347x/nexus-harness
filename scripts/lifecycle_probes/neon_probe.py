@@ -682,7 +682,7 @@ class AssertionRun:
                     if row["lifetime_s"] is None and process.poll() is not None:
                         row.update(exit_code=process.returncode, ended_at=utc(),
                                    lifetime_s=elapsed - row["start_offset_s"])
-                time.sleep(min(1, max(0, 60 - elapsed)))
+                time.sleep(min(self.args.interval, max(0, 60 - elapsed)))
             after = self.call("health")
             elapsed = time.monotonic() - started
             for process, row in zip(processes, status):
@@ -712,7 +712,7 @@ class AssertionRun:
         result = {"label": label, "seconds": elapsed, "waiter_count": waiters, "waiters": status,
                   "before": before, "after": after, "verb_delta": delta,
                   "antigravity": antigravity, "slow_step_delta": slow, "lifecycle": lifecycle,
-                  "waiter_lifetime_basis": "Observed process exit with one-second sampling; "
+                  "waiter_lifetime_basis": "Observed process exit at the configured sampling interval; "
                                            "a still-running observer is terminated after the measured window.",
                   "aggregate_rpc_ms_per_antigravity_call": (
                       antigravity["total_ms"] / antigravity["count"] if antigravity.get("count") else None)}
