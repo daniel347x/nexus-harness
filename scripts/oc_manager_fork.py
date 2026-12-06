@@ -565,7 +565,7 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
 #   id=oc-manager-fork@start_conductor_return,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=An OpenCode Conductor's return-triggered fork (U3 P2, spec [ap:1AJIEE] §6.3-§6.4), reached through oc_seat.start_return_conductor_fork from the engine's armed action: admits only its program's live registry-bound Conductor with a completed turn and an unchanged boundary, then the Manager door's native transaction with the action key as the call (start lock, one action one fork with adoption on replay and an input conflict on a different candidate, allocate before the settled history, the boundary/metadata readback with the source-input race retained never replayed, --variant by set_model, first send of the stored packet through the common prompt, launch PATCH) with the return identity metadata (fork_point return, fork_action/fork_attempt/fork_creation_key/fork_return_ids; no fabricated fork_call or fork_entry). A base whose turn is open raises conductor_fork_return.Pending: the action stays pending, no attempt spent.,
+#   comment=An OpenCode Conductor's return-triggered fork (U3 P2, spec [ap:1AJIEE] §6.3-§6.4), reached through oc_seat.start_return_conductor_fork from the engine's armed action: admits only its program's live registry-bound Conductor with a completed turn and an unchanged boundary, then the Manager door's native transaction with the action key as the call (start lock, one action one fork with adoption on replay and an input conflict on a different candidate, allocate before the settled history, the boundary/metadata readback with the source-input race retained never replayed, --variant by set_model, first send of the stored packet through the common prompt, launch PATCH) with the return identity metadata (fork_point return, fork_action/fork_attempt/fork_creation_key/fork_return_ids; no fabricated fork_call or fork_entry). A base whose turn is open raises conductor_fork_return.Pending (the action stays pending, no attempt spent); a settled base whose history moved past the arm raises its BoundaryMoved, and the engine re-arms the same attempt on the current boundary (W10).,
 # ]
 def start_conductor_return(*, record, seat=None):
     """Fork an OpenCode Conductor at a worker's return, on the engine's proved return action (oc_seat fork
@@ -632,9 +632,10 @@ def start_conductor_return(*, record, seat=None):
     if busy or inbox:
         raise conductor_fork_return.Pending(f"{me} is still working or holds a pending input; the base's turn must "
                                             "settle first")
-    if newest != boundary:
-        raise conductor_fork_return.Pending(f"{me}'s history moved past the armed boundary {boundary} (its newest "
-                                            f"message is {newest}); the base's turn must settle and the arm re-bind")
+    if newest != boundary:   # settled (not busy, no inbox) but moved on: the engine re-binds the same attempt (W10)
+        raise conductor_fork_return.BoundaryMoved(
+            f"{me}'s history moved past the armed boundary {boundary} (its newest message is {newest}); the arm "
+            "re-binds to the current completed boundary", boundary=boundary, newest=newest)
     model = dict(session.get("model") or {})
     if record.get("variant"):
         model["variant"] = record["variant"]
