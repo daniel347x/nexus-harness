@@ -945,7 +945,7 @@ class RestartLifecycle:
     #   id=opc@RestartLifecycle.compact_store,
     #   slice_labels=opc-rows,opc-claude-restart,opc-host-store,
     #   kind=ast,
-    #   comment=Guarded-only offline maintenance compaction after proved Claude native absence and free host.lock (native_absence checks Claude owners only, not Neon ACP processes): commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction (physically compacting the shared host.sqlite3 file including agy_* tables, plus offline rows.sqlite3 compaction on a separate connection); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
+    #   comment=Guarded-only offline maintenance compaction after proved Claude native absence and free host.lock (native_absence checks Claude owners only, not Neon ACP processes): commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction, with a wal_checkpoint(TRUNCATE) before it and again after a passing integrity_check so the WAL file is given back (physically compacting the shared host.sqlite3 file including agy_* tables, plus offline rows.sqlite3 compaction on a separate connection); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
     # ]
     def compact_store(self):
         """Convert/VACUUM host.sqlite3 on owner.store.db outside a transaction (plus offline rows.sqlite3)."""
@@ -984,6 +984,10 @@ class RestartLifecycle:
             db.execute('PRAGMA auto_vacuum=INCREMENTAL')
             db.execute('VACUUM')
             integrity = [row[0] for row in db.execute('PRAGMA integrity_check').fetchall()]
+            if integrity == ['ok']:
+                # Desk-344: VACUUM wrote every page into the WAL; copy them back and truncate the file in this same
+                # host-down window, so the WAL does not stay as large as the database (the rows path is unchanged).
+                db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             host_after = self._db_stats(db, host_path, is_host=True)
             host_after['integrity_ok'] = (integrity == ['ok'])
             if not host_after['integrity_ok']:

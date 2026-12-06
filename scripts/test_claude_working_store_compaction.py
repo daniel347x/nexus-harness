@@ -434,3 +434,36 @@ def test_compaction_guarded_boundary_and_group_syncer_reclaim(tmp_path, monkeypa
             os.close(host.host_lock)
 
     asyncio.run(group_scenario())
+
+
+def test_wal_size_limit_and_post_vacuum_truncate(tmp_path, monkeypatch):
+    """Desk-344: every Store opens host.sqlite3 with journal_size_limit 64 MiB (so a restarted log truncates a grown
+    WAL file), and guarded --compact-store checkpoints with TRUNCATE again after VACUUM and a passing integrity_check,
+    so the WAL that VACUUM filled is given back in the same host-down window instead of staying database-sized."""
+    from claude_headless import store as store_module
+
+    assert store_module.HOST_WAL_LIMIT == 67108864
+    fresh = Store(tmp_path / 'fresh')
+    try:
+        assert fresh.db.execute('PRAGMA journal_size_limit').fetchone()[0] == 67108864
+    finally:
+        fresh.db.close()
+
+    h = _make_guarded_harness(tmp_path, monkeypatch, 'wal-limit')
+    with restart_state.journal(h.state_root) as owner:  # the restart owner's Store gets the same limit
+        st = owner.store
+        assert st.db.execute('PRAGMA journal_size_limit').fetchone()[0] == 67108864
+        sid = str(uuid.uuid4())
+        with st.batch():
+            for i in range(60):
+                st.event(sid, 1, 'native_frame', {'type': 'stream_event', 'pad': 'Z' * 4096})
+        before_head = st.event_head()
+
+    result = _invoke_guarded(h, compact_store=True)
+    assert result['service']['state'] == 'ready' and result['requested_transition'] == 'succeeded'
+    comp = result['compaction']
+    assert comp['state'] == 'completed'
+    assert comp['host']['after']['integrity_ok'] is True
+    assert comp['host']['after']['event_head'] == before_head
+    # Without the post-VACUUM TRUNCATE the WAL holds every page VACUUM rewrote (about the database's size).
+    assert comp['host']['after']['wal_bytes'] == 0
