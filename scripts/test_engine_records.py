@@ -18,8 +18,8 @@ def test_schema_is_independent_additive_and_survives_index_rebuild():
         records.ensure(store)
         records.ensure(store)
         assert {r["name"]: r["version"] for r in store.read("SELECT * FROM engine_schema")} == {
-            "engine": len(ENGINE_SCHEMA), "meta.index": 3, "meta.records": 1,
-        }
+            "engine": len(ENGINE_SCHEMA), "meta.index": len(index.SCHEMA), "meta.records": 1,
+        }                                               # the index's own declared steps (4 since U05's attributed landing)
         with store.write("meta") as tx:
             assert records.put(tx, [typed()]) == 1
             assert records.put(tx, [typed(kind="decision")]) == 0
