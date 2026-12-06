@@ -29,13 +29,14 @@ from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
                      SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, coded, error_object, failure_envelope)
-from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
+from .store import FORGET_TABLES, JUNK_TABLES, LEGACY_CHILD_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
 from .supervision import (Supervisor, activity_event, clear_stale_native_markers, quota_halt_active, usage_lockout,
                           user_origin)
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
-from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
+from .rows import (SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page,
+                   ROW_PAGE_EVENTS, retirement_plan, stream_header)
 from .root_search import judge as judge_root_search
 from .delete_guard import check as check_delete
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
@@ -1308,7 +1309,7 @@ class NativeSession:
     #   id=opc@NativeSession.frame,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Ingest one stdout frame: parse, journal small native_frame metadata and raw byte coordinates into events while raw JSON stays in stdout.bin, update activity timestamps (excluding host-provoked replies), then project native state and call clocks; stream events also feed durable rows.,
+    #   comment=Ingest one stdout frame: parse, journal small native_frame metadata plus detail.source_index (via shared stream_header) and raw byte coordinates into events while raw JSON stays in stdout.bin, update activity timestamps (excluding host-provoked replies), then project native state and call clocks; stream events also feed durable rows.,
     # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -1333,6 +1334,8 @@ class NativeSession:
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
         detail = {key: event.get(key) for key in ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}
+        if kind == 'native_frame':
+            detail['source_index'] = stream_header(text, event)
         cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
         self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
@@ -1365,7 +1368,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,opc-rows,
     #   kind=ast,
-    #   comment=Project native-frame operating state (distinct from row projection): isolates Agent scopes, consumes stream_event boundaries for usage/completed_call, early tool tracking, settlement resets and context_revision, dispatches control_request to permission, tracks same-key Workflowy outcomes and annual-auth turn activity; ignores system/thinking_tokens and never treats synthetic diagnostics as model/usage witnesses.,
+    #   comment=Project native-frame operating state (distinct from row projection): isolates Agent scopes, consumes stream_event boundaries for usage/completed_call, early tool tracking, settlement resets and context_revision, enumerates all initialize/readback pending arrays with exact outer-frame source_path into permission, tracks same-key Workflowy outcomes and annual-auth turn activity; ignores system/thinking_tokens and never treats synthetic diagnostics as model/usage witnesses.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1517,8 +1520,9 @@ class NativeSession:
                         for envelope, path in ((response, ('response', key)),
                                 (body, ('response', 'response', key))):
                             if envelope.get(key):
-                                for pending_request, pending_raw in array_items_raw(member_raw(text, *path)):
-                                    self.permission(pending_request, pending_raw, cursor)
+                                for idx, (pending_request, pending_raw) in enumerate(
+                                        array_items_raw(member_raw(text, *path))):
+                                    self.permission(pending_request, pending_raw, cursor, source_path=(*path, idx))
                 elif control['subtype'] == 'initialize':
                     body = response.get('response', {})
                     native_state = body.get('session_state')
@@ -1552,11 +1556,15 @@ class NativeSession:
                             detail={'reason': 'native initialize did not confirm the admitted annual route'
                                     if annual else 'native initialize did not confirm Max'}, attention=True)
                     # Official initialize redelivery envelopes use the same request
-                    # shape. Transplant their lexical inputs, not decoded float values.
+                    # shape. Transplant their lexical inputs, not decoded float values,
+                    # and enumerate every element before filtering so source_path index is exact.
                     for key in ('pending_permission_requests', 'pending_user_dialog_requests'):
-                        if response.get(key):
-                            for pending, pending_raw in array_items_raw(member_raw(text, 'response', key)):
-                                self.permission(pending, pending_raw, cursor)
+                        for envelope, path in ((response, ('response', key)),
+                                (body, ('response', 'response', key))):
+                            if isinstance(envelope, dict) and envelope.get(key):
+                                for idx, (pending, pending_raw) in enumerate(
+                                        array_items_raw(member_raw(text, *path))):
+                                    self.permission(pending, pending_raw, cursor, source_path=(*path, idx))
         elif typ == 'user' and event.get('isReplay'):
             mid = event.get('uuid')
             receipt = self.store.get('receipts', self.sid, mid)
@@ -1884,13 +1892,13 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,opc-rows,
     #   kind=ast,
-    #   comment=Answer lexical permissions (routing hook_callback to the same permissions table), emit a permission_request incident carrying request_raw, and persist permissions.body with request_raw, input_raw, response_raw and Workflowy updated_input_raw for cross-generation duplicate replay; merges cached Workflowy associations without resetting live state and applies root-search/delete-guard fallback when PreToolUse never answered.,
+    #   comment=Answer lexical permissions (routing hook_callback with source_path to the same permissions table), emit a permission_request incident carrying typed request_ref (not duplicated request_raw), and persist compact canonical v2 permissions.body with response_raw, original Workflowy association once and request_ref/SHA-256; checks cross-generation duplicates via view='decision' hash comparison without raw reads and applies root-search/delete-guard fallback when PreToolUse never answered.,
     # ]
-    def permission(self, event, text, cursor, *, workflowy_capability=None):
+    def permission(self, event, text, cursor, *, workflowy_capability=None, source_path=()):
         """Replay exact decisions only after associating their original invocation with this observer."""
         request = event.get('request', {})
         if request.get('subtype') == 'hook_callback':
-            return self.hook_callback(event, text, cursor)
+            return self.hook_callback(event, text, cursor, source_path=source_path)
         rid = event.get('request_id')
         self.reset_settlement()
         pending = dict(self.record.get('pending_native_requests') or {})
@@ -1912,8 +1920,11 @@ class NativeSession:
                     and request.get('tool_use_id') not in self.root_search_hooked else None)
         denial = refusal.message if refusal else (deleting.message if deleting and deleting.deny else None)
         behavior = 'deny' if denial else 'allow'
+        req_raw = member_raw(text, 'request')
+        req_hash = hashlib.sha256(req_raw.encode('utf-8')).hexdigest()
+        req_ref = {'cursor': cursor, 'path': [*source_path, 'request'], 'sha256': req_hash}
         self.host.supervisor.incident(self.record, 'permission_request', source_cursor=cursor,
-            mids=sorted(self.pending), detail={'request_id': rid, 'request_raw': member_raw(text, 'request'),
+            mids=sorted(self.pending), detail={'request_id': rid, 'request_ref': req_ref,
                 'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
                 'behavior': behavior if request.get('subtype') == 'can_use_tool' else 'not_automatically_answered'})
         if request.get('subtype') != 'can_use_tool' or not isinstance(rid, str):
@@ -1923,7 +1934,7 @@ class NativeSession:
             self.host.supervisor.incident(self.record, 'unsupported_control_request', 'escalate', cursor,
                 sorted(self.pending), {'request_id': rid, 'subtype': request.get('subtype')}, True)
             return
-        previous = self.store.permission(self.sid, self.generation, rid)
+        previous = self.store.permission(self.sid, self.generation, rid, view='decision')
         if previous:
             invocation = previous.get('workflowy_invocation')
             if invocation:
@@ -1937,7 +1948,7 @@ class NativeSession:
                 self.workflowy_invocations.merge_cached(previous, outcomes)
             self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
                        'original_cursor': previous['request_cursor'],
-                       'changed_request': previous['request_raw'] != member_raw(text, 'request')})
+                       'changed_request': previous.get('request_hash') != req_hash})
             self.enqueue(previous['response_raw'].encode('utf-8') + b'\n', 'permission',
                          {'request_id': rid, 'duplicate': True})
             return
@@ -1945,7 +1956,7 @@ class NativeSession:
                 and self.record.get('workflowy_readiness_required')
                 and workflowy_capability is None):
             if rid not in self.workflowy_permission_tasks:
-                task = asyncio.create_task(self.workflowy_permission(event, text, cursor))
+                task = asyncio.create_task(self.workflowy_permission(event, text, cursor, source_path=source_path))
                 self.workflowy_permission_tasks[rid] = task
                 self.control_tasks.add(task)
                 task.add_done_callback(self.control_tasks.discard)
@@ -1984,7 +1995,7 @@ class NativeSession:
                 json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
         body = {'request_id': rid, 'request_cursor': cursor,
                 'decision_generation': self.generation,
-                'request_raw': member_raw(text, 'request'), 'input_raw': input_raw,
+                'request_raw': req_raw, 'input_raw': input_raw,
                 'input_present': input_present,
                 'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
                 'reason_fields': {key: value for key, value in request.items()
@@ -1996,7 +2007,7 @@ class NativeSession:
                 **({'workflowy_recovery_error': recovery_error} if recovery_error else {}),
                 **({'root_search': refusal.record()} if refusal else {}),
                 **({'delete_guard': deleting.record} if deleting else {})}
-        self.store.permission(self.sid, self.generation, rid, body)
+        self.store.permission(self.sid, self.generation, rid, body, view='decision', request_ref=req_ref)
         if not input_present:
             self.event('permission_input_absent', {'request_id': rid, 'frame_cursor': cursor,
                        'behavior': 'allow', 'updated_input': 'omitted; no original input supplied'})
@@ -2012,9 +2023,9 @@ class NativeSession:
     #   id=opc@NativeSession.workflowy_permission,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Waits for Workflowy capability on the generation's endpoint while stdout keeps draining; an unresolved reissue first restores its native transport/catalog and keeps the same key without repeating semantic work.,
+    #   comment=Waits for Workflowy capability on the generation's endpoint while stdout keeps draining and preserves outer-frame source_path across async capability probes; an unresolved reissue first restores its native transport/catalog and keeps the same key without repeating semantic work.,
     # ]
-    async def workflowy_permission(self, event, text, cursor):
+    async def workflowy_permission(self, event, text, cursor, *, source_path=()):
         """Capability belongs to this endpoint/instance, not the model or a tool-family guess."""
         request = event['request']
         try:
@@ -2033,7 +2044,7 @@ class NativeSession:
                     await asyncio.sleep(1)  # Outage: wait, never turn a missing capability into a fresh write.
                     continue
                 self.workflowy_invocations.capability = capability
-                self.permission(event, text, cursor, workflowy_capability=capability)
+                self.permission(event, text, cursor, workflowy_capability=capability, source_path=source_path)
                 return
         except Exception as error:
             if isinstance(error, (OSError, sqlite3.Error)):
@@ -2046,9 +2057,9 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answers every native hook_callback at once (the PreToolUse hook the host registers at initialize, so every Bash/Grep/Glob call reaches it, auto-approved ones included): denies a root search with its message, judged from the folder Claude Code reports (unknown while another main-thread Bash runs, and for the rest of a turn adopted mid-way); then runs the delete guard on every Bash call (deny in enforce; its record journaled either way); anything else gets no opinion. Journaled with the permissions; duplicate request IDs replay. Each answer feeds the generation's witness; a judged callback with no folder is flagged.,
+    #   comment=Answers every native hook_callback at once (the PreToolUse hook registered at initialize): denies root searches and enforces delete guard, stores compact canonical v2 permission records with typed request_ref (preserving outer-frame source_path) and compares duplicate request IDs via view='decision' SHA-256 without raw reads.,
     # ]
-    def hook_callback(self, event, text, cursor):
+    def hook_callback(self, event, text, cursor, *, source_path=()):
         request = event.get('request', {})
         rid = event.get('request_id')
         hook_input = request.get('input') if isinstance(request.get('input'), dict) else {}
@@ -2064,11 +2075,14 @@ class NativeSession:
             self.host.supervisor.incident(self.record, 'unsupported_control_request', 'escalate', cursor,
                 sorted(self.pending), {'request_id': rid, 'subtype': 'hook_callback'}, True)
             return
-        previous = self.store.permission(self.sid, self.generation, rid)
+        req_raw = member_raw(text, 'request')
+        req_hash = hashlib.sha256(req_raw.encode('utf-8')).hexdigest()
+        req_ref = {'cursor': cursor, 'path': [*source_path, 'request'], 'sha256': req_hash}
+        previous = self.store.permission(self.sid, self.generation, rid, view='decision')
         if previous:
             self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
                        'original_cursor': previous['request_cursor'],
-                       'changed_request': previous['request_raw'] != member_raw(text, 'request')})
+                       'changed_request': previous.get('request_hash') != req_hash})
             self.enqueue(previous['response_raw'].encode('utf-8') + b'\n', 'permission',
                          {'request_id': rid, 'duplicate': True})
             return
@@ -2100,11 +2114,11 @@ class NativeSession:
         records = {**({'root_search': refusal.record()} if refusal else {}),
                    **({'delete_guard': deleting.record} if deleting else {})}
         body = {'request_id': rid, 'request_cursor': cursor, 'decision_generation': self.generation,
-                'request_raw': member_raw(text, 'request'), 'kind': 'hook_callback',
+                'request_raw': req_raw, 'kind': 'hook_callback',
                 'callback_id': request.get('callback_id'), 'tool_name': hook_input.get('tool_name'),
                 'tool_use_id': tool_use_id, 'hook_cwd': hook_input.get('cwd'), 'cwd_known': cwd is not None,
                 'behavior': behavior, 'response_raw': response_raw, **records}
-        self.store.permission(self.sid, self.generation, rid, body)
+        self.store.permission(self.sid, self.generation, rid, body, view='decision', request_ref=req_ref)
         self.event('hook_decision', {'request_id': rid, 'behavior': behavior, 'callback_id': body['callback_id'],
                    'tool_name': body['tool_name'], 'tool_use_id': tool_use_id, 'request_cursor': cursor,
                    'cwd_known': body['cwd_known'], **records})
@@ -2655,6 +2669,9 @@ class Host:
         self.forget_failed = []
         self.forget_max_transaction_ms = 0
         self.rows_backfill_status = 'idle'
+        self._ws_after = None
+        self._ws_parts_cursor = None
+        self._ws_running = False
         # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
         self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
         # A lost writer is NOT permission to spawn another process. Inherited flock
@@ -2868,7 +2885,9 @@ class Host:
                     'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget'},
                     forget_pending=True)
                 with self.store.batch():
+                    self.store.record_forget_tombstone(sid, record)
                     self.store.put('sessions', sid, record)
+                self.changed.set()
                 job = self.queue_forget(sid)
                 accepted.append(eid)
                 await asyncio.sleep(0)
@@ -2906,6 +2925,7 @@ class Host:
         base = dict(stored) if stored is not None else {k: v for k, v in record.items() if k not in STATE_OVERLAY_KEYS}
         base.pop('archived', None)
         base.pop('forget_pending', None)
+        base.pop('working_store', None)
         base.update(state='exited', owner='gone')
         if base.get('run_dir'):
             base['run_dir'] = str(self.root / sid / Path(base['run_dir']).name)
@@ -3014,6 +3034,236 @@ class Host:
         except asyncio.CancelledError:
             self.forget_status = 'interrupted'
             raise
+
+    def _forget_active_for(self, sid):
+        if sid in self.forget_queue or self.forget_current == 'cc-' + sid:
+            return True
+        return self.store._tombstone_working_store(sid) is not None
+
+    def _delete_legacy_set_slice(self, sid, *, limit=500):
+        """Delete obsolete legacy tables for sid in host.sqlite3, marking legacy_deleting first and deleting row_sets last."""
+        if self._forget_active_for(sid):
+            return False, 0
+        row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
+        if row is None:
+            return True, 0
+        removed = 0
+        done = False
+        with self.store.batch():
+            try:
+                state = json.loads(row[0])
+            except ValueError:
+                state = {}
+            if isinstance(state, dict) and not state.get('legacy_deleting'):
+                state['legacy_deleting'] = True
+                self.store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
+                                      (sid, json.dumps(state, ensure_ascii=False, separators=(',', ':'))))
+            budget = max(1, int(limit))
+            for tbl in LEGACY_CHILD_TABLES:
+                if budget <= 0:
+                    break
+                n = self.store.db.execute(
+                    f'DELETE FROM {tbl} WHERE rowid IN (SELECT rowid FROM {tbl} WHERE sid=? LIMIT ?)',
+                    (sid, budget)).rowcount
+                removed += n
+                budget -= n
+            left = any(self.store.db.execute(f'SELECT 1 FROM {tbl} WHERE sid=? LIMIT 1', (sid,)).fetchone()
+                       is not None for tbl in LEGACY_CHILD_TABLES)
+            if not left:
+                self.store.db.execute('DELETE FROM row_sets WHERE sid=?', (sid,))
+                removed += 1
+                done = True
+                ws = self.store._working_store_row(sid)
+                c = ws.setdefault('counters', {})
+                c['legacy_deleted'] = int(c.get('legacy_deleted', 0)) + 1
+                ws.setdefault('continuations', {})['legacy'] = None
+                self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                      (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+                g = self.store._global_working_store()
+                gc_ = g.setdefault('counters', {})
+                gc_['legacy_deleted'] = int(gc_.get('legacy_deleted', 0)) + 1
+                self.store._save_global_working_store(g)
+        return done, removed
+
+    def _inline_working_store_candidates(self, after=None, limit=ROW_PAGE_EVENTS):
+        """Scan host.sqlite3's own row_sets/rows in (sid, changed, ordinal, origin) order for inline maintenance."""
+        limit = min(max(int(limit), 1), ROW_PAGE_EVENTS)
+        after_key = tuple(after) if after is not None else None
+        identity = self.store.identity
+        store_epoch = self.store._store_epoch()
+        candidates, last_key, has_more = [], list(after_key) if after_key else None, False
+        start_sid = after_key[0] if after_key else ''
+        for sid, sbody in self.store.db.execute(
+                "SELECT sid, body FROM row_sets WHERE sid!='' AND sid>=? ORDER BY sid", (start_sid,)).fetchall():
+            if self._forget_active_for(sid):
+                continue
+            try:
+                state = json.loads(sbody)
+            except ValueError:
+                continue
+            if not isinstance(state, dict) or state.get('legacy_deleting') or state.get('status') == 'unreadable':
+                continue
+            state = dict(state)
+            state.setdefault('source_complete', SqliteRows.source_complete_for(self.store.db, sid, state))
+            if state['source_complete'] is not True:
+                continue
+            if after_key is not None and sid == after_key[0]:
+                rows_q = self.store.db.execute(
+                    "SELECT changed, ordinal, origin, body FROM rows "
+                    "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
+                    'ORDER BY changed, ordinal, origin',
+                    (sid, after_key[1], after_key[2], after_key[3])).fetchall()
+            else:
+                rows_q = self.store.db.execute(
+                    "SELECT changed, ordinal, origin, body FROM rows "
+                    "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin",
+                    (sid,)).fetchall()
+            for changed, ordinal, origin, rbody in rows_q:
+                try:
+                    raw_row = json.loads(rbody)
+                except ValueError:
+                    continue
+                plan = retirement_plan(raw_row, state,
+                                       {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
+                if plan is None:
+                    continue
+                origin_seq = int(origin.rsplit(':', 1)[1])
+                has_diag = False
+                for (dbody,) in self.store.db.execute(
+                        'SELECT body FROM row_diagnostics WHERE sid=? AND scope=?', (sid, plan['scope'])):
+                    try:
+                        cur = json.loads(dbody).get('cursor')
+                        if isinstance(cur, str) and ':' in cur and origin_seq <= int(cur.rsplit(':', 1)[1]) <= plan['scan_bound']:
+                            has_diag = True
+                            break
+                    except (ValueError, TypeError):
+                        has_diag = True
+                        break
+                if has_diag:
+                    continue
+                if len(candidates) >= limit:
+                    has_more = True
+                    return candidates, last_key, has_more
+                candidates.append(plan)
+                last_key = [sid, int(changed), int(ordinal), str(origin)]
+        return candidates, (last_key if has_more else None), has_more
+
+    # @beacon[
+    #   id=opc@Host.maintain_working_store,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Bounded core working-store maintenance on the existing event loop (250-event/20 ms slice budget, yielding to live I/O): fetches committed candidates/legacy proofs from Projector link in file mode or own backend inline, deletes superseded legacy tables (row_sets last) before retiring closed-stream content deltas via Store.retire_stream_batch, collects inline obsolete row_parts, honors forget precedence and executes bounded incremental page reclamation.,
+    # ]
+    async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
+        """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
+        if self.stopping or self._ws_running:
+            return {'status': 'skipped', 'reason': 'stopping_or_running'}
+        self._ws_running = True
+        deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
+        summary = {'events_removed': 0, 'legacy_deleted': 0, 'parts_removed': 0, 'parts_rewritten': 0,
+                   'reclaimed_pages': 0, 'errors': []}
+        try:
+            if self.projector is not None:
+                if self.projector.state != 'serving':
+                    return {**summary, 'status': 'deferred', 'reason': 'projector_not_serving'}
+                page = await self.projector.working_store_candidates(after=self._ws_after, limit=limit)
+                if page.get('errors'):
+                    summary['errors'].extend(page['errors'])
+                    with self.store.batch():
+                        g = self.store._global_working_store()
+                        lims = g.setdefault('limitations', {})
+                        for err in page['errors']:
+                            lims[err.get('code', 'link_error')] = err
+                        self.store._save_global_working_store(g)
+                fenced = False
+                for proof in page.get('legacy_ready') or ():
+                    if self.stopping or self.monotonic() >= deadline:
+                        break
+                    sid = proof.get('sid')
+                    if not sid or self._forget_active_for(sid):
+                        continue
+                    if not fenced and self.syncer is not None:
+                        await self.syncer.durable()
+                        fenced = True
+                    done, _ = self._delete_legacy_set_slice(sid, limit=500)
+                    if done:
+                        summary['legacy_deleted'] += 1
+                    await asyncio.sleep(0)
+                for cand in page.get('candidates') or ():
+                    if self.stopping or self.monotonic() >= deadline:
+                        break
+                    sid = cand.get('sid')
+                    if not sid or self._forget_active_for(sid):
+                        continue
+                    if self.store.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is not None:
+                        continue  # Wait until sid's obsolete legacy copy is deleted.
+                    if not fenced and self.syncer is not None:
+                        await self.syncer.durable()
+                        fenced = True
+                    res = self.store.retire_stream_batch(
+                        cand, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
+                    summary['events_removed'] += res.get('events_removed', 0)
+                    if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
+                        self.changed.set()
+                    await asyncio.sleep(0)
+                self._ws_after = page.get('next') if page.get('has_more') else None
+            else:
+                candidates, next_key, _ = self._inline_working_store_candidates(after=self._ws_after, limit=limit)
+                for cand in candidates:
+                    if self.stopping or self.monotonic() >= deadline:
+                        break
+                    if self._forget_active_for(cand['sid']):
+                        continue
+                    res = self.store.retire_stream_batch(
+                        cand, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
+                    summary['events_removed'] += res.get('events_removed', 0)
+                    if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
+                        self.changed.set()
+                    await asyncio.sleep(0)
+                self._ws_after = next_key
+                # Bounded inline row_parts collection.
+                pcur = self._ws_parts_cursor or ('', '')
+                found_parts = self.store.db.execute(
+                    "SELECT DISTINCT sid, origin FROM row_parts WHERE sid!='' AND (sid, origin) > (?, ?) "
+                    'ORDER BY sid, origin LIMIT 16', pcur).fetchall()
+                if not found_parts:
+                    self._ws_parts_cursor = None
+                else:
+                    for p_sid, p_origin in found_parts:
+                        if self.stopping or self.monotonic() >= deadline:
+                            break
+                        if p_sid and not self._forget_active_for(p_sid):
+                            with self.store.batch():
+                                pres = SqliteRows(self.store, p_sid).collect_parts(p_origin, limit=limit)
+                            summary['parts_removed'] += pres['deleted']
+                            summary['parts_rewritten'] += pres['rewritten']
+                            if pres['deleted'] or pres['rewritten']:
+                                with self.store.batch():
+                                    ws = self.store._working_store_row(p_sid)
+                                    c = ws.setdefault('counters', {})
+                                    c['parts_removed'] = int(c.get('parts_removed', 0)) + pres['deleted']
+                                    c['parts_rewritten'] = int(c.get('parts_rewritten', 0)) + pres['rewritten']
+                                    self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                                          (p_sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+                                    g = self.store._global_working_store()
+                                    gc_ = g.setdefault('counters', {})
+                                    gc_['parts_removed'] = int(gc_.get('parts_removed', 0)) + pres['deleted']
+                                    gc_['parts_rewritten'] = int(gc_.get('parts_rewritten', 0)) + pres['rewritten']
+                                    self.store._save_global_working_store(g)
+                            if not pres['done']:
+                                break
+                        self._ws_parts_cursor = (p_sid, p_origin)
+                        await asyncio.sleep(0)
+            if not self.stopping and self.monotonic() < deadline and not self.store.depth:
+                if self.store.db.execute('PRAGMA freelist_count').fetchone()[0] > 0:
+                    rec = self.store.reclaim_pages(64)
+                    summary['reclaimed_pages'] = rec.get('reclaimed_pages', 0)
+            return {**summary, 'status': 'ok'}
+        except Exception as error:
+            summary['errors'].append(f'{type(error).__name__}: {str(error)[:200]}')
+            return {**summary, 'status': 'error'}
+        finally:
+            self._ws_running = False
 
     def resume_forgets(self):
         """After bind only: pending tombstones (the cards' forget_pending index while the Catalog serves) and the junk
@@ -4511,6 +4761,7 @@ class Host:
                 malloc_trim()
         self.store.keep_live()
         self.channel_storage_tick()
+        await self.maintain_working_store()
         now = self.monotonic()
         if now >= self.next_observer_publish:
             self.next_observer_publish = now + OBSERVER_PUBLISH_CADENCE
@@ -5002,7 +5253,8 @@ class Host:
                 'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
                 'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
-                'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries', *catalog.QUESTIONS}:
+                'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries',
+                'working_store_status', *catalog.QUESTIONS}:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
             from .collection import NATIVE_PROOF
@@ -5018,7 +5270,7 @@ class Host:
                           'mcp_status', 'mcp_reconnect',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                             'quota_checks', 'quota_check_control', 'forget', 'reinstate',
+                             'quota_checks', 'quota_check_control', 'forget', 'reinstate', 'working_store_status',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1, 'seat_fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
@@ -5284,12 +5536,22 @@ class Host:
         if method in ('replay', 'subscribe'):
             raw_sid = params.pop('execution_id', None)
             sid = native_id(raw_sid) if raw_sid is not None else None
+            initial_rev = None
             while True:
                 self.changed.clear()
                 page = self.store.replay(sid=sid, **params)
-                if page['events'] or method == 'replay':
+                cur_rev = (page.get('retention') or {}).get('revision', 0)
+                if initial_rev is None:
+                    initial_rev = cur_rev
+                if page['events'] or method == 'replay' or page.get('gap') or cur_rev != initial_rev:
                     return page
                 await self.changed.wait()  # pending forever; disconnect never touches native process
+        if method == 'working_store_status':
+            if set(params) - {'execution_id'}:
+                raise ValueError('unexpected working_store_status parameters')
+            raw_sid = params.get('execution_id')
+            sid = native_id(raw_sid) if raw_sid is not None else None
+            return self.store.working_store_status(sid=sid)
         if method == 'raw':
             return self.store.raw(**params)
         if method == 'raw_frames':
@@ -5320,10 +5582,17 @@ class Host:
         if method == 'incidents':
             execution_id = params.pop('execution_id', None)
             return self.store.incidents(sid=native_id(execution_id) if execution_id else None, **params)
-        if method in ('incident', 'resolve_incident'):
+        if method == 'incident':
             sid = native_id(params.pop('execution_id'))
-            return (self.supervisor.resolve_incident(sid, **params) if method == 'resolve_incident'
-                    else self.store.get('incidents', sid, params['incident_id']))
+            if set(params) - {'incident_id', 'include_request_raw'}:
+                raise ValueError('unexpected incident parameters')
+            include_raw = params.get('include_request_raw', False)
+            if type(include_raw) is not bool:
+                raise ValueError('include_request_raw must be a boolean')
+            return self.store.incident(sid, params['incident_id'], include_request_raw=include_raw)
+        if method == 'resolve_incident':
+            sid = native_id(params.pop('execution_id'))
+            return self.supervisor.resolve_incident(sid, **params)
         if method == 'recoveries':
             return self.store.records('recoveries', native_id(params['execution_id']) if params.get('execution_id') else None)
         if method == 'resolve_recovery':

@@ -508,7 +508,7 @@ def _machine_crash(host, run, epoch):
     """A boot other than the one that ran group mode: commits after its last completed cycle may be gone. Before
     anything else: the epoch rises, no cursor handed out for a lost commit can name another event, one incident."""
     store = host.store
-    newest = store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+    newest = store.event_head()
     epoch += 1
     with store.batch():
         store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (EPOCH_KEY, str(epoch)))

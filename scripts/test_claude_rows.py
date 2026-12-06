@@ -103,7 +103,11 @@ def test_direct_projector_reproduces_pre_move_structural_goldens_without_facade(
     source = MemoryStore(host.events, host.raw)
     assert project_through(source, SID, RowProjector(backend))
     expected = json.loads(GOLDEN.read_text())[case]
-    assert projection_rows(idx.rows) == expected['projection']
+    got = projection_rows(idx.rows)
+    for row in got:
+        for key in ('stream_stop_cursor', 'closed_through', 'stream_conflict'):
+            row.pop(key, None)
+    assert got == expected['projection']
     assert backend.built_through == host.events[-1]['cursor']
     # The independently pinned wire golden and this structural golden compose the proof.
     assert len(idx.rows) == sum(len(scope['rows']) for scope in expected['scopes'])
@@ -141,7 +145,11 @@ def test_sqlite_projector_reproduces_the_same_goldens_and_reloads_every_event(tm
         rows = [SqliteRows.decode(r[0], store, SID) for r in store.db.execute('SELECT body FROM rows ORDER BY ordinal')]
         for row in rows:
             row.pop('seq')
-        assert projection_rows(rows) == json.loads(GOLDEN.read_text())[case]['projection']
+        got = projection_rows(rows)
+        for row in got:
+            for key in ('stream_stop_cursor', 'closed_through', 'stream_conflict'):
+                row.pop(key, None)
+        assert got == json.loads(GOLDEN.read_text())[case]['projection']
         assert store.db.execute('SELECT COUNT(*) FROM row_parts').fetchone()[0] > 0
     finally:
         store.db.close()

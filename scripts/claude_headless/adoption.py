@@ -114,17 +114,18 @@ def restored_state(record, closing):
 #   id=opc@invocation_facts,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Reads this generation's Workflowy decisions and only older exact decisions explicitly redelivered here; keeps scoped committed outcomes so warm adoption preserves cached associations without restoring unrelated old calls.,
+#   comment=Reads this generation's Workflowy decisions and only older exact decisions explicitly redelivered here via decode_permission(view='decision') without raw hydration; keeps scoped committed outcomes so warm adoption preserves cached associations across v1 and compact v2 rows without restoring unrelated old calls.,
 # ]
 def invocation_facts(store, sid, generation):
     """Warm adoption includes exact cached decisions named by this generation's duplicate events, not old calls."""
-    rows = [json.loads(row[0]) for row in store.db.execute(
+    from .store import decode_permission
+    rows = [decode_permission(json.loads(row[0]), view='decision') for row in store.db.execute(
         'SELECT body FROM permissions WHERE sid=? AND generation=?', (sid, generation))]
     decisions = {(row.get('decision_generation', generation), row['request_id']) for row in rows}
     for event in store.db.execute("SELECT detail FROM events WHERE sid=? AND generation=? "
                                  "AND kind='permission_duplicate' ORDER BY seq", (sid, generation)):
         rid = json.loads(event[0]).get('request_id')
-        body = store.permission(sid, generation, rid)
+        body = store.permission(sid, generation, rid, view='decision')
         if body and body.get('workflowy_invocation'):
             identity = (body.get('decision_generation', generation), rid)
             if identity not in decisions:

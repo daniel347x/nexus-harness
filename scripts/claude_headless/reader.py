@@ -85,7 +85,8 @@ from .wire import write_packet
 QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'))
 READER_VERBS = QUESTIONS | frozenset((
     'list', 'state', 'program_activity', 'receipt', 'permission_receipt', 'replay', 'subscribe', 'raw', 'raw_frames',
-    'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incidents', 'incident', 'recoveries', 'quota_checks'))
+    'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incidents', 'incident', 'recoveries', 'quota_checks',
+    'working_store_status'))
 # Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 
@@ -893,20 +894,32 @@ class ChildLink:
         sock = self.sock
         while sock is not None and sock is self.sock:
             try:
-                data = sock.recv(65536)
+                data, _anc, flags, _addr = sock.recvmsg(65536)
             except (BlockingIOError, InterruptedError):
                 return
             except OSError:
-                data = b''
+                data, flags = b'', 0
             if not data:
+                self._gone()
+                return
+            if flags & socket.MSG_TRUNC:
+                if self.on_message is not None:
+                    self.on_message({'op': 'failed', 'error': 'child link packet truncated (MSG_TRUNC)'})
                 self._gone()
                 return
             try:
                 message = json.loads(data)
             except ValueError:
-                continue
-            if isinstance(message, dict):
-                self.heard(message)
+                if self.on_message is not None:
+                    self.on_message({'op': 'failed', 'error': 'child link packet malformed'})
+                self._gone()
+                return
+            if not isinstance(message, dict):
+                if self.on_message is not None:
+                    self.on_message({'op': 'failed', 'error': 'child link packet malformed'})
+                self._gone()
+                return
+            self.heard(message)
 
     def heard(self, message):
         if message.get('op') == 'ready' and self.state == 'starting':
@@ -1812,14 +1825,15 @@ def _unchanged(method, result, since):
 
 
 def _subscribe(reads, packet):
-    """``subscribe`` is ``replay`` that waits for an event: the page if it has one, else a hold on the log's head."""
+    """``subscribe`` is ``replay`` that waits for an event or own-sid revision advance: immediate on events or gap."""
     params = packet.get('params', {})
     sid = params.get('execution_id') if isinstance(params, dict) else None
     response = reads.answer({**packet, 'method': 'replay'})
-    if not response['ok'] or response['result']['events']:
+    if not response['ok'] or response['result']['events'] or response['result'].get('gap'):
         return 'reply', reply_bytes(response)
     after = int(str(response['result']['cursor']).rpartition(':')[2])
-    return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after)
+    rev = int(((response['result'].get('retention') or {}).get('revision')) or 0)
+    return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after, rev)
 
 
 class _Wake:
@@ -1835,16 +1849,18 @@ class _Wake:
         waits = catalog_waits()
 
         def ready():
-            heads, asked, found = {}, {}, []
+            heads, revs, asked, found = {}, {}, {}, []
             for key, hold in self.entries:
                 if hold[0] == 'subscribe':
-                    _, sid, after = hold
+                    _, sid, after, rev = hold
                     if sid not in heads:
                         sql, args = 'SELECT COALESCE(MAX(seq),0) FROM events', ()
                         if sid is not None:
                             sql, args = sql + ' WHERE sid=?', (sid,)
                         heads[sid] = reads.db.execute(sql, args).fetchone()[0]
-                    if heads[sid] > after:
+                    if sid not in revs:
+                        revs[sid] = reads.store.source_revision(sid)
+                    if heads[sid] > after or revs[sid] != rev:
                         found.append(key)
                 elif waits is not None:
                     _, method, params, since, _ = hold

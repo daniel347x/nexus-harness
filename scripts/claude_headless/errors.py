@@ -24,6 +24,8 @@ REPLY_CHANNEL_CLOSED = 'reply_channel_closed'
 SETTINGS_PENDING = 'settings_pending'
 DURABILITY_UNAVAILABLE = 'durability_unavailable'
 NATIVE_LOGIN_MISSING = 'native_login_missing'
+EVENT_NOT_RETAINED = 'event_not_retained'
+RAW_UNAVAILABLE = 'raw_unavailable'
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

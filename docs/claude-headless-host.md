@@ -1015,8 +1015,11 @@ bash scripts/oc.sh claude_restart --account LABEL --close-idle
 An account switch always notifies the current Manager. `--resume UUID` and `--launch-manager …`
 are for a plain restart: with `--account`, `--resume` is noted and not used and `--launch-manager`
 is refused; `--notify-manager` is retired (accepted with a note). `--account`, `--close-idle`,
-`--resume`, `--launch-manager` and `--notify-manager` belong to guarded mode. Combining any of
-them with `--warm` is an argument error before queue detachment or host effects. Ordinary
+`--compact-store`, `--resume`, `--launch-manager` and `--notify-manager` belong to guarded mode. Combining any of
+them with `--warm` is an argument error before queue detachment or host effects. `--compact-store` converts
+`host.sqlite3` (directly on `owner.store.db` outside any transaction, bumping `meta.working_store_compaction_generation`
+before `VACUUM`) and offline `rows.sqlite3` to `auto_vacuum=INCREMENTAL` + `VACUUM` once on the forward guarded path
+after proved native and old-host absence, never during `--warm` or recovery. Ordinary
 **Use LABEL for new work** remains immediate and restarts nothing.
 
 #### Observation-only full restart maintenance
@@ -1361,9 +1364,18 @@ timed. Old days' files stay; removing one loses only clocks not yet loaded.
 ### Durable conversation rows (prepared; operator activation remains gated)
 
 The same private `host.sqlite3` also holds display-row structure and raw-frame witnesses, not prose
-bodies: `rows`, append-only `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`, `row_sets`.
-Streamed text/thinking/tool-input witness lists live in row_parts, not growing copies in rows.body;
-row reads hydrate only that row's still-active lists. Superseded parts remain append-only witnesses.
+bodies: `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`, `row_sets`, plus per-session
+`working_store` maintenance state. Streamed text/thinking/tool-input witness lists live in `row_parts`, not growing
+copies in `rows.body`; row reads hydrate only that row's still-active lists, and `SqliteRows.collect_parts` removes
+superseded entries using `SqliteRows.decode`'s exact active-list predicates while keeping active/interrupted lists and
+counts intact. In file mode, the Projector seeds readable non-tombstoned legacy sets (including complete idle sets)
+into `rows.sqlite3` and supplies bounded 61,440-byte candidate and legacy-replacement proof pages over `_Link` so
+`Host.maintain_working_store` deletes obsolete legacy tables (`row_sets` last) and retires finalized content-block
+deltas via `Store.retire_stream_batch` while keeping starts/stops, finals, coalesced `system/thinking_tokens` notices,
+and all operating events intact. Replay surfaces schema-1 `retention` coverage and local revisions; row answers expose
+`source_revision` and `source_complete`; retired individual cursors raise coded `event_not_retained` and missing raw
+files raise coded `raw_unavailable`. New permission and incident writes use compact canonical v2 storage (`request_ref`
+instead of duplicated `request_raw`), while historical v1 rows stay readable until whole-conversation `forget`.
 One shared `RowProjector`/`project_through` interprets the log for both the live writer and backfill.
 Every host append passes the synchronous rows hook, inside the existing native-read batch (or one
 append batch outside reads); rows derived there commit with its raw events. A storage failure rolls
