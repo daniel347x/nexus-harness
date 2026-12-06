@@ -21,10 +21,10 @@ from .agy_delivery import Delivery, canonical, sha
 #   id=opc@agy_fork_blockers,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Evaluate whether an Antigravity execution may be natively forked now: self-forks require a live owned non-fork Conductor generation (open turn admitted); ordinary seat forks require a verified completed turn, idle live owner or unheld gone owner, and no pending inputs or protocol/durability uncertainty.,
+#   comment=The existing native fork admission for live owned non-fork Manager or Conductor self-calls; ordinary seat forks still require completed idle work or a gone owner. Native identity, choice, durability and protocol proofs remain shared, with no context cutoff.,
 # ]
 def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_turn: bool | None = None) -> list[str]:
-    """Return plain-language fork blockers; empty list means the base may be forked."""
+    """Return shared native fork blockers; Manager self-calls use the existing live Conductor proof."""
     blockers: list[str] = []
     if not record.get('native_session_id'):
         blockers.append('source has no native conversation identity')
@@ -37,8 +37,8 @@ def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_tu
         if record.get('forked_from') or (record.get('labels') or {}).get('kind') == 'fork':
             blockers.append('a fork never forks')
         labels = record.get('labels') or {}
-        if record.get('role') != 'conductor' and labels.get('standing_role') != 'conductor':
-            blockers.append('self-fork requires a Conductor source')
+        if record.get('role') not in ('conductor', 'Manager') and labels.get('standing_role') != 'conductor':
+            blockers.append('self-fork requires a Manager or Conductor source')
     else:
         if owner not in ('owned', 'gone'):
             blockers.append('source ownership is unknown')

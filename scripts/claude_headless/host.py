@@ -4947,15 +4947,17 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=Route Antigravity through its dedicated owner before Claude dispatch, including stored changes select and inputs while stopping; existing Catalog reads, native controls, accounts, observations and exact Send barriers retain their contracts and health merges attached capabilities.,
+    #   comment=Route Antigravity through its existing native owner, admitting stored events, turn replies and feed reads while stopping; Catalog reads, native controls, accounts, observation and exact Send barriers keep their existing contracts.,
     # ]
     async def dispatch(self, packet, reply=None):
+        """Dispatch each runtime to its owner; native stored reads remain available during a stop."""
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if method == 'antigravity':
             operation = params.get('operation')
-            if self.stopping and operation not in ('state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs'):
+            if self.stopping and operation not in (
+                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply'):
                 raise RuntimeError('host stopping; mutating work not admitted')
             return await self.antigravity.dispatch(**params)
         if self.stopping and method not in {

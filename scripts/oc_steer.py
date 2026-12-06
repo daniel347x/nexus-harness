@@ -1391,7 +1391,7 @@ def agy_target(handle: str) -> dict:
 
 # @beacon[
 #   id=oc_steer@agy_gate,
-#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
+#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
 #   comment=Read-only Antigravity send-admission gate (used by oc_steer and oc_ask) mirroring Native.idle_blocker(include_tasks=False): returns open while own_turn is idle even when background tasks run (waiting), wait on not_ready/own_turn/pending_input/wake_due/retry, and refuse on Manager, owner!=owned, durability!=verified, or failed/closing/closed.,
 # ]
@@ -1964,7 +1964,7 @@ async def run(args: argparse.Namespace) -> int:
 
 # @beacon[
 #   id=oc_steer@run_manager,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-manager,
 #   kind=ast,
 #   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table: at once reaches the primary, log only is journalled, and batch goes to the Manager on duty as before. Accept an already read duty directory and thread its hooks to the native send. The Desk keeps its fixed Desk-NNN sender and whole stamped records under DESK_CAP; the inbox keeps INBOX_CAP and its unchanged construction. Explicit conversation IDs and allocator routes are unchanged. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
 # ]
