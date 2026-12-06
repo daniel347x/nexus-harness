@@ -1925,8 +1925,9 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
     completion/input generation and returned-at provenance; target and output with the exact fixed fields already
     read; the source U1 operation/page/input digest and its start receipts; the exact stored ``then`` and opaque
     ``on_return``; live-row and previous-job references; a reference to the same engine digest, not a copy; available
-    output-size/context observations, each with its basis or unavailable reason; and the program's policy mapping as
-    data. The policy is read at the boundary, never stored."""
+    output-size/context observations, each with its basis or unavailable reason; the program's policy mapping as
+    data; and ``current``, the return's current outcome fields (``_current_fields``, additive for U3's heavy signal).
+    The policy is read at the boundary, never stored."""
     program = w.get("program")
     tenure, coverage = None, {}
     try:
@@ -1959,7 +1960,47 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
         "digest": {"owner": "engine sb_digest", "program": program},
         "observations": [{"basis": "unavailable: not measured in this piece"}],
         "policy": policy,
+        "current": _current_fields(snapshot),
     }
+
+
+def _current_fields(snapshot: dict) -> dict:
+    """The return's current outcome fields as data for an installed provider (U3 lock 1AJIEE §6.2's third signal),
+    read only from this episode's own snapshot with the established readers: the output note's current landing
+    (``oc_landing.read_landing``: PARTIAL, Result, or none after a later Continuation), a relay owner's terminal outcome
+    reason, and — under a current Result or PARTIAL — the note's last parsed gate record's ``verdict``, ``findings``
+    and an exact ``outcome`` field. No prompt, title or quoted text is searched; an empty mapping means unavailable,
+    never a plain outcome."""
+    if not isinstance(snapshot, dict):
+        return {}
+    out: dict = {}
+    note = snapshot.get("note")
+    landing = None
+    if isinstance(note, str) and note.strip():
+        from oc_landing import read_landing
+        landing = read_landing(note).state
+        out["landing"] = landing
+        if landing == "partial":
+            out["outcome"] = "PARTIAL"
+    identity = snapshot.get("identity") if isinstance(snapshot.get("identity"), dict) else {}
+    if identity.get("kind") == "relay":
+        outcome = identity.get("outcome")
+        reason = outcome.get("reason") if isinstance(outcome, dict) else None
+        if reason in ("blocked", "contract"):
+            out.setdefault("outcome", reason)
+    records = snapshot.get("gate_records")
+    if landing in ("result", "partial") and isinstance(records, list) and records:
+        last = records[-1]
+        fields = last.get("fields") if isinstance(last, dict) and not last.get("unparsed") else None
+        if isinstance(fields, dict):
+            for key in ("verdict", "findings"):
+                if key in fields:
+                    out[key] = fields[key]
+            if fields.get("outcome") in ("blocked", "contract", "PARTIAL"):
+                out.setdefault("outcome", fields["outcome"])
+    if out:
+        out["basis"] = "this episode's snapshot: oc_landing, the relay owner's outcome, the last gate record"
+    return out
 
 
 def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str:

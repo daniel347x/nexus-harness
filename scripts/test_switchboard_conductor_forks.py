@@ -116,7 +116,8 @@ def env(monkeypatch, tmp_path):
     env.native, env.ops, env.policy = Native(env), [], {"conductor_fork": "heavy"}
     monkeypatch.setattr(return_lanes, "BOARD", lambda s: sb)
     monkeypatch.setattr(return_lanes, "NOTE_READER", lambda handle: notes_by.get(handle, ""))
-    monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: dict(env.policy))
+    # the fixture programs adopted the return loop by their own DECISION (the policy field) and are live in stage 2
+    monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: {"return_loop": "adopted", **env.policy})
     monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
     monkeypatch.setattr("conductor_bookkeeping.seat_return_evidence",
                         lambda target, *, program: {"program": program, "return_id": f"ret-{target}",
@@ -132,6 +133,12 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(F, "LAUNCH", lambda action_id: env.native.launch(action_id))
     monkeypatch.setattr(F, "FORK_WAIT", lambda session, max_s: env.native.wait(session, max_s))
     monkeypatch.setattr(F, "FIND_PAGE", lambda program, action, attempt: None)
+
+    def no_live_workflowy():
+        raise RuntimeError("no live Workflowy in this test")
+    # the readers' defaults never reach the live ledger or Workflowy here (raising=False: absent before these seams)
+    monkeypatch.setattr(F, "WORKFLOWY", no_live_workflowy, raising=False)
+    monkeypatch.setattr(F, "USAGE_LEDGER", str(tmp_path / "no-usage-ledger.sqlite"), raising=False)
     monkeypatch.setattr(F, "RUN_OPERATION", lambda page: env.ops.append(page) or receipt(page))
 
     def arm_reader(action_id):                   # P2's resolver, reading this test's store instead of the live one
@@ -246,7 +253,7 @@ def test_hook_owned_only_after_durable_claim(env, monkeypatch):
 
     # the same episode reaching the provider again joins the same action: no second handling claim
     lane = F.ForkLane(env.sb)
-    again = lane.route({**F.last_context(env.store, row["id"]), "policy": {}})
+    again = lane.route({**F.last_context(env.store, row["id"]), "policy": {"return_loop": "adopted"}})
     assert again == {"route": "owned", "action": row["id"]} and len(fork_rows(env)) == 1
 
     # the one action settles: launch, the fork's page, U1 once, one delta — never a base wake below the batch

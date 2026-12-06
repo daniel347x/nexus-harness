@@ -4,12 +4,17 @@ through a Conductor fork to its one settled U1 page.
 
 What a caller learns:
 
+- ``adoption(program, policy, switch)`` — the return loop's adoption rule, one small function (the same rule as U2's
+  ``return_loop_enabled``): the program's own policy says ``return_loop: adopted`` AND the engine switch has it live in
+  stage 2. A missing or unreadable field, or an unknown switch, is not adopted; the stage-2 switch alone never adopts.
 - ``ForkLane(switchboard)`` — the provider. ``route(context)`` runs in U2's routing child at the no-rule boundary,
-  after explicit off was ruled out: it reads the program's adoption through the engine's own switch (the return loop's
-  adoption owner), applies P1's ``select_fork`` to the ReturnContext, and answers ``{route: "owned", action: ID}`` only
+  after explicit off was ruled out: it reads the program's adoption (``adoption`` over the ReturnContext's policy and
+  the engine's switch) and answers lane 2 at once when it is not adopted, applies P1's ``select_fork`` to the
+  ReturnContext, and answers ``{route: "owned", action: ID}`` only
   after the handling action's ``sb_actions`` row names this exact ``{watch, return_id}`` and its once key is durable;
-  anything else is ``{route: "conductor", reason}``, U2's lane 2. ``transfer_manual`` is the engine half of an adopted
-  manual self-call's transfer (§6.3): it creates or joins the program's handling action for the delivered episodes.
+  anything else is ``{route: "conductor", reason}``, U2's lane 2. ``manual_entry`` / ``transfer_manual`` are the engine
+  half of an adopted manual self-call's transfer (§6.3): the episodes lane 2 delivered into the base's current input
+  join the program's handling action; the door's own call launches attempt 1 and records it (``manual_launched``).
 - ``action(store, row, act, ...)`` — the registered ``fork_return`` handler, run only in U2's detached action child
   (``oc.sh switchboard return-action --id``): the chain advances one durable phase at a time — packet, arm, proof,
   launch, the fork's bounded observation, its page, U1's one operation, one keyed delta, the episodes' settlement and
@@ -51,17 +56,21 @@ PAGE_LINE = re.compile(r"CONDUCTOR PAGE\s*·\s*(\[ap:[A-Za-z0-9]+\])")
 LAUNCHER = Path(__file__).resolve().parents[2] / "oc.sh"
 
 # Seams (production leaves every one None): the native and Workflowy reads a test controls by module attribute.
-ADOPTION = None       # program → adoption record or None (default: the engine's own switch, opted in and on)
+ADOPTION = None       # (program, policy) → adoption record or None (default: ``adoption``, policy AND stage 2)
 BASE_CONTEXT = None   # session → window fraction or observation (default: checks.context_of)
-OUTPUT_SIZE = None    # handle → {bytes, metric: subtree_utf8_bytes, basis} (default: unavailable, a named gap)
+OUTPUT_SIZE = None    # handle → {bytes, metric: subtree_utf8_bytes, basis} (default: Workflowy's size-only tree metric)
 BASE_FACTS = None     # session → {generation, message, model, variant, variants}
 STATE_READER = None   # program → {handle, note}: the current baton (default: U1's own _context)
 LAUNCH = None         # action id → P2's door result (default: oc_seat.start_return_conductor_fork)
-LAUNCH_MANUAL = None  # (action id, captured manual proof, delivery) → the manual door's deferred launch (not wired yet)
+LAUNCH_MANUAL = None  # (action id, captured manual proof, delivery) → the manual launch (default: the door's own
+                      # call launches attempt 1 and records it, _manual_door_launch)
 FORK_WAIT = None      # (session, max_s) → {phase: ended|failed|running|unknown, final}
-FORK_CALLS = None     # session → paid-call ids or None (default: unavailable, a named gap)
-FIND_PAGE = None      # (program, action, attempt) → a page handle that attempt already landed, or None
+FORK_CALLS = None     # session → paid-call ids or None (default: the usage ledger's calls, read-only; none is a gap)
+FIND_PAGE = None      # (program, action, attempt) → a page handle that attempt already landed, or None (default: a
+                      # Workflowy search of the program for this action's conductor_fork_return, each hit validated)
 RUN_OPERATION = None  # page → U1's receipt (default: U2's _invoke_operation, U1's execute_step)
+WORKFLOWY = None      # () → an async Workflowy client for the defaults above (default: oc_seal.SealClient)
+USAGE_LEDGER = None   # the usage ledger's path for FORK_CALLS' default (default: usage_db_store.DEFAULT_DB)
 
 
 def _lanes():
@@ -124,6 +133,99 @@ def waiting_behind(store: Store, row: dict) -> int | None:
     return first["id"] if first and first["id"] != row["id"] else None
 
 
+def _workflowy(go):
+    """Run ``go(wf)`` with one Workflowy client (``WORKFLOWY``, tests; else the CLI's own SealClient) in this process."""
+    async def run():
+        if WORKFLOWY is not None:
+            client = WORKFLOWY()
+        else:
+            from oc_seal import SealClient
+            client = SealClient()
+        async with client as wf:
+            return await go(wf)
+    return asyncio.run(run())
+
+
+def output_size(handle) -> dict:
+    """``OUTPUT_SIZE``'s default (contract 1AJIEE §6.2 signal 2): the output node's Workflowy ``tree`` metric — the
+    title and note bytes of it and every descendant, as the size-only source reports them (the archive alerts' one
+    reader), never a body read; with its basis and snapshot time, or the reason it is unavailable."""
+    if not handle or not str(handle).startswith("[ap:"):
+        return {"unavailable": "the return names no output node"}
+    import oc_archive_alerts
+    at = time.time()
+    size = _workflowy(lambda wf: oc_archive_alerts.tree_bytes(wf, str(handle)))
+    if not isinstance(size, int) or isinstance(size, bool):
+        return {"unavailable": f"the size-only tree metric of {handle} could not be read"}
+    return {"bytes": size, "metric": "subtree_utf8_bytes", "at": at,
+            "basis": f"Workflowy tree metric of {handle} (node.ancestors subtree_bytes: title and note bytes of the "
+                     "node and every descendant)"}
+
+
+_FOUND = re.compile(r"^Matched \d+ lines? in ([0-9a-f]{8}-[0-9a-f-]{27,}) \"(\[ap:[A-Za-z0-9]+\])?", re.M)
+
+
+def landed_pages(program, action_id) -> list[str]:
+    """The pages under ``program`` whose note names this action in a ``conductor_fork_return`` mapping (one cached
+    Workflowy search, ``action: "ID"`` as the mapping writes it), each by its AP-ID or UUID; candidates only."""
+    query = r"action:\s*['\"]?" + re.escape(str(action_id)) + r"\b"
+
+    async def go(wf):
+        return await wf.call("node", "search", {"root_handle": str(program), "query": query, "is_regex": True,
+                                                "context_lines": 0, "max_matches": 50})
+    text = _workflowy(go)
+    return [ap or uuid for uuid, ap in _FOUND.findall(str(text or ""))]
+
+
+def fork_calls(session) -> list[str] | None:
+    """``FORK_CALLS``' default, the paid-call join (contract 1AJIEE §6.11): the usage ledger's call ids for the fork's
+    own native session (and its native subagents), read-only. None — a gap, never a measured zero — when the ledger or
+    the session's rows are not there yet."""
+    import sqlite3
+    if not session:
+        return None
+    if USAGE_LEDGER is not None:
+        path = Path(USAGE_LEDGER)
+    else:
+        from usage_db_store import DEFAULT_DB
+        path = Path(DEFAULT_DB)
+    if not path.exists():
+        return None
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = db.execute("SELECT id FROM calls WHERE session_id=? OR session_id LIKE ? ORDER BY timestamp, id",
+                              (str(session), f"{session}/agent-%")).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    return [r[0] for r in rows] or None
+
+
+def delivered_to(store: Store, program, base, input_id) -> list[dict]:
+    """The episodes U2's lane 2 delivered into ``base``'s input ``input_id`` (each episode's Door receipt, kept on its
+    observation as ``base_session`` and ``input_id``), oldest return first: ``[{watch, return_id}]``."""
+    if not (base and input_id):
+        return []
+    lanes, core, found = _lanes(), _core(program), []
+    for r in store.read("SELECT * FROM sb_watches WHERE rule=?", (lanes.RETURN_WATCH_RULE,)):
+        w = watches.view(r)
+        if _core(w.get("program")) != core:
+            continue
+        for ep in lanes._episode_records(w).values():
+            value = (ep.get("observation") or {}).get("value") or {}
+            if ep.get("return_id") and value.get("base_session") == base and value.get("input_id") == input_id:
+                found.append((str(ep.get("owner_returned_at") or ep.get("returned_at") or ""),
+                              int(ep.get("route_action") or 0), {"watch": w["id"], "return_id": ep["return_id"]}))
+    seen, out = set(), []
+    for _, _, ret in sorted(found, key=lambda t: (t[0], t[1])):
+        if ret["return_id"] not in seen:
+            seen.add(ret["return_id"])
+            out.append(ret)
+    return out
+
+
 def action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     """The registered ``fork_return`` handler (U2's action child): the chain on the child's own board."""
     lane = ForkLane(_lanes()._child_board(store))
@@ -134,13 +236,34 @@ def _variants(model) -> list[str] | None:
     return list(CLAUDE_VARIANTS) if str(model or "").startswith(("claude", "anthropic/claude")) else None
 
 
+# @beacon[
+#   id=engine-sb@fork_adoption,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The return loop's adoption rule for the fork lane (Conductor ruling 53GJN0, the same rule as U2's return_loop_enabled): adopted only when the program's own policy mapping says return_loop: adopted AND the engine switch has the program live in stage 2 (opted in, not off). A missing or unreadable field or an unknown switch is not adopted, with no refusal or warning; the stage-2 switch alone never adopts. One pure function, so the integration can point it at U2's.,
+# ]
+def adoption(program, policy, switch) -> dict | None:
+    """The adoption record the fork lane keeps, or None: the program's own DECISION (its policy's ``return_loop:
+    adopted``) and the engine's stage-2 switch, both; anything missing, unreadable or unknown is not adopted."""
+    field = policy.get("return_loop") if isinstance(policy, dict) else None
+    if not (isinstance(field, str) and field.strip() == "adopted"):
+        return None
+    if not isinstance(switch, dict) or not isinstance(switch.get("opted_in"), bool) \
+            or not isinstance(switch.get("off"), bool):
+        return None
+    if not switch["opted_in"] or switch["off"]:
+        return None
+    return {"owner": "the program's policy (return_loop: adopted) and the engine switch (stage 2 live)",
+            "scope": _core(program), "policy": {"return_loop": "adopted"}, "opted_in": True, "off": False}
+
+
 # --------------------------------------------------------------------------- the provider and the chain
 
 # @beacon[
 #   id=engine-sb@ForkLane,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U3's lane-3 provider in U2's code-owned slot (contract 1AJIEE §§5.1, 6.1): route() decides lane 3 from P1's select_fork over the ReturnContext and the program's adoption (the engine's own switch), and answers owned only after the fork_return action durably names this exact watch and return id with its once key; step_action() is that action's detached chain to one settled U1 page. No private store, loop or starter.,
+#   comment=U3's lane-3 provider in U2's code-owned slot (contract 1AJIEE §§5.1, 6.1): route() decides lane 3 from P1's select_fork over the ReturnContext once the program is adopted (adoption: its policy's return_loop adopted AND stage 2 live), and answers owned only after the fork_return action durably names this exact watch and return id with its once key; manual_entry() takes an adopted manual self-call's delivered episodes into the same serial lane; step_action() is that action's detached chain to one settled U1 page. No private store, loop or starter.,
 # ]
 class ForkLane:
     """The fork lane on one board."""
@@ -155,14 +278,17 @@ class ForkLane:
     #   id=engine-sb@ForkLane.route,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The U2 hook's answer (contract 1AJIEE §§6.1–6.2): adoption read through the engine switch and recorded, P1's three signals and 45% condition (all bypasses them), and owned only after _claim's durable row and once key exist — any failure before that leaves U2's lane 2 responsible. The same episode again joins its existing action.,
+    #   comment=The U2 hook's answer (contract 1AJIEE §§6.1–6.2): adoption first (the program's policy return_loop adopted AND stage 2 live, read and recorded) — an unadopted program is lane 2 before any selection, live read or claim; then P1's three signals and 45% condition (all bypasses them), and owned only after _claim's durable row and once key exist — any failure before that leaves U2's lane 2 responsible. The same episode again joins its existing action.,
     # ]
     def route(self, context: dict) -> dict:
         """``{route: owned, action}`` after a durable claim, else ``{route: conductor, reason}``."""
         from conductor_fork_policy import select_fork
         program = context.get("program")
         policy = context.get("policy") if isinstance(context.get("policy"), dict) else {}
-        adoption = self._adoption(program)
+        adoption = self._adoption(program, policy)
+        if adoption is None:
+            return {"route": "conductor", "reason": "The program has not adopted the return loop (its policy's "
+                                                    "return_loop: adopted with stage 2 live)."}
         selection = select_fork(self._selection_context(context, adoption, measured=False), policy)
         if not selection.get("eligible") and selection.get("mode") == "heavy" and "unavailable" in selection:
             # only a heavy decision past every earlier gate reads the live base context and output size
@@ -171,14 +297,16 @@ class ForkLane:
             return {"route": "conductor", "reason": selection.get("reason") or "The fork lane did not select it."}
         return self._claim(context, {**selection, "adoption": adoption})
 
-    def _adoption(self, program) -> dict | None:
-        """The return loop's adoption owner, read and recorded: the engine's own switch for this program."""
+    def _adoption(self, program, policy) -> dict | None:
+        """The return loop's adoption, read and recorded: ``adoption`` over the program's own policy mapping and the
+        engine's switch for it; an unreadable switch is not adopted."""
         if ADOPTION is not None:
-            return ADOPTION(program)
-        sw = self.sb.switch(program)
-        if sw.get("opted_in") and not sw.get("off"):
-            return {"owner": "engine switch (sb_switch)", "scope": _core(program), "opted_in": True, "off": False}
-        return None
+            return ADOPTION(program, policy)
+        try:
+            switch = self.sb.switch(program)
+        except Exception:  # noqa: BLE001 — an unknown switch reads as not adopted, with no refusal
+            switch = None
+        return adoption(program, policy, switch)
 
     def _selection_context(self, context: dict, adoption, *, measured: bool) -> dict:
         tenure = context.get("tenure") or {}
@@ -204,12 +332,10 @@ class ForkLane:
             return {"unavailable": f"{type(error).__name__}: {error}"[:200]}
 
     def _output_size(self, handle):
-        if OUTPUT_SIZE is not None:
-            try:
-                return OUTPUT_SIZE(handle)
-            except Exception as error:  # noqa: BLE001
-                return {"unavailable": f"{type(error).__name__}: {error}"[:200]}
-        return {"unavailable": "no size-only subtree reader is wired for the provider yet"}
+        try:
+            return (OUTPUT_SIZE or output_size)(handle)
+        except Exception as error:  # noqa: BLE001 — unavailable is not zero
+            return {"unavailable": f"{type(error).__name__}: {error}"[:200]}
 
     def _claim(self, context: dict, selection: dict) -> dict:
         program, rid = context.get("program"), context.get("return_id")
@@ -251,16 +377,60 @@ class ForkLane:
     #   id=engine-sb@ForkLane.transfer_manual,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The engine half of an adopted manual self-call (contract 1AJIEE §6.3, W2): the episodes the current wake delivered are transferred into the program's one serial handling action (entry manual, the captured manual proof and lane-2 delivery receipt kept), joining an existing action for the same set; U2's claim is repointed to it. The manual door's wiring is not in this piece.,
+    #   comment=The engine half of an adopted manual self-call (contract 1AJIEE §6.3, W2): the episodes the current wake delivered are transferred into the program's one serial handling action (entry manual, the captured manual proof, the adoption record and the lane-2 delivery receipt kept), joining an existing action for the same set; U2's claim is repointed to it. Reached through manual_entry from oc_seat.start_conductor_fork; attempt 1 is launched by that door's own call (manual_launched), a retry by the return door.,
     # ]
-    def transfer_manual(self, program, returns: list, *, proof: dict, delivery: dict, tenure: dict | None = None) -> dict:
+    def transfer_manual(self, program, returns: list, *, proof: dict, delivery: dict, tenure: dict | None = None,
+                        adoption: dict | None = None) -> dict:
         """Create or join the handling action for a manual self-call's delivered episodes; → {action, queued_behind}."""
         got = self._create(program, returns, entry="manual",
                            context={"program": program, "tenure": tenure or {}, "policy": {}},
-                           selection=None, proof=proof, delivery=delivery)
+                           selection={"adoption": adoption, "reason": "the Conductor's own manual self-call"}
+                           if adoption else None, proof=proof, delivery=delivery)
         first = head(self.store, program)
         return {"action": got["action"], "joined": got["joined"],
                 "queued_behind": first["id"] if first and first["id"] != got["action"] else None}
+
+    # @beacon[
+    #   id=engine-sb@ForkLane.manual_entry,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The manual door's engine entry (contract 1AJIEE §6.3): the episodes U2's lane 2 delivered to this base's current native wake input (the Door receipt's session and message id on each episode, never a title or a guessed recent return); none, or a program not adopted (its policy read only when there are some), answers None and the door keeps today's manual fork; otherwise transfer_manual with the captured manual proof, the delivery receipt and the adoption record.,
+    # ]
+    def manual_entry(self, program, base, input_id, *, proof: dict, policy_reader, tenure: dict | None = None):
+        """An adopted manual self-call's transfer, or None for today's manual fork. ``policy_reader(program)`` is
+        called only when the base's current input delivered episodes of this program."""
+        returns = delivered_to(self.store, program, base, input_id)
+        if not returns:
+            return None
+        try:
+            policy = policy_reader(program)
+        except Exception:  # noqa: BLE001 — an unreadable policy is not adopted
+            policy = None
+        found = self._adoption(program, policy)
+        if found is None:
+            return None
+        got = self.transfer_manual(program, returns, proof=proof, delivery={"session": base, "input_id": input_id},
+                                   tenure=tenure, adoption=found)
+        return {**got, "returns": [r["return_id"] for r in returns]}
+
+    def manual_record(self, action_id) -> dict:
+        """What the manual door's launch carries for the action's current attempt (the arm's fields, read from the
+        action itself: a lane-2 delivered watch may be closed, so P2's live-arm resolver cannot see it)."""
+        row = _row(self.store, action_id) or {}
+        ev = row.get("evidence") or {}
+        attempt = int(ev.get("attempt") or 1)
+        entry = next((a for a in ev.get("attempts") or [] if a.get("attempt") == attempt), {})
+        return {"action": str(action_id), "attempt": attempt, "candidate": entry.get("candidate"),
+                "returns": [r["return_id"] for r in ev.get("returns") or []], "program": row.get("program"),
+                "packet": self._attempt_packet(ev, attempt)}
+
+    def manual_launched(self, action_id, attempt: int, native_id: str, *, state: str = "launched",
+                        why: str | None = None) -> dict:
+        """The manual door's receipt for its own launch of ``attempt`` (the captured proof, in its own process):
+        ``launching`` before the native start (its preallocated id is the action's from then on), ``launched`` after,
+        ``refused`` when the start definitely started nothing. One short write; the chain reads it at its launch."""
+        return _merge(self.store, action_id, manual_launch={"attempt": int(attempt), "native_id": str(native_id),
+                                                            "state": state, "why": why, "at": time.time()})
 
     def _repoint(self, returns, action_id) -> None:
         lanes = _lanes()
@@ -448,11 +618,13 @@ class ForkLane:
 
     def _launch(self, row) -> dict:
         ev = row.get("evidence") or {}
-        if ev.get("entry") == "manual":          # §6.3: the captured manual proof, never an armed-return proof
+        attempt = int(ev.get("attempt") or 1)
+        if ev.get("entry") == "manual" and attempt == 1:   # §6.3: the captured manual proof, never an armed-return proof
             if LAUNCH_MANUAL is not None:
                 return LAUNCH_MANUAL(str(row["id"]), ev.get("manual_proof"), ev.get("delivery"))
-            raise SystemExit("the manual door's deferred launch with the captured proof is not wired yet; "
-                             "Nothing started")
+            return self._manual_door_launch(ev, attempt)
+        # the automatic return, and a manual action's one automatic retry (the base's own call proved one fork only):
+        # the engine's armed return proof through P2's return door
         if LAUNCH is not None:
             return LAUNCH(str(row["id"]))
         import oc_seat
@@ -465,6 +637,8 @@ class ForkLane:
         try:
             got = self._launch(row)
         except door.Pending as pending:
+            if ev.get("entry") == "manual" and attempt == 1:  # the manual door's own call launches it
+                return self._pending(row, f"attempt {attempt} waits for its manual door: {pending}")
             self._observe((ev.get("base") or {}).get("id"))   # one bounded look at the base's own turn
             return self._pending(row, f"the base's turn holds attempt {attempt}: {pending}")
         except SystemExit as refused:
@@ -485,6 +659,23 @@ class ForkLane:
         return True, f"attempt {attempt} running as {native}"
 
     _phase_launch_unknown = _phase_launch
+
+    def _manual_door_launch(self, ev, attempt) -> dict:
+        """``LAUNCH_MANUAL``'s default: the manual door launches attempt 1 itself, in its own call's process (the base's
+        context binding never leaves it and is never stored), and records the native id (``manual_launched``). Until
+        then the action waits while that call lives; a call that ended first started nothing, so the base handles it."""
+        import conductor_fork_return as door
+        launched = ev.get("manual_launch") or {}
+        if launched.get("attempt") == attempt and launched.get("state") == "refused":
+            raise SystemExit(f"the manual door's start started nothing ({launched.get('why')}); Nothing started")
+        if launched.get("attempt") == attempt and launched.get("native_id"):
+            # launched, or launching with its outcome unknown: the preallocated id is kept and observed, never replaced
+            return {"execution_id": launched["native_id"], "adopted": True}
+        witness = (ev.get("manual_proof") or {}).get("door")
+        if witness and return_actions.claimant_alive(witness) is True:
+            raise door.Pending("the manual door's own call launches this attempt with its captured proof")
+        raise SystemExit("the manual fork --self call that captured this proof ended before the action's turn; "
+                         "Nothing started")
 
     def _unknown_launch(self, row, attempt, why) -> tuple:
         self._attempt_update(row, attempt, outcome="unknown", why=why)
@@ -521,9 +712,10 @@ class ForkLane:
         return {"phase": phase, "final": "\n".join(lanes._final_messages(turn)[-1:])}
 
     def _calls(self, session):
-        if FORK_CALLS is not None:
-            return FORK_CALLS(session)
-        return None
+        try:
+            return (FORK_CALLS or fork_calls)(session)
+        except Exception:  # noqa: BLE001 — an unreadable join is a gap, never a zero
+            return None
 
     def _phase_running(self, row, act) -> tuple:
         ev = row["evidence"]
@@ -545,8 +737,22 @@ class ForkLane:
         return self._attempt_done(row, act, attempt, "failed", why)
 
     def _find_page(self, program, action_id, attempt):
+        """A page this attempt landed without announcing it (contract §6.5: adopted, never judged again): each
+        candidate the program's search names is read and validated as this action's, attempt's and returns' page by
+        ``_validate_page`` (U1's parser); the first that holds. A failed search finds nothing."""
         if FIND_PAGE is not None:
             return FIND_PAGE(program, str(action_id), attempt)
+        row = _row(self.store, action_id)
+        try:
+            candidates = landed_pages(program, action_id)
+        except Exception:  # noqa: BLE001 — nothing found: the retry's packet still tells the fork to check
+            return None
+        for page in candidates:
+            try:
+                self._validate_page(row, page, attempt)
+            except Exception:  # noqa: BLE001 — another action's, attempt's or a malformed page
+                continue
+            return page
         return None
 
     def _attempt_done(self, row, act, attempt, outcome, why) -> tuple:

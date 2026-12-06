@@ -7,6 +7,7 @@
     oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
     oc.sh switchboard off --why TEXT [--program P] · on --why TEXT [--program P]
     oc.sh switchboard return-action --id ACTION_ID   # U2's detached action child (internal)
+    oc.sh switchboard return-fork-proof --id ACTION_ID --attempt N --candidate KEY [--json]   # U3's return proof (internal)
 
 Every --why also takes --why-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and
 for any text holding $, a backtick or a quote.
@@ -65,6 +66,30 @@ def _print_status(out: dict) -> None:
               + (f" · {e.get('state') or e.get('cause') or e.get('phase') or ''}"))
 
 
+# @beacon[
+#   id=oc_switchboard@return_fork_proof,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh switchboard return-fork-proof (contract 1AJIEE §5.2): a thin adapter over ForkLane.proof — binds one return-fork action's current attempt to its reserved candidate once (an identical repeat adopts) and prints the bound proof; --json carries the one-use nonce for the calling door, the text line never does. A different candidate, another attempt or a settled action is refused (exit 4, nothing changed); malformed use exits 2. Outside scripts never open the engine store for it.,
+# ]
+def _return_fork_proof(sb, a) -> int:
+    """The proof verb: ``ForkLane.proof`` and nothing else. → 0 bound or adopted · 4 refused, nothing changed."""
+    from conductor_fork_policy import ForkPolicyError
+    from engine.switchboard.conductor_forks import ForkLane
+    try:
+        got = ForkLane(sb).proof(a.id, a.attempt, a.candidate)
+    except ForkPolicyError as refused:
+        print(json.dumps({"refused": refused.code, "field": refused.field, "why": str(refused)}) if a.json else
+              f"REFUSED ({refused.code}): {refused}. Nothing changed.")
+        return 4
+    if a.json:
+        print(json.dumps(got, ensure_ascii=False, default=str))
+    else:
+        print(f"🍴 return-fork action {got['action']} attempt {got['attempt']} bound to {got['candidate']} "
+              f"({len(got['returns'])} return(s), base {(got.get('base') or {}).get('id')})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from oc_common import prose_flag
     ap = argparse.ArgumentParser(prog="oc.sh switchboard", description=__doc__.splitlines()[0])
@@ -105,6 +130,11 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("return-status")
     rs.add_argument("--program")
     rs.add_argument("--json", action="store_true")
+    rp = sub.add_parser("return-fork-proof")
+    rp.add_argument("--id", required=True, type=int, help="the engine's return-fork action id")
+    rp.add_argument("--attempt", required=True, type=int, help="the action's current attempt (1 or 2)")
+    rp.add_argument("--candidate", required=True, help="that attempt's reserved candidate creation key")
+    rp.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
     if a.verb == "return-action":
@@ -118,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     sb = Switchboard.open()
     by = _caller() or "terminal"
     try:
+        if a.verb == "return-fork-proof":
+            return _return_fork_proof(sb, a)
         if a.verb == "return-arm":
             request = json.loads(open(a.file, encoding="utf-8").read())
             got = sb.returns.arm(request, by=by)
