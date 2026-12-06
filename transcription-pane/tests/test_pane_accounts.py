@@ -1710,6 +1710,47 @@ def test_unmatched_annual_usage_never_publishes(monkeypatch, drift):
     assert 'claude' not in body and body['observedAt'] is None and body['ageSeconds'] is None
 
 
+@pytest.mark.parametrize('label,count', [('personal', 3), ('work', 1), ('third', 1)])
+@pytest.mark.parametrize('status', ['ok', 'stale', 'unknown'])
+def test_annual_projection_keeps_banked_resets_independent_of_monthly_quota_status(label, count, status):
+    raw = meter_wire()['claude']
+    raw['account']['label'] = raw['credential_binding']['label'] = label
+    month = raw['monthly']
+    month['account']['label'] = label
+    month.update(status=status, stale=status == 'stale', reset_credits_stale=False,
+                 reset_credits_rate_limited=True, reset_credits_retry_at=METER_NOW + 600,
+                 fixture_private_diagnostic='private monthly diagnostic')
+    month['reset_credits'][0]['count'] = count
+    month['reset_credits'][0]['fixture_private_field'] = 'private grant field'
+    reading = server.AccountUsage._annual_projection(raw, raw['account'], raw['credential_binding'])
+    server.AccountUsage._annual_now(reading, METER_NOW + 10)
+    banked = reading['monthly']
+    assert banked['reset_credits'][0]['count'] == count
+    assert banked['reset_credits'][0]['expires_at'] == METER_NOW + 86400
+    assert banked['reset_credits_observed_at'] == METER_NOW - 230
+    assert banked['reset_credits_age_seconds'] == 240
+    assert banked['reset_credits_stale'] is False
+    assert banked['reset_credits_rate_limited'] is True
+    assert banked['reset_credits_retry_at'] == METER_NOW + 600
+    assert reading['reset_credits'] is None, 'banked detail never becomes a native frame measurement'
+    assert 'private' not in json.dumps(reading)
+
+
+@pytest.mark.parametrize('mismatch', ['source', 'label', 'identity'])
+def test_annual_projection_never_borrows_another_monthly_banked_reading(mismatch):
+    raw = meter_wire()['claude']
+    raw['account']['identity'] = 'expected identity'
+    month = raw['monthly']
+    month['account']['identity'] = 'expected identity'
+    if mismatch == 'source':
+        month['source'] = 'another source'
+    else:
+        month['account'][mismatch] = 'another account'
+    projected = server.AccountUsage._annual_projection(raw, raw['account'], raw['credential_binding'])['monthly']
+    assert projected['reset_credits'] is None
+    assert projected['reset_credits_observed_at'] is None
+
+
 def test_annual_usage_revalidates_revision_during_and_after_a_read(monkeypatch):
     selector, revision = {'label': 'personal', 'identity': 'fixture-personal', 'epoch': 7}, [METER_REVISION]
     meter_accounts(monkeypatch, selector, revision)

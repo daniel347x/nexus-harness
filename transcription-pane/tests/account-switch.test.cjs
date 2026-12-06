@@ -1062,6 +1062,7 @@ test('annual fallback shows the inactive label, native clocks and separately sta
   assert.ok(text().includes('Monthly spend: USD 4.50 at last reading · stale · as of ' + at(monthly.observed_at)));
   assert.ok(text().includes('Monthly cap: USD 10.00 at last reading · stale · as of ' + at(monthly.observed_at)));
   assert.ok(text().includes('Banked resets: 1 at last reading · stale · as of ' + at(monthly.reset_credits_observed_at)));
+  assert.match(text(), /Banked resets: 1.*next expiry/);
   assert.ok(text().includes('rate-limit frame · as of ' + at(data.claude.observed_at)));
   assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
   assert.equal(page.ui.root.getAttribute('data-viewing-inactive'), 'true');
@@ -1074,6 +1075,100 @@ test('annual fallback shows the inactive label, native clocks and separately sta
   assert.match(text(), /Fable weekly.*13% used/);
   assert.equal(page.requests.length, reads, 'using the current paint clock does not add a poll');
   assert.ok(page.requests.every(r => r.method === 'GET' && !r.url.includes('renew=1')));
+});
+
+test('every viewed Claude account shows its own monthly banked count, next expiry and observation without extra reads', async () => {
+  const counts = {personal: 3, work: 1, third: 1}, clock = {now: meterNow * 1000};
+  const page = boot({body: accounts({third: true}), clock, quotaRoute: label => {
+    const data = quota(label);
+    data.now = meterNow;
+    Object.assign(data.claude, {observed_at: meterNow - 10,
+      reset_credits: [{count: counts[label], expires_at: meterNow + 7200}],
+      reset_credits_observed_at: meterNow - 600, reset_credits_age_seconds: 600});
+    return {status: 200, body: data};
+  }});
+  await tick();
+  const control = page.api.get(page.ui.root);
+  const stamp = seconds => new Date(seconds * 1000).toLocaleString([],
+    {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'});
+  const expiry = new Date((meterNow + 7200) * 1000).toLocaleString([],
+    {weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'});
+  for (const label of ['personal', 'work', 'third']) {
+    control.select(label); await tick();
+    const banked = page.ui.quotas.children.find(row => row.textContent.startsWith('Banked resets:'));
+    assert.equal(banked.textContent, 'Banked resets: ' + counts[label] + ' · as of ' + stamp(meterNow - 600) +
+      ' · next expiry ' + expiry);
+    assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
+    assert.equal(page.ui.root.getAttribute('data-viewing-inactive'), String(label !== 'personal'));
+  }
+  const reads = page.requests.length;
+  control.paintQuota();
+  assert.equal(page.requests.length, reads, 'painting banked detail never polls');
+  assert.equal(page.requests.filter(r => r.url.startsWith('/api/usage')).length, 3, 'reuse the existing per-label preload');
+  assert.ok(page.requests.every(r => r.method === 'GET' && !/refresh=1|renew=1/.test(r.url)));
+  for (const file of ['index.html', 'm.html']) {
+    const html = fs.readFileSync(path.join(__dirname, '../static', file), 'utf8');
+    assert.match(html, /data-account-quotas/);
+    assert.match(html, /src="\/?account-switch\.js"/, file + ' uses the same banked painter');
+  }
+});
+
+test('banked grants use their hourly clock, remove expired counts and choose the earliest live expiry', async () => {
+  const clock = {now: meterNow * 1000};
+  const page = boot({clock, quotaRoute: label => {
+    const data = quota(label);
+    data.now = meterNow;
+    Object.assign(data.claude, {stale: true, observed_at: meterNow - 900,
+      reset_credits: [{count: 2, expires_at: meterNow + 7200}, {count: 20, expires_at: meterNow},
+        {count: 1, expires_at: meterNow + 3600}],
+      reset_credits_observed_at: meterNow - 3500, reset_credits_age_seconds: 3500});
+    return {status: 200, body: data};
+  }});
+  await tick();
+  const banked = () => page.ui.quotas.children.find(row => row.textContent.startsWith('Banked resets:'));
+  assert.match(banked().textContent, /^Banked resets: 3 · as of/);
+  assert.doesNotMatch(banked().textContent, /stale/, 'monthly quota expiry does not expire a banked observation early');
+  const expiry = new Date((meterNow + 3600) * 1000).toLocaleString([],
+    {weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'});
+  assert.ok(banked().textContent.endsWith('next expiry ' + expiry));
+  const reads = page.requests.length, original = banked().textContent;
+  clock.now += 100000;
+  page.api.get(page.ui.root).paintQuota();
+  assert.match(banked().textContent, /^Banked resets: 3 at last reading · stale · as of/);
+  assert.equal(banked().className, 'account-quota-note account-quota-stale-inline');
+  assert.ok(banked().textContent.includes(original.split(' · as of ')[1]), 'a repaint never restamps the observation');
+  assert.equal(page.requests.length, reads);
+});
+
+for (const [name, credits, expected] of [
+  ['empty list', [], /^Banked resets: 0 · as of/],
+  ['missing list', null, /^Banked resets: unknown$/],
+  ['invalid count', [{count: null, expires_at: meterNow + 3600}], /^Banked resets: unknown$/],
+  ['missing expiry', [{count: 2, expires_at: null}], /^Banked resets: 2 · as of.*next expiry unknown$/],
+]) test('banked reset ' + name + ' remains distinct from unknown or zero', async () => {
+  const page = boot({clock: {now: meterNow * 1000}, quotaRoute: label => {
+    const data = quota(label); data.now = meterNow;
+    Object.assign(data.claude, {reset_credits: credits, reset_credits_observed_at: meterNow - 60});
+    return {status: 200, body: data};
+  }});
+  await tick();
+  const banked = page.ui.quotas.children.find(row => row.textContent.startsWith('Banked resets:'));
+  assert.match(banked.textContent, expected);
+});
+
+for (const status of ['ok', 'unknown']) test('annual fallback keeps banked resets when monthly quota status is ' + status, async () => {
+  const data = annualQuota(), body = accounts({third: true}), clock = {now: meterNow * 1000};
+  Object.assign(data.claude.monthly, {status, stale: false, reset_credits_stale: false,
+    reset_credits_rate_limited: true, reset_credits_retry_at: meterNow + 600});
+  body.accounts.find(row => row.label === 'third').annual_enrollment = {
+    phase: 'stored', revision: data.claude.credential_binding.revision};
+  const page = boot({body, clock, quotaRoute: label => ({status: 200, body: label === 'third' ? data : quota(label)})});
+  await tick();
+  page.api.get(page.ui.root).select('third'); await tick();
+  assert.match(page.ui.quotas.outerHTML, /Banked resets: 1 at last reading · stale · as of.*next expiry.*banked read rate limited · next read in 10 min/);
+  const reads = page.requests.length;
+  page.api.get(page.ui.root).paintQuota();
+  assert.equal(page.requests.length, reads, 'a banked backoff adds no retry owner or provider request');
 });
 
 test('annual quota held across a revision change cannot paint the old response', async () => {

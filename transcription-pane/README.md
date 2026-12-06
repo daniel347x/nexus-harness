@@ -2731,7 +2731,9 @@ public identity). The app offers every label that status reports and one durable
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
   view that account's own weekly and Fable-weekly percentages
   used (a missing weekly window shows as unknown) and the countdown/time to each
-  reset. The button, viewed heading and switch actions show that label's own email when available.
+  reset, plus its banked reset count, next expiry and banked list's as-of time. Desktop and phone
+  show these for the viewed label, including either inactive account; viewing adds no provider poll.
+  The button, viewed heading and switch actions show that label's own email when available.
   The **green ring** stays on the default for new work. Viewing another account gives its
   button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
   A changed default (from the app, CLI or Manager) moves the quota view to it on the next status read;
@@ -2841,8 +2843,11 @@ When the shared usage reader supplies an annual fallback for that label and enro
 **Quota & switching** and phone **Context → Claude Max** identify the Claude Code rate-limit frame and its
 actual observation time. A valid frame shows weekly use and reset, and a short window only if supplied.
 After 120 seconds or the window's reset, that figure is unknown. Fable, spend, caps and banked resets
-are monthly details: retained figures are labelled stale with their own observation times, or shown as
-unknown if absent. Native overage is provider state, not a dollar balance. The monthly sign-in warning
+are monthly details: retained figures keep their own observation times, or show unknown if absent.
+Banked resets show their count and next expiry on the banked list's own clock, independently of
+the monthly quota status; a retained, hour-old or rate-limited banked list is labelled stale.
+Expired grants no longer count, and a missing list is unknown, not zero.
+Native overage is provider state, not a dollar balance. The monthly sign-in warning
 and its private action still apply. This changes neither the default for new work nor the measured
 session context gauge.
 

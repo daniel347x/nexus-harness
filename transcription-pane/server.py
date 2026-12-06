@@ -611,11 +611,11 @@ class AccountUsage(ReadingCache):
     #   id=opc-pane@AccountUsage._annual_projection,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Project the shared CLI's verified annual meter into browser facts without host witnesses or private identity. Keep native overage weekly usage and monthly detail clocks separate.,
+    #   comment=Project the shared CLI's verified annual meter without host witnesses or private identity. Keep monthly banked resets and their own observation and backoff even when monthly quota history is absent.,
     # ]
     @classmethod
     def _annual_projection(cls, raw, marker, binding):
-        """The CLI already matched the frame. Keep only meter facts, not host witnesses or paths."""
+        """Keep matched meter facts; banked resets have their own clock, not the monthly quota's status."""
         number = cls._number
 
         def clock(value, prefix=''):
@@ -678,7 +678,9 @@ class AccountUsage(ReadingCache):
                 'monthly': {'source': cls.MONTHLY_SOURCE, 'status': 'stale' if retained else 'unknown',
                             'stale': retained, **clock(month), **clock(month, 'reset_credits_'),
                             'windows': fable if retained else [], 'extra_usage': money if retained else None,
-                            'reset_credits': credits if retained else None, 'reset_credits_stale': retained and credits is not None},
+                             'reset_credits': credits, 'reset_credits_stale': month.get('reset_credits_stale') is True,
+                             'reset_credits_rate_limited': month.get('reset_credits_rate_limited') is True,
+                             'reset_credits_retry_at': number(month.get('reset_credits_retry_at'))},
                 'extra_usage': None, 'reset_credits': None}
 
     @classmethod

@@ -82,7 +82,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-  //   comment=One ordered status reader feeds account controls and the read-only Neon block from existing usage responses; the existing pending-read cadence also waits for the shared Neon batch, without another poll owner or account action.,
+    //   comment=One ordered status reader feeds account controls and each viewed Claude login's banked resets plus the read-only Neon block from existing usage responses. Keep the existing pending-read cadence without another poll owner or account action.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -291,10 +291,37 @@
         'observation time unknown';
     }
     // @beacon[
+    //   id=opc-pane@paintBankedResets,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Show the viewed Claude login's banked count and next expiry from either monthly meter path. Preserve the banked observation and hourly freshness or backoff; painting never reads the provider.,
+    // ]
+    function paintBankedResets(reading, now, add) {
+      const credits = reading?.reset_credits, observed = reading?.reset_credits_observed_at;
+      const age = Number.isFinite(observed) && observed > 0 && observed <= now ? Math.max(now - observed,
+        Number.isFinite(reading.reset_credits_age_seconds) ? reading.reset_credits_age_seconds : 0) : null;
+      const retry = reading?.reset_credits_retry_at;
+      const waiting = Number.isFinite(retry) && retry > now;
+      const retryNote = waiting ? ' · banked read rate limited · next read in ' + untilText((retry - now) * 1000) : '';
+      if (!Array.isArray(credits) || !credits.every(c => c && Number.isInteger(c.count) && c.count > 0)) {
+        add('Banked resets: unknown' + retryNote);
+        return;
+      }
+      const live = credits.filter(c => !Number.isFinite(c.expires_at) || c.expires_at > now);
+      const total = live.reduce((n, c) => n + c.count, 0);
+      const stale = Boolean(reading.reset_credits_stale) || waiting || age === null || age >= 3600;
+      const expiry = live.length && live.every(c => Number.isFinite(c.expires_at)) ?
+        Math.min(...live.map(c => c.expires_at)) : null;
+      const next = !total ? '' : ' · next expiry ' + (expiry === null ? 'unknown' : new Date(expiry * 1000).toLocaleString([],
+        { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }));
+      add('Banked resets: ' + total + (stale ? ' at last reading · stale' : '') + ' · ' + asOf(observed) + next + retryNote,
+        'account-quota-note' + (stale ? ' account-quota-stale-inline' : ''));
+    }
+    // @beacon[
     //   id=opc-pane@paintAnnualQuota,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show only current native quota windows while keeping Fable spend and banked reset history on their separate monthly observations. A provider overage state is not a dollar reading.,
+    //   comment=Show current native quota windows and separately dated monthly history. Render the viewed login's banked count and next expiry on its own observation clock; native overage is not dollar spend.,
     // ]
     function paintAnnualQuota(reading, now, age, exact, rows, add) {
       const monthly = exact ? reading.monthly : null;
@@ -323,9 +350,7 @@
         historical ? 'account-quota-note account-quota-stale' : 'account-quota-note');
       const fable = historical && monthly.windows?.find(row => row.kind === 'weekly_scoped');
       quotaRow('Fable weekly', fable || {}, now, rows, Boolean(fable));
-      const grants = historical && monthly.reset_credits;
-      add(Array.isArray(grants) ? 'Banked resets: ' + grants.reduce((n, grant) => n + grant.count, 0) +
-        ' at last reading · stale · ' + asOf(monthly.reset_credits_observed_at) : 'Banked resets: unknown');
+      paintBankedResets(monthly, now, add);
       const extra = historical && monthly.extra_usage;
       const amount = value => Number.isFinite(value) && extra?.currency && Number.isInteger(extra.decimal_places) ?
         extra.currency + ' ' + (value / (10 ** extra.decimal_places)).toFixed(extra.decimal_places) +
@@ -382,6 +407,7 @@
         if (retryAt) add('Rate limited: next read in ' + untilText(retryAt - Date.now()) +
           (reading.note ? ' · ' + reading.note : ''));
       }
+      if (reading && !annual) paintBankedResets(reading, now, add);
       const key = rows.map(n => n.outerHTML).join('');
       if (quotaEl.renderKey !== key) { quotaEl.replaceChildren(...rows); quotaEl.renderKey = key; }
       quotaEl.setAttribute('data-stale', stale ? 'true' : 'false');
