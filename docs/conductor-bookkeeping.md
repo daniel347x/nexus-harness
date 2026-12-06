@@ -250,11 +250,16 @@ left out, because the socket never cites that page. The source receipt stays
 beneath the submitted page. The script is not a prose sanitizer.
 
 The required input core is derived in Toolkit order, with pins and read depth
-preserved. History barriers and accepted frontiers remain [ap:IABDLR]'s.
-Preflight checks mechanically decidable DISPATCH SCHEMA lines 0–15, including a
-`prompt_for` as its target dispatch, and names the failing check. Blindness,
-authority, conditional prose duties and the assignment itself stay the
-Conductor's judgment. There is no new attestation checklist.
+preserved. History barriers and accepted frontiers remain [ap:IABDLR]'s, and in
+a full program preflight classifies history for every start, refusing it as
+check 4 exactly as a full dispatch: a quick job is classified with its prompt's
+column-0 `session_role:` line as its role (its reading set stays in its prose),
+a `next.mode: none` relay resume with none, while a quick program's job carries
+`derived: null` with its reason. Preflight checks mechanically decidable
+DISPATCH SCHEMA lines 0–15, including a `prompt_for` as its target dispatch, and
+names the failing check. Blindness, authority, conditional prose duties and the
+assignment itself stay the Conductor's judgment. There is no new attestation
+checklist.
 
 ### Starts and effect order
 

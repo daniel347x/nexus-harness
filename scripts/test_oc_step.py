@@ -12,7 +12,7 @@ import pytest
 import conductor_bookkeeping as B
 from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted
 from test_conductor_bookkeeping_forms import QUICK, dispatch, fenced, page, run_block
-from test_conductor_bookkeeping_history import accept, consolidation, node, result
+from test_conductor_bookkeeping_history import accept, barrier_tree, consolidation, node, result
 
 
 def episode(target="cc-worker", generation="call-1", *, kind="seat"):
@@ -361,6 +361,112 @@ def test_existing_relay_resume_needs_no_new_worker_socket(tmp_path):
     state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
     assert state["in_flight"][0]["socket"] == state["in_flight"][0]["series"] == "[ap:SERIES]"
     assert runtime.waited == [("relay", "[ap:SERIES]", 7777)]
+
+
+# --- WorkOrder [ap:RG025B] item 1: every start in a full program is classified. ---
+
+RELAY_RESUME = {"command": "relay.resume", "argv": ["--series", "[ap:SERIES]", "--ruling", "$page"]}
+
+
+def history_runtime(directory, *, quick=False, **shape):
+    """A step runtime whose program tree also holds barrier_tree's units and rows,
+    so plan_step and a direct derive_inputs read the same tree."""
+    runtime = StepRuntime(directory, quick=quick)
+    original = runtime.inventory
+
+    async def inventory(program):
+        tree = await original(program)
+        tree["nodes"].extend(barrier_tree(**shape)["nodes"][1:])
+        return tree
+    runtime.inventory = inventory
+    return runtime
+
+
+def quick_job(mode):
+    if mode == "self":
+        return {"mode": "self", "form": "quick"}
+    return {"mode": "create", "form": "quick", "parent": "[ap:PROG]", "title": "⚖️ DISPATCHED · RESULT · The next leg",
+            "node_type": "ordinary", "tags": ["prog-result"]}
+
+
+def refused_without_effects(runtime, directory, status):
+    with pytest.raises(B.BookkeepingError, match=rf"^DISPATCH SCHEMA check 4: {status}: ") as raised:
+        execute(runtime)
+    assert raised.value.code == status and raised.value.step == "check"
+    assert not runtime.calls and not runtime.started and not runtime.waited and not runtime.cards
+    assert not list(Path(directory).iterdir())
+
+
+@pytest.mark.parametrize("shape", ["full form", "quick create", "quick self", "relay resume"])
+def test_every_start_in_a_full_program_is_refused_over_invalid_history(tmp_path, shape):
+    # The findings half's three seam shapes ([ap:8QWIO2]/F1, seams.py), plus a quick
+    # self job: over one history_invalid tree each start fails preflight exactly as
+    # the full form does, before any socket, state, log, card or start effect.
+    runtime = history_runtime(tmp_path, advanced=True)
+    if shape == "full form":
+        run = run_block(next=full_job(), start=start_for())
+    elif shape == "relay resume":
+        run = run_block(next={"mode": "none"}, start=RELAY_RESUME)
+    else:
+        run = run_block(next=quick_job(shape.split()[1]), start=start_for(command="seat.quick"))
+    install(runtime, run)
+    direct = B.derive_inputs(asyncio.run(runtime.inventory("[ap:PROG]")), {"scope": run["scope"]}, {})
+    assert direct["history_status"] == "history_invalid" and not direct["permitted"]
+    refused_without_effects(runtime, tmp_path, "history_invalid")
+
+
+@pytest.mark.parametrize("mode", ["self", "create"])
+@pytest.mark.parametrize("role, admitted", [("IMPLEMENTER", False), ("CONSOLIDATOR", True), (None, False)])
+def test_quick_job_at_an_owed_scope_is_admitted_only_for_the_handoffs_lineage(tmp_path, mode, role, admitted):
+    # The role is the quick prompt's own column-0 session_role line: the submitted
+    # page for self, the projected socket (its briefing) for create; none, no role.
+    runtime = history_runtime(tmp_path)
+    line = f"session_role: {role}\n\n" if role else ""
+    run = run_block(scope="[ap:PAST]", next=quick_job(mode), start=start_for(command="seat.quick"))
+    if mode == "self":
+        install(runtime, run, header=line)
+    else:
+        install(runtime, run, briefing=line + QUICK)
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert B.derive_inputs(tree, {"scope": "[ap:PAST]"}, {})["history_status"] == "owed"
+    if not admitted:
+        refused_without_effects(runtime, tmp_path, "owed")
+        return
+    plan = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+    derived = plan["jobs"][0]["derived"]
+    assert derived["history_status"] == "owed" and derived["permitted"]
+    assert derived == B.derive_inputs(plan["context"]["tree"], {"scope": "[ap:PAST]", "role": role},
+                                      plan["context"]["policy"])
+    assert not runtime.calls and not runtime.started
+
+
+def test_relay_resume_in_a_full_program_carries_its_computed_classification(tmp_path):
+    runtime = history_runtime(tmp_path, pending=True)
+    run = run_block(next={"mode": "none"}, start=RELAY_RESUME)
+    install(runtime, run)
+    plan = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+    assert plan["jobs"][0]["derived"] == B.derive_inputs(plan["context"]["tree"], {"scope": "[ap:PROG]"},
+                                                         plan["context"]["policy"])
+    assert plan["jobs"][0]["derived"]["permitted"]
+
+
+def test_quick_program_jobs_say_no_history_classification_applies(tmp_path):
+    # A quick program keeps its behaviour over the same history_invalid tree; its
+    # plan says plainly that no classification applies rather than claiming one.
+    runtime = history_runtime(tmp_path, quick=True, advanced=True)
+    install(runtime, run_block(next=quick_job("self"), start=start_for(command="seat.quick")))
+    job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
+    assert job["derived"] is None and "no history classification applies" in job["derived_reason"]
+    assert execute(runtime)["outcome"] == "completed" and len(runtime.started) == 1
+    install(runtime, run_block(id="relay-return", next={"mode": "none"}, start=RELAY_RESUME))
+    job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
+    assert job["derived"] is None and "no history classification applies" in job["derived_reason"]
+    # The no-job support return is unchanged: no start, no derived value.
+    install(runtime, run_block(id="support-return", next={"mode": "none"}, start=None))
+    job = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))["jobs"][0]
+    assert "derived" not in job and "derived_reason" not in job
+    result = execute(runtime)
+    assert result["outcome"] == "completed" and not result["produce"]["sockets"] and len(runtime.started) == 1
 
 
 # --- WorkOrder WO-1: a blinded socket keeps its authored exclusion list. ---
