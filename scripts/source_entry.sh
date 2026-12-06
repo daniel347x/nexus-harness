@@ -38,22 +38,6 @@ while [ "$#" -gt 0 ]; do
       _PYTHON_ISOLATED=1
       shift
       ;;
-    --_runtime-root)
-      if [ "$#" -lt 2 ]; then
-        echo "source_entry.sh: --_runtime-root requires a path" >&2
-        exit 2
-      fi
-      _RUNTIME_ROOT="$2"
-      shift 2
-      ;;
-    --_nexus-repo)
-      if [ "$#" -lt 2 ]; then
-        echo "source_entry.sh: --_nexus-repo requires a path" >&2
-        exit 2
-      fi
-      _NEXUS_REPO="$2"
-      shift 2
-      ;;
     --)
       shift
       break
