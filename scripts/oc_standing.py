@@ -92,7 +92,7 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 #   id=oc-standing@read_session,
 #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read standing-holder liveness from TurnEnd phase, owner and resumability and extract agent/model identity from evidence; unknown stays undecided and live phases stay alive. Held-role recovery asks once a minute while explicit health displays read each holder on demand; this reader has no polling loop of its own.,
+#   comment=Read standing-holder liveness from TurnEnd phase, owner and resumability and extract agent/model identity from evidence; unknown stays undecided and live phases stay alive. Held-role recovery asks once a minute while explicit health displays and exact agy- hand-over adoption read holders on demand; this reader has no polling loop of its own.,
 # ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
     """One backend-agnostic liveness read via ``seat_turn.turn_end``, using only ``phase``/``owner``/``resumable``."""
@@ -333,7 +333,7 @@ def migrate(args) -> int:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing: holder, hand-over, stop, health, done, ack, migrate, ensure, wait-on and delivery over the existing Seats owner. Hand-over titles and predecessor notes use the shared literal file/stdin reader. Holder-only completion, retired-holder refusal, role ladders, adoption and startup recovery behavior stay unchanged.,
+#   comment=oc.sh standing: holder, hand-over, stop, health, done, ack, migrate, ensure, wait-on and delivery over the existing Seats owner. Hand-over titles and predecessor notes use the shared literal file/stdin reader; hand-over --to accepts cc-, ses_ or exact live-and-owned agy- executions (validated via oc_agy.exact_id and read_session), and done/ack resolve caller sessions from CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID. Holder-only completion, retired-holder refusal, role ladders and startup recovery behavior stay unchanged.,
 # ]
 def main(argv=None) -> int:
     from oc_common import prose_flag

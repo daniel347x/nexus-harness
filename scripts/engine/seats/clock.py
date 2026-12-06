@@ -154,7 +154,7 @@ def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, *
 
 # @beacon[
 #   id=engine-seats@retry_arrivals,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
 #   comment=Retry inbox arrivals whose initial idle-only send hit a busy holder (arrival_retry on state=='new' items): sends through the Door to the role's holder NOW at RETRY_AFTER (30 s) intervals under role:arrive:N@holder.session, clears arrival_retry once delivered/pending/uncertain, and skips items already disposed of.,
 # ]
