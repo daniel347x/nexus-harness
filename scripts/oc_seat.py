@@ -2280,7 +2280,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; helper selection and optional native socket-result handling retain their existing owners.,
+#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits Antigravity's ## Result attribution instruction for file-only seats (boom answerer), and optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary) while leaving Claude and OpenCode starts unchanged. Helper selection and optional native socket-result handling retain their existing owners.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2289,7 +2289,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                 default_row: str | None = None, attachment: str | None = None,
                 allow_gpt62: bool = False, line: str | None = None, allocated=None,
-                socket_result: bool = True) -> str:
+                socket_result: bool = True, standing_role: str | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2326,11 +2326,12 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     if seat_backend(agent, model) == "antigravity":
         return start_quick_agy(agent=agent, socket=socket, program=program, title=title, model=model,
                                variant=variant, target=target, parent_seat=parent_seat, helper=helper,
-                                force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
-                                map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
-                                attachment=attachment, line=line, parent=parent,
-                                **({"allocated": allocated} if allocated is not None else {}),
-                                **({"socket_result": False} if not socket_result else {}))
+                               force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
+                               map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
+                               attachment=attachment, line=line, parent=parent,
+                               **({"allocated": allocated} if allocated is not None else {}),
+                               **({"socket_result": False} if not socket_result else {}),
+                               **({"standing_role": standing_role} if standing_role else {}))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2520,17 +2521,20 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with exact first input and Result attribution persisted before host contact; retry once only after a typed closed never-written MCP preload failure. Emit allocated with session socket and agent for the ready registered execution immediately before delivery, never the discarded start. Optional socket_result=False omits the ## Result attribution prompt text for file-only seats while keeping result_boundary on launch records. Preserve composition title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias with exact first input persisted before host contact; retry once only after a typed closed never-written MCP preload failure. Emit allocated with session socket and agent for the ready registered execution immediately before delivery, never the discarded start. Optional socket_result=False omits ## Result prompt text while keeping result_boundary on launch records; optional standing_role enables Q4 standing launch mode (worker role, kind seat, quick true, standing_role label, result_required='false', no result_boundary or Result instructions). Preserve composition title map stamp and parent owners.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
-                    line=None, parent=None, allocated=None, socket_result: bool = True, _mcp_retry=True) -> str:
+                    line=None, parent=None, allocated=None, socket_result: bool = True,
+                    standing_role: str | None = None, _mcp_retry=True) -> str:
     """Retry a closed never-written MCP failure once; publish only the ready execution before its exact input.
 
     allocated receives session, socket and agent after matched registration and
     successful setup, immediately before delivery. Consumers persist that id as
     their live seat, so a discarded preload attempt must not publish it.
+    standing_role enables Q4 standing launch mode: omits result_boundary and Result
+    instructions, and writes labels.standing_role and labels.result_required='false'.
     """
     choice = oc_backend.native_quick_worker(agent)
     if not choice or choice.get("backend") != "antigravity":
@@ -2538,6 +2542,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     if model or (variant and variant != choice["effort"]):
         raise oc_backend.SeatError("❌ this host-only alias names gemini-4-neon with xhigh effort; "
                                    "provider overrides remain on their existing routes")
+    standing_role = (standing_role or "").strip() or None
     if parent_seat:
         parent_seat, parent_program = parent or quick_parent(parent_seat)
         program = program or parent_program
@@ -2550,13 +2555,17 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     eid = oc_agy.new_execution_id()
     import uuid
     mid = str(uuid.uuid4())
-    boundary = oc_agy.result_boundary(eid, socket, mid)
-    if socket_result:
-        result_attachment = oc_agy.result_instructions(boundary)
-        if attachment and not attachment.isspace():
-            result_attachment += "\n\n" + attachment
-    else:
+    if standing_role:
+        boundary = None
         result_attachment = attachment
+    else:
+        boundary = oc_agy.result_boundary(eid, socket, mid)
+        if socket_result:
+            result_attachment = oc_agy.result_instructions(boundary)
+            if attachment and not attachment.isspace():
+                result_attachment += "\n\n" + attachment
+        else:
+            result_attachment = attachment
     first = record_first_input(eid, "antigravity",
                                quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                             as_said="as your instructions say", map_handles=map_handles,
@@ -2585,9 +2594,10 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                                          default=default_row, facts=facts),
                         program=program, socket=socket, line=line, parent=parent_seat, conductor=numbered,
                         quick=True, manager_session=manager_session())
+    extra_labels = ({"standing_role": standing_role, "result_required": "false"} if standing_role else
+                    {"result_boundary": json.dumps(first["result_boundary"], ensure_ascii=False, separators=(",", ":"))})
     labels, provenance = vocab.antigravity(start, title=full_title, variant=choice["effort"],
-                                           result_boundary=json.dumps(first["result_boundary"], ensure_ascii=False,
-                                                                      separators=(",", ":")),
+                                           **extra_labels,
                                            prompt_manifest=json.dumps({k: v for k, v in composed.items() if k != "text"},
                                                                       ensure_ascii=False, separators=(",", ":")),
                                            native_context_reference=json.dumps(choice["context_reference"],
@@ -2629,7 +2639,8 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
             target=target, parent_seat=parent_seat, helper=helper, force=force,
             lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
             launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
-            parent=parent, allocated=allocated, socket_result=socket_result, _mcp_retry=False)
+            parent=parent, allocated=allocated, socket_result=socket_result, standing_role=standing_role,
+            _mcp_retry=False)
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
@@ -5219,7 +5230,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row to worker_seat so automatic report writers use their prose ladder and subscription room. Forward explicit GPT-6.2 replay overrides. Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row to worker_seat so automatic report writers use their prose ladder and subscription room. Forward explicit GPT-6.2 replay overrides and Q4 --standing-role (refused with --fork-self). Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5242,6 +5253,7 @@ def cmd_quick(a) -> int:
     force, no_wait = getattr(a, "force", False), getattr(a, "no_wait", False)
     row, line = getattr(a, "row", None), getattr(a, "line", None)
     login = getattr(a, "login", None)
+    standing_role = getattr(a, "standing_role", None)
     if not fork_self:
         stray = [flag for flag, value in (("--forklift", forklift), ("--doorbell", doorbell),
                                           ("--max", maximum is not None),
@@ -5267,6 +5279,7 @@ def cmd_quick(a) -> int:
                                           ("--target", target is not None),
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
                                           ("--force", force), ("--line", line is not None),   # no socket, no line
+                                          ("--standing-role", bool(standing_role)),
                                           ("--then-start", getattr(a, "then_start", False))) if value]   # no author socket
         if given:
             raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, --login, "
@@ -5387,7 +5400,8 @@ def cmd_quick(a) -> int:
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles, row=row, line=line,
                           **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}),
-                          **({"allocated": _on_allocated} if rec is not None else {}))
+                          **({"allocated": _on_allocated} if rec is not None else {}),
+                          **({"standing_role": standing_role} if standing_role else {}))
         if rec is not None:
             rec.setdefault("agent", agent)
             rec.update(session=sid, socket=socket, root=program, allocation="created", ignited=True)
@@ -7439,6 +7453,9 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
                     "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
+    q.add_argument("--standing-role", help="Q4 standing-seat role name (Antigravity: omits Result boundary and "
+                   "instructions, writes labels.standing_role and labels.result_required='false'; refused with "
+                   "--fork-self)")
     prose_flag(q, "--line", help=LINE_HELP + "; refused with --fork-self (a Manager's fork has no socket)")
     q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     q.add_argument("--then-start", action="store_true", help=THEN_START_HELP)

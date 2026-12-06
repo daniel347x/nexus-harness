@@ -2190,7 +2190,7 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded only on delivery.,
+#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (idle-only through the Door, queuing busy holders for 30s arrival retry in the role queue), and OpenCode. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded on delivery or busy-retry admission.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None, delivery: tuple | None = None) -> int:
@@ -2239,12 +2239,20 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     body = oc_inbox_agent.tagged(n, text)
     if allocator:
         message = compose(body, False, None, sender=ALLOCATOR_SENDER, reply=reply_line)
+        door_label = {"sender": ALLOCATOR_SENDER, "reply": reply_line, "who": who}
         kind_line = f"{ALLOCATOR_SENDER} {WRITES}"
     elif non:
         message = compose_manager(body, False, None, label=label, reply=reply_route)
+        door_label = {"sender": label, "reply": reply_route, "who": who}
         kind_line = f"{label} {WRITES} · its own, not Dan's"
     else:
         message = compose_manager(body, args.rules, sender, None, under=under, adds=getattr(args, "adds", None))
+        route = f"oc.sh steer --manager {sender}"
+        if args.rules and not under:
+            door_label = {"rules": True, "nnn": sender, "reply": route, "adds": getattr(args, "adds", None), "who": who}
+        else:
+            door_label = {"rules": bool(args.rules), "nnn": sender, "sender": f"Manager-Session-{sender}",
+                          "under": under, "reply": route, "adds": getattr(args, "adds", None), "who": who}
         kind_line = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else WRITES}"
                      f" · from Manager-Session-{sender}")
     header = [f"Inbox: {agent['title']} ({agent['session']}, {agent['status']}) ← {label}",
@@ -2280,6 +2288,59 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
         target = claude_target(agent["session"])
         target["title"] = target["title"] or short
         return await run_claude(args, target, short, None, text, sender, manager=ctx, who=who)
+    if agent["backend"] == "antigravity":
+        from engine.seats import Seats, clock as seats_clock
+        print("=" * 96)
+        print(f"STEER → {short}   [Antigravity]")
+        for line in header:
+            print(f"  {line}")
+        print(f"  sid: {agent['session']}  kind: {kind_line}")
+        print("-" * 96)
+        print(message)
+        print("-" * 96)
+        if args.dry_run:
+            print("DRY RUN — nothing sent, nothing written. A real run would deliver idle-only to the "
+                  "Antigravity inbox holder through the Door (queuing for 30s retry if busy).")
+            return 0
+        receipt = Seats.open().door.send(agent["session"], body, key=f"inbox:arrive:{n}@{agent['session']}",
+                                         label=door_label, when="idle")
+        if receipt.state in ("delivered", "pending"):
+            dispatch_cb = getattr(args, "on_dispatch", None)
+            if dispatch_cb:
+                dispatch_cb({"conversation": agent["session"], "backend": "antigravity",
+                             "message_id": receipt.message_id, "inbox_item": n})
+            delivered({"message_id": receipt.message_id, "conversation": agent["session"],
+                       "backend": "antigravity", "detail": receipt.detail})
+            print(f"✅ {receipt.state}: {agent['title']} ({agent['session']}) · {receipt.detail}")
+            if args.record:
+                return await record_delivered(args, short, None, agent["session"], message, receipt.state,
+                                              receipt.detail, worker_socket=None, is_worker=False, manager=ctx)
+            return 0
+        if receipt.state == "refused" and "busy" in (receipt.detail or "").lower():
+            retry_at = time.time() + seats_clock.RETRY_AFTER
+            oc_inbox_agent.arrived(
+                n, message_id=None, conversation=agent["session"],
+                pending_retry={"body": body, "label": door_label, "retry_at": retry_at, "reason": receipt.detail},
+            )
+            if chained:
+                chained({"message_id": None, "conversation": agent["session"], "backend": "antigravity",
+                         "detail": receipt.detail, "queued_retry": True})
+            print(f"⏳ {agent['title']} ({agent['session']}) is busy ({receipt.detail}); "
+                  f"queued {oc_inbox_agent.TOKEN}{n} for retry when idle ({int(seats_clock.RETRY_AFTER)}s).")
+            if args.record:
+                return await record_delivered(args, short, None, agent["session"], message, "busy → queued for retry",
+                                              receipt.detail, worker_socket=None, is_worker=False, manager=ctx)
+            return 0
+        if receipt.state == "uncertain":
+            delivered({"message_id": receipt.message_id, "conversation": agent["session"],
+                       "backend": "antigravity", "detail": receipt.detail})
+            print(f"⚠️  uncertain: {agent['title']} ({agent['session']}) · {receipt.detail}")
+            if args.record:
+                await record_delivered(args, short, None, agent["session"], message, "uncertain",
+                                       receipt.detail, worker_socket=None, is_worker=False, manager=ctx)
+            return 1
+        print(f"NOT SENT: {agent['title']} ({agent['session']}) · {receipt.detail}")
+        return 1
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001

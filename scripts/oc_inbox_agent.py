@@ -347,9 +347,11 @@ def target(*, state: dict | None = None, check_host: bool = True, now: float | N
     report = status(state=state, check_host=check_host, now=now)
     if report["status"] not in ("covering", "starting") or not report.get("session"):
         return None
+    sid = str(report["session"])
+    backend = "antigravity" if sid.startswith("agy-") else "claude" if sid.startswith("cc-") else "opencode"
     return {"session": report["session"], "title": report.get("title") or "Inbox",
             "page": report.get("page"), "status": report["status"], "reason": report["reason"],
-            "backend": "claude" if str(report["session"]).startswith("cc-") else "opencode"}
+            "backend": backend}
 
 
 # ----------------------------------------------------------------------------- lifecycle: one release's shims onto Seats
@@ -358,11 +360,38 @@ class Retired(ValueError):
     """A retired holder's verb (§14.3): it prints the refusal line and changes nothing."""
 
 
+def _caller_own() -> str | None:
+    """The calling session id across OpenCode, Claude, and Antigravity.
+
+    Uses the single runtime id in the environment when unambiguous; when several runtime ids are present
+    (nested shells or tests inside another runtime), checks the nearest runtime (oc_standing.caller_session) first,
+    then any env runtime id that holds or held the inbox.
+    """
+    present = [sid for sid in (os.environ.get("OPENCODE_SESSION_ID"),
+                               os.environ.get("CC_CONTEXT_EXECUTION_ID"),
+                               os.environ.get("AGY_CONTEXT_EXECUTION_ID")) if sid]
+    if not present:
+        return None
+    if len(present) == 1:
+        return present[0]
+    try:
+        from oc_standing import caller_session
+        found = caller_session()
+    except Exception:  # noqa: BLE001 — fall back to env vars in isolated callers
+        found = None
+    if found and registered(found):
+        return found
+    for sid in present:
+        if registered(sid):
+            return sid
+    return found or present[0]
+
+
 def _guard(session: str | None = None) -> None:
     """Refuse a retired inbox holder's verb, by the session id its runtime sets (else the one it names). A session
     that never held the inbox (the Manager by hand, a script) is not refused; nothing adopts it either."""
-    own = os.environ.get("OPENCODE_SESSION_ID") or os.environ.get("CC_CONTEXT_EXECUTION_ID") or session
-    if not own or not str(own).startswith(("cc-", "ses_")):
+    own = _caller_own() or session
+    if not own or not str(own).startswith(("cc-", "ses_", "agy-")):
         return
     hold = seats().holds(ROLE, own)
     if hold.tenure is not None and not hold.ok:
@@ -492,13 +521,17 @@ def admit(*, session: str, sender: str, sender_kind: str, program: str | None, r
 
 
 def arrived(n: int, *, message_id: str | None = None, conversation: str | None = None, record: str | None = None,
-            now: float | None = None, state_dir=None) -> None:
+            now: float | None = None, state_dir=None, pending_retry: dict | None = None) -> None:
     now = time.time() if now is None else now
     with transaction(state_dir) as state:
         item = (state.get("items") or {}).get(str(n))
         if item is None:
             return
         item.update(state="new", at=now, message_id=message_id)
+        if pending_retry is not None:
+            item["arrival_retry"] = dict(pending_retry)
+        else:
+            item.pop("arrival_retry", None)
         fields = {k: item.get(k) for k in ("session", "sender", "sender_kind", "program", "reply", "verb", "under",
                                            "text")}
     log_event("in", state_dir=state_dir, now=now, n=n, message_id=message_id, conversation=conversation, **fields)
@@ -815,7 +848,7 @@ def _session_of(session: str | None) -> str | None:
     inbox's holder now."""
     if session:
         return session
-    own = os.environ.get("OPENCODE_SESSION_ID") or os.environ.get("CC_CONTEXT_EXECUTION_ID")
+    own = _caller_own()
     if own and registered(own):
         return own
     holder = seats().holder(ROLE)
