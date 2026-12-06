@@ -105,18 +105,98 @@ browser page, archive child or keeper has its own budget and cursor.
 | Owner | Read surface | Cadence and fan-out | What happens while idle |
 |---|---|---|---|
 | App list follower, `ClaudeList._run` / `follow` | Claude catalog `changes`; Neon `changes` / `select`; host `health` | At most one follower lap per second; health has its own 10 s refresh; refill and exact-row selection add reads | Follows while requests keep its demand timestamp fresh; sleeps after 60 s without demand |
-| App conversation and context, `ClaudeFacade` | Claude rows / replay / raw witnesses; Neon `state` and `events` | Request driven; conversation paging and Refine can add several requests per selected conversation | Only when a browser or action asks; independent of the list follower |
+| Desktop conversation, `sessions.js:poll` | Events HTTP route; Neon ordinary delta is two `state` plus one `events` | Selected host conversation every 600 ms from read start; failure waits increase linearly from 3 to 15 s; initial newest acquisition can add an events call | Still reads an idle selected conversation; pauses for hidden document or hidden frame |
+| Phone conversation, `m.js:poll` | Same events route | Visible one-second clock with one in-flight Chat poll; ordinary Neon page costs three host requests | Continues in idle Chat; pauses outside Chat or with hidden document |
+| Desktop composer, `app.js:pollClaudeManager` | Selected Manager `state`; each unresolved Send/control entry has identity `state` plus receipt | Every 2 s, with no overlap; about 0.5 state requests/s plus one host request/s per unresolved receipt entry under fast responses | No document-hidden check in this composer observer |
+| Phone composer, `m.js:poll` | Selected Manager `state`, independently of the conversation being viewed | Once per Chat lap; every 3 s outside Chat; controls and pending Sends keep their own observers | Idle selected Manager still read; normal hidden-page clock pauses |
+| Context meters, `m.js:phoneReadContexts` | One empty events page per eligible Claude Manager; separate OpenCode manager API | Every 10 s after completion per execution; parallel fan-out | Native Neon Managers are excluded from this meter lane |
+| Refine/context, `ClaudeFacade._agy_context` | Two exact state checks around a full events walk of pages of 200 | Each context action reads all pages before selecting budgeted prose; no length-based page cap | User/action driven, not an independent recurring poll |
+| Tool inspector, `tool-inspector.js:readInspection` | One held tool-record snapshot, including source-dependent host reads | Success waits 2 s on a 700 ms tick; exponential failure waits 3, 6, 12 and 15 s | Stops for terminal, History, disconnected or hidden views; phone tool disclosures instead refresh on open and conversation patches |
 | Claude seat wait, `oc_claude.wait` | `state`, conditional recovery, receipt and undelivered-input reads | One selected session per loop, then 5 s sleep; new connection wrapper reads health once and after a gap | Stops on a terminal verdict or observer deadline; waiting background work remains observable |
 | Neon seat wait, `oc_agy.wait` / `wait_turn` | `antigravity state`; terminal collection or `turn_reply` | One selected execution per loop, then 5 s sleep; `wait_ready` uses 0.25 s during launch only | Stops on done, attention, gone or deadline; unknown is not success |
 | OpenCode seat wait, `oc_seat.do_wait` | Session record, active inventory, inbox, messages, shells and owned watches; proxy retry read | Initial 3 s delay, then 5 s sleep; global active inventory is repeated by each waiter | A background shell or watch keeps the waiter alive; one extra settle lap follows waiting |
 | Socket fallback, `oc_socket_wait.watch` | One Workflowy note and possible Claude Manager holder inventory | Every 90 s; local handover check between reads every 5 s | Stable Result/PARTIAL on two reads is collection evidence, not native process exit |
 | Typed boom wait, `oc_socket_wait.boom_wait` | Local run receipt, with socket fallback if it disappears | Every 5 s | Observes publication, not session idleness |
 | Keeper Meta feed, `Meta.step` | Claude changes and inventory, OpenCode sessions and messages, Neon changes/select/inputs, NEXUS journal | Keeper targets a 5 s pass; backend pages and changed-session input reads multiply requests | Continues when no model turn is active; unavailable feeds remain unknown |
-| Switchboard and standing Seats | Cached Meta views, fresh `seat_turn.turn_end` for particular callers, role-holder state | Keeper pass plus explicit command calls; return-lane and holder reads are per session | Watches and role duties continue independently of model activity |
+| Fresh Meta views, `Meta.session` / `_busy_now` / `_fresh_program` | Stored cards or backend lifecycle reads, depending on question and backend | Single fresh Neon session selects its card twice; fresh batch selects once per id; fresh program selects all backends plus missing linked records | Caller driven; fresh does not uniformly mean live transcript observation |
+| Standing recovery and health | `oc_standing.read_session` through `seat_turn.turn_end` | Held-role recovery once per minute after boot readiness; each explicit health display reads each holder; App standing view uses a 20 s visible clock with 15 s server reuse | Continues for idle holders; keeper coverage reads do not independently check host liveness |
+| Outstanding inbox batch, `seats.batch` | Exact receipt plus Neon state until complete, then receipt plus turn reply | Each eligible keeper pass per outstanding batch; up to 0.4 Neon requests/s per batch under fast passes | Continues while waiting for an answer even with no other active work |
+| Unresolved Door intent, `Keeper._settle` / `Door.settle` | Exact receipt; absent trace additionally asks lifecycle | Each pass after the 60 s settlement threshold, per unresolved message | Up to 0.4 Neon requests/s per unresolved intent, not per seat |
+| Door delivery, `AgyAdapter.send` | Receipt, live state admission, send or same-execution resume | Due wake, nudge, batch or alert; unsent busy duty/batch retries normally wait 30 s | No request without something due; retained retry work can persist while holders rest |
+| Switchboard watches and return lanes | Mainly Meta index/events; detached return children use fresh lifecycle snapshots | Ordinary watches do not unconditionally read each native session; hang/context checks run on their own five-minute eligibility | No native Neon stall reader; the context watchdog currently lacks an `agy-` route and falls through to OpenCode |
 | History, `Sources` / `archive` / `reduce_antigravity` | Claude catalog questions, OpenCode API, Neon changes then stored events/inputs/receipts | Capture timer at minutes 10, 25, 40 and 55; delayed daily sweep and explicit/seal archive children; session and page fan-out | Scheduled capture runs without the App and includes open conversations |
 | Engine external check, `oc_engine` | Host health, OpenCode info and other component health | System timer every minute; not the keeper's 5 s pass | Continues without active sessions; health is separate from native session state |
 | Neon native hooks, `agy_hooks.main` | `antigravity _hook` and, unless duplicate response owner, `_hook_emitted` | Native hook events; ordinarily two host calls per invocation, no polling interval | No model activity means no event traffic, except late native callbacks |
 | Neon context MCP, `agy_context_mcp.handle` | `antigravity context` | One host call per explicit bound `context_status` tool request | An idle MCP process is not a polling process |
+
+### The App alone can request roughly six Neon operations per second
+
+With one visible desktop on a selected idle Neon Manager, fast successful reads,
+warm inventory and no pending receipts or tool inspector, the source-derived
+demand is approximately:
+
+- one shared follower Neon `changes` per second;
+- three Neon operations per conversation delta every 0.6 s: one state before
+  events, one stored events page, and a second state in
+  `Handler._claude_route` → `ClaudeFacade.target_info` after rendering;
+- one selected Manager state every 2 s from the independent composer.
+
+That is about **6.5 Neon requests/s**, including about **3.83 live state
+observations/s**. This is a static example, not an attribution of any measured
+host total. Latency, in-flight sharing and browser scheduling reduce the actual
+rate; page continuation and extra actions can add bursts. Phone Chat can add up
+to four Neon operations per second for its own conversation and selected state,
+but does not create another server-side list follower.
+
+Warm Programs list GETs every 3 s are snapshot requests, not host list IPC.
+The desktop Manager family refresh is every 10 s; phone Manager chips refresh
+every 3 s. These renew follower demand but are not per-row native state polls.
+The follower's 60 s sleep rule is separate from its 600 s held-view expiry.
+An ordinary follower lap is one Claude changes plus one Neon changes, not two
+Neon changes.
+
+The shared non-lean HTTP state recheck is outside the facade's shared in-flight
+events read. Lean Rounds pages skip it and normally cost one Neon state plus
+one events request per page. Unread counts recount on invalidation or incomplete
+outline, not by scanning every unchanged Manager on every tick. Glance and turn
+label routes use local transcript data rather than host IPC.
+
+## Engine scheduling and observation multiplicity
+
+```mermaid
+flowchart TD
+    K["Keeper: serial pass every max of 5 s and pass duration"]
+    F["Meta.step: Claude and Neon changes; OpenCode list and active; local NEXUS journal"]
+    D["Changed tracked sessions: input boundary and conditional phase"]
+    V["External fresh or cold Meta question"]
+    V1["Fresh Neon session: phase select plus record select"]
+    VN["Fresh Neon sessions: one select per requested id"]
+    R["Held-role recovery: each holder once per minute"]
+    I["Unresolved intent older than 60 s: receipt and conditional state"]
+    B["Sent outstanding batch: receipt and state or turn reply"]
+    W["Switchboard ordinary watches: index and durable events"]
+    CHILD["Claimed return event: detached child with fresh lifecycle snapshot"]
+    CHECK["External minute check: host health and live Claude inventory"]
+    K --> F --> D
+    K --> R
+    K --> I
+    K --> B
+    K --> W --> CHILD
+    V --> V1
+    V --> VN
+```
+
+Claude and Neon feeds read at most five pages of 200 cards per ordinary pass;
+a changed store identity can add a reset request. The OpenCode feed reads at most
+three foreground pages plus the active set, and up to two older backfill pages
+while draining. Adapters retain lazy connections per Meta lifetime, not one
+connection per pass, but each IPC request still opens its own socket.
+
+Empty Neon feed traffic is normally 0.2 requests/s per keeper. Changed inputs,
+unknown turn-end retries, outstanding batches, unresolved intents and external
+fresh views add independent fan-out. Feed failures retry next pass without
+exponential backoff. Workflowy has a per-call and total pass waiting budget;
+that does not bound native host calls, which can stretch the serial pass.
 
 ## History is a burst source, not a constant-frequency state poll
 
