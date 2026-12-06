@@ -1,0 +1,450 @@
+"""U2's engine message surface (contract [ap:YTGG90] §§5.1, 5.3, 6.7, 6.8; C4): the record-only note through
+``oc.sh switchboard note`` — one attributed record AP in the program's record home, read back, one keyed queue line,
+frozen through the write-once owner, never a native input — and the question boundary's message adapter,
+``return-message`` / ``return-message-receipt``, through the engine's own ``Digest.prepare`` / ``Digest.take`` only.
+
+The Workflowy boundary is the module's test seams (``return_lanes.NOTE_CLIENT`` and ``RECORD_HOME``, production
+None): a fake daemon that keeps the nodes it captured and answers a repeated invocation key the way the real one does.
+The native boundary is the board's own Door, instrumented: no test reaches a live backend. The record-only
+``oc.sh steer --note`` entry and the ask sender's use of the two message verbs are P5's; their halves of the §9.1
+rows (the steer's label reconstruction, the ask's one input and answer window) stay there."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+
+from engine.meta.views import coverage_entry
+from engine.store import Store
+from engine.switchboard import Switchboard, actions, digest, return_actions, return_lanes
+import test_engine_switchboard as base
+from test_engine_switchboard import T0
+
+P, COND = base.P, base.COND
+CORE = "PROG01"
+WORKING = "uuid-working-notes"
+TEXT = "The relay series is green; nothing needs an answer.\nSecond line, kept exactly."
+SENDER = {"session": "cc-sender0-0000-4000-8000-000000000001", "label": "Conductor -046 of [ap:FEJ9TL], not Dan"}
+
+
+class FakeWorkflowy:
+    """The daemon as the note path uses it: ``point.capture`` under an invocation key (the same key with the same
+    request answers its first reply; with another request, ``invocation_key_conflict``), whole-note reads, the
+    cache's child listing, ``freeze`` and ``freeze.status``. ``lose`` names verbs whose next reply is lost after
+    their effect landed; ``refuse`` names verbs that answer a definite refusal."""
+
+    def __init__(self):
+        self.nodes: dict = {}
+        self.calls: list = []
+        self.lose: set = set()
+        self.refuse: set = set()
+        self.invocations: dict = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def node(self, handle):
+        found = [n for n in self.nodes.values() if handle in (n["uuid"], n["ap"])]
+        assert len(found) == 1, f"no single node {handle}"
+        return found[0]
+
+    def under(self, parent):
+        return [n for n in self.nodes.values() if n["parent"] == parent]
+
+    def _lost(self, verb, reply):
+        if verb in self.lose:
+            self.lose.discard(verb)
+            raise ConnectionError(f"the {verb} reply was lost after its effect landed")
+        return reply
+
+    async def call(self, family, verb, params=None, *, invocation_id=None):
+        self.calls.append((family, verb, json.loads(json.dumps(params)), invocation_id))
+        if (family, verb) == ("glimpse", "run"):
+            root = params["root_handle"]
+            rows = [{"depth": 0, "uuid": root, "name": "root"}] + [
+                {"depth": 1, "uuid": n["uuid"], "name": f"{n['ap']} {n['name']}"} for n in self.under(root)]
+            return json.dumps({"success": True, "rows": rows})
+        if (family, verb) == ("anchor", "point.capture"):
+            if verb in self.refuse:
+                return json.dumps({"success": False, "error": {"code": "frozen_target", "message": "refused"}})
+            seen = self.invocations.get(invocation_id)
+            if seen is not None:
+                if seen[0] != params:
+                    return json.dumps({"success": False, "error": {"code": "invocation_key_conflict",
+                                                                   "outcome": "unknown"}})
+                return seen[1]
+            n = len(self.nodes) + 1
+            node = {"uuid": f"uuid-note-{n}", "ap": f"[ap:NOTE{n:02d}]", "name": params["name"],
+                    "note": params["content"], "parent": params["parent_handle"], "frozen": False}
+            self.nodes[node["uuid"]] = node
+            reply = json.dumps({"success": True, "ap_id": node["ap"], "node_id": node["uuid"]})
+            if invocation_id:
+                self.invocations[invocation_id] = (json.loads(json.dumps(params)), reply)
+            return self._lost(verb, reply)
+        if (family, verb) == ("node", "freeze"):
+            node = self.node(params["handles"][0])
+            node["frozen"] = True
+            return self._lost(verb, json.dumps({"success": True, "detail": {
+                "frozen": [{"handle": params["handles"][0], "basis": params.get("basis")}], "refused": []}}))
+        if (family, verb) == ("node", "freeze.status"):
+            node = self.node(params["handle"])
+            roots = [{"handle": params["handle"], "contested": False}] if node["frozen"] else []
+            return json.dumps({"success": True, "detail": {"frozen_roots": roots}})
+        raise AssertionError(f"an unexpected Workflowy call: {family} {verb} {params}")
+
+    async def read_note(self, handle):
+        node = self.node(handle)
+        return f"{node['ap']} {node['name']}", "\n" + node["note"]
+
+    def writes(self):
+        return [(f, v) for f, v, _, _ in self.calls if (f, v) not in (("glimpse", "run"), ("node", "freeze.status"))]
+
+
+@pytest.fixture(autouse=True)
+def no_live_observation_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))
+
+
+@pytest.fixture()
+def board(monkeypatch):
+    """An opted-in fixture program whose Door is instrumented, its Workflowy the fake daemon, its record home the
+    program's 📁 Working notes; ``oc.sh switchboard`` opens this very board."""
+    sb, store, meta, seats, adapter, notes, runs = base.opted()
+    wf = FakeWorkflowy()
+    # the two Workflowy seams are new with the note (production None): raising=False keeps a base run's red on
+    # the capability itself, never on this fixture
+    monkeypatch.setattr(return_lanes, "NOTE_CLIENT", lambda: wf, raising=False)
+    monkeypatch.setattr(return_lanes, "RECORD_HOME", lambda program: (WORKING, f"📁 Working notes of {program}"),
+                        raising=False)
+    monkeypatch.setattr(return_lanes, "BOARD", lambda s: sb)
+    monkeypatch.setattr(Switchboard, "open", classmethod(lambda cls, *a, **k: sb))
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", SENDER["session"])
+    return NS(sb=sb, store=store, meta=meta, seats=seats, adapter=adapter, wf=wf)
+
+
+def cli(argv, capsys):
+    """The real ``oc.sh switchboard`` parser and verb → (exit code, stdout); argparse's own exit (an unknown verb, a
+    missing flag) is that exit's code, its message kept with the output."""
+    import oc_switchboard
+    try:
+        code = oc_switchboard.main(argv)
+    except SystemExit as stop:
+        code = stop.code
+    captured = capsys.readouterr()
+    return code, (captured.out.strip() or captured.err.strip())
+
+
+def note_file(tmp_path, *, note_id="n-1", text=TEXT, **over):
+    request = {"schema_version": 1, "program": P, "id": note_id, "kind": "record", "sender": dict(SENDER),
+               "text": text}
+    request.update(over)
+    path = tmp_path / f"note-{note_id}.json"
+    path.write_text(json.dumps(request), encoding="utf-8")
+    return str(path)
+
+
+def json_file(tmp_path, name, value):
+    path = tmp_path / name
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return str(path)
+
+
+def receipt_of(store, action_id) -> dict:
+    """An action row's recorded receipt (``{}`` when it recorded none)."""
+    return json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (action_id,))[0]["receipt"] or "{}")
+
+
+def note_lines(store):
+    return [dict(r) for r in store.read("SELECT * FROM sb_digest WHERE source_key LIKE 'u2:note:%' ORDER BY id")]
+
+
+def no_native_input(b, monkeypatch):
+    """Every native input path an engine note could reach fails the test loudly."""
+    import engine.door
+    monkeypatch.setattr(engine.door.Door, "send", lambda *a, **k: pytest.fail("a quiet note sent a native input"))
+    monkeypatch.setattr(b.seats, "deliver", lambda *a, **k: pytest.fail("a quiet note delivered through Seats"))
+
+
+# ---------------------------------------------------------------- the record-only note (§6.7)
+
+def test_note_records_and_queues_without_native_input(board, tmp_path, capsys, monkeypatch):
+    """§9.1 row, at the engine's real note CLI (``oc.sh switchboard note``): one attributed record AP in the
+    program's Working notes, read back before queueing; one keyed queue line naming it; the record frozen through the
+    write-once owner; zero Send/steer/prompt/resume/ask calls, no baton rewrite, no steer.arrived and no suspended
+    commitment. A retry under the same note id adopts the record and the line, never a second of either. (The
+    record-only ``oc.sh steer --note`` entry that submits this request is P5's.)"""
+    b = board
+    no_native_input(b, monkeypatch)
+    armed = base.commitments.make(b.store, program=P, socket="[ap:WORK07]", watch=None, agent="quick-opus55-max",
+                                  command=["quick"], made_by=COND, rule="return_start",
+                                  body={"after": "ses_x", "author_socket": None}, now=T0)
+    events_before = len(b.store.events())
+    code, out = cli(["note", "--program", P, "--id", "n-1", "--file", note_file(tmp_path), "--json"], capsys)
+    assert code == 0, out
+    got = json.loads(out)
+    record, = b.wf.under(WORKING)                             # one record AP, in the program's Working notes
+    assert got["note"] == record["ap"] and got["state"] == "recorded" and got["frozen"] is True
+    import oc_common
+    header = oc_common.extract_yaml_block(record["note"], "conductor_note")["conductor_note"]
+    assert (header["program"], header["id"], header["kind"]) == (P, "n-1", "record")
+    assert header["sender"] == SENDER and header["caller"] == SENDER["session"] and header["at"]
+    assert record["note"].endswith("\n\n" + TEXT)              # the exact text, whole, at its one record home
+    assert record["frozen"] is True
+    line, = note_lines(b.store)                               # one keyed queue line naming the record
+    assert line["text"] == f"Recorded note from {SENDER['label']} · {record['ap']} · no answer requested."
+    assert line["source_key"] == f"u2:note:{CORE}:n-1" and line["held"] == 0 and got["digest_id"] == line["id"]
+    capture, = [c for c in b.wf.calls if c[1] == "point.capture"]
+    freeze, = [c for c in b.wf.calls if c[1] == "freeze"]
+    assert capture[3] and freeze[2]["basis"] == "write_once" and freeze[2]["handles"] == [record["ap"]]
+    assert b.wf.writes() == [("anchor", "point.capture"), ("node", "freeze")]   # no baton rewrite, no other edit
+    assert b.adapter.sent == []                               # zero native input
+    later = b.store.events()[events_before:]
+    assert [e for e in later if e["kind"] == "steer.arrived"] == []
+    assert base.commitments.get(b.store, armed["id"])["state"] == "armed"   # a quiet note suspends nothing
+
+    # the same note id again (a lost reply on the sender's side): the same record and line, nothing new
+    code, out = cli(["note", "--program", P, "--id", "n-1", "--file", note_file(tmp_path), "--json"], capsys)
+    again = json.loads(out)
+    assert code == 0 and again["note"] == record["ap"] and again["digest_id"] == line["id"]
+    assert again["state"] == "adopted"
+    assert len(b.wf.under(WORKING)) == 1 and len(note_lines(b.store)) == 1
+    assert [c for c in b.wf.calls if c[1] == "point.capture"] == [capture]
+    assert b.adapter.sent == []
+
+    # the line rides the Conductor's next real message, like any queued line
+    prepared = b.sb.digest.prepare(COND, "your worker landed", program=P)
+    assert line["id"] in prepared["digest_ids"] and record["ap"] in prepared["message"]
+
+
+def test_note_recovery_keeps_one_record_and_one_line(board, tmp_path, capsys, monkeypatch):
+    """§6.7's recovery at the engine note: a lost capture reply, a lost enqueue and a lost freeze reply are each
+    reconciled under the same note id — the record found by its witness (never a replacement AP), the line adopted
+    by its key — and an incomplete effect answers its sender with exit 3 and the exact pointer, never a native wake
+    of the receiver. Malformed requests are refused before any effect; two records claiming one note id are not
+    guessed between."""
+    b = board
+    no_native_input(b, monkeypatch)
+
+    # (1) the capture landed but its reply was lost: incomplete, nothing queued; the retry adopts the record
+    b.wf.lose.add("point.capture")
+    code, out = cli(["note", "--program", P, "--id", "n-lost", "--file", note_file(tmp_path, note_id="n-lost"),
+                     "--json"], capsys)
+    assert code == 3, out
+    assert json.loads(out)["incomplete"] and note_lines(b.store) == []
+    code, out = cli(["note", "--program", P, "--id", "n-lost", "--file", note_file(tmp_path, note_id="n-lost"),
+                     "--json"], capsys)
+    assert code == 0, out
+    record, = b.wf.under(WORKING)
+    assert json.loads(out)["note"] == record["ap"] and record["frozen"] is True
+    assert len([c for c in b.wf.calls if c[1] == "point.capture"]) == 1   # found by its witness, never captured again
+    assert len(note_lines(b.store)) == 1
+
+    # (2) the record captured and read back, the enqueue lost: the AP is retained and the retry repairs the line
+    real_add, calls = digest.add, []
+
+    def lose_first(store, program, text, **kw):
+        calls.append(kw.get("key"))
+        if len(calls) == 1:
+            raise RuntimeError("the queue write was lost")
+        return real_add(store, program, text, **kw)
+    monkeypatch.setattr(digest, "add", lose_first)
+    code, out = cli(["note", "--program", P, "--id", "n-enq", "--file", note_file(tmp_path, note_id="n-enq"),
+                     "--json"], capsys)
+    assert code == 3, out
+    failed = json.loads(out)
+    second = [n for n in b.wf.under(WORKING) if "n-enq" in n["name"]]
+    assert len(second) == 1 and failed["note"] == second[0]["ap"] and failed["digest_id"] is None
+    code, out = cli(["note", "--program", P, "--id", "n-enq", "--file", note_file(tmp_path, note_id="n-enq"),
+                     "--json"], capsys)
+    assert code == 0, out
+    assert json.loads(out)["note"] == second[0]["ap"]
+    assert len([n for n in b.wf.under(WORKING) if "n-enq" in n["name"]]) == 1
+    assert [r["source_key"] for r in note_lines(b.store)] == [f"u2:note:{CORE}:n-lost", f"u2:note:{CORE}:n-enq"]
+    monkeypatch.setattr(digest, "add", real_add)
+
+    # (3) the freeze landed but its reply was lost: the existing freeze owner's status proves it; one record, one line
+    b.wf.lose.add("freeze")
+    code, out = cli(["note", "--program", P, "--id", "n-frz", "--file", note_file(tmp_path, note_id="n-frz"),
+                     "--json"], capsys)
+    assert code == 0, out
+    third, = [n for n in b.wf.under(WORKING) if "n-frz" in n["name"]]
+    assert third["frozen"] is True and json.loads(out)["frozen"] is True
+    assert len(note_lines(b.store)) == 3
+
+    # (4) a definite capture refusal: exit 4 to the sender, nothing queued, nobody woken
+    b.wf.refuse.add("point.capture")
+    code, out = cli(["note", "--program", P, "--id", "n-refused", "--file",
+                     note_file(tmp_path, note_id="n-refused"), "--json"], capsys)
+    assert code == 4, out
+    assert len(note_lines(b.store)) == 3
+    b.wf.refuse.discard("point.capture")
+
+    # (5) two records whose headers both claim one note id: never guessed between, never a third
+    claim = (f"```yaml\nconductor_note:\n  schema_version: 1\n  program: '{P}'\n  id: n-dup\n  kind: record\n```\n\n"
+             "two claims")
+    for _ in range(2):
+        n = len(b.wf.nodes) + 1
+        b.wf.nodes[f"uuid-dup-{n}"] = {"uuid": f"uuid-dup-{n}", "ap": f"[ap:DUP{n:03d}]",
+                                       "name": "🗒️ Note · someone · n-dup", "note": claim, "parent": WORKING,
+                                       "frozen": False}
+    before = len(b.wf.nodes)
+    code, out = cli(["note", "--program", P, "--id", "n-dup", "--file", note_file(tmp_path, note_id="n-dup"),
+                     "--json"], capsys)
+    assert code == 3 and len(b.wf.nodes) == before
+
+    # (6) malformed before any effect: exit 2
+    calls_before = len(b.wf.calls)
+    for argv in (["note", "--program", P, "--id", "n-other", "--file", note_file(tmp_path, note_id="n-mismatch")],
+                 ["note", "--program", P, "--id", "n-q", "--file", note_file(tmp_path, note_id="n-q",
+                                                                             kind="question")],
+                 ["note", "--program", P, "--id", "n-e", "--file", note_file(tmp_path, note_id="n-e", text="  ")]):
+        code, out = cli(argv, capsys)
+        assert code == 2, (argv, out)
+    assert len(b.wf.calls) == calls_before
+    assert b.adapter.sent == []                               # a failed quiet note never wakes the receiver
+
+
+# ---------------------------------------------------------------- the message adapter at the question boundary (§6.7)
+
+def test_digest_taken_only_on_the_message_receipt(board, tmp_path, capsys):
+    """§9.1 row, at the engine's two real verbs: ``return-message`` snapshots exactly the program's queued ids into
+    the message through ``Digest.prepare`` (the one formatter, its 20-line cap pointing at status); a line arriving
+    later is not in the snapshot; ``return-message-receipt`` takes exactly that snapshot through ``Digest.take``, only
+    on delivered or pending, under the actual native message key; refused or unknown takes nothing; a repeated
+    receipt (a lost acknowledgement) answers the same. No native send, no new storage, no cap."""
+    b = board
+    tables = {r["name"] for r in b.store.read("SELECT name FROM sqlite_master WHERE type='table'")}
+    ids = [digest.add(b.store, P, f"fact {i:02d}", now=T0 + i) for i in range(22)]
+    other = digest.add(b.store, "[ap:OTHER1]", "another program's line", now=T0)
+    request = {"schema_version": 1, "attachment_id": "att-1", "program": P, "session": COND,
+               "text": "Which reading do you take for the C4 key scheme?"}
+    code, out = cli(["return-message", "--file", json_file(tmp_path, "m1.json", request)], capsys)
+    assert code == 0, out
+    got = json.loads(out)
+    assert got["attachment_id"] == "att-1" and got["digest_ids"] == ids
+    assert got["message"] == b.sb.digest.prepare(COND, request["text"], program=P)["message"]   # one formatter
+    assert digest.HEADER in got["message"] and "fact 19" in got["message"] and "fact 20" not in got["message"]
+    assert f"… and 2 more: oc.sh switchboard status --program \"{P}\"" in got["message"]
+    assert [r["id"] for r in b.sb.status(P)["digest"]] == ids  # the overflow is available via status
+    late = digest.add(b.store, P, "a line after the snapshot", now=T0 + 99)
+    assert b.adapter.sent == []                               # the verbs send nothing natively
+
+    for state, key in (("refused", None), ("unknown", "msg-unknown")):
+        code, out = cli(["return-message-receipt", "--file", json_file(
+            tmp_path, f"r-{state}.json", {"schema_version": 1, "attachment_id": "att-1", "state": state,
+                                          "message_key": key})], capsys)
+        assert code == 0 and json.loads(out)["taken"] == 0, out
+    assert [r["id"] for r in digest.queued(b.store, P)] == [*ids, late]   # refused/unknown consume nothing
+
+    receipt = {"schema_version": 1, "attachment_id": "att-1", "state": "delivered", "message_key": "msg-ask-1"}
+    code, out = cli(["return-message-receipt", "--file", json_file(tmp_path, "r-del.json", receipt)], capsys)
+    took = json.loads(out)
+    assert code == 0 and took["taken"] == 22 and took["state"] == "delivered" and took["message_key"] == "msg-ask-1"
+    assert [r["id"] for r in digest.queued(b.store, P)] == [late]          # later arrivals remain for the next
+    assert {r["taken_key"] for r in b.store.read(
+        f"SELECT taken_key FROM sb_digest WHERE id IN ({','.join('?' * len(ids))})", ids)} == {"msg-ask-1"}
+    assert b.store.read("SELECT taken_key FROM sb_digest WHERE id=?", (other,))[0]["taken_key"] is None
+    code, out = cli(["return-message-receipt", "--file", json_file(tmp_path, "r-del2.json", receipt)], capsys)
+    assert code == 0 and json.loads(out)["taken"] == 22 and json.loads(out)["newly_taken"] == 0   # lost ack
+
+    # pending takes too; a second attempt's snapshot holds only what is still queued
+    request2 = {**request, "attachment_id": "att-2"}
+    code, out = cli(["return-message", "--file", json_file(tmp_path, "m2.json", request2)], capsys)
+    assert json.loads(out)["digest_ids"] == [late]
+    code, out = cli(["return-message-receipt", "--file", json_file(
+        tmp_path, "r-pend.json", {"schema_version": 1, "attachment_id": "att-2", "state": "pending",
+                                  "message_key": "msg-ask-2"})], capsys)
+    assert code == 0 and json.loads(out)["taken"] == 1 and digest.queued(b.store, P) == []
+    assert {r["name"] for r in b.store.read("SELECT name FROM sqlite_master WHERE type='table'")} == tables
+    assert b.adapter.sent == []
+
+
+def test_return_message_attaches_only_for_the_current_conductor_and_adopts_its_receipt(board, tmp_path, capsys):
+    """The engine verifies the session through the qualified current-Conductor rule before it attaches anything: a
+    question to anyone else, or an unreadable registry, gets its text unchanged and no ids (the lines stay queued; the
+    gap is the receipt's state). One attachment id is one ``prepare_message`` record: a repeat adopts its receipt; a
+    different request under it is an input conflict; malformed requests and an unknown attachment are refused before
+    any effect."""
+    b = board
+    queued = [digest.add(b.store, P, "a fact for the Conductor", now=T0)]
+    base_request = {"schema_version": 1, "program": P, "text": "Is the C4 branch yours to merge?"}
+
+    def message(att, **over):
+        code, out = cli(["return-message", "--file", json_file(
+            tmp_path, f"{att}.json", {**base_request, "attachment_id": att, "session": COND, **over})], capsys)
+        return code, (json.loads(out) if out.startswith("{") else out)
+
+    code, got = message("att-worker", session="ses_a_worker")
+    assert code == 0 and got["message"] == base_request["text"] and got["digest_ids"] == []
+    assert got["state"] == "not_conductor"
+
+    real = b.meta.program
+    b.meta.program = lambda handle, *, shape=False, fresh=False: (_ for _ in ()).throw(OSError("registry offline"))
+    code, got = message("att-offline")
+    assert code == 0 and got["digest_ids"] == [] and got["message"] == base_request["text"] and got["state"] == "unknown"
+    b.meta.program = real
+    assert [r["id"] for r in digest.queued(b.store, P)] == queued   # nothing attached, nothing consumed
+
+    code, first = message("att-cond")
+    assert code == 0 and first["digest_ids"] == queued and first["state"] == "prepared"
+    digest.add(b.store, P, "arrived after the first preparation", now=T0 + 5)
+    code, again = message("att-cond")                         # the reply was lost: the same receipt, exactly
+    assert code == 0 and again == first
+    rows = b.store.read("SELECT * FROM sb_actions WHERE kind='prepare_message' AND rule='message:att-cond'")
+    assert len(rows) == 1 and rows[0]["state"] == "done"
+    assert b.store.read("SELECT outcome FROM engine_once WHERE key=?", (rows[0]["key"],))[0]["outcome"] == "done"
+
+    code, out = message("att-cond", text="A different question under the same attachment.")
+    assert code == 2                                          # input_conflict, never a second snapshot
+    code, out = message("att-bad", schema_version=2)
+    assert code == 2
+    code, out = cli(["return-message-receipt", "--file", json_file(
+        tmp_path, "r-none.json", {"schema_version": 1, "attachment_id": "att-never", "state": "delivered",
+                                  "message_key": "m"})], capsys)
+    assert code == 2
+    code, out = cli(["return-message-receipt", "--file", json_file(
+        tmp_path, "r-nokey.json", {"schema_version": 1, "attachment_id": "att-cond", "state": "delivered"})], capsys)
+    assert code == 2                                          # delivered needs the actual native message key
+    assert b.adapter.sent == []
+
+
+def test_prepare_message_body_settles_an_interrupted_preparation(board, tmp_path, capsys):
+    """The ``prepare_message`` action body (contract §6.11): a fresh row's child snapshots through ``Digest.prepare``
+    for the current Conductor; a row whose preparer died before its receipt is settled — never re-run — as an
+    unattached receipt (the question's text unchanged, no ids, the lines still queued: §6.7's recorded gap), which a
+    retried ``return-message`` then adopts. No native send either way."""
+    b = board
+    queued = [digest.add(b.store, P, "a fact", now=T0)]
+
+    def row_for(att, text):
+        row = actions.intend(b.store, "prepare_message", event=None, rule=f"message:{att}", program=P, target=COND,
+                             now=T0)
+        return_actions.annotate(b.store, row["id"], request={"schema_version": 1, "attachment_id": att,
+                                                             "program": P, "session": COND, "text": text})
+        return row
+
+    fresh = row_for("att-fresh", "Fresh question?")
+    got = return_actions.run(fresh["id"], store=b.store)
+    assert got["did"].startswith("ran")
+    receipt = receipt_of(b.store, fresh["id"])
+    assert receipt.get("digest_ids") == queued and receipt.get("state") == "prepared", receipt
+
+    dead = row_for("att-dead", "Interrupted question?")
+    return_actions.annotate(b.store, dead["id"], claim={"pid": 999999, "start": 1, "at": T0})
+    with b.store.once(dead["key"]) as act:
+        act.intend({"kind": "prepare_message", "rule": "message:att-dead"})
+    got = return_actions.run(dead["id"], store=b.store, alive=lambda claim: False)
+    assert got["did"].startswith("settled")
+    receipt = receipt_of(b.store, dead["id"])
+    assert receipt == {**receipt, "attachment_id": "att-dead", "message": "Interrupted question?", "digest_ids": [],
+                       "state": "unattached"}
+    assert [r["id"] for r in digest.queued(b.store, P)] == queued
+    code, out = cli(["return-message", "--file", json_file(
+        tmp_path, "dead.json", {"schema_version": 1, "attachment_id": "att-dead", "program": P, "session": COND,
+                                "text": "Interrupted question?"})], capsys)
+    assert code == 0 and json.loads(out)["digest_ids"] == [] and json.loads(out)["state"] == "unattached"
+    assert b.adapter.sent == []

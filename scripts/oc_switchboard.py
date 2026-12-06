@@ -7,6 +7,16 @@
     oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
     oc.sh switchboard off --why TEXT [--program P] · on --why TEXT [--program P]
     oc.sh switchboard return-action --id ACTION_ID   # U2's detached action child (internal)
+    oc.sh switchboard return-arm --file ABSOLUTE_JSON_PATH [--json] · return-status [--program P] [--json]
+    oc.sh switchboard note --program P --id ID --file ABSOLUTE_JSON_PATH [--json]   # a record-only note (no answer)
+    oc.sh switchboard return-message --file ABSOLUTE_JSON_PATH          # the question boundary's digest snapshot
+    oc.sh switchboard return-message-receipt --file ABSOLUTE_JSON_PATH  # its native outcome: take that snapshot
+
+U2's verbs (contract [ap:YTGG90] §5.3) exit 0 acknowledged (or an existing identical receipt) · 2 malformed or
+conflicting input (nothing written) · 3 an incomplete or unknown effect, its receipt naming what exists and that the
+same request reconciles it · 4 a definite refusal. ``note`` records the note in the program's 📁 Working notes (else
+its root), queues one line for its Conductor's next message and freezes the record: it never sends, steers, prompts,
+resumes or asks. The two message verbs print JSON and send nothing natively.
 
 Every --why also takes --why-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and
 for any text holding $, a backtick or a quote.
@@ -65,6 +75,47 @@ def _print_status(out: dict) -> None:
               + (f" · {e.get('state') or e.get('cause') or e.get('phase') or ''}"))
 
 
+def _message_verb(a) -> int:
+    """U2's message surface (contract [ap:YTGG90] §§5.3, 6.7): ``note``, ``return-message`` and
+    ``return-message-receipt``, each a thin adapter over ``ReturnLanes`` on the one engine store. Exit 0 · 2 · 3 · 4
+    as the module says; the receipt is JSON (``note`` without ``--json``: one line)."""
+    from conductor_return_rules import ReturnRuleError
+    from engine.switchboard import Switchboard, return_lanes
+    as_json = a.verb != "note" or a.json
+
+    def say(value: dict, line: str) -> None:
+        print(json.dumps(value, ensure_ascii=False, default=str) if as_json else line)
+    try:
+        try:
+            request = json.loads(open(a.file, encoding="utf-8").read())
+        except (OSError, ValueError) as error:
+            raise ReturnRuleError(f"The request file {a.file} could not be read as JSON ({type(error).__name__}).",
+                                  code="malformed_rule", field="file") from None
+        sb = Switchboard.open()
+        by = _caller() or "terminal"
+        if a.verb == "note":
+            if not isinstance(request, dict) or return_lanes._core(request.get("program")) != \
+                    return_lanes._core(a.program) or request.get("id") != a.note_id:
+                raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
+                                      code="malformed_rule", field="id")
+            got = sb.returns.note(request, by=by)
+            say(got, f"🗒️ note {got['note']} {got['state']} · queued as digest {got['digest_id']} · frozen")
+        elif a.verb == "return-message":
+            got = sb.returns.prepare_message(request, by=by)
+            say(got, "")
+        else:
+            got = sb.returns.take_message(request, by=by)
+            say(got, "")
+        return 0
+    except ReturnRuleError as refused:
+        say({"refused": str(refused), "code": getattr(refused, "code", None), "field": getattr(refused, "field", None)},
+            f"REFUSED: {refused}. Nothing changed.")
+        return 2
+    except return_lanes.ReturnEffectError as effect:
+        say(effect.receipt, f"{'FAILED' if effect.exit == 4 else 'INCOMPLETE'}: {effect}")
+        return effect.exit
+
+
 def main(argv: list[str] | None = None) -> int:
     from oc_common import prose_flag
     ap = argparse.ArgumentParser(prog="oc.sh switchboard", description=__doc__.splitlines()[0])
@@ -105,6 +156,14 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("return-status")
     rs.add_argument("--program")
     rs.add_argument("--json", action="store_true")
+    rn = sub.add_parser("note", help="a record-only note: recorded, queued for the Conductor's next message, never sent")
+    rn.add_argument("--program", required=True)
+    rn.add_argument("--id", dest="note_id", required=True, help="the sender's stable note id (a retry reuses it)")
+    rn.add_argument("--file", required=True, help="the absolute path of the note request's JSON (contract §6.7)")
+    rn.add_argument("--json", action="store_true")
+    for name in ("return-message", "return-message-receipt"):
+        rm = sub.add_parser(name)
+        rm.add_argument("--file", required=True, help="the absolute path of the request's JSON (contract §6.7)")
     a = ap.parse_args(argv)
 
     if a.verb == "return-action":
@@ -112,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         from engine.switchboard import return_actions
         print(json.dumps(return_actions.run(int(a.id)), ensure_ascii=False, default=str))
         return 0
+    if a.verb in ("note", "return-message", "return-message-receipt"):
+        return _message_verb(a)
 
     from conductor_return_rules import ReturnRuleError   # as return_lanes does: engine.switchboard never exported it
     from engine.switchboard import Switchboard, SwitchboardError

@@ -14,9 +14,10 @@ What a caller learns:
   is dispatched to a fresh child outside the pass's blocking section; a row with neither a claim nor a live spawn
   witness is simply spawned again — the compare-and-set keeps it to one claimant.
 - The registered action kinds ``route_return``, ``run_page``, ``run_return_start`` and ``prepare_message`` — appended
-  to ``actions.ACTIONS`` additively at import, before the rules file loads. Their bodies land with U2's routing, PAGE,
-  COMMITMENT and message pieces; until then an intended row of a not-yet-built kind settles closed-unresolved, never
-  re-run and never left pending forever.
+  to ``actions.ACTIONS`` additively at import, before the rules file loads. Each has its body in ``return_lanes``:
+  routing, the PAGE operation, the COMMITMENT start, and the question boundary's message snapshot
+  (``message_action``: its receipt only — nothing sent, nothing taken; a dead preparer's row settles as an
+  unattached receipt, never re-run).
 
 The ordering leaves no window for an unowned effect (contract §6.11): the pass makes the action durable first (its
 ``sb_actions`` row and once key, the requested operation or commitment, a process intent), then spawns, then records
@@ -253,24 +254,6 @@ def intend_once(store: Store, row: dict) -> dict:
     return row
 
 
-def unbuilt(kind: str):
-    """A registered action kind whose body lands with a later U2 piece: its handler closes the row and its once key
-    unresolved — never re-run, never left pending forever, and never a stand-in effect."""
-    def handler(store: Store, row: dict, act, *, now: float | None = None, settle: bool = False) -> str:
-        """A registered kind whose body lands with a later U2 piece: closed unresolved, never re-run, never pending."""
-        why = f"{kind}'s body lands with a later U2 piece; nothing was done"
-        if act.outcome is None:
-            if act.intent is None:
-                try:
-                    act.intend({"kind": kind, "unbuilt": True})
-                except Exception:  # noqa: BLE001 — the once key already holds the dead child's intent
-                    pass
-            act.done("failed", {"why": why})
-        actions.finish(store, row, "failed", evidence={"why": why}, now=now)
-        return why
-    return handler
-
-
 def _route_return(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     from . import return_lanes
     return return_lanes.route_action(store, row, act, now=now, settle=settle)
@@ -287,7 +270,8 @@ def _run_return_start(store: Store, row: dict, act, *, now=None, settle: bool = 
 
 
 def _prepare_message(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
-    return unbuilt("prepare_message")(store, row, act, now=now, settle=settle)
+    from . import return_lanes
+    return return_lanes.message_action(store, row, act, now=now, settle=settle)
 
 
 DISPATCH = {"route_return": _route_return, "run_page": _run_page, "run_return_start": _run_return_start,
