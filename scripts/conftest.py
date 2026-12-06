@@ -274,6 +274,24 @@ def _no_live_meta(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_switchboard_verb(monkeypatch):
+    """An outside script reaches the engine store only through ``oc_switchboard.run_verb``: a child ``oc.sh
+    switchboard`` that opens the live store and reads live Meta and Workflowy. Tests refuse it at once unless they
+    install their own ``oc_switchboard.VERB`` (an in-process verb on their own board)."""
+    import oc_switchboard
+    def refuse(argv):
+        raise RuntimeError(f"tests install their own oc_switchboard.VERB; the live verb is never run: {argv}")
+    monkeypatch.setattr(oc_switchboard, "VERB", refuse)
+
+
+@pytest.fixture(autouse=True)
+def _private_base_warm_dir(tmp_path, monkeypatch):
+    """No test reads or writes the live base-warmth folder (oc_base_warm.state_root): wait and fork claims are
+    private per test unless the test names its own root."""
+    monkeypatch.setenv("OC_BASE_WARM_DIR", str(tmp_path / "base-warm"))
+
+
+@pytest.fixture(autouse=True)
 def _no_live_meter_wake(tmp_path, monkeypatch):
     """A stale meter's reading starts a detached wake (a model call through the live OpenCode, a systemd unit, a
     native Claude renewal). Tests keep its claims private and its default detached start inert; a test of the

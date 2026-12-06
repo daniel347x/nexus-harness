@@ -367,6 +367,11 @@ until the normal idle-only restart, then need post-activation certification.
   one authored return page through checked socket/state/account/card projections,
   the supplied start and its existing wait. Run it in a background shell with a
   covering timeout: seat `--max 3000` / 3600000 ms, relay `--max 6900` / 7200000 ms.
+  A program that has adopted the return loop (its own `return_loop: adopted` and
+  Switchboard stage 2) runs it in the foreground instead: it returns once the
+  Switchboard holds every wait (`Wait owner: Switchboard`), and keeps the
+  caller-owned wait above when that custody is not acknowledged
+  ([conductor-return-loop.md](conductor-return-loop.md)).
 - `oc.sh handoff PROGRAM --file ABSOLUTE_PATH [--dry-run] [--json]` carries the
   small session-facts file through log/tidy, Report/registry, HTML-link-before-freeze,
   existing self-resume (hand-over only) and card. Execution is the default;
@@ -1658,7 +1663,19 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   --all]` (wake the owner when the session ends; a row that outlives its waiter) · `commit --program P --after S
   --start "[ap:SOCKET]" --agent A [--command quick|dispatch]` · `confirm N` · `cancel N --why-file W` · `resume N
   --ruling "[ap:DECISION]"` · `status [--program P] [--since 2h] [--mirror] [--json]` · `off --why-file W [--program P]` ·
-  `on --why-file W [--program P]`. Exit 0 done · 1 refused (nothing changed).
+  `on --why-file W [--program P]`. Exit 0 done · 1 refused (nothing changed). The return loop's verbs:
+  `return-status [--program P] [--json]` (read only; its `switch` field shows stage 1 or 2) · `return-arm --file F
+  [--json]` (called by `oc.sh step` for an adopted program) · `note --program P --id ID --file F [--json]` ·
+  `return-message --file F` · `return-message-receipt --file F` (exit 0 acknowledged · 2 malformed · 3 incomplete,
+  the same request reconciles · 4 refused). Forms, the `then` grammar, failures and recovery:
+  [conductor-return-loop.md](conductor-return-loop.md).
+- **The return loop, adopted per program** (its own `return_loop: adopted` plus stage 2; installing it adopts no
+  program): the Switchboard holds every wait `oc.sh step` starts, a rule the Conductor wrote handles a plain
+  outcome, and anything else reaches the current Conductor with the queued lines. **A quiet note** works for every
+  program: `oc.sh steer "[ap:PROG]" --note --note-id ID --file F` records the note in the program's 📁 Working notes
+  and queues one line through `oc.sh switchboard note`, sending nothing; a ruling, Dan's words or a relayed question
+  still goes at once. `--queue` is different: a real steer that waits out an open turn and is then sent. A question
+  (`oc.sh ask`) to a program's current Conductor carries the queued lines inside the same input.
 - **Stage 1, every program:** a background wait (`oc_seat.sh wait`) is mirrored as a watch row, and the Switchboard
   records what it would have done, starting and waking nothing (`status --mirror`). Every Conductor start's watch for
   the Manager on duty, and the alert when a program's Conductor is gone, run in every stage.

@@ -75,6 +75,20 @@ applications, repairs, attempts and unresolved causes appear in the series
 report and the pre-screen. Without the two flags, every held stop keeps its
 Conductor stop unchanged.
 
+The checker's socket holds a scoped packet, not an instruction to load whole
+pages: the purpose, the piece's own paragraph, start state, exclusions, complete
+piece entry and done-when items, its prerequisites, the selected binding lines
+and contract windows, the building leg's addendum and departures, the evaluation's
+check lines and red or unknown items, the diff range and worktree, and on a
+second check the first check's findings and reproductions. Its fixed selection
+line:
+
+> The selection is complete. Read this packet, the named source diff and the cited governing clauses. Do not read the whole standing prompt, piece plan or leg Result. If a cited governing clause is needed, read that clause by window.
+
+A selected span that is absent, ambiguous or unreadable makes no packet: the
+series stops for the Conductor naming that span. The check's sources, attempts
+and applications stay in the series state (`piece_checks`).
+
 `--records legacy|compact` (omitted: `compact`) chooses the record format only
 at `start`. Omission and `--records compact` pin format 3; explicit
 `--records legacy` pins 1. Format 2 is no longer chosen for new series.
@@ -165,7 +179,9 @@ Escalation reasons are `crashed`, `stalled`, `blocked`, `low_confidence`,
 `cancelled`, and `check_failed: …` with `addendum`, `prompt_changed`,
 `destructive`, `binding`, `acceptance`, `git`, `diff_outside`, `not_run`,
 `claim`, `unnamed_red`, `audit_slots` or `audit_partial`.
-The guidance assigns the Conductor's action for each.
+The guidance assigns the Conductor's action for each. The escalation table is unchanged
+by delegated piece checks: a plain accept or a first cheap repair is applied by the
+owner and is not an exit; every other check outcome stops with these reasons.
 
 The landing table finishes before taking a held stop. Its detail has one line
 per cause, `‹row› · ‹reason› · ‹detail›`, in table order; the first held cause
@@ -298,7 +314,10 @@ what exists, never resuming discarded legs to make the record.
 The owner fills only `‹relay:base›`, `‹relay:head›` and `‹relay:prescreen›` in
 both prepared audit sockets. In a compact series `‹relay:prescreen›` receives
 the blind summary's handle; that note names its open companion. There is no
-fourth token. The finder must finish with `## Findings` and
+fourth token. The prepared audit prompts read the pre-screen summary first and
+consult the done-when trace by item, a legacy one-note pre-screen by its heading
+windows (PROMPT AUTHOR [ap:IULRU4] §5); the stored shapes are the ones described
+above. The finder must finish with `## Findings` and
 `## Coverage` and no later PARTIAL marker before the adjudicator starts.
 The relay reads the audit dock's child titles for `⚖️ GO|AMEND … conf: …`,
 never judges a finding. It mechanically counts WorkOrder child items, numbered

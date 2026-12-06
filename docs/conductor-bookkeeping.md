@@ -42,7 +42,29 @@ Omitting `--max` uses 3000 seconds for a seat and 6900 for a relay, including ea
 target of a fan-out. A supplied integer bound passes unchanged to every wait
 owner. It does not change effect identity or cause another start. The receipt
 prints the effective bound and exact re-arm command; arm remaining waits before
-ending the Conductor's turn. Still running and unknown are not done.
+ending the Conductor's turn. Still running and unknown are not done. This
+caller-owned wait is the path of every program that has not adopted the return
+loop, and its receipt says `Wait owner: caller`.
+
+**An adopted program** (its own policy says `return_loop: adopted` and the
+Switchboard has it in stage 2: [conductor-return-loop.md](conductor-return-loop.md))
+runs the same command, with the same `--max`, in the **foreground** as its one
+bookkeeping call, under a covering shell timeout (Claude Bash: `timeout: 600000`).
+After the starts and their ids are recorded, the step hands every target to the
+Switchboard (`oc.sh switchboard return-arm`) with the same `then`, `on_return`
+and bounds, and returns once custody of every target is acknowledged:
+
+```text
+Wait owner: Switchboard
+```
+
+`--json` lists the watch ids under `waits.watches`; no completion has been
+observed yet, and no second observer runs for those targets. When custody is not
+acknowledged for every target, the receipt keeps `Wait owner: caller`, records
+`arming_failure` (`reason`, and `missing` targets), and the same call continues
+with the bounded caller-owned waits above and their exact re-arm commands; no
+job is started again. A foreground timeout shorter than the bound ends only that
+observation, and the same command run in the background resumes the operation.
 
 Wrapper exits: `0` completed or a successful preview; `2` malformed input or
 failed preflight; `3` incomplete or uncertain work requiring reconciliation;
@@ -223,11 +245,11 @@ Duplicate YAML keys and unknown envelope keys are malformed input.
 | `state.retires` | `{class: rules \| owed, id, reason, source}` entries; the script never infers fulfillment or withdrawal. |
 | `next` | One descriptor, or ordered descriptors with unique `key`s for an already-decided fan-out. At most one may be `self`. |
 | `start` | Null, one `{command, argv}`, or ordered `{job, command, argv}` entries naming fan-out keys. |
-| `then`, `on_return` | Null or opaque JSON-compatible mappings, stored unchanged and not executed by this mechanism. |
+| `then`, `on_return` | Null or JSON-compatible mappings. Unadopted: stored unchanged and not executed. Adopted: `then` is checked at preflight against the return loop's grammar and armed with the waits ([conductor-return-loop.md](conductor-return-loop.md)); `on_return` stays opaque data for the fork slot. |
 | `tidy` | Null or the reviewed inventory/keep/retire selection below. |
 | `card` | `{progress: "The Conductor's estimate."}` through the existing card owner. |
 
-`next.mode` is `self`, `create` or `none`; jobs use `form: full | quick`.
+`next.mode` is `self`, `create`, `none` or `existing`; jobs use `form: full | quick`.
 `create` requires `parent`, `title`, `node_type: ordinary | dock` and `tags`
 (a list, never embedded in the title). A full create has the one complete
 `dispatch` in `next.dispatch`. A quick create takes its prompt from *For the next
@@ -240,6 +262,31 @@ empty carry supplies nothing: no scope or audience default. Rendered
 `### Carried memory` entries are `id · fact · next · source · leaves`, in class
 order and then the supplied list order. Self mode replaces one owned block
 between `<!-- conductor-carry:start -->` and `<!-- conductor-carry:end -->`.
+
+### Existing next sockets
+
+`next.mode: existing` adopts exactly one pre-made socket or dock named by
+`handle`, which already holds its whole prompt or dispatch, such as a split
+audit's adjudicator socket written before its finder started. The step reads that
+socket's own assignment and runs the normal preflight and input derivation on
+it; `$socket` is that node. It creates no second socket, rewrites no note, copies
+nothing from the return page into it and adds no source handle for a blinded
+reader. `carry` is refused here: its prompt already holds what it reads.
+Registration, start, id, receipts and the wait are the same steps as for any job,
+and it works inside an ordered fan-out too. This is an invented form
+illustration, not a record:
+
+<!-- existing-example:start -->
+```yaml
+next:
+  mode: existing
+  handle: "[ap:ADJUDICATION]"
+  form: quick
+start:
+  command: seat.quick
+  argv: ["--agent", "quick-opus55-max", "--socket", "$socket", "--program", "$program", "--no-wait"]
+```
+<!-- existing-example:end -->
 
 An ordinary permitted reader receives the source-page reference to *For the next
 seat*; that page is an additional step input only if the whole page is permitted.
@@ -283,7 +330,9 @@ PARTIAL remains unresolved; consolidation DRAFT remains in flight.
 
 A fan-out starts in authored order, with per-job receipts. Wait observers run
 concurrently and return the first actionable outcome, retaining exact re-arms for
-the rest. They cancel or replace no worker. A card/parse failure after start keeps
+the rest. They cancel or replace no worker. In an adopted program the
+Switchboard holds every target's watch instead; the first completion leaves the
+others open. A card/parse failure after start keeps
 the worker id and its wait; resume at the failed effect, not at start.
 
 ## Memory, tidy and the frozen log

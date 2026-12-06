@@ -1,6 +1,7 @@
 """U2 P2 ([ap:YTGG90] §9.1): existing-mode adoption and the return-ownership boundaries."""
 import asyncio
 import copy
+from types import SimpleNamespace
 
 import pytest
 
@@ -248,3 +249,215 @@ def test_unadopted_opaque_slots_and_wait_bounds_unchanged(tmp_path, monkeypatch,
     assert "no completion has yet been observed" in result["waits"]["note"]
     assert result["outcome"] == "completed" and "Wait owner: Switchboard" in oc_step.render(result)
     assert acknowledged.armed_requests[0]["targets"][0]["max_s"] == 3000
+
+
+# ---------------------------------------------------------------- P5: U1's arming reaches the Switchboard (§6.3)
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+
+import oc_switchboard  # noqa: E402
+from engine.switchboard import Switchboard, commitments, digest, return_actions, return_lanes, watches  # noqa: E402
+from seat_turn import TurnEnd  # noqa: E402
+import test_engine_switchboard as engine_base  # noqa: E402
+
+PROG = "[ap:PROG]"
+
+
+class SwitchboardRuntime(StepRuntime):
+    """The production adopted-path boundaries (``BookkeepingRuntime.return_loop_enabled`` and ``arm_returns``) over
+    the real ``oc.sh switchboard`` verbs, run in this process on the test's own board; everything else is the
+    controlled step runtime."""
+    return_loop_enabled = B.BookkeepingRuntime.return_loop_enabled
+    arm_returns = B.BookkeepingRuntime.arm_returns
+
+
+def adopt(runtime, value="adopted"):
+    """The program's own DECISION, written as its policy field (contract §3.1; ruled [ap:53GJN0])."""
+    name, note = runtime.notes[PROG]
+    assert "  profile: minimal\n" in note
+    runtime.notes[PROG] = name, note.replace("  profile: minimal\n", f"  profile: minimal\n  return_loop: {value}\n")
+
+
+@pytest.fixture()
+def switchboard(monkeypatch):
+    """A board on its own in-memory store whose route children are spied (never a real child), opened by every
+    ``oc.sh switchboard`` verb this test runs; ``verbs`` records each verb's argv, ``fail`` names verbs that answer
+    as a failed child."""
+    spawns, verbs, fail = [], [], {}
+
+    def spy(store, row, *, now=None):
+        spawns.append(dict(row))
+        return return_actions.annotate(store, row["id"], spawn={"pid": 700000, "start": 1, "at": now}) or row
+
+    sb, store, meta, seats = engine_base.board(spawn_action=spy, sessions_on=lambda s: [],
+                                              admission=lambda c: (True, "1 of 3"),
+                                              runner=lambda argv, env: pytest.fail(f"a start ran: {argv}"))
+    monkeypatch.setattr(Switchboard, "open", classmethod(lambda cls, *a, **k: sb))
+    monkeypatch.setattr(return_lanes, "BOARD", lambda s: sb)
+    monkeypatch.setattr(return_lanes, "NOTE_READER", lambda handle: "")
+    monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: None)
+    monkeypatch.setattr("conductor_bookkeeping.seat_return_evidence", lambda target, *, program: None)
+
+    def verb(argv):
+        verbs.append(list(argv))
+        if argv[0] in fail:
+            return fail[argv[0]]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                code = oc_switchboard.main(list(argv))
+            except SystemExit as stop:
+                code = stop.code
+        return int(code or 0), out.getvalue().strip()
+    monkeypatch.setattr(oc_switchboard, "VERB", verb)
+    return SimpleNamespace(sb=sb, store=store, meta=meta, spawns=spawns, verbs=verbs, fail=fail)
+
+
+def stage_two(board, program=PROG):
+    """``oc.sh switchboard on --program P``: the existing stage-2 switch (it alone never adopts)."""
+    code, out = oc_switchboard.VERB(["on", "--why", "a fixture program", "--program", program])
+    assert code == 0, out
+
+
+def return_rows(store, program=PROG):
+    return [w for w in watches.live(store) if w.get("rule") == return_lanes.RETURN_WATCH_RULE
+            and return_lanes._core(w.get("program")) == return_lanes._core(program)]
+
+
+def fanout(runtime, *, then=None):
+    run = run_block(next=[full_job(key="one"), full_job(key="two")], start=[start_for("one"), start_for("two")],
+                    then=then)
+    install(runtime, run, briefing="### Job · one\nDo the first job.\n### Job · two\nDo the second job.")
+    return run
+
+
+def test_adopted_fanout_keeps_all_remaining_watches(tmp_path, switchboard):
+    """§9.1 row, at the actual U1-to-Switchboard CLI/store boundary (``BookkeepingRuntime.return_loop_enabled`` and
+    ``arm_returns`` over ``oc.sh switchboard return-status`` and ``return-arm``): only the program's own policy field
+    AND the stage-2 switch adopt; then every fan-out target has acknowledged custody before the old caller-owned
+    wait is omitted, and the first completion leaves the other watch open. A failed or partial transfer keeps every
+    bounded observer with its exact re-arm command; no worker is cancelled or started again."""
+    b = switchboard
+
+    # neither half alone adopts (no refusal, no warning): the stage-2 switch without the field, the field without
+    # the switch, an unknown answer from the switch
+    stage_two(b, "[ap:OTHER1]")
+    for name, prepare in (("field-only", lambda r: adopt(r)), ("switch-only", lambda r: stage_two(b)),
+                          ("unknown-value", lambda r: adopt(r, "maybe"))):
+        runtime = SwitchboardRuntime(tmp_path / name)
+        fanout(runtime)
+        prepare(runtime)
+        result = execute(runtime)
+        assert result["wait_owner"] == "caller" and len(runtime.waited) == 2, name
+        assert "arming_failure" not in result and return_rows(b.store) == [], name
+        assert not [v for v in b.verbs if v[0] == "return-arm"], name
+    b.fail["return-status"] = (0, json.dumps({"watches": []}))      # a switch the verb does not report: unknown
+    runtime = SwitchboardRuntime(tmp_path / "unreported")
+    fanout(runtime)
+    adopt(runtime)
+    assert execute(runtime)["wait_owner"] == "caller" and return_rows(b.store) == []
+    del b.fail["return-status"]
+
+    # adopted: the program's own field and the stage-2 switch
+    runtime = SwitchboardRuntime(tmp_path / "adopted")
+    fanout(runtime)
+    adopt(runtime)
+    result = execute(runtime)
+    assert result["outcome"] == "completed", result.get("pending")
+    assert result["wait_owner"] == "Switchboard" and runtime.waited == []   # the old wait omitted only after custody
+    sessions = {key: start["target"] for key, start in result["starts"].items()}
+    assert sessions == {"one": "cc-created-1", "two": "cc-created-2"}
+    rows = {w["target"]: w for w in return_rows(b.store)}
+    assert set(rows) == {"cc-created-1", "cc-created-2"}            # every target has its own acknowledged watch
+    assert sorted(result["waits"]["watches"]) == sorted(w["id"] for w in rows.values())
+    for key, session in sessions.items():
+        arms = rows[session]["return_arms"]
+        assert list(arms) == [f"{result['operation']}:job:{key}"] and rows[session]["mode"] == "deliver"
+        assert arms[f"{result['operation']}:job:{key}"]["target"]["socket"] == result["produce"]["sockets"][key]
+    assert "no completion has yet been observed" in result["waits"]["note"]
+    assert len(runtime.started) == 2
+
+    # the first completion claims its own episode; the other watch stays open, nobody re-arms it
+    engine_base.ended(b.store, "cc-created-1", program=PROG, at=engine_base.T0 + 60)
+    b.sb.step(engine_base.T0 + 61)
+    assert len(b.spawns) == 1 and b.spawns[0]["kind"] == "route_return"
+    rows = {w["target"]: w for w in return_rows(b.store)}
+    assert rows["cc-created-1"]["episode"]["state"] == "claimed"
+    assert rows["cc-created-2"]["state"] != "closed" and not rows["cc-created-2"].get("episode")
+    assert list(rows["cc-created-2"]["return_arms"]) == [f"{result['operation']}:job:two"]
+
+    # a failed transfer: every known running target keeps its bounded observer and its exact re-arm command
+    for name, answer in (("refused", (2, json.dumps({"refused": "input_conflict"}))),
+                         ("partial", None)):
+        runtime = SwitchboardRuntime(tmp_path / name)
+        fanout(runtime)
+        adopt(runtime)
+        if answer is not None:
+            b.fail["return-arm"] = answer
+        else:   # an acknowledgement naming only one of the two targets is not custody of both
+            def partial(argv, _real=oc_switchboard.VERB):
+                code, out = _real(argv)
+                if argv[0] == "return-arm" and code == 0:
+                    got = json.loads(out)
+                    got["receipts"], got["watches"] = got["receipts"][:1], got["watches"][:1]
+                    out = json.dumps(got)
+                return code, out
+            oc_switchboard.VERB, real = partial, oc_switchboard.VERB
+        try:
+            result = execute(runtime)
+        finally:
+            b.fail.pop("return-arm", None)
+            if answer is None:
+                oc_switchboard.VERB = real
+        assert result["wait_owner"] == "caller" and result["arming_failure"]["armed"] is False, name
+        assert sorted(t for _, t, _ in runtime.waited) == ["cc-created-1", "cc-created-2"], name
+        waits = result["waits"]["observed"] + result["waits"]["remaining"]
+        assert sorted(w["target"] for w in waits) == ["cc-created-1", "cc-created-2"], name
+        assert all(w["rearm"].endswith(f"seat wait {w['target']} --max 3000") for w in waits), name
+        assert len(runtime.started) == 2, name                     # nothing started again, nothing cancelled
+
+
+def test_support_noop_does_not_disturb_primary_watch(tmp_path, switchboard, monkeypatch):
+    """§9.1 row, primary plus support without a relay, at the same real boundary: the support's explicit ``none``
+    rule queues its one factual line, creates no DECISION, start or commitment, and leaves the primary's watch and
+    its arm intact (no claim, no close, no re-arm)."""
+    b = switchboard
+    stage_two(b)
+    then = {"schema_version": 1, "waits": [], "rules": [
+        {"id": "support noted", "after": "job:two",
+         "when": {"source": "native_last_line", "equals": "done [ap:SUPPORT]"}, "action": {"kind": "none"}}]}
+    runtime = SwitchboardRuntime(tmp_path / "support")
+    fanout(runtime, then=then)
+    adopt(runtime)
+    result = execute(runtime)
+    assert result["wait_owner"] == "Switchboard" and runtime.waited == []
+    rows = {w["target"]: w for w in return_rows(b.store)}
+    primary, support = rows["cc-created-1"], rows["cc-created-2"]
+    notes_before = set(runtime.notes)
+
+    # the support returns: its own route child matches the explicit none
+    engine_base.ended(b.store, "cc-created-2", program=PROG, at=engine_base.T0 + 60)
+    b.sb.step(engine_base.T0 + 61)
+    spawned, = b.spawns
+    turn = TurnEnd("done", None, (), {"messages": [{"text": "done [ap:SUPPORT]"}],
+                                      "record": {"last_input_uuid": "in-1"}})
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda session: turn)
+    row = return_actions._row(b.store, spawned["id"], by_id=True)
+    with b.store.once(row["key"]) as act:
+        said = return_lanes.route_action(b.store, row, act, now=engine_base.T0 + 120)
+    assert "support noted" in said
+    line, = digest.queued(b.store, PROG)                       # queued for the Conductor's next real message
+    assert "support noted" in line["text"] and line["source_key"]
+    after = {w["id"]: w for w in watches.live(b.store)}
+    assert support["id"] not in after or after[support["id"]]["episode"]["state"] == "handled"
+    # no DECISION, start or commitment; nobody woken
+    assert set(runtime.notes) == notes_before and not any("DECISION" in n for n, _ in runtime.notes.values())
+    assert commitments.live(b.store, PROG) == []
+    assert [a for a in b.store.read("SELECT kind FROM sb_actions") if a["kind"] != "route_return"] == []
+    assert len(runtime.started) == 2
+    # the primary's watch, arm and (absent) claim are exactly as armed
+    kept = after[primary["id"]]
+    assert kept["state"] == primary["state"] and not kept.get("episode")
+    assert kept["return_arms"] == primary["return_arms"]
