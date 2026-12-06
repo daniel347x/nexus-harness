@@ -137,7 +137,7 @@ def parse_native_quota(payload, observed_at):
 #   id=oc-usage-neon@refresh_native_quota,
 #   slice_labels=opc-neon-usage,
 #   kind=ast,
-#   comment=Reserve one durable provider-wide hour before the official active-login quota read through the native host's canonical executable; all callers accounts failures and refreshes share the lock and attempt clock while a missing executable is named and earlier observations remain intact.,
+#   comment=Reserve the next provider-wide attempt in persistent state, then run the active-login quota command while holding the state lock; failed attempts retain prior observations and consume the same hour rather than creating a background poller.,
 # ]
 def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None):
     """Reserve every attempt for an hour; name a missing executable and retain prior observations on failure."""
@@ -270,6 +270,12 @@ def _merge(calls, row):
     calls[key] = row
 
 
+# @beacon[
+#   id=oc-usage-neon@_transcript,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Reuse scalar parses for unchanged transcript identities; otherwise read and decode the complete recorded byte extent, leave an unfinished trailing row for later and retain deduplicated planner or optional checkpoint counts.,
+# ]
 def _transcript(path, native, cached, *, include_checkpoints=False):
     """Read an exact hook-recorded file, reusing unchanged scalar-only parses."""
     path = Path(path)
@@ -313,7 +319,7 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Read hook-recorded native token scalars with conversation and step deduplication; strict meter reads include DONE and ERROR planners on known Neon models and admit tokenless ERROR_MESSAGE/SYSTEM rows while ledger recovery also retains separately typed checkpoints with unknown model, launch metadata and explicit partial-source errors, never transcript content.,
+#   comment=Scan retained host execution, receipt, source and native records, then reconcile transcript token scalars by conversation and step; strict estimates require complete evidence while ledger recovery can retain checkpoints, launch metadata and explicit source errors.,
 # ]
 def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
     """Read one host snapshot; partial ledger recovery never turns incomplete history into a quota reading."""
@@ -421,7 +427,7 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
 #   id=oc-usage-neon@read_history,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Share the scalar-only native file cache between the strict Neon estimate and token-ledger recovery; every read rechecks the host inventory and file identities, and incomplete recovery is returned with explicit errors rather than a fresh quota value.,
+#   comment=Recheck retained host rows and file identities on each read, reusing scalar parses for unchanged transcripts and rewriting the complete scalar cache; strict estimates and partial ledger recovery preserve distinct source-error semantics.,
 # ]
 def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partial=False,
                  include_executions=False, include_checkpoints=False):
@@ -752,7 +758,7 @@ def render_neon(reading):
 
 # @beacon[
 #   id=oc-usage-neon@neon_usage,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=Reuse provider dispatch for cached account observations or the pooled token estimate; native quota invocations belong only to the global hourly owner and this read never switches accounts.,
 # ]

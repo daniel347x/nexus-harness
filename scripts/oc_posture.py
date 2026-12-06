@@ -336,7 +336,7 @@ def meter_point_scale(unit, limit_value) -> float:
 
 # @beacon[
 #   id=oc-posture@read_logins,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
 #   comment=Read quota windows with source age and exclude sampled Neon rows from live and historical family arithmetic; the normalized Neon batch is its sole live account projection, never a second copy beside retained samples.,
 # ]
