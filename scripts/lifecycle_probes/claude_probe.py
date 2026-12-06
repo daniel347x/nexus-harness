@@ -151,7 +151,7 @@ class NativeTape:
         self.output, self.offsets = output, {}
         self.counts = {}
 
-    def observe(self, path: Path, source: str) -> None:
+    def observe(self, path: Path, source: str, epoch: dict | None = None) -> None:
         key = str(path)
         offset = self.offsets.get(key, 0)
         try:
@@ -184,7 +184,11 @@ class NativeTape:
                             detail["tasks"] = event.get("tasks")
                     except (ValueError, AttributeError, TypeError):
                         detail = {"parse_error": True}
+                    generation = next((int(part[1:]) for part in path.parts
+                                       if re.fullmatch(r"g\d{6}", part)), None)
                     append_json(self.output, {"observed_at": utc(), "source": source, "path": key,
+                                "source_generation": generation, "epoch": dict(epoch or {}),
+                                "epoch_basis": "The file read, not an inferred emission time for retained history",
                                 "offset": start, "length": len(line),
                                 "sha256": hashlib.sha256(line).hexdigest(), "event": detail})
             self.offsets[key] = offset
@@ -300,9 +304,9 @@ class Sampler:
                     owner_lock = {"path": str(path), "unavailable": str(error)}
             for entry in files:
                 if Path(entry["path"]).name == "stdout.bin":
-                    self.tape.observe(Path(entry["path"]), "native stdout")
+                    self.tape.observe(Path(entry["path"]), "native stdout", self.epoch)
             if self.transcript:
-                self.tape.observe(self.transcript, "native transcript")
+                self.tape.observe(self.transcript, "native transcript", self.epoch)
             stores = {}
             for name in ("host.sqlite3", "host.sqlite3-wal", "host.sqlite3-shm",
                          "rows.sqlite3", "rows.sqlite3-wal", "rows.sqlite3-shm"):
