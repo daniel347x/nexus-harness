@@ -729,7 +729,7 @@ class Probe:
     #   id=claude-probe@Probe.assert_close,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Measure L1 with two native Claude turns or continue their saved evidence after an observer interruption without sending either input again; keep the original baseline and unchanged census drain descriptor lock collection and retained-row assertions before a new-generation resume and final normal close.,
+    #   comment=Measure L1 with two native Claude turns or continue saved evidence without resending inputs; keep the original baseline and census drain descriptor lock collection and retained-row checks, identify the installed claude_context_mcp.py helper within the owned census, then resume and close the new generation normally.,
     # ]
     def assert_close(self) -> None:
         """L1: use two native input records, then the same close/retention/resume assertions in either observer leg."""
@@ -765,7 +765,7 @@ class Probe:
                    comparison=before_close["census_comparison"])
         self.check("The native Claude process and its context helper were observed",
                    any(is_claude_print(row) for row in before_close["processes"])
-                   and any(Path(arg).name in ("context_mcp.py", "cc_context_mcp.py")
+                    and any(Path(arg).name in ("context_mcp.py", "claude_context_mcp.py")
                            for row in before_close["processes"] for arg in row["argv"]),
                    processes=before_close["processes"])
         self.close_owned(session)
