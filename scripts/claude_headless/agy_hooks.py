@@ -36,9 +36,9 @@ def binding_from_env(environ=None):
 
 # @beacon[
 #   id=opc@agy_hook_main,
-#   slice_labels=opc-claude-seats,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Forward one generation-bound native hook to the host, flush its retained response and separately record emission without claiming native acceptance; wait only before connection across a host gap and never replay a possibly written request.,
+#   comment=One native callback sends _hook, flushes its retained response and normally sends _hook_emitted unless another response owner won; emission is not native acceptance, there is no idle poll, and no possibly written request is replayed.,
 # ]
 def main():
     bound, socket = binding_from_env()

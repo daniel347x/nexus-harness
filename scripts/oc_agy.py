@@ -316,6 +316,12 @@ def fork_cache(record: dict) -> dict | None:
             "line": f"fork cache {verdict}: read {cache_read:,} of {total:,} prompt tokens"}
 
 
+# @beacon[
+#   id=oc-agy@wait_ready,
+#   slice_labels=opc-host-callers,
+#   kind=ast,
+#   comment=Launch-local readiness observer reads the same Neon state with 0.25 second sleeps until ready or a typed failure; not a resident idle-session poller, and an unproved failed-start owner is never replaced.,
+# ]
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
     """Observe the same launch; poll an owned closing failed start until closed, never spinning on an interrupted close."""
     while True:
@@ -649,7 +655,7 @@ def read_result_attribution(note: str, heading_line: int) -> dict[str, str] | No
 #   id=oc-agy@collection,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Collect a done one-shot turn only with required delivery and a socket Result or PARTIAL attributed to this execution and input; result_required=false uses turn replies instead, and returning a collected Result never closes the native frontend.,
+#   comment=Qualify required delivery and the current execution/input boundary against the newest attributed socket Result or PARTIAL; callers establish lifecycle done first, result_required=false is refused, and returning a Result never closes the frontend.,
 # ]
 def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple[int, str]:
     """Native done additionally needs this input's attributed Result; result_required=false sessions are refused explicitly."""
@@ -707,9 +713,9 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 
 # @beacon[
 #   id=oc-agy@wait,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Poll live Runtime.state every 5 seconds by default, preserve running and waiting, and collect the attributed socket Result on done; compact presentation does not reduce host reconciliation cost or close the session, and wait_turn handles socketless replies.,
+#   comment=Read one live Neon state then sleep 5 seconds by default while running, waiting or unknown; done additionally needs attributed socket collection and required delivery, compact output does not reduce host reconciliation cost, and no process is closed.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
@@ -766,9 +772,9 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
 
 # @beacon[
 #   id=oc-agy@wait_turn,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Wait for a socketless/result_required=false Antigravity execution (such as a Conductor fork) and read its completed assistant account through host turn_reply (never ~/.gemini), refusing incomplete required delivery and preserving live-turn attention waits.,
+#   comment=Poll one socketless Neon state with 5 second sleeps, then collect its stored turn_reply on done with required delivery complete; this observes a turn rather than closing or reaping the native session.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,

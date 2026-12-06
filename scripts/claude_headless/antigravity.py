@@ -302,6 +302,12 @@ def idle_blocker(record, *, include_tasks=False, process_exited=False):
     return None
 
 
+# @beacon[
+#   id=opc-seat-lifecycle@_phase_with_flags,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Decide native phase and delivery attention from ownership, durability, faults, live work and settlement; gone owners are history, while owned background waiting precedes active_response when the own turn is not running.,
+# ]
 def _phase_with_flags(record, delivery):
     """Sole six-value Antigravity lifecycle oracle returning ``(phase, delivery_attention)``."""
     if record.get('owner') not in ('owned', 'gone') or record.get('durability') != 'verified':
@@ -359,9 +365,9 @@ def _phase_with_flags(record, delivery):
 
 # @beacon[
 #   id=opc@agy_phase,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Project six lifecycle phases from ownership, durability, native turn, tasks, wakes and delivery; terminal errors and gone-owner settlement come first, then owned live work before delivery or protocol qualifications. Done need not mean process exit.,
+#   comment=Return the phase from the shared phase-and-delivery-attention decision tree; done is settled turn evidence rather than proof that the native frontend exited.,
 # ]
 def phase(record, delivery):
     """One native oracle: a gone owner's stored turn is history, never live work."""
@@ -415,7 +421,7 @@ def work_status(record, report):
 
 # @beacon[
 #   id=opc@agy_owner_evidence,
-#   slice_labels=opc-claude-seats,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
 #   comment=At exit or reconstruction check the exact frontend process witness and existing owner lock; retain positive absence separately from the owner label, without claiming that every descendant process is gone.,
 # ]
@@ -1154,7 +1160,7 @@ class Native:
 
     # @beacon[
     #   id=opc-neon-host@Native.exited,
-    #   slice_labels=opc-neon-host,
+    #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
     #   comment=Wait for the frontend and both output drains, record exit and checked owner evidence, and fail unresolved RPC waiters without replay; retain session history and the registered observer object rather than reaping it.,
     # ]
@@ -1641,7 +1647,7 @@ class Runtime:
 
     # @beacon[
     #   id=opc-neon-host@Runtime.reconstruct,
-    #   slice_labels=opc-neon-host,
+    #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
     #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment.,
     # ]

@@ -23,9 +23,9 @@ DESCRIPTION = (
 
 # @beacon[
 #   id=opc-neon-host@handle,
-#   slice_labels=opc-neon-host,
+#   slice_labels=opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Dispatch the bound no-argument context tool over shared MCP framing; each model request opens one host context call, while initialization and tool listing stay local and no periodic poll or model-selected session identity is added.,
+#   comment=One explicit bound context_status tool call sends one host context request; initialize, ping and tools/list stay local, and an idle context MCP process does not poll the host or accept a model-selected session identity.,
 # ]
 def handle(message, bound, socket, *, call=None):
     """Reuse the existing framing and host Client; no model-supplied identity selection."""

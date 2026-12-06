@@ -1,6 +1,6 @@
 # Neon host: execution, evidence, read cost and process lifetime
 
-Beacon topic: `opc-neon-host`. Related verified topics: `opc-seat-lifecycle`
+Beacon topic: `opc-neon-host`. Related topics reviewed: `opc-seat-lifecycle`
 ([lifecycle diagram](opc-seat-lifecycle.md)) and `opc-neon-usage`
 ([usage diagram](opc-neon-usage.md)). This describes existing behavior, not a target design.
 Source baseline: `4b5f1b6d21d3f65cb1badb906b965fa4d836ad3d`.
@@ -133,6 +133,7 @@ flowchart LR
 
 `Delivery.reconcile` rewrites result observation fields even without new native
 progress, scans every batch, rechecks result ranges, and writes batch states.
+Its `reconcile_inline` path also rereads retained originals to verify inline delivery.
 `Delivery.put` is intentionally visible in this slice despite being a thin wrapper:
 it is the consequential boundary from a status read into durable writes.
 `Store.agy_put` does not suppress unchanged JSON bodies; each write advances the
@@ -259,7 +260,11 @@ measurements, not a measurement performed for this diagram.
   cost still matters on the same host loop. The current empty call arrays are not
   evidence that no native tools ran.
 - **Halted read-path fix, [ap:JT3L2U]:** its incomplete static caller census
-  [ap:6X1ZM9] identifies App, CLI, hooks, context MCP and engine paths above.
+  [ap:6X1ZM9] and final reconnaissance Result [ap:LI1A3Q] identify App, CLI,
+  hooks, context MCP and engine paths above. The final Result corrects the
+  census's ordinary App Neon estimate to one changes request per lap, or
+  60 requests/min at a one-second cadence before extra pages and selections;
+  it is not 120 Neon requests/min merely because Claude is also polled.
   It made no production fix, live rate measurement or accepted replacement read
   architecture. Its proposed work is not present behavior.
 
