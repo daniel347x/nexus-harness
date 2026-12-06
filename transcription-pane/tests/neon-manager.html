@@ -1,0 +1,386 @@
+<!doctype html><meta charset="utf-8"><title>Neon (Antigravity) Manager on the actual desktop and phone pages · inert launch, adopted identity, conversation, controls and Send</title>
+<style>html,body{margin:0}#pane{display:block;width:1400px;height:1000px;border:0}#phone{display:block;width:390px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<!--
+  One actual-page fixture for the existing runner (suite neon-manager). It loads the maintained desktop
+  editor (static/index.html) with its real sessions page (static/sessions.html) inside #claude-sessions-frame,
+  and the maintained phone page (static/m.html) at phone width. Only transport, browser storage and the
+  native process are inert; every rendered control and every row is the production page's.
+
+  It proves a bounded subset of the Neon (Antigravity) Manager work:
+    * the New Manager runtime choice offers Neon and its gemini-4-neon / xhigh suggestions (Claude unchanged);
+    * Launch & select posts the typed antigravity launch and adopts exactly the host-typed target
+      (backend antigravity, executionId agy-<uuid>, generation 1, controls false);
+    * the adopted Manager's actual sessions page renders its genuine conversation rows in wire order;
+    * native runtime controls are absent/disabled while idle Send remains available (desktop and phone);
+    * a Send attempted while the Neon Manager is busy is refused before transport and the draft stays
+      (the phone additionally proves one idle Send's exact acknowledgement clears only its own words).
+
+  It is not native execution: there is no host process, no ACP, no provider call and no physical iPhone.
+  Row facts are invented and typed like transcription-pane/tests/agy-manager.test.cjs and
+  test_agy_manager_app.py; they are not observations of a real Neon Manager.
+-->
+<iframe id="pane" title="Actual editor and sessions pages, inert transport"></iframe>
+<iframe id="phone" title="Actual phone page, inert transport"></iframe>
+<pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],record=(name,ok,details)=>{checks.push({name,passed:!!ok,...(!ok&&details?{details:details()}:{})});return !!ok;};
+  const check=(name,ok,details)=>{record(name,ok,details);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let n=0;n<1200;n++){if(fn())return;await sleep(5);}throw new Error((what||'fixture wait')+' did not settle');};
+  try{
+    const base=new URL('../static/',location.href);
+    // Plain reads for every maintained asset. These two keep the production script concatenation the actual pages rely on:
+    // sessions.js needs its selection module, and conversation.js ships with its row projection, rounds and presenter.
+    const plain=async name=>(await fetch(new URL(name,base))).text();
+    const sessionsRead=async name=>
+      (name==='sessions.js'?await plain('conversation-selection.js')+'\n':'')+
+      (name==='conversation.js'?await plain('conversation-row.js')+'\n':'')+
+      await plain(name)+
+      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
+      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
+    const files=async names=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await plain(name)])));
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script'),scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');
+
+    // ---- Invented typed Neon facts (the shapes of agy-manager.test.cjs / test_agy_manager_app.py) ----------------
+    const UUID='11111111-2222-4333-8444-555555555555',EXEC='agy-'+UUID,TITLE='Manager-Session-401';
+    const ref=c=>c.repeat(32),nowSec=()=>Date.now()/1000;
+    const USER_TEXT='Please map the Neon handover.';
+    const ANSWER_ONE='The order is first: the launch, the adopted host identity, then the conversation.';
+    const ANSWER_TWO='Final: the Neon Manager is ready for idle Send.';
+    const events=()=>[
+      {seq:10,uuid:'event-10',recordRef:'record-10',kind:'user',status:'stored',scope:'main',text:USER_TEXT,calls:[],time:Math.round(nowSec())-90},
+      {seq:11,uuid:'event-11',recordRef:'record-11',kind:'assistant',status:'stored',scope:'main',text:ANSWER_ONE,calls:[],time:Math.round(nowSec())-60},
+      {seq:12,uuid:'event-12',recordRef:'record-12',kind:'assistant',status:'stored',scope:'main',text:ANSWER_TWO,calls:[],time:Math.round(nowSec())-30}];
+    const liveState=(row,busy)=>({backend:'antigravity',state:busy?'running':'ready',owner:'live',own_turn:busy?'running':'idle',
+      phase:busy?'running':'idle',ready:true,pending_message_uuids:busy?['busy-turn']:[],
+      choices:{verified:true,model:row.model,effort:row.effort},actual_model:row.model,actual_effort:row.effort,
+      model:row.model,effort:row.effort,settings_unverified:false,settings_mismatch:false,background_unsettled:false,
+      native_retry_active:false,pending_escalations:[],pending_recovery:null,last_activity_at:Math.round(nowSec())});
+    const sourceRow=(uuid,name,model,effort)=>({schemaVersion:1,backend:'antigravity',source:'host',role:'Manager',displayRole:'manager',
+      uuid,leafUuid:null,executionId:'agy-'+uuid,generation:1,sessionRef:ref('S'),targetRef:ref('T'),storeRef:ref('K'),scopeRef:ref('M'),
+      leafRef:null,fileEpoch:null,contextIdentity:null,scope:'main',title:name,sessionLabel:name,createdAt:Math.round(nowSec()),
+      cwd:'/fixture/neon-manager',lifecycle:'live',state:'ready',
+      capabilities:{history:true,nativeInput:true,controls:false,reconnect:true,subagents:false,inspect:false},
+      scopes:[{label:'main',scopeRef:ref('M')}],model,effort,liveState:{last_activity_at:Math.round(nowSec())}});
+    const stateBody=(row,busy)=>({schemaVersion:1,backend:'antigravity',targetRef:row.targetRef,executionId:row.executionId,
+      generation:row.generation,uuid:row.uuid,source:'host',role:'Manager',lifecycle:'live',state:'ready',
+      capabilities:{...row.capabilities},liveState:liveState(row,busy)});
+    const authorityBody=row=>{
+      const info={schemaVersion:1,backend:'antigravity',status:'authority',targetRef:row.targetRef,storeRef:row.storeRef,
+        sessionRef:row.sessionRef,scopeRef:row.scopeRef,leafRef:null,fileEpoch:null,uuid:row.uuid,leafUuid:null,contextIdentity:null,
+        scope:'main',title:row.title,source:'host',executionId:row.executionId,generation:row.generation,role:'Manager',cwd:row.cwd,
+        lifecycle:row.lifecycle,successor:null,capabilities:{...row.capabilities}};
+      return {schemaVersion:1,backend:'antigravity',status:'authority',targetRef:row.targetRef,storeRef:row.storeRef,
+        sessionRef:row.sessionRef,scopeRef:row.scopeRef,leafRef:null,fileEpoch:null,uuid:row.uuid,leafUuid:null,contextIdentity:null,targetInfo:info};
+    };
+    const pageBody=(row,busy)=>({schemaVersion:1,backend:'antigravity',source:'host',role:'Manager',uuid:row.uuid,
+      executionId:row.executionId,generation:row.generation,sessionRef:row.sessionRef,scopeRef:row.scopeRef,targetRef:row.targetRef,
+      leafRef:null,fileEpoch:'agy-epoch-1',scope:'main',title:row.title,status:'complete',change:'snapshot',
+      hasMore:false,branches:[],diagnostics:[],events:events(),liveState:liveState(row,busy)});
+
+    // ---- The fixture's shared inert state -------------------------------------------------------------------------
+    window.neon={stores:{editor:new Map(),sessions:new Map(),phone:new Map()},
+      store(name){return this.stores[name];},copies:[],errors:[],requests:[],
+      desktop:{rows:[],launches:[],sendPosts:[],stateReads:0,busy:false},
+      phone:{row:sourceRow(UUID,TITLE,'gemini-4-neon','xhigh'),posts:[],stateReads:0,busy:false}};
+    const D=neon.desktop,P=neon.phone,response=out=>({status:out.status||200,body:out.body===undefined?{}:out.body});
+    // The editor and its sessions frame share one transport and one inventory, as they share the pane's origin in production.
+    neon.transport=async(url,opts={})=>{
+      const u=new URL(String(url),'http://inert'),q=u.searchParams,path=u.pathname,body=opts.body?JSON.parse(opts.body):null;
+      neon.requests.push({path,method:opts.method||'GET'});
+      const row=D.rows.find(r=>r.targetRef===q.get('targetRef')||(r.sessionRef===q.get('sessionRef')&&r.scopeRef===q.get('scopeRef')))||D.rows[0]||null;
+      if(path==='/api/claude/launch-defaults')return response({body:{schemaVersion:1,backend:'claude',name:TITLE,managerSession:'401',
+        model:'claude-opus-5-5',effort:'xhigh',
+        antigravity:{model:'gemini-4-neon',effort:'xhigh',models:['gemini-4-neon'],efforts:['low','medium','high','xhigh']}}});
+      if(path==='/api/claude/first-messages')return response({body:{schemaVersion:1,backend:'claude',
+        manager:'Greetings · Manager-Session-{N}.',subSession:'Sub-session {N}-{letter}.\n\nReason: ',defaults:{},custom:{}}});
+      if(path==='/api/claude/launch-manager'){
+        D.launches.push(body);
+        // The host creates the typed target this launch names; every later read answers exactly that record.
+        const created=sourceRow(body.nativeUuid,body.name,body.model,body.effort);
+        D.rows=[created];
+        return response({body:{schemaVersion:1,backend:'antigravity',uuid:created.uuid,executionId:created.executionId,
+          name:body.name,generation:1,state:'initializing',model:body.model,effort:body.effort,hostStarted:false,sent:false}});
+      }
+      if(path==='/api/claude/sessions')return response({body:{schemaVersion:1,backend:'claude',status:'complete',hasMore:false,
+        listWindowDays:7,host:{state:'ok',rowsAsOf:nowSec()},sessions:D.rows.map(r=>({...r}))}});
+      if(path==='/api/claude/target')return row?response({body:authorityBody(row)}):response({status:404,body:{status:'missing'}});
+      if(path==='/api/claude/events')return row?response({body:pageBody(row,D.busy)}):response({status:404,body:{status:'missing'}});
+      if(path==='/api/claude/state'){if(!row)return response({status:404,body:{status:'missing'}});D.stateReads++;return response({body:stateBody(row,D.busy)});}
+      // A Neon Send while busy is refused before transport by the page; this route exists so a leak is visible, never accepted.
+      if(path==='/api/claude/send'){D.sendPosts.push(body);return response({status:409,body:{schemaVersion:1,backend:'antigravity',status:'busy',error:'the Neon Manager is working on its own turn'}});}
+      if(path==='/api/claude/receipt')return response({body:{schemaVersion:1,backend:'antigravity',targetRef:q.get('targetRef'),
+        executionId:q.get('executionId'),generation:Number(q.get('generation')),receipt:null}});
+      if(path==='/api/claude/accounts')return response({body:{schemaVersion:1,backend:'claude',available:true,
+        selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
+        accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:null}});
+      if(path==='/api/chatgpt/accounts')return response({body:{schemaVersion:1,backend:'chatgpt-accounts',available:true,
+        active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},
+        accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'unmapped'}}],operation:null}});
+      if(path==='/api/chatgpt/usage')return response({body:{schemaVersion:1,backend:'chatgpt-usage',credentialId:q.get('credentialId'),
+        quotaState:'unmapped',now:nowSec(),ageSeconds:null,
+        chatgpt:{ok:false,account:{opencode_credential_id:q.get('credentialId')},error:'Optional fixture GPT quota is not enrolled'}}});
+      if(path==='/api/usage')return response({body:{schemaVersion:1,backend:'usage',ageSeconds:20,now:nowSec(),refreshing:false,
+        claude:{ok:true,account:{label:q.get('account')||'personal'},windows:[{label:'weekly',percent:45,resets_at:nowSec()+172800}]}}});
+      if(path==='/api/tool-selection')return response({body:{epoch:'inert',revision:0,selection:null}});
+      if(path==='/api/active-session')return response({body:{sessionId:null,age_s:null,revision:1}});
+      if(path==='/api/pins')return response({body:{schemaVersion:1,pins:{}}});
+      if(path==='/api/showcase')return response({body:{schemaVersion:1,showcase:{}}});
+      if(path==='/api/claude/subagents')return response({body:{schemaVersion:1,backend:'claude',sessions:[],hasMore:false}});
+      if(path==='/api/claude/turns')return response({body:{schemaVersion:1,backend:'claude',uuid:q.get('uuid'),turnFacts:null}});
+      if(path==='/api/claude/context')return response({body:{schemaVersion:1,backend:'antigravity',status:'stored',source:'host',
+        targetRef:q.get('targetRef'),sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef'),executionId:q.get('executionId'),
+        generation:Number(q.get('generation')),scope:'main',text:'[USER]\n'+USER_TEXT+'\n\n[ASSISTANT]\n'+ANSWER_ONE,bytes:120,turns:2,users:1,
+        historyMode:'budgeted',historyBoundaries:[]}});
+      if(path.startsWith('/api/marks')){const kind=path.split('/').filter(Boolean).at(-1);return response({body:{schemaVersion:1,kind,revision:'1',entries:{}}});}
+      if(path==='/api/program-cards/progress')return response({body:{schemaVersion:1,as_of:nowSec(),progress:{}}});
+      if(path==='/api/program-cards')return response({body:{schemaVersion:1,groups:[],seals:{},pauses:{}}});
+      if(path==='/api/history/trimmed')return response({body:{schemaVersion:1,backend:'history',status:'empty',trimmed:{}}});
+      return response({body:{schemaVersion:1}});
+    };
+    // The phone page talks to its own fixed typed Manager; its Send route answers the exact acknowledgement shape.
+    neon.phoneTransport=async(url,opts={})=>{
+      const u=new URL(String(url),'http://inert'),q=u.searchParams,path=u.pathname,body=opts.body?JSON.parse(opts.body):null;
+      const row=P.row;P.requests||(P.requests=[]);P.requests.push({path,method:opts.method||'GET'});
+      if(path==='/api/claude/sessions')return response({body:{schemaVersion:1,backend:'claude',status:'complete',hasMore:false,listWindowDays:7,
+        host:{state:'ok',rowsAsOf:nowSec()},sessions:[{...row}]}});
+      if(path==='/api/claude/state'){P.stateReads++;return response({body:stateBody(row,P.busy)});}
+      if(path==='/api/claude/events')return response({body:pageBody(row,P.busy)});
+      if(path==='/api/claude/send'){
+        P.posts.push(body);
+        if(P.busy)return response({status:409,body:{schemaVersion:1,backend:'antigravity',status:'busy',error:'the Neon Manager is working on its own turn'}});
+        return response({body:{schemaVersion:1,backend:'antigravity',targetRef:row.targetRef,executionId:row.executionId,generation:row.generation,uuid:row.uuid,
+          status:'accepted',receipt:{execution_id:row.executionId,generation:row.generation,message_uuid:body.messageUuid,
+            original:body.original,submitted:body.submitted,durable:true,acknowledged:true}}});
+      }
+      if(path==='/api/claude/receipt'){const post=P.posts.find(p=>p.messageUuid===q.get('messageUuid'));
+        return response({body:{schemaVersion:1,backend:'antigravity',targetRef:row.targetRef,executionId:row.executionId,generation:row.generation,
+          receipt:post?{execution_id:row.executionId,generation:row.generation,message_uuid:post.messageUuid,original:post.original,
+            submitted:post.submitted,durable:true,acknowledged:true}:null}});}
+      if(path==='/api/claude/accounts')return response({body:{schemaVersion:1,backend:'claude',available:true,
+        selected:{label:'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
+        accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:null}});
+      if(path==='/api/chatgpt/accounts')return response({body:{schemaVersion:1,backend:'chatgpt-accounts',available:true,
+        active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},
+        accounts:[{id:'fixture-gpt',label:'Fixture GPT',method:'chatgpt-token-sharing',quota:{state:'unmapped'}}],operation:null}});
+      if(path==='/api/chatgpt/usage')return response({body:{schemaVersion:1,backend:'chatgpt-usage',credentialId:q.get('credentialId'),
+        quotaState:'unmapped',now:nowSec(),ageSeconds:null,
+        chatgpt:{ok:false,account:{opencode_credential_id:q.get('credentialId')},error:'Optional fixture GPT quota is not enrolled'}}});
+      if(path==='/api/usage')return response({body:{schemaVersion:1,backend:'usage',ageSeconds:20,now:nowSec(),refreshing:false,
+        claude:{ok:true,account:{label:'personal'},windows:[{label:'weekly',percent:45,resets_at:nowSec()+172800}]}}});
+      if(path==='/api/tool-selection')return response({body:{epoch:'inert',revision:0,selection:null}});
+      if(path==='/api/active-session')return response({body:{sessionId:null,age_s:null,revision:1}});
+      if(path==='/api/pins')return response({body:{schemaVersion:1,pins:{}}});
+      if(path==='/api/showcase')return response({body:{schemaVersion:1,showcase:{}}});
+      if(path.startsWith('/api/marks')){const kind=path.split('/').filter(Boolean).at(-1);return response({body:{schemaVersion:1,kind,revision:'1',entries:{}}});}
+      return response({body:{schemaVersion:1}});
+    };
+
+    // ---- The actual maintained markup, with only transport/storage seams -----------------------------------------
+    const storageMock=name=>`const mem=top.neon.store(${JSON.stringify(name)});
+      Object.defineProperty(window,'localStorage',{value:{get length(){return mem.size;},key:i=>[...mem.keys()][i]??null,
+        getItem:k=>mem.get(k)??null,setItem:(k,v)=>mem.set(k,String(v)),removeItem:k=>mem.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{top.neon.copies.push(String(text));return true;}}});`;
+    const pageMock=(owner,transport)=>`window.fixture={errors:[],api:null};
+      addEventListener('error',e=>{fixture.errors.push(e.message);top.neon.errors.push(${JSON.stringify(owner+': ')}+e.message);});
+      addEventListener('unhandledrejection',e=>{fixture.errors.push(String(e.reason));top.neon.errors.push(${JSON.stringify(owner+': ')}+String(e.reason));});
+      window.fetch=async(url,options={})=>{const out=await top.neon.${transport}(String(url),options);
+        return new Response(out.body===undefined?null:JSON.stringify(out.body),{status:out.status||200,headers:{'Content-Type':'application/json'}});};
+      ${storageMock(owner)}
+      window.BroadcastChannel=class{postMessage(){}close(){}};`;
+
+    const E=await files(['index.html','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','account-switch.js',
+      'chatgpt-accounts.js','conversation-reader.js','app.js','tool-inspector.js','manager-order.js','tool-reading.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js']);
+    const S=await files(['sessions.html','conversation-reader.js','marks.js','item-stars.js','manager-order.js','vendor/marked.umd.js',
+      'vendor/purify.min.js','message-markdown.js','note-editor.css','dictation-flow.css',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js']);
+    const sessionsConversation=await sessionsRead('conversation.js'),sessionsApp=await sessionsRead('sessions.js'),
+      sessionsCSS=await sessionsRead('sessions.css'),phoneCSS=await plain('m.css');
+    const Ph=await files(['m.html','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','edit-records.js','refine-defaults.js',
+      'refine-core.js','refine-settings.js','context-service.js','read-aloud.js','refine-view.js','browser-storage.js','seen-latest.js',
+      'quota-halt.js','status-toast.js','conversation-reader.js','conversation.js','conversation-selection.js','structure-pass.js',
+      'dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','m.js',
+      'vendor/highlight.min.js','diff-view.js','tool-reading.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      'manager-order.js','account-switch.js','chatgpt-accounts.js']);
+
+    const editorMarkup=E['index.html'].replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>scripts([pageMock('editor','transport'),E['refine-defaults.js'],E['refine-core.js'],
+        E['refine-settings.js']+'\n'+E['context-service.js'],E['account-switch.js'],E['chatgpt-accounts.js'],E['conversation-reader.js'],
+        E['manager-order.js'],
+        E['app.js'].replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,wire,renderTarget,renderNewManager,pollClaudeManager,sendClaude,setBackend,initializeClaudeJournal,initializeTargetState,launchNewManagerBox,adoptLaunchedManager,acceptClaudeTarget,renderClaudeManager,saveDraft};wire();initializeClaudeJournal();',
+        E['../../chrome-extension/codenomad-session-watcher/tool-record-text.js'],E['tool-reading.js'],E['tool-inspector.js']])+'</body>');
+    const viewerMarkup=S['sessions.html'].replace(/<link[^>]+>/g,'').replace('</head>','<style>'+sessionsCSS+S['note-editor.css']+S['dictation-flow.css']+'</style></head>')
+      .replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>scripts([pageMock('sessions','transport'),
+        S['../../chrome-extension/codenomad-session-watcher/tool-record-text.js'],S['../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'],
+        S['vendor/marked.umd.js'],S['vendor/purify.min.js'],S['message-markdown.js'],S['marks.js'],S['item-stars.js'],S['manager-order.js'],
+        S['conversation-reader.js'],sessionsConversation+'\n'+sessionsApp.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+    const phoneMarkup=Ph['m.html'].replace(/<link[^>]+>/g,'').replace('</head>','<style>'+phoneCSS+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[pageMock('phone','phoneTransport'),Ph['vendor/marked.umd.js'],Ph['vendor/purify.min.js'],Ph['message-markdown.js'],
+        Ph['edit-records.js'],Ph['../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'],Ph['tool-reading.js'],Ph['vendor/highlight.min.js'],Ph['diff-view.js'],
+        Ph['refine-defaults.js'],Ph['refine-core.js'],Ph['refine-settings.js']+'\n'+Ph['context-service.js'],Ph['read-aloud.js'],Ph['refine-view.js'],
+        Ph['browser-storage.js'],Ph['seen-latest.js'],Ph['quota-halt.js'],Ph['manager-order.js'],Ph['account-switch.js'],Ph['chatgpt-accounts.js'],
+        Ph['status-toast.js'],Ph['conversation-reader.js'],Ph['conversation.js'],Ph['conversation-selection.js'],Ph['structure-pass.js'],
+        Ph['dictation.js'],Ph['composer-core.js'],Ph['composer.js'],Ph['composer-view.js'],Ph['phone-composer.js'],Ph['composer-delivery.js'],
+        Ph['m.js']+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+
+    // ---- Mount the desktop editor and its real sessions page ------------------------------------------------------
+    const frame=document.getElementById('pane'),phoneFrame=document.getElementById('phone');
+    frame.srcdoc=editorMarkup;await new Promise(r=>frame.onload=r);await sleep(40);
+    const w=frame.contentWindow,d=w.document,api=w.fixture.api;
+    if(!api)throw new Error('editor functions are not present: '+w.fixture.errors.join('; '));
+    const inner=d.getElementById('claude-sessions-frame');inner.srcdoc=viewerMarkup;await new Promise(r=>inner.onload=r);await sleep(120);
+    const hw=inner.contentWindow,hd=hw.document,el=id=>d.getElementById(id),nm=id=>hd.getElementById(id);
+    const sess=hw.fixture.api;
+    await until(()=>!!sess,'the sessions page API');
+    // The real editor's target listener/presence set (main() is not run): the sessions page's auto-target on browse
+    // then reaches this editor exactly as it does in production. Storage is empty, so nothing is restored or fetched.
+    await api.initializeTargetState();
+    api.setBackend('claude');await until(()=>!nm('claude-new-manager-row').hidden,'the New Manager row');
+
+    // 1 · the runtime choice itself: Neon's typed suggestions, Claude unchanged, Neon again.
+    nm('claude-new-manager').click();
+    await until(()=>!!nm('claude-new-manager-form')&&!nm('claude-new-manager-form').hidden&&!!nm('claude-new-name').value,'the New Manager form');
+    const runtime=nm('manager-new-runtime'),model=nm('claude-new-model'),effort=nm('claude-new-effort');
+    runtime.value='antigravity';runtime.dispatchEvent(new hw.Event('change',{bubbles:true}));
+    await until(()=>model.value==='gemini-4-neon'&&effort.value==='xhigh','the Neon suggestions');
+    const neonModels=[...nm('claude-new-models').options].map(o=>o.value);
+    record('the real New Manager runtime offers Neon and its gemini-4-neon / xhigh suggestions: '+JSON.stringify({model:model.value,effort:effort.value,models:neonModels}),
+      model.value==='gemini-4-neon'&&effort.value==='xhigh'&&neonModels.length===1&&neonModels[0]==='gemini-4-neon'&&
+      /Neon \(Antigravity\) · native Manager \(idle Send; runtime controls off\)/.test(nm('claude-new-status').textContent));
+    runtime.value='claude';runtime.dispatchEvent(new hw.Event('change',{bubbles:true}));
+    await until(()=>model.value==='claude-opus-5-5','the Claude suggestion');
+    record('switching back to Native Claude restores its own model suggestion, so Neon is a choice and not a rename',
+      model.value==='claude-opus-5-5'&&model.value!==neonModels[0]);
+    runtime.value='antigravity';runtime.dispatchEvent(new hw.Event('change',{bubbles:true}));
+    await until(()=>model.value==='gemini-4-neon','the Neon suggestion again');
+
+    // 2 · Launch & select posts the typed Neon launch (its first message unchecked: this fixture proves adoption).
+    nm('claude-new-name').value=TITLE;nm('claude-new-opening').checked=false;
+    nm('claude-new-launch').click();
+    await until(()=>D.launches.length===1,'the launch POST');
+    const launched=D.launches[0];
+    check('Launch & select posts the typed Neon launch: backend antigravity, the browser UUID, gemini-4-neon and xhigh',
+      launched.backend==='antigravity'&&/^[0-9a-f-]{36}$/i.test(launched.nativeUuid||'')&&launched.name===TITLE&&
+      launched.model==='gemini-4-neon'&&launched.effort==='xhigh'&&launched.schemaVersion===1,
+      ()=>({launched}));
+
+    // 3 · adoption is exactly the host-typed target for this launch, never a guessed "Neon" label.
+    await until(()=>api.state.claudeTarget?.uuid===launched.nativeUuid,'the adopted Neon target');
+    const adopted=api.state.claudeTarget,expectedExec='agy-'+launched.nativeUuid;
+    check('the launch adopts exactly the host-typed Neon target: antigravity backend, agy-<uuid> execution, generation 1, controls false',
+      adopted.backend==='antigravity'&&adopted.executionId===expectedExec&&adopted.uuid===launched.nativeUuid&&
+      adopted.generation===1&&adopted.source==='host'&&adopted.role==='Manager'&&adopted.scope==='main'&&
+      adopted.capabilities?.nativeInput===true&&adopted.capabilities?.controls===false&&api.state.claudeLaunch===null,
+      ()=>({adopted,expectedExec}));
+    check('the adopted identity is the one the real target pill and the saved target name, with the Neon launch status in view',
+      el('target-pill').textContent==='Claude · Manager · '+TITLE&&el('target-pill').title.includes(launched.nativeUuid)&&
+      el('target-pill').title.includes(adopted.sessionRef)&&/is ready and selected for Send/.test(nm('claude-new-status').textContent)&&
+      nm('claude-new-manager-form').hidden&&JSON.parse(neon.store('editor').get('pane_claude_target_v1')||'null')?.executionId===expectedExec&&
+      neon.store('editor').get('pane_claude_launch_v1')==null);
+
+    // 4 · the adopted Manager's own state paints the exact host identity and no native runtime controls, while idle Send is available.
+    await api.pollClaudeManager();
+    check('the actual desktop controls show the applied Neon host identity and no native runtime controls while idle Send stays available: '+JSON.stringify({
+      effective:el('claude-effective').textContent,send:el('send-btn').disabled,model:el('claude-model').disabled,effort:el('claude-effort').disabled,
+      modelApply:el('claude-model-apply').disabled,effortApply:el('claude-effort-apply').disabled,recheck:el('claude-settings-recheck').disabled,
+      interrupt:el('claude-interrupt-now').hidden,release:el('claude-send-release').hidden,panel:el('claude-manager-panel').hidden}),
+      el('claude-effective').textContent==='gemini-4-neon · thinking xhigh · applied · idle Send only'&&!el('claude-manager-panel').hidden&&
+      !el('send-btn').disabled&&el('claude-model').disabled&&el('claude-effort').disabled&&el('claude-model-apply').disabled&&
+      el('claude-effort-apply').disabled&&el('claude-settings-recheck').disabled&&el('claude-interrupt-now').hidden&&el('claude-send-release').hidden);
+
+    // 5 · the adopted conversation on the real sessions page: ordered genuine rows, named as a Neon host conversation.
+    await until(()=>!sess.state.inventoryBusy,'the sessions inventory settles');
+    await sess.list();
+    await until(()=>!sess.state.inventoryBusy&&hd.getElementById('sessions-list').textContent.includes(TITLE),'the adopted Manager in the inventory');
+    await sess.browse(D.rows[0]);
+    await until(()=>hd.querySelectorAll('#history-events article.history-event').length===3,'the Neon conversation rows');
+    const articles=[...hd.querySelectorAll('#history-events article.history-event')];
+    const prose=articles.map(a=>a.querySelector('.event-prose')?.textContent.trim()||'');
+    record('the real sessions page names the adopted conversation Neon (Antigravity) with its exact execution and generation: '+hd.getElementById('history-source').textContent,
+      /Neon \(Antigravity\) · Manager · /.test(hd.getElementById('history-source').textContent)&&
+      hd.getElementById('history-source').textContent.includes(expectedExec)&&/generation 1/.test(hd.getElementById('history-source').textContent));
+    check('the real sessions page renders the Neon conversation in wire order, user then two final answers: '+JSON.stringify(prose),
+      prose.length===3&&prose[0]===USER_TEXT&&prose[1]===ANSWER_ONE&&prose[2]===ANSWER_TWO&&
+      articles[0].classList.contains('turn-user')&&articles[2].classList.contains('turn-final'));
+    check('the real inventory lists the adopted Manager as a live host Manager ready for Send',
+      hd.getElementById('sessions-list').textContent.includes(TITLE)&&
+      /host · live · Send ready/.test(hd.getElementById('sessions-list').textContent));
+
+    // 6 · a busy Neon Manager refuses Send before transport; the draft is untouched and no steer exists.
+    D.busy=true;await api.pollClaudeManager();
+    const draft='Busy Neon draft stays here.';
+    el('transcript').value=draft;el('transcript').dispatchEvent(new w.Event('input',{bubbles:true}));api.saveDraft();
+    const postsBefore=D.sendPosts.length,stateBefore=D.stateReads;
+    await api.sendClaude();
+    check('a Send to a busy Neon Manager is refused before any send POST, says idle Send only, and leaves the exact draft: '+el('status').textContent,
+      D.sendPosts.length===postsBefore&&D.stateReads>stateBefore&&el('transcript').value===draft&&
+      /Neon Manager is busy/.test(el('status').textContent)&&/idle Send only/.test(el('status').textContent));
+    D.busy=false;
+
+    // ---- Mount the actual phone page -----------------------------------------------------------------------------
+    phoneFrame.srcdoc=phoneMarkup;await new Promise(r=>phoneFrame.onload=r);await sleep(60);
+    const pw=phoneFrame.contentWindow,pd=pw.document,pe=id=>pd.getElementById('m-'+id);
+    await until(()=>!!pw.fixture.api,'the phone page API');
+    const phoneApi=pw.fixture.api;
+    await until(()=>!phoneApi.state.pollBusy&&!phoneApi.state.listBusy,'the phone page settles');
+    await until(()=>pd.querySelector('#m-managers [data-execution-id="'+EXEC+'"]'),'the phone Manager chip');
+    const chip=pd.querySelector('#m-managers [data-execution-id="'+EXEC+'"]');
+    check('the actual phone page lists the Neon Manager as a typed Neon chip with its full name',
+      !!chip&&chip.dataset.backend==='antigravity'&&chip.textContent.includes(TITLE));
+    chip.click();
+    await until(()=>phoneApi.state.target?.executionId===EXEC&&phoneApi.state.target?.uuid===UUID,'the phone Neon target');
+    await phoneApi.poll();
+    await until(()=>pe('state').textContent==='Neon · Live · idle (idle Send only)','the phone Neon state line');
+    await until(()=>pd.querySelectorAll('#m-messages article.m-row').length===3,'the phone Neon conversation rows');
+    const rows=[...pd.querySelectorAll('#m-messages article.m-row')],phoneProse=rows.map(r=>r.querySelector('.m-prose')?.textContent.trim()||'');
+    check('the actual phone page binds the same typed Neon identity and renders the same ordered conversation: '+JSON.stringify(phoneProse),
+      phoneApi.state.target.backend==='antigravity'&&phoneApi.state.target.executionId===EXEC&&phoneApi.state.target.generation===1&&
+      phoneApi.state.target.capabilities?.nativeInput===true&&phoneApi.state.target.capabilities?.controls===false&&
+      phoneProse.length===3&&phoneProse[0]===USER_TEXT&&phoneProse[1]===ANSWER_ONE&&phoneProse[2]===ANSWER_TWO&&
+      rows[0].classList.contains('m-user')&&rows[2].classList.contains('m-final'));
+    check('the actual phone state line says Neon, live and idle Send only, with Send available and no native controls: '+JSON.stringify({state:pe('state').textContent,interrupt:pe('interrupt').disabled,caption:pe('interrupt-caption').textContent,send:pe('send').disabled,recheck:pe('recheck').disabled}),
+      pe('state').textContent==='Neon · Live · idle (idle Send only)'&&pe('send').disabled===false&&pe('interrupt').disabled===true&&
+      pe('interrupt-caption').textContent==='Interrupt is not supported for this Neon Manager'&&pe('recheck').disabled===true);
+    phoneApi.openTune(EXEC);await until(()=>!pe('tune').hidden,'the phone model/thinking sheet');
+    record('the phone’s held model/thinking sheet states that runtime controls are not supported, with Apply unavailable',
+      /Runtime model\/thinking controls are not supported for this Neon Manager; idle Send remains available\./.test(pe('tune-note').textContent)&&
+      pe('tune-apply').disabled===true);
+    phoneApi.closeTune();
+
+    // 7 · one idle phone Send: no steer, the exact typed body, and its own exact acknowledgement clears only that pill.
+    const box=pe('draft'),words='  Please verify the Neon handover.  ';
+    box.value=words;box.dispatchEvent(new pw.Event('input',{bubbles:true}));
+    const phonePostsBefore=P.posts.length;
+    await phoneApi.send();
+    await until(()=>P.posts.length===phonePostsBefore+1&&box.value==='','the phone send and its exact acknowledgement');
+    const phoneSent=P.posts.at(-1);
+    check('an idle phone Send posts once to the typed Neon target without steer, and its exact acknowledgement clears the draft',
+      phoneSent.backend==='antigravity'&&phoneSent.executionId===EXEC&&phoneSent.generation===1&&phoneSent.original===words&&
+      phoneSent.submitted===words.trim()&&!('steer' in phoneSent)&&box.value==='');
+
+    // 8 · while the Neon Manager is busy the phone's Send never steers: one refusal keeps the exact words in a failed pill.
+    P.busy=true;await phoneApi.poll();
+    const busyWords='Busy Neon words stay in their pill.';
+    box.value=busyWords;box.dispatchEvent(new pw.Event('input',{bubbles:true}));
+    const busyPosts=P.posts.length;
+    await phoneApi.send();
+    await until(()=>P.posts.length===busyPosts+1&&/Neon Manager is working/.test(pe('status').textContent)&&
+      Object.values(pw.opcComposer.get().state().pills).some(p=>p.phase==='failed'&&p.text===busyWords),'the busy Neon refusal');
+    const core=pw.opcComposer.get().state(),failed=Object.values(core.pills).filter(p=>p.phase==='failed'&&p.text===busyWords);
+    check('a busy Neon phone Send is refused once with no steer and keeps the exact words in their failed pill: '+JSON.stringify({posts:P.posts.length-busyPosts,status:pe('status').textContent,pill:failed[0]&&{phase:failed[0].phase,text:failed[0].text,sendId:!!failed[0].sendId}}),
+      P.posts.length===busyPosts+1&&!('steer' in P.posts.at(-1))&&failed.length===1&&!!failed[0].sendId&&
+      /Neon Manager is working/.test(pe('status').textContent));
+    P.busy=false;
+
+    check('every actual page loaded with no script errors: '+JSON.stringify(neon.errors.slice(0,8)),neon.errors.length===0);
+  }catch(e){checks.push({name:'fixture error: '+e.message,passed:false,stack:e.stack});}
+  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,
+    requests:window.neon?.requests?.length,checks};
+  document.body.dataset.testPassed=String(testResults.failed===0);
+  document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+})();
+</script>

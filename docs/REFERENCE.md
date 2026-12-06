@@ -1047,10 +1047,13 @@ A Manager on **any OpenCode model**, or on Claude Code, forks its own conversati
 "engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool and the Universal Program tool, all mean
 this call: he never picks a tool.
 
-Native Neon Manager self-fork launch is still pending the invocation-bound shell witness in this trial checkpoint.
-Its shared worker prompt, stored fork inventory and socketless `turn_reply` bell are prepared, but a historical
-matching hook is not proof of the shell making the call. The existing native fork owner is reused when that
-interface is supplied; no second fork engine or Claude-style context refusal is added.
+Native Neon Managers use this same public entry and the existing native fork owner. The Host's PreToolUse
+overwrite carries a binding for this invocation into its shell; the bound `fork_call` read verifies generation,
+native conversation and active call lifetime. The shared matcher checks the immutable original command's
+exact title and kind, never a historical identical hook or the rewritten command. One per-Manager claim
+survives a lost reply; the child remains a worker with its own packet, Result and socketless `turn_reply` bell.
+Native non-daemon background return does not complete the invocation. Context remains advisory, not Claude's
+context refusal. Use native `run_command` with `IsDaemon: false` and a short `WaitMsBeforeAsync` for the bell.
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row IMPL.repair --title 'fix X'

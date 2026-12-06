@@ -4,8 +4,8 @@ Beacon topics: `opc-manager`, with the existing `opc-pane`, `opc-rows`,
 `opc-claude-seats` and `opc-seat-lifecycle` topics for their deeper concerns.
 
 This diagram describes the combined Host, CLI and App implementation. The
-public native Manager self-fork entry still needs its current-invocation binding;
-the dashed edge below is not implemented. The one supervisor contains separate existing runtime owners.
+public native Manager self-fork entry uses current-invocation evidence from the
+existing Host call owner. The one supervisor contains separate existing runtime owners.
 A host execution ID is not a native conversation ID. Stored conversation
 projection is not live observation or permission to wake a conversation.
 
@@ -32,6 +32,7 @@ flowchart TD
     CCFork["Existing Claude native fork"]
     OCFork["Existing OpenCode Manager fork"]
     UIFork["Manager asks to fork its own conversation"]
+    Call["Runtime.pre_tool and bound fork_call: current invocation, original shell words"]
 
     UI --> Route --> Launch --> Prompt --> CC
     Launch --> NeonPrompt --> Native
@@ -43,7 +44,7 @@ flowchart TD
     Identity --> Steer
     Identity --> Door
     Identity --> Bells
-    UIFork --> Fork
+    UIFork --> Call --> Fork
     Fork --> CCFork
     Fork --> OCFork
     Native --> ACP --> Store
@@ -52,7 +53,7 @@ flowchart TD
     Native --> Identity
     View -->|"Explicit idle Send or same-execution reconnect"| Bridge
     Bridge -->|"Existing send, receipt and resume operations"| ACP
-    Fork -. "Current-invocation binding unfinished" .-> ACP
+    Fork -->|"Existing native fork operation"| ACP
 ```
 
 ## Owners and interfaces
@@ -85,11 +86,17 @@ Manager fork remains a worker with scoped relay authority, never another
 primary or standing holder. Permanent live session keys, including sidebar
 stars, use `antigravity:agy-<host UUID>` without adding History ingestion.
 
-The public Manager self-fork command is still unfinished. A generation binding
-and an older identical hook do not prove which shell invocation called it.
-One private official-native carriage check must establish the missing transport
-fact before the current-call binding is selected. There is no adopted wrapper,
-process registry, timestamp rule or foreground-only restriction.
+The public Manager self-fork command binds execution, generation, native
+conversation and current native call through an invocation-only environment
+binding. The Host retains immutable original arguments separately from rewritten
+arguments; the existing matcher checks those original title and kind words.
+The existing per-Manager lock claims a generation and call once before native
+fork. Final PostToolUse or a completed native update ends call authority, not
+initial non-daemon background return. Older identical commands and a generation
+binding alone are not current-call proof. One official-native carriage check
+established foreground and background overwrite behavior before this extension.
+No wrapper file, process registry, timestamp rule or foreground-only restriction
+is introduced.
 
 The combined branch is not production activation or live acceptance. Guarded
 Host and App activation and the bounded addressed Manager proof remain separate

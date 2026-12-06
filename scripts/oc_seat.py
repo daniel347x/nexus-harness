@@ -3714,12 +3714,12 @@ def _fork_call_blocks(path: Path, oldest: float, *, main_chain: bool = True,
 #   id=oc-seat@manager_fork_call,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one call's proof, title-keyed for the Manager's door (or keyed by a ForkCallDoor: a Conductor's fork --self and its exact --return/--note words): main-chain assistant Bash tool_use shell words hold --fork-self, exactly --title T (or --title=T), and --forklift iff requested → (entry uuid, tool_use id, run_in_background). CF-01 claim skip and 600 s age rule; poll every 0.25 s up to 120 s. An older/undated match settles up to 5 s inside that budget for the retry's entry. Before return, newer or incomparable matching subagent entries refuse; Agent/Task without the subagents folder trips a layout refusal (not TaskStop). Any transcript OSError refuses loudly with Nothing started and the fallback. No job text or task-file proof.,
+#   comment=The one original-command matcher for Manager and Conductor fork doors. A native Manager uses the Host's invocation-bound active-call witness and the same exact title/kind shell-word predicate, without historical lookup or Claude age rules. Claude retains main-chain Bash proof, claim skip, 600 s age and bounded settling, with subagent/layout and transcript-read refusals; no job text or task-file proof.,
 # ]
 def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = False, budget: float = FORK_CALL_WAIT_S,
                       sleep: Callable = time.sleep, clock: Callable = time.monotonic,
                       claimed: Callable[[], set] | None = None, now: float | None = None,
-                      door: "ForkCallDoor | None" = None) -> tuple[str, str, bool]:
+                      door: "ForkCallDoor | None" = None, native_witness: dict | None = None) -> tuple[str, str, bool]:
     """The Manager's own call that started this process → (its entry's uuid, its tool_use id, whether it runs in the
     background). Match shell words for --fork-self, this exact title and kind; skip claimed calls (re-read claimed()
     for each unclaimed-looking match) and entries older than FORK_CALL_MAX_AGE_S before wall-time `now`. Old/undated
@@ -3727,7 +3727,8 @@ def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = Fa
     incomparable matching subagent call, a missing subagents folder after Agent/Task, or any OSError refuses loudly.
     Polled until found or `budget`; raises SystemExit (Nothing started, the fallback chain). `door` proves another
     door's call the same way (a Conductor's fork --self: conductor_fork_door), in its own words; None is the
-    Manager's, unchanged."""
+    Manager's, unchanged. A supplied native_witness is the Host's already-bound
+    current invocation; only its immutable original CommandLine is matched, with no transcript search or age rule."""
     if door is None:
         def title_words(words: list[str]) -> bool:
             return ("--fork-self" in words and ("--forklift" in words) == forklift and
@@ -3737,6 +3738,14 @@ def manager_fork_call(transcript: str | None, title: str, *, forklift: bool = Fa
                             lambda why: fork_call_refusal(why, forklift=forklift),
                             "a manager-quick or native subagent's call lives in its own transcript")
     who, refuse = door.who, door.refuse
+    if native_witness is not None:
+        original = native_witness.get("original_args") or {}
+        words = _shell_words(original.get("CommandLine", ""))
+        if not words or not door.matches(words):
+            raise refuse("the bound native invocation's original shell words do not hold " + door.wanted)
+        generation = native_witness["generation"]
+        call = f"generation-{generation}:{native_witness['tool_call_id']}"
+        return native_witness["native_session_id"], call, True
 
     def matches(block: dict) -> bool:
         words = _shell_words(block["input"]["command"])
@@ -3903,7 +3912,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=The one Manager fork entry: preserve runtime-bound role/call/context proofs and in-lock cap/claim; forward the GPT-6.2 replay override to the OpenCode starter. Claude passes --login into quota-account admission and OpenCode refuses that flag without touching Claude. Keep model/level inheritance cold-model warnings result AP cleanup opening doctrine and doorbells; gather held-back groups after Manager proof and save them without delaying the first message. The Claude fork's labels come from engine.meta.vocab (no socket, no line).,
+#   comment=The one Manager fork entry routes the actual calling runtime: native Neon uses its transported current-call binding and the existing native fork, packet Result and bell; Claude and OpenCode retain their role/call/context proofs and in-lock claims. Preserve model/level inheritance, exact title words and runtime-local login handling; Neon context remains advisory.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
@@ -3930,8 +3939,13 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
     Returns ManagerFork. Raises SystemExit, or oc_backend.SeatError (5 unknown launch outcome, 6 quota, 7 seat cap,
     8 no usable host). A pre-announcement exit 5 names the allocated id to inspect, never claims Nothing started;
     other pre-announcement refusals keep that line. No retry or existence lookup. The launch stamp (both runtimes):
-    launcher oc_seat.fork_self, the forklift hint's oc_seat.forklift with FORKLIFT.seed_launch; `row` (--row) overrides."""
+    launcher oc_seat.fork_self, the forklift hint's oc_seat.forklift with FORKLIFT.seed_launch; `row` (--row) overrides.
+    Native Neon shares this entry through its invocation-bound adapter, with advisory context and the existing fork engine."""
     env = os.environ if environ is None else environ
+    if env.get("AGY_CONTEXT_EXECUTION_ID") and oc_doorbell.nearest_runtime(env) == "antigravity":
+        return _start_manager_fork_agy(
+            title=title, forklift=forklift, doorbell=doorbell, variant=variant, model=model, row=row,
+            login=login, env=env)
     if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or
                                           oc_doorbell.nearest_runtime(env) == "opencode"):
         if login is not None:
@@ -4057,6 +4071,100 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
     return ManagerFork(eid, call, background, savers[0] if savers else None)
+
+
+# @beacon[
+#   id=oc-seat@_start_manager_fork_agy,
+#   slice_labels=opc-manager,opc-claude-seats,
+#   kind=ast,
+#   comment=Adapt the one Manager fork entry to the existing native owner: bind this shell invocation, match immutable original title/kind words, claim once under the shared per-Manager lock, then reuse native fork, inherited-read packet, Result and exact first-input receipt. No transcript search, second fork engine, context cutoff or age rule.,
+# ]
+def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None, variant: str | None,
+                            model: str | None, row: str | None, login: str | None, env: dict) -> "ManagerFork":
+    """Native transport adapter for start_manager_fork, not another fork or delivery owner."""
+    from oc_manager_fork import start_lock
+    me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
+    binding = env.get("AGY_CONTEXT_BINDING")
+    call_id, call_binding = env.get("AGY_CONTEXT_TOOL_CALL_ID"), env.get("AGY_CONTEXT_TOOL_CALL_BINDING")
+    try:
+        generation = int(env.get("AGY_CONTEXT_GENERATION", ""))
+    except ValueError:
+        generation = None
+    if not me or not binding or not call_id or not call_binding or generation is None:
+        raise fork_call_refusal("this native shell has no invocation-bound calling environment", forklift=forklift)
+    if login is not None:
+        raise SystemExit("❌ --login applies only to a Claude Manager's self-fork. Nothing started.")
+    host = oc_agy.connect(env.get("AGY_CONTEXT_HOST_SOCKET") or None)
+    if not (getattr(host, "health", None) or {}).get("antigravity_manager_fork_call"):
+        raise oc_backend.SeatError(
+            "❌ this host does not expose invocation-bound native Manager fork calls. Nothing started.",
+            oc_backend.EXIT_NO_HOST)
+    witness = oc_agy.call(host, "fork_call", execution_id=me, generation=generation, binding=binding,
+                          tool_call_id=call_id, tool_call_binding=call_binding)
+    entry, call, background = manager_fork_call(None, title, forklift=forklift, native_witness=witness)
+    record = oc_agy.state(host, me)
+    own = record.get("labels") or {}
+    choice = oc_backend.agy_launch_choice(model or f"antigravity/{record['model']}", variant or record["effort"])
+    session = own.get("manager_session") or manager_session()
+    pending = oc_fork_packet.begin()
+    eid, mid = oc_agy.new_execution_id(), str(uuid.uuid4())
+    bell = "none" if doorbell == "none" else doorbell or DEFAULT_FORK_DOORBELL
+    first = oc_fork_packet.gather("always")
+    receipt, saver, launched = None, None, False
+    try:
+        with start_lock(me) as (claims, save):
+            if call in claims:
+                raise fork_call_refusal(
+                    f"this call already made or attempted a fork: {claims[call].get('id') or 'outcome unknown'}",
+                    forklift=forklift)
+            fork_precheck(me, call, cap=MAX_LIVE_MANAGER_FORKS)(host)
+            # Revalidate the same invocation, not a newest matching command, inside the existing claim lock.
+            oc_agy.call(host, "fork_call", execution_id=me, generation=generation, binding=binding,
+                        tool_call_id=call_id, tool_call_binding=call_binding)
+            receipt = fork_receipt(title=title, sid=eid, forklift=forklift, session=session)
+            prompt = fork_first_message(manager_fork_prompt(
+                sid=eid, manager=me, session=session, model=choice["model"], effort=choice["effort"],
+                cwd=record["cwd"], title=title, tool_use_id=call, forklift=forklift, bell=bell,
+                receipt=receipt, runtime="antigravity"), first, eid)
+            kind = "🚜 forklift" if forklift else "⚡ quick fork worker"
+            labels, provenance = vocab.claude(
+                vocab.Start("fork", manager_fork_stamp(forklift=forklift, row=row), quick=True,
+                            forked_from=me, fork_source="manager", fork_point="call", fork_entry=entry,
+                            fork_call=call, fork_mode="background", forklift=True if forklift else None,
+                            manager_session=session),
+                title=f"Manager-Session-{session} ▸ {kind} · {title}", composer="manager",
+                variant=choice["effort"], model_ref=choice["model_ref"], result=receipt or None,
+                fork_packet=first.label)
+            labels["result_required"] = "false"
+            claims[call] = {"state": "starting", "id": eid, "entry": entry}
+            save()  # A lost fork reply must never allocate another child for this invocation.
+            oc_agy.fork(host, me, host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
+                        agent=record.get("agent") or choice["agent"], parent=me, labels=labels,
+                        context_target=record.get("context_target"), fork_self_binding=binding)
+            launched = True
+            claims[call]["state"] = "allocated"
+            save()
+            print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {eid} · fork of {me} "
+                  f"(Manager-Session-{session}) · {choice['model_ref']} · Antigravity · {title}"
+                  + (f" · result {receipt}" if receipt else ""), flush=True)
+            texts = {oc_fork_packet.LAUNCH_DOCTRINE: launch_doctrine(
+                sid=eid, session=session, title=title, forklift=forklift, bell=bell, runtime="antigravity")}
+            saver = oc_fork_packet.save_when_ready(pending, eid, texts)
+            ready = oc_agy.wait_ready(host, eid)
+            ack = oc_agy.deliver(host, eid, ready["generation"], prompt, mid, send_stamp_for("launch", leg=1),
+                                 only_if_idle=True)
+            claims[call].update(state="sent", message=mid)
+            save()
+    except (SystemExit, oc_backend.SeatError) as error:
+        unknown = isinstance(error, oc_backend.SeatError) and error.exit_code == oc_backend.EXIT_UNKNOWN
+        if not launched and receipt and not unknown:
+            drop_fork_receipt(receipt)
+        if unknown:
+            print(f"⚠️ the fork or first-input outcome is unknown: inspect {eid}; no launch or Send was repeated.",
+                  flush=True)
+        raise
+    print(f"   first message {mid[:8]} · {oc_agy.receipt_state(ack)}", flush=True)
+    return ManagerFork(eid, call, background, saver)
 
 
 class ManagerFork(NamedTuple):

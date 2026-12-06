@@ -1569,23 +1569,24 @@ class Runtime:
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role and stored events capabilities; readiness and actual execution remain separate facts.,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence; capability readiness and actual execution remain separate facts.,
     # ]
     def health(self):
-        """Capabilities of the one native owner, including stored Manager conversation reads."""
+        """Capabilities of the one native owner, including Manager reads and current-call evidence."""
         continuity = {key: [*getattr(self.host, 'warm', {}).get(key, []), *ids]
                       for key, ids in self.warm.items()}
         return {'antigravity': 1, 'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
                 'antigravity_events': 1,
+                'antigravity_manager_fork_call': 1,
                 'antigravity_send_only_if_idle': 1,
                 'antigravity_native_fork': 1,
                 'antigravity_native_resume': 1,
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
                                           'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
-                                          'fork', 'resume', 'load'],
+                                          'fork', 'resume', 'load', 'fork_call'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -1899,13 +1900,39 @@ class Runtime:
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
             return self.state(record['execution_id'])
 
-    def bound(self, execution_id, generation, binding):
+    # @beacon[
+    #   id=opc-manager@Runtime.bound,
+    #   slice_labels=opc-manager,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Verify the existing private generation binding and optionally one transported Manager shell-call binding against its exact native conversation, immutable original arguments and positively active ACP call lifetime. Completed callbacks and stale generations never substitute; initial native background return is not completion.,
+    # ]
+    def bound(self, execution_id, generation, binding, *, tool_call_id=None, tool_call_binding=None):
+        """Bind a generation, or its exact still-active Manager invocation; never search historical commands."""
         sid = host_id(execution_id)
         record = self.store.agy_get('execution', sid)
         if record is None or type(generation) is not int or generation != record['generation']:
             raise ValueError('private Antigravity binding names no current generation')
         if not isinstance(binding, str) or not secrets.compare_digest(sha(binding.encode()), record['context_binding_hash']):
             raise ValueError('private Antigravity generation binding does not match')
+        if tool_call_id is not None or tool_call_binding is not None:
+            if (record.get('role') != 'Manager' or record.get('owner') != 'owned'
+                    or (record.get('labels') or {}).get('kind') == 'fork'):
+                raise ValueError('Manager fork-call evidence requires its live owned Manager generation')
+            call = self.store.agy_get('call', sid, tool_call_id) if isinstance(tool_call_id, str) else None
+            invocation = (call or {}).get('shell_invocation') or {}
+            if (not call or call.get('tool_name') != 'run_command' or not call.get('pre_hook')
+                    or call.get('post_hook') or call.get('native_status') != 'in_progress'
+                    or invocation.get('generation') != generation
+                    or invocation.get('native_session_id') != record.get('native_session_id')
+                    or invocation.get('tool_call_id') != tool_call_id):
+                raise ValueError('the exact native shell invocation is not positively active')
+            expected = invocation.get('binding_hash')
+            if (not isinstance(tool_call_binding, str) or not isinstance(expected, str)
+                    or not secrets.compare_digest(sha(tool_call_binding.encode()), expected)):
+                raise ValueError('the native shell invocation binding does not match')
+            record = {**record, 'bound_shell_call': {
+                key: copy.deepcopy(invocation[key]) for key in (
+                    'tool_call_id', 'generation', 'native_session_id', 'original_args', 'rewritten_args')}}
         return record
 
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
@@ -2023,10 +2050,10 @@ class Runtime:
     #   id=opc-manager@Runtime.pre_tool,
     #   slice_labels=opc-manager,opc-claude-seats,
     #   kind=ast,
-    #   comment=Native PreToolUse reuses the shared root-search and delete checkers for run_command, preserving their policy and journaling; Workflowy calls retain the existing lexical invocation injector and uncertain-effect rule.,
+    #   comment=Native PreToolUse retains shared root-search and delete policy. A Manager self-fork command gets one invocation-only environment binding in a separate rewritten argument fact while immutable original shell words remain correspondence authority; Workflowy keeps its existing lexical injector and uncertain-effect rule.,
     # ]
     async def pre_tool(self, session, payload, raw, response, cursor):
-        """Adapt native shell arguments to shared protections, or inject one Workflowy invocation."""
+        """Apply shared shell protections, bind a Manager self-call, or inject one Workflowy invocation."""
         call = payload.get('toolCall') or {}
         if call.get('name') == 'run_command':
             from .root_search import judge
@@ -2046,7 +2073,25 @@ class Runtime:
                 self.store.agy_event(session.sid, session.record['generation'], 'native shell guard',
                                      {'tool_call_id': call.get('id'), 'hook_cursor': cursor, **evidence})
             denial = refusal.message if refusal else (deleting.message if deleting and deleting.deny else None)
-            return canonical({'decision': 'deny', 'reason': denial}) if denial else None
+            if denial:
+                return canonical({'decision': 'deny', 'reason': denial})
+            if (session.record.get('role') == 'Manager' and isinstance(command, str)
+                    and '--fork-self' in command and isinstance(call.get('id'), str)):
+                token = secrets.token_urlsafe(32)
+                rewritten = {**args, 'CommandLine': (
+                    'export AGY_CONTEXT_TOOL_CALL_ID=' + shlex.quote(call['id'])
+                    + ' AGY_CONTEXT_TOOL_CALL_BINDING=' + shlex.quote(token) + ';\n' + command)}
+                prior = self.store.agy_get('call', session.sid, call['id']) or {}
+                prior.update(tool_call_id=call['id'], tool_name='run_command', pre_hook=True,
+                    pre_hook_cursor=cursor, pre_hook_overwrote_args=True,
+                    shell_invocation={
+                        'tool_call_id': call['id'], 'generation': session.record['generation'],
+                        'native_session_id': session.record['native_session_id'],
+                        'original_args': copy.deepcopy(args), 'rewritten_args': copy.deepcopy(rewritten),
+                        'binding_hash': sha(token.encode())})
+                self.store.agy_put('call', session.sid, prior, call['id'])
+                return canonical({'decision': 'auto_approve', 'overwrite': rewritten})
+            return None
         if not workflowy_call(call) or not isinstance(call.get('id'), str):
             return None
         args_raw = member_raw(raw, 'toolCall', 'args')
@@ -2572,10 +2617,10 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=The existing native operation funnel routes Manager conversation reads and all native lifecycle, Send and receipt work to their single owners; events is a stored-only read.,
+    #   comment=The existing native funnel routes Manager reads, lifecycle, Send and receipts to their single owners; fork_call returns exact current-invocation evidence through the private generation and shell binding, while events remains stored-only.,
     # ]
     async def dispatch(self, operation, **params):
-        """Dispatch native operations without another Manager execution or delivery path."""
+        """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
         if operation == 'launch':
             return await self.launch(**params)
         if operation == 'state':
@@ -2592,6 +2637,12 @@ class Runtime:
                     (socket is None or r.get('socket') == socket)]
         if operation == 'receipt':
             return self.store.agy_get('receipt', host_id(params['execution_id']), params['message_uuid'])
+        if operation == 'fork_call':
+            if params.get('tool_call_id') is None or params.get('tool_call_binding') is None:
+                raise ValueError('fork_call requires this native shell invocation binding')
+            record = self.bound(**params)
+            return {'execution_id': record['execution_id'], 'generation': record['generation'],
+                    'native_session_id': record['native_session_id'], **record['bound_shell_call']}
         if operation == 'send':
             sid = host_id(params.pop('execution_id'))
             session = self.sessions.get(sid)

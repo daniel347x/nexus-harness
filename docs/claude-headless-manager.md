@@ -108,6 +108,12 @@ warnings and `doctrine_source` for the existing native launch. Drift warns by de
 `strict=True` is the explicit composition check. The native host stores `role: "Manager"`
 and the typed Manager-Session label, while a Manager fork remains a worker with inherited
 relay lineage. Host execution `agy-UUID` and native conversation identity stay separate.
+The ordinary `oc.sh seat quick --fork-self` entry uses that native fork with the existing
+inherited-read packet, Result and bell. Its call-specific shell binding comes from the
+Host's actual PreToolUse overwrite, not a historical identical command. Original title
+and kind words remain the correspondence authority, and a lost reply keeps the one-call
+claim. Use native non-daemon background execution for the wait; its initial return does
+not invalidate the still-running invocation.
 
 The trial interaction is idle-Send and explicit same-conversation reconnect; reading and
 Refine do not wake the Manager. Native interrupt, mid-turn injection and live model switching

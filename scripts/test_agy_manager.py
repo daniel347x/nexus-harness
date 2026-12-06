@@ -6,6 +6,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 import uuid
@@ -380,3 +381,63 @@ def test_manager_prompt_drift_warns_by_default_and_strict_is_explicit(tmp_path):
     assert any('DOCTRINE DRIFT' in warning for warning in result['warnings'])
     with pytest.raises(ValueError, match='DOCTRINE DRIFT'):
         compose_agy_manager_prompt(source=source, strict=True)
+
+
+def test_manager_call_binding_uses_current_original_words_and_native_background_lifetime(tmp_path):
+    """Two identical shell calls have different bindings; no historical or completed call is a substitute."""
+    store = Store(tmp_path / 'store')
+    try:
+        record = execution(role='Manager', generation=1, context_binding_hash=hashlib.sha256(b'generation').hexdigest())
+        store.agy_put('execution', record['host_uuid'], record)
+        runtime = Runtime(SimpleNamespace(store=store))
+        session = SimpleNamespace(record=record, sid=record['host_uuid'])
+        command = """bash /absolute/scripts/oc.sh seat quick --fork-self --row IMPL.repair --title 'Check $58'"""
+        original = {'CommandLine': command, 'WaitMsBeforeAsync': 1, 'IsDaemon': False}
+        tokens = {}
+        for call_id in ('old identical call', 'current identical call'):
+            store.agy_put('call', session.sid, {'native_status': 'in_progress'}, call_id)
+            response = json.loads(asyncio.run(runtime.pre_tool(
+                session, {'toolCall': {'id': call_id, 'name': 'run_command', 'args': original}}, '{}', {}, 1)))
+            assert response['decision'] == 'auto_approve'
+            rewritten = response['overwrite']
+            assert rewritten['CommandLine'].endswith('\n' + command)
+            assert {k: v for k, v in rewritten.items() if k != 'CommandLine'} == {
+                k: v for k, v in original.items() if k != 'CommandLine'}
+            assignments = shlex.split(rewritten['CommandLine'].split('\n')[0].rstrip(';'))[1:]
+            token = dict(word.split('=', 1) for word in assignments)['AGY_CONTEXT_TOOL_CALL_BINDING']
+            assert token not in command
+            tokens[call_id] = token
+        assert len(set(tokens.values())) == 2
+        old = store.agy_get('call', session.sid, 'old identical call')
+        old.update(post_hook=True, native_status='completed')
+        store.agy_put('call', session.sid, old, 'old identical call')
+
+        def proof(call_id='current identical call', token=None, generation=1):
+            return asyncio.run(runtime.dispatch(
+                'fork_call', execution_id=record['execution_id'], generation=generation, binding='generation',
+                tool_call_id=call_id, tool_call_binding=tokens[call_id] if token is None else token))
+
+        witness = proof()
+        assert witness['original_args'] == original
+        assert witness['tool_call_id'] == 'current identical call'
+        assert witness['native_session_id'] == record['native_session_id']
+        assert witness['rewritten_args']['CommandLine'] != command
+        with pytest.raises(ValueError, match='not positively active'):
+            proof('old identical call')
+        with pytest.raises(ValueError, match='binding does not match'):
+            proof(token=tokens['old identical call'])
+        with pytest.raises(ValueError, match='current generation'):
+            proof(generation=2)
+
+        # Initial native non-daemon background return keeps the actual invocation
+        # active. It is not the final PostToolUse callback or completed ACP update.
+        record.update(own_turn='idle', fully_idle=False, tasks={'coverage': 'complete', 'items': [{'id': 'task-4'}]})
+        store.agy_put('execution', session.sid, record)
+        assert proof() == witness
+        current = store.agy_get('call', session.sid, 'current identical call')
+        current['native_status'] = 'completed'  # Also rejects a completed call whose final hook was lost.
+        store.agy_put('call', session.sid, current, 'current identical call')
+        with pytest.raises(ValueError, match='not positively active'):
+            proof()
+    finally:
+        store.db.close()

@@ -71,6 +71,10 @@ MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 MEASUREMENT_SUITES['view-tags-scale-3000'] = 'view-tags.html?scale=3000'
 SUITES += ('running-menu',)
 SUITES += ('phone-first-dictated-send',)
+# Neon (Antigravity) Managers on the actual editor/sessions and phone pages: the New Manager runtime choice and its
+# typed launch, the adopted host identity, ordered conversation rows, no native runtime controls while idle Send is
+# available, and a busy Send that keeps its draft. Inert host/provider transport; never native execution or an iPhone.
+SUITES += ('neon-manager',)
 FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
                         for case in ('index', 'mirror', 'visible', 'migration')})
 SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'visible', 'migration'))

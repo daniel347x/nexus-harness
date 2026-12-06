@@ -1753,6 +1753,16 @@ readable while the host is stopping.
 Manager self-forks use the existing native binding and fork admission and still create
 workers, never another primary Manager. The native `run_command` hook adapts its command and
 folder to the shared root-search and delete checkers, retaining their existing policy.
+For a Manager `--fork-self` invocation, that same PreToolUse hook retains immutable
+`original_args` and separate `rewritten_args`, carrying `AGY_CONTEXT_TOOL_CALL_ID` and
+`AGY_CONTEXT_TOOL_CALL_BINDING` only into the actual shell invocation. The bound native
+`fork_call` read takes the existing execution, integer generation and private generation
+binding plus those call fields. It returns exact original and rewritten arguments and
+native call identity only while that generation's Manager call is positively in progress,
+before its final PostToolUse or completed ACP update. Initial native non-daemon background
+return is not that completion. There is no latest-hook search, age rule, wrapper file or
+process registry. `oc_seat` uses the existing original-command matcher and per-Manager
+one-call claim, then the existing native fork and exact first-input receipt.
 Manager composition and advisory context are described in
 [the Manager guide](claude-headless-manager.md#native-neon-manager-composition).
 These host changes require the documented warm activation; file installation alone does not
