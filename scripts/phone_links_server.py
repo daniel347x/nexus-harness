@@ -124,9 +124,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 # @beacon[
 #   id=phone-links@serve,
-#   slice_labels=opc-export,opc-html-report,
+#   slice_labels=opc-export,opc-html-report,opc-runtime-code,
 #   kind=ast,
-#   comment=The phone-links server (user unit oc-phone-links, 127.0.0.1:8505 behind Tailscale Serve): everything under oc-scratch/…/phone-links at its old address, and /r/‹ID›/ from the report's own folder in nexus-data, found by its identifier at each request (oc_export.artifact_dir); contained in that folder, 404 for anything else under /r/. address(ident) composes every report's address from pane-remote.json's origin and this port.,
+#   comment=Runs the resident phone-links server on 127.0.0.1:8505 with checkout modules imported at process start, including oc_export. Report folders are resolved per request and contained in nexus-data; legacy files retain their old root. A later checkout merge does not reload those Python imports.,
 # ]
 def serve(root: str = ROOT, port: int = PORT) -> None:
     """Serve until killed: the old files from `root`, the reports from nexus-data."""

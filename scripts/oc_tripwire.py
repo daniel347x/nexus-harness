@@ -1586,9 +1586,9 @@ WantedBy=multi-user.target
 
 # @beacon[
 #   id=oc-tripwire@install,
-#   slice_labels=opc-tripwire,
+#   slice_labels=opc-tripwire,opc-runtime-code,
 #   kind=ast,
-#   comment=`oc.sh tripwire install`: as root, copies this file to /usr/local/lib/oc-tripwire/, writes the config once (later only its mode; a pre-E: config gains the windows_folders block once) and the unit, enables and restarts oc-tripwire.service, then deploy_windows (the .ps1, config.json, the logon task); --dest writes the files under a folder only. A config it writes proposes the folders by relative path (proposed: {home} the user's home, {library} the Manager Library as its one setting names it, library_dir), the engine's two folders included; the live config stays absolute.,
+#   comment=Copies this checkout's script into /usr/local/lib/oc-tripwire and deploys the Windows watcher, then enables and restarts the system service. The running watcher uses the installed copy, not later checkout edits. Retains one-time config creation, mode and pre-E migration behavior; dest writes a staged installation without service or task effects.,
 # ]
 def install(mode: str, dest: str | None, user: str, repo: str) -> int:
     """Copy this file outside $HOME, write the config (if absent) and the unit; enable and start (unless --dest)."""

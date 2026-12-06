@@ -1482,9 +1482,9 @@ UNKNOWN_GLIMPSE_TARGET = "The requested Workflowy tab target or alias did not ma
 
 # @beacon[
 #   id=opc-pane@load_glimpse_settings,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-runtime-code,
 #   kind=ast,
-#   comment=Read startup-only pane-glimpse.json checkout override; absent uses NEXUS main and invalid settings name their file without fallback.,
+#   comment=Selects the NEXUS renderer checkout once at App startup from pane-glimpse.json; absent settings use the primary path. Invalid settings name their file without fallback. This selects disk assets, not the daemon's installed package or a Git revision.,
 # ]
 def load_glimpse_settings(path=None):
     """Load the one external asset checkout; invalid configuration is not a fallback."""
@@ -5126,9 +5126,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._nexus_md_file,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Serve exact live NEXUS renderer, marked15/KaTeX, image-lightbox and vendored PhotoSwipe bytes through the existing origin guard and fixed allowlist with resolved containment; report invalid startup settings by file and reason without serving a file; never fall back to pane assets.,
+    #   comment=Reads exact NEXUS renderer and vendor bytes from the startup-selected checkout on each request, independently of the installed daemon. Retains the origin guard, fixed allowlist and resolved containment; invalid settings fail by file and reason, with no pane-asset fallback.,
     # ]
     def _nexus_md_file(self, path):
         try:
@@ -5548,6 +5548,12 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_HEAD = _route
 
 
+# @beacon[
+#   id=opc-pane@main,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Starts the App HTTP server and its resident Python readers and workers from this checkout. Selects external renderer assets once; the server serves disk assets separately from imported code. A checkout merge does not reload this process; start.sh restart replaces it after the existing quiet check.,
+# ]
 def main() -> int:
     nexus_checkout = None
     nexus_checkout_error = None

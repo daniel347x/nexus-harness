@@ -286,9 +286,9 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 
 # @beacon[
 #   id=oc-server@probe_candidate_config,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Before installing or reloading or restarting: stage the installed files overlaid with the repo's in temp homes and have a throwaway OpenCode on PROBE_PORT load them. Reports configuration diagnostics, failed plugins and missing repo agents; main moves a foreign-plugin-only failure aside and probes again. The running service is untouched.,
+#   comment=Probe the installed files overlaid with this checkout's config, plugins and agents on a throwaway server with private homes and password. Reject config diagnostics, failed plugins or missing agents before install; this validates the candidate, not its Git revision.,
 # ]
 def probe_candidate_config() -> str | None:
     """None if OpenCode accepts the candidate files about to be installed, else what went wrong.
@@ -596,9 +596,9 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
 
 # @beacon[
 #   id=oc-server@install_files,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Shared post-probe installer for activation and restart: copy config and plugins and OpenCode agents plus home worker instructions; retain the previous config and remove global instructions and Claude-only agents. Return whether opencode.json changed so activation reloads only for that change.,
+#   comment=Copies this checkout's config, plugins, OpenCode agents and home instructions into the installed locations after the probe. Keeps the previous config and removes only named global instructions and Claude-only agents. Returns config-byte change, not a loaded-code or commit identity; activation reloads only for that config change.,
 # ]
 def install_files() -> bool:
     """The repo's files into ~/.config/opencode, and the worker instructions into ~/AGENTS.md. Copy-only: never
@@ -706,9 +706,9 @@ def sweep_strands(what: str) -> None:
 
 # @beacon[
 #   id=oc-server@replace_service,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Run the existing guarded or warm replacement in its handoff order: proxy drain if needed, ticket, exact SIGTERM when supported, settings, ticket publication and service start. The spawn leaves the caller's tools slice and strips its session identity; the handoff and returned job set are unchanged.,
+#   comment=Replaces the separately installed OpenCode binary in handoff order: guarded proxy restart, ticket, exact host stop, settings and service start. Warm leaves the proxy running. The spawn leaves the tools slice and strips caller identity; neither path updates Git or reloads other companion processes.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int, set[str] | None]:
     """Stop the service (when one runs) and start it again; wait for the new server process. With a PTY handoff the
@@ -764,12 +764,6 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int,
         time.sleep(.5)
 
 
-# @beacon[
-#   id=auto-beacon@main-o7pk,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Shared probe and installer. One mode at most (--check, --activate, --warm, --check-managers or none), plus optional --json for a trailing Contract C command receipt (ok, dry_run, degraded, not_run or failed); --help prints the usage and an unknown or second mode exits 2, before the lock or anything else runs. A probe whose only failures are plugins not in this repo moves those files aside and probes again; our plugins and config diagnostics still refuse. Activate reloads only changed config. The guarded restart (no flag) refuses while any session is busy; warm refuses only running OpenCode Managers and leaves the proxy untouched. Both then replace the service through replace_service, which hands every running shell to the new server where the old one offers a PTY handoff and otherwise takes today's path, saying in one line which path ran; after the READY checks one line says whether the new server listed the handed shells. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
-# ]
 def _receipt_mod():
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -778,6 +772,12 @@ def _receipt_mod():
     return oc_receipt
 
 
+# @beacon[
+#   id=auto-beacon@main-o7pk,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Runs the shared probe and installer from REPO derived from this file, never from origin/main. Activate copies and reloads changed config only; warm replaces OpenCode while workers run, and guarded requires fleet idle. Keeps the existing foreign-plugin retry, Manager checks, PTY handoff, readiness and strand sweep; optional JSON reports the typed command outcome.,
+# ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)

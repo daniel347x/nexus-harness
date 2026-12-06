@@ -1006,9 +1006,9 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 
 # @beacon[
 #   id=claude-headless@build_launch,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Builds the existing role tools and byte-preserved resume and fork snapshots. Applies the captured login and annual credential only in the final environment, and binds the installed shell memory adapter to the destination native UUID.,
+#   comment=Builds a native launch with repository settings and role tools on a fresh process, but preserves stored prompt, settings and fork/resume snapshots. The separately installed CLI and context-helper path are fixed in the launch. Captured login and annual credentials enter only the final environment; the installed shell memory adapter binds to the destination UUID.,
 # ]
 def build_launch(
     run_dir: Path,

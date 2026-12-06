@@ -495,9 +495,9 @@ def _preload():
 
 # @beacon[
 #   id=opc@reader.fork_parent,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=Fork the Reader's single-threaded fork parent before Host(...): every host module imported first, stdio flushed, the inherited host-lock descriptor and every other one closed in the child (never unlocked). It forks every Reader process later (the front, N query processes, the bulk one; N from queries= or CLAUDE_HOST_READER_QUERIES, default QUERY_PROCESSES). The parent registers it for reader.attach; a fork that fails (OSError) is registered as failed, so health.reader says failed with the error; an in-process Host without either attaches no Reader.,
+#   comment=Preloads host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that code snapshot rather than reimporting a newer checkout. The child closes inherited descriptors without unlocking the host; query count, failed-fork reporting and in-process no-Reader behavior stay with this owner.,
 # ]
 def fork_parent(*, host_lock_fd=None, mode=None, queries=None):
     """Fork the fork parent now, before ``Host(...)`` opens the store, adopts locks or starts any thread.

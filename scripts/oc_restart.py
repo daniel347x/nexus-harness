@@ -42,9 +42,9 @@ def popup(title: str, text: str) -> None:
 
 # @beacon[
 #   id=oc-restart@worker,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Detached restart caller: default retains the fleet-idle wait, then runs restart_oc_server.sh --json; warm polls check_running_managers until no OpenCode Manager turn runs (the caller's included; an unreadable service keeps polling), within --timeout, then runs the SIGTERM-only restart once with --json. Decides clean, degraded (no Workflowy), lock-held (not_run) and failed popups from the Contract C receipt outcome rather than matching restart prose; preserves the path line in the popup tail.,
+#   comment=Detached OpenCode restart caller selects restart_oc_server.sh beside itself, without a Git update. Default waits for fleet idle; warm waits only for OpenCode Manager turns, within the queue timeout. Runs the selected restart once and projects typed clean, degraded, lock-held or failed receipts while preserving the handoff path line.,
 # ]
 def worker(timeout: int, warm: bool = False) -> None:
     from oc_receipt import split_receipt

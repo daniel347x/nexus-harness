@@ -974,9 +974,9 @@ def receive_listener(pid, bind, port):
 # @beacon[
 #   id=auto-beacon@main-8x8g,
 #   role=main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Obtains the cold or shared listener before its one observer; retirement freezes foreign completion obligations then drains admitted calls and backoffs indefinitely before the finite FIFO final snapshot and process exit.,
+#   comment=Starts the proxy from this checkout, takes the cold or shared listener before its observer and publishes a startup source hash. Restart gives new calls to the successor while the old implementation drains admitted calls and backoffs, freezes foreign obligations and finishes its finite observer FIFO before exit.,
 # ]
 def main() -> int:
     """Bind first; freeze foreign obligations on retirement, drain admitted work and finish its FIFO."""

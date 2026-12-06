@@ -373,6 +373,12 @@ def poll_until(predicate, *, timeout, clock, sleep, interval, error, message):
         sleep(interval)
 
 
+# @beacon[
+#   id=opc@start_host_fresh,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Starts the sibling checkout's claude_host.py with the current Python and retained root, socket and operation token. Parses start_requested rather than readiness; neither selects a Git revision nor updates the checkout.,
+# ]
 def start_host_fresh(socket_path=None, state_root=None, *, operation_id=None, start_token=None,
                      python=None, host_script=None,
                      runner=subprocess.run, timeout=START_TIMEOUT_SECONDS) -> dict:

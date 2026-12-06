@@ -4525,6 +4525,12 @@ def render_units(cfg):
             for name in UNITS}
 
 
+# @beacon[
+#   id=oc-backup@units,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Shows or installs backup and History-capture system timers. Rendered backup units bind ExecStart to this checkout's absolute oc.sh path; every run starts a fresh interpreter on those files, with no Git synchronization. Installation preserves unchanged units and enables the configured timers.,
+# ]
 def units(cfg, install):
     """Show backup and History timers; install both sets from the standard backup setup step."""
     if install:

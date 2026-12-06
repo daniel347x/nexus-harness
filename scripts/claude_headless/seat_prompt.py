@@ -669,9 +669,9 @@ def drift_label(composed: dict) -> str | None:
 
 # @beacon[
 #   id=seat-prompt@compose_quick_worker_prompt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=The Claude quick worker/helper system prompt: top-level preamble · the quick agent's body · quick-worker/AGENTS.md with its OpenCode-only passages replaced · the native seat runtime · the context binding. Doctrine drift skips that override with a loud warning.,
+#   comment=Reads the repository agent body and sibling quick-worker/AGENTS.md for a fresh Claude quick worker or helper, then composes the native runtime and context binding. Records source hashes; doctrine drift warns and skips that override. Existing native launch snapshots are not rewritten.,
 # ]
 def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for one quick worker or helper.

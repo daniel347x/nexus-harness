@@ -1769,9 +1769,9 @@ def status(as_json: bool) -> int:
 
 # @beacon[
 #   id=oc-engine@main,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-runtime-code,
 #   kind=ast,
-#   comment=oc.sh engine status/pass/run/capture/restart/check/daily/install: status reads the keeper heartbeat and unit, check memory and daily pass; includes healthy watchdog latency, Claude counts and OpenCode CPU lines as well as faults. Pass and run own keeper work; run arms the keeper's capture (engine.capture.arm, its journal line) before the first pass. Capture saves the running keeper's stacks and pending tasks; restart captures first, then restarts (exit 0 · 3 the capture failed · 2 not restarted). Check uses the existing primary alarm path and the real-answer watchdogs. Daily starts its frontier-model pass. Install writes and enables the keeper without starting it and starts the two existing timers. Dry-run and drill send nothing.,
+#   comment=Engine command entry: run imports Keeper from this checkout once, arms capture and keeps its loop resident; check and daily are fresh timer invocations. Install binds units to this checkout's oc.sh, enables the keeper without starting it and starts its timers. Status observes, capture saves stacks and tasks, and restart captures before systemd replacement; watchdog, daily, dry-run and drill semantics stay separate.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):

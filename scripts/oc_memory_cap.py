@@ -302,9 +302,9 @@ def watch_log(text: str) -> None:
 
 # @beacon[
 #   id=oc-memory-cap@watch,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Outside the tools scopes, tail OOM evidence per line. Skip malformed records, keep database failures queued for retry, and drain the durable outbox with a bounded notifier subprocess that cannot hold later notices indefinitely.,
+#   comment=Runs the long-lived OOM journal watcher outside tool scopes with code imported from the checkout at service start. Skips malformed records, retains database failures for retry and drains the durable outbox through a bounded notifier; merging new checkout files does not reload the watcher.,
 # ]
 def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_worker=None) -> int:
     """Keep reading through bad lines and database contention; bound only the notice subprocess."""

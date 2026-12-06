@@ -73,9 +73,9 @@ def render_units(user, home):
 
 # @beacon[
 #   id=oc-archive-schedule@install,
-#   slice_labels=opc-basic,opc-history,
+#   slice_labels=opc-basic,opc-history,opc-runtime-code,
 #   kind=ast,
-#   comment=oc.sh archive_schedule --install: the repository's units as SYSTEM units in /etc/systemd/system through sudo -n (User/Group/HOME of the installing user, like the backup and History-capture timers), rewritten only when their text changed, then daemon-reload and enable --now. Idempotent; keeps the first install's slot clock; an old systemd user copy is disabled (never deleted) so the slot never runs twice.,
+#   comment=Installs and enables archive system units bound to this checkout's absolute oc.sh path and the installing user. Each invocation loads current checkout scripts, not remote main. Rewrites only changed unit text, preserves the first slot clock and disables an old user timer without deleting it.,
 # ]
 def install(folder, unit_dir, now, *, user=None, home=None):
     """Install the system units, run as the installing user; keep the first installation's clock on a repeat."""

@@ -1099,9 +1099,9 @@ def timer_state() -> dict:
 
 # @beacon[
 #   id=oc-export@timer,
-#   slice_labels=opc-export,
+#   slice_labels=opc-export,opc-runtime-code,
 #   kind=ast,
-#   comment=oc.sh export timer: --install writes the system units (sudo -n, the installing user's User/HOME, rewritten only when changed) and reloads systemd but never enables them; --on enables and starts the every-minute timer (Dan's word only); --off disables and stops it; --status says installed, enabled, active.,
+#   comment=Installs export system units whose absolute oc.sh path comes from this checkout, so each timer invocation reads its current scripts without fetching Git. Installation reloads systemd but leaves the timer off; on and off retain Dan's enable/disable choice, and status reports the installed state.,
 # ]
 def timer(action: str) -> int:
     import pwd

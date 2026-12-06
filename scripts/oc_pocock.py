@@ -513,6 +513,12 @@ def message_lines(look: dict | None) -> list[str]:
     return lines
 
 
+# @beacon[
+#   id=oc-pocock@adopt,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Fetches and fast-forwards the separate upstream skills clone, rebuilds adopted files and commits them in companion. Publishes origin main only when that checkout is on main and push is enabled. It does not integrate companion branches or update another checkout.,
+# ]
 def adopt(upstream: Path = UPSTREAM, out: Path = OUT, files: dict = FILES, commit_repo: Path | None = REPO,
           push: bool = True) -> tuple[int, list[str]]:
     """(exit code, report lines). Fetch; on a miss adopt nothing (exit 1); with nothing we copy changed, adopt nothing
