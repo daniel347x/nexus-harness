@@ -106,10 +106,11 @@ since the Conductor's last delivery (read, not taken); the previous job's *For
 the next seat*; any changed, new or withdrawn standing source as an identified
 complete replacement; and §6.8's act chunk with resident spans subtracted. The
 base's inventory comes from the context's `base_inventory` or from that base's
-earlier fork actions. Nothing records a fresh base's startup inventory yet, so
-today every packet says the inventory is unrecorded: the baton goes whole,
-standing sources go as references with their current witnesses, and the chunk
-subtracts nothing. If the material cannot be assembled, the packet names why and
+earlier fork actions; its startup record is written by `oc.sh conductor_loads
+summary PROGRAM --record`, run in the base's own turn (INIT's minimal base). A
+base with neither gets a packet that says its inventory is unrecorded: the baton
+goes whole, standing sources go as references with their current witnesses, and
+the chunk subtracts nothing. If the material cannot be assembled, the packet names why and
 keeps the whole baton and the focused self-fetch. The packet witness and the
 inventory used are recorded on the action. A retry's packet adds what each
 earlier attempt produced. Detail: [conductor-loads.md](conductor-loads.md).

@@ -58,7 +58,7 @@ def test_runtime_surface_and_negative_postconditions(capsys):
                  "30,000 UTF-8 bytes", "fork_batch", "`HANDOVER`", "xhigh", "return-status", "return-action",
                  "return-fork-proof", "fork --return-action", "fork --self", "fork_point: return",
                  "conductor_fork_return_prompt", "start_conductor_return", "fork_return_proof",
-                 "CONDUCTOR PAGE · [ap:PAGE]", "packet_material", "unrecorded", "conductor-loads.md",
+                 "CONDUCTOR PAGE · [ap:PAGE]", "packet_material", "unrecorded", "--record", "conductor-loads.md",
                  "`fork:ID:delta`", "handler: fork", "paid-call ids",
                  "launch_unknown", "Nothing started", "No third attempt", "Handed back",
                  "[ap:KBE3LV]", "[ap:IFLO88]", "installing or restarting changes no program's policy"):
@@ -107,6 +107,6 @@ def test_runtime_surface_and_negative_postconditions(capsys):
         assert words in by_item[item], (item, words)
     # The adopted path keeps no separate account or base-clerical ritual, and names the load gaps it has.
     fork_page = by_item["2"]
-    assert "No account comes to you" in fork_page and "not yet recorded" in fork_page
-    assert "could not read" in by_item["7"] and "conductor_loads summary" in by_item["7"]
+    assert "No account comes to you" in fork_page and "without that record" in fork_page
+    assert "could not read" in by_item["7"] and "conductor_loads summary" in by_item["7"] and "--record" in by_item["7"]
     _no_contrary_claim("conductor-forks.md", doc)
