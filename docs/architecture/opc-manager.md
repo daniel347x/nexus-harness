@@ -3,8 +3,9 @@
 Beacon topics: `opc-manager`, with the existing `opc-pane`, `opc-rows`,
 `opc-claude-seats` and `opc-seat-lifecycle` topics for their deeper concerns.
 
-This diagram describes the host foundation and the Manager connections still
-being integrated. The one supervisor contains separate existing runtime owners.
+This diagram describes the combined Host, CLI and App implementation. The
+public native Manager self-fork entry still needs its current-invocation binding;
+the dashed edge below is not implemented. The one supervisor contains separate existing runtime owners.
 A host execution ID is not a native conversation ID. Stored conversation
 projection is not live observation or permission to wake a conversation.
 
@@ -14,6 +15,7 @@ flowchart TD
     Route["Handler._claude_launch_route"]
     Launch["claude_launch.launch_manager: UUID, name and typed Manager number"]
     Prompt["compose_manager_prompt: shared Manager doctrine and Claude overlay"]
+    NeonPrompt["compose_agy_manager_prompt: same doctrine, native appended overlay"]
     CC["Claude host: Manager, cc-UUID"]
     OC["OpenCodeManagers: Manager, ses_ID"]
     Native["Antigravity Runtime: Manager or worker, agy-UUID"]
@@ -32,6 +34,7 @@ flowchart TD
     UIFork["Manager asks to fork its own conversation"]
 
     UI --> Route --> Launch --> Prompt --> CC
+    Launch --> NeonPrompt --> Native
     UI --> OC
     CC --> Bridge --> View
     OC --> View
@@ -45,9 +48,11 @@ flowchart TD
     Fork --> OCFork
     Native --> ACP --> Store
     Store --> Rows
-    Rows -. "App host identity and row conversion being integrated" .-> Bridge
-    Native -. "Not discovered as a Manager" .-> Identity
-    Fork -. "No Manager self-fork route yet" .-> ACP
+    Rows --> Bridge
+    Native --> Identity
+    View -->|"Explicit idle Send or same-execution reconnect"| Bridge
+    Bridge -->|"Existing send, receipt and resume operations"| ACP
+    Fork -. "Current-invocation binding unfinished" .-> ACP
 ```
 
 ## Owners and interfaces
@@ -66,19 +71,29 @@ flowchart TD
 - The Manager self-fork entry owns its call proof, result page, inherited-read
   packet and one doorbell. Native fork transport remains the runtime's job.
 
-## Remaining Manager connections
+## Integrated connections and remaining proof
 
-The App's launch picker and host reader still need their native Manager
-connections. Antigravity now accepts a Manager role and exposes stored
+The existing App launch picker and host bridge now carry native Manager
+identity. Antigravity accepts a Manager role and exposes stored
 conversation pages alongside its existing feed, receipts, turn reply readback,
 idle-only Send and native fork/resume. The App retains ownership of opaque
 authority, permanent item keys and the existing semantic row contract.
 
-Manager discovery and authority omit `agy-` Managers. Manager routing,
-doorbell identity, Inbox reply readback and the Manager self-fork entry still
-need that identity connected to their existing native paths. The Engine Door's
-Antigravity adapter is coordinated with its standing-seat owner, not duplicated
-here.
+Typed `agy-` Manager discovery, explicit routing, doorbell identity, Inbox reply
+readback and the one Engine Door adapter use the existing native paths. A
+Manager fork remains a worker with scoped relay authority, never another
+primary or standing holder. Permanent live session keys, including sidebar
+stars, use `antigravity:agy-<host UUID>` without adding History ingestion.
+
+The public Manager self-fork command is still unfinished. A generation binding
+and an older identical hook do not prove which shell invocation called it.
+One private official-native carriage check must establish the missing transport
+fact before the current-call binding is selected. There is no adopted wrapper,
+process registry, timestamp rule or foreground-only restriction.
+
+The combined branch is not production activation or live acceptance. Guarded
+Host and App activation and the bounded addressed Manager proof remain separate
+obligations; source-map refresh belongs to the program Conductor.
 
 History archiving and Desk transcript-memory indexing are outside the trial.
 The trial's interaction scope is idle-Send, not a new interrupt, mid-turn steer
