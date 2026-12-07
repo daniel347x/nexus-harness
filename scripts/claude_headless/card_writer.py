@@ -50,7 +50,7 @@ def _forgotten(record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The one writer of card/1 for this runtime, from the stored record: settlement's typed holds mapped by one fixed table, and work.advisories exactly the holds that bind the collector and not an operator; a proved-gone process keeps only what outlives it.,
+#   comment=The one Claude writer of card/1 from stored facts: map settlement holds and advisories, the current input's last_outcome and record-only attention faults; faults never add a work hold, and a proved-gone process keeps only what outlives it.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -63,8 +63,9 @@ def claude_card(record, *, live):
     itself. An advisory is mapped nowhere else, so for every record ``settled(card)`` equals
     ``settlement_blockers(record, require_native=True) == []`` and the operator close admits what today's admits but
     for those two. A process that is gone keeps only what outlives it: its pending inputs, a pending recovery and a
-    durability fault. The record does not carry the last primary result's outcome (it is on the receipts), so a closed
-    episode's outcome reads ``unknown``. ``turn.boundary_at`` carries the record's ``last_activity_at``; its monotonic
+    durability fault. A closed episode reads the matching ``last_outcome`` stored with receipt completion; older
+    records or another input's outcome read ``unknown``. Record-only attention is a fault, never a new work hold.
+    ``turn.boundary_at`` carries the record's ``last_activity_at``; its monotonic
     stamp (the session's ``seen_at``, never stored) is not on the record. A process this card says is alive reads
     ``unknown`` when it is not resident; ``session_card.from_claude_row`` applies the same rule to the live column at
     read time."""
@@ -90,6 +91,19 @@ def claude_card(record, *, live):
             'recovery': 'pending_recovery' in codes, 'native_idle': None, 'advisories': []}
     faults = ([{'code': 'infrastructure_error', 'detail': str(record['infrastructure_error'])}]
               if 'infrastructure_error' in codes else [])
+    halt = record.get('quota_halt')
+    if isinstance(halt, dict) and halt.get('generation') == generation:
+        faults.append({'code': 'quota_halt', 'detail': {'generation': generation, 'status': halt.get('status')}})
+    if state in ('launch_blocked', 'launch_failed'):
+        faults.append({'code': state, 'detail': {'state': state}})
+    if record.get('settings_mismatch') and not record.get('last_input_uuid'):
+        faults.append({'code': 'settings_mismatch', 'detail': {'initial': True}})
+    if record.get('pending_escalations'):
+        faults.append({'code': 'escalations_pending', 'detail': {'count': _length(record['pending_escalations'])}})
+    if record.get('recovery_attempt_failed'):
+        faults.append({'code': 'recovery_failed', 'detail': {'failed': True}})
+    if record.get('input_undelivered'):
+        faults.append({'code': 'input_undelivered', 'detail': {'count': _length(record['input_undelivered'])}})
 
     if gone:
         process['state'] = 'absent'
@@ -132,7 +146,10 @@ def claude_card(record, *, live):
     if record.get('primary_turn_open') is True:
         episode = {'state': 'open', 'input': record.get('last_input_uuid'), 'outcome': None}
     elif record.get('last_input_uuid'):
-        episode = {'state': 'closed', 'input': record.get('last_input_uuid'), 'outcome': 'unknown'}
+        last = record.get('last_outcome') or {}
+        outcome = last.get('outcome') if last.get('input') == record['last_input_uuid'] else None
+        episode = {'state': 'closed', 'input': record['last_input_uuid'],
+                   'outcome': outcome if outcome in ('succeeded', 'failed', 'interrupted') else 'unknown'}
     else:
         episode = {'state': 'none', 'input': None, 'outcome': None}
     since = record.get('settled_since')

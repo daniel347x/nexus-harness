@@ -29,6 +29,7 @@ from claude_headless.agy_delivery import Delivery, canonical, sha
 from claude_headless.agy_lifecycle import LifecycleTranscript
 from claude_headless.antigravity import Native, ReconcileView, Runtime
 from claude_headless.store import Store, private_dir
+from test_neon_settled_clock import mask_clock_times
 
 NATIVE = '00000000-0000-4000-8000-0000000000aa'
 MODEL = 'gemini-4-neon-xhigh'
@@ -185,6 +186,8 @@ class Fixture:
                 body.pop('arrival_at', None)
             if kind == 'source':
                 body.pop('observed_at', None)
+            if kind == 'execution':
+                mask_clock_times(body)  # P2 H2.2: preserve state and frontier equivalence, not sample instants.
             out[(kind, key)] = body
         return out
 

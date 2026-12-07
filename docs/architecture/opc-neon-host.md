@@ -163,6 +163,23 @@ that has run no turn is idle by construction; replayed rows do not start new wor
 Both host records store the lifecycle containers (`holds`, `items`, `close`, `release`).
 Claude's record writer clears its settled span for an unreleased standing hold.
 
+### The writer's settled clock
+
+`Native.save` and the observer's buffered writes share one clock update over
+`settled(neon_card(record, source=...))`. The observation unit carries that update
+with its source and execution, and the final reconciliation saves again after
+`source.reconciled` becomes true. No reader or timer creates a span.
+
+Hooks, frames, admitted inputs and hold changes stamp `boundary_at` and restart
+the span. M7 found an idle frontend silent for 20 minutes, so output bytes alone
+also restart it; byte-only stamps are coalesced to at most once a minute.
+
+A warm adoption preserves a span only on the same boot, for the same witnessed
+frontend and unchanged channel and hook frontier. Its proved candidate survives
+R2's synthetic unfinished-source interval, but does not read settled while that
+interval stands. Actual activity or another unsettled fact ends the candidate.
+Changed boots, witnesses or unread bytes start a new span at the next settling write.
+
 Protocol enums, hooks, process witnesses and strict transcript prefixes provide
 runtime-level evidence. The phase is their host projection, not a native single status
 API. Current compatibility parsers still match native text wrappers and task markers;

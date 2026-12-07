@@ -325,7 +325,7 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read and verify the full committed native prefix, retaining exact bytes and normalized rows including typed tool_names for schedule accounting. Observer pages cut only after a row or whole parallel batch; reconciled false accompanies new rows or changed continuity, capture effects use the store seam, and pending or lost continuity stays explicit.,
+    #   comment=Retain the verified native prefix, exact bytes and typed tool_names. Observer pages cut after a row or whole parallel batch; reconciled false and the shared writer-clock transition accompany the observation unit, capture effects use the store seam, and pending or lost continuity stays explicit.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
         """Commit the exact settled prefix and typed tool names; seal async starts without settling their work.
@@ -564,6 +564,9 @@ class Transcript:
                 self.store.agy_put('native', self.sid, entry, entry['normalized']['cursor'])
             self.store.agy_put('source', self.sid, source, self.generation)
             self.record['context_epoch'] = epoch
+            # The observation unit's execution and source share this clock transition on live and shadow stores.
+            from .antigravity import _settled_clock
+            _settled_clock(self.record, source)
             self.store.agy_put('execution', self.sid, self.record)
         return source
 

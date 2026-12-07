@@ -59,6 +59,72 @@ GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
 ORDER_RETRY_S = 30  # a failed kept-order computation is retried after this long (§6 R3)
 SCHEDULE_DENY_HONOURED = True  # M1 on native 1.5.25: docs/measurements/host-reaper/m1-h2-3-schedule-deny.json.
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+OUTPUT_BYTES_RESTART_SETTLEMENT = True  # M7: the idle frontend was silent for 20 minutes.
+
+
+def _clock_snapshot(record):
+    """The generation and native frontier the writer actually observed, not a wall-clock age."""
+    return {'generation': record.get('generation'), 'witness': copy.deepcopy(record.get('process_witness')),
+            'offsets': dict(record.get('acp_offsets') or {}), 'hook_bytes': record.get('native_hook_bytes', 0),
+            'boundary': copy.deepcopy(record.get('boundary_at'))}
+
+
+# @beacon[
+#   id=opc-session-lifecycle@neon_settled_clock,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,
+#   kind=ast,
+#   comment=The one Neon writer clock from settled(neon_card), shared by live and shadow writes; preserve only a proved same-boot adoption span, otherwise set at the settling write or clear while unsettled, with no reader or timer age inference.,
+# ]
+def _settled_clock(record, source, *, monotonic=None):
+    """The one Neon clock update, shared by native saves and the observer's buffered writes.
+
+    Only the writer reads time. A same-boot adoption may carry its proved span through the synthetic unfinished
+    source interval; actual activity, a changed frontier or any other unsettled fact ends that candidate."""
+    from session_card import _close, settled
+    from .card_writer import neon_card
+    record.setdefault('holds', [])
+    record.setdefault('items', [])
+    record.setdefault('release', {'generation': record['generation'], 'outstanding': [], 'released_at': None})
+    close = record.get('close')
+    if not isinstance(close, dict) or close.get('generation') != record['generation']:
+        record['close'] = _close(None, record['generation'])
+    record.setdefault('turn_started_by', None)
+    record.setdefault('turned_generation', None)
+    # Old native task status words are stored facts too; card/1 has just running and ended.
+    for task in (record.get('tasks') or {}).get('items') or []:
+        task.setdefault('generation', record['generation'])
+        task.setdefault('end_reason', None)
+        state = task.get('state', 'running')
+        if state in _TERMINAL_TASK_STATES:
+            task.update(state='ended', end_reason=(
+                'failed' if state in ('failed', 'error') else
+                'cancelled' if state in ('canceled', 'cancelled', 'killed') else 'finished'))
+        elif state != 'ended':
+            task['state'] = 'running'
+    hold_digest = sha(canonical(record['holds']).encode())
+    prior_holds = record.get('settled_holds_digest')
+    if prior_holds is not None and prior_holds != hold_digest:
+        record['boundary_at'] = {'mono': (monotonic or time.monotonic)(), 'boot_id': BOOT_ID, 'at': time.time()}
+        record['settled_since'] = None
+        record.pop('settled_restore', None)
+    record['settled_holds_digest'] = hold_digest
+    candidate = record.get('settled_restore')
+    if not settled(neon_card(record, source=source)):
+        record['settled_since'] = None
+        if candidate and (candidate.get('snapshot') != _clock_snapshot(record) or
+                          not settled(neon_card(record, source={**source, 'reconciled': True}))):
+            record.pop('settled_restore', None)
+        return
+    span = record.get('settled_since')
+    if not isinstance(span, dict) or span.get('boot_id') != BOOT_ID:
+        if candidate and candidate.get('snapshot') == _clock_snapshot(record):
+            span = candidate['span']
+        else:
+            span = {'mono': (monotonic or time.monotonic)(), 'boot_id': BOOT_ID, 'at': time.time()}
+        record['settled_since'] = span
+    record.pop('settled_restore', None)
+    record['settled_observation'] = _clock_snapshot(record)
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -675,7 +741,13 @@ class ReconcileView:
     def __init__(self, *, sid, record, store, transcript, delivery, hook_reference, save):
         self.sid, self.record, self.store = sid, record, store
         self.transcript, self.delivery = transcript, delivery
-        self.hook_reference, self.save = hook_reference, save
+        self.hook_reference = hook_reference
+
+        def save_record():
+            _settled_clock(record, transcript.source())
+            save()
+
+        self.save = save_record
 
 
 # @beacon[
@@ -722,25 +794,41 @@ class Native:
     #   id=opc-session-lifecycle@Native.save,
     #   slice_labels=opc-session-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Persist the Neon execution with its stored lifecycle containers and turn facts, normalize terminal errors, and wake publication.,
+    #   comment=Maintain the Neon settled span from settled(neon_card), including standing holds and a proved warm restore, persist its lifecycle facts and wake publication; the same clock update serves the observer's buffered writes.,
     # ]
     def save(self):
-        """Keep the additive lifecycle containers on every live Neon record write."""
-        from session_card import _close
-        self.record.setdefault('holds', [])
-        self.record.setdefault('items', [])
-        self.record.setdefault('release', {
-            'generation': self.record['generation'], 'outstanding': [], 'released_at': None})
-        close = self.record.get('close')
-        if not isinstance(close, dict) or close.get('generation') != self.record['generation']:
-            self.record['close'] = _close(None, self.record['generation'])
-        self.record.setdefault('turn_started_by', None)
-        self.record.setdefault('turned_generation', None)
+        """Set or clear the monotonic settled span at the write, never in a reader or timer."""
         if self.record.get('terminal_error'):
             self.record['terminal_error'] = terminal_error(self.record['terminal_error'])
+        _settled_clock(self.record, self.transcript.source(), monotonic=getattr(self.host, 'monotonic', None))
         self.store.agy_put('execution', self.sid, self.record)
         self.host.changed.set()
         self.changed.set()
+
+    # @beacon[
+    #   id=opc-session-lifecycle@Native.native_boundary,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Stamp a native boundary and reset the writer's settled span; byte-only stamps are coalesced to a minute per M7, and a new boundary ends the cause of self-started-turn and stalled items.,
+    # ]
+    def native_boundary(self, *, output_bytes=False):
+        """Stamp actual native activity, byte-only at most once a minute; M7 decides whether bytes reset the span."""
+        now = getattr(self.host, 'monotonic', time.monotonic)()
+        previous = self.record.get('boundary_at') or {}
+        if (output_bytes and previous.get('boot_id') == BOOT_ID and
+                type(previous.get('mono')) in (int, float) and now - previous['mono'] < 60):
+            return False
+        self.record['boundary_at'] = {'mono': now, 'boot_id': BOOT_ID, 'at': time.time()}
+        self.record.pop('settled_restore', None)
+        if not output_bytes or OUTPUT_BYTES_RESTART_SETTLEMENT:
+            self.record['settled_since'] = None
+        from session_card import decider
+        for item in self.record.get('items') or []:
+            reason = item.get('reason', '')
+            if item.get('disposed') is None and (reason == 'self_started_turn' or reason.startswith('stalled:')):
+                item['disposed'] = {'by': decider('collector', 'cause_gone', attested=True),
+                                    'how': 'cause_gone', 'at': self.record['boundary_at']['at']}
+        return True
 
     def view(self, hook_reference=None):
         """This live session as Runtime.reconcile_owned's view, observing ``hook_reference`` (default: the last
@@ -1024,6 +1112,8 @@ class Native:
                         self.process.pause()
                         return  # Keep the uncommitted suffix in its native-owned file.
                     continue
+                if self.native_boundary(output_bytes=True):
+                    self.save()
                 buffer.extend(raw)
                 while b'\n' in buffer:
                     line, _, remainder = buffer.partition(b'\n')
@@ -1036,6 +1126,7 @@ class Native:
                             if not isinstance(frame, dict):
                                 raise ValueError('ACP frame is not an object')
                         except (ValueError, UnicodeError) as error:
+                            self.native_boundary()
                             self.record['protocol_unknown_reason'] = type(error).__name__ + ': ' + str(error)
                         else:
                             self.project(frame, cursor)
@@ -1077,8 +1168,10 @@ class Native:
                         offset = self.store.append_raw(Path(self.record['run_dir']) / 'stderr.bin', 'stderr', raw)
                     with self.store.batch(defer_sync=True):  # the offset commit: deferred (R5)
                         self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
+                        stamped = self.native_boundary(output_bytes=True)
                         if self.on_channels:
                             self.record['acp_offsets']['stderr'] = offset + len(raw)
+                        if self.on_channels or stamped:
                             self.save()
                     if self.on_channels:
                         self.process.stderr.checkpoint = offset + len(raw)
@@ -1190,10 +1283,11 @@ class Native:
     #   id=opc-neon-host@Native.project,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Project correlated ACP responses and typed session updates in frame order; bind native identity before later updates, retain usage and tool facts, and keep loaded history separate from new spend or delivery.,
+    #   comment=Stamp the native frame boundary and project correlated ACP responses and typed updates in order; bind identity before later updates, retain usage and tool facts, and keep loaded history separate from new spend or delivery.,
     # ]
     def project(self, frame, cursor):
         """Bind session/new in frame order; ACP updates never establish native identity or acknowledge input."""
+        self.native_boundary()
         identity = frame.get('id')
         control = (self.store.agy_get('control', self.sid, identity)
                    if isinstance(identity, (str, int)) else None)
@@ -1644,6 +1738,7 @@ class Native:
                 self.record.update(pending_inputs=[message_uuid], last_input_uuid=message_uuid,
                                    last_input_at=receipt['accepted_at'],
                                    current_turn_before_step=before_step)
+                self.native_boundary()
                 self.save()
             await self.durable()  # ... and no prompt frame is written before the round that covers it
             task = asyncio.create_task(self.prompt(message_uuid))
@@ -2338,7 +2433,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the same witnessed generation without replay, mark source reconciled false and observe it once unless observation_unavailable ends this generation's obligation; an admitted close resumes from terminate after serve, while failed setups stay close_pending for the collector and are never readied.,
+    #   comment=Reattach the witnessed generation without replay; preserve a proved unchanged same-boot settled span through unfinished adoption, and observe unless this generation's obligation ended. Admitted closes resume after serve; failed setups stay close_pending for the collector and are never readied.,
     # ]
     def reconstruct(self, record):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
@@ -2401,15 +2496,36 @@ class Runtime:
                                 record.update(active_response=None, own_turn='unknown')
                     record.update(owner='owned' if alive else 'gone')
                     record.pop('ownership_reason', None)
+                    # Restore only the same frontend's unchanged, observed native frontier on this boot.
+                    saved, observed = record.get('settled_since'), record.get('settled_observation')
+                    unchanged = (alive and isinstance(saved, dict) and saved.get('boot_id') == BOOT_ID
+                                 and observed == _clock_snapshot(record))
+                    try:
+                        if unchanged:
+                            run = Path(record['run_dir'])
+                            unchanged = all((run / f'{name}.bin').stat().st_size == value
+                                            for name, value in observed['offsets'].items())
+                            hooks = run / 'hooks.bin'
+                            unchanged = unchanged and (hooks.stat().st_size if hooks.exists() else 0) == observed['hook_bytes']
+                    except OSError:
+                        unchanged = False
+                    record.pop('settled_restore', None)
+                    if unchanged:
+                        record['settled_restore'] = {'span': copy.deepcopy(saved), 'snapshot': observed}
+                    else:
+                        record['settled_since'] = None
+                    if 'native_hook_bytes' not in record:
+                        hooks = Path(record['run_dir']) / 'hooks.bin'
+                        record['native_hook_bytes'] = hooks.stat().st_size if hooks.exists() else 0
                     if not record.get('setup_complete'):
                         record['protocol_unknown_reason'] = 'observer attached during incomplete native setup; setup is not replayed'
-                    session.save()
                     # The observer's seed ([ap:NQ6Z23] §5.6): an adopted session is unfinished until its first
                     # observation (reconciled false, stored); every attached one is observed once.
                     source = self.store.agy_get('source', sid, record['generation']) or {}
                     if alive and source and source.get('reconciled') is not False:
                         source['reconciled'] = False
                         self.store.agy_put('source', sid, source, record['generation'])
+                    session.save()
                 self.sessions[sid] = session
                 watch = self.watches[sid] = _Watch(record['generation'])
                 watch.unobserved = True
@@ -2513,11 +2629,11 @@ class Runtime:
             self.missing_hooks(view, 0)
         Native.reconcile_receipts(view)
         Native.reconcile_background_tasks(view)
-        view.save()
         generation = view.record['generation']
         stored = view.store.agy_get('source', view.sid, generation)
         if stored is not None and stored.get('reconciled') is not True:
             view.store.agy_put('source', view.sid, {**stored, 'reconciled': True}, generation)
+        view.save()
         session = self.sessions.get(view.sid)
         if session is not None and session.record is view.record:
             self.observer_note(session, source)  # a boundary's run: the observer's baseline or its backoff
@@ -2891,6 +3007,8 @@ class Runtime:
             hook['reason'] = 'native owner is not adopted after the observer gap; no insertion or input replay'
             hook['state'] = 'unknown'
         else:
+            session.record['native_hook_bytes'] = offset + len(raw.encode()) + 1
+            session.native_boundary()
             counts = session.record['hook_coverage']['counts']
             counts[event] = counts.get(event, 0) + 1
             session.record['hook_coverage']['state'] = 'observed'
@@ -3420,7 +3538,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events and turn_reply are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed, no history sorted (the kept order's range reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
+    #   comment=Dispatch stored reads without observation or clock changes; mutations await the ACP owner and card publication. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
@@ -3456,8 +3574,12 @@ class Runtime:
             # The generation's own helper (a binding): a native boundary. Any other caller was answered above.
             record = self.bound(params['execution_id'], params['generation'], params['binding'])
             session = self.sessions.get(record['host_uuid'])
-            if session and session.last_hook_reference:
-                self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
+            if session:
+                session.native_boundary()
+                if session.last_hook_reference:
+                    self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
+                else:
+                    session.save()
             delivery = session.delivery if session else Delivery(self.store, record)
             return context_report(self.store, session.record if session else record, delivery)
         if operation == '_hook':

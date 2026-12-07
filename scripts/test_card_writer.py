@@ -219,7 +219,9 @@ def test_advisories_hold_the_collector_and_not_an_operator(facts, advisories):
     if advisories:
         assert sc.may_close(card, mode='operator')['ok'] is True
         assert sc.may_close(card, mode='automatic', now_mono=10.0 ** 6, boot_id='fixture boot')['code'] == 'advisory'
-        assert sc.settled(card) is False and sc.phase(card) == 'done'
+        # P2 rev 2.4 B1 adds launch attention as a reading, without changing the advisory or close rule.
+        assert sc.settled(card) is False
+        assert sc.phase(card) == ('attention' if facts.get('state') == 'launch_blocked' else 'done')
 
 
 def test_the_fixed_table():

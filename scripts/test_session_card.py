@@ -168,6 +168,7 @@ NEON_ROWS = [
         'tasks': {'coverage': 'complete', 'items': [
             {'id': 'old task', 'generation': 1, 'state': 'ended', 'end_reason': 'died_with_generation'}]}}, {}, {},
      (None, None, False, 'done', True),
+      # H2.2 already changed has_background_work: the legacy close now ignores ended tasks too.
       {'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
       'phase': ('waiting', '§3.7 row 3 and §4.7: ended tasks no longer make a session waiting'),
       'settled': (False, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
