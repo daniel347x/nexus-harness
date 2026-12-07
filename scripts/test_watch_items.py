@@ -10,7 +10,7 @@ import pytest
 
 from engine.seats import Seats, queue
 from engine.store import Store
-from test_engine_meta import C1, P, T0, build, card
+from test_engine_meta import C1, C2, P, T0, build, card
 
 
 def watch():
@@ -119,6 +119,31 @@ def test_changed_card_intake_sticks_after_disposal_and_clears_ended_items():
     feeds["claude"].put({**host_card, "items": [ended], "recency": T0 + 10})
     assert meta.step(T0 + 10)["errors"] == []
     assert row(meta.store, opened["n"])["cleared_at"] == T0 + 10
+
+
+def test_a_card_without_items_is_reconciled_only_while_its_session_has_card_causes(monkeypatch):
+    """The intake reconciles a host card only when it carries items or its session has card causes indexed (P3
+    [ap:Y1I5DT] E2.1's pass budget: every host row carries a card/1 now): a card with nothing to raise and nothing held
+    is never reconciled, and a cause whose card drops its items altogether is still cleared."""
+    from engine.meta import items as intake
+    meta, feeds, _ = build()
+    calls, real = [], intake.reconcile
+
+    def counted(store, subject, entries, **kw):
+        if kw.get("source") == "card":
+            calls.append((subject, len(entries)))
+        return real(store, subject, entries, **kw)
+    monkeypatch.setattr(intake, "reconcile", counted)
+    host_card = card(C1, items=[item()], generation=3)
+    feeds["claude"].put(host_card)
+    feeds["claude"].put(card(C2, generation=1))                    # no items, and nothing of its own indexed
+    assert meta.step(T0)["errors"] == []
+    [opened] = queue.open_items(queue.read(meta.store, "watch"))
+    assert calls == [(C1, 1)]                                       # C2's card had nothing to raise or clear
+    calls.clear()
+    feeds["claude"].put({**host_card, "items": [], "recency": T0 + 5})   # the cause left its card altogether
+    assert meta.step(T0 + 5)["errors"] == []
+    assert calls == [(C1, 0)] and row(meta.store, opened["n"])["cleared_at"] == T0 + 5
 
 
 def test_nudge_repeats_undisposed():
