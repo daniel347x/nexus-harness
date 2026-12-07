@@ -4,13 +4,16 @@ The host double implements P1 [ap:NQ6Z23] §5.3 through the existing wire decode
 It has no live socket, native process or inventory-feed fallback.
 """
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 import oc_agy
 import oc_backend
+from claude_headless import agy_reads
 from claude_headless.client import unpack
+from claude_headless.errors import failure_envelope
 
 
 EID = "agy-12345678-1234-4234-8234-123456789abc"
@@ -103,4 +106,53 @@ def test_unfiltered_records_reaches_the_host_and_preserves_its_coded_refusal():
     assert raised.value.code == "unfiltered_list"
     assert raised.value.error["message"] == "A socket or execution_ids filter is required"
     assert raised.value.exit_code == oc_backend.EXIT_ERROR and not raised.value.lost
+    assert double.calls == [("antigravity", {"operation": "list"})]
+
+
+@pytest.fixture
+def stored_host():
+    """R4's published SQL and dispatch, with a private in-memory UUID index and the real error decoder."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY)")
+
+    class StoredHost:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, **params):
+            self.calls.append((method, dict(params)))
+            assert method == "antigravity"
+            try:
+                answer = agy_reads.answer(db, params.pop("operation"), **params)
+            except ValueError as error:
+                return unpack(failure_envelope(error))
+            return unpack({"ok": True, "result": answer})
+
+    double = StoredHost()
+    yield db, double, connection(double)
+    db.close()
+
+
+@pytest.mark.parametrize("body", ["12345678", "12345678-1234", EID[4:].replace("-", "")])
+def test_prefix_against_r4_stored_answer_and_index(stored_host, body):
+    db, double, host = stored_host
+    db.execute("INSERT INTO agy_versions VALUES (?)", (EID[4:],))
+    assert oc_agy.resolve_id("agy-" + body, host) == EID
+    assert double.calls == [("antigravity", {"operation": "resolve", "prefix": body.replace("-", "")})]
+
+
+@pytest.mark.parametrize("ids, code", [((EID, OTHER), "prefix_ambiguous"), ((), "prefix_not_found")])
+def test_prefix_codes_from_r4_stored_answer_reach_the_caller(stored_host, ids, code):
+    db, double, host = stored_host
+    db.executemany("INSERT INTO agy_versions VALUES (?)", [(eid[4:],) for eid in ids])
+    with pytest.raises(oc_backend.SeatError) as raised:
+        oc_agy.resolve_id("agy-12345678", host)
+    assert raised.value.code == code and len(double.calls) == 1
+
+
+def test_r4_stored_answer_is_the_only_unfiltered_list_refusal(stored_host):
+    _, double, host = stored_host
+    with pytest.raises(oc_backend.SeatError) as raised:
+        oc_agy.records(host)
+    assert raised.value.code == "unfiltered_list"
     assert double.calls == [("antigravity", {"operation": "list"})]
