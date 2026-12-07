@@ -42,9 +42,11 @@ flowchart LR
 
 A list GET never reads the host: it answers from `ClaudeList`'s immutable snapshot,
 as a delta when its `since` token names the same instance inside the 10-minute log,
-else as a paged full list (200 rows or 4 MiB per page, cursors held 120 s).
+else as a paged full list (200 rows or 4 MiB per page, cursors held 120 s). An exact-row
+GET (`executionId=` or `uuid=`) answers the newer of the snapshot's row and the lookup
+table's; a row the snapshot lacks is the lookup lane's (below).
 
-## The App's one link to the host: the list follower
+## The App's links to the host: the list follower and the lookup lane
 
 ```mermaid
 flowchart TD
@@ -57,6 +59,8 @@ flowchart TD
     Members["_membership: universe() per view over all evidence;<br/>list(programs=[…]) / list(execution_ids=[…]) /<br/>antigravity select per missing id, until no new edge"]
     Activity["program_activity every universe_idle_scan_minutes"]
     Build["_build: changed rows only (ClaudeFacade._list_row),<br/>labels, publish one immutable snapshot + seq log"]
+    Lane["ClaudeList.lookup, on the asking request: an exact row the snapshot lacks;<br/>list(execution_ids=[id]) or antigravity select by execution_id;<br/>one read per id at a time, at most 4 in flight across the App"]
+    Table["lookup table (locked): read by exact-row answers;<br/>a row leaves once a published snapshot holds its id at its version"]
     Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, no caller label"]
     Host["Claude host (one core loop)"]
 
@@ -64,15 +68,20 @@ flowchart TD
     Lap --> Health & Changes & Neon & Fill & Members & Activity
     Health & Changes & Neon & Fill & Members & Activity --> Client --> Host
     Lap --> Build
+    Lane --> Client
+    Lane --> Table
+    Table -->|"_drain_lookups at each lap's start"| Build
 ```
 
 Every browser tab, the desktop page and the phone frame share this one follower; the
 browser's 3-second list read only reads its snapshot.
-An exact-row lookup (one execution, such as a just-launched Manager's row) is served at
-checkpoints inside the running lap (its start, after the drain or refill, each
-membership step, before the build) and published at once, so a slow lap does not hold
-it to the lap's end. A lap can stretch from about a second to minutes when the App is
-saturated; a lap of 30 s or more logs its wall and CPU time.
+An exact-row lookup (one execution, such as a just-launched Manager's row) that the snapshot
+lacks is read by the asking request itself, the lookup lane (P3 W2.6, `ClaudeList.lookup`):
+one stored read, never a wait on the follower's lap. The row goes into a locked table that
+exact-row answers read; each lap's start drains it into a build only where the follower's row
+is older (a lower Neon card version, or none held: a Claude row carries no version until
+W2.1's `card/1`, so it never displaces a held row). A lap can stretch from about a second to
+minutes when the App is saturated; a lap of 30 s or more logs its wall and CPU time.
 
 ## OpenCode rows, cards and seals
 

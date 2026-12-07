@@ -18,7 +18,6 @@ import socket
 import struct
 import threading
 import time
-import traceback
 import uuid
 from functools import wraps
 from itertools import islice
@@ -213,11 +212,39 @@ class _ListSnapshot:
         return f'{self.instance}.{self.seq}'
 
 
+LOOKUPS_IN_FLIGHT = 4  # the lookup lane's exact reads in flight across the App ([ap:Y1I5DT] W2.6)
+
+
 @dataclass
-class _ListLookup:
-    event: threading.Event = field(default_factory=threading.Event)
-    found: bool = False
+class _LookupRead:
+    """One id's exact read in flight on the lookup lane; a second ask for the same id waits on it."""
+    done: threading.Event = field(default_factory=threading.Event)
+    row: dict | None = None
     error: Exception | None = None
+
+
+@dataclass(frozen=True)
+class _LookupRow:
+    """One row of the lookup table: the held record the follower drains, the display row list answers serve, when it
+    was read, and its card's version (a Neon card carries one; a Claude list row none until W2.1's card/1)."""
+    record: dict
+    row: dict
+    at: float
+    version: int | None
+
+
+def _card_version(record):
+    version = record.get('version') if isinstance(record, dict) else None
+    return version if type(version) is int else None
+
+
+def _row_newer(lookup, held):
+    """True when a lookup row is newer than a held record: none is held, or both carry a card version and the held
+    one is lower. An unversioned (Claude) lookup row never displaces a held row until W2.1 ([ap:MY0SW5], ruling A)."""
+    if held is None:
+        return True
+    version = _card_version(held)
+    return lookup.version is not None and version is not None and version < lookup.version
 
 
 # @beacon[
@@ -251,7 +278,7 @@ class ClaudeList:
         self.agy_store, self.agy_version = None, None
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
-        self.dirty, self.one_rows, self.lookups = set(), {}, {}
+        self.dirty, self.one_rows = set(), {}
         self.members, self.signatures, self.successors = {}, {}, {}
         self.names, self.places = {}, {}
         self._places_complete = False
@@ -264,9 +291,11 @@ class ClaudeList:
                      'tookMs': None, 'rowsAsOf': None}
         self.last_error = None
         self._host_error = None
-        # The running lap (monotonic start, thread id) and the lookups it took; a missed row read's note.
-        self.lap_started, self.lap_thread, self._taken = None, None, None
-        self.miss_noted = -math.inf
+        # The lookup lane: one lock over its table (read by list answers, drained by the follower) and its reads in
+        # flight per id; at most LOOKUPS_IN_FLIGHT reads at once across the App.
+        self.lookup_lock = threading.Lock()
+        self.lookup_rows, self.lookup_reads = {}, {}
+        self.lookup_slots = threading.BoundedSemaphore(LOOKUPS_IN_FLIGHT)
 
     def request_view(self, view):
         with self.condition:
@@ -297,6 +326,10 @@ class ClaudeList:
         refs = set()
         for _, row in self.snapshot.rows.items():
             refs.update(self._refs(row))
+        with self.lookup_lock:
+            lookups = tuple(self.lookup_rows.values())
+        for entry in lookups:  # a lookup row is served before any snapshot holds it
+            refs.update(self._refs(entry.row))
         now, orders_seen = self.clock(), set()
         with self.condition:
             self.cursors = {k: v for k, v in self.cursors.items() if now - v[0] <= LIST_CURSOR_SECONDS}
@@ -346,13 +379,13 @@ class ClaudeList:
                 self.sleeping, self.last_started = False, time.monotonic()
             self.follow()
 
-    def _wake(self, view):
+    def _wake(self, view, *, wait=True):
         with self.condition:
             self.asked[view] = self.last_asked = self.clock()
             before, slept = self.completed, self.sleeping
             self._start()
             self.condition.notify_all()
-            if not self.autostart:
+            if not self.autostart or not wait:
                 return
             unfilled = self.snapshot is None or view not in self.snapshot.members
             deadline = time.monotonic() + (10 if unfilled else 2 if slept else 0)
@@ -367,10 +400,16 @@ class ClaudeList:
                 if self.snapshot is not None and view in self.snapshot.members and view == 'Manager':
                     break  # the Manager fill never waits behind the week
 
+    def _host_read(self, method, **params):
+        """One stored host read on the list's transport, names attached at build; no follower bookkeeping, so the
+        lookup lane reads through it directly."""
+        return self.facade._inventory_read(self.facade._source_client(), method, params, names=False)
+
     def _read(self, method, **params):
+        """The follower's host read: its lap's host error and the list's answered-at timing."""
         started = time.monotonic()
         try:
-            result = self.facade._inventory_read(self.facade._source_client(), method, params, names=False)
+            result = self._host_read(method, **params)
         except Exception as error:
             self._host_error = error
             raise
@@ -390,10 +429,10 @@ class ClaudeList:
         return (self.health.get('antigravity_manager') == 1
                 or (isinstance(ops, list) and 'select' in ops and 'changes' in ops))
 
-    def _agy_select_one(self, execution):
+    def _agy_select_one(self, execution, read=None):
         if not self._agy_enabled():
             return []
-        answer = self._read('antigravity', operation='select', by='execution_id', value=execution)
+        answer = (read or self._read)('antigravity', operation='select', by='execution_id', value=execution)
         rows = answer.get('rows') if isinstance(answer, dict) else ()
         return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
 
@@ -415,37 +454,30 @@ class ClaudeList:
                 self.evidence[execution] = self.facade._universe_rows([value])[0]
                 touched.add(execution)
 
-    def _serve_lookups(self, touched):
-        """Answer the exact-row lookups waiting now: one of the running lap's checkpoints.
-
-        Each id is read once and held as before; its row is then published at once with the
-        published snapshot's own membership (complete=False: rowsAsOf stays the last full follow),
-        and its waiter is woken. A lookup therefore waits for the next checkpoint, not for the end
-        of the lap after the one it arrived in. While a reset refill has no published snapshot of
-        this instance, the rows are held and the lap's own build publishes them, as before."""
-        if self._taken is None:
-            return  # not inside a lap
-        with self.condition:
-            if not self.lookups:
-                return
-            lookups, self.lookups = self.lookups, {}
-        self._taken.extend(lookups.items())
+    # @beacon[
+    #   id=opc-programs@ClaudeList._drain_lookups,
+    #   slice_labels=opc-programs,
+    #   kind=ast,
+    #   comment=The follower's side of the lookup lane, once at the start of each lap: a lookup-table row is held as read only where the follower's row for that id is older (none held, or a lower Neon card version; an unversioned Claude row never displaces a held one until W2.1). Every table id is admitted as an exact row, dirty for this lap, and published at once with the published membership (complete=False). No host read; a table row leaves only when a published snapshot holds that id at its version or later (_build).,
+    # ]
+    def _drain_lookups(self, touched):
+        """Take the lookup lane's rows into this lap ([ap:Y1I5DT] W2.6). While a reset refill has no published
+        snapshot of this instance, the rows are held and the lap's own build publishes them."""
+        with self.lookup_lock:
+            entries = dict(self.lookup_rows)
+        if not entries:
+            return
         now = self.clock()
-        for execution, lookup in lookups.items():
-            rows = (self._agy_select_one(execution) if is_agy_execution(execution)
-                    else self._read('list', summary=True, execution_ids=[execution]))
-            lookup.found = any(r.get('execution_id') == execution for r in rows)
-            self._hold(rows, touched)
+        for execution, entry in entries.items():
+            if _row_newer(entry, self.rows.get(execution)):
+                self._hold([entry.record], touched)
+                self.observed[execution] = entry.at
             self.one_rows[execution] = now
-        with self.condition:
-            self.dirty.update(lookups)  # the next lap closes their view membership if this one already has
+        touched.update(entries)  # this lap closes their view membership
         old = self.snapshot
         if old is None or old.instance != self.instance:
             return
-        self._build(set(lookups), old.members, complete=False)
-        with self.condition:
-            for lookup in lookups.values():
-                lookup.event.set()
+        self._build(set(entries), old.members, complete=False)
 
     def _state(self, state, **fields):
         now = self.clock()
@@ -596,7 +628,6 @@ class ClaudeList:
         requested_ids = set(self.ids)
         from universe import universe, unit_keys
         while True:
-            self._serve_lookups(touched)  # a lap checkpoint: each closing step can take long under load
             selected, assignments = {}, {}
             for view in window_views:
                 ids = candidates[view]
@@ -711,30 +742,10 @@ class ClaudeList:
             for execution in todo:
                 self.places.pop(execution, None)
             self.places.update(placed)
-        built = []
-        for execution in todo:
-            record = self.rows.get(execution)
-            if record is None:
-                continue
-            try:
-                record = dict(record)
-                if self.names.get(record.get('native_uuid')) and not record.get('label'):
-                    record['label'] = self.names[record['native_uuid']]
-                row = f._list_row(record, successors.get(execution), self.places.get(execution))
-                row['observedAt'] = self.observed.get(execution, now)
-                built.append(row)
-            except Exception as error:  # one damaged build never discards another row
-                self.mark_dirty(execution)
-                print(f'Claude list row build failed for {execution}: {error}', file=sys.stderr, flush=True)
-        try:
-            if f.names is not None:
-                from claude_launch import apply_names
-                apply_names(built, self.names)
-            f.history.label_sessions(built)
-            if f.list_launch_rows is not None:
-                built = f.list_launch_rows.attach(built, 'executionId')
-        except Exception as error:
-            print(f'Claude list display labels unavailable: {error}', file=sys.stderr, flush=True)
+        built, failed = self._display_rows([self.rows[k] for k in todo if k in self.rows], successors,
+                                           self.places, self.observed, now)
+        for execution in failed:
+            self.mark_dirty(execution)
         changed = set()
         for row in built:
             execution = row['executionId']
@@ -776,16 +787,48 @@ class ClaudeList:
                 self.orders = {k: v for k, v in self.orders.items() if k[0] == self.snapshot.version}
         self.admitted = admitted
         self.published_one_rows = frozenset(self.one_rows)
+        with self.lookup_lock:  # a lookup row leaves once a published snapshot holds its id at its version or later
+            for execution in [k for k, entry in self.lookup_rows.items()
+                              if root.get(k) is not None and not _row_newer(entry, records.get(k))]:
+                del self.lookup_rows[execution]
         for row in built:
             self.pin(row)
         with self.condition:
             self.condition.notify_all()
 
+    def _display_rows(self, records, successors, places, observed, now):
+        """The display rows of held records, shared by the follower's build and the lookup lane: names, the row
+        projection (no host or transcript read), observedAt, display labels and launch rows. Returns (rows, the ids
+        whose build failed); one damaged build never discards another row."""
+        f, built, failed = self.facade, [], []
+        for record in records:
+            execution = record.get('execution_id')
+            try:
+                record = dict(record)
+                if self.names.get(record.get('native_uuid')) and not record.get('label'):
+                    record['label'] = self.names[record['native_uuid']]
+                row = f._list_row(record, successors.get(execution), places.get(execution))
+                row['observedAt'] = observed.get(execution, now)
+                built.append(row)
+            except Exception as error:
+                failed.append(execution)
+                print(f'Claude list row build failed for {execution}: {error}', file=sys.stderr, flush=True)
+        try:
+            if f.names is not None:
+                from claude_launch import apply_names
+                apply_names(built, self.names)
+            f.history.label_sessions(built)
+            if f.list_launch_rows is not None:
+                built = f.list_launch_rows.attach(built, 'executionId')
+        except Exception as error:
+            print(f'Claude list display labels unavailable: {error}', file=sys.stderr, flush=True)
+        return built, failed
+
     # @beacon[
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
-    #   comment=The sole list writer drains Claude changes and Neon changes once per follower lap with health every 10 s; an ordinary quiet lap is one changes request per backend not per session. Exact-row lookups are served at checkpoints inside the lap (its start; after the drain or refill; each membership step; before the build) and their rows published at once so a slow lap never holds one for a whole further lap; a reset refill publishes them with its own build. Rebuild admitted dirty rows once resolve new view and exact-row membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
+    #   comment=The sole list writer drains Claude changes and Neon changes once per follower lap with health every 10 s; an ordinary quiet lap is one changes request per backend not per session. It serves no exact-row lookup: the lookup lane answers those on the asking request, and the lap's start drains the lane's table into a build (_drain_lookups). Rebuild admitted dirty rows once resolve new view and exact-row membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
     # ]
     def follow(self):
         with self.follow_lock:
@@ -796,8 +839,6 @@ class ClaudeList:
                 views = {v for v, at in self.asked.items() if now - at <= HELD_IDLE_SECONDS}
                 views.add('Manager')
                 touched, self.dirty = self.dirty, set()
-                self.lap_started, self.lap_thread = started, threading.get_ident()
-            taken = self._taken = []  # (execution, lookup) served by this lap's checkpoints
             try:
                 old_process = self.process
                 if now - self.health_at >= 10 or not self.health:
@@ -818,7 +859,7 @@ class ClaudeList:
                     uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
                     touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
                     self.names = dict(names)
-                self._serve_lookups(touched)
+                self._drain_lookups(touched)
                 refill = (self.snapshot is None or self.process != old_process or
                           self.health.get('questions') == 1 and self.host_version is None)
                 reset_store = False
@@ -869,7 +910,6 @@ class ClaudeList:
                                        key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
                         self._load_view(view, touched)
                         force = True
-                self._serve_lookups(touched)
                 if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
                     if 'program_activity' in self.health.get('implemented', ()):
                         try:
@@ -897,15 +937,11 @@ class ClaudeList:
                     self.minute = minute
                     self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
                 members = self._membership(views, touched, force)
-                self._serve_lookups(touched)
                 self._build(touched, members, complete=True)
                 self.last_error = None
                 if periodic:
                     self._prune_refs()
             except Exception as error:
-                for _, lookup in taken:
-                    if not lookup.event.is_set():
-                        lookup.error = error
                 with self.condition:
                     self.dirty.update(touched)
                 if error is self._host_error:
@@ -915,12 +951,8 @@ class ClaudeList:
                     self.last_error = ReaderError(502, 'read-failure', 'the App could not finish its Claude list follow')
                 print(f'Claude list follow failed: {error}', file=sys.stderr, flush=True)
             finally:
-                self._taken = None
                 with self.condition:
                     self.completed += 1
-                    self.lap_started = self.lap_thread = None
-                    for _, lookup in taken:
-                        lookup.event.set()
                     self.condition.notify_all()
                 wall = time.monotonic() - started
                 if wall >= SLOW_LAP_SECONDS:
@@ -937,22 +969,60 @@ class ClaudeList:
             host.update(state='stalled', since=as_of + 10)
         return host
 
-    def _note_missed_row(self):
-        """At most once a minute, say in the log why a row read waited out its 12 s: how long the follower has
-        been in its lap, how many threads the App runs, and where in its code the follower is now."""
-        now = time.monotonic()
-        with self.condition:
-            if now - self.miss_noted < 60:
-                return
-            self.miss_noted = now
-            started, ident = self.lap_started, self.lap_thread
-        frame = sys._current_frames().get(ident) if ident is not None else None
-        where = (' < '.join(f'{Path(f.filename).name}:{f.lineno} {f.name}'
-                            for f in reversed(traceback.extract_stack(frame)[-6:]))
-                 if frame is not None else 'no lap running')
-        lap = f'{now - started:.0f} s into one lap' if started is not None else 'between laps'
-        print(f'Claude list row read waited 12 s: the follower is {lap}; {threading.active_count()} threads '
-              f'in the App; follower at {where}', file=sys.stderr, flush=True)
+    # @beacon[
+    #   id=opc-programs@ClaudeList.lookup,
+    #   slice_labels=opc-programs,opc-host-callers,
+    #   kind=ast,
+    #   comment=The lookup lane ([ap:Y1I5DT] W2.6): the asking request reads an exact row missing from the snapshot itself, with one stored read (Claude list by execution_ids; Neon select by execution_id) and no follower bookkeeping, and builds its display row; one read per id at a time (a second ask waits on the first), at most four in flight across the App. The row goes into the locked lookup table that list answers read and the follower drains; never a wait on the follower's lap and never a write to its snapshot or rows. Moves onto seat_turn.card with W2.1.,
+    # ]
+    def lookup(self, execution):
+        """Read one exact row on the asking request into the lookup table: its display row, or None when the host
+        holds no such session. Waits only on this id's read already in flight, never on the follower."""
+        with self.lookup_lock:
+            read = self.lookup_reads.get(execution)
+            first = read is None
+            if first:
+                read = self.lookup_reads[execution] = _LookupRead()
+        if not first:
+            read.done.wait()
+            if read.error is not None:
+                raise read.error
+            return read.row
+        try:
+            with self.lookup_slots:
+                rows = (self._agy_select_one(execution, self._host_read) if is_agy_execution(execution)
+                        else self._host_read('list', summary=True, execution_ids=[execution]))
+                record = next((normalize_agy_record(r) for r in rows
+                               if isinstance(r, dict) and r.get('execution_id') == execution), None)
+                if record is not None:
+                    now = self.clock()
+                    built, _ = self._display_rows([record], self.successors, self.places, {execution: now}, now)
+                    if not built:
+                        raise ReaderError(502, 'read-failure', 'the App could not build the Claude row')
+                    entry = _LookupRow(record, built[0], now, _card_version(record))
+                    with self.lookup_lock:
+                        old = self.lookup_rows.get(execution)
+                        if old is None or not _row_newer(old, record):
+                            self.lookup_rows[execution] = entry
+                    read.row = entry.row
+        except Exception as error:
+            read.error = error
+            raise
+        finally:
+            with self.lookup_lock:
+                self.lookup_reads.pop(execution, None)
+            read.done.set()
+        return read.row
+
+    def _exact(self, snapshot, execution):
+        """The newer of the snapshot's row and the lookup table's for one id (an unversioned Claude lookup row
+        yields to a row the snapshot holds)."""
+        row = snapshot.rows.get(execution)
+        with self.lookup_lock:
+            entry = self.lookup_rows.get(execution)
+        if entry is None or (row is not None and not _row_newer(entry, snapshot.records.get(execution))):
+            return row
+        return entry.row
 
     def _envelope(self, snapshot, view, **fields):
         settings = self.facade.universe.settings
@@ -1030,10 +1100,9 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.answer,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-#   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. No list answer calls the host builds a row or takes history_lock. An exact row missing from the snapshot waits up to 12 s for the follower's next lap checkpoint; a miss logs at most once a minute the follower's lap age and thread count and where it is.,
+#   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. A list answer never calls the host, builds a row or takes history_lock. An exact row serves the newer of the snapshot's row and the lookup table's; one missing from the snapshot is read by the lookup lane on this request (one stored read), never waiting on the follower's lap.,
     # ]
     def answer(self, view, *, since=None, cursor=None, workspace=None, execution=None):
-        row_deadline = time.monotonic() + 12 if execution is not None else None
         if since is not None:
             match = re.fullmatch(r'([A-Za-z0-9_-]+)\.([0-9]+)', since)
             if match is None:
@@ -1047,27 +1116,23 @@ class ClaudeList:
                 held = self.cursors.get(cursor)
                 if held is not None and held[4] != (view, workspace):
                     raise ReaderError(400, 'schema', 'inventory cursor filter mismatch')
-        self._wake('Manager' if execution is not None else view)
+        if execution is None:
+            self._wake(view)
+        else:  # a row the snapshot lacks is the lookup lane's: no wait for a lap after a sleep
+            held = self.snapshot
+            self._wake('Manager', wait=held is None or held.rows.get(execution) is not None)
         snapshot = self.snapshot  # one immutable reference read; never wait for a refill
         if (snapshot is None or (execution is None and view not in snapshot.members)) and self.last_error is not None:
             raise self.last_error
         if snapshot is None or (execution is None and cursor is None and view not in snapshot.members):
             raise ReaderError(503, 'discovering', 'the App is still reading the Claude list')
         if execution is not None:
-            row = snapshot.rows.get(execution)
-            if row is None and self.autostart:
-                with self.condition:
-                    lookup = self.lookups.setdefault(execution, _ListLookup())
-                    self.condition.notify_all()
-                if not lookup.event.wait(max(0, row_deadline - time.monotonic())):
-                    self._note_missed_row()
-                    raise ReaderError(502, 'read-failure', 'the App did not answer the Claude row read in 12 s')
-                if lookup.error is not None:
-                    raise lookup.error
+            if snapshot.rows.get(execution) is None:
+                found = self.lookup(execution)
                 snapshot = self.snapshot
-                row = snapshot.rows.get(execution)
-                if row is None and lookup.found:
-                    raise ReaderError(502, 'read-failure', 'the App could not build the Claude row')
+                row = self._exact(snapshot, execution) if found is not None else snapshot.rows.get(execution)
+            else:
+                row = self._exact(snapshot, execution)
             return self._envelope(snapshot, view, sessions=deepcopy([row] if row else []), delta=False,
                                   version=snapshot.version, hasMore=False, nextCursor=None, status='complete')
         if cursor is not None:

@@ -15,9 +15,11 @@ flowchart TD
     subgraph APP["Manager App process and connected browser pages"]
         BROWSER["Desktop and phone readers"]
         LIST["ClaudeList follower thread"]
+        LANE["ClaudeList.lookup: exact-row lookup lane on the asking request"]
         FACADE["ClaudeFacade request readers and controls"]
         SWEEP["HistorySweep thread"]
         BROWSER --> LIST
+        BROWSER --> LANE
         BROWSER --> FACADE
         SWEEP --> HISTORY
     end
@@ -66,6 +68,7 @@ flowchart TD
     LOCAL["Local receipt files"]
 
     LIST --> IPC
+    LANE --> IPC
     FACADE --> IPC
     CW --> IPC
     AW --> IPC
@@ -104,7 +107,8 @@ browser page, archive child or keeper has its own budget and cursor.
 
 | Owner | Read surface | Cadence and fan-out | What happens while idle |
 |---|---|---|---|
-| App list follower, `ClaudeList._run` / `follow` | Claude catalog `changes`; Neon `changes` / `select`; host `health` | At most one follower lap per second; health has its own 10 s refresh; refill and exact-row selection add reads | Follows while requests keep its demand timestamp fresh; sleeps after 60 s without demand |
+| App list follower, `ClaudeList._run` / `follow` | Claude catalog `changes`; Neon `changes` / `select`; host `health` | At most one follower lap per second; health has its own 10 s refresh; refill and membership's exact-row selection add reads; serves no page's exact-row request | Follows while requests keep its demand timestamp fresh; sleeps after 60 s without demand |
+| App lookup lane, `ClaudeList.lookup` (P3 W2.6) | Claude `list` by `execution_ids`; Neon `antigravity select` by `execution_id` (stored cards) | One read per exact-row request (`executionId=` / `uuid=`) for an id the list snapshot lacks, on the asking request; one in flight per id, at most four across the App; never waits on the follower's lap | No read without a page's exact-row request; the follower drains its rows at each lap's start |
 | Desktop conversation, `sessions.js:poll` | Events HTTP route; Neon ordinary delta is two `state` plus one `events` | Selected host conversation every 600 ms from read start; failure waits increase linearly from 3 to 15 s; initial newest acquisition can add an events call | Still reads an idle selected conversation; pauses for hidden document or hidden frame |
 | Phone conversation, `m.js:poll` | Same events route | Visible one-second clock with one in-flight Chat poll; ordinary Neon page costs three host requests | Continues in idle Chat; pauses outside Chat or with hidden document |
 | Desktop composer, `app.js:pollClaudeManager` | Selected Manager `state`; each unresolved Send/control entry has identity `state` plus receipt | Every 2 s, with no overlap; about 0.5 state requests/s plus one host request/s per unresolved receipt entry under fast responses | No document-hidden check in this composer observer |
