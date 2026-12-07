@@ -558,6 +558,7 @@ class Store:
     commit_seq = 0
     sync_hook = None
     raw_hook = None
+    group_files = None
     defer = 0
     record_filter = None
     # Line E's two record holders (slice 6), the same defaults __init__ sets: no inventory, no kept last writes; and the
@@ -705,6 +706,9 @@ class Store:
         self.commit_seq = 0
         self.sync_hook = None
         self.raw_hook = None
+        # Part 1 R5: the Syncer while it runs group sync (its private_dir and private_file, the group variants), so the
+        # files Neon retains are made with no sync on the core's thread and synced by the next log round; None inline.
+        self.group_files = None
         self.defer = 0
         self.record_filter = None
         self._rows_counters = None
@@ -1039,7 +1043,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=Commit one outer transaction for events, effects, derived hooks and each dirty Claude record once; nested batches do not commit. Publish caches and counters only after commit, then call sync_hook with the explicit deferred flag. Non-deferred Neon writes therefore sync inline under group mode; a sync-hook failure is after commit, not a rollback.,
+    #   comment=Commit one outer transaction for events, effects, derived hooks and each dirty Claude record once; nested batches do not commit. Publish caches and counters only after commit, then call sync_hook with the outermost batch's deferred flag. Every Neon batch opens defer_sync=True (part 1 R5), so no Neon write syncs inline under group mode; a sync-hook failure is after commit, not a rollback.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -1255,7 +1259,7 @@ class Store:
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts through the same write. Execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
+    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts through the same write. Execution writes also update indexed launch facts and last-write time. Deferred (part 1 R5): its own batch opens defer_sync=True, so under group sync the write is the next log round's and whoever acts on it awaits Syncer.durable first; no Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
         """One transaction for the record, version, selectors and the card mark; events are not the change cursor. An
@@ -1271,8 +1275,9 @@ class Store:
         """One observer frame's puts, already encoded by its worker, in one transaction ([ap:NQ6Z23] §5.6 step 3):
         ``puts`` is ``[(kind, host_uuid, key, text, facts)]``, ``facts`` the execution record's indexed launch facts
         (``agy_execution_facts``) or None. Nothing here decodes or encodes a body; each put is the same
-        write-on-change as ``agy_put``, and marks the card as any write does."""
-        with self.batch():
+        write-on-change as ``agy_put``, and marks the card as any write does. Deferred, as every Neon write (R5): the
+        frame's sync is the group round's, never the loop's."""
+        with self.batch(defer_sync=True):
             for kind, host_uuid, key, text, facts in puts:
                 if kind not in AGY_KINDS:
                     raise ValueError('unsupported Antigravity record kind')
@@ -1281,7 +1286,7 @@ class Store:
     def _agy_write(self, kind, host_uuid, key, text, facts):
         if agy_reads.record_text(self.db, kind, host_uuid, key) == text:
             return
-        with self.batch():
+        with self.batch(defer_sync=True):  # part 1 R5: deferred, so no inner Neon put inherits an inline sync
             self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
             version = self.agy_version()
             self.db.execute('INSERT INTO agy_versions(host_uuid,version) VALUES (?,?) '
@@ -1301,11 +1306,13 @@ class Store:
         """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is
         immutable: an existing one must hold exactly these bytes (else ``ValueError``) and is left alone. With
         ``exclusive`` (the observer's apply, which reads no file) an existing file fails the create
-        (``FileExistsError``), and the job is void. ``deferred`` (the host's Syncer) defers the sync: under group sync
-        its ``private_dir`` and ``private_file`` hand the folder and the file to the next log round, which syncs them
-        before the log sync that covers the frame's commit; outside a run they sync at once, as today. Answers True
-        when it created the file."""
+        (``FileExistsError``), and the job is void. ``deferred`` (the host's Syncer; by default the one installed as
+        ``group_files``, so a boundary's Delivery defers too: part 1 R5) defers the sync: under group sync its
+        ``private_dir`` and ``private_file`` hand the folder and the file to the next log round, which syncs them
+        before the log sync that covers the commit naming the file; outside a run they sync at once, as today. Answers
+        True when it created the file."""
         path = Path(path)
+        deferred = self.group_files if deferred is None else deferred
         make_dir, make_file = ((deferred.private_dir, deferred.private_file) if deferred is not None
                                else (private_dir, private_file))
         make_dir(path.parent)
@@ -1319,8 +1326,10 @@ class Store:
     def agy_raw_append(self, path, offset, data):
         """Append a Neon transcript capture's committed bytes at ``offset`` ([ap:NQ6Z23] §5.6, the capture append):
         the file is cut to ``offset`` first, so a tail an uncommitted append left beyond the committed offset is
-        never kept, then ``data`` is written and synced, as today. The caller has compared the capture up to
-        ``offset``; this reads nothing. R5's group round defers the sync here."""
+        never kept, then ``data`` is written. Its sync is the raw path's (:meth:`append_raw`, part 1 R5): the group
+        raw hook hands the file to the next log round, which syncs it before the log sync that covers the commit
+        naming these bytes; inline (no hook) it is fsynced here, as before. The caller has compared the capture up to
+        ``offset``; this reads nothing."""
         path = Path(path)
         try:
             fd, created = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), True
@@ -1330,11 +1339,12 @@ class Store:
             os.ftruncate(fd, offset)
             if data:
                 os.pwrite(fd, data, offset)
-            os.fsync(fd)
+            self.sync_raw(path, 'transcript', fd)
         finally:
             os.close(fd)
         if created:
             sync_directory(path.parent)
+            self.synced.add(path)
 
     def agy_get(self, kind, host_uuid, key=''):
         return agy_reads.get(self.db, kind, host_uuid, key)
@@ -1353,14 +1363,14 @@ class Store:
     #   id=opc@Store.agy_event,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Append an independent Neon event with owner, generation and clock, then use the ordinary commit funnel; an enclosing batch owns its commit. These cursors never enter Claude events, row projection or the Claude forget table list.,
+    #   comment=Append an independent Neon event with owner, generation and clock in a deferred batch (part 1 R5: its sync is the group round's, never inline); an enclosing batch owns its commit. These cursors never enter Claude events, row projection or the Claude forget table list.,
     # ]
     def agy_event(self, host_uuid, generation, kind, body=None, *, at=None):
         """Independent native cursors without feeding ACP frames to Claude's projector."""
-        row = self.db.execute('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
-                              (host_uuid, generation, time.time() if at is None else at, kind,
-                               json.dumps(body or {}, ensure_ascii=False)))
-        self.commit()
+        with self.batch(defer_sync=True):
+            row = self.db.execute('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
+                                  (host_uuid, generation, time.time() if at is None else at, kind,
+                                   json.dumps(body or {}, ensure_ascii=False)))
         return row.lastrowid
 
     # @beacon[
@@ -1813,23 +1823,39 @@ class Store:
     #   id=opc@Store.append_bytes,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Append private generation stream bytes and return their offset; fsync the file before indexing unless the group raw hook takes ownership, and sync its directory once. Raw bodies live here, not in display-row structure.,
+    #   comment=Append private generation stream bytes and return their offset through the one raw-append path (append_raw, which Neon's retained files share): fsync the file before indexing unless the group raw hook takes ownership, and sync its directory once. Raw bodies live here, not in display-row structure.,
     # ]
     def append_bytes(self, sid, generation, stream, data):
-        path = self.path(sid, generation, stream)
+        return self.append_raw(self.path(sid, generation, stream), stream, data)
+
+    # @beacon[
+    #   id=opc@Store.append_raw,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=The one raw-append path for host-retained bytes, Claude's generation streams and Neon's retained files alike (hooks.bin, stdin.bin, pipe stdout.bin/stderr.bin; the transcript capture through agy_raw_append and a channel file another writer appends through sync_raw): append, answer the offset; the file's fsync is the group raw hook's (the next log round, before the log sync that covers the commit naming the bytes) or, inline, made here before any index names them; its directory synced once. Under group sync no retained-file fsync runs on the loop (part 1 R5).,
+    # ]
+    def append_raw(self, path, stream, data):
+        path = Path(path)
         fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
         with os.fdopen(fd, 'ab') as f:
             offset = f.tell()
             f.write(data)
             f.flush()
-            if self.raw_hook is None or not self.raw_hook(path, stream):
-                os.fsync(f.fileno())  # the bytes and the file size, before any index row names them
+            self.sync_raw(path, stream, f.fileno())  # the bytes and the file size, before any index row names them
         if path not in self.synced:
             # The file's directory entry needs one sync after the file appears; from then on the file's own fsync
             # makes each append durable.
             sync_directory(path.parent)
             self.synced.add(path)
         return offset
+
+    def sync_raw(self, path, stream, fd):
+        """A retained raw file's sync, for bytes appended to ``path`` (open on ``fd``): the group raw hook takes it into
+        the next log round, which syncs it before the log sync that covers any commit naming them; with no hook, or
+        one that declines, it is fsynced here. Also for a file another writer appends (a Neon channel file the
+        native process writes, read up to here)."""
+        if self.raw_hook is None or not self.raw_hook(path, stream):
+            os.fsync(fd)
 
     # @beacon[
     #   id=opc@Store.event,

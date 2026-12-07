@@ -552,7 +552,7 @@ class Transcript:
         if parsed or _continuity(source) != _continuity(previous):
             # New rows or a changed continuity are unfinished until reconcile_owned's last write sets it true.
             source['reconciled'] = False
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             for entry in parsed:
                 self.store.agy_put('native', self.sid, entry, entry['normalized']['cursor'])
             self.store.agy_put('source', self.sid, source, self.generation)

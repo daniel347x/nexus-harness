@@ -117,7 +117,7 @@ def test_unchanged_put_writes_nothing(tmp_path, kind, key):
         changed = {**body, 'changed': True}
         double.statements.clear()
         store.agy_put(kind, sid, changed, key)
-        assert double.commits == commits + 1 and syncs[-1] is False
+        assert double.commits == commits + 1 and syncs[-1] is True  # part 1 R5: deferred, the group round's
         assert sum(sql.startswith('INSERT OR REPLACE INTO agy_records') for sql in double.statements) == 1
         head, row, stored, _ = facts()
         assert head == before[0] + 1 and row[0] == head and json.loads(stored[1]) == changed

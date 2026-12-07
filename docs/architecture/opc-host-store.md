@@ -128,17 +128,17 @@ rules, local revision coverage and coded unavailable responses.
 ```mermaid
 flowchart TD
     Write["Host operation or native read"]
-    Bytes["Raw files written or native channel bytes read"]
+    Bytes["Raw files written or native channel bytes read<br/>Store.append_raw / sync_raw: under group sync<br/>the raw hook hands each file to the round"]
     Batch["Store.batch<br/>events, effects, session and derived hooks<br/>one outer transaction"]
     Commit["SQLite commit<br/>publish committed hooks and counters<br/>advance commit_seq"]
     Mode{"Sync mode at this start"}
     Full["Inline mode<br/>raw fsync before indexing<br/>SQLite WAL synchronous FULL"]
     Group["Group mode<br/>SQLite WAL synchronous NORMAL<br/>wal_autocheckpoint = 0"]
-    Defer{"Deferred batch or deferred scope?"}
+    Defer{"Deferred batch or deferred scope?<br/>every Neon batch and agy_event: yes (part 1 R5)"}
     Inline["Syncer._sync_hook → _inline<br/>sync owed raw and new files, then WAL<br/>on the calling core thread"]
     Round["Syncer thread, _cycle / _log_round<br/>capture target, sync raw obligations,<br/>then WAL and publish boundary"]
     Barrier["Syncer.durable<br/>wait for commit target and required channel bytes<br/>before external effect or acceptance"]
-    Fence["Reader acceptance fence<br/>end read transaction, then wait for<br/>this run's published sync boundary"]
+    Fence["Acceptance fence: unsynced_acceptance<br/>(antigravity by operation: an unwritten receipt,<br/>a row with a pending input); core awaits durable,<br/>Reader ends its read, then waits for the boundary"]
     Reply["CLI write, process spawn or acknowledged reply"]
     Checkpoint["Checkpoint thread: PASSIVE<br/>core _finish_log tail<br/>copies WAL pages, does not delete records"]
 
@@ -147,7 +147,7 @@ flowchart TD
     Mode -->|"group"| Group --> Defer
     Defer -->|"no"| Inline --> Reply
     Defer -->|"yes"| Round --> Barrier --> Reply
-    Commit -->|"acceptance read in another process"| Fence --> Reply
+    Commit -->|"an answer reporting an admission"| Fence --> Reply
     Round --> Checkpoint
 ```
 
@@ -169,13 +169,25 @@ pass before mutating `host.sqlite3`).
 
 Neon reads write nothing (part 1 R2, [ap:NQ6Z23] N1): `state`, `list`, `changes`,
 `select` and the unbound `context` answer stored rows through `agy_reads.answer`,
-in the caller's one read transaction. The synchronous Neon write path runs at native
-boundaries: `Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` →
-`Store.agy_put` → non-deferred `Store.batch` → `Syncer._sync_hook` → `_inline`, for
-each record whose JSON text changed (`Store.agy_put` returns with no statement,
-commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
+in the caller's one read transaction. Neon writes run at native boundaries
+(`Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`), in hooks,
+ACP frames and mutations, for each record whose JSON text changed (`Store.agy_put` returns with no
+statement, commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
 changed `agy_put` also sets `agy_backfill.card = 0` and `agy_meta.derived_version` in
 the same transaction, then wakes the card publisher; it never publishes.
+
+Every Neon write commits **deferred** (part 1 R5): `Store.agy_put`'s own batch, `agy_put_encoded`,
+`agy_event` and every outer batch the Neon code opens (`defer_sync=True`), so under group sync no
+Neon site reaches `Syncer._inline` and the group round syncs them. The retained raw files (`hooks.bin`,
+`stdin.bin`, a pipe's `stdout.bin`/`stderr.bin`) are appended by `Store.append_raw`, Claude's raw path; a
+channel file read up to an offset commit and the transcript capture are synced by `Store.sync_raw`: the
+Syncer's raw hook takes each into the next round, before the log sync covering the commit that names the
+bytes (inline: fsynced there, as before; a new file's directory once). Delivery's retained originals go
+through `Store.agy_file_put` to the Syncer's group file variants (`Store.group_files`). Each effect waits
+at `Syncer.durable` first: `Native.send` after its receipt commits and before the prompt frame, the
+`closing` record before ACP `session/close`, the launch facts before the spawn, the `_hook` response
+before it is returned. `Host.dispatch` fences its own Neon answers by
+`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule.
 
 `Runtime.card_publisher` (one task, at most two computations, one per execution) and
 `Runtime.backfill_tick` (from `Host.lifecycle_tick`, one marked execution a tick) run
@@ -199,7 +211,7 @@ writer of an execution's records moves it and a card publication does not; the f
 `Store.agy_file_put` is the one seam for Delivery's retained originals and manifests (immutable; the observer's
 apply creates exclusively and reads nothing, its sync handed to the Syncer's round under group sync), and
 `Store.agy_raw_append` appends a transcript capture at its committed offset after cutting any uncommitted tail,
-synced inline as today (R5 defers it).
+its sync the raw hook's under group sync (R5).
 
 ## Retention and permanent copies
 

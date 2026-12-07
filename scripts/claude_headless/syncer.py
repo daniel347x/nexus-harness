@@ -409,13 +409,19 @@ def _boundary_read(root):
 #   id=opc@syncer.unsynced_acceptance,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=Clarifications 141 and 143, the one rule of every read route (Host.dispatch and the Reader's _Reads alike): does this answer report a Send's or steer's acceptance (a receipt, a duplicate's, session's last_receipt), a callback's decision (permission_receipt) or an admitted control (control_receipt, pending) whose covering sync may not have completed? A receipt written to its CLI was written only after its barrier: answered at once. True only names the answer to fence; inline has nothing to fence.,
+#   comment=Clarifications 141 and 143, the one rule of every read route (Host.dispatch and the Reader's _Reads alike): does this answer report a Send's or steer's acceptance (a receipt, a duplicate's, session's last_receipt), a callback's decision (permission_receipt) or an admitted control (control_receipt, pending) whose covering sync may not have completed? Part 1 R5's antigravity branch, by operation: a Neon receipt or a duplicate send's stored receipt not yet written; a state, card, changes, select or list answer any of whose rows carries a pending input. A receipt written to its CLI was written only after its barrier: answered at once. True only names the answer to fence; inline has nothing to fence.,
 # ]
-def unsynced_acceptance(method, result):
+def unsynced_acceptance(method, result, operation=None):
     """Clarifications 141 and 143: True when ``result``, the answer to ``method``, reports an admission whose covering
     sync may not be complete, so the answer must wait for it: a Send's or steer's receipt not yet written to its CLI
     (``receipt``, a duplicate Send's, ``session``'s ``last_receipt``; a written one was written only after its barrier),
-    a callback's stored decision (``permission_receipt``) or a control still pending (``control_receipt``)."""
+    a callback's stored decision (``permission_receipt``) or a control still pending (``control_receipt``).
+
+    Part 1 R5 ([ap:NQ6Z23] §6 R5), ``method == 'antigravity'`` with its ``operation``: a ``receipt``, or a duplicate
+    ``send``'s stored receipt, while ``written`` is false; ``state``, ``card``, ``changes``, ``select`` and ``list``
+    while any answered row carries a pending input (the receipt that admitted it may still be in the group round)."""
+    if method == 'antigravity':
+        return _antigravity_acceptance(operation, result)
     if not isinstance(result, dict):
         return False
     if method == 'receipt':
@@ -430,17 +436,38 @@ def unsynced_acceptance(method, result):
     return False
 
 
+def _agy_pending(row):
+    """A Neon answer row that carries a pending input: a stored ``state`` (``pending_message_uuids``) or a card row
+    (``pending_inputs``)."""
+    return isinstance(row, dict) and bool(row.get('pending_message_uuids') or row.get('pending_inputs'))
+
+
+def _antigravity_acceptance(operation, result):
+    """:func:`unsynced_acceptance`'s ``antigravity`` branch (part 1 R5)."""
+    if operation in ('receipt', 'send'):
+        return isinstance(result, dict) and not result.get('written')
+    if operation == 'state':
+        return _agy_pending(result)
+    if operation == 'card':
+        return isinstance(result, dict) and _agy_pending(result.get('card'))
+    if operation in ('changes', 'select', 'list'):
+        rows = result.get('rows') if isinstance(result, dict) else result
+        return isinstance(rows, list) and any(_agy_pending(row) for row in rows)
+    return False
+
+
 # @beacon[
 #   id=opc@syncer.reader_fence,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
 #   comment=Inside a read-only answer snapshot, identify acceptance that may precede group durability and capture this sync_run plus its visible WAL position. No group run or no acceptance needs no fence; wait_fence runs after the read transaction ends.,
 # ]
-def reader_fence(store, method, result):
+def reader_fence(store, method, result, operation=None):
     """Clarification 143, in the Reader, inside the answer's read snapshot: ``None`` when the answer may be sent at
     once, else the fence :func:`wait_fence` waits on once the snapshot has ended: this run's ``meta.sync_run`` and the
-    log position read now (the snapshot's own or later: it holds its read mark, so the log cannot restart under it)."""
-    if not unsynced_acceptance(method, result):
+    log position read now (the snapshot's own or later: it holds its read mark, so the log cannot restart under it).
+    ``operation`` is an ``antigravity`` packet's (part 1 R5)."""
+    if not unsynced_acceptance(method, result, operation):
         return None
     row = store.db.execute('SELECT value FROM meta WHERE key=?', (RUN_KEY,)).fetchone()
     if row is None:
@@ -1197,6 +1224,7 @@ class Syncer:
             self.settle_complete = True     # nothing was ever left unsynced: no group commit was made
             return
         self.store.sync_hook, self.store.raw_hook = self._sync_hook, self._raw_hook
+        self.store.group_files = self  # part 1 R5: the files Neon retains go through private_dir/private_file
         self.store.record_filter = self.records
         channels.Reader.sync_gate = _gate
         _active[str(self.root)] = self
@@ -1540,7 +1568,7 @@ class Syncer:
     #   id=opc@Syncer._sync_hook,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=After each Store commit, defer only explicitly deferred work while running; every other commit calls _inline on the core thread. Then seal decision targets, finish the WAL tail and kick prepared work; Neon agy_put uses this non-deferred path even when called by state.,
+    #   comment=After each Store commit, defer only explicitly deferred work while running; every other commit calls _inline on the core thread. Then seal decision targets, finish the WAL tail and kick prepared work. Every Neon write commits deferred (part 1 R5), so no Neon site reaches _inline.,
     # ]
     def _sync_hook(self, deferred):
         """After every commit of the two funnels: a deferred one is the next log round's; any other is synced here.
@@ -1735,7 +1763,7 @@ class Syncer:
     #   id=opc@Syncer._inline,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Synchronously cover a commit outside a deferred barrier: own and sync dirty raw and new files, required channels, then WAL; publish the durable boundary and release covered waiters. Waits for raw_lock and fsync on the calling thread, including Neon reconciliation reads that write.,
+    #   comment=Synchronously cover a commit outside a deferred barrier: own and sync dirty raw and new files, required channels, then WAL; publish the durable boundary and release covered waiters. Waits for raw_lock and fsync on the calling thread; counted by site in health's inline_syncs (no Neon site since part 1 R5).,
     # ]
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files and a launch's new files and
@@ -1988,6 +2016,7 @@ class Syncer:
         self.hold.clear()
         _active.pop(str(self.root), None)
         self.store.raw_hook = None          # sync_hook stays: it only notes that a FULL commit covered the earlier ones
+        self.store.group_files = None
         self.store.record_filter = None
         for handle in (self.flush_handle,):
             if handle is not None:

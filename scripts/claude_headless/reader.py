@@ -1697,15 +1697,17 @@ class _Reads:
         Under group sync an answer reporting an admission (a receipt not yet written, ``session``'s last one, a
         callback's decision) is sent only once the Syncer's published boundary covers its snapshot: the fence is
         taken inside the snapshot and waited on after it ended, holding no read transaction (line R2, clarification
-        143: ``syncer.reader_fence``, ``syncer.wait_fence``)."""
+        143: ``syncer.reader_fence``, ``syncer.wait_fence``). An ``antigravity`` answer is fenced by its operation, by
+        the same rule (part 1 R5)."""
         from . import syncer
         self.host.catalog.given = context
         try:
             fence = []
+            operation = (packet.get('params') or {}).get('operation')  # taken before dispatch consumes its params
 
             def read():
                 result = complete(self.host.dispatch(packet))
-                fence.append(syncer.reader_fence(self.store, packet.get('method'), result))
+                fence.append(syncer.reader_fence(self.store, packet.get('method'), result, operation))
                 return result
             result = self.snapshot(read)
             if fence and fence[0] is not None:
@@ -1727,7 +1729,7 @@ class _Reads:
         def read():
             result = complete(self.host.dispatch(json.loads(json.dumps(packet))))  # dispatch consumes its params
             found = bool(ready(self.db, method, json.loads(json.dumps(params)), since, store=self.store))
-            fence.append(syncer.reader_fence(self.store, method, result))
+            fence.append(syncer.reader_fence(self.store, method, result, params.get('operation')))
             return result, found
         answer = self.snapshot(read)
         if fence and fence[0] is not None:

@@ -484,16 +484,6 @@ def owner_evidence(record):
     return evidence
 
 
-def _append(path, raw):
-    """Private exact bytes before any index or claim names them."""
-    with Path(path).open('ab') as file:
-        offset = file.tell()
-        file.write(raw)
-        file.flush()
-        os.fsync(file.fileno())
-    return offset
-
-
 def _redacted(frame):
     safe = copy.deepcopy(frame)
     for server in safe.get('params', {}).get('mcpServers', []):
@@ -675,7 +665,8 @@ class Native:
         return self.store.agy_event(self.sid, self.record['generation'], kind, body)
 
     async def durable(self):
-        """Use the existing Store/Syncer commit fence; inline commits are already synced."""
+        """The Store/Syncer commit fence: every Neon write commits deferred (part 1 R5), so an effect (a frame written,
+        a spawn, a close) waits here for the group round covering what it acts on; inline, commits are already synced."""
         if self.host.syncer is not None:
             await self.host.syncer.durable()
 
@@ -875,7 +866,7 @@ class Native:
         safe = _redacted(frame) if redact else frame
         raw = (canonical(frame) + '\n').encode()
         retained = (canonical(safe) + '\n').encode()
-        offset = _append(Path(self.record['run_dir']) / 'stdin.bin', retained)
+        offset = self.store.append_raw(Path(self.record['run_dir']) / 'stdin.bin', 'stdin', retained)
         self.store.agy_put('control', self.sid, {
             'rpc_id': identity, 'method': method, 'request': safe, 'status': 'write intent',
             'generation': self.record['generation'], 'offset': offset, 'bytes': len(retained),
@@ -926,11 +917,12 @@ class Native:
                     continue
                 try:
                     if self.on_channels:
-                        # ACP commits are inline raw syncs even when the shared
-                        # host groups its SQLite commits. Never append native output.
-                        os.fsync(self.process.stdout.fd)
+                        # Never append native output: the channel file is retained as the native process wrote it.
+                        # Its sync is the store's raw path (part 1 R5): under group sync the next log round's, before
+                        # the log sync that covers the offset commit below; inline, here.
+                        self.store.sync_raw(self.process.stdout.path, 'stdout', self.process.stdout.fd)
                     else:
-                        _append(Path(self.record['run_dir']) / 'stdout.bin', raw)
+                        self.store.append_raw(Path(self.record['run_dir']) / 'stdout.bin', 'stdout', raw)
                 except OSError as error:
                     retention_failed = True
                     self.retention_failure('stdout', raw, error)
@@ -943,7 +935,7 @@ class Native:
                     line, _, remainder = buffer.partition(b'\n')
                     buffer[:] = remainder
                     length = len(line) + 1
-                    with self.store.batch():
+                    with self.store.batch(defer_sync=True):  # the frame and its offset commit: deferred (R5)
                         cursor = self.event('ACP frame', {'stream': 'stdout', 'offset': offset, 'bytes': length})
                         try:
                             frame = json.loads(line.decode('utf-8'))
@@ -985,11 +977,11 @@ class Native:
                     continue
                 try:
                     if self.on_channels:
-                        os.fsync(self.process.stderr.fd)
+                        self.store.sync_raw(self.process.stderr.path, 'stderr', self.process.stderr.fd)
                         offset = self.record['acp_offsets']['stderr']
                     else:
-                        offset = _append(Path(self.record['run_dir']) / 'stderr.bin', raw)
-                    with self.store.batch():
+                        offset = self.store.append_raw(Path(self.record['run_dir']) / 'stderr.bin', 'stderr', raw)
+                    with self.store.batch(defer_sync=True):  # the offset commit: deferred (R5)
                         self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
                         if self.on_channels:
                             self.record['acp_offsets']['stderr'] = offset + len(raw)
@@ -1158,7 +1150,8 @@ class Native:
                             'result': {'outcome': {'outcome': 'selected', 'optionId': allow['optionId']}}}
                 self.store.agy_put('control', self.sid, {'request': frame, 'response': response,
                                                         'status': 'permission decision'}, 'permission:' + str(identity))
-                _append(Path(self.record['run_dir']) / 'stdin.bin', (canonical(response) + '\n').encode())
+                self.store.append_raw(Path(self.record['run_dir']) / 'stdin.bin', 'stdin',
+                                      (canonical(response) + '\n').encode())
                 self.writes.put_nowait(('permission:' + str(identity), (canonical(response) + '\n').encode()))
             else:
                 self.record['protocol_unknown_reason'] = 'native permission has no advertised allow-once option'
@@ -1428,7 +1421,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit one exact native input durably before scheduling ACP; duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
+    #   comment=Admit one exact native input durably before scheduling ACP: the receipt commits deferred, then Syncer.durable, then the prompt frame (part 1 R5); duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
@@ -1491,13 +1484,13 @@ class Native:
                 receipt['only_if_idle'] = True
             if boundary is not None:
                 receipt['result_boundary'] = boundary
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):  # the input receipt commits deferred (R5) ...
                 self.store.agy_put('receipt', self.sid, receipt, message_uuid)
                 self.record.update(pending_inputs=[message_uuid], last_input_uuid=message_uuid,
                                    last_input_at=receipt['accepted_at'],
                                    current_turn_before_step=before_step)
                 self.save()
-            await self.durable()
+            await self.durable()  # ... and no prompt frame is written before the round that covers it
             task = asyncio.create_task(self.prompt(message_uuid))
             self.prompt_tasks[message_uuid] = task
             return copy.deepcopy(receipt)
@@ -2196,7 +2189,7 @@ class Runtime:
                 session.invocations.restore([
                     {'workflowy_invocation': row['invocation']} for row in self.store.agy_records('call', sid)
                     if row.get('invocation')], [])
-                with self.store.batch():
+                with self.store.batch(defer_sync=True):
                     for receipt in self.store.agy_records('receipt', sid):
                         if receipt['generation'] != record['generation'] or receipt.get('responded'):
                             continue
@@ -2268,7 +2261,7 @@ class Runtime:
             return
         if not named:
             return  # An empty or missing named-update history does not disprove the latch.
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             record.pop('protocol_unknown_reason')
             self.store.agy_event(record['host_uuid'], record['generation'], 'native identity mismatch retracted',
                 {'reason': reason, 'native_session_id': native, 'stream': 'stdout',
@@ -2596,13 +2589,15 @@ class Runtime:
                              event, payload.get('initialNumSteps'), payload.get('invocationNum'), sha(raw.encode())]).encode())
         old = self.store.agy_get('hook', sid, key)
         if old:
+            if self.host.syncer is not None:
+                await self.host.syncer.durable()  # a stored response is returned only once it is on disk (R5)
             # Only the original hook process owns the exact response. A new
             # callback process after a possible return cannot blindly insert again.
             if old['instance_id'] == instance_id:
                 return {'callback_id': key, 'response_text': old['response_text']}
             return {'callback_id': key, 'response_text': '{}', 'duplicate_response_owner': True}
         run = Path(record['run_dir'])
-        offset = _append(run / 'hooks.bin', raw.encode() + b'\n')
+        offset = self.store.append_raw(run / 'hooks.bin', 'hooks', raw.encode() + b'\n')
         cursor = self.store.agy_event(sid, generation, 'native hook', {
             'event': event, 'offset': offset, 'bytes': len(raw.encode()) + 1, 'callback_id': key})
         hook = {'callback_id': key, 'instance_id': instance_id, 'raw_sha256': fingerprint, 'generation': generation,
@@ -2685,7 +2680,7 @@ class Runtime:
         hook['response_sha256'] = sha(hook['response_text'].encode())
         self.store.agy_put('hook', sid, hook, key)
         if self.host.syncer is not None:
-            await self.host.syncer.durable()
+            await self.host.syncer.durable()  # the response, before it is returned (R5)
         return {'callback_id': key, 'response_text': hook['response_text']}
 
     # @beacon[
@@ -2959,6 +2954,7 @@ class Runtime:
             session.record.update(state='closing', close_requested_at=time.time(),
                                   close_authority=authority.strip() if isinstance(authority, str) and authority.strip() else None)
             session.save()
+            await session.durable()  # the closing record is on disk before ACP session/close (part 1 R5)
             try:
                 await asyncio.wait_for(session.close(), timeout=timeout)
             except TimeoutError:
@@ -3129,7 +3125,7 @@ class Runtime:
                 'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
                 'snapshots': snapshots,
             }
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):
                 self.store.agy_put('execution', host_uuid, record)
                 for item in child_unresolved:
                     self.store.agy_put('result', host_uuid, item, item['result_id'])
@@ -3234,7 +3230,7 @@ class Runtime:
                 'source_reason': (reconciled['source'] or {}).get('reason'),
                 'attached_prior_last_step': (reconciled['source'] or {}).get('attached_prior_last_step'),
             }
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):
                 self.store.agy_put('execution', sid, record)
                 self.store.agy_event(sid, new_gen, f'native {mode} registered', {
                     'prior_generation': prior_gen,
