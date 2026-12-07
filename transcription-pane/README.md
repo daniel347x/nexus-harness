@@ -30,7 +30,12 @@ shows View, and View's Show in conversation shows a hidden conversation again. E
 nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **agy acp --login (WSL)**, under the desktop header's title and always visible, copies the Neon sign-in command
-in one click; paste it in a WSL terminal. The separate **#** button immediately to its left counts the machine's
+in one click; paste it in a WSL terminal. Reading the existing cached Neon account batch (no extra poll), it turns
+orange on a gradient—growing slightly larger and glowing brighter, and pulsing at ≥90% used with ≥50% shortfall—when
+the active Neon account's weekly use is ≥60% and its week-average pace would run out before the deterministic weekly
+reset; safe pace, brief spikes, unknown, stale and erroring readings stay quiet, and the hover text reports room left,
+reset, pace run-out, the 5h window, or why no warning is shown (browser-only; a page reload activates it). The separate
+**#** button immediately to its left counts the machine's
 live processes whose executable is exactly `agy` or a path ending `/agy`, through `oc.sh neon_close --open --json`.
 It shows **0 Neon sessions open: safe to sign in**, or the nonzero count and **not safe to sign in**, in large text,
 then names each process by program handle and phrase, a known standing role, or **quick session**. An unmatched
