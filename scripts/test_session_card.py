@@ -129,8 +129,9 @@ NEON_ROWS = [
       'occupied': (False, '§3.7 row 7: unknown work coverage is occupied')}),
     ('U5 gone owner without evidence', {'owner': 'gone'}, {},
      {'process': {'state': 'absent', 'ready': False, 'absence_proved': False}},
-     (None, 'gone', True, 'done', False),
-     {'close': (None, '§3.7 row 2: may_close answers gone for an absent process')}),
+     ('account_unknown', 'gone', True, 'done', False),
+     {'send': (None, '§3.7 rev 2.5: an absent Neon card with no stamped account answers account_unknown'),
+      'close': (None, '§3.7 row 2: may_close answers gone for an absent process')}),
     ('U5 retained native schedule', {'native_schedules': [{'tool_call_id': 'fixture schedule'}]}, {},
      {'schedule': {'calls': [{'key': 'hook:fixture schedule', 'generation': 1, 'kind': 'unknown',
                               'source': 'hook'}]}},
@@ -148,8 +149,9 @@ NEON_ROWS = [
                                                        'process_witness': WITNESS,
                                                        'run_dir': '/fixture/generation-1'}, {},
      {'process': {'state': 'absent', 'ready': False, 'absence_proved': True}},
-     (None, 'gone', False, 'done', False),
-     {'close': (None, '§3.7 row 2: may_close answers gone for an absent process'),
+     ('account_unknown', 'gone', False, 'done', False),
+     {'send': (None, '§3.7 rev 2.5: an absent Neon card with no stamped account answers account_unknown'),
+      'close': (None, '§3.7 row 2: may_close answers gone for an absent process'),
       'settled': (True, '§3.3: settled needs an alive process; a closed one is gone, not settled')}),
     ('A2 task ended, wake not consumed', {'wake_pending': True}, {}, {'work': {'wake': 'pending'}},
      ('wake_due', 'wake_due', True, 'waiting', False), {}),
@@ -216,8 +218,10 @@ def test_the_named_neon_differences_are_exactly_these():
     assert named == {
         ('U5 pending input', 'send'), ('U5 pending input', 'close'), ('U5 pending input', 'phase'),
         ('U5 pending delivery observation', 'close'), ('U5 pending delivery observation', 'occupied'),
+        ('U5 gone owner without evidence', 'send'),
         ('U5 gone owner without evidence', 'close'), ('U5 retained native schedule', 'settled'),
         ('U1 ownership unknown', 'send'), ('U1 ownership unknown', 'close'),
+        ('U1 idle work with closed owner, absence proved', 'send'),
         ('U1 idle work with closed owner, absence proved', 'close'),
         ('U1 idle work with closed owner, absence proved', 'settled'),
         ('A1 a terminal error, in any words', 'settled'),
@@ -435,7 +439,9 @@ SEND_RULES = [
     ({'forgotten': {'at': 1.0, 'decider': None}}, 'forgotten', False),
     ({'close': {'state': 'closing'}}, 'closing', False),
     ({'writer': {'behind': True}}, 'unknown', False),
-    ({'process': {'state': 'absent'}}, None, True),
+    ({'process': {'state': 'absent'}}, 'account_unknown', False),
+    ({'process': {'state': 'absent'}, 'account': {'identity': 'a' * 16, 'label': 'neon:personal'}}, None, True),
+    ({'runtime': 'claude', 'process': {'state': 'absent'}}, None, True),
     ({'process': {'state': 'starting'}}, 'not_ready', False),
     ({'process': {'state': 'draining'}}, 'not_ready', False),
     ({'process': {'ready': False}}, 'not_ready', False),
@@ -655,8 +661,8 @@ def test_rule_c(labels, role, expected):
 def test_every_key_is_present_and_unstated_facts_read_unknown():
     bare = sc.card(id=AGY, runtime='neon', store=STORE)
     assert set(bare) == {'format', 'id', 'runtime', 'native_id', 'generation', 'class', 'identity', 'labels',
-                         'process', 'turn', 'episode', 'work', 'schedule', 'settled_since', 'close', 'holds',
-                         'items', 'faults', 'forgotten', 'unknown', 'store', 'version', 'updated_at'}
+                         'account', 'process', 'turn', 'episode', 'work', 'schedule', 'settled_since', 'close',
+                         'holds', 'items', 'faults', 'forgotten', 'unknown', 'store', 'version', 'updated_at'}
     assert bare['unknown'] == ['owner', 'turn', 'episode', 'work_coverage', 'wake', 'schedule_coverage']
     assert (sc.phase(bare), sc.settled(bare), sc.socket_occupied(bare)) == ('unknown', False, True)
     assert sc.may_close(bare, mode='operator')['code'] == 'owner_uncertain'

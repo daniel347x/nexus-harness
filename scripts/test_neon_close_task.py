@@ -42,9 +42,16 @@ class Process:
 
 
 def native(feed, monkeypatch, tmp_path):
+    fixture_acct = {'identity': 'a' * 16, 'label': 'neon:fixture'}
+    feed.login_account_reader = lambda: dict(fixture_acct)
+    feed.store.meta_put('lifecycle.neon_gate', {
+        'state': 'open', 'epoch': 1, 'account': dict(fixture_acct),
+        'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
+    })
     record = execution(process_witness=copy.deepcopy(PROOF), pid=PROOF['pid'], run_dir=str(tmp_path),
                        labels={'kind': 'seat'}, schedule_scan={'requests': {}, 'prefix_through': -1},
                        schedule_denied=[],
+                       account={**fixture_acct, 'read_at': 1.0},
                        turned_generation=1)
     put(feed, record)
     feed.host.changed, feed.host.syncer = asyncio.Event(), None

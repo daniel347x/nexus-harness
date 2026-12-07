@@ -22,12 +22,26 @@ import re
 import secrets
 import shlex
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 import uuid
 
-from . import agy_reads, channels
+from . import agy_reads, census, channels
+from .errors import (
+    ACCOUNT_MISMATCH,
+    ACCOUNT_NOT_EXPECTED,
+    ACCOUNT_UNKNOWN,
+    LOGIN_CHANGED,
+    NEON_GATE_CLOSED,
+    NOT_QUIET,
+    QUOTA_UNREAD,
+    VALIDATION_REQUIRED,
+    coded,
+    error_code,
+)
 from .agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
 from .agy_observer_worker import CODE as OBSERVER_CODE, WorkerLink, decode_frame
@@ -61,6 +75,382 @@ ORDER_RETRY_S = 30  # a failed kept-order computation is retried after this long
 SCHEDULE_DENY_HONOURED = True  # M1 on native 1.5.25: docs/measurements/host-reaper/m1-h2-3-schedule-deny.json.
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 OUTPUT_BYTES_RESTART_SETTLEMENT = True  # M7: the idle frontend was silent for 20 minutes.
+NEON_GATE_META_KEY = 'lifecycle.neon_gate'
+QUOTA_READ_TIMEOUT_S = 30
+_KEEP = object()
+_QUOTA_STRIP_ENV = frozenset({
+    'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI',
+    'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_ACCESS_TOKEN',
+    'GEMINI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL',
+})
+_VALIDATION_NEXT_STEP = (
+    'Google requires account verification (403 VALIDATION_REQUIRED). Open validation_url and complete '
+    "Google's verification, then run gate open again; the first quota read on the new login must succeed "
+    'before the quiesce lifts.'
+)
+
+
+def _account_identity(email: str) -> str:
+    return hashlib.sha256(email.strip().lower().encode('utf-8')).hexdigest()[:16]
+
+
+def _valid_email(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped or any(ch.isspace() for ch in stripped) or stripped.count('@') != 1:
+        return None
+    local, domain = stripped.split('@', 1)
+    if not local or not domain or '.' not in domain:
+        return None
+    return stripped.lower()
+
+
+def _public_account(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    identity, label = value.get('identity'), value.get('label')
+    if isinstance(identity, str) and identity and isinstance(label, str) and label:
+        return {'identity': identity, 'label': label}
+    return None
+
+
+def _is_known_account(value) -> bool:
+    acct = _public_account(value)
+    return bool(
+        acct and len(acct['identity']) == 16 and all(c in '0123456789abcdef' for c in acct['identity'])
+        and acct['label'].startswith('neon:') and acct['label'] != 'neon:unknown'
+    )
+
+
+def _ensure_scripts_path():
+    scripts_dir = str(SCRIPTS)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+
+def _load_neon_enrollments(registry_path=None):
+    _ensure_scripts_path()
+    import oc_subscriptions
+    try:
+        rows, _ = oc_subscriptions._validate_file(oc_subscriptions.registry_path(registry_path))
+    except (oc_subscriptions.RegistryError, OSError) as exc:
+        return {}, {}, f'registry_unreadable:{type(exc).__name__}'
+    by_email, by_label = {}, {}
+    for row in rows:
+        if row.provider != 'neon' or row.label in ('host', 'unattributed'):
+            continue
+        email = _valid_email(row.credentials[0].get('id') if row.credentials else None)
+        if email:
+            ref = f'neon:{row.label}'
+            by_email[email] = ref
+            by_label[ref] = email
+    return by_email, by_label, None
+
+
+def enrolled_neon_account(label_ref: str, *, registry_path=None) -> dict | None:
+    """Resolve an enrolled ``neon:<label>`` to its currently enrolled ``{identity, label}`` (never the email)."""
+    if not isinstance(label_ref, str) or not label_ref.startswith('neon:'):
+        return None
+    label = label_ref[len('neon:'):]
+    if not label or label in ('host', 'unattributed', 'unknown'):
+        return None
+    _, by_label, err = _load_neon_enrollments(registry_path)
+    if err is not None:
+        return None
+    email = by_label.get(label_ref)
+    if not email:
+        return None
+    return {'identity': _account_identity(email), 'label': label_ref}
+
+
+def _read_login_json(path: Path, *, retry_delay: float = 0.1):
+    """Read the Neon login JSON with one retry after 100 ms for a file caught mid-write; never keep token bytes."""
+    last_error = None
+    for attempt in range(2):
+        try:
+            raw = path.read_text(encoding='utf-8')
+            data = json.loads(raw)
+        except FileNotFoundError as exc:
+            last_error = exc
+        except (OSError, ValueError) as exc:
+            last_error = exc
+        else:
+            if not isinstance(data, dict):
+                return None, 'login_not_json_object'
+            return data, None
+        if attempt == 0 and retry_delay > 0:
+            time.sleep(retry_delay)
+    if isinstance(last_error, FileNotFoundError):
+        return None, 'login_file_missing'
+    if isinstance(last_error, ValueError):
+        return None, 'login_json_invalid'
+    return None, f'login_unreadable:{type(last_error).__name__}'
+
+
+# @beacon[
+#   id=opc@antigravity.login_account,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=The one reader of the Neon login's account: agy's login file read as JSON, id_token_email by its key, mapped through the subscription registry to neon:label; unknown fails closed; never the token.,
+# ]
+def login_account(*, login_path=None, registry_path=None, retry_delay: float = 0.1) -> dict:
+    """Read the active Neon login account from ``id_token_email`` through the subscription registry (§4.8.2 (b)).
+
+    Returns ``{identity, label}`` on success (``identity`` = 16 hex of SHA-256 of lowercased address;
+    ``label`` = ``neon:<label>``). Never reads, logs, hashes or retains the ``token`` object or raw email.
+    Any missing/unreadable file, missing/non-address key or unenrolled address fails closed as ``neon:unknown``.
+    """
+    path = census.neon_login_path(login_path)
+    data, err = _read_login_json(path, retry_delay=retry_delay)
+    if err is not None:
+        return {
+            'identity': None, 'label': 'neon:unknown', 'reason': err,
+            'fix': 'sign in with `agy acp --login` and check `oc.sh neon_switch check`',
+        }
+    email = _valid_email(data.get('id_token_email'))
+    if email is None:
+        return {
+            'identity': None, 'label': 'neon:unknown', 'reason': 'missing_or_invalid_id_token_email',
+            'fix': 'verify the login file key `id_token_email` with `oc.sh neon_switch check`',
+        }
+    by_email, _, reg_err = _load_neon_enrollments(registry_path)
+    if reg_err is not None:
+        return {
+            'identity': None, 'label': 'neon:unknown', 'reason': reg_err,
+            'fix': 'repair subscriptions.json and enroll the Neon account with `oc.sh subscriptions enroll`',
+        }
+    label = by_email.get(email)
+    if label is None:
+        return {
+            'identity': None, 'label': 'neon:unknown', 'reason': 'unenrolled_account',
+            'fix': 'enroll this Neon account with `oc.sh subscriptions enroll neon:<label> --identity <email>`',
+        }
+    return {'identity': _account_identity(email), 'label': label}
+
+
+def check_binary_program_name(binary_path=None) -> dict:
+    """Upgrade check A4 (§4.8.2 (b)): verify the configured agy binary exists, is an executable ELF binary
+    (not a wrapper script that could exec another program name), and its basename is ``agy`` so
+    ``/proc/<pid>/comm`` still matches ``census.agy_processes``'s exact ``agy`` check. Never executes ``agy`` (N10)."""
+    path = Path(binary_path if binary_path is not None else CLI)
+    name = path.name
+    if not path.exists():
+        return {
+            'ok': False, 'path': str(path), 'program_name': name, 'expected': 'agy',
+            'is_elf': None, 'reason': 'binary_missing',
+            'fix': 'verify antigravity.CLI points to the installed agy binary',
+        }
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return {
+            'ok': False, 'path': str(path), 'program_name': name, 'expected': 'agy',
+            'is_elf': None, 'reason': 'binary_not_executable',
+            'fix': 'verify antigravity.CLI is an executable agy binary',
+        }
+    try:
+        with path.open('rb') as handle:
+            magic = handle.read(4)
+    except OSError as exc:
+        return {
+            'ok': False, 'path': str(path), 'program_name': name, 'expected': 'agy',
+            'is_elf': None, 'reason': f'binary_unreadable:{type(exc).__name__}',
+            'fix': 'verify read permissions on the agy binary',
+        }
+    is_elf = (magic == b'\x7fELF')
+    try:
+        resolved_name = path.resolve().name
+    except OSError:
+        resolved_name = name
+    if name != 'agy':
+        return {
+            'ok': False, 'path': str(path), 'program_name': name, 'resolved_name': resolved_name,
+            'expected': 'agy', 'is_elf': is_elf,
+            'reason': f'binary_program_name_changed:{name}',
+            'fix': 'update census.agy_processes and antigravity.CLI for the renamed binary before opening the gate',
+        }
+    if not is_elf:
+        return {
+            'ok': False, 'path': str(path), 'program_name': name, 'resolved_name': resolved_name,
+            'expected': 'agy', 'is_elf': False,
+            'reason': 'binary_not_elf_wrapper',
+            'fix': 'agy is no longer a direct ELF executable; verify /proc/<pid>/comm stays agy before opening the gate',
+        }
+    return {
+        'ok': True, 'path': str(path), 'program_name': name, 'resolved_name': resolved_name,
+        'expected': 'agy', 'is_elf': True, 'reason': None, 'fix': None,
+    }
+
+
+def check_login_structure(*, login_path=None, registry_path=None, agy_version=None, binary_path=None) -> dict:
+    """Upgrade check (§4.8.2 (b), rev 2.6 A4): inspect login JSON key names/types (never values),
+    confirm ``id_token_email`` maps to an enrolled label, and confirm the binary's program name is still ``agy``."""
+    path = census.neon_login_path(login_path)
+    binary = check_binary_program_name(binary_path)
+    data, err = _read_login_json(path, retry_delay=0.1)
+    checked_at = time.time()
+    if err is not None:
+        return {
+            'ok': False, 'agy_version': agy_version, 'checked_at': checked_at,
+            'structure': {}, 'expected_key': 'id_token_email', 'has_expected_key': False,
+            'binary': binary,
+            'account': {'identity': None, 'label': 'neon:unknown'},
+            'reason': f'{err} (expected JSON key id_token_email)',
+            'fix': 'sign in with `agy acp --login` and re-run `oc.sh neon_switch check`',
+        }
+    structure = {str(key): type(val).__name__ for key, val in data.items()}
+    has_key = 'id_token_email' in data and _valid_email(data.get('id_token_email')) is not None
+    acct = login_account(login_path=path, registry_path=registry_path, retry_delay=0)
+    if not has_key:
+        return {
+            'ok': False, 'agy_version': agy_version, 'checked_at': checked_at,
+            'structure': structure, 'expected_key': 'id_token_email', 'has_expected_key': False,
+            'binary': binary,
+            'account': {'identity': None, 'label': 'neon:unknown'},
+            'reason': 'expected key id_token_email is missing or not an email string in the login JSON',
+            'fix': 'agy may have renamed id_token_email; update login_account() before opening the Neon gate',
+        }
+    if not _is_known_account(acct):
+        return {
+            'ok': False, 'agy_version': agy_version, 'checked_at': checked_at,
+            'structure': structure, 'expected_key': 'id_token_email', 'has_expected_key': True,
+            'binary': binary,
+            'account': {'identity': None, 'label': 'neon:unknown'},
+            'reason': f"id_token_email did not map to an enrolled Neon label ({acct.get('reason')})",
+            'fix': acct.get('fix'),
+        }
+    if not binary['ok']:
+        return {
+            'ok': False, 'agy_version': agy_version, 'checked_at': checked_at,
+            'structure': structure, 'expected_key': 'id_token_email', 'has_expected_key': True,
+            'binary': binary,
+            'account': {'identity': acct['identity'], 'label': acct['label']},
+            'reason': binary['reason'],
+            'fix': binary['fix'],
+        }
+    return {
+        'ok': True, 'agy_version': agy_version, 'checked_at': checked_at,
+        'structure': structure, 'expected_key': 'id_token_email', 'has_expected_key': True,
+        'binary': binary,
+        'account': {'identity': acct['identity'], 'label': acct['label']},
+        'reason': None, 'fix': None,
+    }
+
+
+def _session_account_stamp(record, *, mode=None) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    direct = _public_account(record.get('account'))
+    if direct is not None:
+        return direct
+    # If the last generation was refused before spawn (no_process), keep the conversation's prior spawned stamp.
+    if mode in ('resume', 'load') and (record.get('close') or {}).get('finished_by') == 'no_process':
+        for entry in reversed(record.get('generation_history') or ()):
+            if not isinstance(entry, dict):
+                continue
+            hist_acct = _public_account(entry.get('account'))
+            if hist_acct is not None:
+                return hist_acct
+            if (entry.get('close') or {}).get('finished_by') != 'no_process':
+                break
+    return None
+
+
+def _quota_projection(value):
+    """Keep public quota containers and scalar fields only; never credentials, tokens or email addresses."""
+    scalar_fields = {'status', 'name', 'label', 'title', 'id', 'type', 'window', 'plan_tier',
+                     'remaining_fraction', 'remaining_amount', 'reset_time', 'reset_in_seconds', 'disabled'}
+    if isinstance(value, list):
+        return [_quota_projection(row) for row in value if isinstance(row, (dict, list))]
+    if not isinstance(value, dict):
+        return None
+    return {key: _quota_projection(item) if isinstance(item, (dict, list)) else item
+            for key, item in value.items()
+            if key.lower() not in {'token', 'access_token', 'refresh_token', 'credentials', 'authorization',
+                                   'password', 'secret', 'path', 'content', 'email', 'id_token_email'}
+            and (isinstance(item, (dict, list)) or key in scalar_fields)}
+
+
+def _find_error_info(obj):
+    if isinstance(obj, dict):
+        at_type = obj.get('@type')
+        if (isinstance(at_type, str) and 'google.rpc.ErrorInfo' in at_type
+                and obj.get('reason') == 'VALIDATION_REQUIRED'):
+            meta = obj.get('metadata') if isinstance(obj.get('metadata'), dict) else {}
+            url = meta.get('validation_url') or obj.get('validation_url')
+            url = url if isinstance(url, str) and url.startswith(('https://', 'http://')) else None
+            domain = obj.get('domain') if isinstance(obj.get('domain'), str) else None
+            return {'reason': 'VALIDATION_REQUIRED', 'domain': domain, 'validation_url': url}
+        for val in obj.values():
+            found = _find_error_info(val)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_error_info(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_validation_required(*texts):
+    """Decode only typed ``google.rpc.ErrorInfo`` JSON objects with ``reason == 'VALIDATION_REQUIRED'`` (d2, rev 2.6)."""
+    decoder = json.JSONDecoder()
+    for text in texts:
+        if not isinstance(text, str) or 'ErrorInfo' not in text:
+            continue
+        pos = 0
+        while True:
+            idx = text.find('{', pos)
+            if idx < 0:
+                break
+            try:
+                parsed, end = decoder.raw_decode(text, idx)
+            except ValueError:
+                pos = idx + 1
+                continue
+            found = _find_error_info(parsed)
+            if found is not None:
+                return found
+            pos = max(end, idx + 1)
+    return None
+
+
+def _validate_open_quota_payload(raw_quota, observed_at):
+    """A2 (§4.8.2 d4): first read counts only with Gemini Models group carrying 5h and weekly
+    remaining_fraction and reset_time. Works standalone without requiring H2.6 to be merged first."""
+    _ensure_scripts_path()
+    import oc_usage_neon
+    parsed = oc_usage_neon.parse_native_quota(raw_quota, observed_at)
+    windows = parsed.get('windows') or []
+    by_id = {row.get('id'): row for row in windows if isinstance(row, dict)}
+    for wid in ('5h', 'weekly'):
+        row = by_id.get(wid)
+        if row is None:
+            raise ValueError(f'missing {wid} Gemini Models bucket')
+        if row.get('resets_at') is None or row.get('resets_at') <= 0:
+            raise ValueError(f'missing {wid} reset_time')
+    return parsed
+
+
+def _wait_quota_process(proc, log_path: Path, timeout: float):
+    """Wait off the host loop for one spawned quota_read process; capture stdout, stderr and private log."""
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        stdout, stderr = proc.communicate()
+    log_text = ''
+    try:
+        if log_path.is_file():
+            log_text = log_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        log_text = ''
+    return proc.returncode, stdout or '', stderr or '', log_text, timed_out
 
 
 def _clock_snapshot(record):
@@ -801,6 +1191,8 @@ class Native:
         self.on_channels = False
         self.adopted = False
         self._replaying_load = False
+        self._admitted_account = None
+        self._source_account_record = None
         self.catchup = {name: asyncio.Event() for name in ('stdout', 'stderr')}
         record.setdefault('schedule_denied', [])
         for schedule in record.get('native_schedules') or []:
@@ -880,14 +1272,30 @@ class Native:
         if self.host.syncer is not None:
             await self.host.syncer.durable()
 
+    async def _refuse_setup(self, code: str, reason: str):
+        """End a setup refused inside the spawn section or at ready with no input written (§4.8.2 (b), (c))."""
+        from . import close_task
+        from session_card import decider
+        self._admitted_account = None
+        ref = f'setup_refused:{code}'
+        self.record.update(state='setup failed', terminal_error=terminal_error(reason))
+        self.record['start_failure'] = {
+            'code': ref, 'never_written': True, 'closed': False, 'reason': reason}
+        self.record['close'] = {
+            'state': 'closing', 'generation': self.record['generation'],
+            'decider': decider('collector', ref, attested=True)}
+        self.save()
+        await self.durable()
+        close_task.start(self.runtime, self, first_step='terminate')
+
     # @beacon[
     #   id=opc-neon-host@Native.setup,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Spawn the witnessed frontend and verify ACP choices; successful setup arms the one owner observer for this generation's initial work facts, while every failure before ready enters the host-owned close at terminate without replay.,
+    #   comment=Spawn the witnessed frontend only inside Runtime.spawn_lock after re-checking the gate and account and durably stamping record.account, run the agy upgrade check after initialize, re-read the login at ready before any input, and enter host-owned close on any refusal or failure.,
     # ]
     async def setup(self):
-        """Bind and verify before any prompt; every failed setup ends through the same host-owned close."""
+        """Bind and verify before any prompt; every failed or refused setup ends through the host-owned close."""
         try:
             self.record.update(state='starting')
             self.save()
@@ -910,19 +1318,44 @@ class Native:
                                             'sha256': self.record['native_config_sha256']})
             self.save()
             await self.durable()
-            spawn = dict(run_dir=self.record['run_dir'], cwd=self.record['cwd'],
-                         env=config['env'], lock_fd=self.lock_fd)
-            if transport == 'channels':
-                try:
-                    self.process = channels.spawn(config['argv'], **spawn)
-                    self.on_channels = True
-                except channels.SetupError as error:
-                    # Only a proved pre-spawn preparation failure may take pipes.
-                    self.record['channels_off_reason'] = 'channel preparation failed before spawn: ' + type(error).__name__
-            if self.process is None:
-                self.process = await channels.spawn_pipes(config['argv'], **spawn)
-                self.record.setdefault('channels_off_reason', config.get('safe', {}).get(
-                    'channels_off_reason', 'this frontend uses legacy pipes'))
+            origin_op = self.record.get('origin_operation', 'launch')
+            account_ref = (self._source_account_record
+                           if origin_op in ('fork', 'resume', 'load') else self.record)
+            try:
+                async with self.runtime.spawn_lock:
+                    verified = await self.runtime.admit_generation(
+                        origin_op,
+                        account_ref,
+                        _in_spawn_lock=True,
+                        _admitted_account=self._admitted_account,
+                    )
+                    self.record['account'] = {
+                        'identity': verified['identity'],
+                        'label': verified['label'],
+                        'read_at': time.time(),
+                    }
+                    self.save()
+                    await self.durable()
+                    spawn = dict(run_dir=self.record['run_dir'], cwd=self.record['cwd'],
+                                 env=config['env'], lock_fd=self.lock_fd)
+                    if transport == 'channels':
+                        try:
+                            self.process = channels.spawn(config['argv'], **spawn)
+                            self.on_channels = True
+                        except channels.SetupError as error:
+                            # Only a proved pre-spawn preparation failure may take pipes.
+                            self.record['channels_off_reason'] = (
+                                'channel preparation failed before spawn: ' + type(error).__name__)
+                    if self.process is None:
+                        self.process = await channels.spawn_pipes(config['argv'], **spawn)
+                        self.record.setdefault('channels_off_reason', config.get('safe', {}).get(
+                            'channels_off_reason', 'this frontend uses legacy pipes'))
+            except RuntimeError as refusal:
+                code = error_code(refusal)
+                if code in (NEON_GATE_CLOSED, LOGIN_CHANGED, ACCOUNT_UNKNOWN, ACCOUNT_MISMATCH):
+                    await self._refuse_setup(code, str(refusal))
+                    return
+                raise
             from .host import witness
             self.record.update(pid=self.process.pid, process_witness=witness(self.process.pid),
                                state='initializing', transport='channels' if self.on_channels else 'pipes')
@@ -937,6 +1370,10 @@ class Native:
                 'clientInfo': {'name': 'Engine Room native host', 'version': '1'}})
             self.record['native_capabilities'] = initialized.get('agentCapabilities', {})
             self.record['binary_version'] = (initialized.get('agentInfo') or {}).get('version')
+            version = self.record.get('binary_version')
+            if isinstance(version, str) and version and version != self.runtime._last_checked_agy_version:
+                self.runtime._last_checked_agy_version = version
+                self.runtime._login_check = await asyncio.to_thread(self.runtime._run_login_check, version)
             append = initialized.get('agentCapabilities', {}).get('_meta', {}).get(
                 'antigravity', {}).get('systemPrompt', {}).get('append')
             if append is not True:
@@ -1025,6 +1462,20 @@ class Native:
                         'state': 'unavailable', 'reason': type(error).__name__}
                 else:
                     self.record['workflowy_invocation_probe'] = self.capability
+            ready_acct = await asyncio.to_thread(self.runtime._read_login_account)
+            stamped = _public_account(self.record.get('account'))
+            if not _is_known_account(ready_acct):
+                await self._refuse_setup(
+                    ACCOUNT_UNKNOWN,
+                    f"Neon login became unknown before ready ({ready_acct.get('reason')})")
+                return
+            if not _is_known_account(stamped) or ready_acct['identity'] != stamped['identity']:
+                await self._refuse_setup(
+                    ACCOUNT_MISMATCH,
+                    f"Neon login changed from stamped {stamped['label'] if stamped else 'unknown'} "
+                    f"to {ready_acct['label']} before ready")
+                return
+            self._admitted_account = None
             self.record.update(state='ready', own_turn='idle', setup_complete=True)
             self.save()
             self.runtime._watch(self).unobserved = True
@@ -1722,7 +2173,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit one exact input durably before ACP: receipt then Syncer.durable then prompt; duplicate lookup precedes admission, and every new Send answers closing until the host-owned close ends, never reopening its generation.,
+    #   comment=Admit one exact input durably before ACP: duplicate lookup precedes admission, closing refuses SendBusy, the generation's account stamp is compared against the active login before writing any receipt (account_mismatch or account_unknown), then receipt commits before Syncer.durable and prompt.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
@@ -1748,6 +2199,7 @@ class Native:
             if (self.record.get('state') == 'closing' or self.record.get('close_pending')
                     or (self.record.get('close') or {}).get('state') == 'closing'):
                 raise SendBusy('closing', 'the native frontend is closing; the next input resumes a new generation')
+            await self.runtime.verify_send_account(self)
             if self.record.get('owner') != 'owned':
                 raise RuntimeError('native ownership is uncertain; no input was sent')
             if self.record.get('durability') != 'verified':
@@ -1802,7 +2254,8 @@ class Native:
         if not self.record.get('setup_complete') or self.record.get('owner') != 'owned':
             receipt.update(status='not admitted', reason=self.record.get('terminal_error', 'native setup unavailable'))
             failure = self.record.get('start_failure')
-            if failure and failure.get('code') == 'mcp_preload_failed':
+            if failure and (failure.get('code') == 'mcp_preload_failed'
+                            or str(failure.get('code', '')).startswith('setup_refused:')):
                 receipt.update(status='never written', admitted=False, written=False, possible_write=False,
                                write_intent=False, start_failure=copy.deepcopy(failure))
             self.store.agy_put('receipt', self.sid, receipt, mid)
@@ -2056,8 +2509,25 @@ class Runtime:
         self.watches = {}
         self.observer = _Observer()
         self.schedule_tasks = set()
+        # P2 rev 2.5 (§4.8.2): shared spawn lock for generation exec, gate mutations and quota_read.
+        self.spawn_lock = asyncio.Lock()
+        self._pending_open = None
+        self._last_login_account = None
+        self._login_check = None
+        self._last_checked_agy_version = None
+        self._validation_required = None
+        self.login_account_reader = None
+        self.enrolled_account_resolver = None
+        self.quota_popen = None
+        self.quota_save_hook = None
+        self.quota_open_hook = None
+        self._before_quota_spawn = None
+        self.proc_root = None
+        self.login_path = None
+        self.binary_path = None
 
     async def start(self):
+        self._ensure_gate_initialized()
         self.card_pool = ThreadPoolExecutor(max_workers=CARD_WORKERS, thread_name_prefix='agy-card')
         self.card_wake = asyncio.Event()
         if self.cards_woken:
@@ -2530,6 +3000,796 @@ class Runtime:
                 'last_error': observer.last_error,
                 'loop_ms_max': round(max(steps), 3) if steps else 0.0}
 
+    async def _durable(self):
+        barrier = getattr(self.host, 'syncer', None)
+        if barrier is not None:
+            await barrier.durable()
+
+    def _ensure_gate_initialized(self):
+        """R2-3 (§4.8.2 (c), §8): H2's first start creates the start gate closed (reason activation)."""
+        existing = self.store.meta_get(NEON_GATE_META_KEY)
+        if isinstance(existing, dict) and existing.get('state') in ('open', 'closed'):
+            return existing
+        from session_card import decider
+        initial = {
+            'state': 'closed',
+            'epoch': 1,
+            'account': None,
+            'at': time.time(),
+            'decider': decider('collector', 'activation', attested=True),
+            'reason': 'activation',
+        }
+        self.store.meta_put(NEON_GATE_META_KEY, initial)
+        return initial
+
+    def _get_gate(self):
+        gate = self.store.meta_get(NEON_GATE_META_KEY)
+        if not isinstance(gate, dict) or gate.get('state') not in ('open', 'closed'):
+            gate = self._ensure_gate_initialized()
+        gate.setdefault('epoch', 1)
+        gate.setdefault('account', None)
+        return gate
+
+    def _write_gate_locked(self, *, state: str, decider_obj: dict, reason: str, account=_KEEP):
+        """Write lifecycle.neon_gate in meta under spawn_lock, advancing epoch and voiding any pending open."""
+        current = self._get_gate()
+        updated = {
+            'state': state,
+            'epoch': int(current.get('epoch') or 0) + 1,
+            'account': current.get('account') if account is _KEEP else _public_account(account),
+            'at': time.time(),
+            'decider': copy.deepcopy(decider_obj),
+            'reason': reason,
+        }
+        self.store.meta_put(NEON_GATE_META_KEY, updated)
+        self._pending_open = None
+        return updated
+
+    def _read_login_account(self) -> dict:
+        acct = (self.login_account_reader() if self.login_account_reader is not None
+                else login_account(login_path=self.login_path))
+        if isinstance(acct, dict):
+            self._last_login_account = {
+                'identity': acct.get('identity'),
+                'label': acct.get('label') or 'neon:unknown',
+            }
+            return acct
+        self._last_login_account = {'identity': None, 'label': 'neon:unknown'}
+        return {'identity': None, 'label': 'neon:unknown', 'reason': 'invalid_reader_result', 'fix': ''}
+
+    def _resolve_enrolled_account(self, label_ref: str) -> dict | None:
+        if self.enrolled_account_resolver is not None:
+            return _public_account(self.enrolled_account_resolver(label_ref))
+        return enrolled_neon_account(label_ref)
+
+    def _run_login_check(self, agy_version=None) -> dict:
+        if self.login_account_reader is not None:
+            acct = self._read_login_account()
+            ok = _is_known_account(acct)
+            binary = check_binary_program_name(self.binary_path) if self.binary_path is not None else {
+                'ok': True, 'path': CLI, 'program_name': 'agy', 'expected': 'agy', 'is_elf': True,
+                'reason': None, 'fix': None}
+            overall = ok and binary['ok']
+            return {
+                'ok': overall, 'agy_version': agy_version, 'checked_at': time.time(),
+                'structure': {'id_token_email': 'str'} if ok else {},
+                'expected_key': 'id_token_email', 'has_expected_key': ok,
+                'binary': binary,
+                'account': {'identity': acct.get('identity'), 'label': acct.get('label', 'neon:unknown')},
+                'reason': None if overall else (acct.get('reason') if not ok else binary.get('reason')),
+                'fix': None if overall else (acct.get('fix') if not ok else binary.get('fix')),
+            }
+        return check_login_structure(login_path=self.login_path, agy_version=agy_version,
+                                     binary_path=self.binary_path)
+
+    def _resolve_operator_decider(self, decider_arg=None, binding=None, *, require_operator: bool = True) -> dict:
+        from session_card import decider as make_decider, lifetime_class
+        if binding is not None:
+            if not isinstance(binding, str) or not binding:
+                raise ValueError('private session binding must be a nonempty string')
+            digest = sha(binding.encode())
+            matched = None
+            for session in self.sessions.values():
+                expected = session.record.get('context_binding_hash')
+                if isinstance(expected, str) and secrets.compare_digest(digest, expected):
+                    matched = session.record
+                    break
+            if matched is None:
+                for session in getattr(self.host, 'sessions', {}).values():
+                    expected = session.record.get('context_binding_sha256')
+                    if isinstance(expected, str) and secrets.compare_digest(digest, expected):
+                        matched = session.record
+                        break
+            if matched is None:
+                raise ValueError('private session binding does not match any live session of this host')
+            cls = lifetime_class(matched.get('labels'), matched.get('role'))
+            return make_decider('manager' if cls == 'manager' else 'session',
+                                matched['execution_id'], attested=True)
+        if decider_arg is None:
+            resolved = make_decider('unknown')
+        elif isinstance(decider_arg, dict):
+            resolved = make_decider(decider_arg.get('kind'), decider_arg.get('ref'), attested=False)
+        else:
+            raise ValueError('decider must be a decider object')
+        if require_operator and resolved['kind'] in ('unknown', 'collector', 'keeper'):
+            raise ValueError(
+                f"operator act requires a decider other than unknown, collector or keeper, not {resolved['kind']!r}")
+        return resolved
+
+    # @beacon[
+    #   id=opc@Runtime.admit_generation,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=The one admission of a new Neon generation (launch, fork, resume, load): the start gate, the login's account from the one structured source, and the stamp; a refusal writes nothing.,
+    # ]
+    async def admit_generation(self, mode: str, record=None, *, _in_spawn_lock: bool = False,
+                               _admitted_account=None) -> dict:
+        """One admission for launch, fork, resume and load (§4.8.2 (b), (c)). Refusals write nothing for the session."""
+        from session_card import decider as make_decider
+
+        async def _check() -> dict:
+            gate = self._get_gate()
+            if gate.get('state') != 'open':
+                raise coded(
+                    RuntimeError(f"Neon start gate is closed ({gate.get('reason')})"),
+                    NEON_GATE_CLOSED,
+                    {'gate': copy.deepcopy(gate)},
+                )
+            current = await asyncio.to_thread(self._read_login_account)
+            if not _is_known_account(current):
+                raise coded(
+                    RuntimeError(f"Neon login account is unknown ({current.get('reason')}); {current.get('fix')}"),
+                    ACCOUNT_UNKNOWN,
+                    {'reason': current.get('reason'), 'fix': current.get('fix')},
+                )
+            gate_acct = _public_account(gate.get('account'))
+            if _admitted_account is not None:
+                expected_adm = _public_account(_admitted_account)
+                if not _is_known_account(expected_adm) or current['identity'] != expected_adm['identity']:
+                    if _is_known_account(gate_acct) and gate_acct['identity'] != current['identity']:
+                        self._write_gate_locked(
+                            state='closed',
+                            decider_obj=make_decider('collector', 'gate:login_changed', attested=True),
+                            reason=(f"login_changed: gate={gate_acct['label']}({gate_acct['identity']}) "
+                                    f"login={current['label']}({current['identity']})"),
+                        )
+                        await self._durable()
+                    raise coded(
+                        RuntimeError(
+                            f"Neon login changed from admitted {expected_adm['label'] if expected_adm else 'unknown'} "
+                            f"to {current['label']} before spawn"),
+                        ACCOUNT_MISMATCH,
+                        {'expected': expected_adm, 'actual': _public_account(current), 'mode': mode},
+                    )
+            if not _is_known_account(gate_acct):
+                raise coded(
+                    RuntimeError('Neon start gate has no enrolled account'),
+                    ACCOUNT_UNKNOWN,
+                    {'reason': 'gate_account_unknown',
+                     'fix': 'open the gate with `oc.sh neon_switch gate open --account neon:<label>`'},
+                )
+            if gate_acct['identity'] != current['identity']:
+                closed_gate = self._write_gate_locked(
+                    state='closed',
+                    decider_obj=make_decider('collector', 'gate:login_changed', attested=True),
+                    reason=(f"login_changed: gate={gate_acct['label']}({gate_acct['identity']}) "
+                            f"login={current['label']}({current['identity']})"),
+                )
+                await self._durable()
+                raise coded(
+                    RuntimeError(
+                        f"Neon login changed outside a switch (gate={gate_acct['label']}, "
+                        f"login={current['label']}); start gate closed"),
+                    LOGIN_CHANGED,
+                    {'gate': copy.deepcopy(closed_gate), 'expected': gate_acct, 'actual': _public_account(current)},
+                )
+            if mode in ('fork', 'resume', 'load'):
+                stamp = _session_account_stamp(record, mode=mode)
+                if not _is_known_account(stamp):
+                    raise coded(
+                        RuntimeError(f'cannot {mode}: session has no stamped Neon account; start a fresh seat'),
+                        ACCOUNT_UNKNOWN,
+                        {'reason': 'missing_stamp', 'mode': mode},
+                    )
+                if stamp['identity'] != current['identity']:
+                    raise coded(
+                        RuntimeError(
+                            f"cannot {mode}: session account ({stamp['label']}) differs from active login "
+                            f"({current['label']}); start a fresh seat"),
+                        ACCOUNT_MISMATCH,
+                        {'expected': stamp, 'actual': _public_account(current), 'mode': mode},
+                    )
+            return {'identity': current['identity'], 'label': current['label']}
+
+        if _in_spawn_lock:
+            return await _check()
+        async with self.spawn_lock:
+            return await _check()
+
+    async def verify_send_account(self, session) -> dict:
+        """Compare a live generation's account stamp with the active login before writing any Send receipt (§4.8.2 (b))."""
+        record = session.record
+        stamp = _public_account(record.get('account'))
+        if (stamp is None and not record.get('setup_complete')
+                and record.get('state') in ('registered', 'starting', 'initializing')):
+            stamp = _public_account(getattr(session, '_admitted_account', None))
+        if not _is_known_account(stamp):
+            raise coded(
+                RuntimeError('cannot send: session has no stamped Neon account; start a fresh seat'),
+                ACCOUNT_UNKNOWN,
+                {'reason': 'missing_stamp', 'mode': 'send'},
+            )
+        current = await asyncio.to_thread(self._read_login_account)
+        if not _is_known_account(current):
+            raise coded(
+                RuntimeError(f"cannot send: Neon login account is unknown ({current.get('reason')}); {current.get('fix')}"),
+                ACCOUNT_UNKNOWN,
+                {'reason': current.get('reason'), 'fix': current.get('fix'), 'mode': 'send'},
+            )
+        if stamp['identity'] != current['identity']:
+            raise coded(
+                RuntimeError(
+                    f"cannot send: session account ({stamp['label']}) differs from active login "
+                    f"({current['label']}); start a fresh seat"),
+                ACCOUNT_MISMATCH,
+                {'expected': stamp, 'actual': _public_account(current), 'mode': 'send'},
+            )
+        return {'identity': current['identity'], 'label': current['label']}
+
+    def neon_lifecycle_health(self) -> dict:
+        """In-memory ``health.lifecycle.neon`` (§4.8.2, §4.12, rev 2.6 A3/A5): gate record, host-closed flag,
+        last-read login, upgrade check, local validation_required state, and live sessions."""
+        from session_card import lifetime_class
+        live = []
+        for session in self.sessions.values():
+            rec = session.record
+            live.append({
+                'execution_id': rec['execution_id'],
+                'generation': rec.get('generation'),
+                'class': lifetime_class(rec.get('labels'), rec.get('role')),
+                'owner': rec.get('owner'),
+                'account': _public_account(rec.get('account')),
+                'settled_since': copy.deepcopy(rec.get('settled_since')),
+                'items': [row['reason'] for row in (rec.get('items') or ()) if row.get('disposed') is None],
+            })
+        gate = copy.deepcopy(self._get_gate())
+        host_closed = (gate.get('state') == 'closed'
+                       and (gate.get('decider') or {}).get('kind') == 'collector')
+        return {
+            'gate': gate,
+            'host_closed': host_closed,
+            'login_account': copy.deepcopy(self._last_login_account),
+            'login_check': copy.deepcopy(self._login_check),
+            'validation_required': copy.deepcopy(self._validation_required),
+            'live': live,
+        }
+
+    async def neon_quiet(self, *, include_login: bool = True) -> dict:
+        """Machine-wide quiet reading enriched with host witness/binding ownership, gate and stale records (§4.8.2 (a))."""
+        scan = await asyncio.to_thread(
+            census._agy_processes_scan,
+            proc_root=self.proc_root,
+            login_path=self.login_path,
+            include_binding_hash=True,
+        )
+        live_records = {}
+        for sid, session in self.sessions.items():
+            live_records[sid] = session.record
+        for row_sid, raw_body in self.store.db.execute(
+                "SELECT host_uuid, body FROM agy_records WHERE kind='execution' "
+                "AND json_extract(body, '$.owner') IN ('owned', 'unknown')"):
+            if row_sid not in live_records:
+                try:
+                    live_records[row_sid] = json.loads(raw_body)
+                except ValueError:
+                    continue
+        all_records = dict(live_records)
+        for proc in scan['processes']:
+            sess_eid = proc.get('session')
+            if isinstance(sess_eid, str) and sess_eid.startswith('agy-'):
+                try:
+                    sid = host_id(sess_eid)
+                except ValueError:
+                    sid = None
+                if sid and sid not in all_records:
+                    rec = self.store.agy_get('execution', sid)
+                    if rec is not None:
+                        all_records[sid] = rec
+
+        witness_map = {}
+        binding_map = {}
+        for rec in all_records.values():
+            acct = _public_account(rec.get('account'))
+            pw = rec.get('process_witness')
+            if isinstance(pw, dict) and pw.get('pid') is not None and pw.get('start_ticks') is not None:
+                witness_map[(int(pw['pid']), str(pw['start_ticks']))] = (rec, acct)
+            cbh = rec.get('context_binding_hash')
+            if isinstance(cbh, str) and cbh:
+                binding_map[cbh] = (rec, acct, rec.get('generation'))
+            for hist in rec.get('generation_history') or ():
+                if not isinstance(hist, dict):
+                    continue
+                h_cbh = hist.get('context_binding_hash')
+                if isinstance(h_cbh, str) and h_cbh:
+                    binding_map[h_cbh] = (rec, _public_account(hist.get('account')), hist.get('generation'))
+
+        seen_eids = set()
+        for proc in scan['processes']:
+            bhash = proc.pop('_binding_hash', None)
+            key = ((int(proc['pid']), str(proc['start_ticks']))
+                   if proc.get('start_ticks') is not None else None)
+            if key is not None and key in witness_map:
+                rec, acct = witness_map[key]
+                proc['known'] = True
+                proc['owner'] = 'host'
+                proc['session'] = proc['session'] or rec['execution_id']
+                proc['generation'] = proc['generation'] if proc['generation'] is not None else rec.get('generation')
+                proc['account'] = acct
+                seen_eids.add(rec['execution_id'])
+            elif bhash and bhash in binding_map:
+                rec, acct, gen = binding_map[bhash]
+                proc['known'] = True
+                proc['owner'] = 'host_orphan'
+                proc['session'] = proc['session'] or rec['execution_id']
+                proc['generation'] = proc['generation'] if proc['generation'] is not None else gen
+                proc['account'] = acct
+                seen_eids.add(rec['execution_id'])
+            else:
+                proc['known'] = False
+                proc['owner'] = 'outside'
+                proc['account'] = None
+
+        stale = []
+        for rec in live_records.values():
+            if (rec.get('close') or {}).get('state') == 'closed':
+                continue
+            eid = rec.get('execution_id')
+            if eid and eid not in seen_eids:
+                stale.append({
+                    'execution_id': eid,
+                    'generation': rec.get('generation'),
+                    'owner': rec.get('owner'),
+                    'pid': rec.get('pid'),
+                    'account': _public_account(rec.get('account')),
+                })
+
+        scan['gate'] = copy.deepcopy(self._get_gate())
+        scan['stale'] = stale
+        if include_login:
+            acct = await asyncio.to_thread(self._read_login_account)
+            scan['login_account'] = {'identity': acct.get('identity'), 'label': acct.get('label', 'neon:unknown')}
+        return scan
+
+    async def quota_read(self, *, token=None, _open_token=None) -> dict:
+        """Spawn ``agy --log-file <tmp> usage --json`` inside Runtime.spawn_lock and wait off the loop (§4.8.2 (d) d5)."""
+        if self._before_quota_spawn is not None:
+            res = self._before_quota_spawn()
+            if asyncio.iscoroutine(res):
+                await res
+        from .launch import _PARENT_SESSION_ENV_NAMES
+        tmpdir = tempfile.TemporaryDirectory(prefix='agy-quota-')
+        log_path = Path(tmpdir.name) / 'usage.log'
+        try:
+            async with self.spawn_lock:
+                gate = self._get_gate()
+                supplied = _open_token if _open_token is not None else token
+                if supplied is not None:
+                    pending = self._pending_open
+                    pending_tok = pending.get('token') if isinstance(pending, dict) else None
+                    matched = False
+                    if (gate.get('state') == 'closed' and isinstance(pending, dict)
+                            and isinstance(pending_tok, dict)
+                            and pending_tok.get('epoch') == gate.get('epoch')
+                            and pending_tok.get('used') is False):
+                        if _open_token is not None:
+                            matched = (pending_tok is _open_token
+                                       and _open_token.get('epoch') == gate.get('epoch'))
+                        elif isinstance(token, dict):
+                            tok_open = token.get('open')
+                            matched = (isinstance(tok_open, str)
+                                       and secrets.compare_digest(tok_open, pending['open'])
+                                       and token.get('epoch') == gate.get('epoch'))
+                        elif isinstance(token, str) and token:
+                            matched = secrets.compare_digest(token, pending['open'])
+                    if not matched:
+                        raise coded(
+                            RuntimeError('quota_read verification token is invalid, used, or superseded by a gate change'),
+                            NEON_GATE_CLOSED,
+                            {'gate': copy.deepcopy(gate)},
+                        )
+                    pending_tok['used'] = True
+                elif gate.get('state') != 'open':
+                    raise coded(
+                        RuntimeError(f"Neon start gate is closed ({gate.get('reason')}); quota read skipped"),
+                        NEON_GATE_CLOSED,
+                        {'gate': copy.deepcopy(gate)},
+                    )
+                env = {
+                    key: value for key, value in os.environ.items()
+                    if key not in _QUOTA_STRIP_ENV and key not in _PARENT_SESSION_ENV_NAMES
+                    and not key.startswith(('CC_CONTEXT_', 'AGY_CONTEXT_'))
+                }
+                # --log-file is a root agy flag; agy rejects it after the `usage` subcommand (exit 2).
+                argv = [CLI, '--log-file', str(log_path), 'usage', '--json']
+                popen = self.quota_popen or subprocess.Popen
+                proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env)
+            returncode, stdout, stderr, log_text, timed_out = await asyncio.to_thread(
+                _wait_quota_process, proc, log_path, QUOTA_READ_TIMEOUT_S)
+        finally:
+            tmpdir.cleanup()
+
+        if timed_out:
+            raise coded(
+                RuntimeError(f'native quota command timed out after {QUOTA_READ_TIMEOUT_S}s'),
+                QUOTA_UNREAD,
+                {'reason': 'timeout'},
+            )
+        if returncode != 0:
+            validation = _extract_validation_required(log_text, stderr, stdout)
+            if validation is not None:
+                vurl = validation.get('validation_url')
+                error_info = {
+                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                    'reason': validation['reason'],
+                    'domain': validation.get('domain'),
+                    'metadata': {'validation_url': vurl} if vurl else {},
+                    'validation_url': vurl,
+                }
+                extra = {
+                    'error_info': error_info,
+                    'invocation_owned': True,
+                    'validation_url': vurl,
+                    'next_step': _VALIDATION_NEXT_STEP,
+                }
+                if _open_token is None and token is None:
+                    self._validation_required = {
+                        'account': copy.deepcopy(self._last_login_account),
+                        'observed_at': time.time(),
+                        'error_info': copy.deepcopy(error_info),
+                        'validation_url': vurl,
+                        'next_step': _VALIDATION_NEXT_STEP,
+                    }
+                raise coded(
+                    RuntimeError(_VALIDATION_NEXT_STEP),
+                    VALIDATION_REQUIRED,
+                    extra,
+                )
+            raise coded(
+                RuntimeError(f'native quota command exited {returncode}; no diagnostic body was retained'),
+                QUOTA_UNREAD,
+                {'returncode': returncode},
+            )
+        try:
+            parsed = json.loads(stdout)
+        except ValueError as exc:
+            raise coded(
+                RuntimeError(f'native quota command returned invalid JSON ({type(exc).__name__})'),
+                QUOTA_UNREAD,
+                {'reason': 'invalid_json'},
+            )
+        projected = _quota_projection(parsed)
+        if not isinstance(projected, dict):
+            raise coded(
+                RuntimeError('native quota command returned non-object payload'),
+                QUOTA_UNREAD,
+                {'reason': 'invalid_payload'},
+            )
+        if _open_token is None and token is None and self._validation_required is not None:
+            self._validation_required = None
+        return projected
+
+    def _save_outgoing_quota(self, account) -> dict:
+        """Drain touch point for H2.6 (§4.8.2 (c), (d) d4): save the outgoing account's last quota reading."""
+        acct = _public_account(account)
+        if self.quota_save_hook is not None:
+            return self.quota_save_hook(acct)
+        try:
+            _ensure_scripts_path()
+            import oc_usage_neon
+        except ImportError:
+            return {'saved': False, 'account': acct, 'reason': 'meter_unavailable'}
+        save_for_drain = getattr(oc_usage_neon, 'save_for_drain', None)
+        if callable(save_for_drain):
+            reader = (lambda: dict(acct)) if acct is not None else None
+            return save_for_drain(login_account=reader)
+        hook = getattr(oc_usage_neon, 'save_outgoing_quota', None)
+        if callable(hook):
+            return hook(acct)
+        state = oc_usage_neon.native_state()
+        return {'saved': True, 'account': acct, 'last_success_at': state.get('last_success_at')}
+
+    def _record_open_quota(self, account, payload, observed_at, *, parsed=None, validation=None):
+        """Gate-open touch point for H2.6 (§4.8.2 (d) d4, rev 2.6): record attributed open read or validation state."""
+        acct = _public_account(account)
+        if self.quota_open_hook is not None:
+            return self.quota_open_hook(acct, payload, observed_at, parsed=parsed, validation=validation)
+        try:
+            _ensure_scripts_path()
+            import oc_usage_neon
+        except ImportError:
+            return None
+        first_read = getattr(oc_usage_neon, 'first_read_for_open', None)
+        if callable(first_read) and acct is not None:
+            if validation is not None:
+                val_cls = getattr(oc_usage_neon, 'ValidationRequiredError', None)
+                if val_cls is not None:
+                    def _raise_val():
+                        raise val_cls(
+                            validation_url=validation.get('validation_url'),
+                            error_info=validation.get('error_info'),
+                        )
+                    return first_read(expected_account=acct['label'], now=observed_at,
+                                      run=_raise_val, login_account=lambda: dict(acct))
+            elif payload is not None:
+                return first_read(expected_account=acct['label'], now=observed_at,
+                                  run=lambda: payload, login_account=lambda: dict(acct))
+        if validation is not None:
+            hook = getattr(oc_usage_neon, 'record_validation_required', None)
+            if callable(hook):
+                return hook(acct, validation, observed_at)
+            return None
+        hook = getattr(oc_usage_neon, 'record_open_quota_read', None)
+        if callable(hook):
+            return hook(acct, payload, observed_at, parsed=parsed)
+        return None
+
+    async def neon_gate(self, *, action: str, decider=None, account=None, binding=None) -> dict:
+        """Control the durable Neon start gate (§4.8.2 (c), (d) d4–d5, rev 2.6)."""
+        if action not in ('status', 'close', 'open'):
+            raise ValueError("neon_gate action must be 'status', 'close' or 'open'")
+        if action == 'status':
+            gate = self._get_gate()
+            login = self._last_login_account
+            if login is None:
+                acct = await asyncio.to_thread(self._read_login_account)
+                login = {'identity': acct.get('identity'), 'label': acct.get('label', 'neon:unknown')}
+            return {'gate': copy.deepcopy(gate), 'login_account': copy.deepcopy(login)}
+
+        resolved = self._resolve_operator_decider(decider, binding, require_operator=True)
+        if action == 'close':
+            async with self.spawn_lock:
+                gate = self._write_gate_locked(state='closed', decider_obj=resolved, reason='operator')
+                await self._durable()
+            return {'gate': copy.deepcopy(gate), 'login_account': copy.deepcopy(self._last_login_account)}
+
+        # action == 'open'
+        if not isinstance(account, str) or not account.strip():
+            raise ValueError('neon_gate open requires account as an enrolled label (neon:<label>)')
+        expected = self._resolve_enrolled_account(account.strip())
+        if not _is_known_account(expected):
+            raise coded(
+                RuntimeError(f'account {account!r} is not enrolled with an identity in the subscription registry'),
+                ACCOUNT_NOT_EXPECTED,
+                {'expected': {'identity': None, 'label': account.strip()}, 'actual': None},
+            )
+
+        gate = self._get_gate()
+        prior_acct = _public_account(gate.get('account'))
+        latched = str(gate.get('reason') or '').startswith('login_changed')
+        unchanged = (not latched and _is_known_account(prior_acct)
+                     and prior_acct['identity'] == expected['identity'])
+
+        if unchanged:
+            # P2 §4.8.2 (c): an open naming the unchanged account (when not latched by login_changed)
+            # checks only the login's account.
+            async with self.spawn_lock:
+                gate = self._get_gate()
+                prior_acct = _public_account(gate.get('account'))
+                latched = str(gate.get('reason') or '').startswith('login_changed')
+                if latched or not (_is_known_account(prior_acct) and prior_acct['identity'] == expected['identity']):
+                    unchanged = False
+                else:
+                    current = await asyncio.to_thread(self._read_login_account)
+                    if not _is_known_account(current) or current['identity'] != expected['identity']:
+                        raise coded(
+                            RuntimeError(
+                                f"active Neon login ({current.get('label', 'neon:unknown')}) does not match "
+                                f"expected {expected['label']}"),
+                            ACCOUNT_NOT_EXPECTED,
+                            {'expected': expected, 'actual': _public_account(current) or {
+                                'identity': None, 'label': current.get('label', 'neon:unknown')}},
+                        )
+                    opened = self._write_gate_locked(state='open', account=expected,
+                                                     decider_obj=resolved, reason='operator')
+                    await self._durable()
+                    return {'gate': copy.deepcopy(opened), 'login_account': copy.deepcopy(expected)}
+
+        # Switch (or first activation open where gate.account is None):
+        # 1. Quiet reading must answer yes.
+        quiet1 = await self.neon_quiet(include_login=False)
+        if quiet1['verdict'] != 'yes':
+            raise coded(
+                RuntimeError('cannot open Neon gate after switch: machine is not quiet'),
+                NOT_QUIET,
+                {'quiet': quiet1},
+            )
+        # 2. Active login must match the named enrolled label's currently enrolled identity.
+        before_login = await asyncio.to_thread(self._read_login_account)
+        if not _is_known_account(before_login) or before_login['identity'] != expected['identity']:
+            raise coded(
+                RuntimeError(
+                    f"active Neon login ({before_login.get('label', 'neon:unknown')}) does not match "
+                    f"expected {expected['label']}"),
+                ACCOUNT_NOT_EXPECTED,
+                {'expected': expected, 'actual': _public_account(before_login) or {
+                    'identity': None, 'label': before_login.get('label', 'neon:unknown')}},
+            )
+        # 3. Mint one-use verification token under spawn_lock, bound to gate epoch and this pending open.
+        open_id = str(uuid.uuid4())
+        async with self.spawn_lock:
+            gate = self._get_gate()
+            if gate.get('state') != 'closed':
+                raise ValueError('close the Neon start gate before opening on another account')
+            if self._pending_open is not None:
+                raise coded(
+                    RuntimeError('another Neon gate open verification is already in progress'),
+                    QUOTA_UNREAD,
+                    {'account': expected, 'reason': 'open_in_progress'},
+                )
+            token = {'open': open_id, 'epoch': gate['epoch'], 'used': False}
+            self._pending_open = {'open': open_id, 'epoch': gate['epoch'], 'token': token, 'account': expected}
+
+        try:
+            # 4. Run fresh quota read through d5's spawn section with no lock held during the wait.
+            try:
+                raw_quota = await self.quota_read(_open_token=token)
+            except RuntimeError as exc:
+                code = error_code(exc)
+                observed_at = time.time()
+                if code == VALIDATION_REQUIRED:
+                    extra = {**getattr(exc, 'extra', {}), 'account': expected, 'next_step': _VALIDATION_NEXT_STEP}
+                    self._validation_required = {
+                        'account': copy.deepcopy(expected),
+                        'observed_at': observed_at,
+                        'error_info': copy.deepcopy(extra.get('error_info')),
+                        'validation_url': extra.get('validation_url'),
+                        'next_step': _VALIDATION_NEXT_STEP,
+                    }
+                    await asyncio.to_thread(self._record_open_quota, expected, None, observed_at, validation=extra)
+                    raise coded(RuntimeError(_VALIDATION_NEXT_STEP), VALIDATION_REQUIRED, extra)
+                raise coded(
+                    RuntimeError(f'first quota read on {expected["label"]} did not succeed: {exc}'),
+                    QUOTA_UNREAD,
+                    {'account': expected, 'reason': code or type(exc).__name__,
+                     **({k: v for k, v in getattr(exc, 'extra', {}).items() if k != 'gate'})},
+                )
+            observed_at = time.time()
+            # d1: verify login identity did not change across the quota read.
+            after_login = await asyncio.to_thread(self._read_login_account)
+            if not _is_known_account(after_login) or after_login['identity'] != expected['identity']:
+                raise coded(
+                    RuntimeError(
+                        f"active Neon login changed during verification read "
+                        f"({after_login.get('label', 'neon:unknown')} != {expected['label']})"),
+                    ACCOUNT_NOT_EXPECTED,
+                    {'expected': expected, 'actual': _public_account(after_login) or {
+                        'identity': None, 'label': after_login.get('label', 'neon:unknown')}},
+                )
+            try:
+                parsed_quota = _validate_open_quota_payload(raw_quota, observed_at)
+            except Exception as exc:
+                raise coded(
+                    RuntimeError(f'first quota read on {expected["label"]} had no valid Gemini Models bucket: {exc}'),
+                    QUOTA_UNREAD,
+                    {'account': expected, 'reason': 'invalid_quota_payload'},
+                )
+            await asyncio.to_thread(self._record_open_quota, expected, raw_quota, observed_at, parsed=parsed_quota)
+
+            # 5. Recheck under spawn_lock: gate still closed at same epoch, machine quiet again, login still expected.
+            async with self.spawn_lock:
+                gate = self._get_gate()
+                pending = self._pending_open
+                if (gate.get('state') != 'closed' or gate.get('epoch') != token['epoch']
+                        or not isinstance(pending, dict) or pending.get('open') != open_id):
+                    raise coded(
+                        RuntimeError('Neon start gate changed during open verification; gate remains closed'),
+                        QUOTA_UNREAD,
+                        {'account': expected, 'reason': 'gate_epoch_changed'},
+                    )
+                quiet2 = await self.neon_quiet(include_login=False)
+                if quiet2['verdict'] != 'yes':
+                    raise coded(
+                        RuntimeError('cannot open Neon gate: machine is not quiet after verification read'),
+                        NOT_QUIET,
+                        {'quiet': quiet2},
+                    )
+                final_login = await asyncio.to_thread(self._read_login_account)
+                if not _is_known_account(final_login) or final_login['identity'] != expected['identity']:
+                    raise coded(
+                        RuntimeError(
+                            f"active Neon login ({final_login.get('label', 'neon:unknown')}) changed before open"),
+                        ACCOUNT_NOT_EXPECTED,
+                        {'expected': expected, 'actual': _public_account(final_login) or {
+                            'identity': None, 'label': final_login.get('label', 'neon:unknown')}},
+                    )
+                opened = self._write_gate_locked(state='open', account=expected,
+                                                 decider_obj=resolved, reason='operator')
+                self._validation_required = None
+                await self._durable()
+                return {
+                    'gate': copy.deepcopy(opened),
+                    'login_account': copy.deepcopy(expected),
+                    'quota': {'observed_at': observed_at, 'windows': parsed_quota['windows'],
+                              'plan': parsed_quota.get('plan')},
+                }
+        finally:
+            if isinstance(self._pending_open, dict) and self._pending_open.get('open') == open_id:
+                self._pending_open = None
+
+    async def drain(self, *, runtime: str = 'neon', decider=None, binding=None, timeout: float = 30.0) -> dict:
+        """Close the Neon start gate, save outgoing quota, then close every settled Neon session (§4.8.2)."""
+        from . import close_task
+        from .card_writer import neon_card
+        from session_card import may_close, settled
+        if runtime != 'neon':
+            raise ValueError("drain supports runtime='neon' only")
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('timeout must be a positive finite number')
+        resolved = self._resolve_operator_decider(decider, binding, require_operator=True)
+
+        # Step 1: close the start gate first, durably, under spawn_lock.
+        async with self.spawn_lock:
+            gate = self._write_gate_locked(state='closed', decider_obj=resolved, reason='drain')
+            await self._durable()
+
+        # Step 2: save the outgoing account's last quota reading (H2.6 touch point).
+        quota_saved = await asyncio.to_thread(
+            self._save_outgoing_quota, gate.get('account') or self._last_login_account)
+
+        # Step 3: close every settled Neon session and nothing else, paced at 4 in flight, via close_task.
+        closed = []
+        not_settled = []
+        sem = asyncio.Semaphore(4)
+
+        async def close_one(session):
+            async with sem:
+                async with session.command_lock:
+                    record = session.record
+                    if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                        not_settled.append({'execution_id': record['execution_id'],
+                                            'generation': record.get('generation'), 'reason': 'closing'})
+                        return
+                    card = neon_card(record, source=session.transcript.source())
+                    gate_ans = may_close(card, mode='operator')
+                    if not settled(card) or not gate_ans['ok']:
+                        not_settled.append({'execution_id': record['execution_id'],
+                                            'generation': record.get('generation'),
+                                            'reason': gate_ans['code'] or 'not_settled'})
+                        return
+                    record.update(state='closing', close={
+                        'state': 'closing', 'step': 'rpc', 'generation': record['generation'],
+                        'timed_out': False, 'finished_by': None, 'decider': copy.deepcopy(resolved),
+                        'requested_at': time.time(), 'closed_at': None})
+                    session.event('close_admitted', {'decider': record['close']['decider']})
+                    session.save()
+                    fence = asyncio.create_task(session.durable())
+                    try:
+                        await asyncio.shield(fence)
+                    except asyncio.CancelledError:
+                        await fence
+                        close_task.start(self, session,
+                                         first_step='rpc' if session.process is not None else 'terminate')
+                        raise
+                    task = close_task.start(self, session,
+                                            first_step='rpc' if session.process is not None else 'terminate')
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout)
+                except TimeoutError:
+                    record['close']['timed_out'] = True
+                    close_task._save(session)
+                closing = record.get('close') or {}
+                closed.append({
+                    'execution_id': record['execution_id'],
+                    'generation': record['generation'],
+                    'closed': closing.get('state') == 'closed',
+                    'timed_out': bool(closing.get('timed_out', False)),
+                })
+
+        await asyncio.gather(*(close_one(s) for s in list(self.sessions.values())))
+        return {'gate': copy.deepcopy(gate), 'closed': closed, 'not_settled': not_settled,
+                'quota_saved': quota_saved}
+
     # @beacon[
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
@@ -2560,7 +3820,7 @@ class Runtime:
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
                                           'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
                                           'hold', 'release', 'fork', 'resume', 'load', 'fork_call', 'card',
-                                          'resolve', 'export_original'],
+                                          'resolve', 'export_original', 'neon_gate', 'drain', 'quota_read'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -2989,7 +4249,7 @@ class Runtime:
     #   id=opc-manager@Runtime.launch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Persist immutable launch facts, workspace, generation lock and adapter snapshots, with an empty schedule denial list and a fully accounted pre-first-step prefix, before native setup. Registration is not setup completion; Managers need no socket Result and context targets remain advisory.,
+    #   comment=Admit through admit_generation before writing anything, then persist immutable launch facts, workspace, generation lock and adapter snapshots, with an empty schedule denial list and a fully accounted pre-first-step prefix, before native setup stamps the account at spawn. Registration is not setup completion; Managers need no socket Result and context targets remain advisory.,
     # ]
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
                      program, socket, parent, labels, context_target=None, role='worker'):
@@ -3018,6 +4278,7 @@ class Runtime:
                 if existing['launch_sha256'] != launch_hash:
                     raise ValueError('same host UUID has changed launch facts')
                 return await self.answer_state(existing['execution_id'])
+            admitted = await self.admit_generation('launch')
             root = private_dir(self.host.root / 'antigravity')
             folder = private_dir(root / host_uuid)
             run = private_dir(folder / 'generation-1')
@@ -3055,6 +4316,7 @@ class Runtime:
                                      agents / 'hooks.json')]}
             self.store.agy_put('execution', host_uuid, record)
             session = Native(self, record, binding, lock_fd)
+            session._admitted_account = admitted
             self.sessions[host_uuid] = session
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
             return await self.answer_state(record['execution_id'])
@@ -3517,7 +4779,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation and schedule scan starting at the fork boundary. Parent delivered results stay provenance-only and unresolved delivery stays child-local.,
+    #   comment=Admit through admit_generation against the source's account stamp before writing anything, then fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation, spawn-stamped account and schedule scan starting at the fork boundary.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -3536,6 +4798,7 @@ class Runtime:
             source_record = self.store.agy_get('execution', source_sid)
             if source_record is None:
                 raise ValueError('no such source Antigravity execution')
+            admitted = await self.admit_generation('fork', source_record)
             source_session = self.sessions.get(source_sid)
             if source_session and source_session.last_hook_reference:
                 self.reconcile_owned(source_session.view())  # the fork's own boundary on its source
@@ -3620,6 +4883,8 @@ class Runtime:
                     'inherited_unresolved_count': provenance['inherited_unresolved_count'],
                 })
             session = Native(self, record, binding, lock_fd)
+            session._admitted_account = admitted
+            session._source_account_record = {'account': copy.deepcopy(source_record.get('account'))}
             self.sessions[host_uuid] = session
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
             return await self.answer_state(record['execution_id'])
@@ -3628,7 +4893,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Resume or load an ended conversation after checked owner absence: retain the prior generation's close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
+    #   comment=Admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: retain the prior generation's account, close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -3643,6 +4908,7 @@ class Runtime:
             record = self.store.agy_get('execution', sid)
             if record is None:
                 raise ValueError('no such Antigravity execution')
+            admitted = await self.admit_generation(mode, record)
             live_session = self.sessions.get(sid)
             evidence = owner_evidence(record)
             blockers = agy_attach_blockers(record, live_session, evidence)
@@ -3651,6 +4917,7 @@ class Runtime:
             if live_session is not None:
                 self.sessions.pop(sid, None)
             prior_gen = record['generation']
+            prior_account = copy.deepcopy(_session_account_stamp(record, mode=mode))
             new_gen = prior_gen + 1
             history = list(record.get('generation_history') or [])
             history.append({
@@ -3661,6 +4928,8 @@ class Runtime:
                 'terminal_error': copy.deepcopy(record.get('terminal_error')),
                 'protocol_unknown_reason': record.get('protocol_unknown_reason'),
                 'last_input_uuid': record.get('last_input_uuid'),
+                'account': copy.deepcopy(record.get('account')),
+                'context_binding_hash': record.get('context_binding_hash'),
                 'owner_evidence': copy.deepcopy(evidence),
                 'close': copy.deepcopy(record.get('close')),
                 'release': copy.deepcopy(record.get('release')),
@@ -3676,7 +4945,7 @@ class Runtime:
             for stale_key in ('terminal_error', 'start_failure', 'close_timed_out', 'close_requested_at',
                               'close_authority', 'ownership_reason', 'exit_code', 'exit_code_unknown',
                               'exited_at', 'owner_evidence', 'protocol_unknown_reason', 'native_model_mismatch',
-                              'setup_native_candidate', 'load_replay_updates',
+                              'setup_native_candidate', 'load_replay_updates', 'account',
                               'observation_unavailable'):  # the ended generation's; this one's obligation is fresh
                 record.pop(stale_key, None)
             record.update(
@@ -3725,6 +4994,8 @@ class Runtime:
                     'prior_unsettled_inputs': reconciled['prior_unsettled_inputs'],
                 })
             session = Native(self, record, binding, lock_fd)
+            session._admitted_account = admitted
+            session._source_account_record = {'account': prior_account}
             session.last_hook_reference = record.get('last_hook_reference')
             self.sessions[sid] = session
             self.setup_tasks[sid] = asyncio.create_task(session.setup())
@@ -3824,7 +5095,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch stored reads without observation or clock changes; mutations (including hold, release, and decider-bearing close) await the ACP owner and card publication. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
+    #   comment=Dispatch stored reads without observation or clock changes; mutations (including hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
@@ -3897,4 +5168,13 @@ class Runtime:
             return await self.resume(**params)
         if operation == 'load':
             return await self.load(**params)
+        if operation == 'neon_gate':
+            return await self.neon_gate(**params)
+        if operation == 'drain':
+            return await self.drain(**params)
+        if operation == 'quota_read':
+            extra_keys = set(params) - {'token'}
+            if extra_keys:
+                raise ValueError(f'quota_read does not accept parameters: {sorted(extra_keys)}')
+            return await self.quota_read(token=params.get('token'))
         raise ValueError('unknown Antigravity operation')

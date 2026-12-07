@@ -214,6 +214,13 @@ class Harness:
         self.host = Host(tmp_path / 'host', tmp_path / 'host.sock',
                          launch_builder=lambda **kwargs: None, auth_check=lambda: {},
                          agy_launch_builder=self.builder)
+        _acct = {'identity': 'a' * 16, 'label': 'neon:fixture'}
+        self.host.antigravity.login_account_reader = lambda: dict(_acct)
+        if self.host.store.meta_get('lifecycle.neon_gate') is None:
+            self.host.store.meta_put('lifecycle.neon_gate', {
+                'state': 'open', 'epoch': 1, 'account': dict(_acct),
+                'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
+            })
         self.serving = None
         self.client = Client(self.host.socket_path)
 
@@ -687,7 +694,8 @@ def test_existing_host_and_backend_isolation(tmp_path):
             assert rig.host.store.sessions() == [] and rig.host.store.cached_sessions() == []
             assert list(rig.host.store.records_by_key()) == []
             assert session.sid not in rig.host.sessions
-            assert not any(key in session.record for key in ('native_uuid', 'opencode_session_id', 'account'))
+            assert not any(key in session.record for key in ('native_uuid', 'opencode_session_id'))
+            assert session.record['account']['label'].startswith('neon:')
             assert await rig.client.acall('list', all=True) == []
             rows = (await rig.client.acall('antigravity', operation='list', socket='[ap:SOCKET]'))['rows']
             assert [row['execution_id'] for row in rows] == [session.record['execution_id']]

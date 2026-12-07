@@ -6062,9 +6062,11 @@ class Host:
             raise ValueError('params must be object')
         if method == 'antigravity':
             operation = params.get('operation')
-            if self.stopping and operation not in (
-                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply',
-                    'card', 'resolve', 'export_original'):
+            if self.stopping and not (
+                    operation in (
+                        'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply',
+                        'card', 'resolve', 'export_original')
+                    or (operation == 'neon_gate' and params.get('action') == 'status')):
                 raise RuntimeError('host stopping; mutating work not admitted')
             answer = await self.antigravity.dispatch(**params)
             barrier = getattr(self, 'syncer', None)
@@ -6096,7 +6098,7 @@ class Host:
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
                              'quota_checks', 'quota_check_control', 'forget', 'forget_neon', 'reinstate', 'working_store_status',
-                            'use_account', 'account_status', 'admit_account', 'release_account_admission'],
+                            'use_account', 'account_status', 'admit_account', 'release_account_admission', 'drain'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1, 'seat_fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),
@@ -6178,7 +6180,13 @@ class Host:
                         measure_lifecycle_memory, self.collector.memory_snapshot_inputs())
             for part in self.health_parts:
                 answer.update(part())  # attached modules' health (contract rev 1 §6, §10)
+            if getattr(self, 'antigravity', None) is not None:
+                answer.setdefault('lifecycle', {})['neon'] = self.antigravity.neon_lifecycle_health()
+                if params.get('neon_quiet'):
+                    answer['neon_quiet'] = await self.antigravity.neon_quiet()
             return answer
+        if method == 'drain':
+            return await self.antigravity.drain(**params)
         if method == 'launch':
             return await self.launch(**params)
         if method == 'use_account':

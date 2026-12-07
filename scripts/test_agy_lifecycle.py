@@ -183,7 +183,7 @@ for line in sys.stdin:
 
 
 class LifecycleHarness:
-    def __init__(self, tmp_path: Path, *, extra_env: dict | None = None):
+    def __init__(self, tmp_path: Path, *, extra_env: dict | None = None, seed_open_gate: bool = True):
         self.tmp_path = tmp_path
         self.extra_env = dict(extra_env or {})
         self.peer = tmp_path / "lifecycle_peer.py"
@@ -196,6 +196,14 @@ class LifecycleHarness:
             auth_check=lambda: {},
             agy_launch_builder=self.builder,
         )
+        if seed_open_gate:
+            _acct = {"identity": "a" * 16, "label": "neon:fixture"}
+            self.host.antigravity.login_account_reader = lambda: dict(_acct)
+            if self.host.store.meta_get("lifecycle.neon_gate") is None:
+                self.host.store.meta_put("lifecycle.neon_gate", {
+                    "state": "open", "epoch": 1, "account": dict(_acct),
+                    "at": 1.0, "decider": {"kind": "dan", "ref": "fixture"}, "reason": "fixture",
+                })
         self.serving = None
         self.client = Client(self.host.socket_path)
         self.bindings: dict[str, str] = {}

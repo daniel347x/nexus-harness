@@ -44,9 +44,12 @@ def seat(tmp_path, monkeypatch):
     store = Store(tmp_path / 'host')
     host = SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, monotonic=lambda: now[0])
     runtime = Runtime(host)
+    _acct = {'identity': 'a' * 16, 'label': 'neon:fixture'}
+    runtime.login_account_reader = lambda: dict(_acct)
     record = record_at(tmp_path)
     record.update(state='ready', setup_complete=True, own_turn='idle', fully_idle=True, turned_generation=1,
                   tasks={'coverage': 'complete', 'items': []}, wake_pending=False, pending_inputs=[],
+                  account={**_acct, 'read_at': 1.0},
                   process_witness={'pid': 12345, 'start_ticks': 42, 'boot_id': antigravity.BOOT_ID},
                   pid=12345, acp_offsets={'stdout': 0, 'stderr': 0},
                   context_binding_hash=antigravity.sha(b'fixture binding'))
