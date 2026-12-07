@@ -38,6 +38,7 @@ NOT_QUIET = 'not_quiet'
 ACCOUNT_NOT_EXPECTED = 'account_not_expected'
 VALIDATION_REQUIRED = 'validation_required'
 QUOTA_UNREAD = 'quota_unread'
+FORGOTTEN = 'forgotten'  # a resume, load or fork of a forgotten execution's tombstone (P4 rev 2.8 §6.1 N1.2)
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

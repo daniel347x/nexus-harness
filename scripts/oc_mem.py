@@ -318,6 +318,12 @@ def cmd_verify(args, cfg):
     return 0 if result.found else 1
 
 
+# @beacon[
+#   id=opc-memory@status_data,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Collects memory status counts, watermarks, retention summary and last 10 ingest.log entries by reading the entire unbounded ingest.log into memory via read_text().splitlines()[-10:].,
+# ]
 def status_data(db, cfg):
     from memory.codec import index_sizes
     from memory.spaces import configured_space
@@ -575,7 +581,7 @@ def cmd_selftest(args, cfg):
 
 # @beacon[
 #   id=opc-memory@main,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Dispatches memory reads and ingest without implicit conversion; every command but compact and prune-misfiled-l2 first opens the index read-write through store.open_index (search, show and walk included: 'index cannot be opened', exit 1, when its open fails); compact and prune-misfiled-l2 run before that open so a copy proof cannot write live data or touch timers.,
 # ]

@@ -2383,5 +2383,55 @@ def test_a_checkpoint_survives_a_sigkill_between_its_frames_fails_without_its_re
         host.dispose()
 
 
+def test_a_resumed_generation_seeds_the_observer_and_reconciles_work_without_input(tmp_path):
+    """P1 R7 input C (DECISION [ap:MR7K3Q]): successful setup arms the owner observer so a resumed generation
+    with a retained transcript reference runs an initial observer job without a new input or replay."""
+    from test_agy_lifecycle import LifecycleHarness
+    from test_agy_runtime import until
+
+    async def scenario():
+        rig = LifecycleHarness(tmp_path)
+        await rig.start()
+        try:
+            _, s1 = await rig.launch()
+            eid = s1.record['execution_id']
+            mid1 = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
+                                   message_uuid=mid1, original='gen1 turn', submitted='gen1 turn')
+            await until(lambda: (rig.host.store.agy_get('receipt', s1.sid, mid1) or {}).get('completed'))
+            assert s1.last_hook_reference is not None
+            closed1 = await rig.client.acall('antigravity', operation='close', execution_id=eid, only_if_idle=True)
+            assert closed1['closed'] is True
+
+            await until(lambda: rig.host.antigravity.observer.job is None)
+            outcomes = rig.host.antigravity.observer.outcomes
+            before_completed = outcomes.get('applied', 0) + outcomes.get('nothing', 0)
+
+            resumed = await rig.client.acall('antigravity', operation='resume', execution_id=eid)
+            assert resumed['generation'] == 2
+            s2 = rig.host.antigravity.sessions[s1.sid]
+            await s2.ready.wait()
+            assert s2.last_hook_reference is not None
+
+            await until(lambda: (
+                (watch := rig.host.antigravity.watches.get(s1.sid)) is not None
+                and watch.generation == 2
+                and watch.unobserved is False
+                and watch.baseline is not None
+                and outcomes.get('applied', 0) + outcomes.get('nothing', 0) > before_completed
+            ))
+            watch = rig.host.antigravity.watches[s1.sid]
+            assert watch.failures == 0
+            assert s2.record.get('last_input_uuid') == mid1
+            assert not any(r.get('generation') == 2 for r in rig.host.store.agy_records('receipt', s1.sid))
+        finally:
+            await rig.finish()
+            link = rig.host.antigravity.observer.link
+            if link is not None:
+                rig.host.antigravity.observer.link = None
+                await link.stop()
+    run(scenario())
+
+
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--host':
     host_main(Path(sys.argv[2]))

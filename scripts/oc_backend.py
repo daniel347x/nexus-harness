@@ -396,12 +396,13 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
 #   id=oc-backend@agy_launch_choice,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Validate an explicit Antigravity Conductor model and variant against config/native-quick-workers.json (gemini-4-neon at xhigh; variant None resolves to xhigh), returning the normalised launch choice dict or raising SeatError naming the supported pair.,
+#   comment=Resolve Antigravity model and thinking level against the native registry. Explicit unsupported levels refuse; an unsupported inherited level uses the model's registered default with one explanation line. Return the same normalized launch choice for fresh, fork and resume callers.,
 # ]
-def agy_launch_choice(model: str, variant: str | None = None) -> dict:
-    """{"model", "effort", "variant", "agent", "model_ref"} for an explicit Antigravity Conductor launch.
-    Accepts `antigravity/gemini-4-neon[#xhigh]` or `gemini-4-neon[#xhigh]` with variant `xhigh` (or `None`, which
-    resolves to `xhigh`). Refuses any other provider, model, or variant loudly, naming the supported pair."""
+def agy_launch_choice(model: str, variant: str | None = None, *, inherited_variant: str | None = None) -> dict:
+    """Resolve explicit model/variant first, then a supported inherited level, then the registered default.
+
+    Unsupported explicit levels refuse. Unsupported inheritance is not a request: explain its replacement once.
+    """
     entries = _antigravity_entries()
     supported = ", ".join(f"antigravity/{e['model']} with variant {e.get('effort')}" for _, e in entries) or "none"
     if not model or (isinstance(model, str) and not model.strip()):
@@ -421,8 +422,13 @@ def agy_launch_choice(model: str, variant: str | None = None) -> dict:
     matched = [(alias, entry) for alias, entry in entries if entry["model"] == model_id]
     if not matched:
         raise SeatError(f"❌ {model_id!r} is not a supported Antigravity model: supported pair is {supported}")
-    effort = variant or spec_variant or matched[0][1].get("effort")
+    effort = variant or spec_variant or inherited_variant or matched[0][1].get("effort")
     chosen = next(((alias, entry) for alias, entry in matched if entry.get("effort") == effort), None)
+    if chosen is None and variant is None and spec_variant is None and inherited_variant is not None:
+        chosen = matched[0]
+        effort = chosen[1]["effort"]
+        print(f"ℹ️ inherited thinking level {inherited_variant!r} is unsupported for antigravity/{model_id}; "
+              f"using its supported level {effort!r}.", flush=True)
     if chosen is None:
         raise SeatError(f"❌ thinking level {effort!r} is not supported for antigravity/{model_id}: "
                         f"supported pair is {supported}")

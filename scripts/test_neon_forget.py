@@ -1,9 +1,11 @@
-"""P4 rev 2.7 §6.1 N1.2 (the events cleanup [ap:AK9X3T]): the host's forget of an agy- execution.
+"""P4 rev 2.8 §6.1 N1.2 (the events cleanup [ap:AK9X3T]): the host's forget of an agy- execution.
 
-Store fixtures only: no live host, no ``agy`` process, no real Antigravity store (a temporary native root). Covers the
-one-transaction tombstone, the deleter by recorded id (the run folder, ``conversations/‹id›.db`` with its ``-wal`` and
-``-shm``, ``brain/‹id›/``) and its retry after a crash mid-unlink, the untouched shared summaries index, the typed answer
-to a reader of a removed row, the backfill and rollback filters, the start's resume and the late hook.
+Store fixtures only: no live host, no ``agy`` process, no real Antigravity store (``Path.home()`` points at a temporary
+home holding a fixture native store). Covers the one-transaction tombstone, the deleter (the execution's rows and its
+run folder) and its retry after a crash mid-removal, a native conversation left whole (its ``.db``, ``-wal``, ``-shm``,
+``brain/‹id›/`` and the shared summaries index: N1.4, not cleared) or already missing (no failure), the typed answer
+to a reader of a removed row, the backfill and rollback filters, the start's resume, the late hook, and the typed
+``forgotten`` refusal of a resume, load or fork before any write or ``agy`` spawn.
 """
 import asyncio
 from collections import deque
@@ -14,9 +16,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from claude_headless import agy_reads
+from claude_headless import agy_reads, antigravity
+from claude_headless.agy_lifecycle import FORGOTTEN_BLOCKER, agy_attach_blockers, agy_fork_blockers
 from claude_headless.antigravity import Runtime
-from claude_headless.errors import EVENT_NOT_RETAINED, error_code, error_extra
+from claude_headless.errors import EVENT_NOT_RETAINED, FORGOTTEN, error_code, error_extra, failure_envelope
 from claude_headless.host import Host
 from claude_headless.store import Store, private_dir
 
@@ -24,7 +27,24 @@ UID = '22222222-2222-4222-8222-222222222222'
 EID = 'agy-' + UID
 CONV = '33333333-3333-4333-8333-333333333333'
 OTHER = '44444444-4444-4444-8444-444444444444'
+CHILD = '77777777-7777-4777-8777-777777777777'
 BINDING = 'fixture-binding'
+
+
+@pytest.fixture(autouse=True)
+def fixture_home(tmp_path, monkeypatch):
+    """Every ``~`` in these tests is a temporary home: a forget that reached for ``~/.gemini`` would meet the fixture
+    native store (and fail the tree checks), never Dan's."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
+    return home
+
+
+def tree(root):
+    """Every path under ``root`` with its bytes (``None`` for a folder)."""
+    return {path.relative_to(root).as_posix(): (None if path.is_dir() else path.read_bytes())
+            for path in sorted(root.rglob('*'))}
 
 
 def closed_record(store, *, uid=UID, conv=CONV, generation=2, alive=False):
@@ -56,7 +76,9 @@ def seed(store, record):
 
 
 def native_store(tmp_path):
-    native = tmp_path / 'gemini'
+    """Antigravity's store where the host would find it, ``~/.gemini/antigravity-cli`` (the fixture home)."""
+    native = Path.home() / '.gemini' / 'antigravity-cli'
+    assert native.is_relative_to(tmp_path)
     (native / 'conversations').mkdir(parents=True)
     (native / 'brain' / CONV).mkdir(parents=True)
     for suffix in ('.db', '.db-wal', '.db-shm'):
@@ -76,9 +98,9 @@ def host_for(store, native):
     host.projector = None
     host.forget_task, host.forget_job, host.forget_current = None, None, None
     host.forget_queue, host.forget_admitting = deque(), 0
+    host.neon_reinstates = {}  # N1.3: no Neon restore in progress in this process
     host.launch_lock = asyncio.Lock()
     host.antigravity = SimpleNamespace(sessions={}, cards_woken=set(), card_retry={})
-    host.agy_native_root = native
     return host
 
 
@@ -93,7 +115,7 @@ def test_forget_tombstone_deleter_summaries_untouched_and_typed_answer(tmp_path)
         store = Store(tmp_path / 'state')
         try:
             native = native_store(tmp_path)
-            index_before = (native / 'conversation_summaries.db').read_bytes()
+            native_before = tree(native)
             seed(store, closed_record(store))
             assert store.db.execute('SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?', (UID,)).fetchone()[0]
             assert agy_reads.closed_with_proof(store.db, UID)
@@ -139,15 +161,12 @@ def test_forget_tombstone_deleter_summaries_untouched_and_typed_answer(tmp_path)
             final_version, _ = agy_reads.version_of(store.db, UID)
             assert final_version > version and agy_reads.stored_card(store.db, UID)[0] == final_version
             assert history_forgotten(store) == 'complete'
-            # Our delete, by the recorded id only.
-            for name in (CONV + '.db', CONV + '.db-wal', CONV + '.db-shm'):
-                assert not (native / 'conversations' / name).exists()
-            assert not (native / 'brain' / CONV).exists()
+            # Our delete is the run folder only. Nothing under ~/.gemini is touched (N1.4 is not cleared): the
+            # forgotten conversation's .db, -wal, -shm and brain/<id>/, another conversation and the shared summaries
+            # index all stay byte for byte.
             assert not (store.root / 'antigravity' / UID).exists()
-            # Nothing the record does not name: another conversation and the shared summaries index are untouched.
-            assert (native / 'conversations' / (OTHER + '.db')).read_bytes() == b'another conversation'
-            assert (native / 'brain' / OTHER).is_dir()
-            assert (native / 'conversation_summaries.db').read_bytes() == index_before
+            assert tree(native) == native_before
+            assert (native / 'brain' / CONV / 'transcript.md').read_text() == 'brain'
             state = agy_reads.answer(store.db, 'state', execution_id=EID)
             assert state['forgotten']['decider']['kind'] == 'history'
         finally:
@@ -155,9 +174,10 @@ def test_forget_tombstone_deleter_summaries_untouched_and_typed_answer(tmp_path)
     asyncio.run(scenario())
 
 
-def test_retry_after_a_crash_mid_unlink_finishes(tmp_path):
-    """A forget interrupted part-way through its file step: some named files are already gone. The retry (a start's
-    resume) is not refused for them; it removes the rest and clears pending."""
+def test_retry_after_a_crash_mid_removal_and_missing_native_files_finishes(tmp_path):
+    """A forget interrupted part-way through its file step: part of the run folder is already gone. The retry (a start's
+    resume) removes the rest and clears pending. Native files already missing (removed by someone else) are not the
+    forget's and not a failure; the ones still there stay."""
     async def scenario():
         store = Store(tmp_path / 'state')
         try:
@@ -166,8 +186,10 @@ def test_retry_after_a_crash_mid_unlink_finishes(tmp_path):
             host = host_for(store, native)
             host.queue_forget = lambda sid: 'job'
             assert (await host.forget({'execution_ids': [EID]}))['accepted'] == [EID]
+            (store.root / 'antigravity' / UID / 'generation-2' / 'capture.jsonl').unlink()  # the crash mid-removal
             (native / 'conversations' / (CONV + '.db')).unlink()
             (native / 'conversations' / (CONV + '.db-wal')).unlink()
+            native_before = tree(native)
             restarted = host_for(store, native)
             restarted.cards_where = lambda condition: []
             restarted.resume_forgets()
@@ -175,9 +197,10 @@ def test_retry_after_a_crash_mid_unlink_finishes(tmp_path):
             assert restarted.forget_status == 'complete' and restarted.forget_failed == []
             final = store.agy_get('execution', UID)['forgotten']
             assert 'pending' not in final and final['decider'] == {'kind': 'unknown', 'ref': None, 'attested': False}
-            assert not (native / 'conversations' / (CONV + '.db-shm')).exists()
-            assert not (native / 'brain' / CONV).exists() and not (store.root / 'antigravity' / UID).exists()
-            assert (native / 'conversations' / (OTHER + '.db')).exists()
+            assert final['native'] == {'conversation': CONV}
+            assert not (store.root / 'antigravity' / UID).exists()
+            assert tree(native) == native_before
+            assert (native / 'conversations' / (CONV + '.db-shm')).exists() and (native / 'brain' / CONV).is_dir()
         finally:
             store.db.close()
     asyncio.run(scenario())
@@ -223,7 +246,8 @@ def test_refusals_rollback_filter_rebuild_guard_and_start_resume(tmp_path):
             assert list(restarted.forget_queue) == [EID]
             await restarted.forget_task
             assert restarted.forget_status == 'complete'
-            assert store.agy_forgotten_pending() == [] and not (native / 'brain' / CONV).exists()
+            assert store.agy_forgotten_pending() == [] and not (store.root / 'antigravity' / UID).exists()
+            assert (native / 'brain' / CONV).is_dir()  # the native conversation is not the forget's (N1.4)
             assert store.agy_get('execution', alive_uid)['owner'] == 'owned'  # the other execution is untouched
         finally:
             store.db.close()
@@ -247,6 +271,61 @@ def test_late_hook_for_a_forgotten_execution_writes_nothing(tmp_path):
             assert answer['forgotten'] is True and answer['callback_id'] is None
             assert store.db.execute('SELECT COUNT(*) FROM agy_records').fetchone()[0] == rows
             assert store.agy_get('execution', UID)['forgotten']['pending'] is True
+        finally:
+            store.db.close()
+    asyncio.run(scenario())
+
+
+def test_resume_load_and_fork_of_a_forgotten_execution_refused_before_any_write_or_spawn(tmp_path, monkeypatch):
+    """[ap:2CF1GK] item 3, locked in P4 rev 2.8 §6.1 N1.2: ``Runtime._attach`` (resume, load) and ``Runtime.fork``
+    refuse a forgotten tombstone, pending or complete, with the typed ``forgotten`` answer (P2 §3.3 ``may_send`` rule 1)
+    before any write, folder or ``agy`` process. No agy is launched: a ``Native`` constructed here fails the test."""
+    def spawned(*args, **kwargs):
+        raise AssertionError('an agy frontend was constructed for a forgotten execution')
+    monkeypatch.setattr(antigravity, 'Native', spawned)
+
+    async def scenario():
+        store = Store(tmp_path / 'state')
+        try:
+            native = native_store(tmp_path)
+            seed(store, closed_record(store))
+            host = host_for(store, native)
+            host.queue_forget = lambda sid: 'job'  # admitted, deleter not yet run: a pending tombstone
+            assert (await host.forget({'execution_ids': [EID]}))['accepted'] == [EID]
+            runtime = Runtime.__new__(Runtime)
+            runtime.host, runtime.store, runtime.sessions, runtime.setup_tasks = host, store, {}, {}
+
+            def stored():
+                tables = ('agy_records', 'agy_events', 'agy_versions', 'agy_cards', 'agy_backfill', 'agy_event_order')
+                rows = {table: [tuple(r) for r in store.db.execute(f'SELECT * FROM {table} ORDER BY 1, 2')]
+                        for table in tables}
+                folders = tree(store.root / 'antigravity') if (store.root / 'antigravity').exists() else {}
+                return rows, folders
+
+            for pending in (True, False):
+                tomb = store.agy_get('execution', UID)
+                assert bool(tomb['forgotten'].get('pending')) is pending
+                # The pure blockers say it too (oc_seat's fork precheck reads agy_fork_blockers): one blocker, alone.
+                assert agy_attach_blockers(tomb, None, {}) == [FORGOTTEN_BLOCKER]
+                assert agy_fork_blockers(tomb) == agy_fork_blockers(tomb, self_call=True) == [FORGOTTEN_BLOCKER]
+                before = stored()
+                for verb, params in (('resume', {'execution_id': EID}), ('load', {'execution_id': EID}),
+                                     ('fork', {'execution_id': EID, 'host_uuid': CHILD})):
+                    with pytest.raises(RuntimeError) as caught:
+                        await runtime.dispatch(verb, **params)
+                    assert error_code(caught.value) == FORGOTTEN, verb
+                    assert error_extra(caught.value) == {'execution_id': EID, 'forget_pending': pending}
+                    assert str(caught.value) == f'cannot {verb} {EID}: {FORGOTTEN_BLOCKER}'
+                    envelope = failure_envelope(caught.value)
+                    assert envelope['code'] == 'forgotten' and envelope['extra']['forget_pending'] is pending
+                assert stored() == before  # zero writes: no row, no generation-3 folder, no fork child folder
+                assert not (store.root / 'antigravity' / CHILD).exists() and runtime.sessions == {}
+                if pending:  # finish the forget, then ask again of the complete tombstone
+                    finisher = host_for(store, native)
+                    finisher.cards_where = lambda condition: []
+                    finisher.resume_forgets()
+                    await finisher.forget_task
+                    assert finisher.forget_status == 'complete' and store.agy_forgotten_pending() == []
         finally:
             store.db.close()
     asyncio.run(scenario())

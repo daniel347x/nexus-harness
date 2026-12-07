@@ -329,7 +329,7 @@ host restart installs the frozen-cutoff cursor. Scripts' quota/socket/History re
 page retains its own existing observer deadline. Only service-readiness probes deliberately read one page.
 
 Each call opens one private Unix connection, sends an 8-byte unsigned big-endian byte length plus
-UTF-8 JSON `{"method":...,"params":{...}}`, and receives the same framing with
+UTF-8 JSON `{"method":...,"params":{...},"caller":"oc_seat"}`, and receives the same framing with
 `{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...,"code":...,"extra"?:...}` (Contract C §1, amended [ap:S1WYLR]: ordinary failures keep the legacy exception type name and public message alongside a semantic snake_case `code` and optional structured `extra`; `ReaderUnavailable` keeps its exact 3-key `{"ok":false,"error":"ReaderUnavailable","message":...}` wire shape so running older clients keep working, while shared decoders normalize dict-`error`, additive `code`/`extra`, and legacy `ReaderUnavailable` into one canonical `{code, message, extra}` object and map uncoded legacy errors to `operation_failed`). Explicit IPC limit: 64 MiB;
 oversize is an error, never a cropped success. Required calls wait through a failed connect before
 any request byte is written; observers retain their own budgets and report UNKNOWN during a gap.
@@ -337,6 +337,14 @@ There is no replay after a write may have happened. A lost Send response
 means **query the same message receipt**, not allocate/repeat another semantic Send. CLI `call METHOD
 --file /absolute/private/params.json` reads params from a UTF-8 file (stdin is also supported); avoid
 placing private prompt/tool payloads on the shell command line. CLI output is private data too.
+
+The `caller` label ([ap:NQ6Z23] §5.1) matches `^[a-z0-9_.-]{1,32}$`. The shared sync and async
+client uses `OC_HOST_CALLER`, otherwise the entry script's stem; the App sends `app`, native hooks
+send `hook`, and the context helper sends `context_mcp`. Missing labels count as `(unlabelled)`,
+invalid ones as `(invalid)`; a label refuses nothing. Core `health.verbs_by_operation` and
+`verbs_by_caller`, and their `health.reader` counterparts, attribute requests separately from the
+existing per-method totals. Neon operation keys are `antigravity.<operation>`; unknown operations
+count as `antigravity.(other)`. Slow-step records also carry `operation`, `caller` and the peer PID.
 
 | Method | Exact params / result |
 |---|---|
@@ -1735,7 +1743,7 @@ write point, the position it wrote) is taken on only when the store reports that
 quick-neon-xhigh`, `wait`, `info`, `socket` and `wait --socket` use the additive
 `call("antigravity", operation=OP, **params)` ABI. `launch` takes the preallocated `host_uuid`, explicit model/effort,
 complete composed `system_prompt`, `doctrine_source`, agent/program/socket/parent and labels; optional numeric
-`context_target` is advisory. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
+`context_target` is advisory. The stored read ABI is listed below. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
 text, optional stamp, and optional `only_if_idle: false` (under the same command lock, after duplicate lookup and before any write, raising typed `SendBusy` with `not_ready`/`own_turn`/`pending_input`/`wake_due`/`retry`; health `antigravity_send_only_if_idle: 1`) plus optional per-input `result_boundary`. `state`, `list`, `receipt`, `context` and read-only `turn_reply` (committed `PLANNER_RESPONSE` rows, never `~/.gemini`) read that same record; bounded `close` (idle-guarded by default, also refusing `wake_due` background work and `schedule` once the execution has called the native `schedule` tool, whose timer or cron starts turns by itself after `fullyIdle`; or operator-`authority` forced) wraps `Native.close` without rewriting it; receipts are turn-bounded and immutable once consumed/completed, delivery is scoped per turn, and `oc_agy.collection` reads per-input boundaries through `oc_agy.read_result_attribution` (structured `execution_id`/`message_uuid` Result header fields first, or the legacy `Result execution:` header line) while refusing `result_required: false` explicitly ([ap:17JJDA], [ap:S55VM8]). Health advertises
 `antigravity_interface: 1`; the adapter never starts or restarts the service. `agy-UUID` is the host execution id,
 not `native_session_id`, `cc-UUID` or `opencode_session_id`.
@@ -1762,10 +1770,11 @@ Rows use the first committed native prefix representation. Reobserved history af
 keeps the same body, identity and position; separate identical-text steps stay separate.
 Mutable call or receipt records never enrich old rows. Append changes total and paging
 progress, not the epoch; a semantic projection change requires a new version and epoch.
-Reads never observe native files, reconcile, resume or send. Initial projection reads and
-sorts one execution's stored history, up to `O(N log N)` work and `O(N)` temporary memory;
-the page limit bounds output, not that internal cost. Stored events and turn replies remain
-readable while the host is stopping.
+Reads never observe native files, reconcile, resume or send. `events` reads the kept
+`agy_event_order` range rather than sorting the execution's history per page. A rebuild keeps
+the current epoch readable until its replacement flips; a caller whose epoch changes restarts
+its walk. Until the first order is published, `events` and `turn_reply` answer retryable
+`order_pending`. Stored events and turn replies remain readable while the host is stopping.
 
 Manager self-forks use the existing native binding and fork admission and still create
 workers, never another primary Manager. The native `run_command` hook adapts its command and
@@ -1821,20 +1830,72 @@ checked absent and the existing run-directory owner lock was checked unheld. A m
 run directory or lock supplies no absence proof; unknown ownership remains occupied. These checks
 belong to native exit and reconstruction, never to a feed or CLI read.
 
-**Stored Antigravity feed** (`health.antigravity_feed: 1`, contract [ap:BSHD66]): the same
-`antigravity` method adds three read-only operations, also admitted while the host is stopping:
+**Stored Antigravity reads** (`health.antigravity_feed: 1`; [ap:NQ6Z23] §5.3–§5.8).
+The same `antigravity` method serves these operations through `agy_reads.answer`, on the Reader
+when its switch is on and attached, or on the core through the same function otherwise.
+Every read is stored-only: no observation, reconciliation, write, card computation or report
+computation. The operation list is `health.antigravity_operations`; `health.reader`
+reports Reader readiness and handoffs. The combined host does not yet expose the
+specified `health.antigravity.reads_on` field.
 
 | Operation | Parameters | Answer |
 | --- | --- | --- |
-| `changes` | `since=0`, `limit=200` (nonnegative version, positive row limit; no additional cap) | `{store, version, has_more, rows: [AgyCard]}` |
-| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value` | `{store, rows: [AgyCard]}` |
-| `inputs` | exact `execution_id`, optional receipt UUIDs `seen`, `newest` | `{complete, inputs}` |
+| `state` | Exact `execution_id` | Stored execution without `system_prompt`, its card's delivery/context/work/usage facts and the last input's receipt boundary; `None` for an unknown execution. |
+| `card` | Exact `execution_id` | `{card, version, card_version, updated_at, store}`, or `None` for an unknown execution; an absent publication has `card: null, card_pending: true`. |
+| `resolve` | `prefix`: 8–32 lowercase hex digits, dashes ignored | `{execution_id: "agy-<uuid>"}` from an indexed UUID range, at most two rows; ambiguous or absent prefixes have the codes below. |
+| `list` | `socket` or `execution_ids` (at most 200); optional `after`, `limit` (at most 200) | `{rows, has_more, next_after, version}` of stored states in host UUID order; no unfiltered form. |
+| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value`; optional `after`, `limit` (default 200, at most 200) | `{store, rows: [AgyCard], has_more, next_after, version}` in host UUID order. |
+| `changes` | `since=0`, `limit=200` (at most 200), optional `ids` (at most 200), `hold_ms` (at most 30000) | `{store, version, has_more, rows: [AgyCard]}` in `(version, host_uuid)` order. |
+| `inputs` | Exact `execution_id`, optional receipt UUIDs `seen`, `newest`, page continuation `after`, and `limit` (default 200, at most 200) | `{complete, inputs, has_more, next_after, version}`; `complete` describes the requested interval, not whether this is its last page. |
+| `events` | Exact `execution_id`, `offset=0`, `limit` (at most 200) | Ordered conversation `rows`, `total`, `epoch`, `next_offset`, `has_more` and identity fields described above. |
+| `turn_reply` | Exact `execution_id`, optional `message_uuid` (otherwise the last input) | That receipt's committed reply, read over its turn's kept-order range. |
+| `receipt` | Exact `execution_id` and `message_uuid` | One stored receipt, behind the durability fence. |
+| `export_original` | Exact `execution_id`, `part: records \| events`, optional `after`, `limit` (default 200, at most 200) | `{execution_id, part, rows, has_more, next_after, cut}`, with the full execution `record` on the first records page. Stored rows only, no files or derived tables. |
+| Unbound `context` | Exact execution/generation, without a private generation `binding` | The published card's context report; bound context is still a native boundary. |
 
-`agy_put` atomically advances a backend-only version on every native record kind, including
-plain execution saves that have no event. `agy_meta` and `agy_versions` are separate from Claude's
-Catalog, cards and sessions. Changes are ordered by `(version, host_uuid)`; the returned `version`
-is complete through the last row while `has_more`, otherwise through the store's head, exactly
-like Catalog `changes`. Pass it as the next `since`; a different `store` identity needs a full resync.
+`changes`, `select`, `list`, `events` and `export_original` apply the 1 MiB page
+rule with at least one row: an indivisible large row travels whole.
+Follow `after=next_after` while `has_more`; for `events`, use `next_offset`; for `changes`, use
+the returned `version` as `since`. A single-record read or mutation reply is never byte-capped.
+The complete-through `changes.version` is the last row's version while `has_more`, otherwise the
+store head in that read transaction. A changed `store` identity requires a full resync.
+Held `changes` use the Reader's existing `data_version` watcher, occupy no worker or read
+transaction, query immediately on registration, and query once more at the hold deadline.
+
+`export_original` records are ordered by `(kind, record_key)`, events by `seq`;
+`next_after` is respectively `[kind, record_key]` or the last sequence. Each row's
+`body` is the stored JSON decoded as a value. Read records, then events, accepting
+the pages as one original only if every `cut: {records_version, events_through}`
+is equal; otherwise restart from the first page. An unknown execution answers
+`None`, and an execution with no events has `events_through: 0` and one empty
+events page. Native conversation files remain the consumer's responsibility.
+
+The `delivery(execution_id, after?, limit ≤ 100)` contract is not yet implemented
+in `agy_reads.answer` or advertised by `Runtime.health`, although it is routed
+to the Reader. Its intended answer is `{results, has_more, next_after, version}`,
+with stored `{result_id, required, state, proof}` rows in result ID order.
+C1 uses it only when advertised; it currently keeps its stored-report display path.
+
+| Code | Meaning |
+| --- | --- |
+| `unfiltered_list` | Neither `execution_ids` nor `socket`; the host refuses before reading rows. |
+| `limit_too_large` | A row limit above 200 or more than 200 execution IDs. |
+| `order_pending` | `events` or `turn_reply` has no published order yet; retryable, `retry_after_ms: 1000`. |
+| `prefix_ambiguous` | Two UUIDs match `resolve`. |
+| `prefix_not_found` | No UUID matches `resolve`. |
+
+These use the existing coded-error envelope. `oc_agy.resolve_id` returns an exact `agy-` ID
+locally and makes one `resolve` request for a prefix, never a `list` or `changes` scan.
+`oc_agy.records` forwards `list`; the host's `unfiltered_list` becomes a `SeatError`, with
+no duplicate client refusal. Reply lines carry exact `agy-` IDs; display labels may stay short.
+`seat_turn.read_state` recognizes the host's `prefix_ambiguous` as its existing
+ambiguous-handle error and `prefix_not_found` as gone, without changing the
+resolver's host error object.
+
+`agy_put` advances the backend-only version only when a record's JSON body changes, including
+plain execution saves that have no event. A changed write marks the card for publication;
+publication takes a new version so feed readers see it. `agy_meta` and `agy_versions` remain
+separate from Claude's Catalog, cards and sessions.
 Selection compares the stored program AP handle and parent launch string verbatim (Claude and
 OpenCode parents work); only socket uses Catalog `socket_core` normalization. Selection has no age window.
 
@@ -1843,19 +1904,21 @@ An AgyCard carries `id`, `execution_id`, `host_uuid`, `backend`, `native_session
 `last_input_at`, `owner`, `durability`, `state`, `phase`, `occupied`, `busy`, `ready`, `archived`,
 `own_turn`, `fully_idle`, `wake_pending`, `tasks: {coverage, count}`, `pending_inputs`,
 `delivery: {complete, required_incomplete, observation_pending, incomplete_count, hook_coverage_known, source}`,
-`terminal_error` and `reasons`. Freshness is explicit: `version` and `agy_version` are the row's native
-change version; `updated_at` is the stored execution's last-write time in epoch seconds, null for
-pre-feed history until its next write. `created` and `recency` also use epoch seconds.
+`terminal_error` and `reasons`, plus `delivery_report` and the published `context` report.
+Freshness is explicit: `version` and `agy_version` are the row's native change version;
+`card_version` equal to `version` means current. A stale or missing card makes phase-bearing
+reads answer `phase: unknown`, reasons `card_stale` or `card_pending`, and `delivery.complete: null`,
+never a stale `done`. `updated_at`, `created` and `recency` use epoch seconds.
 `busy` means phase starting or running; attention can be not busy yet still occupied.
 Phase keeps its six native values; a missing id is an empty selection, never a new native phase.
 
-Cards project stored host facts and `Delivery.report` only, even for live rows: no transcript stat/read,
-context report, observation, reconciliation, receipt mutation or delivery refresh. Hooks, ACP and the
-existing explicit state/context operations retain observation ownership; file progress alone does not
-advance a feed card until an owner stores it. Delivery `source` is `stored host delivery report`, read
-with the card's version and last-write time. `Delivery(create=False)` makes no filesystem calls and leaves
-the report unchanged: unknown stored coverage is incomplete, while positive stored receipts retain their
-qualification even if an artifact directory is now absent. Input rows are ordered by `(accepted_at, message_uuid)`,
+`agy_reads.card_body` is the one card function. The publisher computes delivery and context from stored
+records in its worker thread, then writes by version compare-and-set. Reads only load that card.
+The report keeps scalars and ID lists capped at 200, with full lengths in `<name>_count`;
+proofs remain in stored result records, with the `delivery` page contract pending.
+Published cards also carry P2's additive `card1` body. Context carries the publication's clock and age, not a read-time
+refresh. Observation belongs to native boundaries and the owner-side observer worker, never `state`
+or unbound `context`. Input rows are ordered by the receipt index `(accepted_at, message_uuid)`,
 strictly after `seen` through `newest` inclusive (omitted boundaries mean the beginning/end).
 Each row is `{id, generation, accepted_at, status, consumed, completed, stamp, read}`, with `read`
 projecting native consumption. Missing or reversed boundaries, or an absent execution, return
@@ -1863,8 +1926,8 @@ projecting native consumption. Missing or reversed boundaries, or an absent exec
 
 Terminal errors are `{category, message}` or null. Categories are `provider`, `protocol`, `runtime`,
 `delivery`, `interrupted` and `unknown`; legacy strings still read as runtime errors, never inferred
-interruptions. Explicit native cancellation can report interrupted. Existing operation defaults and
-shapes otherwise remain unchanged.
+interruptions. Explicit native cancellation can report interrupted. C1's temporary adapters accept the
+pre-activation array-shaped `list` and whole feed answers; R7 removes those old-host branches after activation.
 
 ### Host lifecycle, close, holds, and Neon account switch (P2 rev 2.6, [ap:DSXMTG])
 

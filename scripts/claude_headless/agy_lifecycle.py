@@ -15,16 +15,30 @@ import time
 
 from .agy_context import Transcript, digest
 from .agy_delivery import Delivery, canonical, sha
+from .errors import FORGOTTEN, coded
+
+FORGOTTEN_BLOCKER = 'the execution was forgotten: only its tombstone remains'
+
+
+def forgotten_refusal(verb: str, record: dict) -> RuntimeError:
+    """The typed refusal of a resume, load or fork of a forgotten execution (P4 rev 2.8 §6.1 N1.2, as P2 §3.3
+    ``may_send`` rule 1): code ``forgotten``, raised before any write or ``agy`` spawn."""
+    return coded(RuntimeError(f"cannot {verb} {record.get('execution_id')}: {FORGOTTEN_BLOCKER}"), FORGOTTEN,
+                 {'execution_id': record.get('execution_id'),
+                  'forget_pending': bool((record.get('forgotten') or {}).get('pending'))})
 
 
 # @beacon[
 #   id=opc@agy_fork_blockers,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The existing native fork admission for live owned non-fork Manager or Conductor self-calls; ordinary seat forks still require completed idle work or a gone owner. Native identity, choice, durability and protocol proofs remain shared, with no context cutoff.,
+#   comment=The existing native fork admission for live owned non-fork Manager or Conductor self-calls; ordinary seat forks still require completed idle work or a gone owner. A forgotten source (its tombstone, P4 N1.2) is refused first and alone. Native identity, choice, durability and protocol proofs remain shared, with no context cutoff.,
 # ]
 def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_turn: bool | None = None) -> list[str]:
-    """Return shared native fork blockers; Manager self-calls use the existing live Conductor proof."""
+    """Return shared native fork blockers; Manager self-calls use the existing live Conductor proof. A forgotten source
+    is its one blocker (P4 rev 2.8 §6.1 N1.2): only its tombstone remains, so nothing else is judged."""
+    if record.get('forgotten'):
+        return [FORGOTTEN_BLOCKER]
     blockers: list[str] = []
     if not record.get('native_session_id'):
         blockers.append('source has no native conversation identity')
@@ -80,10 +94,13 @@ def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_tu
 #   id=opc@agy_attach_blockers,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Single-owner admission check for same-conversation Antigravity resume/load: requires a known native conversation id, owner='gone', no live attached session, and checked process absence with an unheld owner lock so a second writer can never attach.,
+#   comment=Single-owner admission check for same-conversation Antigravity resume/load: refuses a forgotten execution (its tombstone, P4 N1.2) first and alone; otherwise requires a known native conversation id, owner='gone', no live attached session, and checked process absence with an unheld owner lock so a second writer can never attach.,
 # ]
 def agy_attach_blockers(record: dict, live_session, evidence: dict) -> list[str]:
-    """Return blockers preventing a new frontend generation from attaching to an existing native id."""
+    """Return blockers preventing a new frontend generation from attaching to an existing native id. A forgotten
+    execution is its one blocker (P4 rev 2.8 §6.1 N1.2)."""
+    if record.get('forgotten'):
+        return [FORGOTTEN_BLOCKER]
     blockers: list[str] = []
     if not record.get('native_session_id'):
         blockers.append('execution has no native conversation identity to attach')

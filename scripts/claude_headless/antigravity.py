@@ -50,6 +50,7 @@ from .agy_lifecycle import (
     LifecycleTranscript,
     agy_attach_blockers,
     agy_fork_blockers,
+    forgotten_refusal,
     reconcile_history_on_attach,
     snapshot_fork_provenance,
 )
@@ -1235,7 +1236,7 @@ class Native:
     #   id=opc-neon-host@Native.setup,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Spawn the witnessed frontend only inside Runtime.spawn_lock after re-checking the gate and account and durably stamping record.account, run the agy upgrade check after initialize, re-read the login at ready before any input, and enter host-owned close on any refusal or failure.,
+    #   comment=Spawn the witnessed frontend only inside Runtime.spawn_lock after re-checking the gate and account and durably stamping record.account, open the requested native conversation through ACP, run the agy upgrade check after initialize, verify applied choices, re-read the login at ready before any input, arm the owner observer once ready so resumed generations reconcile initial work facts, and enter host-owned close on any refusal or failure.,
     # ]
     async def setup(self):
         """Bind and verify before any prompt; every failed or refused setup ends through the host-owned close."""
@@ -3818,7 +3819,7 @@ class Runtime:
                 'antigravity_native_resume': 1,
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
+                                          'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'close',
                                           'hold', 'release', 'fork', 'resume', 'load', 'fork_call', 'card',
                                           'resolve', 'export_original', 'neon_gate', 'drain', 'quota_read'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
@@ -4779,7 +4780,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit through admit_generation against the source's account stamp before writing anything, then fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation, spawn-stamped account and schedule scan starting at the fork boundary.,
+    #   comment=Refuse a forgotten source with code forgotten (P4 N1.2) and admit through admit_generation against the source's account stamp before writing anything, then fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation, spawn-stamped account and schedule scan starting at the fork boundary while parent delivered results stay provenance-only.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -4798,6 +4799,8 @@ class Runtime:
             source_record = self.store.agy_get('execution', source_sid)
             if source_record is None:
                 raise ValueError('no such source Antigravity execution')
+            if source_record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
+                raise forgotten_refusal('fork', source_record)
             admitted = await self.admit_generation('fork', source_record)
             source_session = self.sessions.get(source_sid)
             if source_session and source_session.last_hook_reference:
@@ -4893,7 +4896,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: retain the prior generation's account, close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
+    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2) and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: retain the prior generation's account, close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -4908,6 +4911,8 @@ class Runtime:
             record = self.store.agy_get('execution', sid)
             if record is None:
                 raise ValueError('no such Antigravity execution')
+            if record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
+                raise forgotten_refusal(mode, record)
             admitted = await self.admit_generation(mode, record)
             live_session = self.sessions.get(sid)
             evidence = owner_evidence(record)
@@ -5095,10 +5100,10 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch stored reads without observation or clock changes; mutations (including hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
+    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
     # ]
     async def dispatch(self, operation, **params):
-        """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
+        """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""
         if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
             return agy_reads.answer(self.store.db, operation, **params)
         if operation == 'launch':

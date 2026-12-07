@@ -42,7 +42,7 @@ flowchart TB
     Rows["rows.sqlite3<br/>rows, row_parts, row_keys,<br/>row_diagnostics, row_incidents, row_sets<br/>plus rows_meta (incremental auto_vacuum)"]
     Maintain["Host.maintain_working_store<br/>20 ms / 250-entry slice per 1 s tick<br/>delta retirement, legacy delete, parts, reclaim"]
     Compact["Guarded claude_restart --compact-store<br/>offline auto_vacuum=INCREMENTAL + VACUUM<br/>(never --warm; Claude native_absence only)"]
-    Reads["Core or read-only Reader processes<br/>Catalog questions, replay, raw, receipts,<br/>working_store_status and projector.answer"]
+    Reads["Core or read-only Reader processes<br/>Catalog questions, replay, raw, receipts,<br/>working_store_status, projector.answer and agy_reads.answer"]
     App["Manager App<br/>ClaudeFacade, conversation_rows,<br/>lean_rows and selected-call readers"]
     OC["OpenCode service<br/>opencode.db sessions, messages and parts<br/>separate native storage owner"]
 
@@ -90,9 +90,10 @@ flowchart TB
     Rows --> Reads
     Raw --> Reads
     Reads --> App
-    NeonDB -->|"Neon stored reads: agy_reads.answer"| App
-    NeonCards -->|"stored cards"| App
-    NFiles -->|"Neon observation and hydration"| App
+    NeonDB --> Reads
+    NeonCards --> Reads
+    NeonOrder --> Reads
+    NFiles -->|"native boundary or shadow observer; never a stored read"| Neon
     OC -->|"native API reader"| App
 ```
 
@@ -171,9 +172,12 @@ and existing `PASSIVE` checkpoint / `_finish_log` tail without inline
 core-thread `fsync` (file-mode maintenance awaits `Syncer.durable()` once per
 pass before mutating `host.sqlite3`).
 
-Neon reads write nothing (part 1 R2, [ap:NQ6Z23] N1): `state`, `list`, `changes`,
-`select` and the unbound `context` answer stored rows through `agy_reads.answer`,
-in the caller's one read transaction. Neon writes run at native boundaries
+Neon reads write nothing ([ap:NQ6Z23] N1): `state`, `card`, filtered `list`,
+`changes`, `select`, `inputs`, `events`, `tool_step`, `turn_reply`, `receipt`,
+`resolve`, `export_original` and unbound `context` use the one `agy_reads.answer`, on the
+Reader while enabled and attached, otherwise on the core. Record, card and
+receipt come from one read transaction; no read computes a card or report.
+Neon writes run at native boundaries
 (`Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`), in hooks,
 ACP frames and mutations, for each record whose JSON text changed (`Store.agy_put` returns with no
 statement, commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
@@ -191,7 +195,8 @@ through `Store.agy_file_put` to the Syncer's group file variants (`Store.group_f
 at `Syncer.durable` first: `Native.send` after its receipt commits and before the prompt frame, the
 `closing` record before ACP `session/close`, the launch facts before the spawn, the `_hook` response
 before it is returned. `Host.dispatch` fences its own Neon answers by
-`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule.
+`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule
+and ends its read snapshot before waiting for the durability boundary.
 
 `Runtime.card_publisher` (one task, at most two computations, one per execution) and
 `Runtime.backfill_tick` (from `Host.lifecycle_tick`, one marked execution a tick) run
@@ -221,6 +226,13 @@ interrupted epochs are deleted in batches by `Store.agy_order_sweep`, whose firs
 (the first backfill tick, never the host's start) finds them. The builds live in memory:
 a crash leaves `building_epoch` set, and the sweep deletes that epoch and the backfill
 builds again. Reads use `order_epoch` throughout.
+
+`export_original` is a stored read, not a new archive or restore owner: it pages
+one execution's `agy_records` and `agy_events` under a shared `cut`
+(`records_version`, `events_through`), with no derived tables or files. A consumer
+restarts from the first page if any page's cut differs. History archive/reinstate
+and Neon forget live in their own owners (`oc_history`/`oc_archive` and `Host.forget`),
+never inside `export_original`.
 
 The owner-side observer (part 1 §5.6, [ap:4T4TPY]) writes through the same funnel, one frame per loop step:
 `Store.agy_put_encoded` executes a frame's already-encoded puts in one transaction with `agy_put`'s
@@ -397,7 +409,7 @@ What is now true on `main` after the working-store cleanup:
 | Permanent compact History | Yes (`reduce_claude`) | Yes (`reduce_antigravity`) | Yes (`reduce_opencode`) |
 | Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **History side built (S2), gated on N1:** per-backend Neon trim adapter (`_NeonTrimAdapter`), 3-part verified original from P1 `export_original` + run folder + native files, `Host.forget` routing and paged `reinstate` restore (`antigravity:agy-…`). Neon rows stay held under R3 until the host advertises closed-with-proof `card/1`, `export_original` and `forget_neon` (N1) | Yes: verified full originals, restore, and native `DELETE` — History's outer plan orders removals children first (`oc_history._trim_descendants`), whereas native `Session.remove` removes the parent aggregate before recursively removing its native children (see [opc-opencode-sessions.md](opc-opencode-sessions.md)) |
 
-Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/compaction infrastructure; History's trim, verified full original, `forget` routing and paged `reinstate` restore now run through one per-backend adapter for Claude, OpenCode and Neon, while Neon's host-side forget (`forget_neon`, N1.2: a closed-with-proof card, then the tombstone and its card at a new version in one transaction; the deleter removes the other `agy_records` and `agy_events` rows, the run folder and the native conversation's own files by recorded id, never `conversation_summaries.db`) is built and live from the host's next warm restart, and its closure point (N1.1) and `reinstate` branch (N1.3) await their builds. OpenCode remains in its separate native store.
+Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/compaction infrastructure; History's trim, verified full original, `forget` routing and paged `reinstate` restore now run through one per-backend adapter for Claude, OpenCode and Neon, while Neon's host-side forget (`forget_neon`, N1.2: a closed-with-proof card, then the tombstone and its card at a new version in one transaction; the deleter removes the other `agy_records` and `agy_events` rows and the run folder; nothing under `~/.gemini` is touched, since the native conversation's deletion is N1.4 and not cleared; a resume, load or fork of the tombstone is refused `forgotten` before any launch) is built and live from the host's next warm restart. So is its `reinstate` branch (N1.3, `Host.reinstate_neon`): the original's rows in pages of at most 200 rows and 1 MiB, each one transaction under the tombstone, the first marking `forgotten.reinstating` (readers still meet the tombstone), events renumbered at the end of the global sequence in their `seq` order; then a commit that puts the execution row back and sets `agy_backfill` to `card = 0, ordered = 0, forgotten = 0`, so the publisher and the backfill rebuild what is derived. A restore that stops before its commit (a page that does not continue it, or a host start) is removed by the forget's deleter, rows only, and starts again. Its closure point (N1.1) awaits its build. OpenCode remains in its separate native store.
 
 ## Source owners
 
@@ -422,7 +434,7 @@ Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/
   `working_store_candidates`, `legacy_collectible`, `_Projector.reclaim_pages`.
 - `scripts/claude_headless/host.py`: `NativeSession.frame`, `permission`,
   `Host.maintain_working_store`, `Host.forget`, `run_forgets`,
-  `remove_forget_files`, `Host.reinstate`; `supervision.py`:
+  `remove_forget_files`, `Host.reinstate`, `Host.reinstate_neon`; `supervision.py`:
   `Supervisor.incident`, `resolve_incident`; `restart.py`:
   `RestartLifecycle.compact_store`; `catalog/cards.py`: record hooks;
   `agenda.py`: journal hooks and due work.

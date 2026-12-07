@@ -100,12 +100,7 @@ def pages(read):
 
 
 def records(host, **params) -> list[dict]:
-    """The host's live `list`, filtered: by `socket` or `execution_ids`, never all at once, every page of it. An
-    unfiltered `list` runs `state` for every stored execution on the host's one loop (replies up to ~14 MB); ask
-    `select` or page `changes`."""
-    if not params.get("socket") and not params.get("execution_ids"):
-        raise SeatError("❌ an unfiltered Antigravity `list` is retired (it reads every stored session's state on the "
-                        "host loop): select by program, socket, parent or id, or page `changes`", code="unfiltered_list")
+    """Every stored `list` page. The host owns filter admission and its coded `unfiltered_list` refusal."""
     rows = []
     for answer in pages(lambda **cursor: call(host, "list", **params, **cursor)):
         # R7 deletes the array branch: today's host answers a filtered `list` as one array; H1 pages it.
@@ -132,25 +127,6 @@ def select(host, by: str, value: str) -> list[dict]:
     return rows
 
 
-def changed_cards(host, page: int = 200):
-    """Every stored execution card, one indexed `changes` page at a time (no `state`, no transcript read)."""
-    if not supports_operation(host, "changes"):
-        raise SeatError("❌ this host does not offer the Antigravity `changes` feed; give the exact agy- id "
-                        "(the unfiltered `list` fallback is retired)", EXIT_NO_HOST)
-    since = 0
-    while True:
-        answer = call(host, "changes", since=since, limit=page)
-        rows = answer.get("rows") if isinstance(answer, dict) else None
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            raise SeatError("❓ Antigravity changes page is malformed", EXIT_UNKNOWN)
-        yield from rows
-        if not answer.get("has_more"):
-            return
-        if type(answer.get("version")) is not int or answer["version"] <= since:
-            raise SeatError("❓ Antigravity changes cursor did not advance", EXIT_UNKNOWN)
-        since = answer["version"]
-
-
 def exact_id(handle: str) -> str | None:
     h = str(handle or "").strip().strip("`'\"").lower()
     if h.startswith("agy-") and oc_backend._CANONICAL.fullmatch(h[4:]):
@@ -162,10 +138,10 @@ def exact_id(handle: str) -> str | None:
 #   id=oc-agy@resolve_id,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Exact agy- id answers with no host call; an explicit agy- prefix of 8+ hex pages the stored changes feed (200 cards a request, no state or transcript read), never the unfiltered list; ambiguous or unmatched prefixes are refused.,
+#   comment=Exact agy- id answers with no host call; an explicit agy- prefix makes one host resolve call over the stored UUID index and preserves its coded errors; no list or changes scan.,
 # ]
 def resolve_id(handle: str, host) -> str:
-    """Exact host UUID or unique explicit agy- prefix, never a native UUID or fuzzy match."""
+    """Exact host UUID locally, or one host `resolve` for an explicit agy- prefix; never an inventory scan."""
     if eid := exact_id(handle):
         return eid
     h = str(handle or "").strip().strip("`'\"").lower()
@@ -173,15 +149,7 @@ def resolve_id(handle: str, host) -> str:
     if not re.fullmatch(r"[0-9a-f]{8,}", flat):
         raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters",
                         code="invalid_handle")
-    hits = sorted({r["execution_id"] for r in changed_cards(host)
-                   if exact_id(r.get("execution_id")) and r["execution_id"][4:].replace("-", "").startswith(flat)})
-    if len(hits) == 1:
-        return hits[0]
-    if not hits:
-        from claude_headless.errors import EXECUTION_NOT_FOUND
-        raise SeatError(f"❌ no Antigravity host session matches {handle!r}", code=EXECUTION_NOT_FOUND)
-    raise SeatError(f"❌ {handle!r} is ambiguous; give more characters:\n" + "\n".join(f"   {i}" for i in hits),
-                    code="ambiguous_handle")
+    return call(host, "resolve", prefix=flat)["execution_id"]
 
 
 def state(host, eid: str) -> dict | None:
@@ -912,12 +880,12 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
 #   id=oc-agy@wait_turn,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Poll one socketless Neon state with 5 second sleeps, then collect its stored turn_reply on done with required delivery complete; this observes a turn rather than closing or reaping the native session.,
+#   comment=Poll one socketless Neon state with 5 second sleeps and collect its committed turn_reply after required delivery; a final-text collector announces only turn end until its caller checks the report. A targeted input waits for its own completion, never an older settled card.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
               result_text=None, message_uuid: str | None = None) -> int:
-    """Wait for a socketless Antigravity turn (Conductor fork) and return its committed turn_reply text."""
+    """Collect a socketless native turn; result_text leaves the report verdict to its caller."""
     start, eid = clock(), exact_id(execution_id)
     while True:
         if superseded and (line := superseded()):
@@ -955,6 +923,12 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
             except (SeatError, OSError) as error:
                 out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
                 return EXIT_UNKNOWN
+            if message_uuid and (not isinstance(reply, dict) or not reply.get("completed")):
+                if clock() - start >= max_s:
+                    out(f"⏳ Still waiting for input {message_uuid}: {eid}; re-arm `{HINT} wait --fork {eid} --max {max_s:.0f}`.")
+                    return EXIT_RUNNING
+                sleep(max(0, min(poll, max_s - (clock() - start))))
+                continue
             text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
             text = text.strip() if isinstance(text, str) else ""
             if not text:
@@ -962,7 +936,7 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
                 for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
                     out(line)
                 return EXIT_ATTENTION
-            out(f"✅ {eid} done")
+            out(f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
             out(text[-tail:])
             for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
                 out(line)

@@ -53,7 +53,12 @@ def recording_pure(monkeypatch):
 
     def verify(origin, chunks, rows, after_step):
         calls.append(('verify', copy.deepcopy(origin), after_step))
-        return copy.deepcopy(state)
+        result = copy.deepcopy(state)
+        if result['delivered'] and not result['range_occurrences']:
+            result['range_occurrences'] = [
+                {'index': chunk['index'], 'count': 1, 'cursors': ['range ' + origin['tool_call_id']]}
+                for chunk in chunks]
+        return result
 
     codec.partition_utf8, codec.render_chunks = partition, render
     evidence.verify_native_delivery = verify
@@ -124,9 +129,13 @@ def test_commit_boundaries_and_multiple_results(tmp_path, recording_pure):
         historical = copy.deepcopy(owner.results()[0]['delivered_at_invocation'])
         assert owner.report()['complete']
         # Later compaction changes current residency without erasing historical delivery.
-        owner.reconcile([{'type': 'CHECKPOINT', 'step_index': 21}], {'ok': True})
-        assert all(r['state'] == 'compacted' for r in owner.results())
+        rows = [{'cursor': 'range ' + result['tool_call_id'], 'type': 'USER_INPUT',
+                 'source': 'SYSTEM_SDK', 'step_index': index}
+                for index, result in enumerate(owner.results(), 4)]
+        owner.reconcile([*rows, {'type': 'CHECKPOINT', 'step_index': 21}], {'ok': True})
+        assert all(r['state'] == 'delivered' and r['residency'] == 'summary only' for r in owner.results())
         assert owner.results()[0]['delivered_at_invocation'] == historical
+        assert owner.report()['complete'] and not owner.report()['required_incomplete']
         owner.reconcile([], {'ok': False, 'reason': 'lost prefix continuity'})
         assert all(r['state'] == 'unknown' for r in owner.results())
         assert owner.results()[0]['delivered_at_invocation'] == historical

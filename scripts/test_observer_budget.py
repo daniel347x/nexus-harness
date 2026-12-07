@@ -107,16 +107,18 @@ def test_nested_reopen_inherits_deadline_and_lost_reply_keeps_recover_identity(c
             raise ConnectionRefusedError("successor not listening")
         await I.connect_with_retry(refuse)
 
+    one_key = I.derive_invocation_id("test-observer-budget", "one-key")
+    write_key = I.derive_invocation_id("test-observer-budget", "write-key")
     client._reopen = reopen
     with bounded(clock, 1.25), pytest.raises(I.ObservationBudgetExpired):
-        asyncio.run(I.call_with_recovery(client, "node", "read", invocation_id="one-key"))
+        asyncio.run(I.call_with_recovery(client, "node", "read", invocation_id=one_key))
     assert opens == [1] and clock.now == 1.25 and clock.sleeps == [1, .25]
-    assert len(client.sent) == 1 and client.sent[0]["params"]["_nexus"]["invocation_id"] == "one-key"
+    assert len(client.sent) == 1 and client.sent[0]["params"]["_nexus"]["invocation_id"] == one_key
     # A separate unbounded lost-answer recovery still retains one key and recover intent.
     other = Client([ConnectionResetError("lost"), ok()])
-    asyncio.run(I.call_with_recovery(other, "node", "append_note", invocation_id="write-key"))
+    asyncio.run(I.call_with_recovery(other, "node", "append_note", invocation_id=write_key))
     assert [s["params"]["_nexus"] for s in other.sent] == [
-        {"protocol": 1, "invocation_id": "write-key", "intent": intent} for intent in ("invoke", "recover")]
+        {"protocol": 1, "invocation_id": write_key, "intent": intent} for intent in ("invoke", "recover")]
 
 
 @pytest.mark.parametrize("seam", ["reopen", "wait-connected", "forbidden-fallback"])
@@ -198,10 +200,11 @@ def test_session_rejection_and_later_refusal_keep_nonread_uncertainty_sticky(clo
     client = Client(([stale, lost] if first == 'stale' else [lost, stale]) +
                     [ConnectionRefusedError('successor not listening'), advice, ok()])
     params = {'node_handle': 'private', 'text': 'once'}
+    logical_key = I.derive_invocation_id('test-observer-budget', 'one-logical-write')
     assert asyncio.run(I.call_with_recovery(client, 'node', 'append_note', params,
-                                          invocation_id='one-logical-write')) == ok()
+                                          invocation_id=logical_key)) == ok()
     carriers = [args['params']['_nexus'] for args in client.sent]
-    assert {c['invocation_id'] for c in carriers} == {'one-logical-write'}
+    assert {c['invocation_id'] for c in carriers} == {logical_key}
     assert [c['intent'] for c in carriers] == (['invoke', 'invoke', 'recover', 'recover', 'recover']
                                               if first == 'stale' else ['invoke'] + ['recover'] * 4)
     assert clock.sleeps == [1, 2, 4, 7] and client.reopens == 4
@@ -221,28 +224,30 @@ def test_stale_recovery_never_becomes_unkeyed_on_incapable_or_refusing_peer(cloc
         if ending == 'rollback' and client.reopens == 2:
             client._invocation_capable = False
 
+    uncertain_key = I.derive_invocation_id('test-observer-budget', 'uncertain-write')
     client._reopen = reopen
     with pytest.raises(I.OutcomeUnknown) as caught:
-        asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id='uncertain-write'))
+        asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id=uncertain_key))
     assert caught.value.error['outcome'] == 'unknown'
-    assert caught.value.error['invocation_id'] == 'uncertain-write'
+    assert caught.value.error['invocation_id'] == uncertain_key
     carriers = [args['params']['_nexus'] for args in client.sent]
     assert [c['intent'] for c in carriers] == ['invoke'] + ['recover'] * (1 if ending == 'rollback' else 2)
-    assert {c['invocation_id'] for c in carriers} == {'uncertain-write'}
+    assert {c['invocation_id'] for c in carriers} == {uncertain_key}
 
 
 @pytest.mark.parametrize('code', ['upstream_outcome_unknown', 'invocation_key_conflict'])
 def test_stale_session_recovery_terminal_answer_is_conclusive_without_resend(clock, code):
-    final = I.error_result({'code': code, 'retryable': False, 'invocation_id': 'uncertain-write',
+    uncertain_key = I.derive_invocation_id('test-observer-budget', 'uncertain-write')
+    final = I.error_result({'code': code, 'retryable': False, 'invocation_id': uncertain_key,
                             'outcome': 'unknown' if code == 'upstream_outcome_unknown' else 'not_sent'})
     client = Client([ConnectionResetError('accepted write answer lost'),
                      rpc_exception(-32600, 'Session not found'), final])
     assert asyncio.run(I.call_with_recovery(client, 'node', 'append_note',
-                                          invocation_id='uncertain-write')) is final
+                                          invocation_id=uncertain_key)) is final
     assert client.last_result is final and client.reopens == 2
     carriers = [args['params']['_nexus'] for args in client.sent]
     assert [c['intent'] for c in carriers] == ['invoke', 'recover', 'recover']
-    assert {c['invocation_id'] for c in carriers} == {'uncertain-write'}
+    assert {c['invocation_id'] for c in carriers} == {uncertain_key}
 
 
 @pytest.mark.parametrize('seam', ['nested-reopen', 'late-send', 'late-reopen'])
@@ -281,8 +286,9 @@ def test_structured_session_recovery_does_not_renew_deadline_or_add_postcap_work
 @pytest.mark.parametrize('wrapping', ['direct', 'cause', 'group'])
 @pytest.mark.parametrize('code', ['restarting', 'upstream_outcome_unknown', 'invocation_key_conflict'])
 def test_wrapped_structured_advice_and_terminal_outcomes_keep_their_meaning(clock, wrapping, code):
+    original_key = I.derive_invocation_id('test-observer-budget', 'original')
     data = {'code': code, 'outcome': 'not_sent' if code != 'upstream_outcome_unknown' else 'unknown',
-            'retryable': code == 'restarting', 'retry_after': 30, 'invocation_id': 'original'}
+            'retryable': code == 'restarting', 'retry_after': 30, 'invocation_id': original_key}
     error = rpc_exception(-32000, 'structured peer response', data, wrapping)
     # The response's own envelope outranks an older connect failure in its cause.
     for leaf in I._leaves(error):
@@ -291,17 +297,17 @@ def test_wrapped_structured_advice_and_terminal_outcomes_keep_their_meaning(cloc
     with bounded(clock, .25):
         if code == 'restarting':
             with pytest.raises(I.ObservationBudgetExpired):
-                asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id='original'))
+                asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id=original_key))
             assert clock.sleeps == [.25] and clock.now == .25
         else:
-            answer = asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id='original'))
+            answer = asyncio.run(I.call_with_recovery(client, 'node', 'append_note', invocation_id=original_key))
             assert I.tool_error(answer) == data and client.last_result is answer
             assert clock.sleeps == []
     assert len(client.sent) == 1 and client.reopens == 0 and I.current_observation_budget() is None
     if code == 'restarting':
         ordinary = Client([error, ok()])
         assert asyncio.run(I.call_with_recovery(ordinary, 'node', 'append_note',
-                                              invocation_id='original')) == ok()
+                                              invocation_id=original_key)) == ok()
         assert clock.sleeps == [.25, 30] and ordinary.sent[0] == ordinary.sent[1]
 
 

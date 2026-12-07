@@ -97,7 +97,7 @@ def claim_document(db, claim, topic, path, modified):
 
 # @beacon[
 #   id=opc-memory@ruling_document,
-#   slice_labels=opc-memory-time,
+#   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
 #   comment=Builds current L5 ruling text and evidence edges at written.at while retaining current state grill notes and delivery metadata; no past ruling version is selected.,
 # ]
@@ -216,7 +216,7 @@ def ingest_claims(args, cfg, *, repo=None):
 
 # @beacon[
 #   id=opc-memory@l5_ingest_rulings,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Reads changed ruling files from pinned Git blobs through the shared parser, skipping sources past L5's retention window and indexing summaries and load-bearing grill notes with owned evidence edges and an independent level-five watermark.,
 # ]

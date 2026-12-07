@@ -32,7 +32,10 @@ class Daemon:
                            "detail": {"ap_id": "[ap:BORN01]", "uuid": "born-uuid",
                                       "root_node_ids": ["born-uuid"]}})
 
-    async def call(self, family, verb, params, **_extra):
+    async def call(self, family, verb, params, *, invocation_id=None):
+        if invocation_id is not None:
+            from workflowy_invocation import validate_invocation_id
+            validate_invocation_id(invocation_id)
         return self.reply(family, verb, params)
 
 

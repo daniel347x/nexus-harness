@@ -40,6 +40,9 @@ class EffectRuntime(ReadRuntime):
                 for handle, owner in self.parents.items() if owner == parent]
 
     async def call(self, family, verb, params, *, invocation_id=None):
+        if invocation_id is not None:
+            from workflowy_invocation import validate_invocation_id
+            validate_invocation_id(invocation_id)
         if verb == "resolve":
             return await super().call(family, verb, params)
         self.calls.append((family, verb, copy.deepcopy(params), invocation_id))

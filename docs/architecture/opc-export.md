@@ -104,7 +104,7 @@ sequenceDiagram
     participant G as writer.lock
     participant X as export runs, back to back
     X->>G: run 1 takes the lock
-    DK->>DK: read_rulings, every ruling at HEAD, one git show each
+    DK->>DK: read_rulings(ruling_id=…), one day folder and one file at HEAD
     DK->>MW: commit(prepare)
     loop every 2 s, up to 900 s
         MW->>G: flock, non-blocking
@@ -128,7 +128,9 @@ sequenceDiagram
 | `open_repo` → `Repo.init` | no lock | creation only | once | the one exception, first setup only |
 
 Readers take no lock: `memory.l3_nexus.GitRead` and `memory.l45_files` pin one commit and read blobs; the Desk's
-`read_rulings` reads HEAD with one `git show` per file; the phone-links server and the group K backup read files.
+`read_rulings` reads one ruling by `ruling_id`, a run's own paths in one `cat-file --batch`, or committed rulings via its
+rebuildable `HEAD:memory/rulings` blob-SHA cache (`desk-rulings.sqlite3`) with batched `cat-file --batch` fallback; the
+phone-links server and the group K backup read files.
 
 ## Where it is fragile today
 
@@ -142,7 +144,7 @@ Readers take no lock: `memory.l3_nexus.GitRead` and `memory.l45_files` pin one c
   so a command that times out (900 s) or is killed by its caller while waiting leaves nothing behind to finish it.
 - **The working copy is on E: behind 9P.** Each Git call and file write is slow there (scratch copies: a small
   commit 2.55 s median on E: against 0.012 s on Linux ext4), so every span above is longer than its work.
-- **Reads that grow with history** sit on the same paths: the Desk reads every ruling to change one
+- **Run-folder scans still grow with history:** `oc_desk.main` reads every run folder before each write
   ([diagram](opc-desk.md)).
 
 Code: `scripts/oc_export.py` (`cmd_run`, `acquire`, `acquire_async`, `checkpoint`, `Exporter.tick`, `Exporter.sweep`,

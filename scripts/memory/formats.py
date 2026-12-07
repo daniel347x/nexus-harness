@@ -21,13 +21,16 @@ class FormatError(ValueError):
     """A file's record or a desk-batch/1 required field cannot be read."""
 
 
-class _StringTimesLoader(yaml.SafeLoader):
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _StringTimesLoader(_YAML_SAFE_LOADER):
     pass
 
 
 _StringTimesLoader.yaml_implicit_resolvers = {
     key: [(tag, regex) for tag, regex in entries if tag != "tag:yaml.org,2002:timestamp"]
-    for key, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    for key, entries in _YAML_SAFE_LOADER.yaml_implicit_resolvers.items()
 }
 
 
@@ -228,7 +231,7 @@ def parse_grill_note(line: str) -> dict:
 
 # @beacon[
 #   id=memory-formats@render_ruling,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Renders all ruling YAML fields and structured grill notes in the locked level-five Markdown format.,
 # ]
@@ -242,7 +245,7 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
 
 # @beacon[
 #   id=memory-formats@parse_ruling_file,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Reads every ruling YAML field plus line-based grill notes preserving their basis question answer quotation pointer and date text.,
 # ]

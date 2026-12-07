@@ -1700,11 +1700,12 @@ class Store:
     #   id=opc-neon-host@Store.agy_forget_finish,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=The agy- forget's last batch: in one transaction it deletes any agy_records (never the execution row) and agy_events rows still left, and only when none were left clears forgotten.pending on the tombstone and republishes its card at a new version, so History's prune observes the forget complete.,
+    #   comment=The agy- forget's last batch: in one transaction it deletes any agy_records (never the execution row) and agy_events rows still left, and only when none were left writes the tombstone the caller passes (forgotten.pending cleared after a forget, or forgotten.reinstating cleared after a restore that stopped before its commit, N1.3) and republishes its card at a new version, so History's prune observes the forget complete.,
     # ]
     def agy_forget_finish(self, host_uuid, record):
         """The deleter's last batch (N1.2): ``pending`` is cleared in the transaction that finds no row left. Answers
-        True when it cleared it, False when rows were still there (they are deleted here; the deleter asks again)."""
+        True when it cleared it, False when rows were still there (they are deleted here; the deleter asks again).
+        The same last batch ends the removal of a half restore (N1.3): ``record`` then drops ``reinstating``."""
         if self.depth:
             raise RuntimeError('a forget batch is its own transaction')
         with self.deferred(), self.batch(defer_sync=True):
@@ -1731,6 +1732,55 @@ class Store:
             if flag is not None and flag[0]:
                 pending.append(host_uuid)
         return pending
+
+    def agy_reinstating(self):
+        """The host_uuids of every tombstone still marked ``forgotten.reinstating`` (P4 rev 2.8 §6.1 N1.3): a restore
+        that stopped before its commit. A start hands each to the forget's deleter."""
+        return [row[0] for row in self.db.execute(
+            "SELECT b.host_uuid FROM agy_backfill b JOIN agy_records r ON r.kind='execution' AND r.host_uuid=b.host_uuid "
+            "AND r.record_key='' WHERE b.forgotten=1 AND json_type(r.body,'$.forgotten.reinstating') IS NOT NULL "
+            'ORDER BY b.host_uuid')]
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_reinstate_page,
+    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=One page of N1.3's Neon restore as one transaction under the tombstone: the first page also writes the tombstone marked forgotten.reinstating and republishes its card at a new version; then the page's agy_records rows (never the execution row) or its agy_events rows, the events at new numbers at the end of the global sequence in the original's seq order. Plain inserts: no card mark, no kept order, nothing derived; agy_backfill.forgotten stays 1, so the publisher, the backfill and reconcile_owned skip the half restore.,
+    # ]
+    def agy_reinstate_page(self, host_uuid, part, rows, tombstone=None):
+        """One restore page (P4 rev 2.8 §6.1 N1.3), one transaction. ``rows`` are already checked and encoded:
+        ``records`` ``[(kind, record_key, text)]``, ``events`` ``[(generation, time, kind, text)]`` in the original's
+        ``seq`` order (the original's ``seq`` itself is not kept: ``AUTOINCREMENT`` numbers them after every seq ever
+        used). ``tombstone`` (the first page only) is the execution record with ``forgotten.reinstating`` set; it is
+        written, and its card published, in the same transaction. Answers nothing."""
+        if self.depth:
+            raise RuntimeError('a restore page is its own transaction')
+        with self.deferred(), self.batch(defer_sync=True):
+            if tombstone is not None:
+                self.agy_put('execution', host_uuid, tombstone)
+                self._agy_publish(host_uuid, agy_reads.tombstone_card(tombstone))
+            if part == 'records':
+                self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',
+                                    [(kind, host_uuid, key, text) for kind, key, text in rows])
+            else:
+                self.db.executemany('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
+                                    [(host_uuid, generation, at, kind, text) for generation, at, kind, text in rows])
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_reinstate_commit,
+    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N1.3's commit, one small transaction: the execution row back (the original's body, forgotten cleared) and its agy_backfill row set to card = 0, ordered = 0, forgotten = 0, so P1's publisher republishes the card at a new version and the backfill rebuilds agy_event_order from the restored rows. Nothing derived is restored from the original.,
+    # ]
+    def agy_reinstate_commit(self, host_uuid, record):
+        """The restore's commit (P4 rev 2.8 §6.1 N1.3): ``record`` (the original's execution row, without
+        ``forgotten``) put back, and the execution's card and kept order owed again, in one transaction."""
+        if self.depth:
+            raise RuntimeError('a restore commit is its own transaction')
+        with self.deferred(), self.batch(defer_sync=True):
+            self.agy_put('execution', host_uuid, record)
+            self.db.execute('UPDATE agy_backfill SET card=0, ordered=0, forgotten=0, building_epoch=NULL '
+                            'WHERE host_uuid=?', (host_uuid,))
 
     def agy_file_put(self, path, data, *, exclusive=False, deferred=None):
         """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is
