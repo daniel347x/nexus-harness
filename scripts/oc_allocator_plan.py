@@ -3114,10 +3114,12 @@ def efficient_set(problem: dict, program: str, *, variants=None) -> list:
     signatures = set()
     if baseline.get("schema"):
         signatures.add(_json([(r["lines"], r["seats"], r["role_seats"], r["wait"]) for r in baseline["programs"]]))
+    from published_source import stable_entry
+    launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     results = []
     for field, value, looser in settings:
         key = f"{field}={value}"
-        command = (f"bash {shlex.quote(str(Path(__file__).with_name('oc.sh')))} allocator set "
+        command = (f"bash {launcher} allocator set "
                    f"{shlex.quote(original['key'])} {field} {shlex.quote(value)}")
         if field == "care" and (looser or value == "strict") and key not in variants:
             results.append({"setting": key, "status": "unavailable", "reason": "needs a recompile through G2",

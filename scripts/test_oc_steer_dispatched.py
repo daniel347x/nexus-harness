@@ -961,3 +961,46 @@ def test_only_a_manager_relays_dans_ruling_its_fork_as_it_and_dans_own_terminal(
         code, out = steer(env, sid="ses_cond0000000000000001", session="183")
         assert code == 0 and env.sent[-1][1] == f"Dan rules: {TEXT} (relayed by Manager-Session-183)", out
     assert len(env.sent) == 4
+
+
+def test_compact_receipt_warns_on_opencode_status_unavailable(env, monkeypatch):
+    """C2 Leg 4 regression: when OpenCode's status endpoint fails, live steer prints a warning line."""
+    conductor_session(env)
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (False, {}))
+    code, out = steer(env, sid="ses_cond0000000000000001", session="183")
+    assert code == 0, out
+    assert "⚠️ OpenCode status endpoint unavailable" in out and "✅ delivered:" in out
+
+
+def test_compact_receipt_warns_on_ambiguous_manager_conversations_and_unreadable_inbox(env, monkeypatch):
+    """C2 Leg 4 regression: steering a Manager number shared by multiple conversations, or falling back to primary
+    when inbox status is unreadable (unknown with reason), prints a warning line in the compact receipt."""
+    # Case 1: two conversations carry Manager-Session-260.
+    s_old = {"id": "ses_mgr0000000000000260old", "agent": "manager", "title": "Manager-Session-260",
+             "time": {"created": 1, "updated": 2}}
+    s_new = {"id": "ses_mgr0000000000000260new", "agent": "manager", "title": "Manager-Session-260",
+             "time": {"created": 1, "updated": 5}}
+    env.sessions = [s_old, s_new]
+    convs = {
+        s_old["id"]: {"id": s_old["id"], "backend": "opencode", "numbers": ["260"], "title": s_old["title"],
+                      "status": "idle", "busy": False, "active_at": 2},
+        s_new["id"]: {"id": s_new["id"], "backend": "opencode", "numbers": ["260"], "title": s_new["title"],
+                      "status": "idle", "busy": False, "active_at": 5},
+    }
+    state = oc_managers.assemble((260, {"uuid": "dock-260"}), [], convs, {"claude": True, "opencode": True}, MANAGER)
+
+    async def fixed_ambiguous(**k):
+        return state
+    monkeypatch.setattr(oc_managers, "manager_state", fixed_ambiguous)
+    code, out = steer(env, program=None, manager="260", rules=False, asks=True, session="259")
+    assert code == 0, out
+    assert "⚠️  2 conversations carry Manager-Session-260: the most recently active" in out
+    assert env.sent[-1][0] == s_new["id"]
+
+    # Case 2: inbox agent status is unknown with an unreadable reason.
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR,
+                         agent={"status": "unknown", "session": None, "reason": "unreadable (store locked)"})
+    code, out = ask_manager(env)
+    assert code == 0, out
+    assert "⚠️  the current primary, as no inbox agent covers (unreadable (store locked))" in out
+    assert env.sent[-1][0] == mgrs["260"]["id"]

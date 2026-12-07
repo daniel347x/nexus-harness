@@ -1710,7 +1710,9 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
     """The daily pass's first message: its run, where to look, what to check, and the minute check's word at its last
     look (what the pass never tells again). What it may change (documentation only, never a script), how it tells the
     inbox and its report are its doctrine, agents/memory/engine-daily.md, the system prompt start_seat gives it."""
-    oc = LAUNCHER
+    repo = stable_entry("", origin=__file__)
+    scripts = repo / "scripts"
+    oc = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
     before = ("This is the first daily pass." if previous is None else
               f"The previous pass: {previous.get('run')}, started {_at(previous.get('started_at'))}; "
               + (f"its report: {previous['report']}." if previous.get("report") else
@@ -1729,14 +1731,14 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
         "1. What should be running, each row with its read-only check and its guide: ✅ A HEALTHY SYSTEM [ap:813C0E]. "
         "Read it whole; its one-minute check commands only read.",
         f"2. What the minute check already watches and tells: {oc} engine status (its Jobs line; the list is JOBS in "
-        f"{HERE / 'oc_engine.py'}). Its word " + _check_word(memory),
+        f"{scripts / 'oc_engine.py'}). Its word " + _check_word(memory),
         "   It tells the primary itself when a job keeps failing, hangs, runs late, is not installed or stays down, or the exporter's "
         "bookmark stands still: never tell those again. Look for what it cannot see.",
         "3. The six with no systemd unit: the minute check sees only whether each answers; their health is in their own "
         "status commands. OpenCode: ~/.opencode/bin/opencode service status. The payload proxy: bash "
-        f"{REPO / 'proxy' / 'oc_payload_proxy.sh'} status. The Manager App: bash "
-        f"{REPO / 'transcription-pane' / 'start.sh'} status. The Claude host: printf '{{}}' | bash "
-        f"{HERE / 'claude_host.sh'} call health. The Windows tasks: schtasks.exe /query /tn ‹task› /v /fo list for "
+        f"{repo / 'proxy' / 'oc_payload_proxy.sh'} status. The Manager App: bash "
+        f"{repo / 'transcription-pane' / 'start.sh'} status. The Claude host: printf '{{}}' | bash "
+        f"{scripts / 'claude_host.sh'} call health. The Windows tasks: schtasks.exe /query /tn ‹task› /v /fo list for "
         "oc-tripwire-e, wsl-backup-watchdog and agent-ecosystem-start-after-reboot (the sign-in task: Ready means "
         f"switched on, and the minute check cannot see it), and {oc} tripwire status (its E: line). The NEXUS daemon: "
         "the Workflowy tools' system.ping and system.broker.status (a connected tab). Look for what answering cannot "
@@ -1744,14 +1746,14 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
         "4. Where each part is documented: the Engine Room lookup table [ap:K8FSEV]; 🐍 THE SCRIPTS [ap:4DNWVF]; the "
         "engine [ap:UTKAIP]; the safety net [ap:SDSOWU] (the backups, the delete guard, the sentinel tripwire); the "
         "Manager Library, History and archiving [ap:83WM6D] [ap:BZ38US] [ap:8AWIWO]; nexus-data [ap:50UXBU]; the "
-        f"usage database [ap:22O6Z6]; the setup checklist [ap:MESGYS]; the repository's own {REPO / 'docs'}.",
-        f"5. The scripts and their units: {HERE} (the unit templates in {HERE / 'systemd'}); installed in "
+        f"usage database [ap:22O6Z6]; the setup checklist [ap:MESGYS]; the repository's own {repo / 'docs'}.",
+        f"5. The scripts and their units: {scripts} (the unit templates in {scripts / 'systemd'}); installed in "
         "/etc/systemd/system and ~/.config/systemd/user; systemctl list-timers --all, systemctl --user list-timers "
         "--all, journalctl -u ‹unit› (--user for a user unit).",
         f"6. What they write: {daily_dir().parent.parent} (the engine's store, the usage database, the memory's files), "
         f"the Manager Library ([ap:83WM6D] names its folders) and nexus-data ({oc} export status).",
         f"7. The sentinels: {oc} tripwire status, and the list it reads.",
-        f"8. Git: {REPO} and nexus-data: status, unpushed commits, old worktrees, packing (git count-objects -vH), the "
+        f"8. Git: {repo} and nexus-data: status, unpushed commits, old worktrees, packing (git count-objects -vH), the "
         "newest commits.",
         f"9. The archives: {oc} archive_schedule --status; the archive files in the Library's workflowy folder; read a "
         "sample of what the last run archived by its handle (it answers read-only from the archive), and see it gone "
@@ -1759,7 +1761,7 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
         "10. Sizes: what grows, and how fast (the Library, the state folder, nexus-data, journalctl --disk-usage), "
         "against the previous pass's report.",
         f"11. Landed vs. live activation drift (what the minute check cannot see; docs/architecture/opc-runtime-code.md): "
-        f"(a) installed unit templates under /etc/systemd/system and ~/.config/systemd/user against {HERE / 'systemd'} "
+        f"(a) installed unit templates under /etc/systemd/system and ~/.config/systemd/user against {scripts / 'systemd'} "
         f"(ignoring expected @USER@/@HOME@/@OC_SH@/@REPO@ substitutions; e.g. {oc} history install-capture --dry-run, "
         f"{oc} engine install --print); "
         f"(b) root-installed pinned copies: {oc} tripwire status (live /usr/local/lib/oc-tripwire/commits/‹C›/ commit "
@@ -1805,7 +1807,7 @@ def _seat_busy(session: str) -> bool:
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the health of the six with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the Windows tasks, the NEXUS daemon) through their own status commands, landed-vs-live drift (installed unit templates, root-installed pinned copies oc-tripwire and oc-memory-cap, startup-pinned resident daemon commit lag verified by component path diff, and expired dated policy exceptions), the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
+#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief, resolving all reusable repo/script/systemd/status paths via published_source.stable_entry) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the health of the six with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the Windows tasks, the NEXUS daemon) through their own status commands, landed-vs-live drift (installed unit templates, root-installed pinned copies oc-tripwire and oc-memory-cap, startup-pinned resident daemon commit lag verified by component path diff, and expired dated policy exceptions), the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
 # ]
 def daily(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None) -> dict:
     """One daily pass → {state (started · dry run · skipped · halted · busy · failed), code, reason, run, folder,
@@ -1963,7 +1965,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,opc-runtime-code,
 #   kind=ast,
-#   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, and install writes canonical stable_entry units.,
+#   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, install writes canonical stable_entry units, and daily prints canonical stable_entry wait and doctrine paths.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -2036,10 +2038,10 @@ def main(argv=None) -> int:
             print(result["brief"])
             print(f"\nDry run: {result['reason']}. A real run starts one fresh seat ({DAILY_SEAT['model']} · "
                   f"{DAILY_SEAT['effort']}) in {daily_dir()}/DP-‹UTC stamp›, its system prompt "
-                  f"{REPO / 'agents' / 'memory' / (DAILY_KIND + '.md')}.")
+                  f"{stable_entry(f'agents/memory/{DAILY_KIND}.md', origin=__file__)}.")
         elif result["state"] == "started":
             print(f"Daily pass {result['run']} started: {result['session']} ({result['reason']}) · {result['folder']}\n"
-                  f"Wait: bash {HERE / 'oc_seat.sh'} wait {result['session']} --max 540")
+                  f"Wait: bash {stable_entry('scripts/oc_seat.sh', origin=__file__)} wait {result['session']} --max 540")
         else:
             print(f"Daily pass: {result['state']} · {result['reason']}")
         return result["code"]

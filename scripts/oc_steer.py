@@ -812,6 +812,14 @@ def _turn_reason(record: dict) -> str | None:
     return "its turn state is not known yet (no native state published)"
 
 
+def _escalation_notice(record: dict) -> str | None:
+    escalations = record.get("pending_escalations") or []
+    if not escalations:
+        return None
+    return (f"{len(escalations)} open escalation(s) go on this message's receipt, not a block "
+            f"(`oc.sh seat info {record.get('execution_id')}`, then `oc.sh seat resolve …`)")
+
+
 # @beacon[
 #   id=oc_steer@claude_gate,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -835,9 +843,9 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
                           "escalations stopped blocking a seat's Send; that activates at Dan's next guarded host "
                           f"restart) withholds every message until then: `oc.sh seat info {record.get('execution_id')}`, "
                           "then `oc.sh seat resolve … --incident … --note …`")
-    if escalations and verdict in ("open", "steer", "resume"):
-        reason += (f" · {len(escalations)} open escalation(s) go on this message's receipt, not a block "
-                   f"(`oc.sh seat info {record.get('execution_id')}`, then `oc.sh seat resolve …`)")
+    esc = _escalation_notice(record)
+    if esc and verdict in ("open", "steer", "resume"):
+        reason += f" · {esc}"
     return verdict, reason
 
 
@@ -1312,7 +1320,7 @@ def _print_steer_header(
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission, printing a concise receipt without message echo or quota banner (previewing message/status/record on --dry-run). Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]). Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass; a target still starting (the gate's wait, CLAUDE_STARTING) also says STILL_STARTING, so the relay holds its line like a busy holder's.,
+#   comment=Steer with exact receipts sender labels and existing admission, printing a concise receipt without message echo or quota banner (previewing message/status/record on --dry-run). Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]). Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and open escalations; the compact receipt prints those notices (with release/resolve commands) and any superseded scheduled recovery as conditional warning lines. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass; a target still starting (the gate's wait, CLAUDE_STARTING) also says STILL_STARTING, so the relay holds its line like a busy holder's.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1348,9 +1356,11 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
     steers = oc_claude.host_steers(host)
+    records_escalations = oc_claude.host_records_escalations(host)
+    stuck = oc_claude.undelivered(host, eid, record, wait=True)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
-                                  records_escalations=oc_claude.host_records_escalations(host),
-                                  manager=bool(manager), stuck=oc_claude.undelivered(host, eid, record, wait=True))
+                                  records_escalations=records_escalations,
+                                  manager=bool(manager), stuck=stuck)
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:
@@ -1390,8 +1400,17 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if not manager and record.get("program") and args.program and (oc_backend.ap_core(str(record["program"]))
                                                                    != oc_backend.ap_core(args.program)):
         warnings.append(f"⚠️ its host record names program {record['program']}, not {args.program}")
+    esc = _escalation_notice(record)
+    if stuck and verdict == "steer":
+        warnings.append(
+            f"⚠️ {'; '.join(oc_claude.undelivered_line(record, receipt) for receipt in stuck)}"
+            " · this message goes in as a steer, which reaches it now, without that input's words"
+        )
     if record.get("pending_recovery") and verdict == "open":
-        warnings.append(f"ℹ️ {reason}")
+        base_reason = reason.removesuffix(f" · {esc}") if (esc and records_escalations) else reason
+        warnings.append(f"ℹ️ {base_reason}")
+    if esc and records_escalations and verdict in ("open", "steer", "resume"):
+        warnings.append(f"⚠️ {esc}")
     kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
     _print_steer_header(
         target_label, eid, kind, canonical=target.get("canonical"), dry_run=args.dry_run, status=reason,
@@ -2559,8 +2578,9 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         why = (f"{duty['how']}, at once (the delivery table: {verdict.why})" if at_once else
                duty["how"] if primary else f"the Manager on duty: {duty['how']}")
         warnings = list(duty.get("warnings") or [])
-        if "does not cover" in str(duty.get("how") or ""):
-            warnings.append(duty["how"])
+        how = str(duty.get("how") or "")
+        if "does not cover" in how or "no inbox agent covers (" in how:
+            warnings.append(how)
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
         if (non and not fixed and kind != "inbox" and tid and tid == state.get("current")
@@ -2571,6 +2591,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
             if duty.get("kind") == "inbox":
                 return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note,
                                        delivery=(kinds, verdict) if verdict is not None else None)
+        if tid and conv and why:
+            warnings.append(why)
     policy_who = {"kind": "session"} if fixed else who
     rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
@@ -3001,6 +3023,8 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         if args.dry_run:
             home = await program_record_home(args.program)
             record_preview = f"in {home[1]}"
+    if not status_ok:
+        warnings.append("⚠️ OpenCode status endpoint unavailable — target busy/idle state could not be checked")
     kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
     _print_steer_header(
         target_label, sid, kind, canonical=session.get("canonical"), dry_run=args.dry_run, status=f"{st} → {when}",

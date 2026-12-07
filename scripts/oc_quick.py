@@ -432,7 +432,8 @@ def launch_result(stdout: str) -> tuple[str | None, str | None, str, dict | None
 def relaunch_command(root: str, model: str, variant: str, authority: str, title: str,
                      *, allow_gpt62: bool = False, full: bool = False, brief: str | None = None) -> str:
     """The one relaunch for an unconfirmed Conductor, retaining a full program's shape Brief and INIT route."""
-    return shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", root, "--seeded"] +
+    from published_source import stable_entry
+    return shlex.join(["bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "launch", root, "--seeded"] +
                       ([] if full else ["--quick"]) +
                       ["--model", model, "--variant", variant, "--authority", authority,
                        "--name", title if full else f"⚡ {title}"] +

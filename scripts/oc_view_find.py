@@ -563,12 +563,13 @@ def index_text(entries, *, notes=(), since=None, now=None) -> tuple[str, int]:
 #   id=oc-view-find@find_prompt,
 #   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=Builds the boom program-finder brief (`oc.sh view --find`); currently embeds snapshot-pinned `Path(__file__).resolve().with_name('oc.sh')` (as does wait_on_line in the same module).,
+#   comment=Builds the boom program-finder brief (`oc.sh view --find`), resolving scripts/oc.sh via published_source.stable_entry (as does wait_on_line in the same module).,
 # ]
 def find_prompt(question, *, index_path, answer_path, programs, recent, no_chinese=False, results=0) -> str:
     """The finder's fixed brief: the same words every time but for the paths, the counts and Dan's question. With
     fork results in the index, the finder may answer with a result page's [ap:CORE] as it answers with a program's."""
-    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    from published_source import stable_entry
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     return "\n\n".join([
         "You are a QUICK WORKER finding programs for Dan: the boom's program search (`oc.sh view --find`). "
         "You read and search; you never change anything.",
@@ -934,7 +935,8 @@ def render_find(run, *, reused=False, now=None) -> list[str]:
 
 def wait_on_line(run, seconds, manager: dict | None = None) -> str:
     from oc_view_now import rewait_line
-    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    from published_source import stable_entry
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     return rewait_line("Still searching", f"bash {launcher} view --wait-on {run['runId']}", seconds, manager,
                        default=WAIT_DEFAULT)
 

@@ -1847,8 +1847,9 @@ def rewait_line(state: str, command: str, seconds, manager: dict | None = None, 
 
 
 def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
+    from published_source import stable_entry
     runs = " ".join(f"--wait-on {run_id}" for _, run_id in pending)
-    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     return rewait_line("Still building", f"bash {launcher} view {runs}", seconds, manager)
 
 

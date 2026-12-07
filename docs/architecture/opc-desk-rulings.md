@@ -267,12 +267,12 @@ where already present).
 
 ## Proposed: after the redesign (not built)
 
-*Proposed Architecture delta for `[ap:GF1M66]` Leg 3 (rev 2, amended for Tower landing `[ap:STII2G]` round 1; candidate `desk_*` slice of `[ap:TE5SN4]`'s one shared database schema and one API; design only — nothing below is built or activated yet). Full specification and lifecycle checks live in `[ap:3TBSI8]` rev 2.*
+*Proposed Architecture delta for `[ap:GF1M66]` Leg 3 (rev 4, amended for Tower landing `[ap:STII2G]` rounds 1–3; candidate `desk_*` slice of `[ap:TE5SN4]`'s one shared database schema and one API; design only — nothing below is built or activated yet). Full specification and lifecycle checks live in `[ap:3TBSI8]` rev 4.*
 
 **What disappears before anything is added (deletion test first):**
-- **Stores collapsed from 4 to 1 authority + 1 derived cache:** Store 3 (`desk-rulings.sqlite3`, `[ap:75PI5Q]` stopgap) is deleted; Store 1 (`nexus-data/memory/rulings/`) is retired as an operational store (frozen pre-cutover history after one idempotent import); Store 2's operational files (`run.json`, `cards.json`, `counters.json` + lock) move into `desk_*` tables (run folders keep optional raw debug scratch only, never scanned by Desk commands).
+- **Stores collapsed from 4 to 1 authority + 1 derived cache:** Store 3 (`desk-rulings.sqlite3`, `[ap:75PI5Q]` stopgap) is deleted; Store 1 (`nexus-data/memory/rulings/` + `memory/desk-modes.yaml`) is retired as an operational store — after pausing `oc-engine.service` + `oc-mem-{ingest,claims}.timer`, draining all running seats/services on old code, publishing fail-closed `cutover_state`, transitioning the bounded Manager/operator caller set, and holding `writer.lock` + `ingest.lock`, `import-legacy` moves them atomically to `memory/archive/{rulings-pre-db/,desk-modes-pre-db.yaml}` (preserving 100% of Git history and fencing update writers) and flips `cutover_state='live'`; Store 2's operational files (`run.json`, `cards.json`, `counters.json` + lock) move into `desk_*` tables (run folders keep optional raw debug scratch only, never scanned by Desk commands).
 - **Removed paths & planned sidecars:** `oc_desk.py` drops `read_rulings`, `_read_rulings_cached` (+ 5 helpers), `ruling_files`, `sync_receipts`, `main()`'s 416-run glob loop, `cmd_explain`'s 416-run glob + per-item `Repo.show`, `allocate()`'s 9P glob/lock, synchronous `ingest_level5`, broken regex `send_state`, and all `MemoryWriter` / `writer.lock` calls. Locked S10.3's `open-cards.json` sidecar and S10.2's Desk kinds (`rule`/`fate`/`receipts`/`report`/`mode`) in `gitwriter.py` are superseded before build.
-- **Unchanged invariants:** `Store.write(module)` single-module-per-transaction isolation (`scripts/engine/store.py`, module `"desk"` added beside `engine`/`seats`/`meta`/`sb`, plus read-only `Store.read_snapshot()` for consistent multi-SELECT WAL snapshots); `batch.confirm_offer` monotonic offer latch persisted into `desk_runs.offer_accepted_at_ms`; Program Core (`meta_*`) strictly read-only; `ProgramCards` sole local card writer; no blind resend after dispatch (`oc_steer.dispatch_hook` post-compose `message_sha256` + `attempt_seq` fencing + `Door.look` + `oc_steer.may_resume` R10 pause gating across all 3 runtimes); zero Desk I/O on the 5 s `Keeper.run_pass` or read-only `oc-engine-check.timer`.
+- **Unchanged invariants:** `Store.write(module)` single-module-per-transaction isolation (`scripts/engine/store.py`, module `"desk"` added beside `engine`/`seats`/`meta`/`sb`, plus Store-owned `Store.read_snapshot()` using trusted `_run()` `BEGIN DEFERRED`/`COMMIT`/`ROLLBACK` and `_READ_ONLY` caller SQL); `batch.confirm_offer` monotonic offer latch transferred into `desk_runs.offer_accepted_at_ms` (driven within 60 s by `oc-desk-sweep.timer` with a `seats.prune_queue` retention guard until stamped); Program Core (`meta_*`) strictly read-only; `ProgramCards` sole local card writer; no blind resend after dispatch (`oc_steer.dispatch_hook` post-compose `message_sha256` + `attempt_seq` fencing across `pending`/`claimed`/`failed` + `Door.look` + `oc_steer.may_resume` R10 pause gating across all 3 runtimes); immutable `desk_seq_log(seq, chain_hash)` witness for L5 incremental vs restore reconciliation; zero Desk I/O on the 5 s `Keeper.run_pass` or read-only `oc-engine-check.timer`.
 
 ### Proposed store architecture (1 authority + 1 derived search cache)
 
@@ -280,36 +280,36 @@ where already present).
 flowchart TB
     subgraph WRITERS["Desk writers (zero nexus-data writer.lock, zero run-folder scans)"]
         RUN["oc_desk.cmd_run<br/>CAS offer claim -> desk_runs + desk_run_items + desk_counters"]
-        RULE["oc_desk.cmd_rule<br/>open_reader quote check -> confirm_offer latch -> atomic desk tx -> DeliverySeam -> detached L5 kick"]
+        RULE["oc_desk.cmd_rule<br/>existing-ruling retry check first -> open_reader quote check -> confirm_offer latch -> atomic desk tx -> DeliverySeam -> detached L5 kick"]
         FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice DeliverySeam -> enroll explain"]
-        FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) + updated_seq"]
-        EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + updated_seq"]
+        FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) +<br/>answered/overruled/wiped supersede unsent deliveries &amp; empty card_notice + desk_seq_log"]
+        EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + desk_seq_log"]
         MODE["oc_desk.cmd_mode<br/>desk_modes primary-key write"]
-        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> spawns detached per-item units:<br/>oc-desk-deliver-&lt;key&gt; · oc-desk-explain · abandoned-run check"]
+        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-deliver-&lt;key&gt; · oc-desk-explain · abandoned-run check"]
     end
 
     subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
-        SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer<br/>irreversible CLAIMED -> ACCEPTED latch")]
+        SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer latch;<br/>seats.prune_queue retains accepted offer until desk_runs.offer_accepted_at_ms set")]
         subgraph DESKMOD["desk_* slice (module 'desk', scripts/engine/desk/)"]
-            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_runs (offer_accepted_at_ms) · desk_run_items<br/>desk_deliveries (attempt_seq, partial idx active)<br/>desk_modes · desk_counters · desk_import_errors")]
+            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_deliveries (attempt_seq, partial idx work & legacy_open)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
             COLD[("Cold payload & audit tables (same DB, same tx)<br/>desk_ruling_bodies · desk_ruling_notes<br/>desk_ruling_evidence · desk_ruling_fates")]
         end
         META[("meta_* (Program Core: strictly read-only)<br/>docket_* (future T10QLX: reads desk_rulings via decision_id)")]
     end
 
     subgraph DERIVED["Derived search & vector cache (~/.cache/.../memory/, ext4)"]
-        IDX[("index.sqlite3 (M1: 180d L5 window, read-only open_reader)<br/>docs(level=5, path='desk:DR-...'), chunks, fts_l5, vec, edges<br/>watermark: l5_desk_store_id + l5_desk_seq + l5_desk_seq_digest")]
+        IDX[("index.sqlite3 (M1: 180d L5 window, read-only open_reader)<br/>docs(level=5, path='desk:DR-...'), chunks, fts_l5, vec, edges<br/>watermark: l5_desk_store_id + l5_desk_seq + l5_desk_chain_hash")]
     end
 
-    subgraph FROZEN["Frozen pre-cutover history (read-only after C2 import)"]
-        GIT[("nexus-data/memory/rulings/<br/>837+ pre-cutover DR-*.md files<br/>zero new Desk commits")]
+    subgraph FROZEN["Frozen pre-cutover history (archived under writer.lock + ingest.lock at cutover_state='live')"]
+        GIT[("nexus-data/memory/archive/rulings-pre-db/<br/>837+ pre-cutover DR-*.md files (git mv preserves full history;<br/>fences update writers; drain + caller transition exclude create writers; zero new Desk commits)")]
     end
 
     subgraph READERS["Ruling readers (one shared Python API: engine.desk via Store.read_snapshot)"]
         CARDS["cmd_cards --open<br/>partial index desk_rulings_open_cards: O(k_open + log N)"]
         SETTLED["cmd_settled --since<br/>partial index desk_rulings_settled: O(k_window + log N)"]
         HIST["cmd_history --since | --id + App DeskHistory<br/>written_at_ms / PK lookup: O(k_window + log N)"]
-        L5ING["l45_files.ingest_rulings (15 min timer + detached kick)<br/>Store.read_snapshot() WHERE updated_seq > l5_desk_seq:<br/>incremental O(k_changed + log N) · 180d keyset rebuild O(k_180d + log N)"]
+        L5ING["l45_files.ingest_rulings (15 min timer + detached kick)<br/>Store.read_snapshot() verifies desk_seq_log[l5_seq].chain_hash:<br/>incremental O(k_changed + log N) · 180d keyset+eligibility rebuild O(k_180d + log N)"]
         MEM["oc.sh mem search / show / walk<br/>M1 store.open_reader(cfg)"]
     end
 
@@ -322,7 +322,7 @@ flowchart TB
     RULE -->|"same desk tx"| COLD
     RULE -->|"read-only quote check"| IDX
     RULE -->|"3. bound-target delivery"| SEAM
-    SEAM -->|"receipt + updated_seq"| HOT
+    SEAM -->|"receipt + desk_seq_log"| HOT
     RULE -.->|"4. detached non-blocking kick"| L5ING
     FIN -->|"confirm_offer"| SEATS
     FIN --> HOT
@@ -332,17 +332,18 @@ flowchart TB
     EXP --> HOT
     MODE --> HOT
     SWEEP -->|"reconcile / spawn detached"| SEAM
-    SWEEP -.->|"partial index read"| HOT
+    SWEEP -.->|"partial index read + offer transfer"| HOT
+    SWEEP -.->|"read-only seats_batches check"| SEATS
 
     CARDS -.->|"Store.reader()"| HOT
     SETTLED -.->|"Store.reader()"| HOT
     HIST -.->|"Store.reader()"| HOT
     HIST -.->|"cold join"| COLD
-    L5ING -.->|"Store.reader() updated_seq"| HOT
+    L5ING -.->|"Store.reader() desk_seq_log + updated_seq"| HOT
     L5ING -.->|"structured notes & evidence"| COLD
     L5ING -->|"under ingest.lock"| IDX
     MEM -.->|"open_reader (RO)"| IDX
-    GIT -.->|"one-time idempotent C2 import only"| HOT
+    GIT -.->|"one-time idempotent C2 import under writer.lock"| HOT
     META -.->|"future Docket reads"| HOT
 ```
 
@@ -362,20 +363,20 @@ sequenceDiagram
     C->>D: oc.sh desk rule --run DK-... --file draft.yaml
     D->>I: store.open_reader(cfg) (read-only quote evaluation; no write lock)
     D->>S: batch.confirm_offer(store, offer) if offer_accepted_at_ms IS NULL (irreversible CLAIMED -> ACCEPTED latch)
-    D->>API: BEGIN IMMEDIATE (module 'desk', <5 ms on ext4):<br/>verify desk_runs active & offer_accepted_at_ms, check live_item(run_id,item_ref),<br/>bump desk_counters, INSERT desk_rulings + bodies/notes/evidence + desk_deliveries,<br/>UPDATE desk_run_items.ruling_id, bump updated_seq -> COMMIT
+    D->>API: BEGIN IMMEDIATE (module 'desk', <5 ms on ext4):<br/>check desk_run_items.ruling_id first (idempotent retry before active-run gate);<br/>on new issue: verify active run & offer_accepted_at_ms, bump desk_counters,<br/>INSERT desk_rulings + bodies/notes/evidence + desk_deliveries + desk_seq_log(seq, chain_hash),<br/>UPDATE desk_run_items.ruling_id -> COMMIT
     opt outcome delivers (TO_PROGRAM or to-manager)
-        D->>API: claim desk_deliveries row (attempt_seq + 1, pid, start_ticks)
-        D->>DEL: resolve logical address -> on_dispatch persists (session,backend,mid,sha256) WHERE attempt_seq=? AND state='claimed'
+        D->>API: claim desk_deliveries row (state IN pending/failed, legacy_imported=0, per-kind valid: ruling active/confirmed OR card_notice finished+open to-dan, attempt_seq + 1)
+        D->>DEL: resolve logical address -> on_dispatch persists (session,backend,mid,sha256) WHERE attempt_seq=? AND state='claimed' AND per-kind valid
         DEL-->>D: structured outcome (delivered | logged | failed | uncertain; may_resume R10 preserved)
-        D->>API: UPDATE desk_deliveries WHERE attempt_seq=? + desk_rulings.delivery_state + updated_seq -> COMMIT
+        D->>API: UPDATE desk_deliveries WHERE attempt_seq=? + desk_rulings.delivery_state + desk_seq_log -> COMMIT
     end
     D--)I: spawn detached oc-desk-ingest-<id> (non-blocking; 15-min timer backstop pulls updated_seq > l5_desk_seq)
 
     Note over C,I: Read paths — O(k + log N) forever, single WAL snapshot (Store.read_snapshot)
     C->>D: oc.sh desk cards --open
-    D->>API: BEGIN DEFERRED (RO): partial index desk_rulings_open_cards + bodies/notes join -> COMMIT
+    D->>API: Store.read_snapshot() (trusted BEGIN DEFERRED, _READ_ONLY SQL):<br/>partial index desk_rulings_open_cards + bodies/notes join -> COMMIT
     C->>D: oc.sh desk settled --since 24h
-    D->>API: BEGIN DEFERRED (RO): partial index desk_rulings_settled (written_at_ms >= cutoff) -> COMMIT
+    D->>API: Store.read_snapshot(): partial index desk_rulings_settled (written_at_ms >= cutoff) -> COMMIT
     C->>D: oc.sh mem ingest --levels 5
-    I->>API: Store.read_snapshot(): verify (store_id, seq_digest) -> SELECT WHERE updated_seq > l5_desk_seq ORDER BY updated_seq LIMIT B
+    I->>API: Store.read_snapshot(): verify (store_id, desk_seq_log[l5_seq].chain_hash) -> SELECT WHERE updated_seq > l5_desk_seq ORDER BY updated_seq LIMIT B
 ```

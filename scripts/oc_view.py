@@ -1412,7 +1412,7 @@ def last_words(sid: str | None, budget: int = 1500) -> tuple[str | None, int | N
 #   id=oc-view@run_result_pages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The named view of a Manager fork's result page (🍴 Result / 🚜 Forklift), routed by title before the program path: its title, the fork's id and Manager session, History's dates, ROUTE, its Programs lines (the page's own: no host scan), its 🗣️ For the human child whole and the fork's last words from its own conversation. Read-only, no model; a question about it says to ask the fork itself (oc.sh ask), which still holds its context.,
+#   comment=The named view of a Manager fork's result page (🍴 Result / 🚜 Forklift), routed by title before the program path: its title, the fork's id and Manager session, History's dates, ROUTE, its Programs lines (the page's own: no host scan), its 🗣️ For the human child whole and the fork's last words from its own conversation. Read-only, no model; a question about it says to ask the fork itself (oc.sh ask via published_source.stable_entry), which still holds its context.,
 # ]
 async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
     """Print each named result page's view (or, with --json, one object per page) → 0; 2 when no page reads."""
@@ -1483,8 +1483,9 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
         looks.append(f"node read \"{handle}\" for the whole report")
         lines.append("Look closer: " + " · ".join(looks))
         if question and fork:
+            from published_source import stable_entry
             lines.append(f"A question about a fork's result goes to the fork itself, not the boom (it answers about "
-                         f"programs): bash {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'oc.sh')} ask {fork} --max 540 "
+                         f"programs): bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} --max 540 "
                          f"--when-idle 300 <<'EOF' … EOF")
     print("\n".join(lines))
     return 0 if any("error" not in v for v in views) else 2
