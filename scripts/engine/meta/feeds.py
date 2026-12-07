@@ -31,6 +31,7 @@ that raises is the caller's to mark ``silent`` (it decides nothing). Nothing her
 """
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -168,7 +169,9 @@ def _after(message: dict, after: float | None) -> bool:
 # ------------------------------------------------------------------ in-memory adapters (tests, budgets)
 
 class MemoryClaude:
-    """Cards with versions in one Catalog ``store``; ``put`` writes a card at the next version."""
+    """Cards with versions in one Catalog ``store``; ``put`` writes a card at the next version, with its Catalog row
+    (its ``card1`` included) written then, as the host's card writer writes a card when its record changes: a read
+    answers the row as written, never builds it (``_answer``)."""
 
     def __init__(self, cards=(), *, store: str = "store-1"):
         self.store, self.version, self.cards = store, 0, {}
@@ -176,16 +179,32 @@ class MemoryClaude:
         self.records: dict[str, dict] = {}
         self.inputs_seen: dict[str, list[str]] = {}
         self.unreadable: set = set()          # sessions whose earlier inputs cannot be read one by one
+        self._written: dict[str, tuple] = {}  # each card's Catalog row as written: (its version, its record then, row)
         for card in cards:
             self.put(card)
 
     def put(self, card: dict) -> dict:
         self.version += 1
-        self.cards[card["id"]] = {**card, "_v": self.version}
+        stored = self.cards[card["id"]] = {**card, "_v": self.version}
         uuid_ = card.get("last_input_uuid")
         if uuid_ and uuid_ not in self.inputs_seen.setdefault(card["id"], []):
             self.inputs_seen[card["id"]].append(uuid_)
-        return self.cards[card["id"]]
+        try:
+            self._answer(stored)          # its row is written with the card, as the host's writer writes it
+        except Exception:  # noqa: BLE001 — a row its writer cannot build is built at its read, and fails there
+            self._written.pop(card["id"], None)
+        return stored
+
+    def _answer(self, card: dict) -> dict:
+        """``card``'s Catalog row as written (``_row``): written again only when the card's version or its scripted
+        turn end in ``records`` (the test's script of the host's record) moved since. Each read gets its own top-level
+        dicts; the ``card1`` is the one written, as a stored card's is."""
+        record = self.records.get(card["id"])
+        written = self._written.get(card["id"])
+        if written is None or written[0] != card["_v"] or written[1] != record:
+            written = self._written[card["id"]] = (card["_v"], copy.deepcopy(record), self._row(card))
+        row = written[2]
+        return {**row, "card": dict(row["card"])} if isinstance(row.get("card"), dict) else dict(row)
 
     def take_input(self, sid: str, uuid_: str, stamp: dict | None, **card) -> None:
         """One input reaches ``sid``: its receipt is kept, and the card moves only when ``card`` fields are given."""
@@ -195,11 +214,12 @@ class MemoryClaude:
             self.put({**self.cards[sid], "last_input_uuid": uuid_, **card})
 
     def _row(self, card: dict) -> dict:
-        """One card as the Catalog answers it once H2.1 is live (DECISION [ap:4X79SU] items 4, 5): its body with
-        ``card1`` (the double of the host's writer, from the test's fields: a scripted turn end in ``records`` first,
-        else archived, waiting, busy) and the five columns ``session_card.from_claude_row`` reads (version,
-        record_rowid, session_rowid, resident, settled_at), flat in the body and current. The body also rides under
-        ``card``, the form today's constructor reads, until its flat form (H2.1-wire) lands."""
+        """One card as the Catalog answers it once H2.1 is live (DECISION [ap:4X79SU] items 4, 5), built when it is
+        written (``_answer``): its body with ``card1`` (the double of the host's writer, from the test's fields: a
+        scripted turn end in ``records`` first, else archived, waiting, busy) and the five columns
+        ``session_card.from_claude_row`` reads (version, record_rowid, session_rowid, resident, settled_at), flat in the
+        body and current. The body also rides under ``card``, the form today's constructor reads, until its flat form
+        (H2.1-wire) lands."""
         body = {k: v for k, v in card.items() if k != "_v"}
         record = self.records.get(card["id"]) or {}
         phase = record.get("phase") or ("gone" if card.get("archived") else "waiting" if card.get("waiting") else
@@ -216,7 +236,7 @@ class MemoryClaude:
         more = len(rows) > limit
         rows = rows[:limit]
         version = rows[-1]["_v"] if more else self.version
-        return {"rows": [self._row(r) for r in rows], "has_more": more, "version": version, "store": self.store}
+        return {"rows": [self._answer(r) for r in rows], "has_more": more, "version": version, "store": self.store}
 
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         order = self.inputs_seen.get(sid, [])
@@ -230,10 +250,10 @@ class MemoryClaude:
 
     def session(self, sid: str) -> dict | None:
         card = self.cards.get(sid)
-        return self._row(card) if card else None
+        return self._answer(card) if card else None
 
     def select(self, by: str, value: str) -> list[dict]:
-        return [self._row(c) for c in self.cards.values() if _matches(c, by, value)]
+        return [self._answer(c) for c in self.cards.values() if _matches(c, by, value)]
 
 
 def _matches(card: dict, by: str, value: str) -> bool:

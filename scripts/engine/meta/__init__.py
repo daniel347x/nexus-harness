@@ -623,7 +623,7 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan ownership, cards and events for changed sessions (P3 Y1I5DT E2.1): each row's card/1 (a host row's from its feed; an OpenCode row's written by Program Core's writer, never for history read late), the watches a done host session owns recorded beside it; read new inputs when due and tell turn ends after busy, input, waiting, unknown or card-phase changes from the card through rules.turn_ended (seat.ended's phase: done, waiting, attention, failed, gone); a card that tells no turn end leaves it unread for the next pass. A row indexed before card/1 is a baseline: only its busy edge or a taken input is news. First-sight history establishes a baseline without announcing old work. Detail reads scale with affected sessions; only OpenCode input reads have the per-pass session budget.,
+    #   comment=Plan ownership, cards and events for changed sessions (P3 Y1I5DT E2.1): each row's card/1 (a host row's from its feed; an OpenCode row's written by Program Core's writer, never for history read late), the watches a done host session owns recorded beside it (the Switchboard's table read once a pass, never once a row); read new inputs when due and tell turn ends after busy, input, waiting, unknown or card-phase changes from the card through rules.turn_ended (seat.ended's phase: done, waiting, attention, failed, gone); a card that tells no turn end leaves it unread for the next pass. A row indexed before card/1 is a baseline: only its busy edge or a taken input is news. First-sight history establishes a baseline without announcing old work. Detail reads scale with affected sessions; only OpenCode input reads have the per-pass session budget.,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
@@ -637,6 +637,7 @@ class Meta:
         owners = self._owners(changed)
         holds = self._holds()
         watched = set(_quiet(self.watched) or ())
+        counts = None          # the open Switchboard watches each session owns: read once a pass, never once a row
         input_reads = 0
         for sid, row in changed.items():
             old = before.get(sid)
@@ -659,7 +660,9 @@ class Meta:
             if _card(row) is None and _card(old) is not None:      # its last card stands until its writer's next
                 row["facts"] = {**(row.get("facts") or {}), "card1": _card(old)}
             if backend != "opencode" and rules.reading(_card(row)) == "idle":   # Program Core's own claim (§18)
-                row["facts"] = {**(row.get("facts") or {}), "watched": _owned_watches(sid)}   # as _claude_row did
+                if counts is None:            # the live store's file, as _claude_row read it; Conductors by this Meta
+                    counts = _watch_counts(meta=self)
+                row["facts"] = {**(row.get("facts") or {}), "watched": counts.get(sid, 0)}
             migrating = old is not None and _card(old) is None     # indexed before Meta read cards: a baseline
             plan.sessions[sid] = row
             if not row["tracked"]:
@@ -2259,29 +2262,31 @@ class _Plan:
 
 # ---------------------------------------------------------------------- rows from the feeds
 
-def _owned_watches(sid: str | None, *, store: Store | None = None, meta: "Meta | None" = None) -> int:
-    """How many open stage-2 Switchboard watches ``sid`` owns (read-only over sb_* tables; 0 when unavailable).
+def _watch_counts(store: Store | None = None, meta: "Meta | None" = None, *, sid: str | None = None) -> dict[str, int]:
+    """The open stage-2 Switchboard watches each session owns, in one read for every session (read-only over sb_*
+    tables; ``{}`` when unavailable): a ``session:`` owner's own, a ``conductor:`` owner's for its program's current
+    Conductor. ``sid`` narrows the read to that one session's. No store: the live store's file, if there is one.
 
     Reads the engine store directly so engine.meta never imports engine.switchboard (spec VXED27 §9 guard).
     """
-    if not sid:
-        return 0
     try:
         own = store is None
         if own:
             from ..store import default_path
             if not default_path().exists():
-                return 0
+                return {}
             store = Store.reader()
         try:
+            mine = "owner=?" if sid else "owner LIKE 'session:%'"
             rows = store.read("SELECT id, owner, program, rule FROM sb_watches WHERE state IN ('open','rang') AND "
-                              "mode='deliver' AND (owner=? OR owner LIKE 'conductor:%')", (f"session:{sid}",))
+                              f"mode='deliver' AND ({mine} OR owner LIKE 'conductor:%')",
+                              (f"session:{sid}",) if sid else ())
             if not rows:
-                return 0
+                return {}
             switch = {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
             armed = {r["watch"] for r in store.read("SELECT watch FROM sb_commitments WHERE state='armed'")}
             conductors: dict = {}
-            n = 0
+            counts: dict[str, int] = {}
             for r in rows:
                 core = _core(r["program"])
                 off, opted = switch.get(core or "", (0, 0))
@@ -2292,15 +2297,22 @@ def _owned_watches(sid: str | None, *, store: Store | None = None, meta: "Meta |
                 if r["owner"].startswith("conductor:"):
                     if core not in conductors:
                         conductors[core] = ((meta or Meta(store)).program(f"[ap:{core}]").conductor or {}).get("session")
-                    if conductors[core] != sid:
-                        continue
-                n += 1
-            return n
+                    owner = conductors[core]
+                else:
+                    owner = r["owner"][len("session:"):]
+                if owner and (sid is None or owner == sid):
+                    counts[owner] = counts.get(owner, 0) + 1
+            return counts
         finally:
             if own:
                 store.close()
     except Exception:  # noqa: BLE001 — unreadable or no sb_* tables: never hides a stop
-        return 0
+        return {}
+
+
+def _owned_watches(sid: str | None, *, store: Store | None = None, meta: "Meta | None" = None) -> int:
+    """How many open stage-2 Switchboard watches ``sid`` owns (``_watch_counts`` narrowed to it; 0 when unavailable)."""
+    return _watch_counts(store, meta, sid=sid).get(sid, 0) if sid else 0
 
 
 # @beacon[

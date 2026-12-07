@@ -100,6 +100,9 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
     try:
         state = _finding(meta.store, CURSOR)
         changed = set()
+        # the sessions with card causes indexed now, read once: a card with no items whose session has none indexed has
+        # nothing to raise or clear (each session's row comes once in an intake, so only its own reconcile moves its own)
+        held = {entry["item"]["key"][0] for entry in watch.indexed(meta.store, source="card")}
         while True:
             page = index.session_changes(meta.store, int(state.get("version") or 0), identity=state.get("identity"))
             with meta.store.write("seats"):
@@ -108,9 +111,10 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
                     facts, card = row.get("facts") or {}, card_of(row)
                     if row.get("backend") != "opencode" and (card is not None or "items" in facts):
                         entries = (card if card is not None else facts).get("items") or []
-                        enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
-                                    for entry in entries]
-                        watch.reconcile(meta.store, row["id"], enriched, source="card", at=now)
+                        if entries or row["id"] in held:
+                            enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
+                                        for entry in entries]
+                            watch.reconcile(meta.store, row["id"], enriched, source="card", at=now)
                     _core(meta, row, now)
                 state = {"identity": page["identity"], "version": page["version"]}
                 _put(meta.store, CURSOR, state, at=now)
