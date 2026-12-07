@@ -46,6 +46,22 @@ def test_keep_clock_uses_the_later_of_the_seal_and_activation(trim_env, sealed_a
     assert h.meta_get(e.con, 'keep_rule_since') == str(since)
 
 
+@pytest.mark.parametrize('seal_days', [1, 14])
+def test_activation_grace_is_seven_days_even_when_the_seal_age_is_overridden(trim_env, seal_days):
+    e = trim_env
+    h.meta_set(e.con, 'keep_rule_since', MS - 6 * DAY)
+    ledger = {'ABC123': {'sealed_at': MS - 40 * DAY, 'seal': '[ap:SEALED]'}}
+
+    def plan(at):
+        return h.trim_plan(at, con=e.con, sources=e.sources, host=e.host,
+                           workflowy_factory=lambda: e.wf, pins=e.pins, ledger=ledger,
+                           older_than_days=seal_days)
+
+    assert plan(MS)['programs'][0]['eligible_at'] == MS + DAY
+    assert plan(MS)['eligible'] == []
+    assert set(plan(MS + DAY)['eligible']) == {CC, OC}
+
+
 def test_keep_or_a_program_star_holds_the_program_and_the_marks_are_unchanged(trim_env):
     e = trim_env
     e.pins.set('program:ABC123')
@@ -248,8 +264,9 @@ def test_the_timer_command_trims_scratch_history_without_the_app(trim_env, monke
     command = shlex.split(next(line.removeprefix('ExecStart=') for line in service.splitlines()
                                if line.startswith('ExecStart=')))
     assert command[-2:] == ['history', 'sweep']
-    assert 'server' not in sys.modules and 'history_sweep' not in sys.modules
+    app_modules = {name: sys.modules.get(name) for name in ('server', 'history_sweep')}
     assert h.main(command[-1:]) == 0
+    assert all(sys.modules.get(name) is module for name, module in app_modules.items())
     assert calls == [SID]
     assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is not None
     assert json.loads(capsys.readouterr().out)['trim']['deleted'] == 1

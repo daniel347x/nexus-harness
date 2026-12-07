@@ -15,6 +15,7 @@ from claude_headless import agy_reads
 from claude_headless.antigravity import Native, Runtime, owner_evidence, phase, terminal_error
 from claude_headless.agy_context import Transcript
 from claude_headless.agy_delivery import Delivery
+from claude_headless.errors import error_code
 from claude_headless.host import Host
 from claude_headless.store import Store
 from types import SimpleNamespace
@@ -156,6 +157,14 @@ def select(feed, by, value):
     return agy_reads.answer(feed.store.db, 'select', by=by, value=value)
 
 
+def stored_inputs(runtime, eid, seen=None, newest=None):
+    """The stored inputs interval as the pin answered it, {complete, inputs}: part 1 R3 deletes Runtime.inputs, and
+    agy_reads.answer pages it by the receipt index (has_more, next_after and version beside)."""
+    answer = agy_reads.answer(runtime.store.db, 'inputs', execution_id=eid, seen=seen, newest=newest)
+    assert answer['has_more'] is False and answer['next_after'] is None
+    return {'complete': answer['complete'], 'inputs': answer['inputs']}
+
+
 def put(feed, record):
     record.setdefault('run_dir', str(feed.store.root / 'native' / record['host_uuid']))
     feed.store.agy_put('execution', record['host_uuid'], record)
@@ -245,8 +254,18 @@ def test_changes_paging_is_complete_through_and_has_no_extra_row_cap(feed):
     with feed.store.batch():
         for _ in range(505):
             put(feed, execution())
-    assert len(changes(feed, 0, 1000)['rows']) == 508
-    assert len(changes(feed, 0, 501)['rows']) == 501
+    # Part 1 R4 (§5.3): a limit above 200 is refused limit_too_large; pages of 200 reach every row.
+    with pytest.raises(ValueError) as refused:
+        changes(feed, 0, 1000)
+    assert error_code(refused.value) == 'limit_too_large'
+    seen, since = [], 0
+    while True:
+        page = changes(feed, since, 200)
+        seen += page['rows']
+        if not page['has_more']:
+            break
+        since = page['version']
+    assert len(seen) == 508 and len(changes(feed, 0, 200)['rows']) == 200
 
 
 def test_select_uses_exact_launch_facts_and_catalog_socket_normalization(feed):
@@ -278,19 +297,19 @@ def test_inputs_order_and_exact_seen_through_newest_interval(feed):
             'status': 'responded', 'consumed': index > 0, 'completed': index > 1,
             'stamp': {'v': 1, 'kind': 'fixture'}, 'original': 'Private input text.',
         }, mids[index])
-    answer = feed.inputs(eid)
+    answer = stored_inputs(feed, eid)
     assert answer['complete'] and [row['id'] for row in answer['inputs']] == mids
     assert set(answer['inputs'][0]) == {
         'id', 'generation', 'accepted_at', 'status', 'consumed', 'completed', 'stamp', 'read'}
     assert not answer['inputs'][0]['read'] and answer['inputs'][1]['read']
     assert all(row['stamp'] == {'v': 1, 'kind': 'fixture'} for row in answer['inputs'])
-    assert [row['id'] for row in feed.inputs(eid, mids[0], mids[2])['inputs']] == mids[1:3]
-    assert [row['id'] for row in feed.inputs(eid, None, mids[0])['inputs']] == mids[:1]
-    assert [row['id'] for row in feed.inputs(eid, mids[1])['inputs']] == mids[2:]
-    assert feed.inputs(eid, mids[1], mids[1]) == {'complete': True, 'inputs': []}
+    assert [row['id'] for row in stored_inputs(feed, eid, mids[0], mids[2])['inputs']] == mids[1:3]
+    assert [row['id'] for row in stored_inputs(feed, eid, None, mids[0])['inputs']] == mids[:1]
+    assert [row['id'] for row in stored_inputs(feed, eid, mids[1])['inputs']] == mids[2:]
+    assert stored_inputs(feed, eid, mids[1], mids[1]) == {'complete': True, 'inputs': []}
     for seen, newest in (('missing', None), (None, 'missing'), (mids[3], mids[0])):
-        assert feed.inputs(eid, seen, newest) == {'complete': False, 'inputs': []}
-    assert feed.inputs('agy-' + str(uuid.uuid4())) == {'complete': False, 'inputs': []}
+        assert stored_inputs(feed, eid, seen, newest) == {'complete': False, 'inputs': []}
+    assert stored_inputs(feed, 'agy-' + str(uuid.uuid4())) == {'complete': False, 'inputs': []}
 
 
 @pytest.mark.parametrize('live', [False, True])
@@ -325,7 +344,7 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
             blocked.setattr(os, 'mkdir', forbidden)
             card, = changes(feed)['rows']
             assert select(feed, 'execution_id', eid)['rows'] == [card]
-            assert feed.inputs(eid) == {'complete': True, 'inputs': []}
+            assert stored_inputs(feed, eid) == {'complete': True, 'inputs': []}
         assert card['phase'] == ('done' if coverage == 'observed' else 'unknown') and not card['busy']
         assert card['occupied'] == oc_agy.socket_occupied(record)
         assert card['version'] == card['agy_version'] > 0 and card['updated_at'] is not None
@@ -442,7 +461,7 @@ def test_natural_hooks_and_acp_response_store_done_without_a_state_read(tmp_path
             card, = stored(rig.host.antigravity, 'select', by='execution_id', value=eid)['rows']
             assert card['phase'] == 'done' and card['delivery']['complete'] and not card['pending_inputs']
             assert not card['occupied'] and not card['busy']
-            inputs = rig.host.antigravity.inputs(eid)
+            inputs = stored_inputs(rig.host.antigravity, eid)
             assert inputs['complete'] and inputs['inputs'][0]['completed']
         finally:
             await rig.finish()

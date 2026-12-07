@@ -33,7 +33,8 @@ flowchart TB
         Working["working_store<br/>per-sid local revisions, retired_through,<br/>counters, continuations and limitations"]
         Meta["meta, sqlite_sequence<br/>identity, modes, epochs, compaction gen,<br/>global revision and non-retreating event_head"]
         NeonDB["agy_records, agy_events,<br/>agy_versions, agy_meta<br/>independent Neon records and change feed<br/>(no logical retirement or forget)"]
-        NeonCards["agy_cards, agy_backfill<br/>stored Neon cards and their persistent marks;<br/>agy_meta.derived_version"]
+        NeonCards["agy_cards, agy_backfill<br/>stored Neon cards and their persistent card and order marks;<br/>agy_meta.derived_version"]
+        NeonOrder["agy_event_order<br/>the kept order: each execution's conversation<br/>in the pin's order, under order epochs;<br/>agy_receipts_by_acceptance index"]
     end
     Neon["Neon Runtime / Native / Delivery / Transcript<br/>ACP, hooks and native source observation"]
     NFiles["antigravity execution folders<br/>ACP captures, delivery chunks,<br/>native source and transcript evidence"]
@@ -64,6 +65,9 @@ flowchart TB
     Store -->|"a changed agy_put marks card = 0, same transaction"| NeonCards
     NeonCards -->|"marked executions, newest write first"| Publisher["Runtime.card_publisher / backfill_tick<br/>card_body in a worker thread,<br/>own read-only connection"]
     Publisher -->|"Runtime.store_card: compare-and-set,<br/>deferred batch"| Store
+    Store -->|"a native agy_put writes its order row, same transaction;<br/>out of order marks ordered = 0"| NeonOrder
+    NeonCards -->|"ordered = 0, newest write first"| Rebuild["Runtime.backfill_tick → Store.agy_order_rebuild<br/>plan in a worker thread; batches of ≤ 500 rows,<br/>catch-up and flip, deferred; agy_order_sweep"]
+    Rebuild --> NeonOrder
     Journal --> Projection
     Effects --> Projection
     Raw --> Projection
@@ -128,17 +132,17 @@ rules, local revision coverage and coded unavailable responses.
 ```mermaid
 flowchart TD
     Write["Host operation or native read"]
-    Bytes["Raw files written or native channel bytes read"]
+    Bytes["Raw files written or native channel bytes read<br/>Store.append_raw / sync_raw: under group sync<br/>the raw hook hands each file to the round"]
     Batch["Store.batch<br/>events, effects, session and derived hooks<br/>one outer transaction"]
     Commit["SQLite commit<br/>publish committed hooks and counters<br/>advance commit_seq"]
     Mode{"Sync mode at this start"}
     Full["Inline mode<br/>raw fsync before indexing<br/>SQLite WAL synchronous FULL"]
     Group["Group mode<br/>SQLite WAL synchronous NORMAL<br/>wal_autocheckpoint = 0"]
-    Defer{"Deferred batch or deferred scope?"}
+    Defer{"Deferred batch or deferred scope?<br/>every Neon batch and agy_event: yes (part 1 R5)"}
     Inline["Syncer._sync_hook → _inline<br/>sync owed raw and new files, then WAL<br/>on the calling core thread"]
     Round["Syncer thread, _cycle / _log_round<br/>capture target, sync raw obligations,<br/>then WAL and publish boundary"]
     Barrier["Syncer.durable<br/>wait for commit target and required channel bytes<br/>before external effect or acceptance"]
-    Fence["Reader acceptance fence<br/>end read transaction, then wait for<br/>this run's published sync boundary"]
+    Fence["Acceptance fence: unsynced_acceptance<br/>(antigravity by operation: an unwritten receipt,<br/>a row with a pending input); core awaits durable,<br/>Reader ends its read, then waits for the boundary"]
     Reply["CLI write, process spawn or acknowledged reply"]
     Checkpoint["Checkpoint thread: PASSIVE<br/>core _finish_log tail<br/>copies WAL pages, does not delete records"]
 
@@ -147,7 +151,7 @@ flowchart TD
     Mode -->|"group"| Group --> Defer
     Defer -->|"no"| Inline --> Reply
     Defer -->|"yes"| Round --> Barrier --> Reply
-    Commit -->|"acceptance read in another process"| Fence --> Reply
+    Commit -->|"an answer reporting an admission"| Fence --> Reply
     Round --> Checkpoint
 ```
 
@@ -169,13 +173,25 @@ pass before mutating `host.sqlite3`).
 
 Neon reads write nothing (part 1 R2, [ap:NQ6Z23] N1): `state`, `list`, `changes`,
 `select` and the unbound `context` answer stored rows through `agy_reads.answer`,
-in the caller's one read transaction. The synchronous Neon write path runs at native
-boundaries: `Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` →
-`Store.agy_put` → non-deferred `Store.batch` → `Syncer._sync_hook` → `_inline`, for
-each record whose JSON text changed (`Store.agy_put` returns with no statement,
-commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
+in the caller's one read transaction. Neon writes run at native boundaries
+(`Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`), in hooks,
+ACP frames and mutations, for each record whose JSON text changed (`Store.agy_put` returns with no
+statement, commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
 changed `agy_put` also sets `agy_backfill.card = 0` and `agy_meta.derived_version` in
 the same transaction, then wakes the card publisher; it never publishes.
+
+Every Neon write commits **deferred** (part 1 R5): `Store.agy_put`'s own batch, `agy_put_encoded`,
+`agy_event` and every outer batch the Neon code opens (`defer_sync=True`), so under group sync no
+Neon site reaches `Syncer._inline` and the group round syncs them. The retained raw files (`hooks.bin`,
+`stdin.bin`, a pipe's `stdout.bin`/`stderr.bin`) are appended by `Store.append_raw`, Claude's raw path; a
+channel file read up to an offset commit and the transcript capture are synced by `Store.sync_raw`: the
+Syncer's raw hook takes each into the next round, before the log sync covering the commit that names the
+bytes (inline: fsynced there, as before; a new file's directory once). Delivery's retained originals go
+through `Store.agy_file_put` to the Syncer's group file variants (`Store.group_files`). Each effect waits
+at `Syncer.durable` first: `Native.send` after its receipt commits and before the prompt frame, the
+`closing` record before ACP `session/close`, the launch facts before the spawn, the `_hook` response
+before it is returned. `Host.dispatch` fences its own Neon answers by
+`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule.
 
 `Runtime.card_publisher` (one task, at most two computations, one per execution) and
 `Runtime.backfill_tick` (from `Host.lifecycle_tick`, one marked execution a tick) run
@@ -191,6 +207,21 @@ cards an older writer left unpublished are backfilled. The card's context report
 decodes every retained native record of that one execution, in the publisher's
 thread, not on the loop.
 
+The kept order (part 1 §6 R3) is derived the same way. A native `agy_put` writes its
+`agy_event_order` row in its own transaction, under the execution's `order_epoch` (a new
+execution starts with epoch 1); a row out of the pin's order marks `ordered = 0`.
+`Runtime.backfill_tick` orders one marked execution at a time: `agy_reads.order_plan`
+reads every native row's order facts by SQL in a worker thread (one read transaction of
+a `mode=ro` connection, with the snapshot's high-water rowid), and
+`Store.agy_order_rebuild` writes the new epoch in deferred batches of at most 500 rows
+(a batch stops early past 12 ms), then flips `order_epoch` in one small deferred
+transaction that first appends the rows written since the high-water mark (refused, and
+rebuilt from a new snapshot, if one sorts before the new epoch's end). Old, refused and
+interrupted epochs are deleted in batches by `Store.agy_order_sweep`, whose first call
+(the first backfill tick, never the host's start) finds them. The builds live in memory:
+a crash leaves `building_epoch` set, and the sweep deletes that epoch and the backfill
+builds again. Reads use `order_epoch` throughout.
+
 The owner-side observer (part 1 §5.6, [ap:4T4TPY]) writes through the same funnel, one frame per loop step:
 `Store.agy_put_encoded` executes a frame's already-encoded puts in one transaction with `agy_put`'s
 write-on-change (`_agy_write`, the one statement that writes `agy_records`; a test pins that list).
@@ -199,7 +230,7 @@ writer of an execution's records moves it and a card publication does not; the f
 `Store.agy_file_put` is the one seam for Delivery's retained originals and manifests (immutable; the observer's
 apply creates exclusively and reads nothing, its sync handed to the Syncer's round under group sync), and
 `Store.agy_raw_append` appends a transcript capture at its committed offset after cutting any uncommitted tail,
-synced inline as today (R5 defers it).
+its sync the raw hook's under group sync (R5).
 
 ## Retention and permanent copies
 
@@ -214,7 +245,7 @@ flowchart TD
     Images["Manager Library monthly JSONL gzip images<br/>reduced bodies and optional compact facts"]
     Viewer["HistoryArchive<br/>read-only lists, glance and events<br/>no live runtime authority"]
     Sweep["oc-history-sweep.timer, daily<br/>Keep clock and one-time dated Manager notice<br/>trim-status.json for the census"]
-    Plan["History trim_plan / verified / prune<br/>sealed age from max(seal, Keep activation),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
+    Plan["History trim_plan / verified / prune<br/>max(seal-age deadline, activation + 7 days),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
     Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record<br/>or OpenCode session and all message parts"]
     Forget["Claude Host.forget<br/>proved-gone owner only<br/>archived tombstone and forget_pending"]
     Delete["OpenCode native DELETE<br/>History outer plan orders children first<br/>(oc_history._trim_descendants); native<br/>Session.remove removes parent before children"]
@@ -244,13 +275,22 @@ facts do not block capture or trim verification. A compact archive can exist
 while its source is running; neither archive existence nor the History
 view's read-only presentation proves native termination.
 
+Neon telemetry reads every generation's hook payloads from that generation's
+`hooks.bin`, using the retained `agy_events` native-hook byte pointers, never
+the redundant working hook rows. Its probe and cache share the generation-file
+signature. Missing, short or mismatched bytes are counted: readable steps carry
+partial coverage; no readable invocation is explicitly unavailable, and a
+forgotten execution says it was trimmed. The pure hook-to-step reducer is
+unchanged. These reads introduce no History delete or restore path.
+
 History's `host-rows.sqlite3` is a separate derived inventory cache, not
 another display-row database or permanent archive. The App's
 `conversation_rows` semantics and optional `lean_rows.lean_page` outline run
 after source readers; reducing wire bodies does not avoid their upstream
 raw reads or reclaim persistent storage.
 
-The daily system timer runs without the App. Its first Keep sweep writes
+The daily system timer runs without the App (S1: `4b5148fb`; build record
+[ap:6VEZ55]). Its first Keep sweep writes
 `meta.keep_rule_since`, so already-sealed programs get seven days from that
 clock; an active Keep or a program ★ holds a sealed program. New programs are
 not starred automatically, and old birth stars remain Dan's to clear.
@@ -339,7 +379,7 @@ What is now true on `main` after the working-store cleanup:
 
 | Capability | Claude (`cc-`) | Neon (`agy-`) | OpenCode (`ses_`) |
 |---|---|---|---|
-| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`, derived `agy_cards` and `agy_backfill`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
+| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`, derived `agy_cards`, `agy_backfill` and `agy_event_order`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
 | Shared durability & physical compaction | `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `Store.reclaim_pages(64)`, guarded `--compact-store` `VACUUM` | **Shares the same physical `host.sqlite3` file**, `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `reclaim_pages(64)` and offline `--compact-store` `VACUUM` (note: `RestartLifecycle.native_absence()` checks Claude owners and `host.lock` only, not live Neon ACP processes) | Separate store; untouched by host reclamation or `--compact-store` |
 | Logical working-store retirement & v2 slimming | Yes: closed-stream delta retirement, thinking-token coalescing, `row_parts` & legacy-set deletion, canonical v2 permissions/incidents (`Store.retire_stream_batch`, `Host.maintain_working_store`) | **No:** zero logical retirement, slimming or `working_store` tracking of `agy_records`, `agy_events`, `agy_versions`, `agy_meta` or `antigravity/` artifacts | **No** (separate store; no host event-row cleanup) |
 | Idle process reaping | Yes: `collection.collect_session` (180 s cadence, 10,800 s settled threshold) | **No:** explicit close only, no idle reaper | Service-owned execution; no idle reaper in host |
@@ -360,9 +400,10 @@ yet exist on `main`.
   `permission`, `incident`, `incidents`, `request_raw`, `retire_stream_batch`,
   `working_store_status`, `reclaim_pages`, `agy_put`, `agy_put_encoded`,
   `agy_file_put`, `agy_raw_append`, `agy_records_version_schema`, `agy_records`,
-  `agy_event`, `mark_underived_agy`, `record_forget_tombstone`, `forget_batch`.
+  `agy_event`, `mark_underived_agy`, `agy_order_rebuild`, `agy_order_sweep`,
+  `record_forget_tombstone`, `forget_batch`.
 - `scripts/claude_headless/agy_reads.py`: every Neon read statement, `card_body`,
-  `stored_state`, `answer`; `antigravity.py`: `Runtime.card_publisher`,
+  `stored_state`, `answer`, the kept order's `order_plan` and range reads; `antigravity.py`: `Runtime.card_publisher`,
   `store_card`, `backfill_tick`; the observer's `Runtime.observer_tick`, `apply_frame`,
   `agy_shadow.py` and `agy_observer_worker.py`.
 - `scripts/claude_headless/syncer.py`: `attach`, `_Records`, `Syncer`,

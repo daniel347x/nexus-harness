@@ -12,7 +12,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -47,7 +46,7 @@ from .seat_prompt import (
     adapt,
     compose_agy_conductor_prompt,
 )
-from .store import private_dir, private_file
+from .store import ORDER_STEP_S, private_dir, private_file
 from .wire import member_raw
 from .workflowy import WorkflowyInvocations, probe_workflowy_invocation
 
@@ -58,6 +57,7 @@ HOOK_EVENTS = ('SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'Po
 CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
+ORDER_RETRY_S = 30  # a failed kept-order computation is retried after this long (§6 R3)
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -484,16 +484,6 @@ def owner_evidence(record):
     return evidence
 
 
-def _append(path, raw):
-    """Private exact bytes before any index or claim names them."""
-    with Path(path).open('ab') as file:
-        offset = file.tell()
-        file.write(raw)
-        file.flush()
-        os.fsync(file.fileno())
-    return offset
-
-
 def _redacted(frame):
     safe = copy.deepcopy(frame)
     for server in safe.get('params', {}).get('mcpServers', []):
@@ -675,7 +665,8 @@ class Native:
         return self.store.agy_event(self.sid, self.record['generation'], kind, body)
 
     async def durable(self):
-        """Use the existing Store/Syncer commit fence; inline commits are already synced."""
+        """The Store/Syncer commit fence: every Neon write commits deferred (part 1 R5), so an effect (a frame written,
+        a spawn, a close) waits here for the group round covering what it acts on; inline, commits are already synced."""
         if self.host.syncer is not None:
             await self.host.syncer.durable()
 
@@ -875,7 +866,7 @@ class Native:
         safe = _redacted(frame) if redact else frame
         raw = (canonical(frame) + '\n').encode()
         retained = (canonical(safe) + '\n').encode()
-        offset = _append(Path(self.record['run_dir']) / 'stdin.bin', retained)
+        offset = self.store.append_raw(Path(self.record['run_dir']) / 'stdin.bin', 'stdin', retained)
         self.store.agy_put('control', self.sid, {
             'rpc_id': identity, 'method': method, 'request': safe, 'status': 'write intent',
             'generation': self.record['generation'], 'offset': offset, 'bytes': len(retained),
@@ -926,11 +917,12 @@ class Native:
                     continue
                 try:
                     if self.on_channels:
-                        # ACP commits are inline raw syncs even when the shared
-                        # host groups its SQLite commits. Never append native output.
-                        os.fsync(self.process.stdout.fd)
+                        # Never append native output: the channel file is retained as the native process wrote it.
+                        # Its sync is the store's raw path (part 1 R5): under group sync the next log round's, before
+                        # the log sync that covers the offset commit below; inline, here.
+                        self.store.sync_raw(self.process.stdout.path, 'stdout', self.process.stdout.fd)
                     else:
-                        _append(Path(self.record['run_dir']) / 'stdout.bin', raw)
+                        self.store.append_raw(Path(self.record['run_dir']) / 'stdout.bin', 'stdout', raw)
                 except OSError as error:
                     retention_failed = True
                     self.retention_failure('stdout', raw, error)
@@ -943,7 +935,7 @@ class Native:
                     line, _, remainder = buffer.partition(b'\n')
                     buffer[:] = remainder
                     length = len(line) + 1
-                    with self.store.batch():
+                    with self.store.batch(defer_sync=True):  # the frame and its offset commit: deferred (R5)
                         cursor = self.event('ACP frame', {'stream': 'stdout', 'offset': offset, 'bytes': length})
                         try:
                             frame = json.loads(line.decode('utf-8'))
@@ -985,11 +977,11 @@ class Native:
                     continue
                 try:
                     if self.on_channels:
-                        os.fsync(self.process.stderr.fd)
+                        self.store.sync_raw(self.process.stderr.path, 'stderr', self.process.stderr.fd)
                         offset = self.record['acp_offsets']['stderr']
                     else:
-                        offset = _append(Path(self.record['run_dir']) / 'stderr.bin', raw)
-                    with self.store.batch():
+                        offset = self.store.append_raw(Path(self.record['run_dir']) / 'stderr.bin', 'stderr', raw)
+                    with self.store.batch(defer_sync=True):  # the offset commit: deferred (R5)
                         self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
                         if self.on_channels:
                             self.record['acp_offsets']['stderr'] = offset + len(raw)
@@ -1158,7 +1150,8 @@ class Native:
                             'result': {'outcome': {'outcome': 'selected', 'optionId': allow['optionId']}}}
                 self.store.agy_put('control', self.sid, {'request': frame, 'response': response,
                                                         'status': 'permission decision'}, 'permission:' + str(identity))
-                _append(Path(self.record['run_dir']) / 'stdin.bin', (canonical(response) + '\n').encode())
+                self.store.append_raw(Path(self.record['run_dir']) / 'stdin.bin', 'stdin',
+                                      (canonical(response) + '\n').encode())
                 self.writes.put_nowait(('permission:' + str(identity), (canonical(response) + '\n').encode()))
             else:
                 self.record['protocol_unknown_reason'] = 'native permission has no advertised allow-once option'
@@ -1428,7 +1421,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit one exact native input durably before scheduling ACP; duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
+    #   comment=Admit one exact native input durably before scheduling ACP: the receipt commits deferred, then Syncer.durable, then the prompt frame (part 1 R5); duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
@@ -1491,13 +1484,13 @@ class Native:
                 receipt['only_if_idle'] = True
             if boundary is not None:
                 receipt['result_boundary'] = boundary
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):  # the input receipt commits deferred (R5) ...
                 self.store.agy_put('receipt', self.sid, receipt, message_uuid)
                 self.record.update(pending_inputs=[message_uuid], last_input_uuid=message_uuid,
                                    last_input_at=receipt['accepted_at'],
                                    current_turn_before_step=before_step)
                 self.save()
-            await self.durable()
+            await self.durable()  # ... and no prompt frame is written before the round that covers it
             task = asyncio.create_task(self.prompt(message_uuid))
             self.prompt_tasks[message_uuid] = task
             return copy.deepcopy(receipt)
@@ -1644,6 +1637,15 @@ class _Job:
         self.frames = deque()
 
 
+class _OrderBackfill:
+    """The kept order's backfill state on the loop ([ap:NQ6Z23] §6 R3): the one execution being ordered, its
+    computation in flight (a plan or a large catch-up), tombstones skipped, and failures backing off."""
+
+    def __init__(self):
+        self.host = self.task = self.last_error = None
+        self.skip, self.retry, self.failures = set(), {}, 0
+
+
 class _Observer:
     """The observer's loop-side state: its worker link, the one job in flight, and its health counters."""
 
@@ -1698,6 +1700,9 @@ class Runtime:
         self.card_wake = self.card_pool = self.card_task = self.backfill_task = None
         self.card_failures, self.card_last_error = 0, None
         self.store.agy_card_hook = self.card_mark
+        # The kept order's backfill (§6 R3): the one execution being built, its computation in flight, and the
+        # executions skipped (tombstones) or backing off after a failed computation.
+        self.order = _OrderBackfill()
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
         self.watches = {}
         self.observer = _Observer()
@@ -2127,15 +2132,21 @@ class Runtime:
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, and health.antigravity.observer reports the owner-side observer. Capability readiness and actual execution remain separate facts.,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, health.antigravity.observer reports the owner-side observer, and health.antigravity.card_computes_on_read counts card computations made under a read on the core and its Reader workers (§7 T3: always 0). Capability readiness and actual execution remain separate facts.,
     # ]
     def health(self):
         """Capabilities of the one native owner, including Manager reads and current-call evidence."""
         continuity = {key: [*getattr(self.host, 'warm', {}).get(key, []), *ids]
                       for key, ids in self.warm.items()}
         backfill = {**agy_reads.pending_counts(self.store.db), 'failures': self.card_failures,
-                    'last_error': self.card_last_error}
-        return {'antigravity': {'backfill': backfill, 'observer': self.observer_health()}, 'antigravity_interface': 1,
+                    'last_error': self.card_last_error, 'order_failures': self.order.failures,
+                    'order_last_error': self.order.last_error}
+        reader = getattr(self.host, 'reader', None)
+        computes = agy_reads.READ_COUNTS['card_computes_on_read'] + (
+            reader.card_computes_on_read() if hasattr(reader, 'card_computes_on_read') else 0)
+        return {'antigravity': {'backfill': backfill, 'observer': self.observer_health(),
+                                'card_computes_on_read': computes},  # §7 T3: the core's reads and the Reader's
+                'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
                 'antigravity_events': 1,
@@ -2146,7 +2157,8 @@ class Runtime:
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
                                           'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
-                                          'fork', 'resume', 'load', 'fork_call', 'card', 'resolve'],
+                                          'fork', 'resume', 'load', 'fork_call', 'card', 'resolve',
+                                          'export_original'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -2195,7 +2207,7 @@ class Runtime:
                 session.invocations.restore([
                     {'workflowy_invocation': row['invocation']} for row in self.store.agy_records('call', sid)
                     if row.get('invocation')], [])
-                with self.store.batch():
+                with self.store.batch(defer_sync=True):
                     for receipt in self.store.agy_records('receipt', sid):
                         if receipt['generation'] != record['generation'] or receipt.get('responded'):
                             continue
@@ -2267,7 +2279,7 @@ class Runtime:
             return
         if not named:
             return  # An empty or missing named-update history does not disprove the latch.
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             record.pop('protocol_unknown_reason')
             self.store.agy_event(record['host_uuid'], record['generation'], 'native identity mismatch retracted',
                 {'reason': reason, 'native_session_id': native, 'stream': 'stdout',
@@ -2423,43 +2435,92 @@ class Runtime:
     #   id=opc-neon-host@Runtime.backfill_tick,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Each lifecycle tick, start publishing at most one persistently marked execution (newest write first) that no publication holds: the cards a start owes (marks kept across restarts, or set for what an older writer committed), computed off the loop and stored by compare-and-set.,
+    #   comment=Each lifecycle tick: start publishing at most one persistently marked card (newest write first), and take one bounded step of the kept order: a stray-epoch sweep batch (at start it also finds interrupted builds), or the next step of the one build under way (Store.agy_order_rebuild, at most 500 rows), or a new build for the newest unordered execution. Every card and every order plan or large catch-up is computed in a worker thread over a read-only connection; the loop writes.,
     # ]
     def backfill_tick(self):
-        """One execution at a time (§6 R2): its card computed in a worker thread, written on the loop only if its
-        version is unchanged; the loop's part is one indexed read of the marks and the compare-and-set write."""
-        if self.card_pool is None or (self.backfill_task is not None and not self.backfill_task.done()):
+        """One execution at a time (§6 R2, R3): its card, or its kept order, computed in a worker thread and written on
+        the loop, the card only if its version is unchanged, the order in batches of at most ORDER_BATCH rows that
+        catch up at the flip. The loop's part per tick is a few indexed reads and at most one bounded write step."""
+        if self.card_pool is None:
+            return
+        self.order_tick()
+        if self.backfill_task is not None and not self.backfill_task.done():
             return
         now = time.monotonic()
         skip = self.cards_inflight | self.cards_woken | {sid for sid, (due, _) in self.card_retry.items() if due > now}
         for sid in agy_reads.marked(self.store.db, 1, skip):
             self.backfill_task = self.publish(sid)
 
-    # @beacon[
-    #   id=opc@agy_inputs,
-    #   slice_labels=opc-claude-seats,opc-neon-host,
-    #   kind=ast,
-    #   comment=Load and sort all execution receipts before selecting the accepted-input interval after seen through newest; missing or reversed boundaries remain incomplete, and this stored-only read neither reconciles nor returns input text.,
-    # ]
-    def inputs(self, execution_id, seen=None, newest=None):
-        """Stored accepted order; absent interval boundaries are explicitly incomplete."""
-        sid = host_id(execution_id)
-        if self.store.agy_get('execution', sid) is None:
-            return {'complete': False, 'inputs': []}
-        receipts = sorted(self.store.agy_records('receipt', sid),
-                          key=lambda row: (row.get('accepted_at', 0), row['message_uuid']))
-        positions = {row['message_uuid']: index for index, row in enumerate(receipts)}
-        if (seen is not None and seen not in positions) or (newest is not None and newest not in positions):
-            return {'complete': False, 'inputs': []}
-        after = positions[seen] + 1 if seen is not None else 0
-        through = positions[newest] + 1 if newest is not None else len(receipts)
-        if through < after:
-            return {'complete': False, 'inputs': []}
-        return {'complete': True, 'inputs': [
-            {'id': row['message_uuid'], 'generation': row.get('generation'), 'accepted_at': row.get('accepted_at'),
-             'status': row.get('status'), 'consumed': bool(row.get('consumed')), 'completed': bool(row.get('completed')),
-             'stamp': copy.deepcopy(row.get('stamp')), 'read': bool(row.get('consumed'))}
-            for row in receipts[after:through]]}
+    def order_tick(self):
+        """The kept order's part of a backfill tick ([ap:NQ6Z23] §6 R3): one sweep batch while a plan computes or
+        nothing else is owed, else one step of the build under way, else a new build for the newest unordered
+        execution, its plan computed off the loop."""
+        order, store = self.order, self.store
+        started = time.monotonic()
+        if order.task is not None:
+            if not order.task.done():
+                store.agy_order_sweep()
+                return
+            task, order.task = order.task, None
+            try:
+                kind, result = task.result()
+            except Exception as error:  # the build is dropped; its execution stays unordered and is retried
+                order.failures, order.last_error = order.failures + 1, type(error).__name__
+                order.retry[order.host] = time.monotonic() + ORDER_RETRY_S
+                store.order_builds.pop(order.host, None)
+                order.host = None
+                return
+            if kind == 'plan' and result is None:  # a tombstone: nothing resurrects
+                order.skip.add(order.host)
+                order.host = None
+                return
+            state = store.agy_order_rebuild(order.host, **{kind: result})
+        elif order.host is not None:
+            state = store.agy_order_rebuild(order.host)
+        else:
+            if not store.agy_order_sweep():
+                self._order_next()
+            return
+        build = store.order_builds.get(order.host)
+        if (state == 'building' and build is not None and not build.rows and not build.delta
+                and time.monotonic() - started < ORDER_STEP_S):
+            state = store.agy_order_rebuild(order.host)  # the flip's small transaction, in the same tick
+        if state in ('flipped', 'idle'):
+            order.host = None
+            self._order_next()  # the next plan computes off the loop meanwhile
+        elif state == 'refused':
+            self._order_compute('plan')  # again, from a new snapshot
+        elif state == 'delta':
+            self._order_compute('delta')
+
+    def _order_next(self):
+        """Start a build for the newest unordered execution that is not skipped or backing off, if any."""
+        order, now = self.order, time.monotonic()
+        skip = order.skip | {sid for sid, due in order.retry.items() if due > now}
+        hosts = agy_reads.unordered(self.store.db, 1, skip)
+        if hosts:
+            order.host = hosts[0]
+            self._order_compute('plan')
+
+    def _order_compute(self, kind):
+        """Start the build's plan (or its large catch-up) in a worker thread over a read-only connection."""
+        order = self.order
+        build = self.store.order_builds.get(order.host)
+        order.task = asyncio.get_running_loop().run_in_executor(
+            self.card_pool, self.compute_order, order.host, kind, build.mark if build is not None else 0)
+
+    def compute_order(self, host_uuid, kind, mark):
+        """In a worker thread: ``(kind, agy_reads.order_plan(...))`` or ``(kind, agy_reads.order_delta(...))``, read in
+        one read transaction of its own read-only connection."""
+        path = self.store.root / 'host.sqlite3'
+        with contextlib.closing(sqlite3.connect(f'file:{quote(str(path))}?mode=ro', uri=True, timeout=5)) as conn:
+            conn.execute('BEGIN')
+            try:
+                if kind == 'plan':
+                    return kind, agy_reads.order_plan(conn, host_uuid)
+                return kind, agy_reads.order_delta(conn, host_uuid, mark)
+            finally:
+                conn.rollback()
 
     # @beacon[
     #   id=opc-manager@Runtime.launch,
@@ -2595,13 +2656,15 @@ class Runtime:
                              event, payload.get('initialNumSteps'), payload.get('invocationNum'), sha(raw.encode())]).encode())
         old = self.store.agy_get('hook', sid, key)
         if old:
+            if self.host.syncer is not None:
+                await self.host.syncer.durable()  # a stored response is returned only once it is on disk (R5)
             # Only the original hook process owns the exact response. A new
             # callback process after a possible return cannot blindly insert again.
             if old['instance_id'] == instance_id:
                 return {'callback_id': key, 'response_text': old['response_text']}
             return {'callback_id': key, 'response_text': '{}', 'duplicate_response_owner': True}
         run = Path(record['run_dir'])
-        offset = _append(run / 'hooks.bin', raw.encode() + b'\n')
+        offset = self.store.append_raw(run / 'hooks.bin', 'hooks', raw.encode() + b'\n')
         cursor = self.store.agy_event(sid, generation, 'native hook', {
             'event': event, 'offset': offset, 'bytes': len(raw.encode()) + 1, 'callback_id': key})
         hook = {'callback_id': key, 'instance_id': instance_id, 'raw_sha256': fingerprint, 'generation': generation,
@@ -2684,7 +2747,7 @@ class Runtime:
         hook['response_sha256'] = sha(hook['response_text'].encode())
         self.store.agy_put('hook', sid, hook, key)
         if self.host.syncer is not None:
-            await self.host.syncer.durable()
+            await self.host.syncer.durable()  # the response, before it is returned (R5)
         return {'callback_id': key, 'response_text': hook['response_text']}
 
     # @beacon[
@@ -2766,148 +2829,6 @@ class Runtime:
         return '{"decision":"auto_approve","overwrite":' + overwrite + '}'
 
     # @beacon[
-    #   id=opc-manager@Runtime.events,
-    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
-    #   kind=ast,
-    #   comment=Read and sort the execution's full stored native history before paging immutable conversation rows; preserve first source identity across resume, keep tools and system data as metadata with empty calls, and never observe, reconcile or wake native work.,
-    # ]
-    def events(self, execution_id, offset=0, limit=100):
-        """Read one stored conversation page; no App refs, native observation or mutable enrichment.
-
-        Version 1 derives rows only from the committed native prefix. Reobserved
-        steps retain the first source generation and body. Sorting one execution's
-        history costs up to O(N log N), with O(N) temporary memory; limit bounds
-        returned rows, not the internal read. A semantic change requires a new epoch.
-        """
-        if type(offset) is not int or offset < 0:
-            raise ValueError('events offset must be a nonnegative integer')
-        if type(limit) is not int or limit < 1:
-            raise ValueError('events limit must be a positive integer')
-        sid = host_id(execution_id)
-        record = self.store.agy_get('execution', sid)
-        if record is None:
-            return None
-        entries = sorted(self.store.agy_records('native', sid), key=lambda entry: (
-            entry['generation'], entry['normalized']['step_index'], entry['normalized']['cursor']))
-        first, conversations = {}, {}
-        for entry in entries:
-            native = entry['native_session_id']
-            conversations.setdefault(native, len(conversations))
-            identity = (native, entry['normalized']['step_index'])
-            first.setdefault(identity, entry)
-        ordered = sorted(first.items(), key=lambda item: (conversations[item[0][0]], item[0][1]))
-        rows = []
-        for seq, ((native, step), entry) in enumerate(ordered[offset:offset + limit], offset):
-            row = entry['normalized']
-            kind = ('user' if (row['type'], row['source']) == ('USER_INPUT', 'USER_EXPLICIT') else
-                    'assistant' if (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
-            texts = row.get('payload_texts') if kind == 'user' else None
-            if texts is None:
-                texts = row.get('content_texts') or []
-                if kind == 'user':
-                    # The existing native 1.5.25 wrapper can be followed by runtime
-                    # metadata. Keep the request, not that appended metadata.
-                    unwrapped = []
-                    for text in texts:
-                        end = text.rfind('\n</USER_REQUEST>')
-                        if text.startswith('<USER_REQUEST>\n') and end >= len('<USER_REQUEST>\n'):
-                            text = text[len('<USER_REQUEST>\n'):end]
-                        unwrapped.append(text)
-                    texts = unwrapped
-            text = '\n'.join(texts)
-            stamp = entry.get('created_at')
-            if not isinstance(stamp, str) or not stamp:
-                arrival = entry.get('arrival_at')
-                stamp = (datetime.fromtimestamp(arrival, timezone.utc).isoformat().replace('+00:00', 'Z')
-                         if type(arrival) in (int, float) and math.isfinite(arrival) else None)
-            rows.append({
-                'seq': seq, 'uuid': str(uuid.uuid5(uuid.UUID(sid), canonical([native, step]))),
-                'kind': kind, 'scope': 'main', 'status': 'ok', 'text': text,
-                'textBytes': len(text.encode('utf-8')), 'time': stamp,
-                'generation': entry['generation'], 'native_session_id': native, 'step_index': step,
-                'native_type': row['type'], 'native_source': row['source'],
-                'native_status': entry['status'], 'model': row.get('model'),
-                'isMeta': kind == 'meta', 'partial': False, 'calls': [],
-            })
-        total = len(ordered)
-        more = offset + len(rows) < total
-        return {'schema_version': 1, 'store': self.store.identity, 'execution_id': record['execution_id'],
-                'host_uuid': sid, 'generation': record['generation'],
-                'epoch': 'agy-rows/1:' + self.store.identity + ':' + sid,
-                'offset': offset, 'total': total, 'has_more': more,
-                'next_offset': offset + len(rows) if more else None, 'rows': rows}
-
-    # @beacon[
-    #   id=opc@agy_turn_reply,
-    #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
-    #   kind=ast,
-    #   comment=Read a completed turn's assistant text from committed planner rows within receipt boundaries; decode and sort execution receipt and native histories without filesystem observation, receipt mutation or prompt replay.,
-    # ]
-    def turn_reply(self, execution_id, message_uuid=None):
-        """Return one completed turn's assistant text from committed Store PLANNER_RESPONSE rows only."""
-        sid = host_id(execution_id)
-        record = self.store.agy_get('execution', sid)
-        if record is None:
-            return None
-        mid = message_uuid if message_uuid is not None else record.get('last_input_uuid')
-        if mid is None:
-            return None
-        if not isinstance(mid, str) or str(uuid.UUID(mid)) != mid:
-            raise ValueError('message_uuid must be a canonical UUID')
-        receipt = self.store.agy_get('receipt', sid, mid)
-        if receipt is None:
-            return None
-        generation = receipt['generation']
-        start_step = receipt.get('consumption_step')
-        if not receipt.get('completed') or not receipt.get('consumed') or not receipt.get('responded') or type(start_step) is not int:
-            return {
-                'execution_id': record['execution_id'], 'generation': generation, 'message_uuid': mid,
-                'completed': False, 'status': receipt.get('status'),
-                'stop_reason': (receipt.get('response') or {}).get('stopReason') if isinstance(receipt.get('response'), dict) else None,
-                'consumption_step': start_step if type(start_step) is int else None,
-                'end_step': None, 'text': None, 'texts': [], 'steps': [],
-                'source': 'committed native PLANNER_RESPONSE rows',
-            }
-        receipts = sorted(
-            (r for r in self.store.agy_records('receipt', sid) if r['generation'] == generation),
-            key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
-        positions = {r['message_uuid']: idx for idx, r in enumerate(receipts)}
-        end_step = None
-        pos = positions.get(mid)
-        if pos is not None and pos + 1 < len(receipts):
-            nxt = receipts[pos + 1]
-            if type(nxt.get('consumption_step')) is int:
-                end_step = nxt['consumption_step']
-            elif type(nxt.get('native_before_step')) is int and nxt['native_before_step'] >= start_step:
-                end_step = nxt['native_before_step'] + 1
-        native_rows = sorted(
-            (entry['normalized'] for entry in self.store.agy_records('native', sid)
-             if entry['generation'] == generation),
-            key=lambda row: row['step_index'])
-        planner_rows = [
-            row for row in native_rows
-            if row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL' and row.get('status') == 'DONE'
-            and row['step_index'] > start_step and (end_step is None or row['step_index'] < end_step)
-        ]
-        steps = []
-        for row in planner_rows:
-            texts = [text for text in row.get('content_texts', []) if isinstance(text, str) and text]
-            if texts:
-                steps.append({'step_index': row['step_index'], 'cursor': row['cursor'],
-                              'model': row.get('model'), 'texts': texts})
-        all_texts = [text for step in steps for text in step['texts']]
-        final_text = '\n'.join(steps[-1]['texts']) if steps else ''
-        return {
-            'execution_id': record['execution_id'], 'generation': generation, 'message_uuid': mid,
-            'completed': True, 'status': receipt.get('status'),
-            'stop_reason': (receipt.get('response') or {}).get('stopReason') if isinstance(receipt.get('response'), dict) else None,
-            'consumption_step': start_step,
-            'end_step': steps[-1]['step_index'] if steps else None,
-            'text': final_text, 'texts': all_texts, 'steps': steps,
-            'source': 'committed native PLANNER_RESPONSE rows',
-        }
-
-    # @beacon[
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
@@ -2958,6 +2879,7 @@ class Runtime:
             session.record.update(state='closing', close_requested_at=time.time(),
                                   close_authority=authority.strip() if isinstance(authority, str) and authority.strip() else None)
             session.save()
+            await session.durable()  # the closing record is on disk before ACP session/close (part 1 R5)
             try:
                 await asyncio.wait_for(session.close(), timeout=timeout)
             except TimeoutError:
@@ -3128,7 +3050,7 @@ class Runtime:
                 'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
                 'snapshots': snapshots,
             }
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):
                 self.store.agy_put('execution', host_uuid, record)
                 for item in child_unresolved:
                     self.store.agy_put('result', host_uuid, item, item['result_id'])
@@ -3233,7 +3155,7 @@ class Runtime:
                 'source_reason': (reconciled['source'] or {}).get('reason'),
                 'attached_prior_last_step': (reconciled['source'] or {}).get('attached_prior_last_step'),
             }
-            with self.store.batch():
+            with self.store.batch(defer_sync=True):
                 self.store.agy_put('execution', sid, record)
                 self.store.agy_event(sid, new_gen, f'native {mode} registered', {
                     'prior_generation': prior_gen,
@@ -3259,7 +3181,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop. state, list, changes, select and context without a binding are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed; inputs, events and turn_reply stay stored reads here. Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
+    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events and turn_reply are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed, no history sorted (the kept order's range reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
@@ -3267,8 +3189,6 @@ class Runtime:
             return agy_reads.answer(self.store.db, operation, **params)
         if operation == 'launch':
             return await self.launch(**params)
-        if operation in ('inputs', 'events', 'turn_reply'):
-            return getattr(self, operation)(**params)
         if operation == 'close':
             return await self.close(**params)
         if operation == 'receipt':

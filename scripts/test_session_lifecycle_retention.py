@@ -67,16 +67,21 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
                     "state": "exited", "owner": "gone", "own_turn": "idle"}
             for kind in ("execution", "receipt", "control", "hook", "call", "result",
                          "batch", "source", "native"):
-                store.agy_put(kind, neon_uuid, neon if kind == "execution" else {"kind": kind},
-                              "" if kind == "execution" else "fixture")
+                # A native row has its stored shape: the kept order takes its facts (part 1 R3).
+                body = (neon if kind == "execution" else
+                        {"kind": kind, "generation": 2, "native_session_id": "fixture native",
+                         "normalized": {"step_index": 0, "cursor": "fixture"}} if kind == "native" else {"kind": kind})
+                store.agy_put(kind, neon_uuid, body, "" if kind == "execution" else "fixture")
             store.agy_event(neon_uuid, 2, "process_exit", {"exit_code": 0}, at=1)
             neon_folder = private_dir(store.root / "antigravity" / neon_uuid)
             (neon_folder / "capture.jsonl").write_text('{"fixture": true}\n')
 
             agy_tables = {row[0] for row in store.db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'agy_*'")}
-            # Part 1 R2 adds the stored card and its persistent marks ([ap:NQ6Z23] §5.4): derived, still retained.
-            assert agy_tables == {"agy_records", "agy_events", "agy_versions", "agy_meta", "agy_cards", "agy_backfill"}
+            # Part 1 R2 adds the stored card and its persistent marks, R3 the kept order ([ap:NQ6Z23] §5.4): derived,
+            # still retained.
+            assert agy_tables == {"agy_records", "agy_events", "agy_versions", "agy_meta", "agy_cards", "agy_backfill",
+                                  "agy_event_order"}
 
             def snapshot(tables):
                 return {table: [tuple(row) for row in store.db.execute(

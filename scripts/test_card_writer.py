@@ -1,4 +1,4 @@
-"""H2.1 of part 2 ([ap:DSXMTG] §3.5, §6): ``card_writer.claude_card``, the Claude writer of ``card/1``.
+"""H2.1 of part 2 ([ap:DSXMTG] §3.5, §6): the host's Claude and Neon writers of ``card/1``.
 
 §3.5's equivalence, asserted over every Claude record fixture and a generated corpus:
 
@@ -19,6 +19,10 @@ every owner, state and native-state shape it reads, singly and in pairs.
   ``initializing`` as ``starting``, which ``may_close`` rule 4 refuses;
 - an open primary turn the native state already reports idle: §3.5 reads ``primary_turn_open`` as an open episode,
   which settlement does not read; card/1 is then neither settled nor closable (the one row in both equivalences).
+
+The Neon half pins the record mapping, unfinished observer facts, no-turn and no-Stop cases, effective schedule
+accounting, stored-card publication and the stale/pending adapter contract. U5 and §3.7's row table runs from actual
+records through this writer in ``test_session_card.py``.
 """
 import ast
 import copy
@@ -260,8 +264,311 @@ def test_the_tombstone_class_and_identity():
     assert sc.phase(card) == 'gone'
 
 
-def test_the_writer_imports_nothing_h1_is_changing():
+def test_the_writer_uses_only_constructors_and_host_fact_helpers():
     tree = ast.parse(Path(card_writer.__file__).read_text(encoding='utf-8'))
     modules = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
     modules |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-    assert modules == {'session_card', 'settlement'}
+    assert modules <= {'session_card', 'settlement', 'antigravity'}
+
+
+# ---------------------------------------------------------------------------------------------- Neon (§3.5)
+
+NEON_SOURCE = {'generation': 1, 'offset': 0, 'last_step': -1, 'prefix_ok': True, 'reconciled': True}
+
+
+def neon_record(**facts):
+    from test_agy_feed import execution
+    return execution(**{
+        'last_input_uuid': MID, 'turned_generation': 1, 'turn_started_by': 'input',
+        'labels': {'kind': 'helper'}, 'process_witness': copy.deepcopy(WITNESS), 'channels': {},
+        'settled_since': {'mono': 50.0, 'boot_id': 'fixture boot', 'at': 1796610000.0},
+        'boundary_at': {'mono': 49.0, 'boot_id': 'fixture boot', 'at': 1796609999.0},
+        'schedule_denied': [], 'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': 0},
+        **facts})
+
+
+def build_neon(record=None, *, source=None, report=None):
+    from test_agy_feed import delivery
+    # Resolve at call time so each new test fails at the base, not just module collection.
+    return card_writer.neon_card(record if record is not None else neon_record(),
+                                 source=copy.deepcopy(NEON_SOURCE) if source is None else source,
+                                 delivery=delivery() if report is None else report)
+
+
+def test_neon_record_mapping_and_rule_c():
+    record = neon_record()
+    built = build_neon(record)
+    assert (built['format'], built['id'], built['runtime'], built['native_id'], built['generation'], built['class']) == (
+        'card/1', record['execution_id'], 'neon', record['native_session_id'], 1, 'job')
+    assert built['identity'] == {key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}
+    assert built['labels'] == record['labels']
+    assert built['process'] == {'state': 'alive', 'ready': True, 'witness': WITNESS, 'absence_proved': False,
+                                'released': None, 'unreleased_generations': 0, 'transport': 'channels'}
+    assert built['turn'] == {'state': 'idle', 'started_by': 'input', 'boundary_at': record['boundary_at']}
+    assert built['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'succeeded'}
+    assert built['settled_since'] == record['settled_since']
+    assert built['work'] == {'coverage': 'complete', 'tasks': [], 'running': 0, 'wake': 'none',
+                             'pending_inputs': 0, 'retry': False, 'recovery': False, 'native_idle': True,
+                             'advisories': []}
+    assert built['schedule'] == {'coverage': 'complete', 'calls': [], 'denied': 0}
+    assert built['store'] == {'kind': 'host_neon', 'identity': None}
+    assert built['unknown'] == [] and 'writer' not in built
+    assert sc.settled(built) and sc.may_close(built, mode='operator')['ok']
+    for labels, role, expected in (({}, 'Manager', 'manager'), ({'kind': 'conductor'}, 'worker', 'conductor'),
+                                   ({'standing_role': 'watch'}, 'worker', 'standing'),
+                                   ({'kind': 'warm'}, 'worker', 'base'), ({'quick': True}, 'worker', 'job'),
+                                   ({'title': 'Manager Conductor helper'}, 'worker', 'unknown'),
+                                   ({'lifetime_class': 'standing', 'kind': 'helper'}, 'worker', 'standing')):
+        assert build_neon({**record, 'labels': labels, 'role': role})['class'] == expected
+
+
+@pytest.mark.parametrize('facts,state,ready', [
+    ({'owner': 'unknown'}, 'unknown', True),
+    ({'owner': 'gone'}, 'absent', True),
+    ({'state': 'registered', 'setup_complete': False}, 'starting', False),
+    ({'state': 'starting'}, 'starting', False),
+    ({'state': 'initializing'}, 'starting', False),
+    ({'state': 'initializing', 'start_failure': {'code': 'failed'}}, 'alive', False),
+    ({'choices': {'verified': False}}, 'alive', False),
+])
+def test_neon_process_facts(facts, state, ready):
+    built = build_neon({**neon_record(), **facts})
+    assert (built['process']['state'], built['process']['ready']) == (state, ready)
+
+
+@pytest.mark.parametrize('change', [
+    {}, {'process_witness': None}, {'generation': 2}, {'run_dir': '/another generation'},
+    {'process_checked': False}, {'process_absent': False}, {'lock_held': True}, {'lock_held': None},
+])
+def test_neon_absence_is_the_whole_stored_proof(change):
+    record = neon_record()
+    record.update(owner='gone', run_dir='/fixture/generation-1')
+    proof = {'process_witness': record['process_witness'], 'generation': 1, 'run_dir': record['run_dir'],
+             'process_checked': True, 'process_absent': True, 'lock_held': False}
+    record['owner_evidence'] = {**proof, **change}
+    built = build_neon(record)
+    assert built['process']['absence_proved'] is (not change)
+    assert sc.socket_occupied(built) is bool(change)
+
+
+@pytest.mark.parametrize('source,facts,report', [
+    ({'pending': {'reason': 'more to observe'}}, {}, {}),
+    ({'prefix_ok': False}, {}, {}),
+    ({'reconciled': False}, {}, {}),
+    ({}, {'observation_unavailable': {'reason': 'native transcript is absent'}}, {}),
+    ({}, {}, {'observation_pending': True}),
+])
+def test_neon_unfinished_idle_observation_is_unknown(source, facts, report):
+    from test_agy_feed import delivery
+    built = build_neon({**neon_record(), **facts}, source={**NEON_SOURCE, **source}, report=delivery(**report))
+    assert built['work']['coverage'] == 'unknown' and 'observation' in built['unknown']
+    assert sc.phase(built) == 'unknown' and sc.may_close(built, mode='operator')['code'] == 'work_unknown'
+    if source.get('reconciled') is False:
+        gate = card_writer.neon_card({**neon_record(), **facts}, source={**NEON_SOURCE, **source})
+        assert gate['work']['coverage'] == 'unknown' and 'observation' in gate['unknown']
+
+
+def test_neon_never_turned_and_an_end_without_stop():
+    record = neon_record()
+    for turned in (None, 0):
+        built = build_neon({**record, 'turned_generation': turned, 'fully_idle': None})
+        assert built['work']['native_idle'] is True and built['work']['coverage'] == 'complete'
+    for native_idle in (None, False):
+        built = build_neon({**record, 'fully_idle': native_idle})
+        assert built['work']['native_idle'] is native_idle
+        assert built['work']['coverage'] == 'unknown' and 'native_idle' in built['unknown']
+        assert sc.phase(built) == ('waiting' if native_idle is False else 'unknown')
+    for facts in ({'tasks': {'coverage': 'complete', 'items': [{'id': 't1', 'generation': 1}]}},
+                  {'wake_pending': True}):
+        assert build_neon({**record, 'fully_idle': False, **facts})['work']['coverage'] == 'complete'
+
+
+def test_neon_work_counts_all_tasks_and_deduplicates_pending_inputs():
+    record = neon_record()
+    tasks = [{'id': f'task {n}', 'generation': 1, 'state': 'running', 'end_reason': None} for n in range(23)]
+    tasks.append({'id': 'old task', 'generation': 0, 'state': 'ended', 'end_reason': 'died_with_generation'})
+    record.update(tasks={'coverage': 'complete', 'items': tasks}, fully_idle=False,
+                  pending_inputs=['input a', 'input b'], pending_message_uuids=['input b', 'input c'],
+                  native_retry_active=True)
+    work = build_neon(record)['work']
+    assert (len(work['tasks']), work['tasks_count'], work['running'], work['pending_inputs'], work['retry']) == (
+        20, 24, 23, 3, True)
+    assert work['tasks'][0] == tasks[0]
+
+
+@pytest.mark.parametrize('host_state,expected,coverage', [
+    ('completed', 'ended', 'complete'),
+    ('finished', 'ended', 'complete'),
+    ('done', 'ended', 'complete'),
+    ('canceled', 'ended', 'complete'),
+    ('cancelled', 'ended', 'complete'),
+    ('killed', 'ended', 'complete'),
+    ('failed', 'ended', 'complete'),
+    ('error', 'ended', 'complete'),
+    (' FINISHED ', 'ended', 'complete'),
+    ('running', 'running', 'complete'),
+    (' RUNNING ', 'running', 'complete'),
+    ('pending', 'running', 'complete'),
+    ('paused', 'running', 'complete'),
+    ('awaiting input', 'running', 'complete'),
+    ('unknown', 'running', 'unknown'),
+    ('unfamiliar native status', 'running', 'unknown'),
+    ('ended', 'ended', 'complete'),
+])
+def test_neon_normalizes_host_task_states(host_state, expected, coverage):
+    task = {'id': 'native task', 'generation': 1, 'state': host_state,
+            'end_reason': 'died_with_generation' if host_state == 'ended' else None}
+    record = neon_record(tasks={'coverage': coverage, 'items': [task]})
+    before = copy.deepcopy(record)
+    work = build_neon(record)['work']
+    assert work['tasks'] == [{**task, 'state': expected}]
+    assert work['running'] == (1 if expected == 'running' else 0)
+    assert work['coverage'] == coverage
+    assert record == before
+
+
+def test_neon_faults_are_typed_and_delivery_is_current_turn_only():
+    record = neon_record()
+    record.update(terminal_error={'category': 'interrupted', 'message': 'The native turn was cancelled'},
+                  native_model_mismatch={'reason': 'A different model answered'},
+                  protocol_unknown_reason='An input has no exact receipt')
+    built = build_neon(record)
+    assert built['episode']['outcome'] == 'interrupted'
+    assert {fault['code'] for fault in built['faults']} == {'terminal_error', 'model_mismatch', 'uncertain_input'}
+    assert sc.phase(built) == 'attention' and sc.settled(built)
+    for category in ('provider', 'protocol', 'runtime', 'unknown'):
+        assert build_neon({**record, 'terminal_error': {'category': category, 'message': 'A failure'}})[
+            'episode']['outcome'] == 'failed'
+    from test_agy_feed import delivery
+    result = {'result_id': 'r1', 'required': True, 'state': 'incomplete', 'reason': 'Delivery is incomplete'}
+    for facts, fault in (({'input_uuid': MID}, True), ({'input_uuid': 'old input'}, False),
+                         ({'input_uuid': 'old input', 'inherited_unresolved': True}, True),
+                         ({'required': False}, False)):
+        built = build_neon(report=delivery(results=[{**result, **facts}]))
+        assert any(row['code'] == 'delivery_incomplete' for row in built['faults']) is fault
+    gate = card_writer.neon_card(neon_record(), source=NEON_SOURCE)
+    assert gate['faults'] == [] and 'delivery' in gate['unknown']
+
+
+def test_neon_effective_schedule_counts_are_recomputed_by_generation():
+    record = neon_record()
+    record.update(
+        native_schedules=[{'tool_call_id': 'ran', 'generation': 1, 'source': 'hook', 'CronExpression': '* * * * *'},
+                          {'tool_call_id': 'timer', 'generation': 0, 'source': 'hook', 'DurationSeconds': 30}],
+        schedule_scan={'requests': {'1': 0, '2': 0, '3': 1}, 'prefix_through': 3, 'live_from': 4},
+        schedule_denied=[{'tool_call_id': 'denied', 'generation': 0, 'hook_cursor': 'h1'}])
+    built = build_neon(record)
+    assert built['schedule'] == {'coverage': 'complete', 'denied': 1, 'calls': [
+        {'key': 'hook:ran', 'generation': 1, 'kind': 'cron', 'source': 'hook'},
+        {'key': 'hook:timer', 'generation': 0, 'kind': 'timer', 'source': 'hook'},
+        {'key': 'transcript:0:0', 'generation': 0, 'kind': 'unknown', 'source': 'transcript'},
+        {'key': 'transcript:1:0', 'generation': 1, 'kind': 'unknown', 'source': 'transcript'}]}
+    assert sc.may_close(built, mode='operator')['code'] == 'schedule'
+    record['schedule_denied'].extend([{'tool_call_id': 'later', 'generation': 0},
+                                      {'tool_call_id': 'latest', 'generation': 1}])
+    assert [call['source'] for call in build_neon(record)['schedule']['calls']] == ['hook', 'hook']
+
+
+def test_neon_delivery_fault_summarizes_the_bad_list_without_copying_proofs():
+    from test_agy_feed import delivery
+    rows = [{'result_id': f'r{n}', 'required': True, 'input_uuid': MID, 'state': state,
+             'reason': 'A retained result is not delivered. ' * 100, 'proof': {'bytes': 'x' * 5000}}
+            for n, state in enumerate(['incomplete', 'unknown', 'compacted'] * 100)]
+    before = copy.deepcopy(rows)
+    built = build_neon(report=delivery(results=rows))
+    assert built['faults'] == [{'code': 'delivery_incomplete', 'detail': {'count': 300}}]
+    assert rows == before and sc.phase(built) == 'attention' and sc.settled(built)
+
+
+@pytest.mark.parametrize('scan,source,complete', [
+    (None, {}, False),
+    ({'requests': {}, 'prefix_through': 4, 'live_from': 6}, {}, False),
+    ({'requests': {}, 'prefix_through': 5, 'live_from': 6}, {}, True),
+    ({'requests': {}, 'prefix_through': 4, 'live_from': None}, {'last_step': 5}, False),
+    ({'requests': {}, 'prefix_through': 5, 'live_from': None}, {'last_step': 5}, True),
+    ({'requests': {}, 'prefix_through': -1, 'live_from': None}, {'offset': 0, 'last_step': -1}, True),
+    ({'requests': {}, 'prefix_through': 5, 'live_from': 6, 'lost': []}, {}, True),
+    ({'requests': {}, 'prefix_through': 5, 'live_from': 6, 'lost': [1]}, {}, False),
+])
+def test_neon_schedule_coverage(scan, source, complete):
+    record = neon_record()
+    record['schedule_scan'] = scan
+    built = build_neon(record, source={**NEON_SOURCE, **source})
+    assert built['schedule']['coverage'] == ('complete' if complete else 'unknown')
+    record.pop('schedule_denied')
+    assert build_neon(record)['schedule']['coverage'] == 'unknown'
+
+
+def test_neon_passes_stored_levels_without_reading_or_mutating(monkeypatch):
+    import builtins
+    import time
+    from claude_headless import antigravity
+    record = neon_record()
+    record.update(holds=[sc.hold('stays', 'item:1', admitted_at=1.0, admitted_by=sc.decider('watch_seat'))],
+                  items=[sc.item(record['execution_id'], 1, 'work_unknown', raised_at=2.0)],
+                  close={'state': 'closed', 'generation': 1, 'decider': sc.decider('manager', CC)},
+                  owner='gone', release={'generation': 1, 'outstanding': [], 'released_at': 3.0})
+    source = copy.deepcopy(NEON_SOURCE)
+    from test_agy_feed import delivery
+    report = delivery()
+    before = copy.deepcopy((record, source, report))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('A card writer must read no file, clock or process')
+    with monkeypatch.context() as guard:
+        for target, name in ((builtins, 'open'), (Path, 'read_bytes'), (os, 'stat'), (time, 'time'),
+                             (time, 'monotonic'), (antigravity, 'owner_evidence')):
+            guard.setattr(target, name, forbidden)
+        built = build_neon(record, source=source, report=report)
+    assert (record, source, report) == before
+    assert (built['holds'], built['items']) == (record['holds'], record['items'])
+    assert built['close']['state'] == 'closed' and built['process']['released'] is True
+    assert built['process']['unreleased_generations'] == 0
+    built['holds'][0]['ref'] = 'Only the detached card changes'
+    assert (record, source, report) == before
+
+
+def test_neon_card_body_is_additive_and_round_trips(tmp_path, monkeypatch):
+    import json
+    from claude_headless import agy_context, agy_reads
+    from claude_headless.antigravity import Runtime
+    from claude_headless.store import Store
+    record = neon_record()
+    record['run_dir'] = str(tmp_path / 'generation-1')
+    monkeypatch.setattr(agy_context, 'context_report', lambda *args: {'ok': False, 'reason': 'Fixture only'})
+    store = Store(tmp_path / 'host')
+    try:
+        store.agy_put('execution', record['host_uuid'], record)
+        store.agy_put('source', record['host_uuid'], NEON_SOURCE, 1)
+        body = agy_reads.card_body(store, record)
+        assert body['card1'] == build_neon(record)
+        version = agy_reads.version_of(store.db, record['host_uuid'])[0]
+        assert Runtime.store_card(SimpleNamespace(store=store), record['host_uuid'], version, body)
+        card_version, stored = agy_reads.stored_card(store.db, record['host_uuid'])
+        assert stored == json.loads(json.dumps(body))
+        current = sc.from_neon_body(stored, version=card_version, card_version=card_version, card_pending=False,
+                                    store_identity='fixture store')
+        assert sc.phase(current) == 'done' and current['writer']['behind'] is False
+        assert sc.may_close(current, mode='operator')['ok'] is True
+        for pending in (False, True):
+            behind = sc.from_neon_body(stored, version=card_version + 1, card_version=card_version,
+                                       card_pending=pending, store_identity='fixture store')
+            assert behind['writer']['behind'] is True and sc.phase(behind) == 'unknown'
+            assert sc.may_close(behind, mode='operator')['code'] == 'card_behind'
+        state = agy_reads.stored_state(store.db, record['execution_id'])
+        assert state['phase'] == 'done'
+        # The reader functions are unchanged by this leg. They accept rows already carrying card1 without calling
+        # the new writer, and give the exact same legacy answer if a reverted publisher omits the additive key.
+        with monkeypatch.context() as guard:
+            def forbidden(*args, **kwargs):
+                raise AssertionError('A stored read must not build a card')
+            guard.setattr(card_writer, 'neon_card', forbidden)
+            guard.setattr(agy_reads, 'card_body', forbidden)
+            assert agy_reads.stored_state(store.db, record['execution_id']) == state
+            legacy_body = {key: value for key, value in stored.items() if key != 'card1'}
+            store.db.execute('UPDATE agy_cards SET body=? WHERE host_uuid=?',
+                             (json.dumps(legacy_body), record['host_uuid']))
+            store.db.commit()
+            assert agy_reads.stored_state(store.db, record['execution_id']) == state
+    finally:
+        store.db.close()

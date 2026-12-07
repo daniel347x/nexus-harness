@@ -72,8 +72,10 @@ import time
 import traceback
 from urllib.parse import quote
 
+from . import agy_reads
 from . import catalog
 from . import host as _host  # host.py imports this module; Host is read at run time, never at import
+from . import metrics
 from .catalog.cards import Cards
 from .store import Store
 from .errors import OPERATION_FAILED, failure_envelope
@@ -89,6 +91,30 @@ READER_VERBS = QUESTIONS | frozenset((
     'working_store_status'))
 # Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
+# Part 1 R4 ([ap:NQ6Z23] §6 R4): the stored Neon reads, answered by agy_reads.answer on a worker's read-only connection.
+NEON_READER_OPERATIONS = frozenset((
+    'state', 'card', 'list', 'changes', 'select', 'inputs', 'events', 'turn_reply', 'receipt', 'resolve', 'delivery',
+    'export_original'))
+
+
+# @beacon[
+#   id=opc-host-core@reader.reader_bound,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=The one routing predicate of the front door, the door and the Reader's admission: a Reader verb, or an antigravity stored read (NEON_READER_OPERATIONS, or context without a binding); every mutation and native boundary stays on the core.,
+# ]
+def reader_bound(packet):
+    """Whether ``packet`` is the Reader's to answer (P1 [ap:NQ6Z23] §6 R4): a Reader verb (``READER_VERBS``), or
+    ``antigravity`` with a stored ``operation`` (``NEON_READER_OPERATIONS``) or ``context`` without a ``binding``.
+    ``FrontDoor.route``, the door's ``_route`` and the Reader's ``_admit`` ask this and nothing else."""
+    method = packet.get('method') if isinstance(packet, dict) else None
+    if method in READER_VERBS:
+        return True
+    params = packet.get('params') if method == 'antigravity' else None
+    if not isinstance(params, dict) or not isinstance(params.get('operation'), str):
+        return False
+    operation = params['operation']
+    return operation in NEON_READER_OPERATIONS or (operation == 'context' and 'binding' not in params)
 
 QUEUE_MAX = 256            # connections waiting for a worker; beyond it the Reader answers ReaderUnavailable: busy
 # §6 as amended (DECISION [ap:SH1LT7]): no two query workers share an interpreter. N query processes of one worker
@@ -317,6 +343,35 @@ def stage_merge(*views):
                 for index, count in enumerate(counts):
                     row[index] += count
     return {'answers': answers, 'held': held, 'by_kind': by_kind}
+
+
+def verbs_merge(*maps):
+    """The sum of per-operation (or per-caller) maps (``VerbCounters.view_map`` shapes; None skipped): an ended
+    front's and the current one's, each entry today's per-verb fields recomputed from the summed counts, at most
+    ``metrics.MAP_KEYS`` keys (the rest under ``(other)``)."""
+    summed = {}
+    for table in maps:
+        for key, row in (table or {}).items():
+            if key not in summed and len(summed) >= metrics.MAP_KEYS - 1:
+                key = '(other)'
+            into = summed.setdefault(key, {'count': 0, 'errors': 0, 'lost_replies': 0, 'total_ms': 0.0,
+                                           'max_ms': 0.0, 'reply_max_bytes': 0, 'reply_total_bytes': 0,
+                                           'buckets': [0] * (len(metrics.BUCKETS_MS) + 1)})
+            for field in ('count', 'errors', 'lost_replies', 'total_ms', 'reply_total_bytes'):
+                into[field] += row.get(field) or 0
+            for field in ('max_ms', 'reply_max_bytes'):
+                into[field] = max(into[field], row.get(field) or 0)
+            for index, count in enumerate((row.get('buckets') or [])[:len(into['buckets'])]):
+                into['buckets'][index] += count
+    rows = {}
+    for key, into in summed.items():
+        rows[key] = {'verb': key, 'count': into['count'], 'errors': into['errors'],
+                     'lost_replies': into['lost_replies'], 'total_ms': round(into['total_ms'], 3),
+                     'mean_ms': round(into['total_ms'] / into['count'], 3) if into['count'] else None,
+                     'max_ms': round(into['max_ms'], 3), 'p50_ms': metrics.bucket_p(into['buckets'], .5),
+                     'p99_ms': metrics.bucket_p(into['buckets'], .99), 'reply_max_bytes': into['reply_max_bytes'],
+                     'reply_total_bytes': into['reply_total_bytes'], 'buckets': into['buckets']}
+    return dict(sorted(rows.items(), key=lambda item: (-item[1]['total_ms'], item[0])))
 
 
 def stage_summary(stages, before=None, fractions=(0.5, 0.99)):
@@ -988,13 +1043,22 @@ class ReaderLink(ChildLink):
         self.ended_cpu = 0.0          # CPU seconds of fronts that ended (each process's own, as it last said)
         self.stages = None            # the current front's stage histograms, as it last said (STAGES)
         self.ended_stages = None      # every ended front's, summed
+        self.verbs = {}               # P1 §5.2: the current front's per-operation and per-caller maps, as it last said
+        self.ended_verbs = {}         # every ended front's, summed
         queries = getattr(fork, 'queries', QUERY_PROCESSES)
         self.workers = [_WorkerLink(self, 'query', slot) for slot in range(queries)] + [_WorkerLink(self, 'bulk', 0)]
         self.door = DoorLink(self) if getattr(fork, 'door', True) else None  # DECISION [ap:QEPPTB]
 
     def _config(self):
         return {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
-                'core_pid': os.getpid(), 'watch': list(self.watch_files)}
+                'core_pid': os.getpid(), 'watch': list(self.watch_files), 'operations': self._operations()}
+
+    def _operations(self):
+        """The Antigravity operations the core advertises (``Runtime.health``), the front's §5.2 operation keys."""
+        try:
+            return list(self.host.antigravity.health()['antigravity_operations'])
+        except Exception:  # a host without the Runtime: every Neon operation counts under antigravity.(other)
+            return []
 
     def watch_file(self, path):
         """Item 69, 3: one more database file (R1's rows file) whose ``data_version`` moving re-asks held callers;
@@ -1032,6 +1096,8 @@ class ReaderLink(ChildLink):
         self.ended_cpu += float(self.status.get('cpu_s') or 0)
         if self.stages is not None:
             self.ended_stages, self.stages = stage_merge(self.ended_stages, self.stages), None
+        for by in set(self.verbs):
+            self.ended_verbs[by] = verbs_merge(self.ended_verbs.get(by), self.verbs.pop(by))
         self.handed = self.taken = 0
         self.status = {}
         self.epoch += 1  # a new front: every worker is handed a fresh channel to it once it serves
@@ -1040,6 +1106,10 @@ class ReaderLink(ChildLink):
         if message.get('op') == 'stages':  # the front's histograms, at most once a second: never its status
             if isinstance(message.get('stages'), dict):
                 self.stages = message['stages']
+            return
+        if message.get('op') == 'verbs':  # its per-operation and per-caller maps (P1 §5.2), beside the histograms
+            if message.get('by') in ('operation', 'caller') and isinstance(message.get('map'), dict):
+                self.verbs[message['by']] = message['map']
             return
         self.status = message
         self.taken = max(self.taken, int(message.get('taken') or 0))
@@ -1111,6 +1181,10 @@ class ReaderLink(ChildLink):
     def handing_off(self):
         return self.mode == 'on'
 
+    def card_computes_on_read(self):
+        """§7 T3: card computations made under a read by every Reader worker since this core started."""
+        return sum(worker.card_computes_on_read() for worker in self.workers)
+
     # the hand-off --------------------------------------------------------------------------------------------------
     def hand_off(self, packet, fd, context=None, took=None, flushed=None):
         """One non-blocking ``send_fds`` of the packet (with ``context``, the core's Catalog context for a Catalog verb,
@@ -1150,7 +1224,9 @@ class ReaderLink(ChildLink):
         process last said); ``cpu_s`` (every Reader process since this core started) and ``rss_mb`` (now) sum them.
         ``stages``: where each answered request's time went, per kind and stage (``STAGES``), as counts in the buckets
         of ``bounds_ms`` since this core started, every front's (``stage_summary`` reads it, or a phase's delta);
-        ``accepted``: how the front door's one-pass listener took connections (:meth:`_accepted`). With the door
+        ``accepted``: how the front door's one-pass listener took connections (:meth:`_accepted`).
+        ``verbs_by_operation`` and ``verbs_by_caller``: the Reader's answers under P1 §5.2's keys and the core's
+        per-verb fields, every front's since this core started (:func:`verbs_merge`). With the door
         (DECISION [ap:QEPPTB]): ``handed_off``, ``refused`` and ``in_flight`` count the whole read path, the core's
         hand-offs and the door's; ``door`` is the door's own (:meth:`DoorLink.describe`), and its row is in
         ``processes``."""
@@ -1186,6 +1262,8 @@ class ReaderLink(ChildLink):
                 'rss_mb': round(sum(row['rss_mb'] or 0 for row in processes), 1),
                 'stages': {'bounds_ms': list(STAGE_BOUNDS_MS), 'order': list(STAGES),
                            **stage_merge(self.ended_stages, self.stages)},
+                'verbs_by_operation': verbs_merge(self.ended_verbs.get('operation'), self.verbs.get('operation')),
+                'verbs_by_caller': verbs_merge(self.ended_verbs.get('caller'), self.verbs.get('caller')),
                 'accepted': self._accepted(),
                 'children': {link.name: link.describe() for link in self.fork.children
                              if link is not self and not isinstance(link, (_WorkerLink, DoorLink))}}
@@ -1220,6 +1298,7 @@ class _WorkerLink(ChildLink):
         self.epoch = None      # the front whose channel it holds (ReaderLink.epoch at the broker)
         self.numbers = {}
         self.ended_cpu = 0.0
+        self.ended_computes = 0
 
     def _config(self):
         return {'root': str(self.host.root), 'cursor_scope': getattr(self.host, 'list_cursor_scope', None),
@@ -1227,7 +1306,12 @@ class _WorkerLink(ChildLink):
 
     def spawned(self):
         self.ended_cpu += float(self.numbers.get('cpu_s') or 0)
+        self.ended_computes += int(self.numbers.get('card_computes_on_read') or 0)
         self.numbers, self.epoch = {}, None
+
+    def card_computes_on_read(self):
+        """§7 T3: the card computations this slot's processes made under a read, as each last said."""
+        return self.ended_computes + int(self.numbers.get('card_computes_on_read') or 0)
 
     def heard(self, message):
         if message.get('op') in ('ready', 'status'):
@@ -1691,21 +1775,32 @@ class _Reads:
             if self.db.in_transaction:
                 self.db.execute('ROLLBACK')
 
+    def result(self, packet):
+        """The core's answer to ``packet`` inside the open snapshot, and its ``antigravity`` operation (else None): a
+        stored Neon read by ``agy_reads.answer`` on this worker's read-only connection (part 1 R4), the one function
+        the core answers it by; every other Reader verb by the core's ``Host.dispatch``."""
+        if packet.get('method') == 'antigravity':
+            params = dict(packet['params'])
+            operation = params.pop('operation')
+            return agy_reads.answer(self.db, operation, **params), operation
+        return complete(self.host.dispatch(packet)), None
+
     def answer(self, packet, context=None):
         """The core's reply to ``packet``, as ``Host.connection`` would build it: result or error envelope.
         ``context`` is the core's Catalog context for a Catalog verb (its clocks and cursor scope at the hand-off).
         Under group sync an answer reporting an admission (a receipt not yet written, ``session``'s last one, a
-        callback's decision) is sent only once the Syncer's published boundary covers its snapshot: the fence is
-        taken inside the snapshot and waited on after it ended, holding no read transaction (line R2, clarification
-        143: ``syncer.reader_fence``, ``syncer.wait_fence``)."""
+        callback's decision; an ``antigravity`` answer by its operation, the same rule: part 1 R5) is sent only once the
+        Syncer's published boundary covers its snapshot: the fence is taken inside the snapshot and waited on after
+        it ended, holding no read transaction (line R2, clarification 143: ``syncer.reader_fence``,
+        ``syncer.wait_fence``)."""
         from . import syncer
         self.host.catalog.given = context
         try:
             fence = []
 
             def read():
-                result = complete(self.host.dispatch(packet))
-                fence.append(syncer.reader_fence(self.store, packet.get('method'), result))
+                result, operation = self.result(packet)
+                fence.append(syncer.reader_fence(self.store, packet.get('method'), result, operation))
                 return result
             result = self.snapshot(read)
             if fence and fence[0] is not None:
@@ -1727,7 +1822,7 @@ class _Reads:
         def read():
             result = complete(self.host.dispatch(json.loads(json.dumps(packet))))  # dispatch consumes its params
             found = bool(ready(self.db, method, json.loads(json.dumps(params)), since, store=self.store))
-            fence.append(syncer.reader_fence(self.store, method, result))
+            fence.append(syncer.reader_fence(self.store, method, result, params.get('operation')))
             return result, found
         answer = self.snapshot(read)
         if fence and fence[0] is not None:
@@ -1742,7 +1837,8 @@ class _Conn:
     process's ``began`` and ``ended``)."""
     __slots__ = ('sock', 'fd', 'text', 'method', 'out', 'progress', 'phase', 'hold', 'arrived', 'deadline', 'key',
                  'expired', 'timer', 'given', 'at', 'looked', 'kind', 'took', 'flushed', 'received', 'gave', 'began',
-                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via', 'subscribe_rev')
+                 'ended', 'answered', 'written', 'was_held', 'size', 'peer', 'via', 'subscribe_rev', 'operation',
+                 'caller', 'ok')
 
     def __init__(self, sock, text, method, given=None, at=None):
         self.sock, self.fd, self.text, self.method = sock, sock.fileno(), text, method
@@ -1757,6 +1853,7 @@ class _Conn:
         self.answered = self.written = self.size = self.peer = None
         self.was_held, self.via = False, 'core'
         self.subscribe_rev = None
+        self.operation = self.caller = self.ok = None  # its §5.2 keys, and whether its answer was ok
 
     def packet(self):
         """A fresh copy of the request's packet each run (dispatch consumes its params)."""
@@ -1793,9 +1890,23 @@ class _Job:
         method = packet.get('method')
         if method == 'subscribe':
             return _subscribe(reads, packet, initial_rev=getattr(self.conn, 'subscribe_rev', None))
+        if method == 'antigravity':
+            return _neon(reads, packet, self.conn)
         if method in HOLD_METHODS and catalog_waits() is not None:
             return _since(reads, packet, self.conn)
         return 'reply', reply_bytes(reads.answer(packet, self.conn.context()))
+
+
+def _neon(reads, packet, conn):
+    """A stored Neon read (part 1 R4): its answer, by ``agy_reads.answer``. A ``changes`` with ``hold_ms`` is the held
+    ``changes`` of §5.8: one look; rows, a refusal, or a run-out wait answer at once; otherwise a hold the front keeps
+    (no worker, no read transaction) until a ``data_version`` wake finds a version above ``since``, or ``hold_ms``."""
+    response = reads.answer(packet)
+    params = packet['params']
+    if (params.get('operation') != 'changes' or not params.get('hold_ms') or not response['ok']
+            or response['result']['rows'] or conn.expired):
+        return 'reply', reply_bytes(response)
+    return 'hold', ('since', 'antigravity', params, params.get('since', 0), params['hold_ms'] / 1000)
 
 
 def _since(reads, packet, conn):
@@ -1874,6 +1985,10 @@ class _Wake:
                         tombs[sid] = sid is not None and reads.store._tombstone_working_store(sid) is not None
                     if heads[sid] > after or revs[sid] != rev or tombs[sid]:
                         found.append(key)
+                elif hold[1] == 'antigravity':  # a held Neon changes (part 1 R4): any version above since
+                    _, _, params, since, _ = hold
+                    if agy_reads.changed_since(reads.db, since, params.get('ids')):
+                        found.append(key)
                 elif waits is not None:
                     _, method, params, since, _ = hold
                     same = (method, json.dumps(params, sort_keys=True), since)  # one look per distinct question
@@ -1895,7 +2010,7 @@ class _Wake:
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=The Reader front loop (one thread, no SQLite queries of its own): accepts hand-offs from core and door (overflow past 256 answers ReaderUnavailable busy), dispatches to idle query workers (inventory by all to the bulk worker), streams replies non-blockingly (30 s slow-caller drop), and holds subscribe/since/wait callers on one data_version watcher whose wakes run ahead of the queue (subscribe records baseline subscribe_rev and wakes/replies on own-sid working_store revision advance or forget tombstone as well as new events). Tracks per-kind stage histograms sent once a second and exits cleanly on core EOF.,
+#   comment=The Reader front loop (one thread, no SQLite queries of its own): accepts hand-offs from core and door that reader_bound admits (overflow past 256 answers ReaderUnavailable busy), dispatches to idle query workers (inventory by all and a Neon changes from 0 to the bulk worker), streams replies non-blockingly (30 s slow-caller drop), and holds subscribe/since/wait callers and the held Neon changes (hold_ms; a wake on registration) on one data_version watcher whose wakes run ahead of the queue (subscribe records baseline subscribe_rev and wakes/replies on own-sid working_store revision advance or forget tombstone as well as new events). Tracks per-kind stage histograms and the per-operation and per-caller maps (P1 §5.2), sent once a second, and exits cleanly on core EOF.,
 # ]
 class _Reader:
     """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds and status. It
@@ -1930,6 +2045,10 @@ class _Reader:
         self.status_dirty = True
         self.stages = _Stages()
         self.stages_dirty, self.last_stages = False, 0.0
+        # P1 §5.2: the Reader's answers per operation and per caller (health.reader.verbs_by_*), the core's own keys
+        # and fields: the advertised Neon operations come from the core's Runtime at the spawn.
+        advertised = list(config.get('operations') or ())
+        self.verbs = metrics.VerbCounters(operations=lambda: advertised)
         self.trace = None         # a scratch host's per-request trace (TRACE_ENV)
         self.door_sock = None     # the door's channel (DECISION [ap:QEPPTB]): its hand-offs, as the core's
         self.door_taken = 0       # hand-offs taken off it, told back to the door (its own in-flight bound)
@@ -2217,10 +2336,11 @@ class _Reader:
         sock.setblocking(False)
         try:
             request = json.loads(text)
-            method, given, at = request['packet'].get('method'), request.get('context'), request.get('at')
+            packet = request['packet']
+            method, given, at = packet.get('method'), request.get('context'), request.get('at')
             took, flushed, via = request.get('took'), request.get('flushed'), request.get('via')
         except (ValueError, AttributeError, KeyError, TypeError):
-            method, given, at, took, flushed, via = None, None, None, None, None, None
+            packet, method, given, at, took, flushed, via = None, None, None, None, None, None, None
         conn = _Conn(sock, text, method, given if isinstance(given, dict) else None, at)
         conn.took, conn.flushed = (value if type(value) in (int, float) else None for value in (took, flushed))
         conn.received, conn.via = received, via if via == 'door' else 'core'
@@ -2229,13 +2349,14 @@ class _Reader:
                 conn.peer = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
             except OSError:
                 conn.peer = None
-        if method not in READER_VERBS:
+        if packet is None or not reader_bound(packet):
             self._send(conn, reply_bytes({'ok': False, 'error': 'ValueError', 'message': 'not a Reader verb',
                                           'code': OPERATION_FAILED}))
             return
+        conn.operation, conn.caller = self.verbs.operation_key(method, packet), metrics.caller_key(packet)
         jobs = self._jobs_for(conn)
-        if jobs is self.bulk_jobs:
-            conn.kind = 'inventory_all'  # the bulk process's export pages: never timed with the ordinary pages
+        if jobs is self.bulk_jobs:  # the bulk process's export pages: never timed with the ordinary pages
+            conn.kind = 'inventory_all' if method == 'inventory' else 'antigravity_from_0'
         if self._queued() >= QUEUE_MAX:
             self.counts['busy'] += 1
             self._send(conn, reply_bytes(unavailable('busy')))
@@ -2243,12 +2364,18 @@ class _Reader:
         self._put(jobs, _Job(conn))
 
     def _jobs_for(self, conn):
-        if conn.method == 'inventory':
+        """The bulk process takes the whole-inventory reads: ``inventory`` by all, and a Neon ``changes`` from 0
+        (History's capture, part 1 R4); every other request a query process."""
+        if conn.method in ('inventory', 'antigravity'):
             try:
                 params = conn.packet().get('params') or {}
             except (ValueError, AttributeError, KeyError, TypeError):
                 params = {}
-            if isinstance(params, dict) and params.get('by') == 'all':
+            if isinstance(params, dict) and params.get('by') == 'all' and conn.method == 'inventory':
+                return self.bulk_jobs
+            since = params.get('since', 0) if isinstance(params, dict) else None
+            if conn.method == 'antigravity' and params.get('operation') == 'changes' and type(since) is int \
+                    and since == 0:
                 return self.bulk_jobs
         return self.query_jobs
 
@@ -2265,6 +2392,7 @@ class _Reader:
         self.pending -= 1
         if kind == 'reply':
             self.counts['answered'] += 1
+            job.conn.ok = bytes(value[8:18]) == b'{"ok":true'  # its envelope, as wire.write_packet encodes it
             self._send(job.conn, value)
         elif kind == 'hold':
             job.conn.was_held = True  # it waits on purpose: counted in the stages' held, never timed
@@ -2297,6 +2425,10 @@ class _Reader:
         self.counts['held_peak'] = max(self.counts['held_peak'], len(self.held))
         self.loop.add_reader(conn.fd, self._held_input, conn)
         self.status_dirty = True
+        if hold[1] == 'antigravity':
+            # §5.8, 1: one query on registration, so a commit between its look and this hold is never missed (the
+            # watcher may have seen it already, for the callers held then).
+            self.wake_wanted = True
         if not self.watching:
             self.watching = True
             self.data_version = None
@@ -2421,11 +2553,13 @@ class _Reader:
         except OSError:
             self._stop_sending(conn)
             self.counts['dropped_gone'] += 1
+            self._count(conn, lost=True)
             self._close(conn)
             return
         conn.out = None
         conn.written = time.monotonic()
         self._stop_sending(conn)
+        self._count(conn)
         if conn.phase == 'last' or self.closing:
             self._close(conn)
             self._maybe_exit()
@@ -2455,6 +2589,20 @@ class _Reader:
         else:
             self.counts['later_refused'] += 1
             self._send(conn, reply_bytes(ONE_REQUEST), last=True)
+
+    def _count(self, conn, lost=False):
+        """P1 §5.2: one answered request into the per-operation and per-caller maps (the core's fields and 64-key
+        caps), from the front door's ``took`` to its reply written (a held request: from its last look's give, so the
+        hold it waited on purpose is not its time). A refusal the front gave itself is no answer."""
+        if conn.answered is None or conn.operation is None:
+            return
+        start = conn.gave if conn.was_held else (conn.took if conn.took is not None else conn.at)
+        elapsed = max(0.0, time.monotonic() - start) if start is not None else 0.0
+        size = None if lost else max(0, (conn.size or 0) - 8)
+        for table, key in ((self.verbs.by_operation, conn.operation), (self.verbs.by_caller, conn.caller)):
+            table[metrics.VerbCounters._slot(table, key)].add(elapsed, size, bool(conn.ok) and not lost)
+        conn.operation = None  # counted once
+        self.stages_dirty = True
 
     def _record(self, conn, closed):
         """An answered request's caller hung up after its reply (the ordinary end): its stages (``STAGES``) into the
@@ -2490,6 +2638,10 @@ class _Reader:
         try:
             self.sock.send(json.dumps({'op': 'stages', 'stages': self.stages.view()},
                                       separators=(',', ':')).encode(), socket.MSG_DONTWAIT)
+            for by, table in (('operation', self.verbs.by_operation), ('caller', self.verbs.by_caller)):
+                # each map its own message: at most 64 keys, well inside the core's 64 KiB read
+                self.sock.send(json.dumps({'op': 'verbs', 'by': by, 'map': metrics.VerbCounters.view_map(table)},
+                                          separators=(',', ':')).encode(), socket.MSG_DONTWAIT)
         except OSError:
             return  # the core takes them at the next second
         self.stages_dirty, self.last_stages = False, time.monotonic()
@@ -2767,7 +2919,8 @@ class _WorkerProcess:
             self.selector.modify(self.front, selectors.EVENT_READ, 'front')
 
     def _tell(self, op):
-        message = {'op': op, 'pid': os.getpid(), 'answered': self.answered, **_usage()}
+        message = {'op': op, 'pid': os.getpid(), 'answered': self.answered, **_usage(),
+                   'card_computes_on_read': agy_reads.READ_COUNTS['card_computes_on_read']}  # §7 T3
         try:
             self.core.send(json.dumps(message).encode(), socket.MSG_DONTWAIT)
         except OSError:

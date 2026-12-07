@@ -117,7 +117,7 @@ def test_unchanged_put_writes_nothing(tmp_path, kind, key):
         changed = {**body, 'changed': True}
         double.statements.clear()
         store.agy_put(kind, sid, changed, key)
-        assert double.commits == commits + 1 and syncs[-1] is False
+        assert double.commits == commits + 1 and syncs[-1] is True  # part 1 R5: deferred, the group round's
         assert sum(sql.startswith('INSERT OR REPLACE INTO agy_records') for sql in double.statements) == 1
         head, row, stored, _ = facts()
         assert head == before[0] + 1 and row[0] == head and json.loads(stored[1]) == changed
@@ -160,7 +160,8 @@ def test_unfiltered_list_is_refused(feed, monkeypatch):
 
 def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     """N7: execution_ids by key and socket by the agy_versions_by_socket index with Catalog normalization; each row is
-    the stored state (R2), at most 200 of them; no whole-kind walk of execution records."""
+    the stored state (R2), at most 200 a page, paged by next_after (R4, §5.8); no whole-kind walk of execution
+    records."""
     sock = [execution(socket='[ap:SOCK]') for _ in range(3)] + [execution(socket='Label [ap:SOCK] text')]
     other = [execution(socket='[ap:ELSE]') for _ in range(5)]
     big = [execution(socket='[ap:BIG]') for _ in range(201)]
@@ -174,8 +175,13 @@ def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     monkeypatch.setattr(agy_reads, 'stored_state',
                         lambda conn, execution_id: states.append(execution_id) or state(conn, execution_id))
 
-    def listed(**params):
+    def page(**params):
         return asyncio.run(feed.dispatch('list', **params))
+
+    def listed(**params):
+        answer = page(**params)
+        assert set(answer) == {'rows', 'has_more', 'next_after', 'version'} and not answer['has_more']
+        return answer['rows']
 
     missing = 'agy-' + str(uuid.uuid4())
     wanted = [other[1]['execution_id'], sock[0]['execution_id'], missing, 'cc-' + str(uuid.uuid4()),
@@ -198,14 +204,19 @@ def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     assert listed(execution_ids=[]) == [] and listed(socket='[ap:NONE]') == []
     assert states == [sock[0]['execution_id']]
 
-    # At most 200 rows (paging is R4's): more ids, or a socket holding more, is refused before any state runs.
+    # At most 200 ids (R4, §5.3): more is refused before any state runs. A socket holding more pages (§5.8).
     states.clear()
-    for params in ({'execution_ids': [record['execution_id'] for record in big]}, {'socket': '[ap:BIG]'}):
-        with pytest.raises(ValueError) as caught:
-            listed(**params)
-        assert error_code(caught.value) == 'limit_too_large'
+    with pytest.raises(ValueError) as caught:
+        listed(execution_ids=[record['execution_id'] for record in big])
+    assert error_code(caught.value) == 'limit_too_large'
     assert states == []
     assert len(listed(execution_ids=[record['execution_id'] for record in big[:200]])) == 200
+    first = page(socket='[ap:BIG]')
+    assert len(first['rows']) == 200 and first['has_more'] and first['next_after'] == first['rows'][-1]['host_uuid']
+    rest = page(socket='[ap:BIG]', after=first['next_after'])
+    assert len(rest['rows']) == 1 and not rest['has_more'] and rest['next_after'] is None
+    assert sorted(row['execution_id'] for row in first['rows'] + rest['rows']) == sorted(
+        record['execution_id'] for record in big)
 
     assert all(host_uuid is not None for _, host_uuid in walks), walks  # never a whole-kind walk
     # N7, read from the code: no list comprehension (or generator) over executions is left in Runtime.dispatch.
@@ -295,7 +306,7 @@ def test_select_and_changes_build_no_report(observation_owner, monkeypatch):
         row, = answer['rows']
         assert row['card_version'] == row['version'] and row['phase'] == 'done' and row['delivery']['complete']
         assert {key: row[key] for key in stored_body} == stored_body  # the stored card, as written
-    listed, = dispatch('list', execution_ids=[eid])
+    listed, = dispatch('list', execution_ids=[eid])['rows']
     assert listed['phase'] == 'done' and listed['card_version'] == listed['version']
     assert dispatch('context', execution_id=eid, generation=1) == stored_body['context']
     assert calls == []

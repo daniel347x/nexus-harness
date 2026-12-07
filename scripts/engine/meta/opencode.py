@@ -31,6 +31,8 @@ import time
 
 import session_card
 
+from . import rules
+
 UNSENT_GRACE = 120.0       # seconds a session with no message yet reads starting: its first input is being sent
 GONE = "the OpenCode server no longer has this session (deleted?); nothing more will happen there"
 
@@ -212,8 +214,10 @@ def _groups(seen: Observation, now: float) -> dict:
 
 def card_of(seen: Observation, session: dict | None, *, sid: str | None, now: float) -> dict | None:
     """``seen`` as one ``card/1`` (Program Core is its writer; the store's version and identity are the reader's
-    overlay, ``session_card.from_meta_row``); None when nothing names the session. A card over 16 KiB keeps its identity
-    and drops its labels."""
+    overlay, ``session_card.from_meta_row``); None when nothing names the session. Its class is the stamped one; an
+    unstamped session the one Manager test classifies as a Manager (``rules.is_manager``: its agent and no ownership
+    stamp, never a title) is ``manager`` (P3 rev 2.5 E2.1, B5), as the watch's ``items.detail_of`` reads it. A card over
+    16 KiB keeps its identity and drops its labels."""
     session = session if isinstance(session, dict) else {}
     sid = session.get("id") or sid
     if not sid:
@@ -223,8 +227,11 @@ def card_of(seen: Observation, session: dict | None, *, sid: str | None, now: fl
     identity = {"program": labels.get("program"), "socket": labels.get("socket"),
                 "parent": session.get("parentID") or labels.get("parent_seat"), "role": role,
                 "agent": labels.get("agent")}
+    lifetime = session_card.lifetime_class(labels, role)
+    if lifetime == "unknown" and rules.is_manager(session):   # B5: no launcher stamps an OpenCode Manager
+        lifetime = "manager"
     built = dict(id=sid, runtime="opencode", native_id=sid, generation=None,
-                 lifetime_class=session_card.lifetime_class(labels, role), identity=identity,
+                 lifetime_class=lifetime, identity=identity,
                  schedule={"coverage": "complete"}, store={"kind": "engine", "identity": None}, updated_at=now,
                  **_groups(seen, now))
     try:

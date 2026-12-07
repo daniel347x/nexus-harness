@@ -179,6 +179,8 @@ def test_build_receipt_counts_all_writer_skips_without_a_durable_cursor(db, tmp_
     import usage_db_lines
     import usage_db_phases
     import usage_db_quota
+    import usage_db_horizon
+    monkeypatch.setattr(usage_db_horizon, "run_daily", lambda *a, **k: None)
     monkeypatch.setattr(command, "open_source", lambda _: nullcontext(None))
     monkeypatch.setattr(command, "classify_sessions", lambda *a: {})
     monkeypatch.setattr(oc_claude_usage, "read_host", lambda *a, **k: {})
@@ -205,3 +207,24 @@ def test_build_receipt_counts_all_writer_skips_without_a_durable_cursor(db, tmp_
     assert receipt["skipped_folded_rows"] == {"calls": 1}
     saved = json.loads(db.execute("SELECT receipt FROM builds").fetchone()[0])
     assert saved["skipped_folded_rows"] == {"calls": 1}
+
+
+def test_claude_claim_reset_cannot_recreate_a_retired_response_under_a_new_owner(db, tmp_path):
+    projects = tmp_path / "projects"
+    root = projects / "project"
+    root.mkdir(parents=True)
+    (root / "fork.jsonl").write_text(json.dumps({
+        "type": "assistant", "sessionId": "fork",
+        "timestamp": datetime.fromtimestamp(MARK - 10, timezone.utc).isoformat(),
+        "message": {"id": "shared", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "cache_read_input_tokens": 2,
+                              "cache_creation_input_tokens": 3, "output_tokens": 4}},
+    }) + "\n")
+    store.upsert_session(db, {"id": "cc-base", "folded_through": MARK})
+    claude._ClaudeIngest(db, projects, {}, MARK - 100, MARK + 100)
+    db.execute("INSERT INTO claude_ingest_session_calls VALUES ('cc-base','claude:shared',?)", (MARK - 10,))
+    # A truncated file can remove its original claim. The retained old-owner
+    # bookkeeping, not the deleted calls row, still proves this response retired.
+    receipt = claude.ingest_claude(db, projects, {}, MARK - 100, MARK + 100)
+    assert db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+    assert receipt["skipped_folded_rows"] == 1

@@ -23,8 +23,8 @@
                                                   Dan at once, in the batch (its window) or only in the log
     oc.sh standing items watch [--json]          open watch items, with their default dispositions
     oc.sh standing item watch N --as HOW [--until ISO] [--force] [--why REF]
-                                                  the watch holder's disposition (close, stay, dan, release, steer,
-                                                  todo, default)
+                                                  the watch holder's disposition (close, stay, dan, owner: a card to
+                                                  the session's nearest live owner, release, steer, todo, default)
     oc.sh standing item raise|clear --json FILE|-   the census's array of items or keys
 
 Prose: --carry is a file or - for stdin; --title takes a short phrase, and --title-file PATH (or -) takes long text
@@ -400,7 +400,8 @@ def main(argv=None) -> int:
     item = verbs.add_parser("item", help="dispose a watch item, or ingest the census's JSON array")
     item.add_argument("role", choices=["watch", "raise", "clear"])
     item.add_argument("number", nargs="?", type=int)
-    item.add_argument("--as", dest="how", choices=["close", "stay", "dan", "release", "steer", "todo", "default"])
+    item.add_argument("--as", dest="how", choices=["close", "stay", "dan", "owner", "release", "steer", "todo",
+                                                   "default"])
     item.add_argument("--until", help="the stays hold's absolute ISO time (required for stay)")
     item.add_argument("--force", action="store_true")
     item.add_argument("--why", help="the cited reason for a departure, or the steer or to-do handle")
@@ -535,7 +536,7 @@ def main(argv=None) -> int:
 #   id=oc-standing@watch_verb,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=List and dispose the existing watch role's items, or ingest a census JSON array of raises/clears. The holder is proved by Seats.holds through watch.act; owner refusals return their code and record no disposal. Opaque census generations and arbitrary census reasons pass unchanged; an unopenable store exits non-zero and writes nothing.,
+#   comment=List and dispose the existing watch role's items (P3 rev 2.5 §4.6, owner included), or ingest a census JSON array of raises/clears. The holder is proved by Seats.holds through watch.act; owner refusals return their code and record no disposal. Opaque census generations and arbitrary census reasons pass unchanged; an unopenable store exits non-zero and writes nothing.,
 # ]
 def watch_verb(args) -> int:
     """P3 §4.6 and E2.7's CLI boundary; the item implementation is the queue's, not another producer."""
@@ -576,7 +577,7 @@ def watch_verb(args) -> int:
             print(json.dumps({"operation": args.role, "items": numbers}, ensure_ascii=False))
             return 0
         if args.number is None or args.how is None:
-            raise ValueError("dispose with item watch N --as close|stay|dan|release|steer|todo|default")
+            raise ValueError("dispose with item watch N --as close|stay|dan|owner|release|steer|todo|default")
         until = datetime.fromisoformat(args.until.replace("Z", "+00:00")).timestamp() if args.until else None
         result = watch.act(seats, args.number, session=caller_session() or "", how=args.how, until=until,
                            force=args.force, why=args.why)

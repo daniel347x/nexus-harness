@@ -7801,10 +7801,20 @@ def claude_only(sid: str, verb: str) -> None:
 #   id=oc-seat@cmd_cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat cancel cc-… --note TEXT|--note-file PATH`: the switch to a fallback for a Claude seat: cancel its still-scheduled recovery (which would wake it hours later and race the fallback on the same socket), then close its input; a busy seat is refused.,
+#   comment=`oc_seat cancel cc-…|ses_… --note TEXT|--note-file PATH`: for a Claude seat, the switch to a fallback: cancel its still-scheduled recovery (which would wake it hours later and race the fallback on the same socket), then close its input; a busy seat is refused. For an OpenCode session, OpenCode's own abort of its turn (oc_client.oc_interrupt), the watch's OpenCode terminal act (P3 Y1I5DT §4.6): never a close or a delete. Any other id is refused.,
 # ]
 def cmd_cancel(a) -> int:
-    claude_only(a.sid, "cancel")
+    if str(a.sid).startswith("ses_"):   # P3 [ap:Y1I5DT] §4.6: OpenCode's own abort of the turn; the session stays (NP6)
+        import oc_client
+        status, answer = oc_client.oc_interrupt(a.sid)
+        if 200 <= int(status or 0) < 300:
+            print(f"✅ {a.sid}: OpenCode interrupted its turn (its own abort; the session stays) · {a.note}")
+            return 0
+        print(f"❌ {a.sid}: OpenCode refused the interrupt ({status}): {answer}")
+        return 1
+    if not oc_backend.is_claude_handle(a.sid):
+        raise SystemExit(f"❌ `cancel` applies to Claude seats (cc-…) and OpenCode sessions (ses_…) only; "
+                         f"{a.sid} is neither")
     with claude_hints():
         oc_claude.cancel(a.sid, a.note)
     return 0
@@ -8180,8 +8190,9 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--json", action="store_true", help="emit one compact Contract C JSON receipt as the last line of stdout")
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
-    ca = sub.add_parser("cancel", help="a Claude seat (cc-…) only: cancel its scheduled recovery and close its input "
-                        "(the switch to a fallback)")
+    ca = sub.add_parser("cancel", help="a Claude seat (cc-…): cancel its scheduled recovery and close its input (the "
+                        "switch to a fallback); an OpenCode session (ses_…): OpenCode's own abort of its turn, never a "
+                        "close")
     ca.add_argument("sid")
     prose_flag(ca, "--note", required=True, help="why (e.g. switched to the cast row's fallback)")
     ca.set_defaults(fn=cmd_cancel)

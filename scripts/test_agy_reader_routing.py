@@ -1,21 +1,37 @@
 """Part 1 R4 ([ap:NQ6Z23] §6 R4): the Reader answers stored Neon reads, replies are bounded, and ``resolve``.
 
-This first piece: ``card`` and ``resolve`` (§5.3), answered by ``agy_reads.answer`` on any read connection, the core's
-or a Reader worker's. ``resolve`` reads the ``agy_versions`` primary-key range of its prefix, at most two rows, in at
-most 5 ms at 10,000 executions. The routing, the bounds and the held ``changes`` follow in this file with R4's routing.
+- ``reader.reader_bound`` routes: each stored operation reaches the Reader, each mutation and native boundary the core,
+  through the core's own front door and through the door process (scratch hosts, started the real way).
+- One answer function: the Reader worker's answer (``reader._Reads``, its read-only connection) equals the core path's
+  (``Runtime.dispatch``) byte for byte, on one fixture store, error replies included.
+- Bounds: ``limit`` and the id lists at most 200 (``limit_too_large``); multi-row pages under 1 MiB with at least one
+  row, continued by ``next_after``; a single record (a 2 MB receipt, a 2 MB stored state, a 2 MB ``_hook`` response)
+  answered whole.
+- ``card`` and ``resolve`` (§5.3): ``resolve`` reads the ``agy_versions`` primary-key range of its prefix, at most two
+  rows, in at most 5 ms at 10,000 executions.
+- The held ``changes`` (§5.8) on the Reader front's held callers and its one ``data_version`` watcher.
 """
+import asyncio
 import json
 import os
+import socket as socket_module
+import sqlite3
 import statistics
 import time
+from types import SimpleNamespace
 import uuid
 
 import pytest
 
-from claude_headless import agy_reads
-from claude_headless.errors import error_code
+from claude_headless import agy_reads, reader
+from claude_headless.antigravity import Runtime
+from claude_headless.errors import error_code, failure_envelope
 from claude_headless.store import Store
 from test_agy_read_purity import execution
+from test_agy_runtime import Harness, publish_cards, until as async_until
+from test_claude_reader_kit import (call, exchange, framed, health, read_reply, start_host, stop_host, until)
+
+MB2 = 2 * 1024 * 1024
 
 
 @pytest.fixture
@@ -38,6 +54,224 @@ def _code(call):
     with pytest.raises(ValueError) as raised:
         call()
     return error_code(raised.value)
+
+
+def neon_fixture(root):
+    """One fixture store: executions on two sockets and roles (one with a 2 MB label), their cards published but one
+    (left pending), a stored receipt and a 2 MB one. Answers the facts the tests ask about."""
+    store = Store(root)
+    try:
+        runtime = Runtime(SimpleNamespace(store=store))
+        on_socket = [_put(store, socket='[ap:SOCK]', role='worker') for _ in range(3)]
+        manager = _put(store, socket='[ap:ELSE]', role='Manager', program='[ap:OTHER]')
+        large = _put(store, socket='[ap:BIG]', labels={'kind': 'seat', 'pad': 'x' * MB2})
+        publish_cards(runtime)
+        pending = _put(store, socket='[ap:SOCK]', role='worker')  # its card not published yet
+        mid, big_mid = str(uuid.uuid4()), str(uuid.uuid4())
+        sid = on_socket[0]['host_uuid']
+        store.agy_put('receipt', sid, {'message_uuid': mid, 'generation': 1, 'accepted': True, 'written': True,
+                                       'original': 'a stored input', 'submitted': 'a stored input'}, mid)
+        store.agy_put('receipt', sid, {'message_uuid': big_mid, 'generation': 1, 'accepted': True, 'written': True,
+                                       'original': 'y' * MB2, 'submitted': 'y' * MB2}, big_mid)
+        return {'on_socket': on_socket, 'manager': manager, 'large': large, 'pending': pending, 'mid': mid,
+                'big_mid': big_mid, 'version': store.agy_version()}
+    finally:
+        store.db.close()
+
+
+def _packets(facts):
+    """Every stored operation the Reader answers before R3's pages, in answers and refusals."""
+    eid, sid = facts['on_socket'][0]['execution_id'], facts['on_socket'][0]['host_uuid']
+    unknown = 'agy-' + str(uuid.uuid4())
+    ids = [record['execution_id'] for record in facts['on_socket']]
+    return [
+        {'operation': 'state', 'execution_id': eid},
+        {'operation': 'state', 'execution_id': facts['pending']['execution_id']},
+        {'operation': 'state', 'execution_id': unknown},
+        {'operation': 'state', 'execution_id': 'agy-not-a-uuid'},
+        {'operation': 'state'},                                                     # KeyError: the core's envelope
+        {'operation': 'card', 'execution_id': eid},
+        {'operation': 'card', 'execution_id': facts['pending']['execution_id']},
+        {'operation': 'card', 'execution_id': unknown},
+        {'operation': 'list', 'execution_ids': ids + [unknown, 'cc-x']},
+        {'operation': 'list', 'socket': '[ap:SOCK]'},
+        {'operation': 'list', 'socket': '[ap:SOCK]', 'limit': 2},
+        {'operation': 'list', 'socket': '[ap:BIG]'},
+        {'operation': 'list'},                                                      # unfiltered_list
+        {'operation': 'list', 'execution_ids': ids * 70},                           # limit_too_large
+        {'operation': 'changes'},
+        {'operation': 'changes', 'since': 0, 'limit': 1},
+        {'operation': 'changes', 'since': 3, 'ids': ids},
+        {'operation': 'changes', 'since': 0, 'limit': 201},                         # limit_too_large
+        {'operation': 'changes', 'since': -1},
+        {'operation': 'select', 'by': 'role', 'value': 'worker'},
+        {'operation': 'select', 'by': 'role', 'value': 'worker', 'limit': 1},
+        {'operation': 'select', 'by': 'socket', 'value': 'SOCK', 'after': sid},
+        {'operation': 'select', 'by': 'program', 'value': '[ap:OTHER]'},
+        {'operation': 'select', 'by': 'execution_id', 'value': eid},
+        {'operation': 'select', 'by': 'colour', 'value': 'x'},
+        {'operation': 'receipt', 'execution_id': eid, 'message_uuid': facts['mid']},
+        {'operation': 'receipt', 'execution_id': eid, 'message_uuid': facts['big_mid']},
+        {'operation': 'receipt', 'execution_id': eid, 'message_uuid': str(uuid.uuid4())},
+        {'operation': 'resolve', 'prefix': sid[:8]},
+        {'operation': 'resolve', 'prefix': '0' * 31 + 'f'},
+        {'operation': 'resolve', 'prefix': 'not hex'},
+        {'operation': 'context', 'execution_id': eid, 'generation': 1},
+        {'operation': 'context', 'execution_id': eid, 'generation': 7},
+    ]
+
+
+def _core_bytes(runtime, params):
+    """The core path's reply bytes: ``Runtime.dispatch`` (what ``Host.dispatch`` runs) in the core's envelope."""
+    try:
+        response = {'ok': True, 'result': asyncio.run(runtime.dispatch(**params))}
+    except Exception as error:
+        response = failure_envelope(error)
+    return reader.reply_bytes(response)
+
+
+# ---------------------------------------------------------------------------------------------------- routing
+
+def test_reader_bound_names_the_stored_reads_and_nothing_else():
+    for verb in reader.READER_VERBS:
+        assert reader.reader_bound({'method': verb, 'params': {}})
+    for operation in reader.NEON_READER_OPERATIONS:
+        assert reader.reader_bound({'method': 'antigravity', 'params': {'operation': operation}})
+    assert reader.reader_bound({'method': 'antigravity', 'params': {'operation': 'context', 'execution_id': 'x'}})
+    for operation in ('context', 'launch', 'send', 'close', 'fork', 'resume', 'load', '_hook', '_hook_emitted',
+                      'fork_call', 'export', None, 7, ['state']):
+        params = {'operation': operation, **({'binding': 'b'} if operation == 'context' else {})}
+        assert not reader.reader_bound({'method': 'antigravity', 'params': params}), operation
+    for packet in ({'method': 'antigravity', 'params': 'state'}, {'method': 'antigravity'}, {'method': 'health'},
+                   {'method': 'send', 'params': {}}, {}, None, []):
+        assert not reader.reader_bound(packet)
+
+
+def test_the_reader_answers_equal_the_core_path_on_one_fixture_store(tmp_path):
+    """One answer function: the Reader worker's code on its read-only connection answers what the core path answers,
+    byte for byte, every stored operation, refusals included."""
+    root = tmp_path / 'state'
+    facts = neon_fixture(root)
+    core = Store(root)
+    reads = reader._Reads(root, {'root': str(root)})
+    try:
+        runtime = Runtime(SimpleNamespace(store=core))
+        codes = set()
+        for params in _packets(facts):
+            on_core = _core_bytes(runtime, params)
+            on_reader = reader.reply_bytes(reads.answer({'method': 'antigravity', 'params': dict(params)}))
+            assert on_reader == on_core, (params, on_reader[:300], on_core[:300])
+            codes.add(json.loads(on_core[8:]).get('code'))
+        assert {'unfiltered_list', 'limit_too_large', 'prefix_not_found'} <= codes
+    finally:
+        reads.db.close()
+        core.db.close()
+
+
+def _operations(facts):
+    """One packet per stored operation the Reader answers, and per mutation or native boundary the core keeps."""
+    eid = facts['on_socket'][0]['execution_id']
+    stored = [{'operation': 'state', 'execution_id': eid}, {'operation': 'card', 'execution_id': eid},
+              {'operation': 'list', 'socket': '[ap:SOCK]'}, {'operation': 'changes', 'since': 5},
+              {'operation': 'changes', 'since': 0}, {'operation': 'select', 'by': 'role', 'value': 'worker'},
+              {'operation': 'receipt', 'execution_id': eid, 'message_uuid': facts['mid']},
+              {'operation': 'resolve', 'prefix': facts['on_socket'][0]['host_uuid'][:8]},
+              {'operation': 'context', 'execution_id': eid, 'generation': 1},
+              {'operation': 'inputs', 'execution_id': eid}, {'operation': 'events', 'execution_id': eid},
+              {'operation': 'turn_reply', 'execution_id': eid, 'message_uuid': facts['mid']},
+              {'operation': 'delivery', 'execution_id': eid}]
+    core = [{'operation': 'close', 'execution_id': 'agy-' + str(uuid.uuid4())},
+            {'operation': 'send', 'execution_id': 'agy-' + str(uuid.uuid4()), 'message_uuid': str(uuid.uuid4()),
+             'original': 'x', 'submitted': 'x'},
+            {'operation': 'launch'}, {'operation': 'fork'}, {'operation': 'resume'}, {'operation': 'load'},
+            {'operation': '_hook', 'execution_id': eid, 'generation': 1, 'binding': 'wrong', 'raw': '{}',
+             'instance_id': 'x'},
+            {'operation': '_hook_emitted', 'execution_id': eid, 'generation': 1, 'binding': 'wrong'},
+            {'operation': 'context', 'execution_id': eid, 'generation': 1, 'binding': 'wrong'},
+            {'operation': 'fork_call', 'execution_id': eid}]
+    return stored, core
+
+
+def _handed(sock):
+    return health(sock)['reader']['handed_off']
+
+
+def test_each_stored_operation_reaches_the_reader_and_each_mutation_the_core(tmp_path):
+    """Through the core's own front door (a Reader without its door) and through the door process: every stored
+    operation is handed off; no mutation or native boundary is; the Reader counts its answers under §5.2's keys."""
+    root = tmp_path / 'state'
+    facts = neon_fixture(root)
+    stored, core = _operations(facts)
+    for door in (False, True):
+        sock = tmp_path / f'h{int(door)}.sock'
+        start_host(root, sock, door=door, queries=1)
+        try:
+            for params in stored:
+                packet = {'method': 'antigravity', 'params': params, 'caller': 'r4_routing'}
+                if door:
+                    seen = health(sock)['reader']['door']['to_reader']
+                    for _ in range(40):  # the idle core sometimes accepts first: it hands off the same way
+                        before = _handed(sock)
+                        exchange(sock, packet)
+                        assert _handed(sock) == before + 1, params
+                        if health(sock)['reader']['door']['to_reader'] > seen:
+                            break
+                    else:
+                        raise AssertionError('the door never took a stored read')
+                else:
+                    before = _handed(sock)
+                    exchange(sock, packet)
+                    assert _handed(sock) == before + 1, params
+            for params in core:
+                before = _handed(sock)
+                exchange(sock, {'method': 'antigravity', 'params': params})
+                assert _handed(sock) == before, params
+            if door:
+                to_core = health(sock)['reader']['door']['to_core']
+                for _ in range(40):
+                    exchange(sock, {'method': 'antigravity', 'params': core[0]})
+                    if health(sock)['reader']['door']['to_core'] > to_core:
+                        break
+                else:
+                    raise AssertionError('the door never passed a mutation to the core')
+            link = until(lambda: (lambda r: r if (r.get('verbs_by_caller') or {}).get('r4_routing') else None)(
+                health(sock)['reader']), timeout=10)
+            assert link['verbs_by_caller']['r4_routing']['count'] >= len(stored)
+            by_operation = link['verbs_by_operation']
+            for operation in ('state', 'card', 'list', 'changes', 'select', 'receipt', 'resolve', 'context'):
+                assert by_operation[f'antigravity.{operation}']['count'] >= 1, operation
+            assert set(by_operation['antigravity.state']) >= {'count', 'errors', 'p99_ms', 'reply_max_bytes'}
+            core_ops = health(sock)['verbs_by_operation']
+            assert 'antigravity.state' not in core_ops and 'antigravity.close' in core_ops
+            assert health(sock)['antigravity']['card_computes_on_read'] == 0  # §7 T3: no read computed a card
+        finally:
+            stop_host(sock)
+
+
+def test_the_reader_and_the_core_answer_alike_on_a_scratch_host(tmp_path):
+    """The same packets with the Reader off (the core answers) and on (the Reader does): equal bytes."""
+    root = tmp_path / 'state'
+    facts = neon_fixture(root)
+    sock = tmp_path / 'h.sock'
+    start_host(root, sock, reader='off')
+    try:
+        until(lambda: health(sock)['antigravity']['backfill']['cards_pending'] == 0, timeout=30)
+        packets = [{'method': 'antigravity', 'params': params} for params in _packets(facts)]
+        before = [exchange(sock, packet) for packet in packets]
+        call(sock, 'reader_switch', to='on')
+        until(lambda: health(sock)['reader']['state'] == 'serving', timeout=10)
+        handed = _handed(sock)
+        on = [exchange(sock, packet) for packet in packets]
+        assert _handed(sock) == handed + len(packets)
+        call(sock, 'reader_switch', to='off')
+        until(lambda: health(sock)['reader']['state'] == 'off', timeout=10)
+        after = [exchange(sock, packet) for packet in packets]
+        for packet, off1, with_reader, off2 in zip(packets, before, on, after):
+            assert with_reader in (off1, off2), (packet, with_reader[:300], off1[:300])
+        receipt = json.loads(on[[p['params'].get('message_uuid') for p in packets].index(facts['big_mid'])])
+        assert receipt['ok'] and len(receipt['result']['original']) == MB2  # a 2 MB receipt, whole
+    finally:
+        stop_host(sock)
 
 
 # --------------------------------------------------------------------------------------------------- resolve
@@ -125,6 +359,304 @@ def test_card_answers_the_stored_body_with_its_versions(store):
     assert agy_reads.answer(store.db, 'card', execution_id='agy-' + str(uuid.uuid4())) is None
     with pytest.raises(ValueError):
         agy_reads.answer(store.db, 'card', execution_id='agy-not-a-uuid')
+
+
+# ------------------------------------------------------------------------------------------ pages and bounds
+
+def _walk(store, operation, **params):
+    """Every page of one paged stored read, by its own continuation: ``after = next_after`` (``select``, ``list``) or
+    ``since = version`` (``changes``)."""
+    pages, cursor = [], {}
+    while True:
+        page = agy_reads.answer(store.db, operation, **{**params, **cursor})
+        pages.append(page)
+        if not page['has_more']:
+            return pages
+        if operation == 'changes':
+            assert page['version'] == page['rows'][-1]['version']
+            cursor = {'since': page['version']}
+        else:
+            assert page['next_after'] == page['rows'][-1]['host_uuid']
+            cursor = {'after': page['next_after']}
+
+
+def test_select_and_list_pages_continue_by_next_after(store):
+    runtime = Runtime(SimpleNamespace(store=store))
+    records = [_put(store, socket='[ap:MANY]', role='helper') for _ in range(450)]
+    publish_cards(runtime)
+    expected = sorted(record['execution_id'] for record in records)
+    for operation, params in (('select', {'by': 'role', 'value': 'helper'}),
+                              ('select', {'by': 'socket', 'value': '[ap:MANY]'}),
+                              ('list', {'socket': '[ap:MANY]'}),
+                              ('select', {'by': 'role', 'value': 'helper', 'limit': 7})):
+        pages = _walk(store, operation, **params)
+        rows = [row for page in pages for row in page['rows']]
+        assert [row['execution_id'] for row in rows] == expected, operation
+        assert len(pages) == (65 if params.get('limit') == 7 else 3)
+        assert all(len(page['rows']) <= params.get('limit', 200) for page in pages)
+        assert pages[-1]['next_after'] is None and all(page['version'] == store.agy_version() for page in pages)
+    changes = _walk(store, 'changes', since=0)
+    assert sorted(row['execution_id'] for page in changes for row in page['rows']) == expected and len(changes) == 3
+    assert changes[-1]['version'] == store.agy_version()
+    ids = expected[:5]
+    only = agy_reads.answer(store.db, 'changes', since=0, ids=ids + ['agy-not-an-id'])
+    assert sorted(row['execution_id'] for row in only['rows']) == ids and not only['has_more']
+
+
+def test_pages_stop_before_one_mebibyte_and_one_large_record_is_whole(store):
+    runtime = Runtime(SimpleNamespace(store=store))
+    heavy = [_put(store, socket='[ap:HEAVY]', role='heavy', labels={'pad': 'z' * (600 * 1024)}) for _ in range(3)]
+    huge = _put(store, socket='[ap:HEAVY]', role='heavy', labels={'pad': 'z' * MB2})
+    publish_cards(runtime)
+    for operation, params in (('select', {'by': 'role', 'value': 'heavy'}), ('list', {'socket': '[ap:HEAVY]'}),
+                              ('changes', {'since': 0})):
+        pages = _walk(store, operation, **params)
+        for page in pages:
+            size = len(json.dumps({'ok': True, 'result': page}, ensure_ascii=False, separators=(',', ':')).encode())
+            assert page['rows'] and (size < 1024 * 1024 or len(page['rows']) == 1), (operation, size)
+        rows = [row for page in pages for row in page['rows']]
+        assert sorted(row['execution_id'] for row in rows) == sorted(r['execution_id'] for r in heavy + [huge])
+        whole = next(row for row in rows if row['execution_id'] == huge['execution_id'])
+        assert len(whole['labels']['pad']) == MB2  # a row larger than the bound is a page by itself, whole
+        assert len(pages) == 4, operation  # 600 KiB + 600 KiB is over the bound: one heavy row a page
+    state = agy_reads.answer(store.db, 'state', execution_id=huge['execution_id'])
+    assert len(state['labels']['pad']) == MB2  # a single record is never byte-capped
+    card = agy_reads.answer(store.db, 'card', execution_id=huge['execution_id'])
+    assert len(card['card']['labels']['pad']) == MB2
+
+
+def test_limit_too_large(store):
+    many = ['agy-' + str(uuid.uuid4()) for _ in range(201)]
+    for operation, params in (('changes', {'limit': 201}), ('select', {'by': 'role', 'value': 'x', 'limit': 201}),
+                              ('list', {'socket': 'x', 'limit': 201}), ('list', {'execution_ids': many}),
+                              ('changes', {'ids': many}), ('state', {'execution_id': many[0], 'limit': 500})):
+        assert _code(lambda: agy_reads.answer(store.db, operation, **params)) == 'limit_too_large', operation
+    assert agy_reads.answer(store.db, 'list', execution_ids=many[:200])['rows'] == []
+    assert agy_reads.answer(store.db, 'changes', limit=200)['rows'] == []
+    for bad in ({'hold_ms': 30_001}, {'hold_ms': -1}, {'hold_ms': 1.5}):
+        with pytest.raises(ValueError):
+            agy_reads.answer(store.db, 'changes', **bad)
+    assert agy_reads.answer(store.db, 'changes', hold_ms=30_000)['rows'] == []  # the core answers it at once
+
+
+def test_a_two_megabyte_hook_response_is_answered_whole(tmp_path, monkeypatch):
+    """``_hook`` is a native boundary, the core's (never the Reader's), and its reply is never capped."""
+    assert not reader.reader_bound({'method': 'antigravity', 'params': {'operation': '_hook'}})
+
+    async def large_hook(self, **params):
+        return {'decision': 'allow', 'response': 'h' * MB2}
+    monkeypatch.setattr(Runtime, 'hook', large_hook)
+
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            answer = await rig.client.acall('antigravity', operation='_hook', execution_id='agy-' + str(uuid.uuid4()),
+                                            generation=1, binding='b', raw='{}', instance_id='i')
+            assert len(answer['response']) == MB2
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_a_receipt_read_right_after_an_acknowledged_send_sees_it(tmp_path):
+    """The Reader's answer path (a worker's read-only connection, the durability fence Claude's receipt takes) sees a
+    send's receipt the moment the core acknowledged it."""
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            eid, mid = session.record['execution_id'], str(uuid.uuid4())
+            acknowledged = await rig.client.acall(
+                'antigravity', operation='send', execution_id=eid, generation=1, message_uuid=mid,
+                original='read me back', submitted='read me back', stamp={'v': 1, 'kind': 'fixture'})
+            assert acknowledged['accepted']
+
+            def read():
+                reads = reader._Reads(rig.host.root, {'root': str(rig.host.root)})
+                try:
+                    return reads.answer({'method': 'antigravity', 'params': {
+                        'operation': 'receipt', 'execution_id': eid, 'message_uuid': mid}})
+                finally:
+                    reads.db.close()
+            seen = await asyncio.to_thread(read)
+            assert seen['ok'] and seen['result']['message_uuid'] == mid and seen['result']['accepted']
+            assert seen['result']['original'] == 'read me back'
+            await async_until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_the_range_reads_and_a_two_megabyte_event_row_through_the_reader(tmp_path):
+    """R3's range reads answered on a Reader worker's connection equal the core path's; a 2 MB native event row is
+    answered whole, a page by itself, and an events page stops before 1 MiB with at least one row (§5.8), its
+    ``next_offset`` the caller's continuation."""
+    from test_agy_kept_order import put_native, put_receipt, simple
+    root = tmp_path / 'state'
+    store = Store(root)
+    reads = reader._Reads(root, {'root': str(root)})
+    try:
+        kept = simple(store)
+        for step in range(10, 13):
+            put_native(store, kept, step, 'w' * (600 * 1024))
+        put_native(store, kept, 13, 'z' * MB2)
+        mid = put_receipt(store, kept, accepted_at=40.0, consumption_step=6)
+        runtime, eid = Runtime(SimpleNamespace(store=store)), kept['execution_id']
+        for params in ({'operation': 'events', 'execution_id': eid},
+                       {'operation': 'events', 'execution_id': eid, 'limit': 200},
+                       {'operation': 'events', 'execution_id': eid, 'offset': 12, 'limit': 1},
+                       {'operation': 'events', 'execution_id': 'agy-' + str(uuid.uuid4())},
+                       {'operation': 'events', 'execution_id': eid, 'limit': 201},
+                       {'operation': 'inputs', 'execution_id': eid},
+                       {'operation': 'inputs', 'execution_id': eid, 'limit': 1},
+                       {'operation': 'turn_reply', 'execution_id': eid, 'message_uuid': mid}):
+            on_reader = reader.reply_bytes(reads.answer({'method': 'antigravity', 'params': dict(params)}))
+            assert on_reader == _core_bytes(runtime, params), params
+        whole = agy_reads.events_page(store.db, eid, 0, 200)['rows']  # R3's page, before the byte rule
+        found, offset = [], 0
+        while True:
+            page = reads.answer({'method': 'antigravity', 'params': {
+                'operation': 'events', 'execution_id': eid, 'offset': offset, 'limit': 200}})['result']
+            size = len(json.dumps({'ok': True, 'result': page}, ensure_ascii=False, separators=(',', ':')).encode())
+            assert page['rows'] and (size < 1024 * 1024 or len(page['rows']) == 1), size
+            found += page['rows']
+            if not page['has_more']:
+                break
+            offset = page['next_offset']
+        assert found == whole and len(found) == 14
+        assert any(MB2 <= len(json.dumps(row)) for row in found)  # the 2 MB row, whole
+    finally:
+        reads.db.close()
+        store.db.close()
+
+
+def test_card_computes_on_read_counts_a_card_computed_under_a_read(store, monkeypatch):
+    """§7 T3's ``health.antigravity.card_computes_on_read``: 0 after every stored read; a card computed inside
+    ``agy_reads.answer`` (a fault a read must never have) is counted, and the publisher's own computations are not."""
+    runtime = Runtime(SimpleNamespace(store=store))
+    record = _put(store)
+    publish_cards(runtime)  # the publisher computes: not a read
+    before = agy_reads.READ_COUNTS['card_computes_on_read']
+    for operation, params in (('state', {'execution_id': record['execution_id']}), ('changes', {}),
+                              ('select', {'by': 'role', 'value': 'worker'}), ('card', {'execution_id': record['execution_id']})):
+        agy_reads.answer(store.db, operation, **params)
+    assert runtime.health()['antigravity']['card_computes_on_read'] == before
+    real = agy_reads.stored_state
+
+    def computing_state(conn, execution_id):
+        agy_reads.card_body(agy_reads.StoredRecords(conn), agy_reads.get(conn, 'execution', record['host_uuid']))
+        return real(conn, execution_id)
+    monkeypatch.setattr(agy_reads, 'stored_state', computing_state)
+    agy_reads.answer(store.db, 'state', execution_id=record['execution_id'])
+    assert runtime.health()['antigravity']['card_computes_on_read'] == before + 1
+
+
+# ---------------------------------------------------------------------------------------------- held changes
+
+def _bump(root, host_uuid):
+    """A commit that changes one execution's version (a fixture writer beside the scratch core): its new version."""
+    db = sqlite3.connect(root / 'host.sqlite3', timeout=5)
+    try:
+        with db:
+            version = int(db.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0]) + 1
+            db.execute("UPDATE agy_meta SET value=? WHERE key='version'", (str(version),))
+            db.execute('UPDATE agy_versions SET version=? WHERE host_uuid=?', (version, host_uuid))
+        return version
+    finally:
+        db.close()
+
+
+def _changes(sock, **params):
+    return call(sock, 'antigravity', operation='changes', **params)
+
+
+def _settled_head(sock):
+    since = 0
+    while True:
+        page = _changes(sock, since=since)
+        if not page['has_more']:
+            return page['version']
+        since = page['version']
+
+
+def _held(sock, params):
+    """A held ``changes`` on its own connection: the open socket, once the Reader front holds it."""
+    until(lambda: health(sock)['reader']['held'] == 0, timeout=10)  # the last hold's status has caught up
+    held = socket_module.socket(socket_module.AF_UNIX)
+    held.connect(str(sock))
+    held.settimeout(30)
+    held.sendall(framed({'method': 'antigravity', 'params': {'operation': 'changes', **params}}))
+    until(lambda: health(sock)['reader']['held'] == 1, timeout=10)
+    return held
+
+
+def test_the_held_changes(tmp_path):
+    root = tmp_path / 'state'
+    facts = neon_fixture(root)
+    sock, sid = tmp_path / 'h.sock', facts['manager']['host_uuid']
+    start_host(root, sock, door=False, queries=1)
+    try:
+        until(lambda: health(sock)['antigravity']['backfill']['cards_pending'] == 0, timeout=30)
+        head = _settled_head(sock)
+
+        # Nothing changed: answered at hold_ms, no rows, complete through the store's version.
+        started = time.monotonic()
+        quiet = _changes(sock, since=head, hold_ms=700)
+        assert 0.6 <= time.monotonic() - started < 3.0
+        assert quiet == {'store': quiet['store'], 'version': head, 'has_more': False, 'rows': []}
+
+        # A commit between the caller's last answer and its hold: answered at once.
+        moved = _bump(root, sid)
+        started = time.monotonic()
+        early = _changes(sock, since=head, hold_ms=20_000)
+        assert time.monotonic() - started < 1.5
+        assert [row['host_uuid'] for row in early['rows']] == [sid] and early['version'] == moved
+        assert not early['has_more']
+
+        # A commit during the hold: the hold holds no worker and no read transaction, then answers that row.
+        held = _held(sock, {'since': moved, 'hold_ms': 20_000})
+        try:
+            link = health(sock)['reader']
+            assert link['running'] == 0 and not any(row.get('busy') for row in link['processes'])
+            db = sqlite3.connect(root / 'host.sqlite3', timeout=5)
+            try:
+                assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0  # no reader pins the log
+            finally:
+                db.close()
+            other = facts['on_socket'][1]['host_uuid']
+            during = _bump(root, other)
+            woke = time.monotonic()
+            answer = json.loads(read_reply(held))
+            assert time.monotonic() - woke < 2.0
+            assert answer['ok'] and [row['host_uuid'] for row in answer['result']['rows']] == [other]
+            assert answer['result']['version'] == during and not answer['result']['has_more']
+        finally:
+            held.close()
+
+        # ids restrict what wakes it: a commit to another execution leaves it held until its own one.
+        mine = facts['on_socket'][2]
+        held = _held(sock, {'since': during, 'hold_ms': 20_000, 'ids': [mine['execution_id']]})
+        try:
+            _bump(root, sid)
+            time.sleep(0.5)
+            assert health(sock)['reader']['held'] == 1
+            last = _bump(root, mine['host_uuid'])
+            answer = json.loads(read_reply(held))
+            assert [row['host_uuid'] for row in answer['result']['rows']] == [mine['host_uuid']]
+            assert answer['result']['version'] == last
+        finally:
+            held.close()
+
+        # Dropped on disconnect, by the existing machinery.
+        gone = health(sock)['reader']['dropped']['gone']
+        held = _held(sock, {'since': last, 'hold_ms': 20_000})
+        held.close()
+        until(lambda: health(sock)['reader']['held'] == 0 and health(sock)['reader']['dropped']['gone'] == gone + 1,
+              timeout=10)
+    finally:
+        stop_host(sock)
 
 
 # ------------------------------------------------------------------------- §5.9: the Claude card row's currency

@@ -35,7 +35,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour Dan cards, every existing duty kind and coverage notices; housekeeping prunes ended work. Watch dispositions use the existing holder refusal and classifying Manager ingress.,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices; housekeeping prunes ended work. Watch dispositions use the existing holder refusal and the classed ingress (oc_steer's program relay, the classifying Manager alert).,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -102,11 +102,12 @@ class Seats:
     #   id=engine-seats@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when asked, the watch queue's 24-hour Dan cards (P3 E2.5), every declared duty through the existing wake/nudge/batch registry, then the watch's coverage notice. Each part is caught independently so one role's failure never stops another's; → {did, errors}.,
+    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when asked, the watch queue's 24-hour step to each item's responsible owner and the keeper's OpenCode abort at an item's deadline (P3 rev 2.5 E2.5), every declared duty through the existing wake/nudge/batch registry, then the watch's coverage notice. Each part is caught independently so one role's failure never stops another's; → {did, errors}.,
     # ]
     def step(self, now: float | None = None, *, boot_at: float | None = None, recover_: bool = False,
              world: dict | None = None) -> dict:
-        """One pass of Seats' work, including the watch's 24-hour rule, → {"did": [...], "errors": [...]}. ``world`` passes each part its test doubles
+        """One pass of Seats' work, including the watch's 24-hour rule and deadline abort, → {"did": [...], "errors":
+        [...]}. ``world`` passes each part its test doubles
         (``{"recover": {...}, "batch": {...}, "wake": {...}, "nudge": {...}}``)."""
         now = time.time() if now is None else now
         world = dict(world or {})
@@ -127,7 +128,12 @@ class Seats:
             run("recovery", lambda: recover.step(self, now=now, **world.get("recover", {})))
         if "watch" in self.roles.roles:
             from . import watch
-            run("watch items", lambda: [f"watch item {n}: 24-hour card for Dan" for n in watch.escalate(self, at=now)])
+            failed: list[str] = []
+            run("watch items", lambda: [f"watch item {n}: 24-hour step, handed on" for n in
+                                        watch.escalate(self, at=now, failed=failed)]
+                + [f"watch item {n}: the keeper's OpenCode abort at its deadline" for n in
+                   watch.final_abort(self, at=now, failed=failed)])
+            report["errors"] += [f"watch items: {line}" for line in failed]
         for name, decl in self.roles.roles.items():
             for duty in decl.duties:
                 run(f"{name}:{duty.name}", lambda name=name, duty=duty: duties.step(duty.kind)(

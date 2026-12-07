@@ -154,6 +154,30 @@ def test_the_opencode_writer_reads_a_turns_error_as_oc_seat_does():
             assert text is None
 
 
+def test_the_opencode_writer_classes_an_unstamped_manager_as_the_watch_does():
+    """P3 rev 2.5 E2.1 (B5): no launcher stamps an OpenCode Manager, so Program Core's writer gives an unstamped session
+    the one Manager test classifies as a Manager (its agent, and no ownership stamp) the class ``manager``, the class
+    the watch's ``items.detail_of`` reads for it; a stamped session keeps its stamp, and a Manager's title alone, or a
+    Manager agent under an ownership stamp, is never a Manager."""
+    import types
+    from engine.meta import items, opencode
+    history = [{"id": "u", "type": "user"}, {"id": "a", "type": "assistant"},
+               {"id": "i", "type": "idle", "outcome": "succeeded"}]
+
+    def written(**session):
+        session = {"id": "ses_b5000000000000000000000000", "time": {"created": T0 * 1000}, **session}
+        card = opencode.observe(session, active=False, inbox=list, messages=lambda: history, shells=list,
+                                now=T0 + 600).card
+        detail = items.detail_of(types.SimpleNamespace(store=None), {"backend": "opencode", "program": None,
+                                                                    "facts": {**session, "card1": card}})
+        return card["class"], detail["class"]
+    assert written(agent=rules.MANAGER_AGENTS[0]) == ("manager", "manager")
+    assert written(agent=rules.MANAGER_AGENTS[0], metadata={"kind": "manager"}) == ("manager", "manager")
+    assert written(agent="build", title="Manager-Session-999") == ("unknown", "unknown")     # never a title
+    assert written(agent=rules.MANAGER_AGENTS[0], metadata={"quick": True, "kind": "seat"}) == ("job", "job")
+    assert written(agent=rules.MANAGER_AGENTS[0], metadata={"program": "[ap:PROG01]"}) == ("unknown", "unknown")
+
+
 def test_the_step_tells_turn_ends_from_cards_and_writes_opencode_cards():
     """The step reads no phase of its own: a Claude card that turned idle ends from its card (done), a Neon one that
     failed ends failed (the watches' seat.failed), with no host call beyond the feeds; an OpenCode row carries its

@@ -456,12 +456,18 @@ def test_resume_a_claude_seat(host, monkeypatch):
 
 
 def test_cancel_and_resolve_are_claude_only(host, monkeypatch):
+    import oc_client
     rec = live(1)
     host.records[rec["execution_id"]] = rec
     code, out = cli(monkeypatch, "cancel", rec["execution_id"], "--note", "switched to the fallback")
     assert code == 0 and "cancelled" in out and host.records[rec["execution_id"]]["state"] == "input_closing"
+    # P3 [ap:Y1I5DT] rev 2.5 §4.6: an OpenCode session's cancel is OpenCode's own abort of its turn, never a close
+    aborted = []
+    monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: aborted.append(sid) or (200, True))
+    code, out = cli(monkeypatch, "cancel", "ses_abc", "--note", "x")
+    assert code == 0 and aborted == ["ses_abc"] and "interrupted its turn" in out
     with pytest.raises(SystemExit, match="Claude seats"):
-        cli(monkeypatch, "cancel", "ses_abc", "--note", "x")
+        cli(monkeypatch, "cancel", "agy-00000000-0000-0000-0000-000000000000", "--note", "x")
     with pytest.raises(SystemExit, match="Claude seats"):
         cli(monkeypatch, "resolve", "ses_abc", "--note", "x", "--all-escalations")
     code, out = cli(monkeypatch, "resolve", rec["execution_id"], "--note", "inspected", "--all-escalations")

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import oc_history as h
+from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
 from claude_headless.store import Store
 from test_agy_feed import execution
@@ -35,7 +36,7 @@ def native(tmp_path):
         assert operation in ('events', 'inputs', 'select', 'changes')
         if operation in ('select', 'changes'):
             return stored(runtime, operation, **params)  # part 1 R2: stored reads, once the publisher has run
-        return getattr(runtime, operation)(**params)
+        return agy_reads.answer(store.db, operation, **params)  # part 1 R3: the range reads
 
     yield SimpleNamespace(store=store, record=record, runtime=runtime, call=call, calls=calls)
     store.db.close()

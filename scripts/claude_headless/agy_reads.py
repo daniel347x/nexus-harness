@@ -7,20 +7,40 @@ transcript, reconciles or computes a card or a delivery report for a read (N1). 
 read transaction: on the core nothing commits between these statements; a read-only connection wraps its call.
 """
 import copy
+from datetime import datetime, timezone
 import json
+import math
 import re
+import threading
+from typing import NamedTuple
+import uuid
+
+from oc_agy import socket_occupied  # at import: the Reader's processes read no module from disk (reader._NoDiskImport)
 
 from .catalog.rules import socket_core
-from .errors import LIMIT_TOO_LARGE, UNFILTERED_LIST, coded
+from .errors import LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
 
 LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, never cropped
 ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
+ORDER_BATCH = 500  # kept-order rows one backfill batch writes, catches up or deletes (§6 R3)
+ORDER_RETRY_MS = 1000  # order_pending's retry_after_ms (§5.3)
 CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
 CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
-OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve')
+OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'export_original',
+              'inputs', 'events', 'turn_reply')
 PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `resolve`'s codes (§5.3)
+# §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
+# least one row; a single record (state, card, receipt, an event row) is answered whole, at the size its writer gave it.
+PAGE_BYTES = (1 << 20) - 4096
+# §7 T3: card computations made under a read, in this process (health.antigravity.card_computes_on_read, the core's and
+# its Reader workers'). A read never computes a card, so it stays 0; card_body counts one made inside `answer`.
+READ_COUNTS = {'card_computes_on_read': 0}
+_reading = threading.local()
+HOLD_MS_MAX = 30_000  # a held `changes` (§5.8): the Reader front holds it at most this long
 _PREFIX = re.compile(r'[0-9a-f]{8,32}')
 _UUID_GROUPS = (8, 4, 4, 4, 12)
+NO_TYPED_TOOL_NAME = {'complete': False, 'reason': 'no typed tool name'}
+_ACCEPTANCE = "COALESCE(json_extract(body,'$.accepted_at'),0)"  # the pin's receipt key: row.get('accepted_at', 0)
 _RECORD_KEYS = ('execution_id', 'host_uuid', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
                 'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
                 'state', 'own_turn', 'fully_idle', 'wake_pending')
@@ -61,35 +81,65 @@ def identity(conn):
     return conn.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
 
 
-def versions_page(conn, since=0, limit=200):
+def _entries(rows):
+    """Page entries ``(record JSON text, version, updated_at)``: a record is decoded only when a page takes it, so a
+    page that stops at its byte bound decodes no further (:func:`_page`)."""
+    return [tuple(row) for row in rows]
+
+
+def versions_page(conn, since=0, limit=LIST_LIMIT, hosts=None):
     """One indexed page of changed executions, by (version, host_uuid): ``(entries, more)``, each entry
-    ``{record, version, updated_at}``."""
+    ``(record text, version, updated_at)``. ``hosts`` (host_uuids) restricts it to those executions."""
     if type(since) is not int or since < 0:
         raise ValueError('since is a nonnegative Antigravity version')
     if type(limit) is not int or limit < 1:
         raise ValueError('limit is a positive integer')
-    rows = conn.execute(
-        "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
-        "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
-        'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
-    entries = [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows[:limit]]
-    return entries, len(rows) > limit
+    if hosts is None:
+        rows = conn.execute(
+            "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
+            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+            'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
+    elif not hosts:
+        rows = []
+    else:
+        rows = conn.execute(
+            "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v "
+            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+            f"WHERE v.host_uuid IN ({','.join('?' * len(hosts))}) AND v.version>? "
+            'ORDER BY v.version,v.host_uuid LIMIT ?', (*hosts, since, limit + 1)).fetchall()
+    return _entries(rows[:limit]), len(rows) > limit
 
 
-def selected(conn, by, value):
+def changed_since(conn, since, ids=None):
+    """Whether any execution (of the execution ids ``ids``, when given) has a version above ``since``: a held
+    ``changes``'s wake check in the Reader (§5.8), one indexed row at most."""
+    hosts = None if ids is None else _hosts(ids, 'ids')
+    if hosts is None:
+        return conn.execute('SELECT 1 FROM agy_versions INDEXED BY agy_versions_by_version WHERE version>? LIMIT 1',
+                            (since,)).fetchone() is not None
+    return bool(hosts) and conn.execute(
+        f"SELECT 1 FROM agy_versions WHERE host_uuid IN ({','.join('?' * len(hosts))}) AND version>? LIMIT 1",
+        (*hosts, since)).fetchone() is not None
+
+
+def selected(conn, by, value, after=None, limit=None):
     """Executions by indexed stored role or launch identity: program and parent verbatim, socket by Catalog
-    normalization, execution_id by key. Entries ``{record, version, updated_at}`` in host_uuid order."""
+    normalization, execution_id by key. Entries ``(record text, version, updated_at)`` in host_uuid order, after the
+    host_uuid ``after``; with ``limit``, at most ``limit + 1`` of them (the caller's page and whether more follow)."""
     if by not in ('role', 'program', 'socket', 'parent', 'execution_id'):
         raise ValueError('select is by role, program, socket, parent or execution_id')
     if not isinstance(value, str):
         raise ValueError('select value is text')
+    if after is not None and not isinstance(after, str):
+        raise ValueError('after is the next_after of the previous page')
+    tail = (' LIMIT ?', (limit + 1,)) if limit is not None else ('', ())
     if by == 'role':
         rows = conn.execute(
             "SELECT r.body, v.version, v.updated_at FROM agy_records AS r INDEXED BY agy_records_by_role "
             "JOIN agy_versions AS v ON v.host_uuid=r.host_uuid "
-            "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? "
-            'ORDER BY r.host_uuid', (value,)).fetchall()
-        return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+            "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? AND r.host_uuid>? "
+            'ORDER BY r.host_uuid' + tail[0], (value, after or '', *tail[1])).fetchall()
+        return _entries(rows)
     if by == 'execution_id':
         from .antigravity import host_id
         column, key = 'host_uuid', host_id(value)
@@ -99,14 +149,15 @@ def selected(conn, by, value):
     rows = conn.execute(
         f"SELECT r.body, v.version, v.updated_at FROM agy_versions AS v{index} "
         "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
-        f'WHERE v.{column}=? ORDER BY v.host_uuid', (key,)).fetchall()
-    return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+        f'WHERE v.{column}=? AND v.host_uuid>? ORDER BY v.host_uuid' + tail[0],
+        (key, after or '', *tail[1])).fetchall()
+    return _entries(rows)
 
 
 def socket_members(conn, socket):
     """The host_uuids on one socket, by the agy_versions_by_socket index and Catalog normalization."""
     if not isinstance(socket, str):
-        raise ValueError('select value is text')
+        raise ValueError('list socket is text')
     return [row[0] for row in conn.execute(
         'SELECT host_uuid FROM agy_versions INDEXED BY agy_versions_by_socket WHERE socket=? ORDER BY host_uuid',
         (socket_core(socket),))]
@@ -196,6 +247,436 @@ def pending_counts(conn):
     return {'cards_pending': row[0], 'order_pending': row[1]}
 
 
+# ------------------------------------------------------------------------- the kept order's read SQL (§5.4, §6 R3)
+
+class Fact(NamedTuple):
+    """One native row's order facts, read from its stored body by SQL (``native_facts``), with its tool facts."""
+    rowid: int
+    key: str
+    generation: int
+    native: str
+    step: int
+    cursor: str
+    kind: str
+    source: str
+    tools: str  # normalized.tool_calls as JSON text, or None: the row carries no typed tool name
+
+    @property
+    def canonical(self):
+        """The pin's sort key: (generation, step_index, cursor); the first source generation wins an identity."""
+        return (self.generation, self.step, self.cursor)
+
+
+def order_state(conn, host_uuid):
+    """``(ordered, order_epoch, building_epoch)`` of one execution; ``(None, 0, None)`` without a backfill row.
+    ``order_epoch`` 0: no kept order yet (its first build is owed)."""
+    row = conn.execute('SELECT ordered, order_epoch, building_epoch FROM agy_backfill WHERE host_uuid=?',
+                       (host_uuid,)).fetchone()
+    return tuple(row) if row else (None, 0, None)
+
+
+def order_last(conn, host_uuid, epoch):
+    """An epoch's last row ``(ord, conversation, native_session_id, step_index, generation)``, or None."""
+    return conn.execute('SELECT ord, conversation, native_session_id, step_index, generation FROM agy_event_order '
+                        'WHERE host_uuid=? AND epoch=? ORDER BY ord DESC LIMIT 1', (host_uuid, epoch)).fetchone()
+
+
+def order_identity(conn, host_uuid, epoch, native, step):
+    """``(generation, cursor)`` of the row holding one native identity in an epoch, or None."""
+    return conn.execute('SELECT generation, cursor FROM agy_event_order WHERE host_uuid=? AND epoch=? '
+                        'AND native_session_id=? AND step_index=?', (host_uuid, epoch, native, step)).fetchone()
+
+
+def order_conversation(conn, host_uuid, epoch, native):
+    """A native session's conversation index in an epoch, or None when it has no row there."""
+    row = conn.execute('SELECT conversation FROM agy_event_order WHERE host_uuid=? AND epoch=? AND native_session_id=? '
+                       'LIMIT 1', (host_uuid, epoch, native)).fetchone()
+    return row[0] if row else None
+
+
+def order_next_conversation(conn, host_uuid, epoch):
+    """The next conversation index of an epoch (one past its largest): read only when a new native session appears."""
+    return conn.execute('SELECT COALESCE(MAX(conversation),-1)+1 FROM agy_event_order WHERE host_uuid=? AND epoch=?',
+                        (host_uuid, epoch)).fetchone()[0]
+
+
+def order_epochs(conn, host_uuid):
+    """Every epoch an execution holds rows under, ascending, each found by one indexed step."""
+    epochs, row = [], conn.execute('SELECT MIN(epoch) FROM agy_event_order WHERE host_uuid=?', (host_uuid,)).fetchone()
+    while row[0] is not None:
+        epochs.append(row[0])
+        row = conn.execute('SELECT MIN(epoch) FROM agy_event_order WHERE host_uuid=? AND epoch>?',
+                           (host_uuid, row[0])).fetchone()
+    return epochs
+
+
+def order_natives(conn, host_uuid, epoch):
+    """Every native session an epoch holds rows of, each found by one step of its identity index."""
+    natives, row = [], conn.execute('SELECT MIN(native_session_id) FROM agy_event_order WHERE host_uuid=? AND epoch=?',
+                                    (host_uuid, epoch)).fetchone()
+    while row[0] is not None:
+        natives.append(row[0])
+        row = conn.execute('SELECT MIN(native_session_id) FROM agy_event_order WHERE host_uuid=? AND epoch=? '
+                           'AND native_session_id>?', (host_uuid, epoch, row[0])).fetchone()
+    return natives
+
+
+def order_epoch_rows(conn, host_uuid, epoch, limit):
+    """Up to ``limit`` rowids of one epoch's rows: a sweep's batch."""
+    return [row[0] for row in conn.execute('SELECT rowid FROM agy_event_order WHERE host_uuid=? AND epoch=? LIMIT ?',
+                                           (host_uuid, epoch, limit))]
+
+
+def order_backfill_rows(conn):
+    """``(host_uuid, order_epoch, building_epoch)`` of every execution: the start's stray-epoch scan."""
+    return conn.execute('SELECT host_uuid, order_epoch, building_epoch FROM agy_backfill ORDER BY host_uuid').fetchall()
+
+
+def unordered(conn, limit, skip=()):
+    """Executions whose kept order is owed (``agy_backfill.ordered = 0``), newest write first."""
+    rows = conn.execute(
+        'SELECT b.host_uuid FROM agy_backfill AS b JOIN agy_versions AS v ON v.host_uuid=b.host_uuid '
+        'WHERE b.ordered=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
+        (limit + len(skip),)).fetchall()
+    return [row[0] for row in rows if row[0] not in skip][:limit]
+
+
+def native_mark(conn, host_uuid):
+    """An execution's native-row high-water mark: its largest ``agy_records`` rowid of kind native (0 for none)."""
+    row = conn.execute("SELECT MAX(rowid) FROM agy_records WHERE host_uuid=? AND kind='native'",
+                       (host_uuid,)).fetchone()
+    return row[0] or 0
+
+
+def native_facts(conn, host_uuid, after=0, through=None, limit=None):
+    """The order facts of an execution's native rows with ``after < rowid <= through``, in rowid order: SQL reads
+    them from the stored bodies, so no Python decode."""
+    sql = ("SELECT rowid, record_key, json_extract(body,'$.generation'), json_extract(body,'$.native_session_id'), "
+           "json_extract(body,'$.normalized.step_index'), json_extract(body,'$.normalized.cursor'), "
+           "json_extract(body,'$.normalized.type'), json_extract(body,'$.normalized.source'), "
+           "json_extract(body,'$.normalized.tool_calls') FROM agy_records INDEXED BY agy_records_by_owner "
+           "WHERE host_uuid=? AND kind='native' AND rowid>?")
+    args = [host_uuid, after]
+    if through is not None:
+        sql += ' AND rowid<=?'
+        args.append(through)
+    sql += ' ORDER BY rowid'
+    if limit is not None:
+        sql += ' LIMIT ?'
+        args.append(limit)
+    return [Fact(*row) for row in conn.execute(sql, args) if orderable(*row[2:6])]
+
+
+def orderable(generation, native, step, cursor):
+    """Whether a native row carries its order facts: an integer generation and step, a native session and a cursor.
+    A row without them is no conversation row (the pin could not sort it); the kept order skips it."""
+    return type(generation) is int and type(step) is int and isinstance(native, str) and isinstance(cursor, str)
+
+
+def canonical_order(facts):
+    """The pin's order (``Runtime.events`` at ``f352a022``) of a set of native rows: sorted by (generation,
+    step_index, cursor), the first source generation keeps each (native_session_id, step_index), conversations
+    numbered by first appearance; answers ``(rows, conversations)``, the rows in (conversation, step) order and
+    ``conversations`` mapping each native session to ``(index, its first canonical key)``."""
+    conversations, winners = {}, {}
+    for fact in sorted(facts, key=lambda fact: fact.canonical):
+        if fact.native not in conversations:
+            conversations[fact.native] = (len(conversations), fact.canonical)
+        winners.setdefault((fact.native, fact.step), fact)
+    return sorted(winners.values(), key=lambda fact: (conversations[fact.native][0], fact.step)), conversations
+
+
+def schedule_scan(note, facts):
+    """Fold native rows into an execution's schedule note ``{complete, calls}`` (§6 R3): every native ``schedule``
+    tool call a row names by its typed tool name (``normalized.tool_calls[].name``) is noted by its id; a planner row
+    that carries no typed tool name makes the note incomplete. Answers the note."""
+    for fact in facts:
+        if (fact.kind, fact.source) != ('PLANNER_RESPONSE', 'MODEL'):
+            continue
+        calls = json.loads(fact.tools) if isinstance(fact.tools, str) else None
+        if not isinstance(calls, list):
+            note['complete'] = False
+            continue
+        for call in calls:
+            if isinstance(call, dict) and call.get('name') == 'schedule' and call.get('id') not in note['calls']:
+                note['calls'].append(call.get('id'))
+    return note
+
+
+def schedule_text(note):
+    """``agy_backfill.schedule``: ``{"complete": true, "calls": [...]}`` or ``{"complete": false, "reason": "no typed
+    tool name"}``."""
+    value = {'complete': True, 'calls': list(note['calls'])} if note['complete'] else NO_TYPED_TOOL_NAME
+    return json.dumps(value, ensure_ascii=False)
+
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.order_plan,
+#   slice_labels=opc-neon-host,opc-host-store,
+#   kind=ast,
+#   comment=The kept order of one execution at one snapshot, computed off the loop (the backfill's worker thread, one read transaction of a read-only connection): the native-row high-water mark, every row's order facts by SQL, the pin's canonical order and the schedule note; a tombstone answers None. Store.agy_order_rebuild writes it in batches.,
+# ]
+def order_plan(conn, host_uuid):
+    """One snapshot's kept order (run off the loop, inside the caller's read transaction): ``None`` for a forgotten
+    execution (P4's tombstone: nothing resurrects), else ``{mark, rows, conversations, schedule}``."""
+    forgotten = conn.execute("SELECT json_extract(body,'$.forgotten') IS NOT NULL FROM agy_records "
+                             "WHERE kind='execution' AND host_uuid=? AND record_key=''", (host_uuid,)).fetchone()
+    if forgotten and forgotten[0]:
+        return None
+    mark = native_mark(conn, host_uuid)
+    rows, conversations = canonical_order(native_facts(conn, host_uuid, through=mark))
+    return {'mark': mark, 'rows': rows, 'conversations': conversations,
+            'schedule': schedule_scan({'complete': True, 'calls': []}, rows)}
+
+
+def order_delta(conn, host_uuid, mark):
+    """A catch-up too large for the flip's own transaction, computed off the loop: the native rows after ``mark`` in
+    canonical order, and the new mark ``(facts, mark)``."""
+    facts = native_facts(conn, host_uuid, after=mark)
+    return sorted(facts, key=lambda fact: fact.canonical), max((fact.rowid for fact in facts), default=mark)
+
+
+def _execution_fields(conn, sid):
+    """``(execution_id, generation, last_input_uuid)`` of one stored execution by SQL, or None: a range read decodes
+    no execution record."""
+    return conn.execute("SELECT json_extract(body,'$.execution_id'), json_extract(body,'$.generation'), "
+                        "json_extract(body,'$.last_input_uuid') FROM agy_records "
+                        "WHERE kind='execution' AND host_uuid=? AND record_key=''", (sid,)).fetchone()
+
+
+def _kept_epoch(conn, sid):
+    """The execution's current order epoch, or ``order_pending`` while its first build is owed."""
+    epoch = order_state(conn, sid)[1]
+    if not epoch:
+        raise coded(ValueError('this Antigravity execution is not ordered yet: its kept order is being built; retry'),
+                    ORDER_PENDING, {'retry_after_ms': ORDER_RETRY_MS})
+    return epoch
+
+
+def _receipt_position(conn, sid, mid):
+    """A receipt's place in acceptance order, ``(acceptance key, message_uuid)``, or None when it is not stored."""
+    row = conn.execute(f"SELECT {_ACCEPTANCE}, record_key FROM agy_records WHERE kind='receipt' AND host_uuid=? "
+                       'AND record_key=?', (sid, str(mid))).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def _receipts_after(conn, sid, low=None, high=None, generation=None, limit=None):
+    """Receipt bodies in acceptance order by ``agy_receipts_by_acceptance``: after ``low`` and through ``high`` (each a
+    position), of one generation when given."""
+    sql = (f'SELECT body FROM agy_records INDEXED BY agy_receipts_by_acceptance '
+           f"WHERE kind='receipt' AND host_uuid=?")
+    args = [sid]
+    if low is not None:
+        sql += f' AND ({_ACCEPTANCE}, record_key) > (?, ?)'
+        args += list(low)
+    if high is not None:
+        sql += f' AND ({_ACCEPTANCE}, record_key) <= (?, ?)'
+        args += list(high)
+    if generation is not None:
+        sql += " AND json_extract(body,'$.generation')=?"
+        args.append(generation)
+    sql += f' ORDER BY {_ACCEPTANCE}, record_key'
+    if limit is not None:
+        sql += ' LIMIT ?'
+        args.append(limit)
+    return [json.loads(row[0]) for row in conn.execute(sql, args)]
+
+
+def _event_row(sid, seq, entry):
+    """One conversation row from a stored native entry: the pin's ``Runtime.events`` row, unchanged."""
+    from .agy_delivery import canonical
+    native, step = entry['native_session_id'], entry['normalized']['step_index']
+    row = entry['normalized']
+    kind = ('user' if (row['type'], row['source']) == ('USER_INPUT', 'USER_EXPLICIT') else
+            'assistant' if (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
+    texts = row.get('payload_texts') if kind == 'user' else None
+    if texts is None:
+        texts = row.get('content_texts') or []
+        if kind == 'user':
+            # The existing native 1.5.25 wrapper can be followed by runtime
+            # metadata. Keep the request, not that appended metadata.
+            unwrapped = []
+            for text in texts:
+                end = text.rfind('\n</USER_REQUEST>')
+                if text.startswith('<USER_REQUEST>\n') and end >= len('<USER_REQUEST>\n'):
+                    text = text[len('<USER_REQUEST>\n'):end]
+                unwrapped.append(text)
+            texts = unwrapped
+    text = '\n'.join(texts)
+    stamp = entry.get('created_at')
+    if not isinstance(stamp, str) or not stamp:
+        arrival = entry.get('arrival_at')
+        stamp = (datetime.fromtimestamp(arrival, timezone.utc).isoformat().replace('+00:00', 'Z')
+                 if type(arrival) in (int, float) and math.isfinite(arrival) else None)
+    return {
+        'seq': seq, 'uuid': str(uuid.uuid5(uuid.UUID(sid), canonical([native, step]))),
+        'kind': kind, 'scope': 'main', 'status': 'ok', 'text': text,
+        'textBytes': len(text.encode('utf-8')), 'time': stamp,
+        'generation': entry['generation'], 'native_session_id': native, 'step_index': step,
+        'native_type': row['type'], 'native_source': row['source'],
+        'native_status': entry['status'], 'model': row.get('model'),
+        'isMeta': kind == 'meta', 'partial': False, 'calls': [],
+    }
+
+
+def _kept_rows(conn, sql, args):
+    """Native entries the kept order names, each read by its key; a named row that is not stored is an error."""
+    entries = []
+    for *head, body in conn.execute(sql, args):
+        if body is None:
+            raise RuntimeError('the kept order names a native row the store does not hold')
+        entries.append((*head, json.loads(body)))
+    return entries
+
+
+# @beacon[
+#   id=opc-manager@Runtime.events,
+#   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
+#   kind=ast,
+#   comment=A conversation page by agy_event_order range: rows offset to offset+limit of the execution's current order epoch, each native row read by its key; the pin's rows byte for byte, with total, epoch (it names the order epoch, so a pager restarts across a flip) and next_offset. order_pending until the first build; never observes, sorts history or writes.,
+# ]
+def events_page(conn, execution_id, offset=0, limit=100):
+    """One stored conversation page by range (§5.8, §6 R3): the pin's ``Runtime.events`` answer, read through the
+    kept order instead of sorting the execution's history. Reobserved steps keep their first source generation; the
+    epoch string names the order epoch."""
+    if type(offset) is not int or offset < 0:
+        raise ValueError('events offset must be a nonnegative integer')
+    if type(limit) is not int or limit < 1:
+        raise ValueError('events limit must be a positive integer')
+    from .antigravity import host_id
+    sid = host_id(execution_id)
+    fields = _execution_fields(conn, sid)
+    if fields is None:
+        return None
+    epoch = _kept_epoch(conn, sid)
+    last = order_last(conn, sid, epoch)
+    total = last[0] + 1 if last else 0
+    entries = _kept_rows(conn, (
+        'SELECT o.ord, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
+        "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
+        'WHERE o.host_uuid=? AND o.epoch=? AND o.ord>=? AND o.ord<? ORDER BY o.ord'), (sid, epoch, offset, offset + limit))
+    rows = [_event_row(sid, seq, entry) for seq, entry in entries]
+    more = offset + len(rows) < total
+    store = identity(conn)
+    return {'schema_version': 1, 'store': store, 'execution_id': fields[0], 'host_uuid': sid, 'generation': fields[1],
+            'epoch': f'agy-rows/1:{store}:{sid}:{epoch}', 'offset': offset, 'total': total, 'has_more': more,
+            'next_offset': offset + len(rows) if more else None, 'rows': rows}
+
+
+# @beacon[
+#   id=opc@agy_inputs,
+#   slice_labels=opc-claude-seats,opc-neon-host,
+#   kind=ast,
+#   comment=The accepted-input interval after seen through newest by the agy_receipts_by_acceptance index range, paged (after, limit): the pin's rows and complete flag; a missing or reversed boundary is incomplete. Needs no kept order (Conductor's ruling YBGCZ7); neither reconciles nor returns input text.,
+# ]
+def inputs_page(conn, execution_id, seen=None, newest=None, after=None, limit=LIST_LIMIT):
+    """``inputs`` (§5.8): the interval after ``seen`` through ``newest`` in acceptance order, read by the receipt
+    index range, ``{complete, inputs, has_more, next_after, version}``; the caller continues with ``after =
+    next_after``. An unknown boundary, or ``newest`` before ``seen``, is incomplete, as the pin answers."""
+    from .antigravity import host_id
+    if type(limit) is not int or limit < 1:
+        raise ValueError('inputs limit must be a positive integer')
+    sid = host_id(execution_id)
+    answer = {'complete': False, 'inputs': [], 'has_more': False, 'next_after': None, 'version': head(conn)}
+    if _execution_fields(conn, sid) is None:
+        return answer
+    low = _receipt_position(conn, sid, seen) if seen is not None else None
+    high = _receipt_position(conn, sid, newest) if newest is not None else None
+    if (seen is not None and low is None) or (newest is not None and high is None):
+        return answer
+    if low is not None and high is not None and high < low:
+        return answer
+    if after is not None:
+        low = _receipt_position(conn, sid, after)
+        if low is None:
+            raise ValueError('inputs after names no receipt of this execution')
+    receipts = _receipts_after(conn, sid, low, high, limit=limit + 1)
+    more = len(receipts) > limit
+    receipts = receipts[:limit]
+    answer.update(complete=True, has_more=more, next_after=receipts[-1]['message_uuid'] if more else None, inputs=[
+        {'id': row['message_uuid'], 'generation': row.get('generation'), 'accepted_at': row.get('accepted_at'),
+         'status': row.get('status'), 'consumed': bool(row.get('consumed')), 'completed': bool(row.get('completed')),
+         'stamp': copy.deepcopy(row.get('stamp')), 'read': bool(row.get('consumed'))}
+        for row in receipts])
+    return answer
+
+
+# @beacon[
+#   id=opc@agy_turn_reply,
+#   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
+#   kind=ast,
+#   comment=A completed turn's assistant text from the kept order's range between its receipt's consumption step and the next same-generation receipt's (found by the receipt index), committed DONE planner rows of the receipt's generation only; order_pending for a completed turn until the first build; never observes, mutates a receipt or replays.,
+# ]
+def turn_reply_page(conn, execution_id, message_uuid=None):
+    """One completed turn's assistant text (the pin's ``Runtime.turn_reply``), read by range: the next receipt of the
+    same generation by the receipt index, then the order's identity range of that generation's native session from
+    the consumption step to that receipt's bound, each row read by its key."""
+    from .antigravity import host_id
+    sid = host_id(execution_id)
+    fields = _execution_fields(conn, sid)
+    if fields is None:
+        return None
+    mid = message_uuid if message_uuid is not None else fields[2]
+    if mid is None:
+        return None
+    if not isinstance(mid, str) or str(uuid.UUID(mid)) != mid:
+        raise ValueError('message_uuid must be a canonical UUID')
+    receipt = get(conn, 'receipt', sid, mid)
+    if receipt is None:
+        return None
+    generation = receipt['generation']
+    start_step = receipt.get('consumption_step')
+    stop_reason = ((receipt.get('response') or {}).get('stopReason')
+                   if isinstance(receipt.get('response'), dict) else None)
+    if (not receipt.get('completed') or not receipt.get('consumed') or not receipt.get('responded')
+            or type(start_step) is not int):
+        return {
+            'execution_id': fields[0], 'generation': generation, 'message_uuid': mid,
+            'completed': False, 'status': receipt.get('status'), 'stop_reason': stop_reason,
+            'consumption_step': start_step if type(start_step) is int else None,
+            'end_step': None, 'text': None, 'texts': [], 'steps': [],
+            'source': 'committed native PLANNER_RESPONSE rows',
+        }
+    epoch = _kept_epoch(conn, sid)
+    end_step = None
+    following = _receipts_after(conn, sid, _receipt_position(conn, sid, mid), generation=generation, limit=1)
+    if following:
+        nxt = following[0]
+        if type(nxt.get('consumption_step')) is int:
+            end_step = nxt['consumption_step']
+        elif type(nxt.get('native_before_step')) is int and nxt['native_before_step'] >= start_step:
+            end_step = nxt['native_before_step'] + 1
+    # The receipt's generation's rows in the step range: one identity-index range per native session (a generation
+    # observes one), the generation filtered before any body is read.
+    sql = ('SELECT o.step_index, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
+           "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
+           'WHERE o.host_uuid=? AND o.epoch=? AND o.native_session_id=? AND o.step_index>?'
+           + (' AND o.step_index<?' if end_step is not None else '') + ' AND o.generation=? ORDER BY o.step_index')
+    held = []
+    for native in order_natives(conn, sid, epoch):
+        held += _kept_rows(conn, sql, [sid, epoch, native, start_step,
+                                       *([end_step] if end_step is not None else []), generation])
+    planner_rows = [
+        entry['normalized'] for _, entry in sorted(held, key=lambda item: item[0])
+        if entry['normalized']['type'] == 'PLANNER_RESPONSE'
+        and entry['normalized']['source'] == 'MODEL' and entry['normalized'].get('status') == 'DONE']
+    steps = []
+    for row in planner_rows:
+        texts = [text for text in row.get('content_texts', []) if isinstance(text, str) and text]
+        if texts:
+            steps.append({'step_index': row['step_index'], 'cursor': row['cursor'],
+                          'model': row.get('model'), 'texts': texts})
+    return {
+        'execution_id': fields[0], 'generation': generation, 'message_uuid': mid,
+        'completed': True, 'status': receipt.get('status'), 'stop_reason': stop_reason,
+        'consumption_step': start_step,
+        'end_step': steps[-1]['step_index'] if steps else None,
+        'text': '\n'.join(steps[-1]['texts']) if steps else '',
+        'texts': [text for step in steps for text in step['texts']], 'steps': steps,
+        'source': 'committed native PLANNER_RESPONSE rows',
+    }
+
+
 class StoredRecords:
     """The Neon records of one connection, shaped as the store a card computation reads (``agy_get``,
     ``agy_records``): the publisher's worker thread runs ``card_body`` over its own read-only connection with it."""
@@ -214,7 +695,6 @@ class StoredRecords:
 
 def _record_fields(record):
     """The card's fields that come from the execution record alone (cheap, no report)."""
-    from oc_agy import socket_occupied
     tasks = record.get('tasks') or {}
     items = tasks.get('items')
     return {**{key: record.get(key) for key in _RECORD_KEYS},
@@ -244,19 +724,24 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the card publisher in a worker thread over its own read-only connection: record identity and writer occupancy, the work_status projection of a full stored delivery report (an unreconciled source reads observation_pending), that report bounded to scalars and id lists, and the context report computed here from the stored records (the publication's clock); never run for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, today's work_status and bounded delivery report, context at publication, and card1 from neon_card using the current generation's stored source and the same full report; never observes or runs for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
     ``updated_at`` and ``recency`` (a read adds those from ``agy_versions``), plus ``delivery_report`` and
-    ``context``. A pure function of the execution's stored records, stamped with the publication's clock.
+    ``context`` and ``card1``. The latter is ``card_writer.neon_card`` built from this record, its generation's
+    stored source and the same full delivery report. A pure function of the stored records, with the context report
+    stamped with the publication's clock; no observation or reconciliation.
 
     ``context`` is ``context_report`` computed here, off the loop, from the same stored records: the Conductor's
     ruling (DECISION [ap:MBACWL] item 1), a named deviation from §5.5/§5.6's "saved with the execution record", so
     the report never lags the boundary's own handling and its history-sized decode never runs on the loop."""
+    if getattr(_reading, 'depth', 0):
+        READ_COUNTS['card_computes_on_read'] += 1  # §7 T3: computed under a read (never, by N1)
     from .agy_context import context_report
     from .agy_delivery import Delivery
     from .antigravity import work_status
+    from .card_writer import neon_card
     delivery = Delivery(store_like, record, create=False)
     report = delivery.report()
     source = store_like.agy_get('source', record['host_uuid'], record['generation']) or {}
@@ -271,7 +756,8 @@ def card_body(store_like, record):
                 'incomplete_count': len(report['incomplete_result_ids']),
                 'source': 'stored host delivery report'},
             'delivery_report': _bounded(report),
-            'context': context_report(store_like, record, delivery)}
+            'context': context_report(store_like, record, delivery),
+            'card1': neon_card(record, source=source, delivery=report)}
 
 
 def _card_context(record, card):
@@ -387,38 +873,166 @@ def stored_card_answer(conn, execution_id):
     return answer
 
 
+# ------------------------------------------------------------------------------------------ the stored original
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.export_original_page,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=One execution's stored original, paged: agy_records by key and agy_events by seq under one cut, nothing derived; History's full original reads it,
+# ]
+def export_original_page(conn, execution_id, part, after=None, limit=None):
+    """``export_original`` (§5.3, rev 13): one page of one execution's stored rows, read-only, nothing derived.
+    ``part`` ``records``: its ``agy_records`` rows in ``(kind, record_key)`` order, each ``{kind, record_key, body}``
+    with the body as stored, ``next_after`` ``[kind, record_key]``, and on the first page ``record``, the execution
+    record whole. ``part`` ``events``: its ``agy_events`` rows in ``seq`` order, each ``{seq, generation, time, kind,
+    body}``, ``next_after`` the last ``seq``. Every page carries ``cut`` (``records_version`` and the largest event
+    ``seq``, read in this page's read transaction): the pages are one original only when every cut is equal. At most
+    ``limit`` (200) rows and 1 MiB, at least one row. None for an execution the host does not hold."""
+    from .antigravity import host_id
+    sid = host_id(execution_id)
+    if part not in ('records', 'events'):
+        raise ValueError("export_original part is 'records' or 'events'")
+    limit = _limit(limit)
+    held = conn.execute('SELECT records_version FROM agy_versions WHERE host_uuid=?', (sid,)).fetchone()
+    if held is None:
+        return None
+    cut = {'records_version': held[0], 'events_through': conn.execute(
+        'SELECT COALESCE(MAX(seq), 0) FROM agy_events WHERE host_uuid=?', (sid,)).fetchone()[0]}
+    answer = {'execution_id': 'agy-' + sid, 'part': part}
+    if part == 'records':
+        if after is not None and not (isinstance(after, list) and len(after) == 2
+                                      and all(isinstance(value, str) for value in after)):
+            raise ValueError('after is the next_after [kind, record_key] of the previous records page')
+        past, args = ('', ()) if after is None else (' AND (kind, record_key) > (?, ?)', tuple(after))
+        rows = conn.execute(f'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?{past} '
+                            'ORDER BY kind, record_key LIMIT ?', (sid, *args, limit + 1)).fetchall()
+        page, more = _page(rows, lambda row: {'kind': row[0], 'record_key': row[1],
+                                                     'body': json.loads(row[2])}, limit)
+        answer.update(rows=page, has_more=more,
+                      next_after=[page[-1]['kind'], page[-1]['record_key']] if more else None, cut=cut)
+        if after is None:
+            answer['record'] = get(conn, 'execution', sid)
+        return answer
+    if after is not None and type(after) is not int:
+        raise ValueError('after is the next_after seq of the previous events page')
+    rows = conn.execute('SELECT seq, generation, time, kind, body FROM agy_events WHERE host_uuid=? AND seq>? '
+                        'ORDER BY seq LIMIT ?', (sid, after or 0, limit + 1)).fetchall()
+    page, more = _page(rows, lambda row: {'seq': row[0], 'generation': row[1], 'time': row[2],
+                                                 'kind': row[3], 'body': json.loads(row[4])}, limit)
+    answer.update(rows=page, has_more=more, next_after=page[-1]['seq'] if more else None, cut=cut)
+    return answer
+
+
 # -------------------------------------------------------------------------------------------------- the answer
 
-def _listed(conn, execution_ids=None, socket=None, **_):
-    """``list``: only by filter, never every execution (N7). Ids by key, socket by its index; at most LIST_LIMIT
-    rows, each the stored ``state``; more is refused ``limit_too_large``, neither filter ``unfiltered_list``."""
+def _encoded(row):
+    """A row's bytes in the reply, encoded as ``wire.write_packet`` encodes the whole reply."""
+    return len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+
+
+def _page(entries, build, limit):
+    """§5.8's bound on a multi-row page: rows built from ``entries`` in order (``build`` answers None for an entry that
+    names no row), at most ``limit`` of them and ``PAGE_BYTES`` of encoded rows, at least one (a row larger than the
+    bound is a page by itself, whole). Answers the rows and whether entries remain after them."""
+    rows, size = [], 0
+    for entry in entries:
+        if len(rows) >= limit:
+            return rows, True
+        row = build(entry)
+        if row is None:
+            continue
+        size += _encoded(row) + 1
+        if rows and size > PAGE_BYTES:
+            return rows, True
+        rows.append(row)
+    return rows, False
+
+
+def _hosts(ids, name):
+    """The host_uuids an ``execution_ids`` (or ``ids``) list names, in host_uuid order; an entry that is not an exact
+    agy- id names no execution."""
+    from .antigravity import host_id
+    if not isinstance(ids, list):
+        raise ValueError(f'{name} is a list of exact agy- execution ids')
+    wanted = set()
+    for execution_id in ids:
+        try:
+            wanted.add(host_id(execution_id))
+        except ValueError:
+            pass  # not an exact agy- id, so it names no execution
+    return sorted(wanted)
+
+
+def _bounds(params):
+    """§5.3's limits, for every stored operation: ``limit`` at most 200 and at most 200 ``execution_ids`` (or
+    ``ids``), else ``limit_too_large``. Never a cap on what a single record holds."""
+    limit = params.get('limit')
+    if type(limit) is int and limit > LIST_LIMIT:
+        raise coded(ValueError(f'limit is at most {LIST_LIMIT}: page with the cursor'), LIMIT_TOO_LARGE)
+    for name in ('execution_ids', 'ids'):
+        ids = params.get(name)
+        if isinstance(ids, list) and len(ids) > LIST_LIMIT:
+            raise coded(ValueError(f'name at most {LIST_LIMIT} {name}'), LIMIT_TOO_LARGE)
+
+
+def _limit(limit):
+    if limit is None:
+        return LIST_LIMIT
+    if type(limit) is not int or limit < 1:
+        raise ValueError('limit is a positive integer')
+    return limit
+
+
+def hold_term(hold_ms):
+    """A ``changes`` request's ``hold_ms`` (§5.8): 0 to 30,000 ms; the Reader front holds it, every other path answers
+    at once."""
+    if hold_ms is None:
+        return 0
+    if type(hold_ms) is not int or not 0 <= hold_ms <= HOLD_MS_MAX:
+        raise ValueError(f'hold_ms is 0 to {HOLD_MS_MAX} milliseconds')
+    return hold_ms
+
+
+def _changes(conn, since=0, limit=None, ids=None, hold_ms=None):
+    """``changes``: cards in (version, host_uuid) order after ``since``, at most ``limit`` and 1 MiB; ``has_more`` with
+    the last row's version, else complete through the store's version in this read (§5.8). ``ids`` restricts it."""
+    hold_term(hold_ms)
+    entries, more = versions_page(conn, since, _limit(limit), None if ids is None else _hosts(ids, 'ids'))
+    rows, cut = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]), len(entries))
+    more = more or cut  # the row bound, or the byte bound before it
+    return {'store': identity(conn), 'version': rows[-1]['version'] if more else head(conn), 'has_more': more,
+            'rows': rows}
+
+
+def _select(conn, by, value, after=None, limit=None):
+    """``select``: matching cards in host_uuid order after ``after``, at most ``limit`` (200) and 1 MiB, with
+    ``has_more`` and ``next_after`` (§5.8); there is no unpaged form."""
+    limit = _limit(limit)
+    entries = selected(conn, by, value, after, limit)
+    rows, more = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]), limit)
+    return {'store': identity(conn), 'rows': rows, 'has_more': more,
+            'next_after': rows[-1]['host_uuid'] if more else None, 'version': head(conn)}
+
+
+def _listed(conn, execution_ids=None, socket=None, after=None, limit=None):
+    """``list``: only by filter, never every execution (N7). Ids by key, socket by its index; each row the stored
+    ``state``, in host_uuid order after ``after``, at most ``limit`` (200) and 1 MiB, with ``has_more`` and
+    ``next_after`` (§5.8); neither filter is refused ``unfiltered_list``."""
     if execution_ids is None and socket is None:
         raise coded(ValueError('an unfiltered Antigravity list is refused: name execution_ids or a socket, '
                                'or page changes'), UNFILTERED_LIST)
-    wanted = None
-    if execution_ids is not None:
-        from .antigravity import host_id
-        if not isinstance(execution_ids, list):
-            raise ValueError('execution_ids is a list of exact agy- execution ids')
-        if len(execution_ids) > LIST_LIMIT:
-            raise coded(ValueError(f'list names at most {LIST_LIMIT} execution_ids'), LIMIT_TOO_LARGE)
-        wanted = set()
-        for execution_id in execution_ids:
-            try:
-                wanted.add(host_id(execution_id))
-            except ValueError:
-                pass  # not an exact agy- id, so it names no execution
+    if after is not None and not isinstance(after, str):
+        raise ValueError('after is the next_after of the previous page')
+    limit = _limit(limit)
+    wanted = None if execution_ids is None else _hosts(execution_ids, 'execution_ids')
     if socket is not None:
-        members = set(socket_members(conn, socket))
-        wanted = members if wanted is None else wanted & members
-        if len(wanted) > LIST_LIMIT:
-            raise coded(ValueError(f'socket {socket!r} holds more than {LIST_LIMIT} executions'), LIMIT_TOO_LARGE)
-    rows = []
-    for sid in sorted(wanted):
-        state = stored_state(conn, 'agy-' + sid)
-        if state is not None:
-            rows.append(state)
-    return rows
+        members = socket_members(conn, socket)
+        wanted = members if wanted is None else sorted(set(wanted) & set(members))
+    rows, more = _page([sid for sid in wanted if after is None or sid > after],
+                       lambda sid: stored_state(conn, 'agy-' + sid), limit)
+    return {'rows': rows, 'has_more': more, 'next_after': rows[-1]['host_uuid'] if more else None,
+            'version': head(conn)}
 
 
 def _context(conn, execution_id, generation, **_):
@@ -436,27 +1050,47 @@ def _context(conn, execution_id, generation, **_):
 #   id=opc-neon-host@agy_reads.answer,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=The one answer for every stored Neon operation (state, card, list, changes, select, resolve, unbound context), on the core until the Reader routes it: today's reply shapes from stored rows; never writes, never computes a card or report, refuses an unfiltered list; a stale or absent card answers phase unknown,
+#   comment=The one answer for every stored Neon operation, on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB with at least one row; one record whole); a stale or absent card answers phase unknown,
 # ]
 def answer(conn, operation, **params):
-    """The one answer for a stored Neon operation (``state``, ``card``, ``list``, ``changes``, ``select``,
-    ``resolve``, unbound ``context``) over ``conn``, today's reply shapes from stored rows: never a write, an observation, a card or a
-    report computation."""
-    if operation == 'state':
-        return stored_state(conn, params['execution_id'])
-    if operation == 'list':
-        return _listed(conn, **params)
-    if operation == 'changes':
-        entries, more = versions_page(conn, params.get('since', 0), params.get('limit', 200))
-        return {'store': identity(conn), 'version': entries[-1]['version'] if more else head(conn),
-                'has_more': more, 'rows': [card_row(conn, **entry) for entry in entries]}
-    if operation == 'select':
-        return {'store': identity(conn),
-                'rows': [card_row(conn, **entry) for entry in selected(conn, params['by'], params['value'])]}
-    if operation == 'context':
-        return _context(conn, **params)
-    if operation == 'card':
-        return stored_card_answer(conn, params['execution_id'])
-    if operation == 'resolve':
-        return resolve(conn, params['prefix'])
-    raise ValueError('not a stored Antigravity read')
+    """The one answer for a stored Neon operation over ``conn`` (the core's connection, or a Reader worker's
+    read-only one, in its one read transaction): ``state``, ``card``, ``list``, ``changes``, ``select``,
+    ``receipt``, ``resolve``, ``export_original``, unbound ``context`` and the range reads ``inputs``, ``events`` and
+    ``turn_reply``, from stored rows: never a write, an observation, a card or a report computation, or a sort of an
+    execution's history. ``limit`` and the id lists are bounded (§5.3); multi-row pages by rows and bytes (§5.8)."""
+    _reading.depth = getattr(_reading, 'depth', 0) + 1  # card_body counts a card computed under it (§7 T3)
+    try:
+        _bounds(params)
+        if operation == 'events':
+            page = events_page(conn, **params)
+            if page is not None:  # §5.8's byte rule: an events page stops before 1 MiB, with at least one row
+                rows, cut = _page(page['rows'], lambda row: row, len(page['rows']))
+                if cut:
+                    page.update(rows=rows, has_more=True, next_offset=page['offset'] + len(rows))
+            return page
+        if operation == 'inputs':
+            return inputs_page(conn, **params)
+        if operation == 'turn_reply':
+            return turn_reply_page(conn, **params)
+        if operation == 'state':
+            return stored_state(conn, params['execution_id'])
+        if operation == 'list':
+            return _listed(conn, **params)
+        if operation == 'changes':
+            return _changes(conn, **params)
+        if operation == 'select':
+            return _select(conn, **params)
+        if operation == 'context':
+            return _context(conn, **params)
+        if operation == 'card':
+            return stored_card_answer(conn, params['execution_id'])
+        if operation == 'resolve':
+            return resolve(conn, params['prefix'])
+        if operation == 'export_original':
+            return export_original_page(conn, **params)
+        if operation == 'receipt':
+            from .antigravity import host_id
+            return get(conn, 'receipt', host_id(params['execution_id']), params['message_uuid'])
+        raise ValueError('not a stored Antigravity read')
+    finally:
+        _reading.depth -= 1

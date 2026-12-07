@@ -496,7 +496,7 @@ class Delivery:
                  'watermark': watermark, 'result_ids': [r['result_id'] for r in selected],
                  'response': response, 'response_sha256': sha(canonical(response).encode()),
                  'state': 'prepared', 'reason': 'exact response committed; hook emission is not acceptance'}
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             self.store.agy_put('batch', self.sid, batch, callback_id)
             for result in selected:
                 result.update(state='prepared', batch_id=callback_id,
@@ -510,7 +510,7 @@ class Delivery:
             return
         if batch['response_sha256'] != response_hash:
             raise ValueError('hook emitted a response different from its committed plan')
-        with self.store.batch():
+        with self.store.batch(defer_sync=True):
             batch.update(emitted_at=at)
             if batch['state'] == 'prepared':
                 batch.update(state='emitted')

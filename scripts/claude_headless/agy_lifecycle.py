@@ -387,7 +387,7 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
         attached_prior_offset=prior_offset,
         attached_prior_last_step=prior_last_step,
     )
-    with store.batch():
+    with store.batch(defer_sync=True):
         for entry in store.agy_records('native', sid):
             if entry.get('generation') != new_gen:
                 continue
@@ -523,7 +523,7 @@ class LifecycleTranscript(Transcript):
                 }
                 self.record['fork_boundary'] = established
                 observed['fork_boundary'] = established
-                with self.store.batch():
+                with self.store.batch(defer_sync=True):
                     self.store.agy_put('source', self.sid, observed, self.generation)
                     self.store.agy_put('execution', self.sid, self.record)
             if not self.record.get('fork_first_call'):

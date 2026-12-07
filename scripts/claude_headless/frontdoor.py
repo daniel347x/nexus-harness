@@ -179,7 +179,7 @@ class FrontDoor:
     #   id=opc@FrontDoor.route,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Chooses Reader handoff from the explicit verb set and Catalog readiness, answers the Reader switch locally, and leaves all other requests on the core; unavailable handoffs are refused rather than executed here.,
+    #   comment=Chooses Reader handoff by reader.reader_bound (the Reader verbs, and antigravity's stored reads: part 1 R4) and Catalog readiness, answers the Reader switch locally, and leaves all other requests (Neon mutations and native boundaries included) on the core; unavailable handoffs are refused rather than executed here.,
     # ]
     def route(self, packet, trailing, fd, took):
         """The front door's one decision for a connection's first packet (``trailing``: bytes already sent after it;
@@ -189,7 +189,7 @@ class FrontDoor:
         if method == 'reader_switch':
             return _reader.reply_bytes(self.switch(packet))
         link = self.host.reader
-        if link is None or not link.handing_off() or method not in _reader.READER_VERBS:
+        if link is None or not link.handing_off() or not _reader.reader_bound(packet):
             return None
         cards = getattr(self.host, 'catalog', None) if method in _reader.CATALOG_VERBS else None
         if method in _reader.CATALOG_VERBS and (cards is None or not cards.serving()):
@@ -645,12 +645,12 @@ class _Door:
             self.selector.unregister(conn)
 
     def _route(self, conn, packet, raw, trailing, took):
-        """The door's decision, the core's own (``FrontDoor.route``) for what it can know: a Reader verb to the front
-        (a Catalog verb only while the core's Catalog serves), everything else, and anything while it has no channel
-        to the front, to the core with its packet read."""
+        """The door's decision, the core's own (``FrontDoor.route``) for what it can know: what ``reader_bound`` names
+        (a Reader verb, or a stored Neon read) to the front (a Catalog verb only while the core's Catalog serves),
+        everything else, and anything while it has no channel to the front, to the core with its packet read."""
         method = packet.get('method')
         catalog = method in _reader.CATALOG_VERBS
-        if (method not in _reader.READER_VERBS or self.front is None
+        if (not _reader.reader_bound(packet) or self.front is None
                 or (catalog and not (self.serving and self.context is not None))):
             self._to_core(conn, raw=raw, trailing=trailing, took=took)
             return

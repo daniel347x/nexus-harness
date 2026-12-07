@@ -5557,7 +5557,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop; an await of native dispatch is not read isolation. Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
+    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop; an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads remain available during a stop."""
@@ -5568,9 +5568,15 @@ class Host:
             operation = params.get('operation')
             if self.stopping and operation not in (
                     'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply',
-                    'card', 'resolve'):
+                    'card', 'resolve', 'export_original'):
                 raise RuntimeError('host stopping; mutating work not admitted')
-            return await self.antigravity.dispatch(**params)
+            answer = await self.antigravity.dispatch(**params)
+            barrier = getattr(self, 'syncer', None)
+            if barrier is not None and syncer.unsynced_acceptance('antigravity', answer, operation):
+                # Part 1 R5 (clarifications 141, 143): every Neon write commits deferred, so a receipt not yet written,
+                # or a row carrying a pending input, is answered once the group round covering its admission is on disk.
+                await barrier.durable()
+            return answer
         if self.stopping and method not in {
                 'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',

@@ -684,7 +684,7 @@ def test_existing_host_and_backend_isolation(tmp_path):
             assert session.sid not in rig.host.sessions
             assert not any(key in session.record for key in ('native_uuid', 'opencode_session_id', 'account'))
             assert await rig.client.acall('list', all=True) == []
-            rows = await rig.client.acall('antigravity', operation='list', socket='[ap:SOCKET]')
+            rows = (await rig.client.acall('antigravity', operation='list', socket='[ap:SOCKET]'))['rows']
             assert [row['execution_id'] for row in rows] == [session.record['execution_id']]
             publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             assert await rig.client.acall('antigravity', operation='state',
