@@ -81,9 +81,11 @@ ENGINE_SCHEMA: tuple = (
 # record changed ({now, before}), never at a program's first sight.
 # session.closed, session.captured, session.forgotten (U05, [ap:E7O4O0] §3.3): the coarse lifecycle facts the state
 # machine reads, each close and forget with its typed decider (engine.meta.holds.decider) beside its proof; records only,
-# never rung and never in the inbox's log.
+# never rung and never in the inbox's log. hold.admitted, hold.released, hold.refused, hold.orphaned (P3 [ap:Y1I5DT]
+# E1.5): the hold step's acts and its orphan, records only likewise.
 META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone",
-                     "pause.changed", "session.closed", "session.captured", "session.forgotten")
+                     "pause.changed", "session.closed", "session.captured", "session.forgotten",
+                     "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
 # The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
 # turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
 # an action's outcome.

@@ -175,6 +175,7 @@ class Keeper:
         with pass_deadline(reach):
             self._step(report, "intents", lambda: self._settle(now))
             self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
+            self._step(report, "holds", lambda: self.meta.admit_holds(now))   # P3 E1.5: inert until the host lists hold
             self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
             recover = self._is_ready(now) and now >= self.next_recovery
             if recover:

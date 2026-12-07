@@ -30,10 +30,11 @@ that raises is the caller's to mark ``silent`` (it decides nothing). Nothing her
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
-CLAUDE_LIMIT = 200          # cards per Catalog page (§6)
+CLAUDE_LIMIT = 200         # cards per Catalog page (§6)
 CLAUDE_PAGES = 5            # pages per pass at most: a cold start catches up over passes, never one long one
 OPENCODE_PAGES = 3          # session-list pages per pass at most (200 each)
 OPENCODE_BACKFILL_PAGES = 2  # older pages a pass reads at most while a backfill drains (§6: a cold start reads every
@@ -979,10 +980,50 @@ class LibraryHistory:
                            "max(archived_at, coalesce(pruned_at, 0)) LIMIT ?", (since, since, int(limit)))
 
 
+class HostHolds:
+    """The hold step's owner verbs (P3 [ap:Y1I5DT] E1.5), through ``seat_turn``'s routers: ``advertised(backend)``
+    reads the host's lists (``health.implemented``, ``antigravity_operations``) from one health answer a pass, and
+    ``hold`` / ``release`` ask the owner. Nothing here decides; ``Meta.admit_holds`` does."""
+
+    LIST_SECONDS = 2.0       # one health answer serves both backends' checks within a pass
+
+    def __init__(self):
+        self._health, self._at = None, 0.0
+
+    def advertised(self, backend: str) -> bool:
+        import seat_turn
+        if self._health is None or time.monotonic() - self._at > self.LIST_SECONDS:
+            try:
+                host = seat_turn._connect("claude")
+            except Exception:  # noqa: BLE001 — no host: nothing is advertised
+                self._health, self._at = {}, time.monotonic()
+                return False
+            self._health, self._at = dict(getattr(host, "health", None) or {}), time.monotonic()
+        return seat_turn._advertised(backend, type("Listed", (), {"health": self._health})())
+
+    def hold(self, session: str, cls: str, ref: str) -> dict:
+        import seat_turn
+        return seat_turn.hold(session, cls, ref)
+
+    def release(self, session: str, ref: str, told: dict) -> dict:
+        import seat_turn
+        return seat_turn.release(session, ref, told)
+
+
+class SeatBaseMap:
+    """The seat-base map ``packages/seatbases.json`` through its one reader, ``oc_seat.read_map`` (P3 E1.4): a flat
+    ``{handle: session}`` map; a malformed file raises (SystemExit), which the step reads as unreadable."""
+
+    def read(self) -> dict:
+        import oc_seat
+        return oc_seat.read_map()
+
+
 def production() -> dict:
-    """The live adapters: {claude, opencode, antigravity, journal, records, history}."""
+    """The live adapters: {claude, opencode, antigravity, journal, records, history, holds, seatbases}."""
     return {"claude": HostClaude(), "opencode": ServerOpenCode(), "antigravity": HostAntigravity(),
-            "journal": LibraryJournal(), "records": WorkflowyRecords(), "history": LibraryHistory()}
+            "journal": LibraryJournal(), "records": WorkflowyRecords(), "history": LibraryHistory(),
+            "holds": HostHolds(), "seatbases": SeatBaseMap()}
 
 
 def _core(value) -> str | None:
