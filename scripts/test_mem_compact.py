@@ -181,6 +181,8 @@ def test_delete_returns_pages_without_a_whole_file_vacuum(tmp_path):
     words = rng.integers(0, 16, 600_000, dtype=np.uint8).tobytes().hex()
     add(db, text=words)
     db.commit()
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    before_bytes = (tmp_path / "index.sqlite3").stat().st_size
     before = db.execute("PRAGMA page_count").fetchone()[0]
     store.delete_doc(db, "h:old#words")
     trace = []
@@ -190,6 +192,7 @@ def test_delete_returns_pages_without_a_whole_file_vacuum(tmp_path):
     assert any("incremental_vacuum" in sql.lower() for sql in trace)
     assert not any(sql.strip().upper() == "VACUUM" for sql in trace)
     db.close()
+    assert (tmp_path / "index.sqlite3").stat().st_size < before_bytes
 
 
 def old_fixture(path):

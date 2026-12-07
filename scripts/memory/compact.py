@@ -24,7 +24,7 @@ L1_SEARCHES = (
     "if the fix is only one reordered line, why didn't it just go and make the fix?",
     "My entire day, all day, every day, is just answering stupid little questions",
     "memory",
-    "Manager-Session-351",
+    "Manager-Session-227",
 )
 TABLES = ("meta", "docs", "chunks", "edges", "embedding_docs", "vec")
 BATCH_ROWS = 1000
