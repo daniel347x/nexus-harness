@@ -583,56 +583,62 @@ def main(argv: list[str] | None = None) -> int:
     Only explicit queue flags create this quick program's overlay entry, before its worker starts.
     Full programs start no worker and pass their optional shape Brief to the existing seeded INIT ignition.
     """
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
-    prose_flag(ap, "--title", required=True, help="what the job is, in a few words")
-    ap.add_argument("--job", required=True, help="the job file (the QUICK PROGRAM template): its text becomes the job "
-                                                  "note, verbatim: the contract and the first worker's prompt")
-    ap.add_argument("--full", action="store_true", help="start a job-seeded full program: its Conductor writes the StageConfiguration")
-    ap.add_argument("--brief-file", help="full program only: Dan's shape words, verbatim, for the Conductor; UTF-8 file or -")
-    ap.add_argument("--route", choices=ROUTES)
-    prose_flag(ap, "--authority", required=True,
-               help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
-    prose_flag(ap, "--purpose", required=True,
-               help="for Dan: what this is for, why he wants it, his words where useful")
-    prose_flag(ap, "--owed", action="append",
-               help="seed the card with Dan: … / Manager: …, repeatable, or none")
+    ap = argparse.ArgumentParser(
+        usage="oc.sh quick --parent AP --title-file F --job FILE (--route R | --full) --row CODE --authority-file F --purpose-file F [options]",
+        description="Launch a quick or job-seeded full program (--full) in one command.",
+        epilog="Docs: docs/REFERENCE.md (Quick-run model selection; The allocator overlay).",
+    )
+    ap.add_argument("--parent", metavar="AP", required=True, help="Manager session Dock for program root")
+    prose_flag(ap, "--title", metavar="TEXT", required=True, help="short job title")
+    ap.add_argument("--job", metavar="FILE", required=True, help="job file copied verbatim as job note")
+    ap.add_argument("--full", action="store_true",
+                    help="job-seeded full program (Conductor writes config)")
+    ap.add_argument("--brief-file", metavar="F", help="--full only: Dan's shape Brief (UTF-8 file or -)")
+    ap.add_argument("--route", metavar="R", choices=ROUTES, help="worker route: fork | fresh | scouted")
+    prose_flag(ap, "--authority", metavar="TEXT", required=True, help="Dan's launch authority words")
+    prose_flag(ap, "--purpose", metavar="TEXT", required=True, help="Purpose card text for Dan")
+    prose_flag(ap, "--owed", metavar="TEXT", action="append", help="seed Owed item (repeatable, or 'none')")
     maps = ap.add_mutually_exclusive_group()
-    maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
-                      help="Project Maps: repeat --map, pass several handles, or use comma lists; duplicates collapse. "
-                           "Omitted: infer from repositories named in the job via the configured Project Maps location")
+    maps.add_argument("--map", action="extend", nargs="+", metavar="AP",
+                      help="Project Map(s), repeatable/comma (else infer)")
     maps.add_argument("--no-map", action="store_true", help="record no Project Maps; skip inference")
-    ap.add_argument("--fork-from", help="fork route: the Manager's own session id (the first line of context_status)")
-    ap.add_argument("--before", help="fork route: the message to fork before (default: the first message after the "
-                                     "session's latest user message)")
-    ap.add_argument("--worker", help=f"choose the fresh worker's agent explicitly (launcher fallback {DEFAULT_WORKER}); on "
-                     "the fork route, the fallback for a continuation that cannot fork again")
-    ap.add_argument("--worker-speed", choices=tuple(SOL_MODELS), help="choose fresh/scouted/fallback worker speed explicitly "
-                     "(no policy default; launcher fallback fast); "
-                     "forks still inherit the Manager's model and thinking")
-    ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default xhigh)")
-    ap.add_argument("--row", help="REQUIRED: the job's codebook row, the first worker's launch row (fresh and fork "
-                                  "routes) and policy.row, which the Conductor passes to the workers it starts: "
-                                  + oc_seat.ROW_HELP)
+    ap.add_argument("--fork-from", metavar="SID", help="fork route: Manager session id")
+    ap.add_argument("--before", metavar="MSG", help="fork route: message id to fork before")
+    ap.add_argument("--worker", metavar="AGENT",
+                    help=f"quick-* worker (fallback {DEFAULT_WORKER})")
+    ap.add_argument("--worker-speed", metavar="S", choices=tuple(SOL_MODELS),
+                    help="explicit speed: fast|standard (fallback fast)")
+    ap.add_argument("--worker-thinking", metavar="L", choices=oc_seat.VARIANTS,
+                    help="worker thinking: low..max (default xhigh)")
+    ap.add_argument("--row", metavar="CODE", help="REQUIRED codebook row (oc.sh stamp --rows)")
     conductor = ap.add_mutually_exclusive_group()
-    conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
-    conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS),
-                           help="run a Sol Conductor at this speed instead of the default Claude Conductor")
+    conductor.add_argument("--model", help=f"Conductor model (default {DEFAULT_MODEL})")
+    conductor.add_argument("--conductor-speed", metavar="S", choices=tuple(SOL_MODELS),
+                           help="Sol Conductor speed: fast|standard (not Claude)")
     thinking = ap.add_mutually_exclusive_group()
-    thinking.add_argument("--variant", choices=oc_seat.VARIANTS,
-                    help=f"the Conductor's thinking level (default {DEFAULT_VARIANT} for Claude, "
-                         f"{SOL_CONDUCTOR_VARIANT} for a Sol Conductor)")
-    thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
-    ap.add_argument("--continuations", help="accepted for older callers and ignored; quick programs have no worker-start cap")
-    ap.add_argument("--board", help="accepted for older callers; quick programs no longer have Board rows")
-    ap.add_argument("--session", help="the Manager session number for the workers' labels "
-                                      "(default scripts/.oc_config.json)")
-    ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
-    ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
-    ap.add_argument("--json", action="store_true",
-                    help="emit one compact Contract C JSON receipt as the last line of stdout")
+    thinking.add_argument("--variant", metavar="LVL", choices=oc_seat.VARIANTS,
+                          help=f"Conductor thinking: low..max (default {DEFAULT_VARIANT})")
+    thinking.add_argument("--conductor-thinking", metavar="L", dest="variant", choices=oc_seat.VARIANTS,
+                          help="alias for --variant")
+    ap.add_argument("--continuations", metavar="N", help="legacy no-op (no worker-start cap)")
+    ap.add_argument("--board", metavar="X", help="legacy no-op (no Board rows)")
+    ap.add_argument("--session", metavar="NNN", help="Manager stamp (default .oc_config.json)")
+    ap.add_argument("--dry-run", action="store_true", help="validate and print plan/root note; no writes")
+    ap.add_argument("--allow-gpt62", action="store_true",
+                    help="replay override: allow GPT-6.2 (OC_ALLOW_GPT62=1)")
+    ap.add_argument("--json", action="store_true", help="emit compact Contract C JSON receipt on last line")
     from oc_allocator_queue import queue_flags
     queue_flags(ap)
+    for act in ap._actions:
+        flag = act.option_strings[0] if act.option_strings else ""
+        if flag.endswith("-file") and act.help and "quoted heredoc" in act.help:
+            if len(flag) > 15:
+                act.metavar = "F"
+            act.help = f"UTF-8 file or - (stdin) for {flag[:-5]}"
+        elif flag.startswith("--queue-"):
+            field = flag.removeprefix("--queue-")
+            act.metavar = "CLS" if field == "class" else "TEXT"
+            act.help = f"optional allocator {field}"
     a = ap.parse_args(argv)
     want_json = bool(a.json)
     rec: dict = {"agent": "conductor"}

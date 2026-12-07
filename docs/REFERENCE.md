@@ -419,6 +419,54 @@ with known `--model` and `--variant`; an unknown identity stays unknown, not a r
 is quiet and no registry write is in progress. Copy/readback precedes root removal, so an
 interrupted move is completed by repeating that registry operation, never by launching again.
 
+## Steering: `oc.sh steer`
+
+`oc.sh steer` sends a message to a program's live Conductor or worker, a standing agent page, or a Manager
+conversation (`--manager`), labelled with its true sender.
+
+- **Targets:** give a positional program root or standing agent page (e.g. `[ap:Y3DWY2]`, omitted with `--manager`),
+  or `--manager [NNN|NNN-x|ID|current|inbox|primary]`. Bare `--manager` (or `current`) reaches the Manager on duty:
+  the inbox agent while it covers, else the current primary (a non-Manager naming the current primary by number also
+  reaches the inbox while it covers). `inbox` names the inbox agent itself; `primary` names the current primary itself,
+  never the inbox (used by watch and inbox batches; Seat allocator notices still route to the inbox while it covers).
+  Dan's steering rules decide (`oc.sh managers --help`). `--sid SID` overrides the registry lookup with an explicit
+  OpenCode `ses_…` (or unique prefix), Claude `cc-…` (exact or `cc-` + 8+ hex), or Antigravity `agy-…` (exact or
+  `agy-` + 8+ hex) session id.
+- **Message kinds & sender labels:** `--file FILE` reads UTF-8 text (`-` = stdin). `--rules` sends a ruling
+  (authority): from a Manager or its fork, relays Dan's ruling as `Dan rules:` (or with `--under [ap:X]`, the Manager's
+  own `Manager-Session-‹yours› rules, under [ap:X]:`, never Dan's; from the inbox agent only `[ap:9YT8P2]`, Dan's
+  standing permission); from a Conductor, its own ruling to its program's sessions only. With `--rules` alone (Dan's
+  ruling relayed), `--adds-file F` (`-` = stdin when `--file` is a file) appends the Manager's own reading below his
+  words under `Manager-Session-‹yours› adds (its reading, not Dan's):`. `--asks` (alias `--writes`) sends a non-ruling
+  message labelled as the sender's (`Manager-Session-‹yours› writes:`, `Conductor -NNN of [ap:P] writes:`,
+  `worker on [ap:S] writes:`). `--note` with `--note-id ID` records a quiet note in `📁 Working notes` and queues it
+  for the Conductor's next real wake without sending now (a retry with the same `--note-id` reuses the record and line;
+  Dan's words, rulings, and relayed questions still go at once). Fixed script identities: `--allocator` (`Seat allocator`,
+  never `--rules`), `--tripwire` (`Sentinel tripwire`, `--manager --asks` to the current primary only, up to 8,000
+  chars), and `--desk NNN` (`Desk-NNN`, `--rules` only with `--under DESK_PERMISSION` to a program, `--asks` to a
+  program or `--manager primary` up to 64,000 chars for whole stamped rulings; never Dan's). `--session NNN[-x]` sets a
+  Manager's stamp (else `scripts/.oc_config.json → manager_session`, else prompt; `--remember` writes it to
+  `scripts/.oc_config.json`; a session known not to be a Manager is labelled as itself and its `--session` is ignored
+  for a program or refused for a Manager).
+- **Recording & worker steers:** `--record` captures the steer as `📨 Steer · …` (`#prog-steer--expand`) in the
+  program's `📁 Working notes` else root (worker steer: under `--socket`, else ConductorState `in_flight`, else root;
+  Manager steer: in the target session's Dock; non-Manager to Manager: always recorded — worker, lead seat or helper
+  under its own socket, Conductor in Working notes else root). Dan's own words (`Dan rules:` / `Dan writes:`) and
+  Manager steers into a program (primary, sub-session, fork/forklift; own words, delegated rulings and adds below Dan's
+  words) are recorded with or without `--record`; the report door still gathers only Dan's words. For worker steers,
+  `--force` sends even if the worker is idle (normally refused because nobody awaits an idle worker), and
+  `--no-reminder` omits the one-line `steers_received` reminder appended to the message.
+- **Delivery, queueing, switches & dry run:** default steers at the next step boundary; `--queue` delivers only after
+  the current turn ends (on a mid-turn Claude target, watches locally up to `--max` seconds, default 3000: exit 2 still
+  mid-turn nothing sent, exit 5 host unavailable at deadline nothing sent; a worker also needs `--force`).
+  `--deliver-wait` sets the Claude delivery/acknowledgement observation window (default 120 s; still queued or
+  unacknowledged exits 0 with the receipt id, never resent) or OpenCode's observation window (default 4 s check within
+  a 60 s wall-clock cap). On Claude targets, `--model anthropic/M[#level]` and `--variant {low,medium,high,xhigh,max}`
+  switch the same conversation's model/thinking first, verified by readback (needs its turn closed, else `--queue`;
+  not implemented for OpenCode). `--dry-run` prints resolved session, status, and exact message without sending.
+  Optional allocator overlay flags (`--queue-class`, `--queue-care[-file]`, `--queue-note[-file]`,
+  `--queue-hold[-file]`, `--keep-hold`): see *The allocator overlay* below.
+
 ## The boom
 
 For burn rather than status, `oc.sh view --usage --since 6h` reads the SQLite ledger in seconds without a model
@@ -867,7 +915,8 @@ window share appears only when known; older answers report that the largest sing
 `Partial answer` labels a usable answer with an unchecked file, or one whose typed turn ended in attention or
 gone. `No new answer` names an exhausted role without a usable answer file; any previous saved answer stays available.
 Overrides, each flag beating its environment
-twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses): `--answer-agent` ·
+twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses, and an unsuffixed Claude
+model takes `xhigh`): `--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
 (the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), `--combiner-model` ·
 `OC_VIEW_COMBINER_MODEL`, `--check-model` · `OC_VIEW_CHECK_MODEL` (the answer checker the agents' ask lines name,
@@ -930,7 +979,8 @@ beside its model: `claude:‹login›` (the login the host record for that proce
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
 or reports and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
-small-root registry/name verification (not with `--no-workflowy`).
+small-root registry/name verification (not with `--no-workflowy`; with `--records`, `--verify-programs` is not entered
+because the cache-only records read replaces its live enrichment, printing `records: unknown` for an unreadable root).
 Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
 `oc.sh view --running --json` projects the same observation as one JSON envelope for the seat allocator: every
 active session with its `pool` (and `follows_active` on ChatGPT rows), `seat_role`/`agent`/`started_at`/
@@ -974,6 +1024,12 @@ Accounts served from export archives remain readable and are labelled `(archived
 `--full` requests `--bytes` tails for every owned session, excluding parked bases.
 `--sid` still selects exactly the requested session, children included;
 `--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
+Named-program modal and tail flags: `--modal {navigator,human,all,tags}` chooses what the modal renders (`navigator`
+default: only the Navigator's human accounts, falling back to every human account with a notice when none exists yet;
+`human`: every `🗣️ For the human` node `#prog-human`; `all`: raw GLIMPSE of the program root with Docks descended;
+`tags`: the `--tags` family slice, default `prog`, and giving `--tags` implies `--modal tags`; all but `all` are
+chronological created-ascending); `--tab` names the target Workflowy tab (default `BOOM`); `--no-modal` skips the modal
+push; `--show-tools` includes one-line tool-call markers in session tails.
 **Both backends:** Claude Code sessions (`cc-…`, on the headless host) appear wherever OpenCode sessions do. The host's
 records supply title, ownership links (program, socket, dispatching conductor) and live status (`busy`, `bg-wait` =
 only background tasks, `starting`, `recovering`, `unknown`, with the host's reasons); each session's native Claude Code
@@ -1285,10 +1341,12 @@ inbox work and unavailable backend reads are explicit. A fork bell that rang at 
 and a program bell does not follow a successor Conductor. Native Managers use the same waiter registry and typed
 Manager role. Their task inventory reports the native owner's actual coverage; a task whose command is not exposed
 does not invent a target or prove a matching wait. No restart required.
-The engine's watches are listed under their own heading: its keeper (live or down) and each program it watches, open
-or rang, with whether the keeper looks at it now. A start the engine watches counts as watched (`engine/watch`). They
-are read from the engine's store, never registered as a Manager's waiters. While the keeper runs, the Manager arms no
-doorbell of its own on a program it launches: the launch registered it with the engine.
+The engine's watches appear under their own heading: its keeper (live or down) and active open watches, while
+already-rang/idle watches collapse to one count line pointing to `oc.sh inbox_agent watches` (`--session` and
+`--manager` collapse all engine watches to that count line, and `--all` collapses Managers with no live doorbells). A
+start the engine watches still counts as watched (`engine/watch`). They are read from the engine's store, never
+registered as a Manager's waiters. While the keeper runs, the Manager arms no doorbell of its own on a program it
+launches: the launch registered it with the engine.
 
 ## Watch coverage and the primary's check-in
 
@@ -2451,6 +2509,26 @@ The Brief holds Dan's shape words for the Conductor alone. Full launches take th
 flags, but no `--route`, fork or worker flags; `--brief-file` is full-only. `--dry-run` shows the records and
 ignition without writes. `launch --seeded` only finishes a root `quick` created (`seed.kind: quick | job`);
 it no longer creates a full program or takes `--purpose` / `--owed`. Procedure: [ap:XUWU84].
+
+**Quick launch checks, creation order and flags (`oc.sh quick`):** everything is checked before the first write —
+`--row` codebook code (required; `oc.sh stamp --rows`), non-empty `--job` file (becomes the verbatim job note),
+`--route {fork,fresh,scouted}` (on `fork`, `--fork-from` names the Manager's own session id from `context_status` and
+`--before` defaults to the first message after its latest user message so the fork holds Dan's request and none of the
+turn in progress), `--parent` and every `--map` handle (repeatable, multiple values or comma lists, deduplicated;
+omitted maps infer from repositories named in the job via `project_maps_location`, `--no-map` skips inference;
+`policy.maps` stores all and `policy.map` keeps the first or null), optional `SkyView:` line in the job file (under
+`## Purpose` or above the first heading; resolves to `seed.skyview`, placeholder/none records none, unknown or two
+different handles refuse), Purpose/Owed card limits, and Claude host / quota / seat-cap checks for Claude workers
+(`quick-opus55-*`, `quick-fable51-*`, `quick-fable52-*`) or Claude Conductors (`--model anthropic/claude-…`). Writes
+then run in order: (1) local Anchor Dock root `⚡ QUICK PROGRAM · ‹title›` under `--parent` with the five program-root
+tags (`prog-root`, `sift-programs--expand`, `sift-sessions--suppress`, `curated--suppress`, `meta-meta--suppress`),
+unstarred, then its Purpose card before the job; (2) job `⚡ QUICK · ‹title›` (`prog-result`, verbatim job file);
+(3) on `fork`/`fresh`, the worker starts immediately before the Conductor (`scouted` starts no worker here); (4) root
+note (`program_interface`, `policy`, `quick_state`); (5) `oc_launch.py --seeded` adopts row 001 and binds the Conductor
+(if ignition is not confirmed, re-running the same launch binds or starts once and never creates a second Conductor).
+`--session` sets the Manager session stamp for workers' labels (default `scripts/.oc_config.json`), `--json` emits one
+compact Contract C JSON receipt as the last line of stdout, and `--continuations` / `--board` are accepted for older
+callers and ignored (quick programs have no worker-start cap and no Board rows).
 
 `oc.sh quick` launches a **GPT-6.1 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
 subscription; it stays awake in a background wait, which Sol Conductors have failed to do). **GPT speed has no

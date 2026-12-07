@@ -2731,78 +2731,59 @@ class _DeliverWait(argparse.Action):
 def build_parser() -> argparse.ArgumentParser:
     """The command line, shared by main() and in-process callers (oc_inbox_agent sends its batches and relays through
     it, so every label and route is this script's own). Keep explicit --deliver-wait distinct from backend defaults."""
-    ap = argparse.ArgumentParser(description="send a message to a program's live Conductor or worker, or to a Manager "
-                                             "session (--manager), labelled with its true sender")
-    ap.add_argument("program", nargs="?", help="program root or current standing agent page, e.g. [ap:Y3DWY2] "
-                                             "(omitted with --manager)")
-    ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
-                    help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
-                          "ses_…); no value (or `current`): the Manager on duty, the inbox agent while it covers, else "
-                          "the current primary. A non-Manager naming the current primary by number also reaches the "
-                          "inbox while it covers; `inbox`: the inbox agent itself; `primary`: the current primary "
-                         "itself, never the inbox agent (the watch's and the inbox agent's own batches; the "
-                         "allocator's notices go to the inbox agent while it covers); Dan's steering rules decide "
-                         "(`oc.sh managers --help`)")
-    ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
+    ap = argparse.ArgumentParser(
+        usage="oc.sh steer [program | --manager [T]] --file F (--rules | --asks | --note --note-id ID) [options]",
+        description="Send a labelled steer to a program, standing page, or Manager.",
+        epilog="Docs: docs/REFERENCE.md (Steering; The allocator overlay).",
+    )
+    ap.add_argument("program", nargs="?", help="program root or standing page (omit with --manager)")
+    ap.add_argument("--manager", metavar="TARGET", nargs="?", const="current",
+                    help="Manager: NNN, NNN-x, ID, current, inbox, primary")
+    ap.add_argument("--file", required=True, help="UTF-8 steer text file ('-' = stdin)")
     kind = ap.add_mutually_exclusive_group()   # one of them, or --note alone (main checks: a record note writes)
-    kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager (or its fork), "
-                                                           "relays Dan's as 'Dan rules:' (with --under, its own); from "
-                                                           "a Conductor, its own, to its program's sessions only")
+    kind.add_argument("--rules", action="store_true",
+                      help="ruling (Dan's, --under delegation, or Conductor's)")
     kind.add_argument("--asks", "--writes", action="store_true",
-                      help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
-                           "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
-                            "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
+                      help="non-ruling message labelled as sender's")
     ap.add_argument("--note", action="store_true",
-                    help="a record-only note for the program's Conductor (contract YTGG90 §6.7): recorded in its 📁 "
-                         "Working notes and queued for its next real wake, never sent now and no answer requested; "
-                         "needs --note-id. Dan's words, a ruling or a relayed question still go at once")
-    ap.add_argument("--note-id", metavar="ID", help="with --note: the note's stable id (a retry reuses it and adopts "
-                                                    "the same record and line)")
+                    help="record-only note queued for next wake (--note-id)")
+    ap.add_argument("--note-id", metavar="ID", help="stable id for --note (retries reuse record)")
     ap.add_argument("--adds-file", metavar="F",
-                    help="with --rules alone (Dan's ruling relayed): UTF-8 file holding your own reading of it, sent "
-                         "below his words in the same message under 'Manager-Session-‹yours› adds (its reading, not "
-                         "Dan's):'; '-' = stdin when --file is a file")
-    ap.add_argument("--allocator", action="store_true",
-                    help="speak as Seat allocator, not Dan, from any caller; never with --rules")
-    ap.add_argument("--tripwire", action="store_true",
-                    help="speak as Sentinel tripwire, not Dan (oc_tripwire's trip message): --manager --asks only, "
-                         "to the current primary itself (never the inbox's batch), up to 8,000 characters")
-    ap.add_argument("--desk", metavar="NNN",
-                    help="speak as Desk-NNN, the memory's Desk (oc_desk.py): --rules only with --under "
-                         "DESK_PERMISSION, to a program; --asks to a program or --manager primary (there up to "
-                          f"{DESK_CAP:,} characters, for whole stamped rulings); never Dan's")
-    ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
-                                                      "delegation X names, 'Manager-Session-‹yours› rules, under "
-                                                      "[ap:X]:' (never Dan's); from the inbox agent, only "
-                                                      f"{INBOX_PERMISSION}, its own ruling under Dan's standing "
-                                                      "permission")
-    ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix), Claude Code `cc-…` "
-                                  "(exact, or cc- plus 8+ hex), or Antigravity `agy-…` (exact, or agy- plus 8+ hex); "
-                                  "overrides the registry lookup")
-    ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
-    ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: under the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root). Dan's own words (Dan rules: / Dan writes:) and Manager steers (primary, sub-session or its fork/forklift; own words, delegated rulings and adds below Dan's words) into a program are recorded with or without it; the report door still gathers only Dan's words")
-    ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
-    ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
-    ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
-    ap.add_argument("--queue", action="store_true", help="deliver only after the session's current turn ends (default: steer, taken at its next step boundary). "
-                                                          "A Claude Code session mid-turn: watch here and send the moment its own turn ends (a worker also needs --force)")
-    ap.add_argument("--max", type=float, default=CLAUDE_QUEUE_MAX,
-                    help=f"Claude Code targets with --queue: seconds to watch for the turn to end (default {CLAUDE_QUEUE_MAX:.0f}); "
-                         "exit 2 = still mid-turn, nothing sent; exit 5 = UNKNOWN, host unavailable at the deadline, nothing sent")
+                    help="with --rules: Manager's reading below Dan's (- stdin)")
+    ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator (never --rules)")
+    ap.add_argument("--tripwire", action="store_true", help="speak as Sentinel tripwire (--manager --asks)")
+    ap.add_argument("--desk", metavar="NNN", help="speak as Desk-NNN (--rules needs --under)")
+    ap.add_argument("--under", metavar="AP", help="with --rules: Manager/inbox delegation [ap:X]")
+    ap.add_argument("--sid", help="explicit session id (ses_… / cc-… / agy-…)")
+    ap.add_argument("--session", metavar="NNN", help="Manager stamp NNN[-x] (default .oc_config.json)")
+    ap.add_argument("--remember", action="store_true", help="save --session into scripts/.oc_config.json")
+    ap.add_argument("--record", action="store_true", help="capture steer AP in Working notes / socket / Dock")
+    ap.add_argument("--socket", metavar="AP", help="worker steers: socket AP for --record")
+    ap.add_argument("--force", action="store_true", help="worker steers: send even if idle")
+    ap.add_argument("--no-reminder", action="store_true", help="worker steers: omit steers_received reminder")
+    ap.add_argument("--queue", action="store_true", help="deliver after current turn ends (Claude waits)")
+    ap.add_argument("--max", metavar="SEC", type=float, default=CLAUDE_QUEUE_MAX,
+                    help=f"Claude --queue wait seconds (default {CLAUDE_QUEUE_MAX:.0f})")
     ap.set_defaults(deliver_wait_explicit=False)
-    ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT, action=_DeliverWait,
-                     help=f"Claude Code targets: seconds to watch a mid-turn steer's delivery, or an idle send's "
-                          f"acknowledgement (default {CLAUDE_DELIVER_WAIT:.0f}); still queued or unacknowledged after "
-                          "it = exit 0 with the receipt id, never resent. OpenCode: an explicit delivery observation "
-                          "window; by default the existing 4 s check shares a 60 s wall-clock cap with the send")
-    ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
-    ap.add_argument("--model", help="Claude Code targets: switch the same conversation to anthropic/M[#level] first "
-                                    "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")
-    ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
-                     help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
+    ap.add_argument("--deliver-wait", metavar="SEC", type=float, default=CLAUDE_DELIVER_WAIT, action=_DeliverWait,
+                    help=f"delivery/ack wait sec (CC {CLAUDE_DELIVER_WAIT:.0f}; OC 4/60 cap)")
+    ap.add_argument("--dry-run", action="store_true", help="preview target, status and message; send nothing")
+    ap.add_argument("--model", help="Claude: switch model anthropic/M[#lvl] first")
+    ap.add_argument("--variant", metavar="LVL", choices=("low", "medium", "high", "xhigh", "max"),
+                    help="Claude: switch thinking (low..max) first")
     from oc_allocator_queue import queue_flags
     queue_flags(ap, keep=True)
+    for act in ap._actions:
+        flag = act.option_strings[0] if act.option_strings else ""
+        if flag.startswith("--queue-") and flag.endswith("-file"):
+            act.metavar = "F"
+            act.help = f"UTF-8 file or - (stdin) for {flag[:-5]}"
+        elif flag.startswith("--queue-"):
+            field = flag.removeprefix("--queue-")
+            act.metavar = "CLS" if field == "class" else "TEXT"
+            act.help = f"optional allocator {field}"
+        elif flag == "--keep-hold":
+            act.help = "keep allocator hold across resume"
     return ap
 
 

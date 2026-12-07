@@ -710,7 +710,7 @@ def test_a_managers_foreground_find_wait_stops_early_and_says_background(fake_se
     assert find.run_find(find_args(wait=540)) == 0
     line = capsys.readouterr().out
     assert fake_seat["seconds"] == [30]
-    assert "--wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+    assert "--wait 3000` in bg (Bash run_in_background: true" in line and "stops at 30 s" in line
 
 
 def test_manager_background_search_and_reattach_end_cleanly_but_a_broken_finder_does_not(fake_seat, capsys, monkeypatch):
