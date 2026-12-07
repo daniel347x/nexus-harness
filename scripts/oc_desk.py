@@ -230,9 +230,9 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
 
 # @beacon[
 #   id=opc-memory@desk_run,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Validates a batch marks standing role targets unaccepted and starts one real fresh Desk seat returning desk-run/1 at once; its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
+#   comment=desk run, the Desk's start (the engine's keeper pass waits for it synchronously, up to 120 s): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat, returning desk-run/1 once it has started; no nexus-data lock and no Git write. Its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None):
     if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
@@ -373,7 +373,7 @@ def ingest_level5(cfg):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Check caller draft and evidence, stamp attention, commit the ruling and send through its existing route; retain failed or uncertain delivery as a nonzero outcome with its receipt and best-effort ingest. Explicit dry run commits and sends nothing.,
+#   comment=Check caller draft and evidence (the quotation check opens the index read-write), allocate the DR id, stamp attention, commit the ruling through MemoryWriter (writer.lock, a try every 2 s up to 900 s; Busy exits 1 with the id spent and nothing persisted or sent), then send through its existing route and record the receipt in run.json, then wait for the level-5 ingest child (ingest_level5, up to 900 s; skipped while the timer's ingest runs) before returning. Failed or uncertain delivery is a nonzero outcome. Explicit dry run commits and sends nothing.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None, attention=None):
     """Commit before delivery; retain both unsent failures and query-only uncertain Sends in the run receipt."""
@@ -461,6 +461,12 @@ def ruling_files(cfg):
     return git(cfg["nexus_data"], "ls-files", "--", "memory/rulings/**/*.md").splitlines()
 
 
+# @beacon[
+#   id=opc-memory@desk_read_rulings,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Committed rulings at HEAD, no lock. With no selector (cmd_fate, cmd_finish, cmd_cards, cmd_settled): git ls-files of memory/rulings, then one git show per ruling ever written, a read that grows with every ruling. since_day skips older day folders after the full listing; ruling_id (cmd_explain, history by id) lists one day folder and reads one file.,
+# ]
 def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None):
     """Every committed ruling at HEAD as (path, ruling). since_day ("YYYYMMDD") skips the day folders before it.
     ruling_id reads only its exact committed file, without listing or parsing the other rulings.
@@ -520,7 +526,7 @@ def sync_receipts(cfg, path, run, *, writer=None):
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Finish the run and queue its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
+#   comment=Finish the run: sync its receipts through MemoryWriter (writer.lock), read every committed ruling to find this run's, and queue its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None):
     """Finish and sync; retry unsent notices without repeating confirmed or uncertain Sends or report enrollment."""
@@ -1084,7 +1090,7 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None):
 #   id=opc-memory@desk_fate,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Finds a committed ruling then merges only its state selected fate key and note inside MemoryWriter's locked prepare preserving receipts reports and other fate keys; emits the merged state and fate.,
+#   comment=desk close, confirm, overrule, wipe: finds its ruling by reading every committed ruling (read_rulings with no selector: one git show per ruling ever written) and picking the id, then merges only its state, selected fate key and note inside MemoryWriter's locked prepare (writer.lock, a try every 2 s up to 900 s), re-read at HEAD, preserving receipts, reports and other fate keys; emits the merged state and fate.,
 # ]
 def cmd_fate(args, cfg, *, caller_details=None, writer=None):
     """Change only this command's fate fields in the locked current ruling."""
@@ -1353,7 +1359,7 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure; finished unsynced receipts are recovered by writing commands, never by the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
+#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure (a MemoryWriter Busy is an exit 1 FAILED). Before a writing command by a Desk, Manager or terminal caller it reads the run.json of every Desk run folder ever written and syncs each finished, unsynced run through MemoryWriter, a writer.lock wait before the command's own; never for the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
 # ]
 def main(argv=None):
     args = build_parser().parse_args(argv)
