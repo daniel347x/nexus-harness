@@ -161,7 +161,7 @@ class Rig:
         def ready_or_failed():
             record = self.record() or {}
             # A failed native setup (e.g. an MCP preload deadline) closes itself; name it rather than time out.
-            assert record.get('state') != 'setup failed', f"native setup failed: {record.get('terminal_error')}"
+            assert not record.get('start_failure'), f"native setup failed: {record.get('terminal_error')}"
             return idle_blocker(record) is None
         ready = self.wait('setup ready', ready_or_failed, 180)
         self.bindings.add(self.binding())
@@ -176,9 +176,11 @@ class Rig:
 
     def settled(self, mid):
         """The input's prompt reply arrived and the latest Stop says the session is fully idle."""
+        record = self.record()
+        assert not record.get('terminal_error'), f"The native measurement turn failed: {record['terminal_error']}"
         stops = [h for h in self.hooks() if h['event'] == 'Stop']
         return bool(self.receipt(mid).get('responded') and stops and stops[-1]['fully_idle'] is True
-                    and idle_blocker(self.record(), include_tasks=True) is None)
+                    and idle_blocker(record, include_tasks=True) is None)
 
     def close(self, *, protected, timeout=30.0):
         params = ({'only_if_idle': True} if protected

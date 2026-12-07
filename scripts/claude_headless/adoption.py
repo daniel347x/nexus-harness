@@ -249,11 +249,17 @@ def build(host, record, alive):
             closing = alive and store.db.execute("SELECT 1 FROM events WHERE sid=? AND generation=? "
                 "AND kind='stdin_closed' LIMIT 1", (sid, generation)).fetchone() is not None
             values = {'owner': 'host', 'state': restored_state(record, closing)}
+            if closing:
+                from session_card import _close
+                values['close'] = {**_close(record.get('close'), generation), 'state': 'closing',
+                                   'step': 'rpc', 'generation': generation}
             if alive:
                 values['observation_transition'] = None
                 if not closing:
                     values.update(close_reason=None, collected_settled_age_seconds=None, collection_proof=None)
-                    if (record.get('close') or {}).get('state') == 'closing':
+                    if ((record.get('close') or {}).get('state') == 'closing'
+                            or record.get('state') == 'input_closing'
+                            or record.get('state_before_infrastructure_error') == 'input_closing'):
                         values['close'] = {'state': 'none', 'generation': generation}
                         session.event('close_not_written', {'reason': 'no stdin_closed journal; nothing is reissued'})
                     if record.get('state_before_infrastructure_error') == 'input_closing':

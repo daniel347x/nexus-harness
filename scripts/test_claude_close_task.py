@@ -78,3 +78,37 @@ def test_claude_raises_one_close_stuck_then_only_waits(monkeypatch):
         await asyncio.wait_for(asyncio.shield(task), 2)
         assert record['close']['state'] == 'closed' and record['items'][0]['disposed']
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('journaled', [False, True])
+def test_adoption_uses_the_eof_journal_even_for_a_legacy_close_record(tmp_path, journaled):
+    from claude_headless.store import Store
+    from test_claude_adoption import (
+        Scratch, caught_up, host_frames, host_store_record, rows_of, serving, write_record)
+
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        record = host_store_record(scratch, row)
+        record.pop('close', None)
+        record.update(state='input_closing', close_reason='manual')
+        write_record(scratch, record)
+        store = Store(scratch.root)
+        store.event(record['native_uuid'], 1, 'input_close_authorized', {'reason': 'manual'})
+        if journaled:
+            store.event(record['native_uuid'], 1, 'stdin_closed')
+        store.db.close()
+
+        async def scenario():
+            async with serving(scratch) as owner:
+                session = owner.sessions[row['native_uuid']]
+                await caught_up(owner, session)
+                assert session.record['close']['state'] == ('closing' if journaled else 'none')
+                if journaled:
+                    assert session.input_ended.is_set() and session.sid in owner.close_tasks
+                else:
+                    assert rows_of(owner, session.sid, 'close_not_written')
+                assert not [frame for frame in host_frames(row)
+                            if frame.get('request', {}).get('subtype') == 'end_session']
+        asyncio.run(scenario())

@@ -3085,6 +3085,7 @@ class Runtime:
             if not await asyncio.to_thread(close_task._alive, record):
                 raise SendBusy('gone', 'the witnessed frontend is absent; its census and owner re-read end it by rule')
             session = Native(self, record, None, None)  # terminate by witness, never a second native writer
+            self.sessions[sid] = session  # Send can now give the same typed closing answer throughout the act.
         async with session.command_lock:
             record = session.record
             if (record.get('close') or {}).get('state') in ('closing', 'closed'):

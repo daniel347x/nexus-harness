@@ -2,8 +2,13 @@
 import asyncio
 import copy
 import hashlib
+import os
 from pathlib import Path
+import secrets
 import signal
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -92,6 +97,7 @@ def test_a_caller_timeout_does_not_cancel_the_host_close(feed, monkeypatch, tmp_
         leave.set()
         await task
         assert session.record['close']['state'] == 'closed'
+        assert session.record['close']['decider']['kind'] == 'unknown'
         assert session.record['close']['finished_by'] == 'sigterm'
         assert signals == [signal.SIGTERM]
         assert session.sid not in feed.sessions
@@ -360,4 +366,123 @@ def test_release_stuck_is_one_item_and_ends_when_the_entry_releases(feed, monkey
         close_task.release_tick(feed)
         assert session.record['release']['released_at'] is not None
         assert session.record['items'][0]['disposed']['how'] == 'cause_gone'
+    asyncio.run(scenario())
+
+
+def test_terminate_by_witness_includes_a_bound_lock_holder(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        session.record.update(owner='unknown', context_binding_hash='fixture hash')
+        session.save()
+        feed.sessions.pop(session.sid)
+        child = {'pid': 101, 'start_ticks': '888', 'state': 'S', 'command': 'bound helper'}
+        live, signals = {101: child}, []
+        monkeypatch.setattr(census, 'by_binding', lambda *a, **k: {
+            'processes': list(live.values()), 'defunct_children': [],
+            'lock_holders': [{'pid': 101, 'binding': True}] if live else []})
+        monkeypatch.setattr(census, '_stat', lambda pid: live.get(pid))
+
+        def frontend(proof, sig):
+            signals.append((proof['pid'], sig))
+            session.process.exit()
+            return True
+
+        def bound(row, binding_hash, env_name, sig):
+            assert (binding_hash, env_name) == ('fixture hash', 'AGY_CONTEXT_BINDING')
+            signals.append((row['pid'], sig))
+            live.pop(row['pid'])
+            return True
+
+        monkeypatch.setattr(close_task, '_signal', frontend)
+        monkeypatch.setattr(census, '_signal_bound', bound)
+        answer = await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        assert answer['closed'] and answer['card']['process']['absence_proved']
+        assert signals == [(PROOF['pid'], signal.SIGTERM), (101, signal.SIGTERM)]
+    asyncio.run(scenario())
+
+
+def test_the_census_ends_an_orphan_holding_an_absent_frontends_lock(tmp_path):
+    """The agy-b4b70b5c shape, with an owned Python child rather than a real Neon seat."""
+    from claude_headless.antigravity import owner_evidence
+    lock, marker = tmp_path / 'owner.lock', tmp_path / 'locked'
+    binding = secrets.token_urlsafe(32)
+    child_code = (
+        'import fcntl, os, pathlib, sys, time\n'
+        'fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n'
+        'fcntl.flock(fd, fcntl.LOCK_EX)\n'
+        'pathlib.Path(sys.argv[2]).touch()\n'
+        'time.sleep(60)\n')
+    process = subprocess.Popen([sys.executable, '-c', child_code, str(lock), str(marker)],
+        env={**os.environ, 'AGY_CONTEXT_BINDING': binding})
+    record = {'host_uuid': 'fixture', 'generation': 1, 'run_dir': str(tmp_path), 'pid': 2 ** 30,
+              'process_witness': {**PROOF, 'pid': 2 ** 30},
+              'context_binding_hash': hashlib.sha256(binding.encode()).hexdigest()}
+    try:
+        until = time.monotonic() + 3
+        while not marker.exists() and time.monotonic() < until:
+            time.sleep(.01)
+        assert marker.exists()
+        before = census.snapshot(record)
+        assert any(row['pid'] == process.pid for row in before['processes'])
+        assert owner_evidence(record)['lock_held'] is True
+        outcomes = census.end_orphans(record)
+        process.wait(timeout=3)
+        assert outcomes == [{'pid': process.pid, 'start_ticks': before['processes'][0]['start_ticks'],
+                             'outcome': 'ended'}]
+        evidence = owner_evidence(record)
+        assert evidence['process_absent'] and evidence['lock_held'] is False
+        assert census.snapshot(record)['processes'] == []
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=3)
+
+
+def test_an_unwitnessed_abandoned_generation_signals_nothing(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+        session.process = None
+        session.record.update(process_witness=None, pid=None, close_pending='abandoned')
+        monkeypatch.setattr(close_task, '_alive', lambda record: False)
+        monkeypatch.setattr(close_task, '_signal', lambda *a: pytest.fail('An unwitnessed process was signalled.'))
+        await close_task.start(feed, session, first_step='terminate')
+        assert session.record['close']['state'] == 'closed'
+        assert session.record['close']['finished_by'] == 'abandoned'
+        assert session.record['close']['decider']['ref'] == 'abandoned' and calls == []
+    asyncio.run(scenario())
+
+
+def test_a_prior_generation_finishes_release_without_overwriting_the_resume(feed, monkeypatch, tmp_path):
+    async def scenario():
+        from claude_headless.card_writer import neon_card
+        from session_card import item
+        old, _ = native(feed, monkeypatch, tmp_path)
+        old.process.exit()
+        old.record.update(owner='gone', exited_at=0)
+        close_task.begin_release(feed, old)
+        old._release_drained = True
+
+        def stuck():
+            raise OSError('A fixture reader is still held.')
+
+        old.process.close_readers = stuck
+        close_task.release_tick(feed)
+        record = copy.deepcopy(old.record)
+        record.update(generation=2, owner='owned', state='ready',
+                      close={'state': 'none', 'generation': 2}, last_input_uuid='new input')
+        record['items'].append(item(record['execution_id'], 2, 'work_cut_by_close', raised_at=10))
+        put(feed, record)
+        resumed = Native(feed, record, None, None)
+        feed.sessions[resumed.sid] = resumed
+        close_task.release_tick(feed)
+        assert neon_card(record, source={})['process']['unreleased_generations'] == 1
+        old.process.close_readers = lambda: None
+        close_task.release_tick(feed)
+        stored = feed.store.agy_get('execution', old.sid)
+        assert (stored['generation'], stored['owner'], stored['state'], stored['last_input_uuid']) == (
+            2, 'owned', 'ready', 'new input')
+        assert stored['close']['state'] == 'none'
+        assert neon_card(record, source={})['process']['unreleased_generations'] == 0
+        assert any(row['reason'] == 'work_cut_by_close' for row in stored['items'])
+        assert feed.sessions[resumed.sid] is resumed
     asyncio.run(scenario())

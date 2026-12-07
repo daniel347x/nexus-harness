@@ -23,6 +23,19 @@ def _neon(session):
     return 'host_uuid' in session.record
 
 
+def _merge_items(current, record):
+    """A late release changes its own items without losing a later hook or collector item."""
+    rows = copy.deepcopy(current.get('items') or [])
+    index = {(tuple(row['key']), row['raised_at']): row for row in rows}
+    for row in record.get('items') or ():
+        key = (tuple(row['key']), row['raised_at'])
+        if key not in index:
+            rows.append(copy.deepcopy(row))
+        elif row.get('disposed') is not None:
+            index[key]['disposed'] = copy.deepcopy(row['disposed'])
+    current['items'] = rows
+
+
 def _save(session):
     record = session.record
     store = getattr(session, 'store', None)
@@ -36,12 +49,19 @@ def _save(session):
             active = getattr(owner, 'sessions', {}).get(session.sid)
             if active is not None and active.record.get('generation') == current['generation']:
                 current = active.record
-            release = current.setdefault('release', {'generation': current['generation'],
-                'outstanding': [], 'released_at': None})
-            previous = [row for row in release.get('previous') or () if row['generation'] != record['generation']]
-            if record.get('release'):
-                previous.append(copy.deepcopy(record['release']))
+            release = current.get('release') or {}
+            previous = [row for row in release.get('previous') or () if row.get('outstanding')
+                        and row['generation'] != record['generation']]
+            if release.get('generation') != current['generation']:
+                if release.get('outstanding') and release.get('generation') != record['generation']:
+                    previous.append({key: copy.deepcopy(value) for key, value in release.items() if key != 'previous'})
+                release = current['release'] = {'generation': current['generation'],
+                    'outstanding': [], 'released_at': None}
+            if (record.get('release') or {}).get('outstanding'):
+                previous.append({key: copy.deepcopy(value) for key, value in record['release'].items()
+                                 if key != 'previous'})
             release['previous'] = previous
+            _merge_items(current, record)
             if _neon(session):
                 store.agy_put('execution', session.sid, current)
             else:
@@ -56,7 +76,7 @@ def _save(session):
                 session._release_saved_state = (current.get('state'), current.get('owner'))
             if record.get('start_failure'):
                 current['start_failure'] = copy.deepcopy(record['start_failure'])
-            current['items'] = record.get('items') or current.get('items') or []
+            _merge_items(current, record)
             if _neon(session):
                 store.agy_put('execution', session.sid, current)
             else:
@@ -81,6 +101,8 @@ def _close(session, **changes):
              'requested_at': time.time(), 'closed_at': None, **(record.get('close') or {})}
     if value['state'] == 'none':
         value.update(state='closing', step='rpc', requested_at=time.time())
+    if value.get('decider') is None:
+        value['decider'] = decider('unknown')
     value.update(changes)
     record['close'] = value
     _save(session)
@@ -224,8 +246,12 @@ def begin_release(owner, session):
     _state(owner)
     key = (session.sid, session.record['generation'])
     if key not in owner.releasing:
+        prior = session.record.get('release') or {}
+        previous = [copy.deepcopy(row) for row in prior.get('previous') or () if row.get('outstanding')]
+        if prior.get('generation') != session.record['generation'] and prior.get('outstanding'):
+            previous.append({key: copy.deepcopy(value) for key, value in prior.items() if key != 'previous'})
         session.record['release'] = {'generation': session.record['generation'],
-                                    'outstanding': list(ENTRIES), 'released_at': None}
+                                    'outstanding': list(ENTRIES), 'released_at': None, 'previous': previous}
         session._release_drained = False
         owner.releasing[key] = session
         _save(session)
