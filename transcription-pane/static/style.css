@@ -16,7 +16,8 @@ header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 /* The login command uses the title's width, not another slot in the desktop header. */
 .title { display: flex; flex-direction: column; align-items: flex-start; align-self: flex-start; gap: 1px; font-weight: 700; font-size: 15px; line-height: 1.1; }
 .neon-login-actions { display: flex; align-items: center; gap: 2px; }
-#neon-login-copy, #neon-open-check { padding: 1px 2px; font-size: 10px; line-height: 1.2; font-weight: 400; white-space: nowrap; }
+#neon-login-copy, #neon-open-check, #claude-open-check { padding: 1px 2px; font-size: 10px; line-height: 1.2; font-weight: 400; white-space: nowrap; }
+#neon-open-check, #claude-open-check { min-width: 5.5ch; font-variant-numeric: tabular-nums; }
 #neon-login-copy[data-neon-glow="true"] {
   --g: var(--neon-glow, 0);
   position: relative;
