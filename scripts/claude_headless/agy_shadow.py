@@ -216,9 +216,8 @@ def _source_settled(text):
 
 def nothing_new(store, sid, generation, record):
     """§5.6: a job that brings nothing new applies nothing. Nothing new means no new row and no changed put, with
-    the source's offset, pending, prefix_ok, reconciled and reason as stored. The source's observation stamp and
-    the execution record's context report (whose clock and age move with every computation) are not news when
-    everything they are computed from is unchanged."""
+    the source's offset, pending, prefix_ok, reconciled and reason as stored: only the source's observation stamp
+    may differ. (The execution record carries no context report: ``card_body`` computes it, DECISION [ap:MBACWL].)"""
     observation, effects, files = changed_puts(store, sid, generation)
     if observation or effects or files or any(entry[0] == 'raw' for entry in store.log):
         return False  # a capture append, or a cut of an uncommitted capture tail, is an effect
@@ -229,11 +228,7 @@ def nothing_new(store, sid, generation, record):
     stored_record = store.stored_text('execution', sid)
     if stored_record is None:
         return False
-    before = json.loads(stored_record)
-    if 'context_report' not in before and 'context_report' in record:
-        return False  # the first stored report is news
-    changed = set(_record_keys(before, record)) - {'context_report'}
-    return not changed
+    return not _record_keys(json.loads(stored_record), record)
 
 
 class Unit:

@@ -185,11 +185,6 @@ class Fixture:
                 body.pop('arrival_at', None)
             if kind == 'source':
                 body.pop('observed_at', None)
-            if kind == 'execution':
-                report = body.get('context_report') or {}
-                for name in ('clock', 'age_seconds', 'arrival_at', 'as_of'):
-                    report.pop(name, None)
-                (report.get('source') or {}).pop('observed_at', None)
             out[(kind, key)] = body
         return out
 
@@ -1288,7 +1283,7 @@ def test_the_loop_spies_see_a_sequence_run_on_the_loop(tmp_path):
         with LoopSpies(fx) as spies:
             fx.boundary()
         names = {name for name, _ in spies.calls}
-        assert {'reconcile_owned', 'observe', 'reconcile', 'context_report'} <= names
+        assert {'reconcile_owned', 'observe', 'reconcile', 'reconcile_receipts'} <= names
     finally:
         fx.close()
 

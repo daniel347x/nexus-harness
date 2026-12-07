@@ -25,14 +25,16 @@ flowchart TD
     subgraph CORE["Host core loop"]
         AR["agy_reads.answer: state, list (filter required), changes, select, unbound context; stored rows only, never writes, never computes a card"]
         RT["Runtime.dispatch: launch, send, close, fork, resume, load, bound context, _hook, _hook_emitted"]
-        RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence, at native boundaries"]
+        RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence: the live session at a native boundary; a shadow view for the observer"]
+        OB["Runtime.observer_tick: one request a tick; Runtime.apply_frame applies a shadow job's frames, each checked against records_version"]
         SC["Runtime.store_card: compare-and-set on agy_versions.version"]
         BF["Host.lifecycle_tick: Runtime.backfill_tick, one marked execution a tick"]
         LEGACY["inputs, events, turn_reply, receipt: stored reads still on Runtime (R3, R4)"]
     end
     PUB["Runtime.card_publisher: card_body and its context report in a worker thread, own read-only connection"]
+    SH["agy_observer_worker process: the stat, then reconcile_owned on a shadow view (read-only snapshot, buffered puts); frames of at most 200 puts and 1 MiB; one job at a time; killed and restarted when a job stalls"]
     subgraph DB["host.sqlite3: one writer, the core"]
-        T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0"]
+        T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0; triggers move records_version"]
         T2["agy_cards: one stored card per execution, at its version"]
         T3["agy_backfill: persistent card marks; agy_meta.derived_version"]
     end
@@ -57,6 +59,9 @@ flowchart TD
     BF --> PUB
     PUB --> SC --> T2
     SC -->|"new version; clears the mark"| T3
+    OB -->|"next candidate"| SH
+    SH -->|"frames, records_version read"| OB
+    OB -->|"agy_put_encoded: marks the card as any write does"| T1
 ```
 
 All Antigravity requests reach the core loop, not the Claude Reader processes; the
@@ -67,8 +72,9 @@ card or report (N1). Observation happens only at native boundaries, in
 `Native.exited` and a fork's source session. A changed `Store.agy_put` marks the
 execution's card in its own transaction; the card publisher computes it off the loop and
 stores it by compare-and-set. Until it does, reads answer `phase: unknown` with
-`card_pending` or `card_stale`. The owner-side observer that completes evidence landing
-after a session's last boundary is R2-observer's, not in this diagram yet.
+`card_pending` or `card_stale`. Evidence that lands after a session's last boundary is
+completed by the owner-side observer (below): its worker process runs the same
+`reconcile_owned` on a shadow view, and the loop only applies the result in checked frames.
 
 Synchronous parsing, JSON decoding, file I/O and ordinary commit syncs at native
 boundaries still occupy the core loop. Async lifecycle operations also run there, but
