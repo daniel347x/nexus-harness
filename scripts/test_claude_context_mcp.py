@@ -313,7 +313,7 @@ def test_bound_host_dictionary_arrives_as_text_and_structured_content(adapters, 
     assert result['structuredContent'] == HOST_DICTIONARY
     calls = host.calls()
     assert len(calls) == 1
-    assert calls[0] == {'method': 'context_status',
+    assert {k: v for k, v in calls[0].items() if k != 'caller'} == {'method': 'context_status',  # P1 §5.1's label
                         'params': {'execution_id': BOUND_UUID, 'binding': BINDING_TOKEN}}
     talk.close()  # stdin stays OPEN through the whole handshake above
     assert process.returncode == 0
@@ -404,7 +404,7 @@ def test_new_context_child_waits_for_successor_with_unchanged_binding(adapters, 
     try:
         response = talk.call_tool()
         assert response['result']['structuredContent'] == HOST_DICTIONARY
-        assert opened[0].calls() == [{'method': 'context_status',
+        assert [{k: v for k, v in c.items() if k != 'caller'} for c in opened[0].calls()] == [{'method': 'context_status',
             'params': {'execution_id': BOUND_UUID, 'binding': BINDING_TOKEN}}]
     finally:
         timer.join(2)

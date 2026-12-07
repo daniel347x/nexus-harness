@@ -53,7 +53,7 @@ flowchart TD
         MCP["agy_context_mcp: explicit context_status call"]
     end
 
-    IPC["Unix socket: one request per connection<br/>method and params; no caller label"]
+    IPC["Unix socket: one request per connection<br/>method, params and the caller label"]
     FRONT["Host front door"]
     READER["Claude Reader process: catalog, state and replay reads"]
     CORE["Host core asyncio loop"]
@@ -251,17 +251,24 @@ are not implemented; neither capture nor a completed waiter reaps them.
 
 ## What the existing measurements can attribute
 
-The shared client and App adapter send only `method` and `params`. The host
-checks the Unix peer's UID but does not retain the peer PID as a caller label.
-`metrics.VerbCounters.begin` keys counters by the top-level `method` only:
-all Neon operations share `antigravity`. Reader handoffs have separate aggregate
-counters, not per-caller rates. Native model `call_timing.py` measures model
-calls and is not a host-IPC caller log.
+Every packet writer sends `method`, `params` and a `caller` label (P1
+[ap:NQ6Z23] §5.1): the shared client `OC_HOST_CALLER` or its entry script's stem
+(`oc_seat`, `hook`, `context_mcp`, `oc_engine` for the keeper), the App `app`,
+`oc_vitals`, `oc_tripwire`, the rig `callers`; a label refuses nothing.
+`metrics.VerbCounters.begin` counts each core request by its top-level `method`,
+by operation (`health.verbs_by_operation`: `antigravity.<operation>` for an
+advertised Neon operation) and by caller (`health.verbs_by_caller`; a missing
+label is `(unlabelled)`, a malformed one `(invalid)`), each map at most 64 keys.
+The peer PID (`SO_PEERCRED`) is kept only on `health.slow_steps` entries, beside
+their `operation` and `caller`. Reader handoffs have separate aggregate counters,
+not per-caller rates. Native model `call_timing.py` measures model calls and is
+not a host-IPC caller log. This counting is host code: a host started before it
+has none, and a process started before the labels counts as `(unlabelled)`.
 
-Two host-health samples can therefore establish total verb deltas and core
-work, while `ps` identifies resident processes and their loaded commit paths.
-They cannot retrospectively assign those deltas to the App, engine, History,
-waiters, hooks or MCP tools, or split Neon state from stored reads. A process
-count is not a request-rate measurement. Any census must label those gaps,
+Two host-health samples on a labelling host therefore establish core deltas per
+operation and per caller, while `ps` identifies resident processes and their
+loaded commit paths. They still cannot assign Reader-answered reads to a caller,
+or anything before the host loaded the counters. A process count is not a
+request-rate measurement. Any census must label those gaps,
 keep source-derived ceilings separate from live measurements, and compare
 resident files with published source before claiming the live code is current.

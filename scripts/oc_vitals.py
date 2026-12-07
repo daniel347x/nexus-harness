@@ -235,7 +235,7 @@ def host_health(path=HOST_SOCKET, wait=LOCAL_WAIT):
     answer, its size, and the round trip in ms. The host answers it on its core loop in about 3 ms."""
     started = time.monotonic()
     deadline = started + wait
-    request = json.dumps({"method": "health", "params": {}}).encode("utf-8")
+    request = json.dumps({"method": "health", "params": {}, "caller": "oc_vitals"}).encode("utf-8")  # P1 §5.1
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(wait)
         sock.connect(str(path))

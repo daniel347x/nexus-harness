@@ -246,7 +246,7 @@ def test_host_health_speaks_the_framed_protocol(tmp_path):
     result, size, elapsed = v.host_health(path, wait=2)
     thread.join()
     server.close()
-    assert seen["request"] == {"method": "health", "params": {}}
+    assert seen["request"] == {"method": "health", "params": {}, "caller": "oc_vitals"}  # P1 §5.1's label
     assert result == {"host_pid": 5, "load": {}} and size > 0 and elapsed >= 0
     with pytest.raises(OSError):
         v.host_health(tmp_path / "absent.sock", wait=0.5)

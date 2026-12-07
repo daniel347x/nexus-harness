@@ -152,8 +152,8 @@ channels have a different lifetime.
 
 | Source | What it measures, and what it does not |
 |---|---|
-| `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes. It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
-| `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb attribution and busy fraction. It is not a complete end-to-end request trace. |
+| `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes, per method (`verbs`), per operation (`verbs_by_operation`) and per caller label (`verbs_by_caller`; P1 [ap:NQ6Z23] §5.2). It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
+| `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb/operation/caller and peer-pid attribution and busy fraction. It is not a complete end-to-end request trace. |
 | `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. |
 | `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/running/sending work, process RSS/CPU, door `to_core` / `to_reader`, and stage histograms. These calls do not enter the core verb timer. |
 | `call_timing.CallTimings.observe` | Native model-call send/first-token/last-token clocks, with late-read qualification. This is not the host IPC latency meter. |

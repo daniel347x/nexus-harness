@@ -909,7 +909,7 @@ def exchange(path, packet, timeout=PAGE_DEADLINE):
     before connect, ``tc`` connected, ``ts`` the packet sent, ``tf`` the reply's first byte, ``tl`` its last, ``tp``
     parsed, ``tx`` closed. Answers ``(reply, stamps, reply bytes)``."""
     stamps = {'t0': time.monotonic()}
-    data = json.dumps(packet).encode()
+    data = json.dumps({**packet, 'caller': 'callers'}).encode()  # P1 [ap:NQ6Z23] §5.1: this writer's stem
     conn = socket.socket(socket.AF_UNIX)
     conn.settimeout(timeout)
     try:

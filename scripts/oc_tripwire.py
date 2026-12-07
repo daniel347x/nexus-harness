@@ -704,7 +704,7 @@ def host_call(socket_path: str, method: str, timeout: float = 20.0, **params):
     Reader is gone or its queue is full), so it alone is asked again, after a short pause, until `timeout` seconds have
     passed since the first attempt. Any other refusal, a lost reply or a connection error raises as before: a request
     that may have run is never sent twice."""
-    data = json.dumps({'method': method, 'params': params}).encode()
+    data = json.dumps({'method': method, 'params': params, 'caller': 'oc_tripwire'}).encode()  # P1 §5.1's label
     pauses = (0.1, 0.2, 0.5, 1.0)   # seconds between asks after ReaderUnavailable, the last one repeating
     deadline, attempt = time.monotonic() + timeout, 0
     while True:

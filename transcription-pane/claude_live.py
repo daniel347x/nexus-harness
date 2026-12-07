@@ -1230,7 +1230,7 @@ def host_row_fields(record, placed=None) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget and no logical caller or browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work.,
+#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget, labelled caller app in the host's counters (P1 §5.1) with no browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
@@ -1257,7 +1257,7 @@ class PaneHostClient:
         started = time.monotonic()
         if method not in self.METHODS:
             raise ValueError('read-only pane host client')
-        data = json.dumps({'method': method, 'params': params}).encode()
+        data = json.dumps({'method': method, 'params': params, 'caller': 'app'}).encode()  # P1 §5.1's label
         # A call owns its budget, not this shared transport. It never reaches the host
         # as a parameter and disconnects only this observer, never the CLI.
         deadline = reader_deadline if reader_deadline is not None else time.monotonic() + 12

@@ -5921,7 +5921,7 @@ class Host:
     #   id=opc@Host.connection,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Authenticates local framed IPC, offers the first packet to Reader routing, then times core dispatch through reply drain; serialization is synchronous and handed-off reads never enter these verb counters.,
+    #   comment=Authenticates local framed IPC, offers the first packet to Reader routing, then times core dispatch through reply drain, counted by verb, operation and caller label with the peer pid (SO_PEERCRED) kept for slow steps (P1 section 5.2); serialization is synchronous and handed-off reads never enter these verb counters.,
     # ]
     async def connection(self, reader, writer, first=None):
         oversize = {'ok': False, 'error': 'oversize_response',
@@ -5937,14 +5937,15 @@ class Host:
             return payload
         try:
             peer = writer.get_extra_info('socket')
-            _, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            peer_pid, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if uid != os.getuid():
                 return
             while True:  # first: the packet the front door's one-pass accept already read ([ap:BQKQDF] 133)
                 packet, first = (first, None) if first is not None else (await read_packet(reader), None)
                 if self.frontdoor is not None and self.frontdoor.take(packet, reader, writer):
                     return  # the front door took it: handed to the Reader, or answered (contract rev 1 §6)
-                timing = self.metrics.begin(packet) if self.metrics is not None else None
+                # P1 §5.2: counted by verb, operation and caller label; the peer pid names a slow step's caller only
+                timing = self.metrics.begin(packet, peer_pid) if self.metrics is not None else None
                 # Line R2 (clarification 125(b)): under group sync a Send's or steer's reply is written by its barrier's
                 # release, the moment the sync covering it holds (one crossing of the loop fewer). `sent` then holds that
                 # one packet's size and ok, or the error its write met, and this connection writes no second packet.

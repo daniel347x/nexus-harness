@@ -97,16 +97,16 @@ def test_the_helpers_ask_the_question_first_and_pass_its_answer_through(scripted
     answer = {'row': {'id': 'cc-1'}, 'version': 42, 'store': 'token-1'}
     host = scripted(lambda packet: {'ok': True, 'result': answer})
     assert client.ask_session(Client(host.path).call, 'cc-1', include=('recovery',)) == answer
-    assert host.seen == [{'method': 'session', 'params': {'id': 'cc-1', 'fields': 'card', 'include': ['recovery']}}]
+    assert host.seen == [client.host_packet('session', {'id': 'cc-1', 'fields': 'card', 'include': ['recovery']})]
     page = {'rows': [], 'cursor': None, 'has_more': False, 'version': 7, 'store': 'token-1'}
     host.answer = lambda packet: {'ok': True, 'result': page}
     assert client.ask_inventory(Client(host.path).call, 'program', 'PROG01', limit=5) == page
-    assert host.seen[-1] == {'method': 'inventory',
-                             'params': {'by': 'program', 'value': 'PROG01', 'fields': 'card', 'limit': 5}}
+    assert host.seen[-1] == client.host_packet('inventory',
+                                               {'by': 'program', 'value': 'PROG01', 'fields': 'card', 'limit': 5})
     assert client.ask_changes(Client(host.path).call, 3, program='PROG01') == page
-    assert host.seen[-1] == {'method': 'changes', 'params': {'since': 3, 'fields': 'card', 'program': 'PROG01'}}
+    assert host.seen[-1] == client.host_packet('changes', {'since': 3, 'fields': 'card', 'program': 'PROG01'})
     assert client.ask_inventory(Client(host.path).call, 'fault') == page          # item 66: reaches the question
-    assert host.seen[-1] == {'method': 'inventory', 'params': {'by': 'fault', 'fields': 'card'}}
+    assert host.seen[-1] == client.host_packet('inventory', {'by': 'fault', 'fields': 'card'})
 
 
 def test_a_new_hosts_refusal_and_a_reader_gap_never_fall_back(scripted):

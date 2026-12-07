@@ -3,10 +3,12 @@ import asyncio
 import errno
 import json
 import math
+import os
 import socket
 import struct
 import sys
 import time
+from pathlib import Path
 
 from .errors import (EXECUTION_NOT_FOUND, INVALID_LIST_CURSOR, OPERATION_FAILED, QUESTIONS_NOT_READY,
                      QUESTION_REFUSED, READER_UNAVAILABLE, UNKNOWN_METHOD, decode_error, error_code, error_object,
@@ -73,6 +75,19 @@ def reader_wait_notice(path, waited):
 #   kind=ast,
 #   comment=One connect-only wait shared by CLI and pane: ENOENT/ECONNREFUSED may wait without an elapsed cutoff; observers try once. Returns a connected socket and gap evidence or HostNotSent; never writes bytes or starts a host.,
 # ]
+def caller_label():
+    """The caller label this process's packets carry (P1 [ap:NQ6Z23] §5.1): ``OC_HOST_CALLER``, else the entry
+    script's stem (``oc_seat``, ``hook``, ``context_mcp``, …); None when neither names one. It only names the caller in
+    the host's counters: the host checks it, and it refuses nothing."""
+    return os.environ.get('OC_HOST_CALLER') or (Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else None) or None
+
+
+def host_packet(method, params):
+    """One request as it goes on the wire: method, params and, when this process has one, its caller label."""
+    caller = caller_label()
+    return {'method': method, 'params': params, **({'caller': caller} if caller else {})}
+
+
 def connect_host_socket(socket_path, *, wait=False, deadline=None, timeout=None, on_wait=None,
                         clock=time.monotonic, sleep=time.sleep, poll=0.25):
     """Return (socket, gap_seen). ``deadline`` is only an existing caller's observation budget.
@@ -225,7 +240,7 @@ class Client:
     #   id=opc@Client.request,
     #   slice_labels=opc-claude-restart,opc-claude-seats,opc-host-core,
     #   kind=ast,
-    #   comment=One packet after connect; a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, asks again under the connect-wait rules (0.25 s to 2 s apart, a notice from 5 s, the caller's deadline); an observer makes one attempt. Never a resend after a possible write.,
+    #   comment=One packet after connect, carrying this process's caller label (P1 §5.1: OC_HOST_CALLER or the entry script's stem); a required call (connect_wait) refused with the exact ReaderUnavailable envelope, which read nothing, asks again under the connect-wait rules (0.25 s to 2 s apart, a notice from 5 s, the caller's deadline); an observer makes one attempt. Never a resend after a possible write.,
     # ]
     def request(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
         """One packet after connect. A gap callback may refresh capabilities before that packet.
@@ -251,7 +266,7 @@ class Client:
                 pause = min(pause * 2, 2.0)
 
     def _request_once(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
-        data = json.dumps({'method': method, 'params': params}, ensure_ascii=False).encode('utf-8')
+        data = json.dumps(host_packet(method, params), ensure_ascii=False).encode('utf-8')
         if len(data) > IPC_LIMIT:
             raise ValueError('IPC request exceeds 64 MiB')
         connection, gap = connect_host_socket(self.socket_path, wait=connect_wait, deadline=deadline)
@@ -291,7 +306,7 @@ class Client:
             raise HostNotSent(error) from error
         try:
             try:
-                await write_packet(writer, {'method': method, 'params': params})
+                await write_packet(writer, host_packet(method, params))
                 response = await read_packet(reader)
             except (OSError, ValueError, asyncio.IncompleteReadError) as error:
                 raise HostReplyLost('IPC response lost after a possible write: query exact receipt; '
