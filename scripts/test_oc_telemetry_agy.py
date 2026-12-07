@@ -1,10 +1,11 @@
 """oc_telemetry reads Neon (Antigravity) sessions the way it reads Claude and OpenCode ones: which sessions belong to a
 program or socket is Program Core's member list (oc_meta.members / on_sockets), each listed session's launch facts are
 its stored card through Program Core's own Antigravity reader (Meta.feeds['antigravity'], MemoryAntigravity behind
-HostAntigravity here), and its step timeline is the host database's native hook records (a small synthetic database
-with the store's two Antigravity tables), read by agy_steps and measured by phase_run, phase_report and the wall-clock
+HostAntigravity here), and its step timeline is each generation's hooks.bin, indexed by native-hook event pointers
+in a synthetic host database, read by agy_steps and measured by phase_run, phase_report and the wall-clock
 optimizer's digest."""
 import json
+from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
@@ -81,6 +82,24 @@ HOOKS = [
 ]
 
 
+def append_hook(con, root, host, generation, at, event, payload, callback):
+    """The real write order: raw payload bytes, event pointer, then a redundant working hook row."""
+    folder = root / host / f'generation-{generation}'
+    folder.mkdir(parents=True, exist_ok=True)
+    file = folder / 'hooks.bin'
+    raw_payload = {"hookEventName": event, "conversationId": "7ab29230", **payload}
+    raw = (json.dumps(raw_payload) + '\n').encode()
+    with file.open('ab') as out:
+        offset = out.tell()
+        out.write(raw)
+    con.execute("INSERT INTO agy_events(host_uuid, generation, time, kind, body) VALUES (?, ?, ?, 'native hook', ?)",
+                (host, generation, T0 + at, json.dumps(
+                    {"event": event, "callback_id": callback, "offset": offset, "bytes": len(raw)})))
+    body = {"callback_id": callback, "generation": generation, "event": event, "emitted_at": T0 + at + .25,
+            "payload": raw_payload}
+    con.execute("INSERT INTO agy_records VALUES ('hook', ?, ?, ?)", (host, callback, json.dumps(body)))
+
+
 def write_host_db(path, executions=()):
     """A host database with only the store's Antigravity tables (claude_headless.store's schema), as a host that ran
     only Neon workers would have: these execution records, and HOOKS on HOST; read-only from here on."""
@@ -90,15 +109,15 @@ def write_host_db(path, executions=()):
           body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
         CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);""")
-    for record in executions:
+    root = path.parent / 'antigravity'
+    records = {r["host_uuid"]: r for r in executions}
+    records.setdefault(HOST, execution(HOST))
+    for record in records.values():
+        record = {**record, 'run_dir': str(root / record['host_uuid'] / 'generation-1')}
         con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (record["host_uuid"], json.dumps(record)))
     for n, (at, event, payload) in enumerate(HOOKS):
         callback = f"cb{n:03d}"
-        body = {"callback_id": callback, "generation": 1, "event": event, "emitted_at": T0 + at + 0.25,
-                "payload": {"hookEventName": event, "conversationId": "7ab29230", **payload}}
-        con.execute("INSERT INTO agy_records VALUES ('hook', ?, ?, ?)", (HOST, callback, json.dumps(body)))
-        con.execute("INSERT INTO agy_events(host_uuid, generation, time, kind, body) VALUES (?, 1, ?, 'native hook', ?)",
-                    (HOST, T0 + at, json.dumps({"event": event, "callback_id": callback})))
+        append_hook(con, root, HOST, 1, at, event, payload, callback)
         con.execute("INSERT INTO agy_events(host_uuid, generation, time, kind, body) VALUES (?, 1, ?, 'ACP frame', '{}')",
                     (HOST, T0 + at))
     con.commit()
@@ -246,7 +265,7 @@ def test_steps_are_cached_by_the_event_head(inv):
     s = inv.get(SID)
     first, _ = T.agy_steps(s)
     assert T.cache_get(SID + "-agy-steps")["steps"] == first
-    assert T.agy_steps(s)[0] == first and T.probe(inv, s)[1:] == (len(HOOKS) * 2 - 1, len(HOOKS))
+    assert T.agy_steps(s)[0] == first and T.probe(inv, s)[1:3] == (len(HOOKS) * 2 - 1, len(HOOKS))
 
 
 def test_the_digest_counts_the_neon_leg_as_a_primary(inv):
@@ -295,14 +314,12 @@ def test_background_run_command_tests_are_counted_in_telemetry_and_digest(tmp_pa
           body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
         CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);""")
-    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(execution(HOST))))
+    root = path.parent / 'antigravity'
+    rec = {**execution(HOST), 'run_dir': str(root / HOST / 'generation-1')}
+    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(rec)))
     for n, (at, event, payload) in enumerate(bg_hooks):
         cb = f"bgcb{n:03d}"
-        body = {"callback_id": cb, "generation": 1, "event": event, "emitted_at": T0 + at,
-                "payload": {"hookEventName": event, "conversationId": "7ab29230", **payload}}
-        con.execute("INSERT INTO agy_records VALUES ('hook', ?, ?, ?)", (HOST, cb, json.dumps(body)))
-        con.execute("INSERT INTO agy_events(host_uuid, generation, time, kind, body) VALUES (?, 1, ?, 'native hook', ?)",
-                    (HOST, T0 + at, json.dumps({"event": event, "callback_id": cb})))
+        append_hook(con, root, HOST, 1, at, event, payload, cb)
     con.commit()
     con.close()
 
@@ -328,3 +345,100 @@ def test_background_run_command_tests_are_counted_in_telemetry_and_digest(tmp_pa
     srow = next(row for row in d["sessions"] if row["sid"] == SID)
     assert srow["background_tests"] == {"matched": 2, "unmatched": 1, "elapsed_min": 2.4}
     assert "none matched" not in O.render(d)
+
+
+def two_generations(inv):
+    path = Path(inv.get(SID)['host_db'])
+    root = path.parent / 'antigravity'
+    with sqlite3.connect(path) as con:
+        record = json.loads(con.execute(
+            "SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=?", (HOST,)).fetchone()[0])
+        record.update(generation=2, run_dir=str(root / HOST / 'generation-2'))
+        con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
+        append_hook(con, root, HOST, 2, 300, 'PreInvocation',
+                    {'invocationNum': 0, 'lastUserInput': 'A later generation'}, 'gen2-pre')
+        append_hook(con, root, HOST, 2, 310, 'PostInvocation', {'invocationNum': 0}, 'gen2-post')
+    return path, root / HOST
+
+
+def test_every_generation_reads_its_own_file_after_hook_rows_are_retired(inv):
+    path, root = two_generations(inv)
+    s = inv.get(SID)
+    before, reason = T.agy_steps(s, use_cache=False)
+    assert reason is None
+    with sqlite3.connect(path) as con:
+        con.execute("DELETE FROM agy_records WHERE kind='hook' AND host_uuid=?", (HOST,))
+    after, reason = T.agy_steps(s, use_cache=False)
+    assert reason is None and after == before
+    assert [st['clock']['generation'] for st in after if st['k'] == 'assistant'] == [1, 1, 1, 2]
+    assert after[-1]['clock']['created'] == ms(300) and after[-1]['clock']['completed'] == ms(310)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'short', 'mismatch'])
+def test_bad_hook_bytes_are_counted_and_a_readable_timeline_stays_partial(inv, fault):
+    path, root = two_generations(inv)
+    file = root / 'generation-1/hooks.bin'
+    data = file.read_bytes()
+    if fault == 'missing':
+        file.unlink()
+    elif fault == 'short':
+        file.write_bytes(data[:-1])
+    else:
+        with sqlite3.connect(path) as con:
+            pointer = json.loads(con.execute(
+                "SELECT body FROM agy_events WHERE host_uuid=? AND kind='native hook' ORDER BY seq LIMIT 1",
+                (HOST,)).fetchone()[0])
+        wrong = json.dumps({'hookEventName': 'WrongHook'}).encode()
+        replacement = wrong + b' ' * (pointer['bytes'] - len(wrong) - 1) + b'\n'
+        file.write_bytes(replacement + data[pointer['bytes']:])
+    steps, reason = T.agy_steps(inv.get(SID), use_cache=False)
+    assert steps and reason is None
+    clocks = [st['clock'] for st in steps if st['k'] == 'assistant']
+    assert clocks and all('agy_hooks_partial' in clock['flags'] for clock in clocks)
+    coverage = clocks[0]['hook_coverage']
+    assert coverage['state'] == 'partial' and coverage[fault] > 0
+    assert coverage['expected'] == len(HOOKS) + 2 and coverage['read'] < coverage['expected']
+    result = T.phase_run(inv, [inv.get(SID)], use_cache=False)
+    assert result['sessions'] and not result['unsupported']
+    assert result['sessions'][0]['counts']['agy_hooks_partial'] > 0
+    assert all(step['hook_coverage'] == coverage for step in result['sessions'][0]['step_details'])
+
+
+def test_no_readable_hook_bytes_are_unavailable_not_an_empty_timeline(inv):
+    path, root = two_generations(inv)
+    for file in root.glob('generation-*/hooks.bin'):
+        file.unlink()
+    steps, reason = T.agy_steps(inv.get(SID), use_cache=False)
+    assert steps == [] and reason and 'hooks.bin' in reason and 'unavailable' in reason
+    result = T.phase_run(inv, [inv.get(SID)], use_cache=False)
+    assert not result['sessions'] and 'unavailable' in result['unsupported'][0]['reason']
+
+
+def test_probe_and_cache_notice_file_damage_without_a_new_event(inv):
+    path, root = two_generations(inv)
+    s = inv.get(SID)
+    before = T.probe(inv, s)
+    T.agy_steps(s)
+    file = root / 'generation-1/hooks.bin'
+    file.write_bytes(file.read_bytes()[:-1])
+    assert T.probe(inv, s) != before
+    steps, reason = T.agy_steps(s)
+    assert reason is None and any('agy_hooks_partial' in st.get('clock', {}).get('flags', []) for st in steps)
+
+
+def test_telemetry_reports_a_trimmed_tombstone_and_reads_again_after_reinstate(inv):
+    path, root = two_generations(inv)
+    s = inv.get(SID)
+    before, reason = T.agy_steps(s)
+    assert reason is None
+    with sqlite3.connect(path) as con:
+        record = json.loads(con.execute(
+            "SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=?", (HOST,)).fetchone()[0])
+        record['forgotten'] = {'at': T0 + 400, 'pending': False}
+        con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
+    steps, reason = T.agy_steps(s)
+    assert steps == [] and reason and 'conversation was trimmed' in reason
+    with sqlite3.connect(path) as con:
+        record.pop('forgotten')
+        con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
+    assert T.agy_steps(s) == (before, None)

@@ -1034,21 +1034,22 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
 # a socket is Program Core's answer, as for the other two backends (oc_meta.members / on_sockets), and a listed
 # session's launch facts (program, socket, parent, launch labels with the stamp row and title) are its stored card
 # through Program Core's own Antigravity reader (Inventory._agy_card). Only its step timeline is read here from the host
-# database's own records (claude_headless.store: agy_records, agy_events), read-only, never through the host's code:
-# Program Core keeps no hook records. That timeline is every native hook the agent loop fired (SessionStart,
+# event pointers and each generation's hooks.bin, read-only, never through the host's code:
+# Program Core keeps no hook bodies. That timeline is every native hook the agent loop fired (SessionStart,
 # PreInvocation/PostInvocation around each model invocation, PreToolUse/PostToolUse around each tool with its name,
 # arguments and result), each timed by the host's own `native hook` event. One invocation becomes one OpenCode-shaped
 # step: its tools run from PreToolUse to PostToolUse; the model's own time inside the invocation (its wait, thinking and
 # writing) has no separate clock and stays `other`.
 
 AGY_PREFIX = "agy-"
-AGY_STEPS_VERSION = 2                        # bump when agy_hook_steps reads the hooks differently (cache identity)
+AGY_STEPS_VERSION = 3                        # every generation's hooks.bin, counted coverage and file-aware identity
 AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
              "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
 AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
 AGY_EXIT_RX = re.compile(r"Command exited with code (-?\d+)")
 AGY_PHASE_FLAGS = {
     "agy_model_unsplit": "Antigravity hook clocks bound the model invocation, not its wait, thinking or writing: the model's own time stays in other",
+    "agy_hooks_partial": "the hooks.bin timeline is partial: missing, short or mismatched hook bytes are counted; the retained steps are only the readable evidence",
 }
 AGY_PHASE_NOTE = ("Antigravity: a step is one native model invocation, bounded by the host's PreInvocation/PostInvocation "
                   "hook clocks; tools run PreToolUse→PostToolUse. The model's own time (wait, thinking, writing) has no "
@@ -1082,44 +1083,129 @@ def agy_call(tool_call: dict) -> tuple[str, dict]:
     return name, args
 
 
+# The execution record names only the latest run_dir. Every event generation
+# below it has its own file; both the reader and its probe use this inventory.
+def _agy_hook_inventory(con, s, path):
+    host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
+    row = con.execute("select body from agy_records where kind='execution' and host_uuid=? and record_key=''",
+                      (host,)).fetchone()
+    try:
+        record = json.loads(row[0]) if row else {}
+    except (ValueError, TypeError):
+        record = {}
+    record = record if isinstance(record, dict) else {}
+    root = Path(record["run_dir"]).parent if record.get("run_dir") else None
+    head = con.execute("select coalesce(max(seq), 0), count(*) from agy_events where host_uuid=? "
+                       "and kind='native hook'", (host,)).fetchone()
+    files, signature = {}, []
+    for (generation,) in con.execute("select distinct generation from agy_events where host_uuid=? "
+                                     "and kind='native hook' order by generation", (host,)):
+        file = root / f"generation-{generation}" / "hooks.bin" if root is not None else None
+        files[generation] = file
+        try:
+            st = file.stat() if file is not None else None
+        except OSError:
+            st = None
+        signature.append([generation, str(file) if file is not None else None,
+                          *([st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st else [None] * 4)])
+    record_signature = json.dumps({key: record.get(key) for key in ("run_dir", "forgotten")}, sort_keys=True)
+    return {"host": host, "record": record, "head": head, "files": files, "file_signature": signature,
+            "record_signature": record_signature,
+            "identity": [AGY_STEPS_VERSION, str(path), path.stat().st_ino, *head, record_signature, signature]}
+
+
 # @beacon[
 #   id=oc-telemetry@agy_steps,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The Antigravity (Neon) reader: one session's compact steps from the host database's own records, read-only (agy_records hooks, each timed by its agy_events native-hook row): the launch message and real later inputs as user steps, each PreInvocation→PostInvocation model invocation as one assistant step whose tool parts run PreToolUse→PostToolUse with their compact calls (paths, commands, Workflowy handles, exits) and part_facts. Non-daemon run_command calls that outlive their launching invocation (PostInvocation before PostToolUse) are typed native background tasks carrying background_job (and background_test/background_refresh) paired with a synthetic wake at PostToolUse so background_work measures their elapsed lifetime. Cached by the session's event head; a session with no hook records is unavailable, never empty.,
+#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes; event and callback identity come from that row and generation from its column. Never read the redundant working hook rows. The shared file inventory makes cache and probe notice file damage and tombstones; missing, short and mismatched bytes are counted, readable steps carry explicit partial coverage, and an unreadable or trimmed timeline is unavailable rather than empty. agy_hook_steps keeps its existing invocation, tool and background-task arithmetic.,
 # ]
 def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
-    """(steps, unavailable reason) for one agy- session; no host IPC, transcript read or token-rate inference."""
+    """One hooks.bin path for open and closed generations; keep useful partial timelines.
+
+    The stored execution record supplies the execution root, not live state or
+    a native transcript. Retiring working hook rows changes no input here.
+    """
     path = Path(s["host_db"]) if s.get("host_db") else HOST_DB
-    host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
     if not path.exists():
         return [], "no host database"
+    coverage = dict.fromkeys(("expected", "read", "missing", "short", "mismatch"), 0)
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as con:
-        head = con.execute("select coalesce(max(seq), 0), count(*) from agy_events where host_uuid=? "
-                           "and kind='native hook'", (host,)).fetchone()
+        con.execute("begin")
+        inventory = _agy_hook_inventory(con, s, path)
+        if inventory["record"].get("forgotten"):
+            return [], "conversation was trimmed; read its History copy"
         cache_key = s["sid"] + "-agy-steps"
-        identity = [AGY_STEPS_VERSION, str(path), path.stat().st_ino, *head]
         cached = cache_get(cache_key) if use_cache else None
-        if cached and cached.get("host_ident") == identity:
+        if cached and cached.get("host_ident") == inventory["identity"]:
             return cached["steps"], cached.get("reason")
-        times = {cb: t for t, cb in con.execute(
-            "select time, json_extract(body, '$.callback_id') from agy_events where host_uuid=? and kind='native hook'",
-            (host,))}
-        hooks = []
-        for n, (text,) in enumerate(con.execute("select body from agy_records where kind='hook' and host_uuid=? "
-                                                "order by rowid", (host,))):
-            try:
-                body = json.loads(text)
-            except ValueError:
-                continue
-            at = times.get(body.get("callback_id"), body.get("emitted_at"))
-            if type(at) in (int, float) and at > 0:
-                hooks.append((int(at * 1000), n, body))
+        hooks, streams = [], {}
+        try:
+            for seq, generation, at, text in con.execute(
+                    "select seq, generation, time, body from agy_events where host_uuid=? "
+                    "and kind='native hook' order by seq", (inventory["host"],)):
+                coverage["expected"] += 1
+                try:
+                    pointer = json.loads(text)
+                    offset, size = pointer["offset"], pointer["bytes"]
+                    if (type(offset) is not int or offset < 0 or type(size) is not int or size <= 0
+                            or not isinstance(pointer["event"], str) or not isinstance(pointer["callback_id"], str)):
+                        raise ValueError("invalid native hook pointer")
+                    stamp = int(at * 1000)
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    coverage["mismatch"] += 1
+                    continue
+                if generation not in streams:
+                    file = inventory["files"].get(generation)
+                    try:
+                        streams[generation] = file.open("rb") if file is not None else None
+                    except OSError:
+                        streams[generation] = None
+                stream = streams[generation]
+                if stream is None:
+                    coverage["missing"] += 1
+                    continue
+                try:
+                    stream.seek(offset)
+                    raw = stream.read(size)
+                except OSError:
+                    coverage["missing"] += 1
+                    continue
+                if len(raw) != size:
+                    coverage["short"] += 1
+                    continue
+                try:
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict) or (
+                            "hookEventName" in payload and payload["hookEventName"] != pointer["event"]):
+                        raise ValueError("hook payload does not match its event")
+                except (ValueError, UnicodeError):
+                    coverage["mismatch"] += 1
+                    continue
+                hooks.append((stamp, seq, {"event": pointer["event"], "callback_id": pointer["callback_id"],
+                                          "generation": generation, "payload": payload}))
+                coverage["read"] += 1
+        finally:
+            for stream in streams.values():
+                if stream is not None:
+                    stream.close()
     hooks.sort(key=lambda h: (h[0], h[1]))
     steps = agy_hook_steps(hooks)
-    reason = None if any(st["k"] == "assistant" for st in steps) else "no native hook records for this session"
+    coverage["state"] = "complete" if coverage["read"] == coverage["expected"] else "partial"
+    for step in steps:
+        if step["k"] == "assistant":
+            step["clock"]["hook_coverage"] = dict(coverage)
+            if coverage["state"] == "partial":
+                step["clock"].setdefault("flags", []).append("agy_hooks_partial")
+    reason = None
+    if not any(st["k"] == "assistant" for st in steps):
+        reason = ("no native hook records for this session" if not coverage["expected"] else
+                  f"hooks.bin timeline unavailable: {coverage['read']} of {coverage['expected']} hooks read "
+                  f"({coverage['missing']} missing, {coverage['short']} short, {coverage['mismatch']} mismatched); "
+                  "no readable model invocation")
     if use_cache:
-        cache_put(cache_key, {"backend": "antigravity", "host_ident": identity, "steps": steps, "reason": reason})
+        cache_put(cache_key, {"backend": "antigravity", "host_ident": inventory["identity"],
+                              "steps": steps, "reason": reason, "hook_coverage": coverage})
     return steps, reason
 
 
@@ -2769,20 +2855,29 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 # cannot place for that role. Each segment's row text comes in two lengths, formatted here as the CLI formats it.
 
 
+# @beacon[
+#   id=oc-telemetry@probe,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Probe source changes without reading message bodies: OpenCode row and split-part clocks, Claude transcript and retained event head, and Neon native-hook head plus the shared per-generation hooks.bin file signature and stored tombstone. A file becoming short or missing invalidates the same cache as a new native event; no working hook-row fallback.,
+# ]
 def probe(inv: Inventory, s: dict) -> tuple | None:
     """A session's change signature without reading a message: OpenCode (rows, last seq, last update, then parts and
     last part update when it has OpenCode 2.4.2's split parts), Claude (transcript inode/size AND retained host event
     head); native partial streams invalidate the pane before a final transcript block is appended; Antigravity (its
-    native-hook event head and count on the host). None when both sources are missing."""
+    native-hook event head, each generation's hooks.bin identity and stored tombstone).
+    None when both sources are missing."""
     try:
         if s["backend"] == "antigravity":
             host = Path(s["host_db"]) if s.get("host_db") else None
             if host is None or not host.exists():
                 return None
             with closing(sqlite3.connect(f"file:{host}?mode=ro", uri=True)) as con:
-                head = con.execute("select max(seq), count(*) from agy_events where host_uuid=? and kind='native hook'",
-                                   ((s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX),)).fetchone()
-            return (str(host), *head) if head and head[0] else None
+                con.execute("begin")
+                inventory = _agy_hook_inventory(con, s, host)
+            return (str(host), *inventory["head"], inventory["record_signature"],
+                    tuple(tuple(file) for file in inventory["file_signature"])) if (
+                        inventory["head"][1] or inventory["record"].get("forgotten")) else None
         if s["backend"] == "opencode":
             if inv.con is None:
                 return None
@@ -3683,18 +3778,19 @@ def claude_phase_step(step: dict) -> dict:
 #   id=oc-telemetry@agy_phase_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Measures one Antigravity model invocation from the host's hook clocks: wall = PreInvocation→PostInvocation, tools PreToolUse→PostToolUse split into tests/refresh/other with pure seat waits as helpers (never over own work); wait, thinking and writing have no separate clock (None, flagged agy_model_unsplit), so the model's own time stays in other. Native backgrounded run_command tasks (background_job with completed=None) are accounted for in background_work instead of flagging missing_tool_time; an ordinary missing Post or step end stays incomplete, never extrapolated.,
+#   comment=Measures one Antigravity model invocation from the host's hook clocks: wall = PreInvocation→PostInvocation, tools PreToolUse→PostToolUse split into tests/refresh/other with pure seat waits as helpers (never over own work); wait, thinking and writing stay unsplit. Copy counted hooks.bin coverage and partial flags into the measured record without discarding readable evidence. Backgrounded native commands remain in background_work; missing Post or step end stays incomplete, never extrapolated.,
 # ]
 def agy_phase_step(step: dict) -> dict:
-    """The same record shape and interval arithmetic as phase_step, over the hook clocks agy_hook_steps kept."""
+    """Keep hook coverage and partial flags beside the unchanged invocation and tool arithmetic."""
     c = step.get("clock") or {}
     start, end = c.get("created"), c.get("completed")
-    flags = ["agy_model_unsplit"]
+    flags = list(dict.fromkeys(["agy_model_unsplit", *c.get("flags", [])]))
     spans = {key: [] for key in STEP_PHASES if key != "other"}
     tool_spans = {"tests": [], "refresh": [], "other": []}
     rec = {"idx": step["i"], "id": step.get("id"), "backend": "antigravity", "generation": c.get("generation"),
            "start": start, "end": end, "wall_ms": None, "ms": dict.fromkeys(STEP_PHASES),
-           "shares": dict.fromkeys(STEP_PHASES), "flags": flags, "_spans": spans, "_tool_spans": tool_spans,
+            "shares": dict.fromkeys(STEP_PHASES), "flags": flags, "_spans": spans, "_tool_spans": tool_spans,
+            **({"hook_coverage": c["hook_coverage"]} if "hook_coverage" in c else {}),
            "tool_execution": dict.fromkeys(("tests", "other", "overlap_ms"))}
 
     def stamp(t):
