@@ -1176,7 +1176,7 @@ class ForkLane:
         lanes._warm(self.sb, row["program"], now=now)   # §6.10: U2's one reconciler; a closed watch's claim released
 
     def _phase_wake(self, row, act) -> tuple:
-        """Keep the first wake decision and its text until the original Door identity is reconciled."""
+        """Reconcile an existing wake regardless of later digest delivery; an unsent batch still follows the count."""
         ev = row["evidence"]
         control = ev.get("control") or {}
         named = control.get("wake") or "none"
@@ -1188,11 +1188,10 @@ class ForkLane:
         # delivery has taken all deltas meanwhile. It must be reconciled, never silently abandoned.
         existing = self.store.read("SELECT id FROM sb_actions WHERE key=?",
                                    (actions.key_of("wake", None, rule=f"fork:{row['id']}:wake"),))
-        route = wake.get("route") or (named if named != "none" else (
-            "batch" if existing or len(pending) >= batch else "none"))
+        route = named if named != "none" else ("batch" if existing or len(pending) >= batch else "none")
         if route == "none":
             return self._finish(row, act, "done", wake={"route": "none", "pending": len(pending), "batch": batch})
-        text = wake.get("text") or self._wake_text(row, route, control, len(pending), batch)
+        text = (wake.get("text") if existing else None) or self._wake_text(row, route, control, len(pending), batch)
         wake = {**wake, "route": route, "text": text}
         _merge(self.store, row["id"], wake=wake)        # durable before a send whose reply may be lost
         got = self._notice(row, text, rule=f"fork:{row['id']}:wake")

@@ -153,9 +153,11 @@ for it reaching `fork_batch`, and by a return handed back. Otherwise each page's
 delta line rides the Conductor's next message. Every wake goes through the
 return loop's notice path and the Door; a wake that cannot be delivered is held,
 and the action stays pending with its reason. A settled page's held wake does not
-hold the program's next fork slot. Its first wake decision and native identity
+hold the program's next fork slot. An existing wake intent and native identity
 remain owned until reconciled, even if another real wake takes the queued deltas
-first; the same message is never resent under a new identity.
+first; the same message is never resent under a new identity. A held batch with
+no wake intent is no longer sent if another real delivery has already taken its
+deltas.
 
 ## Failures and recovery
 

@@ -60,3 +60,19 @@ def test_unknown_batch_wake_reconciles_its_original_receipt_after_another_wake_t
     assert once["outcome"] == "delivered"
     assert return_actions._row(env.store, row["id"], by_id=True)["state"] == "done"
     assert len(attempted) == 1 and not env.adapter.sent
+
+
+def test_an_unsent_held_batch_is_not_sent_after_another_real_wake_takes_its_deltas(env):
+    env.policy["fork_batch"] = 1
+    qualify(env, "ses_unsent_batch")
+    row, = fork_rows(env)
+    run_child(env, row["id"])
+    land(env, row["id"], "[ap:UNSENTPAGE]")
+    env.meta.conductor = None
+    run_child(env, row["id"])
+    assert return_actions._row(env.store, row["id"], by_id=True)["evidence"]["phase"] == "wake"
+    env.sb.digest.take([q["id"] for q in digest.queued(env.store, P)], "delivered", "another-real-wake")
+    env.meta.conductor = BASE
+    run_child(env, row["id"])
+    assert not env.adapter.sent
+    assert return_actions._row(env.store, row["id"], by_id=True)["state"] == "done"
