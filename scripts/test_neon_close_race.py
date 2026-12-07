@@ -152,7 +152,12 @@ class Rig:
                   system_prompt=SYSTEM, doctrine_source='test_neon_close_race.py', role='worker',
                   program=None, socket=None, parent=None,
                   labels={'kind': 'seat', 'quick': True, 'result_required': 'false', 'lifecycle_probe': self.name})
-        ready = self.wait('setup ready', lambda: idle_blocker(self.record() or {}) is None, 180)
+        def ready_or_failed():
+            record = self.record() or {}
+            # A failed native setup (e.g. an MCP preload deadline) closes itself; name it rather than time out.
+            assert record.get('state') != 'setup failed', f"native setup failed: {record.get('terminal_error')}"
+            return idle_blocker(record) is None
+        ready = self.wait('setup ready', ready_or_failed, 180)
         self.bindings.add(self.binding())
         return ready
 
