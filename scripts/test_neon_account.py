@@ -143,7 +143,7 @@ class AccountHarness(LifecycleHarness):
         write_registry(self.registry_file, accounts or {"personal": EMAIL_A, "second": EMAIL_B})
         if initial_email is not None:
             write_login(self.login_file, initial_email)
-        super().__init__(tmp_path, extra_env=extra_env)
+        super().__init__(tmp_path, extra_env=extra_env, seed_open_gate=False)
         self.quota_calls: list[list[str]] = []
         self.saved_quotas: list = []
         self.opened_quotas: list = []

@@ -218,8 +218,10 @@ def test_the_named_neon_differences_are_exactly_these():
     assert named == {
         ('U5 pending input', 'send'), ('U5 pending input', 'close'), ('U5 pending input', 'phase'),
         ('U5 pending delivery observation', 'close'), ('U5 pending delivery observation', 'occupied'),
+        ('U5 gone owner without evidence', 'send'),
         ('U5 gone owner without evidence', 'close'), ('U5 retained native schedule', 'settled'),
         ('U1 ownership unknown', 'send'), ('U1 ownership unknown', 'close'),
+        ('U1 idle work with closed owner, absence proved', 'send'),
         ('U1 idle work with closed owner, absence proved', 'close'),
         ('U1 idle work with closed owner, absence proved', 'settled'),
         ('A1 a terminal error, in any words', 'settled'),
