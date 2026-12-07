@@ -107,11 +107,12 @@ def test_a_dry_run_prints_what_it_would_look_at_and_starts_writes_and_sends_noth
                   "   - oc-export: failing · every run since 07:00 UTC has failed"):
         assert words in shown
     # The six with no systemd unit, each named with the status command it already has ([ap:ZHTJD0]'s follow-up).
+    canonical_repo = oc_engine.stable_entry("", origin=oc_engine.__file__)
     for words in ("3. The six with no systemd unit: the minute check sees only whether each answers",
                   "OpenCode: ~/.opencode/bin/opencode service status.",
-                  f"The payload proxy: bash {oc_engine.REPO / 'proxy' / 'oc_payload_proxy.sh'} status.",
-                  f"The Manager App: bash {oc_engine.REPO / 'transcription-pane' / 'start.sh'} status.",
-                  f"The Claude host: printf '{{}}' | bash {oc_engine.HERE / 'claude_host.sh'} call health.",
+                  f"The payload proxy: bash {canonical_repo / 'proxy' / 'oc_payload_proxy.sh'} status.",
+                  f"The Manager App: bash {canonical_repo / 'transcription-pane' / 'start.sh'} status.",
+                  f"The Claude host: printf '{{}}' | bash {canonical_repo / 'scripts' / 'claude_host.sh'} call health.",
                   "The Windows tasks: schtasks.exe /query /tn ‹task› /v /fo list for oc-tripwire-e, wsl-backup-watchdog "
                   "and agent-ecosystem-start-after-reboot (the sign-in task: Ready means switched on",
                   "The NEXUS daemon: the Workflowy tools' system.ping and system.broker.status"):

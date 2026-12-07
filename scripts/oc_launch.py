@@ -600,7 +600,8 @@ async def bind_row(program: str, n: int, sid: str, compose: Callable[[str], str]
 
 def rerun_command(args: argparse.Namespace) -> str:
     """The exact command that finishes a launch whose Claude Conductor exists unbound: run() adopts and binds it."""
-    parts = ["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", args.program]
+    from published_source import stable_entry
+    parts = ["bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "launch", args.program]
     if args.self_resume:
         parts.append("--self-resume")
     else:

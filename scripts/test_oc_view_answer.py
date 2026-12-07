@@ -389,7 +389,8 @@ def test_the_brief_pastes_the_writers_rules_and_the_attachment_ends_with_the_que
     assert "under `## Gathered for this question`" in brief and "the newest Conductor messages in whole rounds" in brief
     assert "the earlier questions whose answers this one needs" not in brief   # no thread in this material
     assert answering.DAN_ON_ASKING in brief and "*semantic universe*" in brief and "It minimizes the tool calls." in brief
-    launcher = str(Path(answering.__file__).resolve().with_name("oc.sh"))
+    from published_source import stable_entry
+    launcher = str(stable_entry("scripts/oc.sh", origin=answering.__file__))
     assert (f"bash {launcher} ask ‹id or \"[ap:PROG]\"› --max 540 --when-idle 300 --check-answer --check-model "
             "claude-haiku-5-5:xhigh <<'EOF'\n‹the question›\nEOF") in brief
     assert "I am the boom's answering agent for a question about this program; I only read." in brief
@@ -457,8 +458,9 @@ def test_a_delta_brief_asks_for_one_merged_answer_file(tmp_path):
 def test_the_chained_ask_resumes_the_paused_agent_with_force_and_pauses_it_without(tmp_path):
     """Piece 13's D2 ([ap:H2DCKG]): after the pause and the ask the agent is idle by construction, and a steer to an
     idle worker is refused without --force, so the resume steer carries it; the pause reaches a running agent."""
+    from published_source import stable_entry
     brief = answering.prepare_answer(run_record(tmp_path), PROMPT, clauses=clauses())["brief"]
-    launcher = str(Path(answering.__file__).resolve().with_name("oc.sh"))
+    launcher = str(stable_entry("scripts/oc.sh", origin=answering.__file__))
     pause, resume = brief.split("I am the boom's answering agent", 1)[1].split("; resume it with ", 1)
     assert f"pause it with `bash {launcher} steer \"[ap:PROG]\" --sid ‹id› --rules --file -` saying *Pause:" in pause
     assert "--force" not in pause

@@ -445,7 +445,7 @@ def test_run_files_first_message_agents_and_own_id(env, monkeypatch, capsys):
     assert "--parent-seat " + record["session"] in prompt
     assert "quick-ds41ollama-flash" in prompt and "quick-haiku55-high" in prompt
     assert "[ap:U3KYEY]" in prompt
-    assert str(claims.REPO / "scripts/oc.sh") in prompt
+    assert str(claims.stable_entry("scripts/oc.sh", origin=claims.__file__)) in prompt
     assert "mem claim add --run " + data["run"] in prompt
     assert "mem claims horizon --run " + data["run"] in prompt
     assert "mem claims finish --run " + data["run"] in prompt

@@ -50,7 +50,7 @@ sys.path.insert(0, str(HERE))
 from published_source import stable_entry  # noqa: E402 — after the path line above
 
 STATE = Path(os.environ.get("OC_OPTIMIZER_DIR") or Path.home() / ".local/state/opencode-companion/optimizer")
-LAUNCHER = f"bash {HERE / 'oc.sh'}"
+LAUNCHER = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
 KEEP_DIGESTS = 6                      # per program; older digest folders are pruned at each build
 GAP_MS = 10 * 60 * 1000               # a primary-idle interval shorter than this is ordinary turn-taking
 REPEAT_SESSIONS = 3                   # read or run by at least this many sessions = worth preparing once
@@ -500,7 +500,7 @@ BAND_RANK = {"cold": 0, "on line": 1, "unknown": 2, "hot": 3}
 META_READ_S = 60                      # Program Core's index read, bounded
 WORKFLOWY_READ_S = 60                 # the root, its children, Working notes and the StageConfiguration, bounded
 SEAT_START_S = 600                    # oc_seat.sh quick --no-wait returns once the seat has its first message
-SEAT_SCRIPT = HERE / "oc_seat.sh"
+SEAT_SCRIPT = stable_entry("scripts/oc_seat.sh", origin=__file__)
 WORKING_NOTES = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
 HOT_LIST = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?(?:🏎️?\s*Wall-clock hot list|🔥\s*Test hot list)\b", re.I)
 AP_IN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -936,7 +936,7 @@ def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the Tower-mode or clock-mode optimizer prompt. Currently embeds snapshot-pinned `HERE / 'oc.sh'` (caused Tower [ap:0CNNI8] to run commands from an old runtime snapshot instead of stable_entry).,
+#   comment=Composes the Tower-mode or clock-mode optimizer prompt, emitting canonical scripts/oc.sh commands via published_source.stable_entry.,
 # ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
                    digest_path: str | None = None, previous: dict | None = None, blocks: list,
@@ -969,7 +969,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
             f"Allocator line: {alloc}",
             f"From the Conductor: {note_text}",
             "",
-            f"Run every oc_* command as bash {HERE / 'oc.sh'} ‹name›.",
+            f"Run every oc_* command as bash {stable_entry('scripts/oc.sh', origin=__file__)} ‹name›.",
             "End with your clearance ruling (`cleared` or `not cleared`) in `## Result` of this socket; never overwrite the clock-mode `🏎️ Wall-clock hot list` and never call `oc.sh optimizer done`.",
         ]) + "\n"
     hot = records.get("hot_list")
@@ -1007,7 +1007,7 @@ def compose_prompt(*, program: str, records: dict, since: float | None = None, u
         f"Allocator line: {alloc}",
         f"From the Conductor: {note_text}",
         "",
-        f"Run every oc_* command as bash {HERE / 'oc.sh'} ‹name›.",
+        f"Run every oc_* command as bash {stable_entry('scripts/oc.sh', origin=__file__)} ‹name›.",
         f"End with: oc.sh optimizer done \"{program}\" --hot-list \"{hot['handle'] if hot else '[ap:H]'}\" "
         "--next ‹duration|none›",
     ]) + "\n"
@@ -1030,19 +1030,19 @@ def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> 
     return run_bounded(lambda: _capture(parent, name, content, tags), WORKFLOWY_READ_S)
 
 
-def seat_command(agent: str, socket: str, program: str | None) -> list[str]:
+def seat_command(agent: str, socket: str, program: str | None, *, script: Path | None = None) -> list[str]:
     """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait --json, with --program for a
     program's pass and without it for the once-over, which belongs to no program."""
     from background_seat_policy import check_launch
     check_launch(agent=agent, row=ROW)
-    return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
+    return ["bash", str(script or SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
             *(["--program", program] if program else []), "--row", ROW, "--no-wait", "--json"]
 
 
 def start_seat(agent: str, socket: str, program: str | None) -> tuple[str | None, str, int]:
     """oc_seat.sh quick … --row ANALYST.wallclock --no-wait --json → (its session id, its output, its exit code)."""
     from oc_receipt import split_receipt
-    done = subprocess.run(seat_command(agent, socket, program), capture_output=True, text=True, encoding="utf-8",
+    done = subprocess.run(seat_command(agent, socket, program, script=HERE / "oc_seat.sh"), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=SEAT_START_S)
     display, receipt = split_receipt(done.stdout or "")
     out = display + (done.stderr or "")
@@ -1466,12 +1466,12 @@ def doorbell(st: dict, facts: dict, now: float) -> tuple[str, str, dict]:
 #   id=oc-optimizer@ring_text,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Formats the wall-clock optimizer doorbell text for Conductors and the Manager; currently embeds snapshot-pinned `HERE / 'oc.sh'` rather than stable_entry.,
+#   comment=Formats the wall-clock optimizer doorbell text for Conductors and the Manager, resolving scripts/oc.sh via published_source.stable_entry.,
 # ]
 def ring_text(program: str, name: str | None, timing: dict) -> str:
     last = timing.get("last") or {}
     when = _iso(last.get("ended") or last.get("started")) or "never"
-    oc = HERE / "oc.sh"
+    oc = stable_entry("scripts/oc.sh", origin=__file__)
     return (f"🏎️ Wall-clock optimizer due · {program} · last pass {when} (a script's reminder, not Dan's or the "
             f"Manager's). Run it now, beside your wait: `bash {oc} optimizer start \"{program}\"` (it picks the seat and "
             f"prints the background wait). Not needed now: `bash {oc} optimizer skip \"{program}\" --until ‹when› "
@@ -1671,12 +1671,12 @@ def fleet_newest() -> dict | None:
 #   id=oc-optimizer@fleet_brief,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the fleet once-over brief for the optimizer agent; currently embeds snapshot-pinned `HERE / 'oc.sh'` (whereas _render_unit in the same file uses stable_entry).,
+#   comment=Composes the fleet once-over brief for the optimizer agent, resolving scripts/oc.sh via published_source.stable_entry.,
 # ]
 def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: dict | None) -> str:
     """The once-over's brief: its run, the running programs (each one's last pass, hot list and next due, from status),
     where to look, and what the previous once-over reported. fleet_prompt puts its doctrine above it in the socket."""
-    oc = f"bash {HERE / 'oc.sh'}"
+    oc = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
     before = ("This is the first once-over." if not previous else
               f"The previous once-over: {previous.get('run')}, started {_iso(previous.get('started_at'))}; "
               + (f"its report: {previous['report']}." if previous.get("report")
