@@ -1228,3 +1228,62 @@ def test_n3_host_init_and_lifecycle_tick_have_no_legacy_threshold_cadence_or_swe
     src = inspect.getsource(Host.lifecycle_tick)
     assert 'collect_session' not in src and 'next_collection' not in src
     assert 'collector.tick()' in src
+
+
+def test_claude_never_tasked_seed_only_readback_fires_on_advisory_and_does_not_spin_on_skip(tmp_path, monkeypatch):
+    """P2 §4.3 (M4 regression): a never-tasked Claude seat maps background_level_unknown to work.advisories
+    (may_close code == 'advisory'), so Collector queues one immediate seed-only readback without waiting for
+    a 180 s sweep, does not retry-spin on a skipped readback at the same work_revision, and seeds cleanly once
+    work_revision advances."""
+    async def scenario():
+        from claude_headless.card_writer import claude_card
+        host_obj, runtime, col, clk = _make_harness(tmp_path, grace_override={'job': 30})
+        sess, rec = _make_claude_session(
+            host_obj, tmp_path, labels={'kind': 'seat', 'quick': True}, settled_since_mono=None,
+            extra_record={'background_level_known': False})
+        card = claude_card(rec, live=(True, None, False, None))
+        assert card['work']['advisories'] == ['background_level_unknown']
+        assert col.check_automatic(card, clk.mono)['code'] == 'advisory'
+
+        calls = []
+
+        async def fake_collect(h, s, *, decider_obj=None):
+            calls.append((s.sid, decider_obj, s.work_revision))
+            if len(calls) == 2:
+                s.record['background_level_known'] = True
+                s.settled_since = clk.mono
+                s.record['settled_since'] = clk.mono
+                h.store.put('sessions', s.sid, s.record)
+            return False
+
+        import claude_headless.collection as collection_mod
+        monkeypatch.setattr(collection_mod, 'collect_session', fake_collect)
+        try:
+            # 1. First tick immediately launches seed-only readback (decider_obj=None).
+            col.tick()
+            await _drain_collector_tasks(col, runtime)
+            assert calls == [(sess.sid, None, 1)]
+
+            # 2. Because the first readback skipped without setting background_level_known and work_revision
+            #    did not advance, the next tick does NOT spin-retry; it schedules stalled:advisory instead.
+            col.tick()
+            await _drain_collector_tasks(col, runtime)
+            assert calls == [(sess.sid, None, 1)]
+            assert col.deadlines[rec['execution_id']][1] == 'stalled:advisory'
+
+            # 3. After new work advances work_revision and settles, one fresh seed readback runs and seeds the span.
+            sess.work_revision = 2
+            col.note(rec['execution_id'])
+            col.tick()
+            await _drain_collector_tasks(col, runtime)
+            assert calls == [(sess.sid, None, 1), (sess.sid, None, 2)]
+            assert rec['background_level_known'] is True
+            assert rec['settled_since'] == clk.mono
+
+            # 4. Next tick sees settled card in grace and schedules the 30 s grace deadline.
+            col.tick()
+            assert col.deadlines[rec['execution_id']][1] == 'grace'
+            assert col.deadlines[rec['execution_id']][0] == pytest.approx(clk.mono + 30.0)
+        finally:
+            host_obj.store.db.close()
+    asyncio.run(scenario())

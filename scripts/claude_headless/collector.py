@@ -339,7 +339,7 @@ def _open_holds(card: dict) -> list[dict]:
 #   id=opc@collector.Collector,
 #   slice_labels=opc-session-lifecycle,opc-host-core,
 #   kind=ast,
-#   comment=One collector over both registries: judge on card change or deadline (grace, stalled), pace, close, raise items; reads an unknown owner's evidence again (rev 2.4).,
+#   comment=One collector over both registries: judge on card change or deadline (grace, stalled), queue immediate seed-only readback for never-tasked Claude seats, pace, close, raise items; reads an unknown owner's evidence again (rev 2.4).,
 # ]
 class Collector:
     """One reaper over Claude and Neon, owned by ``Host`` and driven from ``Host.lifecycle_tick``."""
@@ -361,6 +361,7 @@ class Collector:
         self.in_flight: set[str] = set()
         self.pending_rereads: set[str] = set()
         self.owner_reread_at: dict[str, float] = {}
+        self.seed_attempted: dict[str, tuple[int | None, int]] = {}
         self.item_raised_mono: dict[tuple[str, str, float], float] = {}
         self.stays_released_mono: dict[tuple[str, float], float] = {}
         self.tasks: dict[str, asyncio.Task] = {}
@@ -698,6 +699,7 @@ class Collector:
             self.deadlines.pop(eid, None)
             self.first_seen.pop(eid, None)
             self.owner_reread_at.pop(eid, None)
+            self.seed_attempted.pop(eid, None)
             return
         kind, sid, session, record, card = loaded
         gen = record.get('generation')
@@ -758,6 +760,7 @@ class Collector:
         # 4. Terminal / gone / closing records: clean up and update index.
         if card.get('forgotten') or card['process']['state'] in ('absent', 'none'):
             self.owner_reread_at.pop(eid, None)
+            self.seed_attempted.pop(eid, None)
             if end_items_on_record(record, lambda row: row.get('reason') == 'class_unknown', at=now_wall):
                 self._persist(kind, sid, session, record)
                 card = self._rebuild_card(kind, sid, session, record)
@@ -899,18 +902,29 @@ class Collector:
             dirty = False
 
         # Claude seed-only readback immediately on never-tasked process (§4.3 Claude).
-        if (kind == 'claude' and code == 'work_unknown' and claude_refusal is None
+        # card_writer.claude_card maps background_level_unknown into work.advisories (code=='advisory') so
+        # operator closes waive it while the collector still requires one seed readback to start settled_since.
+        if kind == 'claude' and record.get('background_level_known') is True:
+            self.seed_attempted.pop(eid, None)
+        if (kind == 'claude' and code in ('advisory', 'work_unknown') and claude_refusal is None
                 and session is not None and session.process is not None and session.process.returncode is None
                 and not session.collection_in_progress and eid not in self.in_flight):
             from .collection import UNKNOWN_LEVEL
             from .settlement import settlement_blockers
             if settlement_blockers(record, require_native=True) == [UNKNOWN_LEVEL]:
-                if self.closes_in_flight() < MAX_CLOSES_IN_FLIGHT:
-                    self._track_task(eid, self._run_claude_collect(session, None), counts_as_close=True)
-                    self._set_earliest_deadline(eid, deadlines)
-                    self._record_index(eid, kind, session, record, card, code, None, None)
-                    return
-                deadlines.append((now_mono + 1.0, 'pace'))
+                seed_key = (gen, getattr(session, 'work_revision', 0))
+                if self.seed_attempted.get(eid) != seed_key:
+                    cmd_lock = getattr(session, 'command_lock', None)
+                    if cmd_lock is not None and cmd_lock.locked():
+                        deadlines.append((now_mono + 1.0, 'pace'))
+                    elif self.closes_in_flight() < MAX_CLOSES_IN_FLIGHT:
+                        self.seed_attempted[eid] = seed_key
+                        self._track_task(eid, self._run_claude_collect(session, None), counts_as_close=True)
+                        self._set_earliest_deadline(eid, deadlines)
+                        self._record_index(eid, kind, session, record, card, code, None, None)
+                        return
+                    else:
+                        deadlines.append((now_mono + 1.0, 'pace'))
 
         # Automatic close admitted!
         if gate['ok'] and claude_refusal is None:
