@@ -1,0 +1,24 @@
+# @beacon[
+#   id=oc-census@service,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Daily store census: pack first under its own ignored 1800-second limit, then measure; Sunday's backup-only Neon table step runs separately after the daily report.,
+# ]
+[Unit]
+Description=The daily store census (P4 [ap:4DPUFC] section 4)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=-/usr/bin/timeout 1800 /bin/bash "@OC_SH@" step --pack
+ExecStart=/bin/bash "@OC_SH@" census
+# systemd consumes %% and $$; the shell receives %u, $(date ...) and $1.
+ExecStart=/bin/sh -c 'if [ "$$(/bin/date -u +%%u)" = 7 ]; then exec /bin/bash "$$1" census --tables store:host:neon; fi' census "@OC_SH@"
+TimeoutStartSec=0
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
