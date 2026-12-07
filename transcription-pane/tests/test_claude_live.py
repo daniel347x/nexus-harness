@@ -20,6 +20,7 @@ import server
 import claude_live
 from claude_reader import ClaudeReader, ReaderError, BODY_LIMIT, SOURCE_LIMIT
 from claude_live import ClaudeFacade, PaneHostClient
+from claude_headless import card_writer
 
 UUID = '11111111-1111-4111-8111-111111111111'
 EX = 'cc-' + UUID
@@ -34,6 +35,31 @@ class InertHost:
                        'silence': {'active': True, 'duration': 601}, 'pending_escalations': ['incident']}
         self.events, self.raw, self.receipts, self.calls = [], {}, {}, []
         self.gap, self.offline = False, False
+        self._version, self._last_digest = 1, None
+
+    def _sync_version(self):
+        digest = json.dumps(self.record, sort_keys=True, default=str)
+        if self._last_digest is None:
+            self._last_digest = digest
+        elif digest != self._last_digest:
+            self._version += 1
+            self._last_digest = digest
+        return self._version
+
+    def _card_row(self, version):
+        rec = copy.deepcopy(self.record)
+        if rec.get('owner') == 'owned':
+            rec['owner'] = 'host'
+        resident = 1 if rec.get('owner') == 'host' else 0
+        c1 = card_writer.claude_card(rec, live=(resident, None))
+        if c1['process']['state'] == 'alive':
+            c1['process']['ready'] = bool(rec.get('initialized')) and c1['process']['ready']
+        return {
+            'id': rec['execution_id'], 'native_uuid': rec.get('native_uuid'), 'generation': rec.get('generation'),
+            'role': rec.get('role'), 'labels': copy.deepcopy(rec.get('labels') or {}), 'card1': c1,
+            'version': version, 'record_rowid': version, 'session_rowid': version,
+            'resident': resident, 'settled_at': None, 'writer': {'tick_age_ms': 10, 'stalled': False},
+        }
 
     def add(self, value=None, *, raw=None, kind='native_frame', detail=None, generation=None):
         cursor = 'store:' + str(len(self.events) + 1)
@@ -63,14 +89,26 @@ class InertHost:
 
     def call(self, method, **params):
         self.calls.append((method, params))
-        if method not in ('list', 'state', 'replay', 'raw', 'receipt', 'health'):
+        if method not in ('list', 'session', 'changes', 'state', 'replay', 'raw', 'receipt', 'health'):
             raise AssertionError('MUTATION/BODY STORM: ' + method)
         if self.offline:
             raise OSError('offline fixture')
         if method == 'health':
-            return {'implemented': ['list', 'state', 'replay', 'raw', 'receipt']}
+            return {'implemented': ['list', 'session', 'changes', 'state', 'replay', 'raw', 'receipt']}
         if method == 'list':
             return [copy.deepcopy(self.record)]
+        if method == 'session':
+            ver = self._sync_version()
+            row = self._card_row(ver) if params.get('id') == self.record.get('execution_id') else None
+            return {'store': 'inert', 'version': ver, 'row': row, 'writer': {'tick_age_ms': 10, 'stalled': False}}
+        if method == 'changes':
+            ver = self._sync_version()
+            wanted = set(params['ids']) if params.get('ids') is not None else None
+            eid = self.record.get('execution_id')
+            rows = ([self._card_row(ver) if params.get('fields') == 'card' else copy.deepcopy(self.record)]
+                    if ver > params.get('since', 0) and (wanted is None or eid in wanted) else [])
+            return {'store': 'inert', 'version': ver, 'rows': rows, 'has_more': False,
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if method == 'state':
             return copy.deepcopy(self.record)
         if method == 'receipt':
@@ -536,6 +574,7 @@ class LiveTests(unittest.TestCase):
         first = self.page(self.address())
         self.assertEqual(len(first['events']), 3)
         self.host.record['generation'] = 2
+        self.reader.claude_list.follow()  # W2.2: autostart=False; step the follower's card map
         self.host.frame('assistant', [{'type':'text','text':'same'}], 'a0', message_id='same-provider')
         code, _, error = self.request('/api/claude/events?' + urlencode({'targetRef':first['targetRef']}))
         self.assertEqual(code, 409, error)
@@ -706,6 +745,7 @@ class LiveTests(unittest.TestCase):
         def changed(row, cache):
             value = original(row, cache)
             self.host.record['generation'] = 2
+            self.reader.claude_list.follow()  # W2.2: autostart=False; step the follower's card map mid-walk
             return value
         with patch.object(self.reader, '_prose', side_effect=changed):
             code, _, body = self.request('/api/claude/context?' + urlencode({'targetRef':page['targetRef'],'targetRevision':1}))

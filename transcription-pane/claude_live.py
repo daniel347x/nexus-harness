@@ -51,6 +51,8 @@ from claude_headless.errors import (INVALID_LIST_CURSOR, OPERATION_FAILED, READE
                                     decode_error, error_code, error_dict)
 from oc_backend import seat_busy  # noqa: E402
 from oc_agy import pages as agy_pages  # noqa: E402
+import seat_turn  # noqa: E402
+import session_card  # noqa: E402
 from universe import UniverseEvidence, session_key  # noqa: E402
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
@@ -61,6 +63,8 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
 
 EVENT_NOT_RETAINED = getattr(host_errors, 'EVENT_NOT_RETAINED', 'event_not_retained')
 RAW_UNAVAILABLE = getattr(host_errors, 'RAW_UNAVAILABLE', 'raw_unavailable')
+# P2 rev 2.6 A5: callers take these host refusal codes as final — never treat as a gap or retry.
+FINAL_REFUSAL_CODES = frozenset(('account_mismatch', 'account_unknown', 'neon_gate_closed'))
 
 _SOURCE_LOSS_DIAGNOSTICS = frozenset((
     'short-read', 'raw_reconciliation_gap', 'unsupported_frame',
@@ -206,10 +210,17 @@ class _ListSnapshot:
     floor: int
     host: dict
     health: dict
+    cards: _ListRows = field(default_factory=_ListRows)
+    card_rev: int = 0
+    card_revs: _ListRows = field(default_factory=_ListRows)
 
     @property
     def version(self):
         return f'{self.instance}.{self.seq}'
+
+    @property
+    def cards_version(self):
+        return f'{self.instance}.{self.card_rev}'
 
 
 LOOKUPS_IN_FLIGHT = 4  # the lookup lane's exact reads in flight across the App ([ap:Y1I5DT] W2.6)
@@ -220,17 +231,19 @@ class _LookupRead:
     """One id's exact read in flight on the lookup lane; a second ask for the same id waits on it."""
     done: threading.Event = field(default_factory=threading.Event)
     row: dict | None = None
+    card: dict | None = None
     error: Exception | None = None
 
 
 @dataclass(frozen=True)
 class _LookupRow:
-    """One row of the lookup table: the held record the follower drains, the display row list answers serve, when it
-    was read, and its card's version (a Neon card carries one; a Claude list row none until W2.1's card/1)."""
-    record: dict
-    row: dict
+    """One row of the lookup table: the card/1 read through seat_turn.card, its projected record and display row
+    (None for OpenCode ids), when it was read, and its integer card/1 version (P3 W2.1)."""
+    card: dict
+    record: dict | None
+    row: dict | None
     at: float
-    version: int | None
+    version: int
 
 
 def _card_version(record):
@@ -238,27 +251,304 @@ def _card_version(record):
     return version if type(version) is int else None
 
 
-def _row_newer(lookup, held):
-    """True when a lookup row is newer than a held record: none is held, or both carry a card version and the held
-    one is lower. An unversioned (Claude) lookup row never displaces a held row until W2.1 ([ap:MY0SW5], ruling A)."""
-    if held is None:
+def _row_newer(lookup, held, held_record=None):
+    """True when a versioned lookup row is newer than the held card/record for its id: none is held, the held
+    entry carries no card/1 version yet, or its version is lower than lookup.version. Applies identically to
+    Claude, Neon and OpenCode (P3 W2.1 deletes W2.6's unversioned-Claude presence-only rule)."""
+    if held is None and held_record is None:
         return True
     version = _card_version(held)
-    return lookup.version is not None and version is not None and version < lookup.version
+    if version is None:
+        version = _card_version(held_record)
+    return version is None or version < lookup.version
+
+
+_BASE_SESSION_FIELDS = (
+    'cwd', 'workspace', 'first_launched_at', 'account', 'context_windows', 'context_target',
+    'collection_threshold_seconds', 'collected_settled_age_seconds', 'durability',
+)
+_BASE_GENERATION_FIELDS = (
+    'run_dir', 'context_generation_started_at', 'last_completed_model_call', 'context', 'choices',
+    'model', 'effort', 'actual_model', 'actual_effort',
+    'setting_control_pending', 'settings_mismatch', 'controls_effective',
+    'settings_unverified', 'settings_unverified_disclosure',
+    'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
+    'setting_control_request_id', 'pending_escalations', 'silence', 'silence_observation',
+    'quota_halt', 'last_quota_halt', 'last_retry', 'activity', 'stdout_eof',
+    'native_state_required', 'native_queued_turns', 'pending_native_requests',
+    'protocol_attention', 'incident_unpersisted', 'close_reason', 'reconnect_policy',
+)
+_STALE_CARD_CODES = frozenset(('read_unavailable', 'card1_missing', 'card_stale', 'card_pending'))
+
+
+def _card_to_record(card, base=None, *, now=None):
+    """Project one card/1 into the host record shape consumed by ClaudeFacade (P3 W2.1/W2.2).
+
+    Lifecycle phase, reasons and authority come strictly from card/1 and session_card (no shadow phase).
+    ``base`` (the follower's held summary record for the same execution, when present) supplies only
+    complementary display/context metadata not carried by card/1 and never overrides card/1 lifecycle facts.
+    """
+    if not isinstance(card, dict):
+        return None
+    unknown_codes = tuple(card.get('unknown') or ())
+    if 'not_found' in unknown_codes:
+        return None
+    execution = card.get('id')
+    if not isinstance(execution, str) or not execution:
+        return None
+
+    runtime = card.get('runtime')
+    backend = 'antigravity' if runtime == 'neon' else 'claude' if runtime == 'claude' else 'opencode'
+    generation = card.get('generation') if type(card.get('generation')) is int else None
+    base_dict = base if isinstance(base, dict) else {}
+    same_gen = bool(base_dict) and generation is not None and base_dict.get('generation') == generation
+
+    out = {}
+    for key in _BASE_SESSION_FIELDS:
+        if key in base_dict:
+            out[key] = deepcopy(base_dict[key])
+    if same_gen:
+        for key in _BASE_GENERATION_FIELDS:
+            if key in base_dict:
+                out[key] = deepcopy(base_dict[key])
+
+    identity = card.get('identity') if isinstance(card.get('identity'), dict) else {}
+    labels = dict(card.get('labels')) if isinstance(card.get('labels'), dict) else {}
+    card_title = labels.get('title').strip() if isinstance(labels.get('title'), str) and labels['title'].strip() else None
+    if isinstance(base_dict.get('label'), str) and base_dict['label'].strip():
+        if card_title is None or card_title == base_dict['label'].strip():
+            out['label'] = base_dict['label']
+
+    phase = session_card.phase(card)
+    reasons = session_card.phase_reasons(card)
+    writer = card.get('writer') if isinstance(card.get('writer'), dict) else {}
+    process = card.get('process') if isinstance(card.get('process'), dict) else {}
+    turn = card.get('turn') if isinstance(card.get('turn'), dict) else {}
+    episode = card.get('episode') if isinstance(card.get('episode'), dict) else {}
+    work = card.get('work') if isinstance(card.get('work'), dict) else {}
+    close = card.get('close') if isinstance(card.get('close'), dict) else {}
+    faults = [f for f in (card.get('faults') or ()) if isinstance(f, dict)]
+    forgotten = card.get('forgotten')
+    process_state = process.get('state', 'unknown')
+    process_ready = process.get('ready') is True
+    witness = process.get('witness') if isinstance(process.get('witness'), dict) else None
+    stale_writer = (bool(writer.get('stalled') or writer.get('behind'))
+                    or card.get('format') != session_card.FORMAT
+                    or any(code in _STALE_CARD_CODES for code in unknown_codes))
+
+    out['execution_id'] = execution
+    if backend == 'antigravity':
+        out['backend'] = 'antigravity'
+        host_uid = execution_uuid(execution) or out.get('host_uuid')
+        if host_uid:
+            out['host_uuid'] = host_uid
+            out['native_uuid'] = host_uid
+        out['native_session_id'] = card.get('native_id')
+    elif backend == 'claude':
+        native_uid = card.get('native_id') or execution_uuid(execution)
+        if native_uid:
+            out['native_uuid'] = native_uid
+    else:
+        out['backend'] = 'opencode'
+
+    if generation is not None:
+        out['generation'] = generation
+    for key in ('role', 'program', 'socket', 'parent', 'agent'):
+        if identity.get(key) is not None:
+            out[key] = identity[key]
+        else:
+            out.setdefault(key, None)
+    out['labels'] = labels
+    version = _card_version(card)
+    if version is not None:
+        out['version'] = version
+    out['phase'] = phase
+    out['reasons'] = reasons
+
+    out.pop('archived', None)
+    out.pop('exit_code', None)
+    if forgotten and not stale_writer:
+        out['archived'] = deepcopy(forgotten)
+        out['owner'] = 'gone'
+        out['ready'] = False
+        out['initialized'] = True
+        out['state'] = 'exited'
+        out['close_reason'] = None
+    elif stale_writer or process_state == 'unknown':
+        out['owner'] = 'unknown'
+        out['ready'] = False
+        out['initialized'] = False
+        out['state'] = 'unknown' if backend == 'antigravity' else 'ownership_unknown'
+    elif process_state == 'absent':
+        out['owner'] = 'gone'
+        out['ready'] = False
+        out['initialized'] = True
+        collected = ((close.get('decider') or {}).get('kind') == 'collector'
+                     or (same_gen and base_dict.get('close_reason') == 'collected'))
+        out['close_reason'] = 'collected' if collected else None
+        out['state'] = 'collected' if collected else 'exited'
+        if same_gen and base_dict.get('exit_code') is not None:
+            out['exit_code'] = base_dict['exit_code']
+    elif process_state == 'draining':
+        out['owner'] = 'draining'
+        out['ready'] = False
+        out['initialized'] = False
+        out['state'] = 'exited_draining'
+    elif process_state == 'starting':
+        out['owner'] = 'owned' if backend == 'antigravity' else 'host'
+        out['ready'] = False
+        out['initialized'] = False
+        out['state'] = 'starting'
+    else:
+        out['owner'] = 'owned' if backend == 'antigravity' else 'host'
+        out['ready'] = process_ready
+        out['initialized'] = process_ready
+        out['state'] = 'ready'
+        out['close_reason'] = None
+
+    if witness is not None:
+        out['process_witness'] = dict(witness)
+        if witness.get('pid') is not None:
+            out['pid'] = witness['pid']
+    if backend == 'claude' and (process.get('absence_proved') or witness is not None):
+        out.setdefault('reconnect_policy', 2)
+
+    turn_state = turn.get('state')
+    ep_state = episode.get('state')
+    out['own_turn'] = 'running' if turn_state == 'in_progress' else 'idle' if turn_state == 'idle' else 'unknown'
+    out['active_response'] = turn_state == 'in_progress'
+    out['primary_turn_open'] = ep_state == 'open'
+    out['busy'] = phase in ('starting', 'running')
+    wake = work.get('wake')
+    out['wake_pending'] = True if wake == 'pending' else False if wake == 'none' else None
+    out['fully_idle'] = work.get('native_idle')
+    out['native_retry_active'] = bool(work.get('retry'))
+    out['pending_recovery'] = bool(work.get('recovery'))
+    out['background_unsettled'] = bool(
+        work.get('coverage') == 'unknown' and not stale_writer and process_state != 'absent'
+    )
+
+    base_tasks = base_dict.get('background_tasks') if same_gen and isinstance(base_dict.get('background_tasks'), dict) else {}
+    running_tasks = {}
+    for task in work.get('tasks') or ():
+        if isinstance(task, dict) and task.get('state') == 'running' and task.get('id') is not None:
+            tid = str(task['id'])
+            running_tasks[tid] = dict(base_tasks[tid]) if isinstance(base_tasks.get(tid), dict) else {
+                'task_id': tid, 'status': 'running',
+            }
+    out['background_tasks'] = running_tasks
+
+    pending_count = work.get('pending_inputs') if type(work.get('pending_inputs')) is int else 0
+    if pending_count <= 0:
+        pending_list = []
+    elif (same_gen and isinstance(base_dict.get('pending_message_uuids'), list)
+          and len(base_dict['pending_message_uuids']) == pending_count):
+        pending_list = list(base_dict['pending_message_uuids'])
+    elif (same_gen and isinstance(base_dict.get('pending_inputs'), list)
+          and len(base_dict['pending_inputs']) == pending_count):
+        pending_list = list(base_dict['pending_inputs'])
+    else:
+        ep_in = episode.get('input')
+        pending_list = ([ep_in] if isinstance(ep_in, str) and ep_in else [])
+        while len(pending_list) < pending_count:
+            pending_list.append(f'pending-{len(pending_list)}')
+    out['pending_message_uuids'] = pending_list
+    if backend == 'antigravity':
+        out['pending_inputs'] = list(pending_list)
+    out['last_input_uuid'] = episode.get('input')
+
+    if backend == 'claude':
+        if turn_state == 'in_progress':
+            out['native_session_state'] = 'running'
+        elif work.get('native_idle') is True:
+            out['native_session_state'] = 'idle'
+        elif work.get('native_idle') is False:
+            out['native_session_state'] = 'running'
+
+    infra = next((f.get('detail') or 'infrastructure_error' for f in faults if f.get('code') == 'infrastructure_error'), None)
+    term = next((f.get('detail') or 'terminal_error' for f in faults if f.get('code') == 'terminal_error'), None)
+    if infra is not None:
+        out['infrastructure_error'] = infra
+    else:
+        out.pop('infrastructure_error', None)
+    if term is not None:
+        out['terminal_error'] = term
+    else:
+        out.pop('terminal_error', None)
+
+    boundary_at = (turn.get('boundary_at') or {}).get('at') if isinstance(turn.get('boundary_at'), dict) else None
+    settled_since = card.get('settled_since') if isinstance(card.get('settled_since'), dict) else None
+    settled_at = settled_since.get('at') if settled_since is not None else None
+    if type(boundary_at) in (int, float) and math.isfinite(boundary_at):
+        out['last_activity_at'] = boundary_at
+    elif 'last_activity_at' in base_dict:
+        out['last_activity_at'] = base_dict['last_activity_at']
+    elif type(settled_at) in (int, float) and math.isfinite(settled_at):
+        out['last_activity_at'] = settled_at
+    if type(settled_at) in (int, float) and math.isfinite(settled_at) and type(now) in (int, float):
+        out['settled_age_seconds'] = max(0.0, float(now) - float(settled_at))
+
+    if backend == 'antigravity':
+        if not out.get('cwd') and isinstance(out.get('workspace'), str):
+            out['cwd'] = out['workspace']
+        return normalize_agy_record(out)
+    return out
+
+
+class _LapCardClient:
+    """Reader transport adapter passed to seat_turn.card/changes via ContextVar.
+
+    Records the last host error (seat_turn.card turns exceptions into unknown cards) and, on a follower lap,
+    replays the lap's already-drained Neon changes pages and quiet Claude changes envelopes so watched cards
+    cost zero extra host calls when quiet or when only Neon changed.
+    """
+
+    def __init__(self, read, *, lap_feed=None):
+        self._read = read
+        self._lap_feed = lap_feed or {}
+        self.last_error = None
+
+    def call(self, method, **params):
+        if method == 'antigravity' and params.get('operation') == 'changes':
+            feed = self._lap_feed.get('agy')
+            if feed is not None and params.get('since') == feed['from_version']:
+                wanted = set(params['ids']) if isinstance(params.get('ids'), list) else None
+                rows = [r for r in feed['rows']
+                        if isinstance(r, dict) and (wanted is None or r.get('execution_id') in wanted)]
+                answer = {'store': feed['to_store'], 'version': feed['to_version'],
+                          'rows': rows, 'has_more': False}
+                if feed.get('writer') is not None:
+                    answer['writer'] = feed['writer']
+                return answer
+        elif method == 'changes' and params.get('fields') == 'card':
+            feed = self._lap_feed.get('claude')
+            ids = params.get('ids')
+            if (feed is not None and params.get('since') == feed['from_version']
+                    and isinstance(ids, list) and not (set(ids) & feed['changed_ids'])):
+                answer = {'store': feed['to_store'], 'version': feed['to_version'],
+                          'rows': [], 'has_more': False}
+                if feed.get('writer') is not None:
+                    answer['writer'] = feed['writer']
+                return answer
+        try:
+            return self._read(method, **params)
+        except Exception as error:
+            self.last_error = error
+            raise
 
 
 # @beacon[
 #   id=opc-pane@ClaudeList,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=One pane-server list mirror shared by every tab; only its follower reads host changes and builds rows closing membership over program and parent selectors. Immutable snapshots and a ten-minute change log answer warm list requests without host reads or the conversation lock; Manager fill publishes before the week and warm refills preserve the App instance.,
+#   comment=One pane-server list and card-map mirror shared by every tab; only its follower drains host changes, updates watched card/1 sessions through seat_turn.changes/card and builds rows closing membership over program and parent selectors. Immutable snapshots publish rows alongside the watched card map so warm list and server session-state answers make zero host polls; Manager fill publishes before the week and warm refills preserve the App instance.,
 # ]
 class ClaudeList:
-    """The App's single list owner (contract [ap:FVLKUJ]).
+    """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
 
-    The condition protects demand, wake receipts and cursor bookkeeping only. Host
-    reads, membership, labels and row builders never hold it or history_lock.
-    Published snapshots structurally share rows; deltas inspect only the log tail.
+    The condition protects demand, watched-card timestamps, wake receipts and cursor bookkeeping
+    only. Host reads, membership, labels and row builders never hold it or history_lock.
+    Published snapshots structurally share rows and cards; deltas inspect only the log tail.
     """
     def __init__(self, facade):
         self.facade, self.clock = facade, facade.clock
@@ -291,11 +581,51 @@ class ClaudeList:
                      'tookMs': None, 'rowsAsOf': None}
         self.last_error = None
         self._host_error = None
-        # The lookup lane: one lock over its table (read by list answers, drained by the follower) and its reads in
-        # flight per id; at most LOOKUPS_IN_FLIGHT reads at once across the App.
+        # The card map (P3 W2.1): card_wanted is demand (under self.condition); cards, card_cursor,
+        # card_rev and _cards_dirty are follower-only and published with each immutable _ListSnapshot.
+        self.card_wanted = {}
+        self.cards, self.card_cursor = {}, {}
+        self.card_rev, self._cards_dirty = 0, set()
+        # The lookup lane: one lock over its table (read by list/card answers, drained by the follower) and its reads
+        # in flight per id; at most LOOKUPS_IN_FLIGHT reads at once across the App.
         self.lookup_lock = threading.Lock()
         self.lookup_rows, self.lookup_reads = {}, {}
         self.lookup_slots = threading.BoundedSemaphore(LOOKUPS_IN_FLIGHT)
+
+    def watch_card(self, execution):
+        """Record that a tab has selected, opened or holds an unresolved receipt on ``execution`` (600 s window)."""
+        if not isinstance(execution, str) or not execution:
+            return
+        with self.condition:
+            now = self.clock()
+            self.card_wanted[execution] = self.last_asked = now
+            self._start()
+            self.condition.notify_all()
+
+    def card_for(self, execution):
+        """Return ``(card/1, base_record)`` from the follower's snapshot card map or lookup table (zero host
+        calls once watched). On a cold first touch absent from both, runs one bounded seat_turn.card lookup."""
+        self.watch_card(execution)
+        snapshot = self.snapshot
+        snap_card = snapshot.cards.get(execution) if snapshot is not None else None
+        base = snapshot.records.get(execution) if snapshot is not None else None
+        with self.lookup_lock:
+            entry = self.lookup_rows.get(execution)
+        if snap_card is not None or entry is not None:
+            if entry is not None and _row_newer(entry, snap_card):
+                return entry.card, base or entry.record
+            return snap_card, base or (entry.record if entry is not None else None)
+        card = self._lookup_card(execution)
+        snapshot = self.snapshot
+        base = snapshot.records.get(execution) if snapshot is not None else None
+        with self.lookup_lock:
+            entry = self.lookup_rows.get(execution)
+        if card is None:
+            return None, base
+        snap_card = snapshot.cards.get(execution) if snapshot is not None else None
+        if snap_card is not None and (entry is None or not _row_newer(entry, snap_card)):
+            return snap_card, base
+        return card, base or (entry.record if entry is not None else None)
 
     def request_view(self, view):
         with self.condition:
@@ -329,7 +659,8 @@ class ClaudeList:
         with self.lookup_lock:
             lookups = tuple(self.lookup_rows.values())
         for entry in lookups:  # a lookup row is served before any snapshot holds it
-            refs.update(self._refs(entry.row))
+            if entry.row is not None:
+                refs.update(self._refs(entry.row))
         now, orders_seen = self.clock(), set()
         with self.condition:
             self.cursors = {k: v for k, v in self.cursors.items() if now - v[0] <= LIST_CURSOR_SECONDS}
@@ -427,12 +758,12 @@ class ClaudeList:
     def _agy_enabled(self):
         ops = self.health.get('antigravity_operations')
         return (self.health.get('antigravity_manager') == 1
-                or (isinstance(ops, list) and 'select' in ops and 'changes' in ops))
+                or (isinstance(ops, list) and 'changes' in ops and ('select' in ops or 'card' in ops)))
 
-    def _agy_select_one(self, execution, read=None):
+    def _agy_select_one(self, execution):
         if not self._agy_enabled():
             return []
-        answer = (read or self._read)('antigravity', operation='select', by='execution_id', value=execution)
+        answer = self._read('antigravity', operation='select', by='execution_id', value=execution)
         rows = answer.get('rows') if isinstance(answer, dict) else ()
         return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
 
@@ -458,26 +789,33 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._drain_lookups,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=The follower's side of the lookup lane, once at the start of each lap: a lookup-table row is held as read only where the follower's row for that id is older (none held, or a lower Neon card version; an unversioned Claude row never displaces a held one until W2.1). Every table id is admitted as an exact row, dirty for this lap, and published at once with the published membership (complete=False). No host read; a table row leaves only when a published snapshot holds that id at its version or later (_build).,
+    #   comment=The follower's side of the lookup lane, once at the start of each lap: a lookup-table card and record are held as read only where the follower's held card/record for that id is older (none held, or a lower card/1 version — identical for Claude, Neon and OpenCode). Host lookup ids are admitted as exact rows, dirty for this lap, and published at once with the published membership (complete=False). No host read; a table row leaves only when a published snapshot holds that id at its version or later (_build).,
     # ]
     def _drain_lookups(self, touched):
-        """Take the lookup lane's rows into this lap ([ap:Y1I5DT] W2.6). While a reset refill has no published
-        snapshot of this instance, the rows are held and the lap's own build publishes them."""
+        """Take the lookup lane's versioned cards and rows into this lap ([ap:Y1I5DT] W2.6/W2.1). While a reset
+        refill has no published snapshot of this instance, the rows are held and the lap's own build publishes them."""
         with self.lookup_lock:
             entries = dict(self.lookup_rows)
         if not entries:
-            return
+            return set()
         now = self.clock()
+        host_entries = set()
         for execution, entry in entries.items():
-            if _row_newer(entry, self.rows.get(execution)):
-                self._hold([entry.record], touched)
-                self.observed[execution] = entry.at
-            self.one_rows[execution] = now
-        touched.update(entries)  # this lap closes their view membership
+            if _row_newer(entry, self.cards.get(execution), self.rows.get(execution)):
+                self._store_card(execution, entry.card)
+                if entry.record is not None:
+                    merged = _card_to_record(entry.card, base=self.rows.get(execution), now=entry.at)
+                    self._hold([merged], touched)
+                    self.observed[execution] = entry.at
+            if entry.row is not None:
+                self.one_rows[execution] = now
+                host_entries.add(execution)
+        touched.update(host_entries)  # this lap closes their view membership
         old = self.snapshot
         if old is None or old.instance != self.instance:
-            return
-        self._build(set(entries), old.members, complete=False)
+            return set(entries)
+        self._build(host_entries, old.members, complete=False)
+        return set(entries)
 
     def _state(self, state, **fields):
         now = self.clock()
@@ -486,7 +824,8 @@ class ClaudeList:
         old = self.snapshot
         if old is not None:
             self.snapshot = _ListSnapshot(old.instance, old.seq, old.rows, old.records, old.members,
-                                          old.log, old.floor, dict(self.host), dict(self.health))
+                                          old.log, old.floor, dict(self.host), dict(self.health),
+                                          old.cards, old.card_rev, old.card_revs)
         with self.condition:
             self.condition.notify_all()
 
@@ -509,6 +848,8 @@ class ClaudeList:
         if reset:
             self.instance, self.seq, self.log, self.floor = secrets.token_hex(12), 0, (), 0
             self.encoded = {}
+            self.card_rev = 0
+            self._cards_dirty = set(self.cards)
         previous = set(self.rows)
         self.rows, self.observed, self.evidence = {}, {}, {}
         self.signatures = {}
@@ -777,11 +1118,27 @@ class ClaudeList:
             self.floor = log[expired][0]
             expired += 1
         self.log = log[expired:]
+        cards = old.cards if old is not None and old.instance == self.instance else _ListRows()
+        card_revs = old.card_revs if old is not None and old.instance == self.instance else _ListRows()
+        cards_todo = set(self.cards) if (old is None or old.instance != self.instance) else set(self._cards_dirty)
+        self._cards_dirty.clear()
+        for sid in sorted(cards_todo):
+            current_card = self.cards.get(sid)
+            if current_card is None:
+                if cards.get(sid) is not None:
+                    cards = cards.put(sid, None)
+                    card_revs = card_revs.put(sid, None)
+                    self.card_rev += 1
+            else:
+                cards = cards.put(sid, current_card)
+                self.card_rev += 1
+                card_revs = card_revs.put(sid, self.card_rev)
         if complete:
             self.host = {**self.host, 'state': 'ok', 'since': now if self.host['state'] != 'ok' else self.host['since'],
                          'rowsAsOf': now}
         self.snapshot = _ListSnapshot(self.instance, self.seq, root, records, dict(members), self.log,
-                                      self.floor, dict(self.host), dict(self.health))
+                                      self.floor, dict(self.host), dict(self.health),
+                                      cards, self.card_rev, card_revs)
         if old is None or old.version != self.snapshot.version:
             with self.condition:
                 self.orders = {k: v for k, v in self.orders.items() if k[0] == self.snapshot.version}
@@ -789,7 +1146,9 @@ class ClaudeList:
         self.published_one_rows = frozenset(self.one_rows)
         with self.lookup_lock:  # a lookup row leaves once a published snapshot holds its id at its version or later
             for execution in [k for k, entry in self.lookup_rows.items()
-                              if root.get(k) is not None and not _row_newer(entry, records.get(k))]:
+                              if (entry.row is None or root.get(k) is not None)
+                              and cards.get(k) is not None
+                              and not _row_newer(entry, cards.get(k), records.get(k))]:
                 del self.lookup_rows[execution]
         for row in built:
             self.pin(row)
@@ -824,11 +1183,156 @@ class ClaudeList:
             print(f'Claude list display labels unavailable: {error}', file=sys.stderr, flush=True)
         return built, failed
 
+    @staticmethod
+    def _card_signature(card):
+        """Canonical bytes of one card/1 ignoring benign tick_age_ms jitter while keeping writer.stalled/behind."""
+        if not isinstance(card, dict):
+            return b''
+        copy_card = dict(card)
+        writer = copy_card.get('writer')
+        if isinstance(writer, dict):
+            copy_card['writer'] = {k: v for k, v in writer.items() if k != 'tick_age_ms'}
+        return json.dumps(copy_card, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
+
+    def _store_card(self, sid, card, *, force=False):
+        if not isinstance(card, dict):
+            return False
+        old = self.cards.get(sid)
+        if old is not None and not force:
+            old_store = (old.get('store') or {}).get('identity')
+            new_store = (card.get('store') or {}).get('identity')
+            old_ver, new_ver = _card_version(old), _card_version(card)
+            if old_store == new_store and old_ver is not None and new_ver is not None and new_ver < old_ver:
+                return False
+        changed = old is None or self._card_signature(old) != self._card_signature(card)
+        self.cards[sid] = deepcopy(card)
+        if changed:
+            self._cards_dirty.add(sid)
+        return changed
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._sync_cards,
+    #   slice_labels=opc-programs,opc-host-callers,opc-pane,
+    #   kind=ast,
+    #   comment=Maintain the follower's watched card/1 map ({session: card} for ids touched within 600 s): updates each store sequentially on the follower thread via seat_turn.changes(cursor, ids=..., hold_s=0) reusing the lap's already-drained Neon changes and quiet Claude changes envelopes, refreshes writer-stall metadata on unchanged cards, reads each newly entering idle id once via seat_turn.card(id, fresh_if_stale=False) and drops expired entries.,
+    # ]
+    def _sync_cards(self, wanted_cards, lap_feed):
+        """Advance the follower's watched card/1 map for this lap (P3 W2.1)."""
+        for sid in list(self.cards):
+            if sid not in wanted_cards:
+                self.cards.pop(sid, None)
+                self._cards_dirty.add(sid)
+        if lap_feed.get('refill_claude_reset'):
+            self.card_cursor.pop('claude', None)
+            for sid in [k for k in self.cards if seat_turn._store_of(k) == 'claude']:
+                self.cards.pop(sid, None)
+                self._cards_dirty.add(sid)
+        if lap_feed.get('refill_agy_reset'):
+            self.card_cursor.pop('antigravity', None)
+            for sid in [k for k in self.cards if seat_turn._store_of(k) == 'antigravity']:
+                self.cards.pop(sid, None)
+                self._cards_dirty.add(sid)
+        if not wanted_cards:
+            return
+        groups = {}
+        for sid in sorted(wanted_cards):
+            store_name = seat_turn._store_of(sid)
+            if store_name == 'antigravity' and self.health and not self._agy_enabled():
+                continue
+            groups.setdefault(store_name, []).append(sid)
+        if not groups:
+            return
+
+        # Seed missing host cursors from this lap's drain start so we never scan from version 0.
+        if 'claude' in groups and 'claude' not in self.card_cursor:
+            cc_feed = lap_feed.get('claude')
+            if cc_feed is not None:
+                self.card_cursor['claude'] = {'store': cc_feed['from_store'], 'version': cc_feed['from_version']}
+            elif self.host_store is not None and self.host_version is not None:
+                self.card_cursor['claude'] = {'store': self.host_store, 'version': self.host_version}
+        if 'antigravity' in groups and 'antigravity' not in self.card_cursor:
+            agy_feed = lap_feed.get('agy')
+            if agy_feed is not None:
+                self.card_cursor['antigravity'] = {'store': agy_feed['from_store'], 'version': agy_feed['from_version']}
+            elif self.agy_store is not None and self.agy_version is not None:
+                self.card_cursor['antigravity'] = {'store': self.agy_store, 'version': self.agy_version}
+
+        # Only attach a lap feed when the card cursor matches its store identity.
+        usable_feed = {}
+        cc_feed = lap_feed.get('claude')
+        if (cc_feed is not None and (self.card_cursor.get('claude') or {}).get('store') == cc_feed['from_store']):
+            usable_feed['claude'] = cc_feed
+        agy_feed = lap_feed.get('agy')
+        if (agy_feed is not None and (self.card_cursor.get('antigravity') or {}).get('store') == agy_feed['from_store']):
+            usable_feed['agy'] = agy_feed
+
+        client = _LapCardClient(self._read, lap_feed=usable_feed)
+        token = seat_turn._reader_client.set(client)
+        try:
+            for store_name, store_ids in groups.items():
+                if store_name == 'engine' and 'engine' not in self.card_cursor:
+                    # Newly entering OpenCode ids read once via seat_turn.card before establishing the head cursor.
+                    seed_identity, seed_version = None, 0
+                    for sid in store_ids:
+                        if sid not in self.cards:
+                            card = seat_turn.card(sid, fresh_if_stale=False)
+                            if 'not_found' not in (card.get('unknown') or ()):
+                                self._store_card(sid, card, force=True)
+                            st = (card.get('store') or {}).get('identity')
+                            ver = _card_version(card)
+                            if st is not None:
+                                seed_identity = st
+                            if ver is not None and ver > seed_version:
+                                seed_version = ver
+                    if seed_identity is not None:
+                        self.card_cursor['engine'] = {'identity': seed_identity, 'version': seed_version}
+                client.last_error = None
+                sub_cursor = {store_name: dict(self.card_cursor[store_name])} if store_name in self.card_cursor else {}
+                # Call seat_turn.changes per store so it runs synchronously on this thread (ContextVar preserved).
+                answer = seat_turn.changes(sub_cursor, ids=store_ids, hold_s=0)
+                if client.last_error is not None and client.last_error is self._host_error:
+                    raise client.last_error
+                new_cursor = (answer.get('cursor') or {}).get(store_name)
+                if new_cursor:
+                    self.card_cursor[store_name] = new_cursor
+                store_reset = bool((answer.get('reset') or {}).get(store_name))
+                writer = (answer.get('writers') or {}).get(store_name)
+                returned_ids = set()
+                for card in answer.get('cards') or ():
+                    cid = card.get('id')
+                    if not isinstance(cid, str) or cid not in wanted_cards:
+                        continue
+                    returned_ids.add(cid)
+                    self._store_card(cid, card, force=store_reset)
+                if store_reset:
+                    for sid in store_ids:
+                        if sid not in returned_ids and sid in self.cards:
+                            self.cards.pop(sid, None)
+                            self._cards_dirty.add(sid)
+                if isinstance(writer, dict):
+                    for sid in store_ids:
+                        if sid not in returned_ids and sid in self.cards:
+                            refreshed = seat_turn._writer(self.cards[sid], writer)
+                            self._store_card(sid, refreshed, force=True)
+                with self.lookup_lock:
+                    in_flight = set(self.lookup_reads)
+                for sid in store_ids:
+                    if sid not in self.cards and sid not in in_flight:
+                        client.last_error = None
+                        card = seat_turn.card(sid, fresh_if_stale=False)
+                        if client.last_error is not None and client.last_error is self._host_error:
+                            raise client.last_error
+                        if 'not_found' in (card.get('unknown') or ()):
+                            continue
+                        self._store_card(sid, card, force=True)
+        finally:
+            seat_turn._reader_client.reset(token)
+
     # @beacon[
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
-    #   comment=The sole list writer drains Claude changes and Neon changes once per follower lap with health every 10 s; an ordinary quiet lap is one changes request per backend not per session. It serves no exact-row lookup: the lookup lane answers those on the asking request, and the lap's start drains the lane's table into a build (_drain_lookups). Rebuild admitted dirty rows once resolve new view and exact-row membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
+    #   comment=The sole list and card-map writer drains Claude changes and Neon changes once per follower lap with health every 10 s, then syncs watched card/1 sessions via _sync_cards (reusing drained Neon and quiet Claude changes, so an ordinary quiet lap remains one changes request per backend). It serves no exact-row lookup: the lookup lane answers those on the asking request via seat_turn.card, and the lap's start drains the lane's table into a build (_drain_lookups). Rebuild admitted dirty rows once, publish the card map with the immutable snapshot, resolve new view/exact membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
     # ]
     def follow(self):
         with self.follow_lock:
@@ -838,6 +1342,8 @@ class ClaudeList:
             with self.condition:
                 views = {v for v, at in self.asked.items() if now - at <= HELD_IDLE_SECONDS}
                 views.add('Manager')
+                self.card_wanted = {k: at for k, at in self.card_wanted.items() if now - at <= HELD_IDLE_SECONDS}
+                wanted_cards = set(self.card_wanted)
                 touched, self.dirty = self.dirty, set()
             try:
                 old_process = self.process
@@ -859,30 +1365,51 @@ class ClaudeList:
                     uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
                     touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
                     self.names = dict(names)
-                self._drain_lookups(touched)
+                drained_lookups = self._drain_lookups(touched)
+                wanted_cards.update(drained_lookups)
                 refill = (self.snapshot is None or self.process != old_process or
                           self.health.get('questions') == 1 and self.host_version is None)
                 reset_store = False
                 force = refill
+                lap_feed = {}
+                old_cc_store, old_cc_ver = self.host_store, self.host_version
+                old_agy_store, old_agy_ver = self.agy_store, self.agy_version
                 if not refill and self.health.get('questions') == 1:
                     since = self.host_version
+                    cc_from = since
+                    cc_changed, cc_writer = set(), None
                     while True:
                         answer = self._read('changes', since=since, fields='summary', limit=100)
                         version = answer.get('version')
                         if answer.get('store') != self.host_store or type(version) is not int or version < since:
                             reset_store = answer.get('store') != self.host_store or (
                                 type(version) is int and version < since)
+                            lap_feed['refill_claude_reset'] = True
                             refill = True
                             break
-                        self._hold(answer.get('rows') or (), touched)
+                        rows_page = answer.get('rows') or ()
+                        for row in rows_page:
+                            if isinstance(row, dict) and isinstance(row.get('execution_id'), str):
+                                cc_changed.add(row['execution_id'])
+                        if 'writer' in answer:
+                            cc_writer = answer.get('writer')
+                        self._hold(rows_page, touched)
                         self.host_version = since = version
                         if not answer.get('has_more'):
                             break
+                    if not refill:
+                        lap_feed['claude'] = {
+                            'from_store': self.host_store, 'from_version': cc_from,
+                            'to_store': self.host_store, 'to_version': self.host_version,
+                            'changed_ids': cc_changed, 'writer': cc_writer,
+                        }
                     if not refill and self._agy_enabled():
                         if self.agy_version is None:
                             refill = True
                         else:
                             agy_since = self.agy_version
+                            agy_from = agy_since
+                            agy_raw_rows, agy_writer = [], None
                             while True:
                                 agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
                                 agy_version = agy_answer.get('version')
@@ -890,9 +1417,14 @@ class ClaudeList:
                                         or type(agy_version) is not int or agy_version < agy_since):
                                     reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
                                         type(agy_version) is int and agy_version < agy_since)
+                                    lap_feed['refill_agy_reset'] = True
                                     refill = True
                                     break
-                                agy_rows = [normalize_agy_record(r) for r in (agy_answer.get('rows') or ())
+                                raw_page = agy_answer.get('rows') or ()
+                                agy_raw_rows.extend(r for r in raw_page if isinstance(r, dict))
+                                if 'writer' in agy_answer:
+                                    agy_writer = agy_answer.get('writer')
+                                agy_rows = [normalize_agy_record(r) for r in raw_page
                                             if isinstance(r, dict) and (r.get('role') == 'Manager'
                                                                         or r.get('execution_id') in self.rows
                                                                         or r.get('execution_id') in self.one_rows)]
@@ -900,16 +1432,43 @@ class ClaudeList:
                                 self.agy_version = agy_since = agy_version
                                 if not agy_answer.get('has_more'):
                                     break
+                            if not refill:
+                                lap_feed['agy'] = {
+                                    'from_store': self.agy_store, 'from_version': agy_from,
+                                    'to_store': self.agy_store, 'to_version': self.agy_version,
+                                    'rows': agy_raw_rows, 'writer': agy_writer,
+                                }
                 elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
                     refill = True
                 if refill:
+                    lap_feed.pop('claude', None)
+                    lap_feed.pop('agy', None)
                     self._fill(touched, views, reset=reset_store)
+                    if old_cc_store is not None and (self.host_store != old_cc_store
+                                                     or (old_cc_ver is not None and self.host_version is not None
+                                                         and self.host_version < old_cc_ver)):
+                        lap_feed['refill_claude_reset'] = True
+                    if old_agy_store is not None and (self.agy_store != old_agy_store
+                                                      or (old_agy_ver is not None and self.agy_version is not None
+                                                          and self.agy_version < old_agy_ver)):
+                        lap_feed['refill_agy_reset'] = True
                     force = True
                 else:
                     for view in sorted(views - self.loaded,
                                        key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
                         self._load_view(view, touched)
                         force = True
+                # If a lookup for an id is currently in flight while this lap just observed that id change,
+                # pull its newer card/1 into the snapshot so the in-flight lookup never beats a newer change.
+                with self.lookup_lock:
+                    in_flight = set(self.lookup_reads)
+                if in_flight:
+                    if 'claude' in lap_feed:
+                        wanted_cards.update(in_flight & lap_feed['claude']['changed_ids'])
+                    if 'agy' in lap_feed:
+                        agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
+                        wanted_cards.update(in_flight & agy_changed)
+                self._sync_cards(wanted_cards, lap_feed)
                 if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
                     if 'program_activity' in self.health.get('implemented', ()):
                         try:
@@ -969,15 +1528,9 @@ class ClaudeList:
             host.update(state='stalled', since=as_of + 10)
         return host
 
-    # @beacon[
-    #   id=opc-programs@ClaudeList.lookup,
-    #   slice_labels=opc-programs,opc-host-callers,
-    #   kind=ast,
-    #   comment=The lookup lane ([ap:Y1I5DT] W2.6): the asking request reads an exact row missing from the snapshot itself, with one stored read (Claude list by execution_ids; Neon select by execution_id) and no follower bookkeeping, and builds its display row; one read per id at a time (a second ask waits on the first), at most four in flight across the App. The row goes into the locked lookup table that list answers read and the follower drains; never a wait on the follower's lap and never a write to its snapshot or rows. Moves onto seat_turn.card with W2.1.,
-    # ]
-    def lookup(self, execution):
-        """Read one exact row on the asking request into the lookup table: its display row, or None when the host
-        holds no such session. Waits only on this id's read already in flight, never on the follower."""
+    def _lookup_entry(self, execution):
+        """Run or join one bounded seat_turn.card read into lookup_rows; returns (row, card)."""
+        self.watch_card(execution)
         with self.lookup_lock:
             read = self.lookup_reads.get(execution)
             first = read is None
@@ -987,24 +1540,42 @@ class ClaudeList:
             read.done.wait()
             if read.error is not None:
                 raise read.error
-            return read.row
+            return read.row, read.card
         try:
             with self.lookup_slots:
-                rows = (self._agy_select_one(execution, self._host_read) if is_agy_execution(execution)
-                        else self._host_read('list', summary=True, execution_ids=[execution]))
-                record = next((normalize_agy_record(r) for r in rows
-                               if isinstance(r, dict) and r.get('execution_id') == execution), None)
-                if record is not None:
-                    now = self.clock()
+                store_name = seat_turn._store_of(execution)
+                if store_name == 'antigravity' and self.health and not self._agy_enabled():
+                    return None, None
+                client = _LapCardClient(self._host_read)
+                token = seat_turn._reader_client.set(client)
+                try:
+                    card = seat_turn.card(execution, fresh_if_stale=False)
+                finally:
+                    seat_turn._reader_client.reset(token)
+                if client.last_error is not None:
+                    raise client.last_error
+                if not isinstance(card, dict) or 'not_found' in (card.get('unknown') or ()):
+                    return None, None
+                now = self.clock()
+                version = _card_version(card)
+                version = version if version is not None else 0
+                if store_name == 'engine':
+                    entry = _LookupRow(card, None, None, now, version)
+                else:
+                    snap = self.snapshot
+                    base = snap.records.get(execution) if snap is not None else None
+                    record = _card_to_record(card, base=base, now=now)
+                    if record is None:
+                        return None, None
                     built, _ = self._display_rows([record], self.successors, self.places, {execution: now}, now)
                     if not built:
                         raise ReaderError(502, 'read-failure', 'the App could not build the Claude row')
-                    entry = _LookupRow(record, built[0], now, _card_version(record))
-                    with self.lookup_lock:
-                        old = self.lookup_rows.get(execution)
-                        if old is None or not _row_newer(old, record):
-                            self.lookup_rows[execution] = entry
-                    read.row = entry.row
+                    entry = _LookupRow(card, record, built[0], now, version)
+                with self.lookup_lock:
+                    old = self.lookup_rows.get(execution)
+                    if old is None or not _row_newer(old, entry.card, entry.record):
+                        self.lookup_rows[execution] = entry
+                read.row, read.card = entry.row, entry.card
         except Exception as error:
             read.error = error
             raise
@@ -1012,15 +1583,32 @@ class ClaudeList:
             with self.lookup_lock:
                 self.lookup_reads.pop(execution, None)
             read.done.set()
-        return read.row
+        return read.row, read.card
+
+    def _lookup_card(self, execution):
+        """Read one exact card/1 on the asking request through the bounded lookup lane; returns card or None."""
+        _, card = self._lookup_entry(execution)
+        return card
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList.lookup,
+    #   slice_labels=opc-programs,opc-host-callers,
+    #   kind=ast,
+    #   comment=The lookup lane ([ap:Y1I5DT] W2.6 + W2.1): the asking request reads an exact session missing from the snapshot itself through seat_turn.card(id, fresh_if_stale=False) (Claude session(fields=card), Neon antigravity(operation=card), OpenCode engine index) with no follower bookkeeping, carrying an integer card/1 version for every runtime; one read per id at a time, at most four in flight across the App. The entry goes into the locked lookup table that list and card answers read and the follower drains; never a wait on the follower's lap and never a write to its snapshot or rows.,
+    # ]
+    def lookup(self, execution):
+        """Read one exact row on the asking request through seat_turn.card into the lookup table: its display row,
+        or None when the host holds no such session. Waits only on this id's read already in flight, never on the follower."""
+        row, _ = self._lookup_entry(execution)
+        return row
 
     def _exact(self, snapshot, execution):
-        """The newer of the snapshot's row and the lookup table's for one id (an unversioned Claude lookup row
-        yields to a row the snapshot holds)."""
+        """The newer of the snapshot's row and the lookup table's for one id, judged by card/1 version."""
         row = snapshot.rows.get(execution)
         with self.lookup_lock:
             entry = self.lookup_rows.get(execution)
-        if entry is None or (row is not None and not _row_newer(entry, snapshot.records.get(execution))):
+        if (entry is None or entry.row is None
+                or (row is not None and not _row_newer(entry, snapshot.cards.get(execution), snapshot.records.get(execution)))):
             return row
         return entry.row
 
@@ -1100,7 +1688,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.answer,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-#   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. A list answer never calls the host, builds a row or takes history_lock. An exact row serves the newer of the snapshot's row and the lookup table's; one missing from the snapshot is read by the lookup lane on this request (one stored read), never waiting on the follower's lap.,
+    #   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. A list answer never calls the host, builds a row or takes history_lock. An exact row watches its card and serves the newer of the snapshot's row and the versioned lookup table's; one missing from the snapshot is read by the lookup lane on this request via seat_turn.card, never waiting on the follower's lap.,
     # ]
     def answer(self, view, *, since=None, cursor=None, workspace=None, execution=None):
         if since is not None:
@@ -1119,6 +1707,7 @@ class ClaudeList:
         if execution is None:
             self._wake(view)
         else:  # a row the snapshot lacks is the lookup lane's: no wait for a lap after a sleep
+            self.watch_card(execution)
             held = self.snapshot
             self._wake('Manager', wait=held is None or held.rows.get(execution) is not None)
         snapshot = self.snapshot  # one immutable reference read; never wait for a refill
@@ -1302,9 +1891,9 @@ def host_row_fields(record, placed=None) -> dict:
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
-    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
-                         'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                         'changes', 'antigravity'))
+    METHODS = frozenset(('list', 'session', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt',
+                         'incident', 'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses',
+                         'row_diagnostics', 'changes', 'antigravity'))
 
     def __init__(self, socket_path=None):
         self.socket_path = socket_path
@@ -1356,6 +1945,8 @@ class PaneHostClient:
                     raise ReaderError(502, 'read-failure', 'invalid host error envelope')
                 err_obj, legacy_type = decoded
                 message = err_obj['message'] or 'host read refused'
+                if err_obj['code'] in FINAL_REFUSAL_CODES:
+                    raise ReaderError(409, 'refused', message, error=err_obj)
                 if err_obj['code'] == READER_UNAVAILABLE:
                     # The host is up but its Reader is gone or full, and nothing ran (contract §6): the
                     # gap a failed connect is (ClaudeFacade._call). Required callers wait it out in
@@ -2835,11 +3426,18 @@ class ClaudeFacade:
             idx.activity.pop(generation, None)
             idx.permission_requests = {k: v for k, v in idx.permission_requests.items() if k[0] != generation}
 
+    def _card_state(self, execution):
+        """Current session state projected from the follower's card map (P3 W2.2: no host state poll)."""
+        card, base = self.claude_list.card_for(execution)
+        if card is None:
+            return None
+        state = _card_to_record(card, base=base, now=self.clock())
+        if state is not None and self.names is not None:
+            self._attach_names(state)
+        return state
+
     def _state(self, execution, generation):
-        if is_agy_execution(execution):
-            state = normalize_agy_record(self._call('antigravity', operation='state', execution_id=execution))
-        else:
-            state = self._call('state', execution_id=execution)
+        state = self._card_state(execution)
         if not isinstance(state, dict) or state.get('execution_id') != execution:
             raise ReaderError(409, 'stale', 'registered host identity unavailable')
         if state.get('generation') != generation:
@@ -4501,18 +5099,18 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.target_authority,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Control-lane selection authority from exact host state (Claude or Antigravity), independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef mints the freshly proved kind, and Refine's separate history pin stays untouched.,
+    #   comment=Control-lane selection authority from the follower's card map (Claude or Antigravity) with zero host state calls, independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef mints the freshly proved kind, and Refine's separate history pin stays untouched.,
     # ]
     @control_operation
     def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
         """Control-lane host authority, without taking the history lock or rendering a page.
 
         The same exact execution, generation, role, capabilities and lifecycle that a history
-        read's targetInfo carries, from one host `state` read; leafRef, fileEpoch, leafUuid and
-        contextIdentity are null. Send and selection therefore never wait on a page of history,
-        while Refine's frozen pin is still minted and checked by the history reads (context, and
-        events with leafRef+fileEpoch). A handle the facade does not own is a native history
-        target: its own history read validates it, as before."""
+        read's targetInfo carries, from the follower's card map with zero host state polls;
+        leafRef, fileEpoch, leafUuid and contextIdentity are null. Send and selection therefore
+        never wait on a page of history, while Refine's frozen pin is still minted and checked
+        by the history reads (context, and events with leafRef+fileEpoch). A handle the facade
+        does not own is a native history target: its own history read validates it, as before."""
         if targetRef is not None and (sessionRef is not None or scopeRef is not None):
             raise ReaderError(400, 'schema', 'mixed addressing forms')
         if targetRef is None and (sessionRef is None or scopeRef is None):
@@ -4564,8 +5162,7 @@ class ClaudeFacade:
         is_agy = is_agy_execution(execution)
         if uid is None:
             raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
-        state = (normalize_agy_record(self._call('antigravity', operation='state', execution_id=execution))
-                 if is_agy else self._call('state', execution_id=execution))
+        state = self._card_state(execution)
         state_uid = (state.get('host_uuid') or state.get('native_uuid')) if isinstance(state, dict) else None
         if (not isinstance(state, dict) or state.get('execution_id') != execution
                 or state_uid != uid or state.get('role') != 'Manager'):
@@ -4646,7 +5243,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.manager_operation,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Own Manager state Send controls and receipts on the control lane without waiting for history; identity state precedes each receipt query and a new intent retains its separate validation reads. Exact execution generation and UUID/text bind one intent; required commands wait out a host gap outside lane and budget while state and receipts stay fast observers with no uncertain resend.,
+    #   comment=Own Manager state Send controls and receipts on the control lane without waiting for history; identity and state answers come from ClaudeList's card map with zero host state polls, while unresolved receipt/control-receipt queries remain exact Reader reads. Exact execution generation and UUID/text bind one intent; required commands wait out a host gap outside lane and budget while final refusal codes (account_mismatch, account_unknown, neon_gate_closed) never retry.,
     # ]
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
         """One Manager operation; a required one waits out a host gap with its same IDs."""
@@ -4833,8 +5430,7 @@ class ClaudeFacade:
         deadline = getattr(self, '_deadline', None)
         if deadline is not None:
             self._deadline = deadline = max(deadline, time.monotonic() + RECONNECT_OBSERVER_BUDGET)
-        state = (normalize_agy_record(self._call('antigravity', operation='state', execution_id=execution))
-                 if is_agy else self._call('state', execution_id=execution))
+        state = self._card_state(execution)
         state_uid = (state.get('host_uuid') or state.get('native_uuid')) if isinstance(state, dict) else None
         if (not isinstance(state, dict) or state.get('execution_id') != execution
                 or state_uid != uid or state.get('role') != 'Manager'):
@@ -4937,7 +5533,7 @@ class ClaudeFacade:
     #   id=opc-host-callers@ClaudeFacade._agy_context,
     #   slice_labels=opc-host-callers,
     #   kind=ast,
-    #   comment=Acquire every stored Neon events page of 200 rows between two exact-generation state checks before selecting whole or budgeted Refine prose; no native wake and no conversation-length page cap.,
+    #   comment=Acquire every stored Neon events page of 200 rows between two exact-generation checks against ClaudeList's card map (zero antigravity state calls) before selecting whole or budgeted Refine prose; no native wake and no conversation-length page cap.,
     # ]
     def _agy_context(self, targetRef, targetRevision, execution, generation, archived, mode, budgetBytes, before):
         """Exact-generation Antigravity Refine context from stored Host events; admits only genuine prose."""
@@ -5197,7 +5793,7 @@ class ClaudeFacade:
             counts = [len(v.encode()) if v is not None else None for v in (inp, out)]
             if sum(v or 0 for v in counts) > BODY_LIMIT:
                 raise ReaderError(413, 'body-limit', 'combined stored host snapshot exceeds 8 MiB; not cropped')
-            state = self._call('state', execution_id=idx.execution)
+            state = self._card_state(idx.execution) or {}
             blocked = (state.get('generation') != row['generation'] or state.get('owner') in ('gone', 'unknown') or
                        state.get('state') in ('ownership_unknown', 'infrastructure_error') or
                        bool(state.get('infrastructure_error')))

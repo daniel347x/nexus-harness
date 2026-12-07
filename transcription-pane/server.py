@@ -2848,7 +2848,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
-    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots while non-lean event replies separately recheck target state after rendering. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
+    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots and session-state answers (target, state, targetInfo, context) read ClaudeList's card map with zero host state polls. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -2976,7 +2976,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(400, "schema", "native=0 requires the host store")
                 args["storeRef"] = reader.store_ref
             if path == "/api/claude/target":
-                # Selection/Send authority from the host's registry state alone, never a history page.
+                # Selection/Send authority from the follower's card map alone, never a host state poll or history page.
                 # A native history target (or a pane without the host facade) keeps its history read.
                 if not isinstance(reader, ClaudeFacade):
                     raise ReaderError(409, "history-target", "no host reader; the history read validates this target")
@@ -3020,8 +3020,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef") and not lean:
                     # Labels are reader-owned metadata, never supplied by the
-                    # history channel. Recheck the target under the reader lock
-                    # after paging; a replaced source must not yield an ACK.
+                    # history channel. Recheck the target against the follower's
+                    # card map (no host state poll) after paging; a replaced
+                    # source must not yield an ACK.
                     host_info = reader.target_info(result) if isinstance(reader, ClaudeFacade) else None
                     if host_info is not None:
                         result["targetInfo"] = host_info
