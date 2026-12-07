@@ -189,10 +189,12 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Poll OpenCode sessions and active ids first (no host call, and their turn-end and inbox reads precede every Claude host read), then Claude cards, Antigravity stored cards and the Workflowy journal, once per keeper pass with bounded paging and independent coverage. Plan changed-session detail reads (inputs and assignments, turn ends, CF-06 parked inputs, session.closed and session.forgotten with typed deciders, attributed landings) and commit ownership, versioned session rows, leg observations, kind births and cursors through one Meta transaction, so a slow host still delays the OpenCode commit. Empty feeds are polled too; one logical read can make several requests. Births replace inference only; caught per-record errors remain findings rather than a universal completion receipt, and keeper deadline misses retain unread journal work.,
+    #   comment=Once per keeper pass, in two meta transactions (P3 Y1I5DT E1.2). A: the OpenCode feed and active ids, its changed sessions planned (inputs and assignments, turn ends, CF-06 inboxes, all through the OpenCode server, no host call), their rows and events, meta_cursors opencode and the history's two records, committed before the Claude feed is first read, so a host that never answers delays no OpenCode card. B: Claude cards, Antigravity stored cards and the Workflowy journal with bounded paging and independent coverage; its planning starts from A's sessions and events in memory (ownership, _rebind, _reattribute, turn-end card reads, a Conductor's turn end) and commits Claude and Neon rows and events, session.closed and session.forgotten with typed deciders, attributed landings, programs (A's touched ones bumped here), tenures, legs, kind births and every other cursor; an A row is written again only when B's rules moved it. Births replace inference only; caught per-record errors remain findings, and keeper deadline misses retain unread journal work.,
     # ]
     def step(self, now: float | None = None) -> dict:
-        """Read feeds once; persist birth kinds before fallback inference in the same meta transaction.
+        """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
+        events and cursor, committed before any host call; B, everything else, planned with A's sessions in memory.
+        Birth kinds persist before fallback inference in B's transaction.
 
         Birth facts override guesses only, never deliberate retypes or earlier
         births. An unreadable fact leaves inference and every other feed running.
@@ -277,23 +279,45 @@ class Meta:
                 report["errors"].append(f"{name}: {silent[name]}")
                 return None
 
-        # OpenCode first (E7O4O0 §2.5): its observation makes no call to the Claude host, so it never waits behind one;
-        # its sessions come first in ``changed`` too, so their turn-end and inbox reads precede every Claude host read
+        # Part A (P3 [ap:Y1I5DT] E1.2, E7O4O0 §2.5): the OpenCode feed and its changed sessions' slice of the plan
+        # (inputs, turn ends, inboxes, all through the OpenCode server: no host call), committed with the OpenCode
+        # cursor before the Claude feed is first read, so a host that never answers delays no OpenCode card
+        opened: dict[str, dict] = {}
+        moved_a: dict[str, tuple] = {}
         prior = _num((cursors.get("opencode") or {}).get("cursor"))
         opencode = feed("opencode", lambda: _feeds.read_opencode(self.feeds["opencode"], prior))
         if opencode is not None:
             active = opencode.extra.get("active") or set()
             for s in opencode.items:
                 if s.get("id"):     # listed: on the updated-sessions page this pass (CF-06 reads an idle one's inbox)
-                    changed[s["id"]] = {**_opencode_row(s, active), "listed": True}
-            for row in index.sessions(self.store, ids=active - set(changed)):   # newly busy, not yet updated
+                    opened[s["id"]] = {**_opencode_row(s, active), "listed": True}
+            for row in index.sessions(self.store, ids=active - set(opened)):    # newly busy, not yet updated
                 if not row.get("busy"):
-                    changed[row["id"]] = {**row, "busy": 1}
+                    opened[row["id"]] = {**row, "busy": 1}
             for row in self._busy_opencode():                                 # left the active set: turned idle
-                if row["id"] not in active and row["id"] not in changed:
-                    changed[row["id"]] = {**row, "busy": 0}
-            moved["opencode"] = (str(opencode.cursor), None)
-            self._backfill(opencode, cursors, active, changed, moved, report)
+                if row["id"] not in active and row["id"] not in opened:
+                    opened[row["id"]] = {**row, "busy": 0}
+            moved_a["opencode"] = (str(opencode.cursor), None)
+            # the history's two records (HISTORY, BACKFILL) commit with the rows and cursor this read wrote: a gap left
+            # open in B's transaction alone would be one the index claims whole
+            self._backfill(opencode, cursors, active, opened, moved_a, report)
+        unread = index.sessions(self.store, phase=UNREAD)    # a turn end whose phase was unread: read it again
+        for row in unread:
+            if _backend(row) == "opencode" and row["id"] not in opened and "opencode" not in silent:
+                opened[row["id"]] = row
+        looked = {name: (cursors.get(name) or {}).get("at") for name in BACKENDS}
+        early = self._plan(opened, now, report, silent, looked)
+        with self.store.write("meta") as tx:
+            index.put_sessions(tx, list(early.sessions.values()))
+            for kind, at, fields in sorted(early.events, key=lambda e: e[1]):
+                tx.event(kind, at=at, **fields)
+            for name, (cursor, identity) in moved_a.items():
+                index.set_cursor(tx, name, cursor, store_identity=identity, now=now)
+            if "opencode" in silent:
+                index.set_silent(tx, "opencode", silent["opencode"], now=now)
+        written = {sid: dict(row) for sid, row in early.sessions.items()}
+
+        # Part B: everything else, as before; its planning sees A's sessions, events and touched programs in memory
         claude = feed("claude", lambda: _feeds.read_claude(self.feeds["claude"], _load((cursors.get("claude") or {})
                                                                                        .get("cursor"))))
         if claude is not None:
@@ -312,8 +336,8 @@ class Meta:
             moved["antigravity"] = (json.dumps(agy.cursor), (agy.cursor or {}).get("store"))
             if agy.reset:
                 report["did"].append("antigravity: the host's store changed: resynced from 0")
-        for row in index.sessions(self.store, phase=UNREAD):   # a turn end whose phase was unread: read it again
-            if row["id"] not in changed and _backend(row) not in silent:
+        for row in unread:                                      # the host's unread turn ends (A read OpenCode's)
+            if _backend(row) != "opencode" and row["id"] not in changed and _backend(row) not in silent:
                 changed[row["id"]] = row
         journal = feed("workflowy", lambda: _feeds.read_journal(self.feeds["journal"],
                                                                 (cursors.get("workflowy") or {}).get("cursor")))
@@ -336,8 +360,10 @@ class Meta:
                     report["errors"].append(f"record kinds births: {type(error).__name__}: "
                                             f"{' '.join(str(error).split())[:200]}")
 
-        looked = {name: (cursors.get(name) or {}).get("at") for name in BACKENDS}
-        plan = self._plan(changed, now, report, silent, looked)
+        # B's plan starts from A's, in memory: _rebind, _reattribute, the turn-end card reads and a Conductor's turn end
+        # judge A's sessions and events in this pass (the ladder reads A's rows from the index), and the programs A's
+        # sessions touched are bumped in B; B writes none of A's rows or events again (below)
+        plan = _Plan().merge(early).merge(self._plan(changed, now, report, silent, looked))
         self._pending = plan.sessions                  # this pass's sessions count as known before they are written
         self._silent_now = set(silent)                 # and this pass's silent feeds decide liveness (UNKNOWN)
         if journal is not None:
@@ -372,21 +398,24 @@ class Meta:
                                             f"{' '.join(str(error).split())[:200]}")
             if typing_failed:
                 moved.pop("workflowy", None)
-            index.put_sessions(tx, list(plan.sessions.values()))
+            # a session appears in one transaction only: A's rows stay A's unless B's own rules moved one (a registry
+            # read this pass binding it, _rebind), whose row B then writes over A's
+            index.put_sessions(tx, [row for sid, row in plan.sessions.items() if row != written.get(sid)])
             for row in plan.programs.values():
                 index.put_program(tx, row)
             for handle, rows in plan.tenures.items():
                 index.put_tenures(tx, handle, rows)
             for row in plan.legs.values():
                 index.put_leg(tx, row)
-            for kind, at, fields in sorted(plan.events, key=lambda e: e[1]):
+            for kind, at, fields in sorted(plan.events[len(early.events):], key=lambda e: e[1]):   # A's are written
                 tx.event(kind, at=at, **fields)
             for handle in plan.touched:
                 index.bump(tx, handle, now)
             for name, (cursor, identity) in moved.items():
                 index.set_cursor(tx, name, cursor, store_identity=identity, now=now)
             for name, why in silent.items():
-                index.set_silent(tx, name, why, now=now)
+                if name != "opencode":                  # A's cursor row
+                    index.set_silent(tx, name, why, now=now)
         if plan.events:
             counts: dict[str, int] = {}
             for kind, _, _ in plan.events:
