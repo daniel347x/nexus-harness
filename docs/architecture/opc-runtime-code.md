@@ -106,7 +106,7 @@ flowchart TB
 | `scripts/source_entry.sh --prepare` | Creates user-owned `/var/lib/opencode-companion/runtime` and `blobs/` before any Git lookup | Idempotent directory ownership (`0755`); zero runtime `sudo` afterwards |
 | `oc.sh claude_restart` / `claude_restart.sh` | Refreshes companion `origin/main` on physical restart; binds `recipe['target_source']` once before any stop (`--status`/`--operations`/`--recover` stay local) | `Host.__init__`, `host-start-receipt.json` and `health` attest `source`; `service_evidence` rejects missing or mismatched commits; `--recover` materializes recorded target commit; warm adoption preserves native `launch.json` snapshots |
 | `claude_host.sh`, `oc_seat.sh`, `oc_measure.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`, `start_after_reboot.sh` | Local `origin/main` (zero per-tick network coupling); seat/measure/self-resume/map wrappers keep canonical checkout cwd while execing absolute bound `$_BOUND_SCRIPTS/oc_*.py` | `start_after_reboot.sh` calls canonical NEXUS `Start-WorkflowyNexusDaemon.ps1`; `seat_prompt.py` emits canonical `stable_entry` paths |
-| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N` | `GET /api/pane-quiet` attests `companion_source` and `nexus_source`; `pane_quiet.py --expect-companion --expect-nexus` verifies both; HTML stamps `/src/companion/<C>/` and `/src/nexus/<N>/`; retained tabs still fetch already-materialized `C1`/`N1` (404 for unknown commits) |
+| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N`. **Every** Manager App change — including browser-only JS/CSS/HTML and Help content — requires `start.sh restart` first, then a browser reload (never "reload only") | `GET /api/pane-quiet` attests `companion_source` and `nexus_source`; `pane_quiet.py --expect-companion --expect-nexus` verifies both; HTML stamps `/src/companion/<C>/` and `/src/nexus/<N>/`; retained tabs still fetch already-materialized `C1`/`N1` (404 for unknown commits) |
 | `restart_oc_server.sh` (`--activate`, `--warm`, guarded) & `oc_upgrade.sh` (real upgrade / `--rollback`) | Refreshes companion `origin/main` (`--check` stays checkout-local with zero tracked writes; `oc_upgrade.sh --check` stays local); renders manager agents in memory; removes the 11 legacy copied companion plugins; configures `<C>/plugins` directory package in `opencode.json` | Throwaway probe and live activation/replacement verify `POST /api/rpc/opencode-companion.source/status` (all 11 plugins, `plugin_dir`, `companion_source.commit`, plus honest `mcp_fetch_wrapper_source` lag reporting) |
 | `proxy/oc_payload_proxy.sh restart` | Refreshes companion `origin/main` before SO_REUSEPORT handoff; cross-commit `owned()` recognizes prior commit and legacy paths | `GET http://127.0.0.1:4097/_proxy/status` attests successor `source.commit`; draining predecessors retain their startup source |
 | `oc.sh engine restart` & keeper (`oc-engine.service`) | Refreshes companion `origin/main` before capture and `systemctl restart`; all 13 systemd unit generators emit canonical `stable_entry` `oc.sh` | Keeper heartbeat `steps` JSON and `oc.sh engine status --json` report `source` cross-checked against `/proc/<MainPID>/cmdline` |
@@ -116,6 +116,11 @@ flowchart TB
 
 ## Honest boundaries
 
+- **Live-acceptance verification:** never accept a landed change as live (nor clear its Owed
+  item) until confirming the running snapshot actually contains the landed commit
+  (`git merge-base --is-ancestor <commit> <running_commit>`, reading `GET /api/pane-quiet`
+  `companion_source.commit` / `nexus_source.commit` for the Manager App or the component's
+  readback seam in the table above).
 - Already-running resident processes keep their startup commit until replaced and report
   that commit honestly.
 - Warm Claude host adoption retains running native Claude and Antigravity sessions with
