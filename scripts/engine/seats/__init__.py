@@ -162,6 +162,12 @@ class Seats:
         pruned = policy.prune(self.store, old)
         return f"housekeeping: {pruned} cleared wait mark(s) older than {keep_days:g} days pruned" if pruned else ""
 
+    def prune_offers(self, now: float | None = None) -> str:
+        """Remove day-old detached Desk offer folders that no batch row names (P3 E3.1, one piece of a keeper pass)."""
+        from . import batch
+        removed = batch.prune_offer_folders(self.store, now=now)
+        return f"housekeeping: {removed} orphan Desk offer folder(s) pruned" if removed else ""
+
     def prune_deliveries_step(self, now: float | None = None, *, keep_days: float = KEEP_DAYS,
                               after: tuple[float, int] | None = None,
                               delete_limit: int = RETENTION_DELETE_LIMIT,
@@ -197,12 +203,12 @@ class Seats:
     #   id=engine-seats@housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Seats retention (P3 E3.2): prunes each role queue (prune_queue inside queue.edit), cleared wait marks (prune_policy), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
+    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
     # ]
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
         """Prune what is closed and older than ``keep_days``: each queue's settled items, finished batches and old
-        findings (``queue.prune``), cleared wait marks (``policy.prune``), and old deliveries and recovery records
-        drained in bounded 500-of-2,000 indexed steps."""
+        findings (``queue.prune``), cleared wait marks (``policy.prune``), day-old orphan Desk offer folders
+        (``prune_offers``), and old deliveries and recovery records drained in bounded 500-of-2,000 indexed steps."""
         now = time.time() if now is None else now
         old = now - keep_days * 86400
         pruned = 0
@@ -210,6 +216,7 @@ class Seats:
             with queue.edit(self.store, name) as doc:
                 pruned += queue.prune(doc, old)
         pruned += policy.prune(self.store, old)
+        self.prune_offers(now)
         for step_fn in (self.prune_deliveries_step, self.prune_recoveries_step):
             cursor = None
             while True:

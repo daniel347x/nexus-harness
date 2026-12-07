@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -234,23 +235,52 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
     return None
 
 
+def _offer_spec(args) -> dict | None:
+    """Validate and return the engine offer triple from CLI args, or None for a hand-started run."""
+    token = getattr(args, "offer_token", None)
+    role = getattr(args, "offer_role", None)
+    bid = getattr(args, "offer_batch", None)
+    if token is None and role is None and bid is None:
+        return None
+    if not (token and role and bid):
+        raise ValueError("offer flags require all three: --offer-token, --offer-role, --offer-batch")
+    return {"role": role, "batch": bid, "token": token}
+
+
+def _run_offer(run: Mapping) -> dict | None:
+    """Offer descriptor carried by an offered run's run.json (or None for a hand-started run)."""
+    raw = run.get("offer")
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        return {**raw, "run": raw.get("run") or run.get("run")}
+    return None
+
+
+def _with_engine_store(engine_store, fn):
+    if engine_store is not None:
+        return fn(engine_store)
+    from engine.store import Store
+    with Store.open() as opened:
+        return fn(opened)
+
+
 # @beacon[
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=desk run, the Desk's start (the engine's keeper pass waits for it synchronously, up to 120 s): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat, returning desk-run/1 once it has started. cmd_run itself takes no nexus-data lock and writes no Git, but main's receipt repair runs before it, and a keeper-started child counts as a terminal caller. Its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
+#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat. When given --offer-token/--offer-role/--offer-batch, records offer in run.json, preallocates eid and first_input_uuid, executes CAS offering(T)->claimed(T) before calling start_seat(message_uuid=first_input_uuid) (starts no seat and marks run.json withdrawn if the row moved), and promotes claimed(T)->accepted(T) on launch success or released(T) on SeatError. Hand-started runs carry offer: null. Explicit dry run only prints the first message and writes nothing.,
 # ]
-def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None):
+def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
+            engine_store=None, new_execution_id=None):
     if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
         print("REFUSED: " + reason)
         return 1
+    offer_in = _offer_spec(args)
     batch = load_batch(args)
     modes = records.load_modes(cfg["nexus_data"])
     feed = (conversation or conversation_feed)(cfg, batch_programs(batch))
     dry = args.dry_run
-    run = "DK-… (dry run)" if dry else "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    label = "Desk-NNN (dry run)" if dry else f"Desk-{allocate(cfg, 'desk'):03d}"
-    path = run_dir(cfg, run)
     items = []
     for item in batch["items"]:
         target = target_of(item)
@@ -260,8 +290,18 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         else:
             items.append({"ref": item["ref"], "accepted": True, "outcome": None, "ruling": None, "sent": None})
     if dry:
-        print(first_message(batch, run, label, path, cfg, modes, "cc-… (dry run)", feed))
+        run = "DK-… (dry run)"
+        label = "Desk-NNN (dry run)"
+        print(first_message(batch, run, label, run_dir(cfg, run), cfg, modes, "cc-… (dry run)", feed))
         return 0
+    if offer_in is not None and not any(item["accepted"] for item in items):
+        record = {"format": "desk-run/1", "run": None, "desk": None, "session": None, "state": "none accepted",
+                  "batch": batch.get("batch"), "items": items, "reply_lines": []}
+        emit(record, args)
+        return 0
+    run = "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    label = f"Desk-{allocate(cfg, 'desk'):03d}"
+    path = run_dir(cfg, run)
     # A second launch in the same second gets the next UTC second-shaped id.
     while path.exists():
         stamp = datetime.strptime(run[3:], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() + 1
@@ -269,25 +309,62 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         path = run_dir(cfg, run)
     for child in ("drafts", "rounds"):
         (path / child).mkdir(parents=True, exist_ok=True)
-    run_record = {"format": "desk-run/1", "run": run, "desk": label, "session": None, "state": "starting",
+    eid = None
+    first_input_uuid = None
+    offer = None
+    if offer_in is not None:
+        if new_execution_id is None:
+            import oc_claude
+            eid = oc_claude.new_execution_id()
+        else:
+            eid = new_execution_id()
+        first_input_uuid = str(uuid.uuid4())
+        offer = {**offer_in, "run": run}
+    run_record = {"format": "desk-run/1", "run": run, "desk": label, "session": eid, "state": "starting",
                   "batch": batch.get("batch"), "started_at": records.iso(), "finished_at": None, "items": items,
                   "reply_lines": [f"{item['ref']} (noted)" for item in items if item["accepted"]],
-                  "desk_session": None, "proxy_session": None,
+                  "desk_session": eid, "proxy_session": None, "offer": offer,
+                  **({"first_input_uuid": first_input_uuid} if first_input_uuid is not None else {}),
                   "mode_by_program": {str(item.get("program")): records.mode_for(modes, item.get("program"))
                                       for item in batch["items"]}}
     write_json(path / "batch.json", batch)
     write_json(path / "cards.json", [])
     write_json(path / "run.json", run_record)
     (path / "conversation.md").write_text(feed + "\n", encoding="utf-8")   # what the Desk saw, on record
-    def with_id(eid):
+    if offer is not None:
+        from engine.seats import batch as seats_batch
+        accepted_refs = [item["ref"] for item in items if item["accepted"]]
+        claimed = _with_engine_store(
+            engine_store,
+            lambda st: seats_batch.claim_offer(
+                st, role=offer["role"], batch_id=offer["batch"], token=offer["token"],
+                run=run, label=label, session=eid, first_input_uuid=first_input_uuid,
+                accepted_refs=accepted_refs,
+            ),
+        )
+        if claimed is not True:
+            run_record["state"] = "withdrawn" if claimed is False else "none accepted"
+            run_record["why"] = ("offer claim failed: batch moved before launch" if claimed is False
+                                 else "no offered items accepted")
+            write_json(path / "run.json", run_record)
+            emit(run_record, args)
+            if not args.json and claimed is False:
+                print("WITHDRAWN: " + run_record["why"], file=sys.stderr)
+            return 1 if claimed is False else 0
+
+    def with_id(seat_eid):
         current = read_json(path / "run.json")
-        current.update(session=eid, desk_session=eid)
+        current.update(session=seat_eid, desk_session=seat_eid)
         write_json(path / "run.json", current)
-        return first_message(batch, run, label, path, cfg, modes, eid, feed)
+        return first_message(batch, run, label, path, cfg, modes, seat_eid, feed)
+
+    launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run, "desk": label}}
+    if offer is not None:
+        launch_kwargs["new_execution_id"] = lambda: eid
+        launch_kwargs["message_uuid"] = first_input_uuid
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            seat = (start_seat or seats.start_seat)("desk", path, with_id,
-                **cfg["seats"]["desk"], extra_labels={"run": run, "desk": label})
+            seat = (start_seat or seats.start_seat)("desk", path, with_id, **launch_kwargs)
         # The seat can already be writing its receipts; merge the session fields
         # into its current record rather than overwriting it with our launch copy.
         run_record = read_json(path / "run.json")
@@ -298,11 +375,34 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         from oc_claude import SeatError
         if not isinstance(error, SeatError):
             raise
+        if offer is not None:
+            from engine.seats import batch as seats_batch
+            _with_engine_store(
+                engine_store,
+                lambda st: seats_batch.release_offer(
+                    st, role=offer["role"], batch_id=offer["batch"], token=offer["token"],
+                    run=run, why=str(error), exit_code=3,
+                ),
+            )
         run_record = read_json(path / "run.json")
         run_record.update(state="failed", why=str(error))
         write_json(path / "run.json", run_record)
         emit(run_record, args)
         return 3
+    if offer is not None:
+        from engine.seats import batch as seats_batch
+        accepted = _with_engine_store(
+            engine_store,
+            lambda st: seats_batch.accept_offer(
+                st, role=offer["role"], batch_id=offer["batch"], token=offer["token"], run=run,
+            ),
+        )
+        if not accepted:
+            run_record["state"] = "withdrawn"
+            run_record["why"] = "offer was withdrawn before launch completed"
+            write_json(path / "run.json", run_record)
+            emit(run_record, args)
+            return 1
     write_json(path / "run.json", run_record)
     emit(run_record, args)
     if not args.json:
@@ -383,16 +483,24 @@ def ingest_level5(cfg):
 
 # @beacon[
 #   id=opc-memory@desk_rule,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Check caller draft and evidence (the quotation check opens the index read-write), allocate the DR id, stamp attention, commit the ruling through MemoryWriter (writer.lock, a try every 2 s up to 900 s; Busy exits 1 with the id spent and nothing persisted or sent), then send through its existing route and record the receipt in run.json, then wait for the level-5 ingest child (ingest_level5, up to 900 s; skipped while the timer's ingest runs) before returning. Failed or uncertain delivery is a nonzero outcome. Explicit dry run commits and sends nothing.,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs with offer: null skip it), checks caller draft and evidence (the quotation check opens the index read-write), allocates the DR id, stamps attention, commits the ruling through MemoryWriter (writer.lock, a try every 2 s up to 900 s; Busy exits 1 with the id spent and nothing persisted or sent), then sends through its existing route and records the receipt in run.json, then waits for the level-5 ingest child (ingest_level5, up to 900 s; skipped while the timer's ingest runs) before returning. Failed or uncertain delivery is a nonzero outcome. Explicit dry run commits and sends nothing.,
 # ]
-def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None, attention=None):
+def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None, attention=None,
+             engine_store=None):
     """Commit before delivery; retain both unsent failures and query-only uncertain Sends in the run receipt."""
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
     path, run = read_run(cfg, args.run)
+    if not args.dry_run:
+        offer = _run_offer(run)
+        if offer is not None:
+            from engine.seats import batch as seats_batch
+            if _with_engine_store(engine_store, lambda st: seats_batch.confirm_offer(st, offer)) != "ok":
+                print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
+                return 1
     draft = formats._load(Path(args.file).read_text(encoding="utf-8"))
     reasons = records.validate_draft(draft)
     if reasons:
@@ -536,16 +644,22 @@ def sync_receipts(cfg, path, run, *, writer=None):
 
 # @beacon[
 #   id=opc-memory@desk_finish,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Finish the run: sync its receipts through MemoryWriter (writer.lock), read every committed ruling to find this run's, and queue its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), then finishes the run: syncs its receipts through MemoryWriter (writer.lock), reads every committed ruling to find this run's, and queues its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
 # ]
-def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None):
+def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None, engine_store=None):
     """Finish and sync; retry unsent notices without repeating confirmed or uncertain Sends or report enrollment."""
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
     path, run = read_run(cfg, args.run)
+    offer = _run_offer(run)
+    if offer is not None:
+        from engine.seats import batch as seats_batch
+        if _with_engine_store(engine_store, lambda st: seats_batch.confirm_offer(st, offer)) != "ok":
+            print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
+            return 1
     unfinished = [i["ref"] for i in run["items"] if i["accepted"] and not i.get("ruling")]
     if unfinished:
         print("REFUSED: items still need rulings: " + ", ".join(unfinished))
@@ -1325,6 +1439,9 @@ def build_parser():
     source.add_argument("--item-file", help="one hand-authored item: a UTF-8 file, or - for stdin")
     run.add_argument("--program")
     run.add_argument("--from", dest="from_")
+    run.add_argument("--offer-token", default=None)
+    run.add_argument("--offer-role", default=None)
+    run.add_argument("--offer-batch", default=None)
     run.add_argument("--dry-run", action="store_true")
     status = commands.add_parser("status")
     status.add_argument("--run")

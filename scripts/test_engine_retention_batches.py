@@ -428,6 +428,7 @@ def test_hourly_pieces_run_one_a_pass(monkeypatch):
 
     orig_prune_queue = s.prune_queue
     orig_prune_policy = s.prune_policy
+    orig_prune_offers = s.prune_offers
     orig_sb_hk = k.switchboard.housekeeping
     orig_meta_hist = k.meta.housekeeping_history
     orig_meta_kinds = k.meta.housekeeping_kinds_step
@@ -439,6 +440,7 @@ def test_hourly_pieces_run_one_a_pass(monkeypatch):
 
     monkeypatch.setattr(s, "prune_queue", lambda role, now=None, **kw: current.append(f"queue:{role}") or orig_prune_queue(role, now, **kw))
     monkeypatch.setattr(s, "prune_policy", lambda now=None, **kw: current.append("policy") or orig_prune_policy(now, **kw))
+    monkeypatch.setattr(s, "prune_offers", lambda now=None: current.append("offers") or orig_prune_offers(now))
     monkeypatch.setattr(k.switchboard, "housekeeping", lambda now=None: current.append("switchboard") or orig_sb_hk(now))
     monkeypatch.setattr(k.meta, "housekeeping_history", lambda now=None: current.append("meta:history") or orig_meta_hist(now))
     monkeypatch.setattr(k.meta, "housekeeping_kinds_step", lambda now=None: current.append("meta:kinds") or orig_meta_kinds(now))
@@ -456,7 +458,7 @@ def test_hourly_pieces_run_one_a_pass(monkeypatch):
         per_pass.append(list(current))
 
     ran = [p[0] for p in per_pass if p]
-    for expected in ("queue:inbox", "queue:watch", "policy", "switchboard", "meta:history", "meta:kinds",
+    for expected in ("queue:inbox", "queue:watch", "policy", "offers", "switchboard", "meta:history", "meta:kinds",
                      "seats:deliveries", "seats:recoveries", "meta:sessions", "engine:once", "engine:events"):
         assert expected in ran, f"hourly piece {expected!r} never ran: {ran}"
 

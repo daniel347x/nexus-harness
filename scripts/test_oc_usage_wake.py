@@ -268,6 +268,26 @@ def test_spawn_detached_gets_its_own_systemd_unit_under_a_systemd_caller(monkeyp
     assert popens == [(["python3", "worker.py"], {"env": env, "cwd": "/scripts", "start_new_session": True})]
 
 
+def test_spawn_detached_exact_unit_name_and_xdg_runtime_dir_fallback(monkeypatch):
+    """P3 E3.1: spawn_detached supports an exact unit_name and supplies XDG_RUNTIME_DIR when a system unit lacks it."""
+    runs = []
+    monkeypatch.setattr(wake.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(wake.subprocess, "run", lambda command, **kw: runs.append((command, kw)))
+    monkeypatch.setenv("INVOCATION_ID", "system-unit-invocation")
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    wake.spawn_detached(["python3", "offer_wrapper.py"], env={"HOME": "/home/fixture"},
+                        unit_prefix="oc-desk-offer-", unit_name="oc-desk-offer-tok-abc")
+    command, kwargs = runs[0]
+    assert command[:5] == ["systemd-run", "--user", "--collect", "--quiet", "--unit=oc-desk-offer-tok-abc"]
+    assert kwargs["env"]["XDG_RUNTIME_DIR"] == f"/run/user/{wake.os.getuid()}"
+    # When XDG_RUNTIME_DIR is already present, subprocess.run keeps inheriting it without an extra env override.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/custom")
+    wake.spawn_detached(["python3", "offer_wrapper.py"], env={"HOME": "/home/fixture"},
+                        unit_prefix="oc-desk-offer-", unit_name="oc-desk-offer-tok-def")
+    assert runs[1][0][4] == "--unit=oc-desk-offer-tok-def"
+    assert "env" not in runs[1][1]
+
+
 def test_claude_renewal_defaults_to_the_same_systemd_safe_start(tmp_path, monkeypatch, spawns):
     folder = tmp_path / "work"
     folder.mkdir()
