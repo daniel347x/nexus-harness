@@ -33,7 +33,8 @@ flowchart TB
         Working["working_store<br/>per-sid local revisions, retired_through,<br/>counters, continuations and limitations"]
         Meta["meta, sqlite_sequence<br/>identity, modes, epochs, compaction gen,<br/>global revision and non-retreating event_head"]
         NeonDB["agy_records, agy_events,<br/>agy_versions, agy_meta<br/>independent Neon records and change feed<br/>(no logical retirement or forget)"]
-        NeonCards["agy_cards, agy_backfill<br/>stored Neon cards and their persistent marks;<br/>agy_meta.derived_version"]
+        NeonCards["agy_cards, agy_backfill<br/>stored Neon cards and their persistent card and order marks;<br/>agy_meta.derived_version"]
+        NeonOrder["agy_event_order<br/>the kept order: each execution's conversation<br/>in the pin's order, under order epochs;<br/>agy_receipts_by_acceptance index"]
     end
     Neon["Neon Runtime / Native / Delivery / Transcript<br/>ACP, hooks and native source observation"]
     NFiles["antigravity execution folders<br/>ACP captures, delivery chunks,<br/>native source and transcript evidence"]
@@ -64,6 +65,9 @@ flowchart TB
     Store -->|"a changed agy_put marks card = 0, same transaction"| NeonCards
     NeonCards -->|"marked executions, newest write first"| Publisher["Runtime.card_publisher / backfill_tick<br/>card_body in a worker thread,<br/>own read-only connection"]
     Publisher -->|"Runtime.store_card: compare-and-set,<br/>deferred batch"| Store
+    Store -->|"a native agy_put writes its order row, same transaction;<br/>out of order marks ordered = 0"| NeonOrder
+    NeonCards -->|"ordered = 0, newest write first"| Rebuild["Runtime.backfill_tick → Store.agy_order_rebuild<br/>plan in a worker thread; batches of ≤ 500 rows,<br/>catch-up and flip, deferred; agy_order_sweep"]
+    Rebuild --> NeonOrder
     Journal --> Projection
     Effects --> Projection
     Raw --> Projection
@@ -202,6 +206,21 @@ re-marks (`card = 0, ordered = 0`) every execution written past `derived_version
 cards an older writer left unpublished are backfilled. The card's context report
 decodes every retained native record of that one execution, in the publisher's
 thread, not on the loop.
+
+The kept order (part 1 §6 R3) is derived the same way. A native `agy_put` writes its
+`agy_event_order` row in its own transaction, under the execution's `order_epoch` (a new
+execution starts with epoch 1); a row out of the pin's order marks `ordered = 0`.
+`Runtime.backfill_tick` orders one marked execution at a time: `agy_reads.order_plan`
+reads every native row's order facts by SQL in a worker thread (one read transaction of
+a `mode=ro` connection, with the snapshot's high-water rowid), and
+`Store.agy_order_rebuild` writes the new epoch in deferred batches of at most 500 rows
+(a batch stops early past 12 ms), then flips `order_epoch` in one small deferred
+transaction that first appends the rows written since the high-water mark (refused, and
+rebuilt from a new snapshot, if one sorts before the new epoch's end). Old, refused and
+interrupted epochs are deleted in batches by `Store.agy_order_sweep`, whose first call
+(the first backfill tick, never the host's start) finds them. The builds live in memory:
+a crash leaves `building_epoch` set, and the sweep deletes that epoch and the backfill
+builds again. Reads use `order_epoch` throughout.
 
 The owner-side observer (part 1 §5.6, [ap:4T4TPY]) writes through the same funnel, one frame per loop step:
 `Store.agy_put_encoded` executes a frame's already-encoded puts in one transaction with `agy_put`'s
@@ -360,7 +379,7 @@ What is now true on `main` after the working-store cleanup:
 
 | Capability | Claude (`cc-`) | Neon (`agy-`) | OpenCode (`ses_`) |
 |---|---|---|---|
-| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`, derived `agy_cards` and `agy_backfill`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
+| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`, derived `agy_cards`, `agy_backfill` and `agy_event_order`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
 | Shared durability & physical compaction | `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `Store.reclaim_pages(64)`, guarded `--compact-store` `VACUUM` | **Shares the same physical `host.sqlite3` file**, `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `reclaim_pages(64)` and offline `--compact-store` `VACUUM` (note: `RestartLifecycle.native_absence()` checks Claude owners and `host.lock` only, not live Neon ACP processes) | Separate store; untouched by host reclamation or `--compact-store` |
 | Logical working-store retirement & v2 slimming | Yes: closed-stream delta retirement, thinking-token coalescing, `row_parts` & legacy-set deletion, canonical v2 permissions/incidents (`Store.retire_stream_batch`, `Host.maintain_working_store`) | **No:** zero logical retirement, slimming or `working_store` tracking of `agy_records`, `agy_events`, `agy_versions`, `agy_meta` or `antigravity/` artifacts | **No** (separate store; no host event-row cleanup) |
 | Idle process reaping | Yes: `collection.collect_session` (180 s cadence, 10,800 s settled threshold) | **No:** explicit close only, no idle reaper | Service-owned execution; no idle reaper in host |
@@ -381,9 +400,10 @@ yet exist on `main`.
   `permission`, `incident`, `incidents`, `request_raw`, `retire_stream_batch`,
   `working_store_status`, `reclaim_pages`, `agy_put`, `agy_put_encoded`,
   `agy_file_put`, `agy_raw_append`, `agy_records_version_schema`, `agy_records`,
-  `agy_event`, `mark_underived_agy`, `record_forget_tombstone`, `forget_batch`.
+  `agy_event`, `mark_underived_agy`, `agy_order_rebuild`, `agy_order_sweep`,
+  `record_forget_tombstone`, `forget_batch`.
 - `scripts/claude_headless/agy_reads.py`: every Neon read statement, `card_body`,
-  `stored_state`, `answer`; `antigravity.py`: `Runtime.card_publisher`,
+  `stored_state`, `answer`, the kept order's `order_plan` and range reads; `antigravity.py`: `Runtime.card_publisher`,
   `store_card`, `backfill_tick`; the observer's `Runtime.observer_tick`, `apply_frame`,
   `agy_shadow.py` and `agy_observer_worker.py`.
 - `scripts/claude_headless/syncer.py`: `attach`, `_Records`, `Syncer`,

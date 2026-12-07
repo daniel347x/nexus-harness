@@ -19,7 +19,7 @@ import sqlite3
 
 from .agy_delivery import Delivery
 from .agy_lifecycle import LifecycleTranscript
-from .store import AGY_KINDS, agy_execution_facts
+from .store import AGY_KINDS, agy_execution_facts, agy_order_facts
 
 PAGE_ROWS = 199                 # one observation page: at most 199 new rows ...
 PAGE_BYTES = 512 * 1024         # ... and 512 KiB of new transcript (§5.6 step 2)
@@ -249,6 +249,8 @@ class Unit:
 
 
 def _put(key, text, facts=None):
+    if facts is None and key[0] == 'native':
+        facts = agy_order_facts(json.loads(text))  # the kept order's facts ([ap:NQ6Z23] §6 R3), decoded here, never on the loop
     return key, text, facts
 
 

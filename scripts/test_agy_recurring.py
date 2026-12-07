@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 
-from claude_headless import channels
+from claude_headless import agy_reads, channels
 from claude_headless.agy_context import Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
 from claude_headless.antigravity import Native, Runtime, phase
@@ -293,10 +293,10 @@ def test_c2_c4_three_turns_identical_wake_immutability_and_read_only_turn_reply(
                     blocked.setattr(Path, 'stat', forbidden)
                     blocked.setattr(Path, 'read_bytes', forbidden)
                     blocked.setattr(Path, 'read_text', forbidden)
-                    reply1 = rig.host.antigravity.turn_reply(eid, mids[0])
-                    reply2 = rig.host.antigravity.turn_reply(eid, mids[1])
-                    reply3 = rig.host.antigravity.turn_reply(eid, mids[2])
-                    reply_default = rig.host.antigravity.turn_reply(eid)
+                    reply1 = agy_reads.answer(rig.host.store.db, 'turn_reply', execution_id=eid, message_uuid=mids[0])
+                    reply2 = agy_reads.answer(rig.host.store.db, 'turn_reply', execution_id=eid, message_uuid=mids[1])
+                    reply3 = agy_reads.answer(rig.host.store.db, 'turn_reply', execution_id=eid, message_uuid=mids[2])
+                    reply_default = agy_reads.answer(rig.host.store.db, 'turn_reply', execution_id=eid)
             finally:
                 rig.host.store.db.execute('PRAGMA query_only=OFF')
 
@@ -320,7 +320,7 @@ def test_c2_c4_three_turns_identical_wake_immutability_and_read_only_turn_reply(
                 'message_uuid': pending_mid, 'generation': 1, 'status': 'admitted',
                 'consumed': True, 'consumption_step': 99, 'responded': False, 'completed': False,
             }, pending_mid)
-            incomplete_reply = rig.host.antigravity.turn_reply(eid, pending_mid)
+            incomplete_reply = agy_reads.answer(rig.host.store.db, 'turn_reply', execution_id=eid, message_uuid=pending_mid)
             assert incomplete_reply['completed'] is False and incomplete_reply['text'] is None
             assert incomplete_reply['texts'] == []
         finally:
