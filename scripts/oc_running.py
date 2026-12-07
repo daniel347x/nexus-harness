@@ -308,9 +308,9 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 
 # @beacon[
 #   id=oc-running@collect_running,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=One server-wide running observation shared by text and JSON: foreground turns plus OpenCode own-shell bg-wait from one bounded loaded-location registry read and the Claude host's unchanged live states. Patient inventory reads and one proxy batch remain; unreadable shell coverage is a note not a zero-running claim and an unreadable active list stays an error.,
+#   comment=One server-wide running observation shared by oc.sh view --running text, JSON, and --records (oc_view.py:1494-1501): calls OpenCode /api/session/active first and returns early on failure, joins Claude live states only, and never reads Antigravity/Neon (agy-) sessions (Case 4 --running route gap beside oc_view_now).,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
     """The running observation both projections share; nothing prints here.

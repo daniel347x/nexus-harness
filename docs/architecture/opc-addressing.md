@@ -4,9 +4,10 @@
 `opc-program-core` (Conductor bindings and registry history), `opc-seat-lifecycle` (`seat_turn` 3-backend lifecycle;
 [diagram](opc-seat-lifecycle.md)), `opc-desk-delivery` (inbox batch and Desk start; [diagram](opc-desk.md)),
 `opc-engage` (`oc.sh engage`), and `opc-runtime-code` (published snapshots; [diagram](opc-runtime-code.md)).
-**Drawn from:** `origin/main` at `24ff7a1a` (merged cleanly over `4739e850`; includes P3 E3.1's detached Desk offer
-wrapper `scripts/engine/seats/offer_wrapper.py` and monotonic CAS `confirm_offer`). This is the architecture as it is
-today, faults included; it draws no planned fix.
+**Drawn from:** `origin/main` at `24ff7a1a` (Takeoff-cleared baseline `1fd0fa6f`; merged over `1af7ab6c`, with scoped
+Landing Tower round-2 ground-truth correction adding `oc_view.py:1493-1501` → `oc_running.py` / `oc_running_accounts.py`
+for the Case 4 `--running` / `--json` / `--records` routes). This is the architecture as it is today, faults included;
+it draws no planned fix.
 **Scope:** (1) every path that turns a target or reply route into a delivery across standing roles, programs, worker
 sockets, raw sessions, Desk rulings, and scheduled wakes; (2) every reader that decides a program's current Conductor
 and session liveness across Claude (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`); and (3) how scripts
@@ -115,13 +116,14 @@ flowchart TD
         M_CALL["Meta.calling_session + oc_switchboard._caller<br/>FAULT: reads CC_CONTEXT_EXECUTION_ID and OPENCODE_SESSION_ID only<br/>(omits AGY_CONTEXT_EXECUTION_ID)"]
     end
 
-    subgraph ENG["oc.sh engage Path (Case 3)"]
-        VN["oc_view_now.window_inventory + program_sessions + session_status<br/>2-BACKEND ONLY: window.claude + window.sessions (OpenCode)<br/>ZERO antigravity source"]
+    subgraph ENG["oc.sh engage + oc.sh view / --running Paths (Cases 3 & 4)"]
+        VN["oc_view_now.window_inventory + program_sessions + session_status + program_rows<br/>2-BACKEND ONLY (bare oc.sh view): window.claude + window.sessions (OpenCode)<br/>ZERO antigravity source; Case 4 bare view reads Neon handovers as stuck"]
+        RUN["oc_view.run (--running / --json / --records) -> oc_running.collect_running<br/>+ oc_running_accounts.build_running_json (L263: claude if cc- else opencode)<br/>OpenCode /api/session/active first (early error return if down), joins Claude only,<br/>NEVER reads Antigravity/Neon (Case 4 --running route blind to Neon)"]
         E_BUILD["oc_engage.build_card<br/>every = window.claude + window.sessions<br/>Neon Conductors and Neon workers OMITTED from every"]
         E_CARD["oc_engage.conductor_card<br/>1. Gets LIVE from acting_conductor(view)<br/>2. Overwrites status via live_status(window, session=None, sid=agy-...)"]
         E_LIVE["oc_engage.live_status<br/>claude = sid.startswith(cc-)<br/>source = claude if claude else opencode"]
         E_ROOM["oc_engage.Rooms.reading<br/>if cc- else oc_recent_messages (no agy- branch)"]
-        F_ZOMBIE["FAULT - Case 3: Zombie Neon Conductor<br/>returns gone ('no longer on the OpenCode server')<br/>closes ask/tell/offer, opens resume on a LIVE agy- Conductor"]
+        F_ZOMBIE["FAULT - Case 3 & Case 4:<br/>engage returns gone ('no longer on the OpenCode server') on LIVE agy- Conductor;<br/>bare view marks Neon handover stuck; --running omits live Neon completely"]
     end
 
     subgraph SIB["Sibling 2-Backend Splits Discovered in Source"]
@@ -142,6 +144,9 @@ flowchart TD
 
     F_CC --> VN
     F_OC --> VN
+    F_CC --> RUN
+    F_OC --> RUN
+    RUN --> F_ZOMBIE
     VN --> E_BUILD
     M_PROG -->|"view.members"| E_BUILD
     M_ACT -->|"returns LIVE for agy-"| E_CARD
@@ -153,6 +158,7 @@ flowchart TD
 
 **Verified gaps on the liveness surface:**
 - **Case 3 (`[ap:HP182G]`, `[ap:2250HK]`):** `oc_engage.conductor_card` (`scripts/oc_engage.py:274-296`) receives `LIVE` from Meta's `acting_conductor(view)`, then discards it by calling `live_status(window, session=None, sid="agy-…")`. Because `oc_view_now.window_inventory` has only `claude` + `opencode`, `every` in `build_card` omits every `agy-` session, and `live_status` (`oc_engage.py:225-232`) splits `claude if sid.startswith("cc-") else "opencode"`. When OpenCode inventory is `ok`, this reports `"gone · no longer on the OpenCode server"`, closing `ask`/`tell`/`offer`, switching `follow-up` to `resume`, and opening `resume` on a live Neon Conductor. When OpenCode inventory is unavailable (`window.source_status["opencode"] != "ok"` or `window is None`), `live_status` reports `"unknown · the OpenCode server did not answer in full"`, closing `ask`, `tell`, `follow-up`, `offer`, and `resume`. In the same file, `Rooms.reading` (`oc_engage.py:189-203`) also falls through to `oc_recent_messages` for `agy-`, and `workers_of` omits Neon workers entirely.
+- **Case 4 (`[ap:U3R37B]`, two real entry routes):** (a) Bare `oc.sh view` enters `oc_view_now.run_now` → `window_inventory` / `program_sessions` / `program_rows` (2-backend `claude` + `opencode` only, omitting `agy-`, querying `agy-` IDs in OpenCode SQLite, and selecting `e.conductors[-1]`), marking Neon handovers (`[ap:2250HK]`, `[ap:04SI9L]`) `✋ stuck`. (b) `oc.sh view --running`, `--running --json`, and `--running --records` (`scripts/oc_view.py:1493-1501`) enter `oc_running.collect_running` (`scripts/oc_running.py:315-365`) + `oc_running_accounts.build_running_json` (`scripts/oc_running_accounts.py:221-296`), which call OpenCode `/api/session/active` first (returning `{"error": ...}` early if OpenCode fails), join Claude live states only, never read Antigravity/Neon, and hardcode `"backend": "claude" if sid.startswith("cc-") else "opencode"` at `oc_running_accounts.py:263` (and OpenCode proxy checks for non-`cc-` in `lean_row:215`).
 - **Legacy conductor wrapper:** `engine/meta/rules.py:720` (`current_conductor`) checks only `claude` vs OpenCode `on_server`; `oc_common.py:383` (`current_conductor`) patches around it with a direct `oc_agy.state` call, and `oc_steer.py:664` still keeps the pre-Piece-D `_agy_without_meta_feed` shim.
 - **Sibling 2-backend splits:** `oc_managers._inbox_entry` & `inbox_conversation` (`L567, 596`), `oc_optimizer.ring_conductor` (`L1510`), `claude_headless/observer_recovery._route` (`L89`) & `conductor_notice.py` (`L192, 214`), `allocator_actuation._steer_receipt` (`L173`), `oc_registry.register` (`L849`), and caller detection in `engine/meta/__init__.py:2709` (`calling_session`) and `oc_switchboard.py:54` (`_caller`) which omit `AGY_CONTEXT_EXECUTION_ID`.
 
@@ -223,7 +229,8 @@ comments describing today's exact behavior at `24ff7a1a`:
 | Meta views & caller | `scripts/engine/meta/__init__.py` | `Meta.program`, `_state`, `_agy_state`, `calling_session` | 3-backend views/state; `calling_session` omits `AGY_CONTEXT_EXECUTION_ID`. |
 | Legacy CLI conductor | `scripts/oc_common.py` | `current_conductor` | Wraps 2-backend `rules.current_conductor` with an inline `oc_agy.state` shim. |
 | Engage liveness | `scripts/oc_engage.py` | `Rooms.reading`, `live_status`, `conductor_card`, `build_card` | Case 3: discards Meta's `LIVE` for `agy-` via 2-backend `window` + `live_status` (`cc-` else `opencode`); `Rooms.reading` & `workers_of` omit `agy-`. |
-| NOW window inventory | `scripts/oc_view_now.py` | `program_sessions`, `window_inventory` | 2-backend (`claude` + `opencode`) inventory feeding `oc_engage` and `view --now`. |
+| NOW window inventory | `scripts/oc_view_now.py` | `program_sessions`, `window_inventory` | 2-backend (`claude` + `opencode`) inventory feeding `oc_engage` and bare `oc.sh view` (NOW). |
+| Running view routes | `scripts/oc_running.py`, `scripts/oc_running_accounts.py` | `collect_running`, `session_pool`, `build_running_json` | Case 4 `--running` / `--json` / `--records` route: OpenCode `/api/session/active` early-return, Claude-only join, zero `agy-` read, and hardcoded `claude if cc- else opencode` backend field. |
 | Sibling 2-backend splits | `scripts/oc_optimizer.py`, `scripts/claude_headless/observer_recovery.py`, `scripts/claude_headless/conductor_notice.py`, `scripts/allocator_actuation.py`, `scripts/oc_registry.py` | `ring_conductor`, `_route`, `ConductorNotices`, `send_steer`, `register` | Routing, receipt, and registry paths that split `cc-` vs OpenCode and drop or reject `agy-`. |
 | Canonical launcher entry | `scripts/published_source.py` | `stable_entry` | One canonical resolver mapping snapshot/worktree files to checkout `scripts/oc.sh`. |
 | Snapshot-path writers | `scripts/oc_optimizer.py`, `scripts/oc_view_answer.py`, `scripts/oc_view_research.py`, `scripts/oc_view_find.py`, `scripts/oc_html.py`, `scripts/oc_engine.py`, `scripts/memory/claims.py` | `compose_prompt`, `ring_text`, `fleet_brief`, `prepare_answer`, `prepare_research`, `trim_research`, `find_prompt`, `open_report`, `daily`, `cmd_claims_run` | Primary prompt and command writers embedding `HERE`/`__file__`/`REPO` snapshot paths (plus secondary command printers listed in §3). |
