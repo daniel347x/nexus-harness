@@ -30,7 +30,7 @@ PHASES = ('starting', 'running', 'waiting', 'recovering', 'done', 'attention', '
 
 GRACE = {'job': 900, 'conductor': 10800, 'manager': 10800, 'standing': 10800, 'base': 900, 'unknown': 10800}
 QUIET = 900            # self_started_turn, work_unknown, never_started and most stalled bounds (seconds)
-STALL_BUSY = 10800     # a busy turn, wake or retry may run quietly
+STALL_BUSY = 10800     # stalled:own_turn while a turn is in progress or background work is active, wake_due, retry
 PAST_GRACE_SLACK = 300
 FINAL_S = 172800       # the collector's final bound, with no native boundary, no hold and not a Manager
 WRITER_STALL_MS = {'host_claude': 10000, 'host_neon': 10000, 'engine': 30000}  # by store.kind: an older tick reads unknown
@@ -480,19 +480,25 @@ def _phase(card):
     process, turn = _get(card, 'process', 'state'), _get(card, 'turn', 'state')
     if process == 'starting':
         return 'starting', 3
-    if turn == 'in_progress' and process != 'absent':
+    if turn == 'in_progress' and process not in ('absent', 'unknown'):
         return 'running', 4
     if _get(card, 'work', 'recovery'):
         return 'recovering', 5
     if process == 'unknown' or (turn == 'unknown' and process != 'absent'):
         return 'unknown', 6
     episode, pending = _get(card, 'episode', 'state'), _count(_get(card, 'work', 'pending_inputs'))
-    if process == 'absent' and (episode == 'open' or pending > 0 or turn != 'idle'):
+    running = _count(_get(card, 'work', 'running'))
+    wake, native_idle = _get(card, 'work', 'wake'), _get(card, 'work', 'native_idle')
+    coverage = _get(card, 'work', 'coverage')
+    unknown = card.get('unknown') if isinstance(card.get('unknown'), (list, tuple, set)) else ()
+    if process == 'absent' and (
+            episode != 'closed' or pending > 0 or turn != 'idle'
+            or running > 0 or wake == 'pending' or native_idle is False
+            or ((coverage == 'unknown' or wake == 'unknown') and 'observation_pending' not in unknown)):
         return 'attention', 7
-    if (_count(_get(card, 'work', 'running')) > 0 or _get(card, 'work', 'wake') == 'pending'
-            or _get(card, 'work', 'native_idle') is False or pending > 0 or episode == 'open'):
+    if running > 0 or wake == 'pending' or native_idle is False or pending > 0 or episode == 'open':
         return 'waiting', 8
-    if _get(card, 'work', 'coverage') == 'unknown' or _get(card, 'work', 'wake') == 'unknown':
+    if coverage == 'unknown' or wake == 'unknown':
         return 'unknown', 9
     if _get(card, 'episode', 'outcome') in ('failed', 'interrupted') or card.get('faults'):
         return 'attention', 10
@@ -503,7 +509,7 @@ def _phase(card):
 #   id=opc@session_card.phase,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one phase function of card/1 for all three runtimes; first match wins; an absent process with an unfinished turn reads attention and never running.,
+#   comment=The one phase function of card/1 for all three runtimes; first match wins; unknown owners never read running, and absent processes with incomplete episodes, unfinished work, or permanent unknown coverage read attention while pending observation reads unknown.,
 # ]
 def phase(card):
     """One of ``PHASES``: the first rule of §3.3's table that matches. ``done`` says nothing about the process (a
@@ -545,11 +551,21 @@ def phase_reasons(card):
     elif rule == 7:
         if _get(card, 'turn', 'state') != 'idle':
             reasons.append('the process closed with its turn never settled')
-        if _get(card, 'episode', 'state') == 'open':
+        episode = _get(card, 'episode', 'state')
+        if episode == 'open':
             reasons.append('the process closed with its input never settled')
+        elif episode != 'closed':
+            reasons.append('the process closed without completing an episode')
         pending = _count(_get(card, 'work', 'pending_inputs'))
         if pending:
             reasons.append(f"the process closed with {_plural(pending, 'input')} never settled")
+        wake = _get(card, 'work', 'wake')
+        if (_count(_get(card, 'work', 'running')) > 0 or wake == 'pending'
+                or _get(card, 'work', 'native_idle') is False):
+            reasons.append('the process closed with background work or a wake unfinished')
+        unknown = card.get('unknown') if isinstance(card.get('unknown'), (list, tuple, set)) else ()
+        if (_get(card, 'work', 'coverage') == 'unknown' or wake == 'unknown') and 'observation_pending' not in unknown:
+            reasons.append('the process closed with unproved work coverage')
     elif rule == 8:
         running = _count(_get(card, 'work', 'running'))
         if running:
@@ -716,15 +732,19 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
 #   id=opc@session_card.stalled_bound,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=How long a refusal may stand with no native boundary before it is the item stalled:code.,
+#   comment=How long a refusal may stand with no native boundary before it is the item stalled:code; own_turn uses STALL_BUSY while the turn is running or background work is active, and QUIET otherwise.,
 # ]
 def stalled_bound(card, code):
-    """The stalled deadline's span, never an age read (§3.3, rev 2.4); codes with their own item return None."""
+    """The stalled deadline's span, never an age read (§3.3, rev 2.4/2.6); codes with their own item return None."""
     if code == 'own_turn':
         if any(row.get('reason') == 'self_started_turn' and row.get('disposed') is None
                for row in card.get('items') or ()):
             return None
-        return STALL_BUSY if _get(card, 'turn', 'state') == 'in_progress' else QUIET
+        busy = (_get(card, 'turn', 'state') == 'in_progress'
+                or _count(_get(card, 'work', 'running')) > 0
+                or _get(card, 'work', 'wake') == 'pending'
+                or _get(card, 'work', 'native_idle') is False)
+        return STALL_BUSY if busy else QUIET
     if code in ('wake_due', 'retry'):
         return STALL_BUSY
     if code in ('pending_input', 'not_ready'):

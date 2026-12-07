@@ -327,78 +327,6 @@ def idle_blocker(record, *, include_tasks=False, process_exited=False):
     return None
 
 
-# @beacon[
-#   id=opc-seat-lifecycle@_phase_with_flags,
-#   slice_labels=opc-seat-lifecycle,
-#   kind=ast,
-#   comment=Decide native phase and delivery attention from ownership, durability, faults, live work and settlement; gone owners are history, while owned background waiting precedes active_response when the own turn is not running.,
-# ]
-def _phase_with_flags(record, delivery):
-    """Sole six-value Antigravity lifecycle oracle returning ``(phase, delivery_attention)``."""
-    if record.get('owner') not in ('owned', 'gone') or record.get('durability') != 'verified':
-        return 'unknown', False
-    if record.get('terminal_error') or record.get('native_model_mismatch'):
-        return 'attention', False
-    bad = [r for r in delivery['results'] if r.get('required') and _is_current_turn_result(record, r) and
-           r['state'] in ('incomplete', 'unknown', 'compacted')]
-    tasks = record.get('tasks') or {}
-    items = tasks.get('items') or []
-    if record.get('owner') == 'gone':
-        settled = bool(record.get('final_response') and record.get('own_turn') == 'idle' and
-                       tasks.get('coverage') == 'complete' and not items and
-                       record.get('wake_pending') is False and record.get('fully_idle') is True and
-                       not record.get('pending_inputs') and not record.get('active_response') and
-                       not delivery.get('observation_pending') and not delivery['required_incomplete'] and
-                       delivery['complete'] and not bad)
-        if settled and not record.get('protocol_unknown_reason') and (
-                not record.get('setup_complete') or record.get('choices', {}).get('verified')):
-            return 'done', False
-        return 'attention', False
-    # Live work on an owned frontend — AHEAD of delivery compaction, protocol_unknown_reason, and unverified choices.
-    if record.get('own_turn') == 'running':
-        return 'running', bool(bad)
-    if items or record.get('wake_pending') is True or record.get('fully_idle') is False:
-        return 'waiting', bool(bad)
-    if record.get('active_response'):
-        return 'running', bool(bad)
-    if (record.get('state') in ('registered', 'starting', 'initializing')
-            and not record.get('protocol_unknown_reason')
-            and not record.get('start_failure')):
-        return 'starting', bool(bad)
-    # Post-work faults (evaluated ONLY once no live work is in flight).
-    if bad:
-        return 'attention', False
-    if record.get('protocol_unknown_reason'):
-        return 'unknown', False
-    if record.get('setup_complete') and not record.get('choices', {}).get('verified'):
-        return 'unknown', False
-    if record.get('pending_inputs'):
-        return 'unknown', False
-    # Delivery & final settlement (owner == 'owned', idle, no faults).
-    if delivery.get('observation_pending'):
-        return 'unknown', False
-    if delivery['required_incomplete']:
-        return ('attention', False) if record.get('final_response') else ('unknown', False)
-    if not delivery['complete']:
-        return 'unknown', False
-    if (record.get('final_response') and record.get('own_turn') == 'idle' and
-            tasks.get('coverage') == 'complete' and not items and
-            record.get('wake_pending') is False and record.get('fully_idle') is True):
-        return 'done', False
-    return 'unknown', False
-
-
-# @beacon[
-#   id=opc@agy_phase,
-#   slice_labels=opc-claude-seats,opc-neon-host,
-#   kind=ast,
-#   comment=Return the phase from the shared phase-and-delivery-attention decision tree; done is settled turn evidence rather than proof that the native frontend exited.,
-# ]
-def phase(record, delivery):
-    """One native oracle: a gone owner's stored turn is history, never live work."""
-    return _phase_with_flags(record, delivery)[0]
-
-
 def terminal_error(value, category='runtime'):
     """Read new error objects and legacy strings; legacy text never proves interruption."""
     if not value:
@@ -413,10 +341,25 @@ def terminal_error(value, category='runtime'):
     return {'category': category if category in categories else 'unknown', 'message': message}
 
 
-def work_status(record, report):
-    """Shared state/card projection; phase remains the sole lifecycle oracle."""
+# @beacon[
+#   id=opc@antigravity.work_status,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Project Neon's stored record, delivery report and optional already-read source through neon_card and session_card.phase, the one phase function; retain legacy ready, error, reason and live delivery-attention metadata without a second phase decision tree or an extra read.,
+# ]
+def work_status(record, report, *, source=None):
+    """Shared state/card projection through seam 1's one phase function.
+
+    The publisher passes its already-read source so prefix, pending and reconciliation facts match the stored card1.
+    Other callers retain an empty-source default. This private keyword adds no store read or public ABI.
+    """
+    from session_card import phase
+    from .card_writer import neon_card
     error = terminal_error(record.get('terminal_error'))
-    status, delivery_attention = _phase_with_flags(record, report)
+    status = phase(neon_card(record, source={} if source is None else source, delivery=report))
+    delivery_attention = status in ('starting', 'running', 'waiting') and any(
+        row.get('required') and _is_current_turn_result(record, row) and
+        row.get('state') in ('incomplete', 'unknown', 'compacted') for row in report.get('results') or ())
     reasons = [reason for reason in (
         error['message'] if error else None, record.get('protocol_unknown_reason'),
         record.get('ownership_reason'), (record.get('native_model_mismatch') or {}).get('reason')) if reason]

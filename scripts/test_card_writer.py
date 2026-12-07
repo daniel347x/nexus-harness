@@ -263,7 +263,8 @@ def test_a_closed_process_keeps_only_what_outlives_it():
 def test_a_live_record_no_resident_session_owns_reads_unknown():
     card = _card(copy.deepcopy(BASE), resident=False)
     assert card['process']['state'] == 'unknown' and 'owner' in card['unknown']
-    assert sc.may_close(card, mode='forced')['code'] == 'owner_uncertain'
+    assert sc.may_close(card, mode='operator')['code'] == 'owner_uncertain'
+    assert sc.may_close(card, mode='forced')['ok'] is True  # H2.3's original rev 2.4 rule 3 exception
 
 
 def test_the_tombstone_class_and_identity():
@@ -343,6 +344,8 @@ def test_neon_record_mapping_and_rule_c():
     ({'state': 'starting'}, 'starting', False),
     ({'state': 'initializing'}, 'starting', False),
     ({'state': 'initializing', 'start_failure': {'code': 'failed'}}, 'alive', False),
+    ({'state': 'starting', 'protocol_unknown_reason': 'abandoned setup'}, 'alive', False),
+    ({'state': 'initializing', 'terminal_error': {'category': 'runtime', 'message': 'failed'}}, 'alive', False),
     ({'choices': {'verified': False}}, 'alive', False),
 ])
 def test_neon_process_facts(facts, state, ready):
@@ -365,36 +368,113 @@ def test_neon_absence_is_the_whole_stored_proof(change):
     assert sc.socket_occupied(built) is bool(change)
 
 
-@pytest.mark.parametrize('source,facts,report', [
-    ({'pending': {'reason': 'more to observe'}}, {}, {}),
-    ({'prefix_ok': False}, {}, {}),
-    ({'reconciled': False}, {}, {}),
-    ({}, {'observation_unavailable': {'reason': 'native transcript is absent'}}, {}),
-    ({}, {}, {'observation_pending': True}),
+@pytest.mark.parametrize('source,facts,report,transient', [
+    ({'pending': {'reason': 'more to observe'}}, {}, {}, True),
+    ({'prefix_ok': False}, {}, {}, False),
+    ({'pending': {'reason': 'more to observe'}, 'prefix_ok': False}, {}, {}, False),
+    ({'reconciled': False}, {}, {}, True),
+    ({}, {'observation_unavailable': {'reason': 'native transcript is absent'}}, {}, False),
+    ({'pending': {'reason': 'more to observe'}}, {'observation_unavailable': {'reason': 'absent'}}, {}, False),
+    ({}, {}, {'observation_pending': True}, True),
 ])
-def test_neon_unfinished_idle_observation_is_unknown(source, facts, report):
+def test_neon_unfinished_idle_observation_is_unknown(source, facts, report, transient):
     from test_agy_feed import delivery
     built = build_neon({**neon_record(), **facts}, source={**NEON_SOURCE, **source}, report=delivery(**report))
     assert built['work']['coverage'] == 'unknown' and 'observation' in built['unknown']
+    assert ('observation_pending' in built['unknown']) is transient
     assert sc.phase(built) == 'unknown' and sc.may_close(built, mode='operator')['code'] == 'work_unknown'
+    gone = build_neon({**neon_record(), 'owner': 'gone', **facts}, source={**NEON_SOURCE, **source},
+                      report=delivery(**report))
+    assert sc.phase(gone) == ('unknown' if transient else 'attention')
     if source.get('reconciled') is False:
         gate = card_writer.neon_card({**neon_record(), **facts}, source={**NEON_SOURCE, **source})
         assert gate['work']['coverage'] == 'unknown' and 'observation' in gate['unknown']
+        assert 'observation_pending' in gate['unknown']
 
 
 def test_neon_never_turned_and_an_end_without_stop():
     record = neon_record()
+    # Truly never-turned generation carries no final_response and no current-generation input (P2 rev 2.6 §3.5).
+    fresh = {**record, 'last_input_uuid': None, 'final_response': None, 'fully_idle': None}
     for turned in (None, 0):
-        built = build_neon({**record, 'turned_generation': turned, 'fully_idle': None})
+        built = build_neon({**fresh, 'turned_generation': turned})
         assert built['work']['native_idle'] is True and built['work']['coverage'] == 'complete'
+        assert built['episode'] == {'state': 'none', 'input': None, 'outcome': None}
+    # Resumed unused generation inherits prior last_input_uuid from generation_history[-1].
+    resumed = {**fresh, 'generation': 2, 'turned_generation': 1, 'last_input_uuid': MID,
+               'generation_history': [{'generation': 1, 'last_input_uuid': MID}]}
+    built_resumed = build_neon(resumed)
+    assert built_resumed['work']['native_idle'] is True and built_resumed['work']['coverage'] == 'complete'
+    assert built_resumed['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'unknown'}
+    # Stamped turned_generation (from Native.prompt / PreInvocation) is never overridden to idle.
     for native_idle in (None, False):
         built = build_neon({**record, 'fully_idle': native_idle})
         assert built['work']['native_idle'] is native_idle
         assert built['work']['coverage'] == 'unknown' and 'native_idle' in built['unknown']
         assert sc.phase(built) == ('waiting' if native_idle is False else 'unknown')
+    # Pre-H2.2 / missed-PreInvocation records without turned_generation are never overridden when turn evidence exists.
+    for evidence in (
+        {'fully_idle': False},
+        {'final_response': {'stopReason': 'end_turn'}},
+        {'hook_coverage': {'state': 'observed', 'counts': {'PreInvocation': 1}}},
+        {'hook_coverage': {'state': 'observed', 'counts': {'Stop': 1}}},
+        {'last_input_uuid': MID},
+        {'active_response': 'rpc-1'},
+        {'pending_inputs': ['pending-1']},
+    ):
+        built = build_neon({**fresh, 'turned_generation': None, **evidence})
+        expected_idle = evidence.get('fully_idle')
+        assert built['work']['native_idle'] is expected_idle, evidence
+        assert built['work']['coverage'] == 'unknown' and 'native_idle' in built['unknown'], evidence
+    # Only a running task item (or pending wake) keeps coverage complete when native_idle is not True.
+    ended_only = {'tasks': {'coverage': 'complete', 'items': [
+        {'id': 'old', 'generation': 0, 'state': 'ended', 'end_reason': 'died_with_generation'}]}}
+    assert build_neon({**record, 'fully_idle': False, **ended_only})['work']['coverage'] == 'unknown'
     for facts in ({'tasks': {'coverage': 'complete', 'items': [{'id': 't1', 'generation': 1}]}},
                   {'wake_pending': True}):
         assert build_neon({**record, 'fully_idle': False, **facts})['work']['coverage'] == 'complete'
+
+
+def test_neon_rev26_turn_episode_choices_and_delivery_faults():
+    from test_agy_feed import delivery
+    record = neon_record()
+    # active_response opens episode, never turn.state (row 10 / RECON class 5).
+    unanswered = build_neon({**record, 'own_turn': 'idle', 'active_response': 'rpc-9'})
+    assert unanswered['turn']['state'] == 'idle' and unanswered['episode']['state'] == 'open'
+    assert sc.phase(unanswered) == 'waiting' and sc.stalled_bound(unanswered, 'own_turn') == sc.QUIET
+    bg_wait = build_neon({**record, 'own_turn': 'idle', 'active_response': 'rpc-9', 'fully_idle': False,
+                          'tasks': {'coverage': 'complete', 'items': [{'id': 't1', 'generation': 1}]}})
+    assert sc.phase(bg_wait) == 'waiting' and sc.stalled_bound(bg_wait, 'own_turn') == sc.STALL_BUSY
+    # Closed current-generation episode requires positive end_turn final_response (row 1).
+    for bad_final in (None, {'stopReason': 'max_tokens'}, 'end_turn'):
+        no_reply = build_neon({**record, 'final_response': bad_final})
+        assert no_reply['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'failed'}
+        assert sc.phase(no_reply) == 'attention'
+    legacy = build_neon({**record, 'last_input_uuid': None, 'final_response': {'stopReason': 'end_turn'}})
+    assert legacy['episode'] == {'state': 'closed', 'input': None, 'outcome': 'succeeded'}
+    # Post-setup choices_unverified fault (rows 5 & 14); no fault before setup_complete.
+    unv = build_neon({**record, 'setup_complete': True, 'choices': {'verified': False, 'reason': 'model drifted'}})
+    assert {'code': 'choices_unverified', 'detail': 'model drifted'} in unv['faults']
+    assert sc.phase(unv) == 'attention'
+    pre_setup = build_neon({**record, 'setup_complete': False, 'choices': {'verified': False}})
+    assert not any(f['code'] == 'choices_unverified' for f in pre_setup['faults'])
+    # Delivery (b) faults: required_incomplete & complete=False on idle/absent without observation_pending (rows 7 & 9).
+    retained = {'result_id': 'r1', 'required': True, 'input_uuid': MID, 'state': 'retained'}
+    req_inc = build_neon(report=delivery(complete=False, required_incomplete=True,
+                                         incomplete_result_ids=['r1'], results=[retained]))
+    assert req_inc['faults'] == [{'code': 'delivery_incomplete', 'detail': {'count': 1}}]
+    assert sc.phase(req_inc) == 'attention'
+    # Running live turn does not trip (b) faults yet.
+    running_inc = build_neon({**record, 'own_turn': 'running', 'fully_idle': False},
+                             report=delivery(complete=False, required_incomplete=True, results=[retained]))
+    assert running_inc['faults'] == []
+    # Never-turned fresh generation with complete=False and non-incomplete hook coverage gets no delivery fault.
+    fresh = {**record, 'turned_generation': None, 'last_input_uuid': None, 'final_response': None, 'fully_idle': None,
+             'hook_coverage': {'state': 'unknown', 'counts': {}}}
+    assert build_neon(fresh, report=delivery(complete=False))['faults'] == []
+    assert any(f['code'] == 'delivery_incomplete' for f in build_neon(
+        {**fresh, 'hook_coverage': {'state': 'incomplete', 'counts': {}}},
+        report=delivery(complete=False))['faults'])
 
 
 def test_neon_work_counts_all_tasks_and_deduplicates_pending_inputs():
