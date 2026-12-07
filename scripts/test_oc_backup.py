@@ -2029,6 +2029,21 @@ def test_failed_unit_clears_only_after_a_new_good_run_of_its_tier(env, monkeypat
     assert (receipts / "runs.jsonl").is_file()
 
 
+def test_status_reports_a_unit_matched_explicitly_and_by_glob_only_once(env, monkeypatch):
+    three_runs(env)
+    backup_unit_read(monkeypatch, "timeout")
+    read = ob._run_capture
+
+    def duplicate(*args):
+        code, output, error = read(*args)
+        return code, output + b"\n" + output, error
+
+    monkeypatch.setattr(ob, "_run_capture", duplicate)
+    report = ob.status_report(env.cfg, now=T0 + timedelta(minutes=5))
+    assert len(report["problems"]) == 1 and report["state"] == "red"
+    assert list(report["units"]) == ["wsl-backup-daily.service"]
+
+
 @pytest.mark.parametrize("memory", ["", "[not set]", "infinity", "18446744073709551615"])
 def test_unit_memory_peak_unknown_never_turns_status_red(env, monkeypatch, memory):
     three_runs(env)

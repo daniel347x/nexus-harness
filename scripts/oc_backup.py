@@ -3360,7 +3360,7 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status reads receipts and every backup service's last result, start, duration and MemoryPeak. Failed units stay red until a newer good run of that tier; a base completed before its unit's Library timeout does not clear it. Missing MemoryPeak is unknown. Existing stale-copy, Library, verification, Git-miss, alarm and disk readings remain; the App consumes this verdict and the Windows watchdog retains its independent receipt checks.,
+#   comment=oc.sh backup status reads receipts and each distinct backup service's last result, start, duration and MemoryPeak. Failed units stay red until a newer good run of that tier; a base completed before its unit's Library timeout does not clear it. Missing MemoryPeak is unknown. Existing stale-copy, Library, verification, Git-miss, alarm and disk readings remain; the App consumes this verdict and the Windows watchdog retains its independent receipt checks.,
 # ]
 def status_report(cfg, now=None):
     """Report receipt and unit health, clearing an old unit failure with a newer good tier run."""
@@ -3425,7 +3425,7 @@ def status_report(cfg, now=None):
     for block in shown.decode("utf-8", "replace").strip().split("\n\n"):
         values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         name = values.get("Id", "")
-        if not name.startswith("wsl-backup-") or values.get("LoadState") != "loaded":
+        if not name.startswith("wsl-backup-") or values.get("LoadState") != "loaded" or name in out["units"]:
             continue
         started = unit_time(values.get("ExecMainStartTimestamp"))
         ended = unit_time(values.get("ExecMainExitTimestamp"))
