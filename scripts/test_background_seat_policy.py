@@ -137,3 +137,12 @@ def test_a_retained_background_source_cannot_be_forked_into_an_unstamped_neon_ch
 def test_legacy_standing_lifetime_stamp_alone_is_enough_to_refuse_a_new_generation():
     with pytest.raises(ValueError, match="Neon is forbidden"):
         policy.check_record({"labels": {"lifetime_class": "standing", "kind": "seat"}})
+
+
+@pytest.mark.parametrize("role", [
+    "TEST_ANALYST", "test sidecar", "sidecar", "parallelization sidecar", "THE_TOWER",
+    "INBOX_AGENT", "ALLOCATOR_AGENT",
+])
+def test_legacy_background_role_spellings_do_not_restore_neon(role):
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        policy.check_launch(model="antigravity/gemini-4-neon", role=role)

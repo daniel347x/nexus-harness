@@ -8,8 +8,9 @@ from __future__ import annotations
 
 
 BACKGROUND_ROLES = frozenset({
-    "inbox", "allocator", "watch", "desk", "proxy", "claim-writer", "desk-proxy",
-    "engine-daily", "fleet-optimizer", "wall-clock optimizer", "wallclock optimizer", "fleet optimizer", "tower",
+    "inbox", "inbox agent", "allocator", "allocator agent", "watch", "desk", "proxy", "claim-writer", "desk-proxy",
+    "engine-daily", "fleet-optimizer", "wall-clock optimizer", "wallclock optimizer", "fleet optimizer", "tower", "the tower",
+    "test analyst", "test sidecar", "sidecar", "parallelization sidecar",
     "boom gatherer", "boom answerer", "boom finder", "delete-reviewer",
     "background helper",
 })
@@ -46,7 +47,7 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
     if named in {value.replace("-", " ") for value in BACKGROUND_ROLES}:
         return named
     code = str(row or "").strip()
-    if code == "MGR_TOOL" or code.startswith("MGR_TOOL.") or code == "ANALYST.wallclock":
+    if code == "MGR_TOOL" or code.startswith("MGR_TOOL.") or code in {"ANALYST.wallclock", "ANALYST.test_analyst"}:
         return code
     if code in {"HELPER.Manager tools and relays", "HELPER.Analysts"}:
         return code
