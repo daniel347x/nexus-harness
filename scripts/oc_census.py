@@ -335,10 +335,10 @@ def map_reading(record, repo, now):
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure the one limits table and every top-level entry at idle I/O priority: SQLite headers only, one allocated-byte walk per outer root, executable-path RSS, owners' atomic records, backup units and 24 hours of vitals. Missing sources stay unknown; weekly dbstat is a separate backup-only step.,
+#   comment=Measure the one limits table and every top-level entry at idle I/O priority: SQLite headers only, one allocated-byte walk per outer root, executable-path RSS, owners' atomic records, backup units and 24 hours of vitals. Missing sources and pre-H1 scalar health fields never invent activation; weekly dbstat is a separate backup-only step.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None):
-    """Read-only census inputs. Injected sources let fixtures exercise every owner without touching the live system."""
+    """Read-only census inputs, accepting the live host's pre-H1 counts without inventing an activation clock."""
     home, proc, now = Path(home or Path.home()), Path(proc or "/proc"), time.time() if now is None else now
     previous = previous or {}
     supplied = sources is not None
@@ -368,7 +368,8 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     activations.update(cache.get("activations") or {})
     if any((line.get("source") or {}).get("type") in {"lifecycle", "vitals_loop"} for line in lines):
         health = source("health", _host_health, {})
-        if isinstance((health.get("antigravity") or {}).get("observer"), dict):
+        antigravity = health.get("antigravity")
+        if isinstance(antigravity, dict) and isinstance(antigravity.get("observer"), dict):
             activations.setdefault("H1", stamp(now))
         if isinstance(health.get("lifecycle"), dict):
             activations.setdefault("H2", stamp(now))

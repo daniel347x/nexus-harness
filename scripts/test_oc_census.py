@@ -534,3 +534,11 @@ def test_quiet_repository_does_not_make_an_old_map_mark_stale(census, tmp_path, 
     record = {"at": census.stamp(NOW - 100 * DAY), "ok": True, "refreshed_through": "same"}
     reading = census.map_reading(record, tmp_path, NOW)
     assert reading["value"] == 0 and reading["oldest_unrefreshed"] is None
+
+
+def test_old_host_antigravity_count_is_not_an_h1_activation_record(census, tmp_path):
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "loop"]}
+    data = census.measure(config, home=tmp_path, now=NOW, sources={"health": {"antigravity": 3}, "vitals": []})
+    assert "H1" not in data["activations"]
+    assert census.judge(config, data, now=NOW)["lines"][0]["judgment"] == "awaiting activation"
