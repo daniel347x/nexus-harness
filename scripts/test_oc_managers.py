@@ -826,7 +826,8 @@ def test_antigravity_conductor_never_satisfies_manager_tests_or_gains_manager_ri
 
 def test_app_launched_manager_without_host_label_resolves_via_typed_session_names(tmp_path, monkeypatch):
     import oc_agy
-    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: object())
+    from types import SimpleNamespace
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: SimpleNamespace(health={"antigravity_operations": ["select"]}))
     monkeypatch.setattr(oc_agy, "call", lambda *a, **k: {"rows": []})
     import sys
     sys.path.append(str(oc_managers.REPO / "transcription-pane"))

@@ -68,7 +68,7 @@ def scopes(*rows):
 
 class Host:
     socket_path = "/not-a-host/socket"
-    health = {"seat_interface": 1, "antigravity_interface": 1}
+    health = {"seat_interface": 1, "antigravity_interface": 1, "antigravity_operations": ["select"]}
 
     def __init__(self, rows=(), snapshot=None):
         self.rows, self.snapshot, self.calls = list(rows), snapshot, []

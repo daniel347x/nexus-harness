@@ -161,6 +161,8 @@ def test_stored_waiters_read_the_engine_store(tmp_path):
 
 
 class FakeHost:
+    health = {"antigravity_operations": ["changes", "select", "receipt", "close"]}
+
     def __init__(self, pages=(), lags=(100.0,), fresh=None, close_answer=None, responded_h=4.0):
         self.calls, self.pages, self.lags, self.responded_h = [], list(pages), list(lags), responded_h
         self.fresh, self.close_answer = fresh, close_answer or {"closed": True, "timed_out": False, "owner": "gone"}
