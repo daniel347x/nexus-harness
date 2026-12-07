@@ -1788,6 +1788,7 @@ class Native:
         self.store.agy_put('receipt', self.sid, receipt, mid)
         self.record.update(own_turn='running', active_response=receipt['rpc_id'], final_response=None,
                            fully_idle=None, fully_idle_step=None, wake_pending=None,
+                           turned_generation=self.record['generation'],
                            tasks={'coverage': 'unknown', 'items': []}, tasks_cleared={})
         self.record['prompt_hook_baseline'] = dict(self.record['hook_coverage']['counts'])
         self.save()
@@ -2988,7 +2989,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, attribute PreInvocation and Stop, raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop, raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""

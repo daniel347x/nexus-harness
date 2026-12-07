@@ -567,3 +567,106 @@ def test_a_fresh_generation_without_first_input_gets_known_work_and_closes_idle(
         finally:
             await rig.finish()
     asyncio.run(scenario())
+
+
+def test_native_prompt_stamps_turned_generation_when_admitted(feed, monkeypatch, tmp_path):
+    """P2 rev 2.6 §6 H2.2: Native.prompt stamps turned_generation at admission before ACP prompt RPC, never when unadmitted."""
+    async def scenario():
+        # Unadmitted prompt (setup not complete) must not stamp turned_generation.
+        session, _ = native(feed, monkeypatch, tmp_path)
+        session.record.update(setup_complete=False, turned_generation=None,
+                              hook_coverage={'state': 'unknown', 'counts': {}})
+        session.save()
+        session.ready.set()
+        mid_unadmitted = '00000000-0000-4000-8000-000000000101'
+        feed.store.agy_put('receipt', session.sid, {
+            'message_uuid': mid_unadmitted, 'generation': 1, 'rpc_id': 'rpc-unadmitted',
+            'submitted': 'Unadmitted.', 'admitted': False, 'status': 'accepted'}, mid_unadmitted)
+        await session.prompt(mid_unadmitted)
+        assert session.record['turned_generation'] is None
+        assert feed.store.agy_get('execution', session.sid)['turned_generation'] is None
+
+        # Admitted prompt on generation 1 stamps turned_generation=1 before the RPC even returns, with zero hooks.
+        seen_at_rpc = []
+
+        async def rpc(method, params, **kwargs):
+            if method == 'session/prompt':
+                seen_at_rpc.append((
+                    session.record['turned_generation'],
+                    feed.store.agy_get('execution', session.sid)['turned_generation'],
+                ))
+            return {}
+
+        session.rpc = rpc
+        session.record.update(setup_complete=True, owner='owned', turned_generation=None)
+        session.save()
+        mid1 = '00000000-0000-4000-8000-000000000102'
+        feed.store.agy_put('receipt', session.sid, {
+            'message_uuid': mid1, 'generation': 1, 'rpc_id': 'rpc-gen1',
+            'submitted': 'First input.', 'admitted': False, 'status': 'accepted'}, mid1)
+        await session.prompt(mid1)
+        assert seen_at_rpc == [(1, 1)]
+        assert session.record['turned_generation'] == 1
+        assert feed.store.agy_get('execution', session.sid)['turned_generation'] == 1
+
+        # Resumed generation 2 advances turned_generation from 1 to 2 at Native.prompt.
+        session.record.update(generation=2, turned_generation=1, active_response=None)
+        session.save()
+        mid2 = '00000000-0000-4000-8000-000000000103'
+        feed.store.agy_put('receipt', session.sid, {
+            'message_uuid': mid2, 'generation': 2, 'rpc_id': 'rpc-gen2',
+            'submitted': 'Second generation input.', 'admitted': False, 'status': 'accepted'}, mid2)
+        await session.prompt(mid2)
+        assert seen_at_rpc[-1] == (2, 2)
+        assert session.record['turned_generation'] == 2
+        assert feed.store.agy_get('execution', session.sid)['turned_generation'] == 2
+    asyncio.run(scenario())
+
+
+def test_pre_invocation_stamps_turned_generation_without_prompt(feed, monkeypatch, tmp_path):
+    """P2 rev 2.6 §6 H2.2: PreInvocation stamps turned_generation to the current generation even on a runtime-started turn."""
+    import json
+    from claude_headless.agy_delivery import sha
+
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        binding = 'fixture-binding-turned-gen'
+        native_root = tmp_path / 'native-turned'
+        transcript = native_root / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_bytes(b'')
+        session.record.update(
+            context_binding_hash=sha(binding.encode()),
+            turned_generation=None,
+            active_response=None,
+            final_response=None,
+            fully_idle=None,
+            hook_coverage={'state': 'unknown', 'counts': {}},
+        )
+        session.save()
+        payload = {
+            'hookEventName': 'PreInvocation',
+            'conversationId': session.record['native_session_id'],
+            'transcriptPath': str(transcript),
+            'artifactDirectoryPath': str(native_root),
+            'modelName': 'gemini-4-neon-xhigh',
+            'initialNumSteps': 0,
+            'invocationNum': 0,
+        }
+        await feed.hook(execution_id=session.record['execution_id'], generation=1,
+                        binding=binding, raw=json.dumps(payload), instance_id='inst-gen1')
+        assert session.record['turned_generation'] == 1
+        assert session.record['turn_started_by'] == 'runtime'
+        assert feed.store.agy_get('execution', session.sid)['turned_generation'] == 1
+
+        # Resumed generation 2: PreInvocation advances turned_generation from 1 to 2 without Native.prompt.
+        session.record.update(generation=2, turned_generation=1, active_response=None,
+                              hook_coverage={'state': 'unknown', 'counts': {}})
+        session.save()
+        payload2 = {**payload, 'invocationNum': 1}
+        await feed.hook(execution_id=session.record['execution_id'], generation=2,
+                        binding=binding, raw=json.dumps(payload2), instance_id='inst-gen2')
+        assert session.record['turned_generation'] == 2
+        assert session.record['turn_started_by'] == 'runtime'
+        assert feed.store.agy_get('execution', session.sid)['turned_generation'] == 2
+    asyncio.run(scenario())
