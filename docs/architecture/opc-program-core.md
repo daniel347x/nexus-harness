@@ -2,12 +2,13 @@
 
 **Beacon tags:** `opc-program-core`, `opc-record-kinds`.
 **Scope:** the current links from a native session to its program, assigned socket,
-authored work state and local database projections. Native execution and reaping
-remain separate: see [seat lifecycle](opc-seat-lifecycle.md) and
-[durable conversation rows](opc-rows.md).
+authored work state and local database projections, and the lifecycle facts Program
+Core records about a session (its lifetime class, its claims, its close and its
+forgetting). Native execution and reaping remain separate: see
+[seat lifecycle](opc-seat-lifecycle.md) and [durable conversation rows](opc-rows.md).
 
-Grounded against companion main `4b5f1b6d` (creator rollout refreshed against
-`b8c3e2ad`) and NEXUS main `f7d292f3`.
+Grounded against companion main `63467c22` (U05's Program Core half included; the
+creator rollout as refreshed against `b8c3e2ad`) and NEXUS main `f7d292f3`.
 These are source facts, not an attestation of the code loaded by resident services.
 
 ## The independent facts
@@ -15,6 +16,7 @@ These are source facts, not an attestation of the code loaded by resident servic
 ```mermaid
 flowchart TD
     START["Existing launch owners: oc_launch and oc_seat"] --> VOCAB["engine.meta.vocab.Start and backend spellings"]
+    VOCAB --> LC["lifetime_class stamped at birth: conductor, standing, base, job; manager by its own launcher"]
     VOCAB --> OC["OpenCode ses_: metadata and parentID"]
     VOCAB --> CC["Claude cc-: immutable labels and record relationships"]
     VOCAB --> AGY["Neon agy-: labels and program / socket / parent"]
@@ -31,14 +33,19 @@ flowchart TD
     CS["Canonical ConductorState: pointer, else exact child title"] --> FLIGHT["in_flight: authored assignment and session_id"]
     FLIGHT -. "not a runtime phase feed" .-> SESSION
     SOCKET["Assigned socket note"] --> LAND["read_landing: Result / PARTIAL / Continuation"]
-    LAND --> LEG["Meta leg status and socket landing marks"]
+    LAND --> ATTR["_judge_landing: the landing's episode, named or observed, and the note revision"]
+    ATTR --> LEG["Meta leg status and socket landing marks"]
     TITLE["Socket title: DISPATCHED / RESULT words"] -. "not used for Meta landing status" .-> LEG
-    KIND["AP record kind: socket"] -. "record identity, not completion" .-> SOCKET
+    KIND["Stored AP record kind: socket"] -->|"finds the leg; never completion"| LEG
 
     CC --> FEEDS["Runtime feeds and seat_turn evidence"]
-    OC --> FEEDS
+    OC --> OBS["opencode.observe: the OpenCode card writer's one decision"]
+    OBS --> FEEDS
     AGY --> FEEDS
     FEEDS --> NATIVE["Native phase and ownership / resumability"]
+    NATIVE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
+    LC --> CLAIMS["Meta.claims: tenure, base, watch; admitted False"]
+    SESSION --> CLAIMS
     SESSION --> VIEW["Meta views with source coverage"]
     LEG --> VIEW
     NOW --> VIEW
@@ -47,9 +54,14 @@ flowchart TD
 ```
 
 `vocab` names relationships; it does not allocate a native execution. A session's
-`kind` (`seat`, `helper`, `conductor`, and so on), a program's `kind` (`quick|full`),
-the journal operation `kind` (`create|edit|…`) and an AP's `record_kind` are four
-different namespaces.
+`kind` (`seat`, `helper`, `conductor`, and so on), its `lifetime_class`, a program's
+`kind` (`quick|full`), the journal operation `kind` (`create|edit|…`) and an AP's
+`record_kind` are five different namespaces.
+
+`vocab.lifetime_class` derives the class from typed launch facts only, and every
+start built through `vocab` stamps it beside the other launch facts (OpenCode
+metadata, Claude and Neon labels). `vocab.class_of` reads it back; an unstamped
+session reads `unknown`, and Meta reads an unstamped Manager as `manager` by its place.
 
 Ownership does not use a session title. `RunningOwners` records conflicting
 registry, metadata and parent evidence rather than silently repairing it.
@@ -62,25 +74,32 @@ does not decide liveness, and an unreadable backend means `UNKNOWN`.
 |---|---|---|---|---|
 | Native session ID and backend | Existing runtime launch owner | `row_binding`, backend adapters, `seat_turn` | Typed identity and ID grammar | Which runtime owns the execution, not that its output landed |
 | Program, socket, parent and Conductor launch relationships | `vocab.opencode`, `claude`, `antigravity`; native metadata or host records | `RunningOwners`, `session_socket`, Meta feeds | Typed fields | Attribution and assigned destination; unstamped sockets remain unknown |
+| Lifetime class | `vocab.lifetime_class` at start; `claude_manager_headless.launch_labels` for a Manager | `vocab.class_of`, `SessionView.lifetime_class`, `Meta.claims` | Typed launch fact | How long the session is meant to live; unstamped reads `unknown` |
 | Numbered Conductor binding | `oc_launch.bind_row`; `program_interface.sessions` in the root | `oc_registry.read_registry`, `conductor_now` | YAML fields; backend-specific binding validation | Which session holds a tenure; `closed` is not native death |
 | Archived Conductor rows | `oc_registry.move_closed_rows`; chained archive parts | Shared full registry reader | YAML rows and revision-keyed history | Historical identity; copy/readback precedes root removal |
 | Canonical ConductorState | Root `program_interface.state`, else exact direct-child title | `oc_registry.state_record`, bookkeeping and legacy readers | Typed pointer; title fallback; parsed YAML | Which authored state page to read |
 | `in_flight` socket, `session_id`, status | Conductor or bookkeeping state phases | `project_state`, start reconciliation; legacy steer placement | Structured authored YAML; steer uses regex and agent matching | Assignment and accepted start evidence, not present runtime activity |
 | `DISPATCHED`, `RESULT`, `PARTIAL` in a title | Socket author and result author | Historical kind classifier and bookkeeping row classifier | Anchored text fallback | Legacy artifact classification; not Meta's landing test |
 | `## Result`, `## PARTIAL`, `## Continuation` | Worker note write | `read_landing`, `leg_status`, `socket_marks`, socket doorbells | Literal headings outside fences | A current report marker; no content completeness, success or runtime ownership proof |
+| A landing's `execution_id` / `message_uuid` header | The landing author; Neon's Result line from `oc_agy.result_boundary` | `rules.landing_attribution`, `_judge_landing`, `_reattribute` | Typed header lines after the heading, outside fences | Which episode a landing belongs to (`attributed: named`) |
 | Socket wait's two unchanged reads | `oc_socket_wait.watch` observations | ID-less socket doorbell | Repeated note text equality | Observational quiet, not a transactional completion acknowledgement |
 | `gate_record.artifact` and status | Artifact author | Bookkeeping `_Tree.record_row`; historical kind inference | Parsed record; anchored title fallback when absent | Artifact class / authored status, not a native turn-end receipt |
 | `record_kind` and `refs` | Creator arguments to NEXUS | NEXUS journal birth writer; Program Core `birth_rows` | Typed arguments; shape checked by NEXUS | Supplied creation / identity metadata, not a later Result append |
-| Stored AP kind and provenance | Program Core `meta_records`, `meta_retypes` | `meta kind`, `meta kinds`, memory labels | Typed database row; may originate in text inference | A stored judgment, with `source` distinguishing birth, inference, backfill or retype |
-| Native phase, ownership and resumability | Runtime protocol / process evidence through existing adapters | `seat_turn`; Meta feeds and session views | Typed projection of runtime evidence | Current execution state, distinct from socket landing |
-| `meta_legs.status`, marker, human pointer, `noted`, `landed_at` | `Meta._read_socket` then `Meta.step` transaction | `Meta.socket`, `Meta.program`, Switchboard | Database projection of heading text | A committed observation when indexed; no exact note revision or report-body hash |
+| Stored AP kind and provenance | Program Core `meta_records`, `meta_retypes` | `meta kind`, `meta kinds`, memory labels, `_read_children`, `_socket_legs` | Typed database row; may originate in text inference | A stored judgment, with `source` distinguishing birth, inference, backfill or retype; `socket` makes a root child a leg |
+| Native phase, ownership and resumability | Runtime protocol / process evidence through existing adapters; OpenCode through `opencode.observe` | `seat_turn`; Meta feeds and session views | Typed projection of runtime evidence | Current execution state, distinct from socket landing |
+| `meta_legs.status`, marker, human pointer, `noted`, `landed_at` | `Meta._read_socket` then `Meta.step` transaction | `Meta.socket`, `Meta.program`, Switchboard | Database projection of heading text | A committed observation when indexed |
+| `meta_legs.execution_id`, `message_uuid`, `attributed`, `note_revision`; `meta_sessions.assignment` | `_judge_landing` and `_reattribute` in `Meta.step`; a session's newest assigning input | Leg status, `leg.changed`'s episode | Typed database fields | Whether the landing is the current episode's; an earlier episode's landing leaves the leg `running` |
+| `meta_sessions.version` and the index identity | `Meta.step` (one store-wide sequence); a new identity after a drop | `index.session_changes` | Typed database fields | Which session rows changed since a cursor; a changed identity is a reset |
+| `session.closed`, `session.forgotten`, `session.captured` | `Meta._plan`, `_forgotten_outside_history`, hourly `_history_facts` | `engine_events` readers | Typed event with `holds.decider` `{kind, ref}` | Who closed or forgot a session, as the card or History records it; `unknown` when neither does |
+| Claims: tenure, base, watch | `holds.claims_of` over index rows, Seats' holders and owned watches | `Meta.claims` | Typed claim, `admitted: False` | That a session should stay; not a hold until its owner admits it |
 | Feed cursor, source coverage and program version | `Meta.step` / `index`; keeper heartbeat | Meta readers | Typed database / coverage fields | What feeds were observed; not a per-session, all-stores completion receipt |
 | Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
 `scripts/oc_registry.py:read_registry,state_record,move_closed_rows`;
-`scripts/engine/meta/vocab.py:Start,opencode,claude,antigravity`;
-`scripts/engine/meta/rules.py:RunningOwners,session_socket,conductor_now,leg_status,socket_marks`;
+`scripts/engine/meta/vocab.py:Start,lifetime_class,class_of,opencode,claude,antigravity`;
+`scripts/engine/meta/rules.py:RunningOwners,session_socket,conductor_now,leg_status,socket_marks,landing_attribution,landing_counts`;
+`scripts/engine/meta/holds.py:decider,claims_of`; `scripts/engine/meta/opencode.py:observe`;
 `scripts/conductor_bookkeeping.py:state_adapter,project_state,_record_start_id,_Tree.record_row`;
 `scripts/oc_steer.py:find_worker_socket`; `scripts/oc_landing.py:read_landing`.
 
@@ -89,35 +108,68 @@ Sources: `scripts/oc_binding.py:row_binding`;
 ```mermaid
 flowchart LR
     K["Keeper: nominal five-second pass"] --> STEP["Meta.step"]
-    CL["Claude Catalog changes and inputs"] --> STEP
-    OC["OpenCode updated list, active set and bounded backfill"] --> STEP
-    AG["Neon stored changes, select and inputs; never state in the feed"] --> STEP
-    J["NEXUS activity journal: file and offset"] --> STEP
+    OC["1 · OpenCode updated list, active set and bounded backfill; no host call"] --> STEP
+    CL["2 · Claude Catalog changes"] --> STEP
+    AG["3 · Neon stored changes; never state in the feed"] --> STEP
+    J["4 · NEXUS activity journal: file and offset"] --> STEP
+    STEP --> PLAN["_plan: changed sessions, OpenCode first"]
+    PLAN --> INPUTS["inputs: steer.arrived; an assigning input sets the session's assignment"]
+    PLAN --> TURN["turn end: feeds' phase; OpenCode through seat_turn, wait_phase and observe"]
+    PLAN --> PARK["CF-06: idle OpenCode session updated: one inbox read, parked input reads waiting"]
+    PLAN --> CLOSE["closed card: session.closed with _close_fact's proof and decider"]
+    TURN --> GONE["gone outside History: session.forgotten, decider unknown"]
     STEP --> READ["Change-driven root, registry, child and socket reads"]
-    READ --> LAND["Heading-based socket observation"]
-    STEP --> TX["Store.write meta transaction"]
-    LAND --> TX
-    TX --> IDX["Rebuildable meta_sessions / programs / tenures / legs / cursors"]
-    TX --> EVENTS["engine_events: observed transitions"]
+    READ --> KINDS["_read_children: a child is a leg when its stored kind, else this pass's judgment, is socket"]
+    READ --> JUDGE["_read_socket and _judge_landing: marker plus attributed episode and note revision"]
+    PLAN --> REATTR["_reattribute: a newer assignment reopens an earlier episode's landing"]
+    STEP --> TX["Store.write: one meta transaction"]
+    PLAN --> TX
+    KINDS --> TX
+    JUDGE --> TX
+    REATTR --> TX
+    TX --> IDX["Rebuildable meta_sessions with version / programs / tenures / legs / cursors"]
+    TX --> EVENTS["engine_events: observed transitions and session lifecycle facts"]
     TX --> RK["Durable meta_records and meta_retypes"]
-    IDX --> Q["Meta's read-only questions"]
+    IDX --> CHG["index.session_changes: rows past a version, reset on a new identity"]
+    IDX --> Q["Meta's read-only questions, Meta.claims included"]
     Q --> COLD["Fresh / unindexed path reads sources but writes no index rows"]
-    K --> HOUR["Hourly housekeeping: one snapshot for first-sight kinds and carriers"]
+    K --> HOUR["Hourly housekeeping"]
+    HOUR --> PRUNE["index.prune: quiet session rows"]
+    HOUR --> HIST["_history_facts: session.captured and session.forgotten, decider history"]
     HOUR --> RK
 ```
 
-`Meta._records` re-reads tracked roots and already indexed leg nodes on journal
-writes. `_read_children` discovers AP-bearing direct children whose names contain
-`#prog-result`; it is not a recursive inventory of every nested socket or typed
-`socket` record. A nested worker can be a program member without having a leg row.
-An unindexed `Meta.socket` question can read its note directly without persisting
-that answer. `Meta.program(fresh=True)` is also read-only.
+`Meta.step` reads OpenCode first: its observation makes no call to the Claude
+host, so its list and active set never wait behind a host read, and its sessions
+come first in the pass's changed set, so their turn-end and inbox reads precede
+every Claude host read. All four feeds still commit in the pass's one `meta`
+transaction, after the Claude and Neon feeds and `_plan`'s reads: a host that never
+answers delays the commit of every OpenCode row by the pass's host budget.
 
-Landing status is explicitly text-based: Result becomes `done`, PARTIAL becomes
-`partial`, and a later Continuation cancels either. With no marker, a started
-socket is `running`, otherwise `dispatched`. The stored marker is its line number
-and heading text. `landed_at` is an observation clock, not the source write's
-revision or an end-to-end receipt. The index stores no Result body.
+`Meta._records` re-reads tracked roots and already indexed leg nodes on journal
+writes. `_read_children` reads the stored record kinds of the listing once
+(`records.kinds_of`) and makes a direct child whose own AP is typed `socket` a leg;
+an AP not typed yet takes this pass's judgment (`kinds.classify`, which the keeper
+also stores; a cold read judges in memory and never stores). Only when no kind can be
+read at all does the child's `#prog-result` tag decide, for that pass. It is not a
+recursive inventory of every nested socket: a nested worker can be a program member
+without a leg row. The views (`program`, `overview`, the fresh read, the shape) drop
+an indexed leg whose stored kind says it is not a socket (`_socket_legs`). An unindexed
+`Meta.socket` question can read its note directly without persisting that answer.
+`Meta.program(fresh=True)` is also read-only.
+
+Landing status is text-based, then attributed. Result becomes `done`, PARTIAL becomes
+`partial`, and a later Continuation cancels either. With no marker, a started socket
+is `running`, otherwise `dispatched`. `_judge_landing` then names the episode the
+newest landing belongs to: its own `execution_id` / `message_uuid` header lines
+(`attributed: named`; Neon's Result line counts), else the episode the leg row
+recorded for the same marker, else the socket's current episode
+(`attributed: observed`). A landing that is not the current episode's (another
+session's, or the same session's for an input before its current assignment)
+leaves the leg `running`. `_reattribute` applies the same rule without a note read
+when a newer assignment reaches the socket; a question or a steer assigns nothing.
+The row stores the marker's line and heading, the episode and the note revision.
+`landed_at` is an observation clock. The index stores no Result body.
 
 The keeper serially runs Meta before Switchboard and Seats. Five seconds is a
 cadence, not a deadline guarantee: slow reads and backlog extend a pass. Current
@@ -135,18 +187,22 @@ unanswered set. Therefore a good cursor alone is not proof that every individual
 record or birth was projected successfully.
 
 The SQLite store uses WAL and `synchronous=FULL`; `Store.write` commits its
-transaction. The kind tables survive `meta rebuild`. Hourly index pruning removes
-quiet session rows older than thirty days when their program is absent or its
-stored status is neither `running` nor `halted`. The SQL does not additionally
-check native phase or archived state. Engine events have a thirty-day window.
-Neither operation reaps native sessions.
-Durable kinds and retype history have no automatic retention deletion here.
-Per-program diary and shape files are rebuildable exports, not decision inputs.
+transaction. The kind tables survive `meta rebuild`. Every session row written
+takes the next version of one store-wide sequence, and the index carries an
+identity that is new after a drop, so `index.session_changes` is a feed a reader
+can follow and must reset on a new identity. Hourly index pruning removes quiet
+session rows older than thirty days when their program is absent or its stored
+status is neither `running` nor `halted`. The SQL does not additionally check
+native phase or archived state. Engine events have a thirty-day window. Neither
+operation reaps native sessions. Durable kinds and retype history have no automatic
+retention deletion here. Per-program diary and shape files are rebuildable exports,
+not decision inputs.
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
-`scripts/engine/meta/__init__.py:Meta.step,_records,_read_children,_read_socket,_rehydrate,_fresh_program,housekeeping`;
-`scripts/engine/meta/feeds.py:read_journal,WorkflowyRecords`;
-`scripts/engine/meta/index.py:SCHEMA,drop,prune`;
+`scripts/engine/meta/__init__.py:Meta.step,_plan,_parked,_forgotten_outside_history,_history_facts,_records,_read_children,_read_socket,_judge_landing,_reattribute,_rehydrate,_fresh_program,claims,housekeeping,_close_fact,_socket_legs`;
+`scripts/engine/meta/feeds.py:read_journal,WorkflowyRecords,ServerOpenCode`;
+`scripts/engine/meta/index.py:SCHEMA,session_changes,drop,prune`;
+`scripts/engine/meta/records.py:kinds_of`; `scripts/oc_seat.py:wait_phase`;
 `scripts/engine/store.py:Store.open,write`.
 
 ## Record kind birth is not Result landing
@@ -235,21 +291,50 @@ NEXUS sources, relative to `workflowy-nexus-mcp-tools`:
 `server.py` at capture, dock create, etch, extract, assign ID and derivative promote.
 Companion sources:
 `scripts/engine/meta/kinds.py:load_kinds,classify`;
-`scripts/engine/meta/records.py:birth_rows,put,record,retype,backfill_kinds,reconcile_carriers`.
+`scripts/engine/meta/records.py:birth_rows,put,record,retype,backfill_kinds,reconcile_carriers,kinds_of`.
 
-## The unresolved reaping boundary
+## Lifecycle facts, deciders and claims: what is built, what is not
 
-The existing source does not join exact native completion, a complete socket
+Program Core records three coarse lifecycle facts in `engine_events`, each where it
+observes its source, and never closes or deletes a native session itself:
+
+- **`session.closed`**, in the step, when a Claude card's owner turns gone or a Neon
+  card's absence is proved. `_close_fact` carries the card's owner facts as proof and
+  a typed decider: the card's own `{kind, ref}` when the host records one, else
+  `collector` for Claude's `close_reason: collected`, else `unknown`.
+- **`session.forgotten`**, in the step with decider `unknown` when a session is found
+  gone (OpenCode 404, Claude tombstone) and History has no prune record for it; from
+  the hourly History read with decider `history` when History pruned it.
+- **`session.captured`**, from the hourly History read, when a program's capture moved.
+
+`holds.decider` refuses any kind outside `DECIDER_KINDS` (`collector`, `watch_seat`,
+`manager`, `dan`, `history`, `session`, `unknown`) and any ref that is not one short
+scalar, so a decider is never prose. `Meta.claims` reads, for many sessions at once,
+the claims Program Core can see: a standing tenure (Seats' holder of a role), a
+retained base (lifetime class `base`) and an armed watch (open Switchboard watches
+the session owns). An OpenCode waiter and Meta's OpenCode turn end share one
+decision, `opencode.observe`, through `oc_seat.wait_phase`.
+
+Not built yet, and so not drawn above as behaviour:
+
+- **No hold on the host.** Every claim reads `admitted: False`; nothing admits a
+  claim as a hold, and nothing raises an item when a hold's holder is gone.
+- **No typed decider from the host.** Neon keeps free-text `close_authority`;
+  Claude records `close_reason`. So most `session.closed` facts read `unknown`
+  or `collector`.
+- **Result boundaries on Neon only.** `oc_agy.result_boundary` is stamped by
+  `oc_seat`'s Neon starts, forks and resumes. Claude and OpenCode starts stamp
+  none, so their landings are attributed `observed`, from the socket's current
+  episode when Program Core first sees them.
+- **No `card()` / `changes()` caller interface and no card age bound.** Waits and the
+  App still read live state on their own clocks; `index.session_changes` is the
+  engine-side feed such an interface would follow.
+- **No items and no watch queue intake.**
+
+The existing source still does not join exact native completion, a complete socket
 Result revision, Program Core ingestion and conversation archive / row durability
 into one per-session receipt. A socket kind proves identity; a Result heading
-proves a marker observation; a committed leg row proves that observation reached
-the index; a native phase proves runtime state. None substitutes for the others.
-Program Core observes sessions but does not close them or delete their native
-processes. Conversation trimming remains History's separate archive-first path.
-
-The current typed waits, milestones and stop read-side seams are not the planned
-Docket's decision / admission machine and introduce no reaping hook. A lifecycle
-design must name which database contains the data that must survive, how it
-identifies the exact input / output episode and socket revision, and what receipt
-connects those facts before native disposal. Those are open design questions,
-not behavior implemented by this diagram.
+proves a marker observation; an attributed landing proves which episode the marker
+belongs to; a committed leg row proves that observation reached the index; a native
+phase proves runtime state. None substitutes for the others. Conversation trimming
+remains History's separate archive-first path.

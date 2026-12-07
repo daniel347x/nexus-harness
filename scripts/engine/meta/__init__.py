@@ -183,7 +183,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Poll Claude cards, OpenCode sessions and active ids, Antigravity stored cards, and the Workflowy journal once per keeper pass with bounded paging and independent coverage. Plan changed-session detail reads and commit ownership, leg observations, kind births and cursors through one Meta transaction. Empty feeds are polled too; one logical read can make several requests. Births replace inference only; caught per-record errors remain findings rather than a universal completion receipt, and keeper deadline misses retain unread journal work.,
+    #   comment=Poll OpenCode sessions and active ids first (no host call, and their turn-end and inbox reads precede every Claude host read), then Claude cards, Antigravity stored cards and the Workflowy journal, once per keeper pass with bounded paging and independent coverage. Plan changed-session detail reads (inputs and assignments, turn ends, CF-06 parked inputs, session.closed and session.forgotten with typed deciders, attributed landings) and commit ownership, versioned session rows, leg observations, kind births and cursors through one Meta transaction, so a slow host still delays the OpenCode commit. Empty feeds are polled too; one logical read can make several requests. Births replace inference only; caught per-record errors remain findings rather than a universal completion receipt, and keeper deadline misses retain unread journal work.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once; persist birth kinds before fallback inference in the same meta transaction.
@@ -1016,7 +1016,7 @@ class Meta:
     #   id=engine-meta@_read_children,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Discover direct root children whose own AP the stored record kinds type as socket (piece 6 of 7R7RDY, E7O4O0 §2.3 item 8; one read of meta_records for the listing), else, for an AP not typed yet, kinds.classify's one-time judgment in memory, as initially dispatched legs; a tag or title word in the name no longer decides. Indexed rows keep their status; the keeper's infer callback types absent APs in the same loop. Not recursive nested-socket discovery; title status words never establish completion.,
+    #   comment=Discover direct root children whose own AP the stored record kinds type as socket (piece 6 of 7R7RDY, E7O4O0 §2.3 item 8; one read of meta_records for the listing), else, for an AP not typed yet, kinds.classify's one-time judgment in memory, as initially dispatched legs; a tag or title word in the name decides only when no kind can be read at all (the #prog-result tag, for that pass). Indexed rows keep their status; the keeper's infer callback types absent APs in the same loop. Not recursive nested-socket discovery; title status words never establish completion.,
     # ]
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
                        every: bool = False, infer=None) -> None:
@@ -1024,7 +1024,8 @@ class Meta:
         says more), never a citation of another page's AP. The kind is the stored one (``meta_records``, typed at birth,
         by the step's inference or by a retype), read once for the listing; an AP not typed yet takes the one-time
         judge's answer (``kinds.classify``, the step's own inference) in memory. A name's tag or title words decide
-        nothing here (§2.3 item 8 of [ap:E7O4O0]: legs found by stored kind).
+        nothing here (§2.3 item 8 of [ap:E7O4O0]: legs found by stored kind), unless no kind can be read at all:
+        then ``_record_kind`` keeps the ``#prog-result`` tag's reading for that pass.
         Never read from its note here (``noted`` None: ``_rehydrate`` reads it); ``announce=False`` (a program first
         seen) indexes them without a ``leg.changed``. A leg already indexed is the journal's to re-read, but a row an
         earlier engine indexed without its node takes it from this listing (W6: its writes are matched again);
