@@ -540,3 +540,60 @@ def test_a_request_restarts_a_dead_follower(setup):
     finally:
         store.close()
         store.thread.join(2)
+
+
+def test_a_new_managers_row_read_is_answered_inside_a_slow_lap(setup):
+    """2026-12-06 19:51 EST: under a CPU-starved App one follower lap took minutes, and a new Manager's row read,
+    queued mid-lap, waited for the end of the next lap, so every 12 s read failed. Here one lap is held twice
+    (in Meta's minute placement, then in a row build) and the read queued between must arrive in between."""
+    facade, host, clock = setup()
+    store = facade.claude_list
+    full(facade)
+    worker = host.rows[row(2)['execution_id']]
+    worker['labels']['title'] = 'A slow row build'
+    host.put(worker)
+    manager = row(3, manager=True)
+    host.rows[manager['execution_id']] = deepcopy(manager)  # launched after this lap drained the changes
+    in_places, release_places = threading.Event(), threading.Event()
+    in_build, release_build = threading.Event(), threading.Event()
+    build = facade._list_row
+
+    def slow_places(ids):
+        in_places.set()
+        release_places.wait(20)
+        return {}
+
+    def slow_build(record, *args, **kwargs):
+        if record['execution_id'] == worker['execution_id']:
+            in_build.set()
+            release_build.wait(20)
+        return build(record, *args, **kwargs)
+
+    facade.places = slow_places
+    clock[0] += 60  # a new minute: the lap places every held row through Meta first
+    lap = threading.Thread(target=store.follow)
+    answers = []
+    asker = threading.Thread(target=lambda: answers.append(facade.sessions(executionId=manager['execution_id'])),
+                             daemon=True)
+    with patch.object(facade, '_list_row', side_effect=slow_build):
+        lap.start()
+        try:
+            assert in_places.wait(5)
+            store.thread, store.autostart, store.sleeping = lap, True, False  # this lap is the follower
+            asker.start()
+            deadline = time.monotonic() + 5
+            while not store.lookups and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert store.lookups, 'the row read did not queue on the follower'
+            release_places.set()
+            asker.join(5)
+            assert answers, 'the row read waited for the end of the lap'
+            assert [r['executionId'] for r in answers[0]['sessions']] == [manager['execution_id']]
+            assert in_build.wait(5) and lap.is_alive()  # answered while the slow lap still runs
+        finally:
+            store.autostart = False
+            release_places.set()
+            release_build.set()
+            lap.join(5)
+            asker.join(15)
+    assert not lap.is_alive() and store.snapshot.rows.get(manager['execution_id']) is not None

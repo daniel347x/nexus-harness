@@ -616,7 +616,12 @@ at 200 rows or 4 MiB of encoded rows per page. Its cursors pin that snapshot for
 from last use, independently of other tabs. `since=instance.seq` returns only changed rows
 and removed execution ids from the App's ten-minute change log; a foreign or expired token,
 or a delta above 500 rows or 4 MiB, returns a full list instead. Exact `executionId` or `uuid`
-lookups return one row or an empty list, never a whole-list walk.
+lookups return one row or an empty list, never a whole-list walk. A row not yet in the snapshot
+(a just-launched Manager) waits up to twelve seconds for the follower's next checkpoint inside its
+current lap (its start, after the change drain or refill, each membership step, before the build),
+which reads that one row and publishes it at once; it no longer waits for the end of the next lap.
+A miss logs, at most once a minute, how long the follower has been in its lap, the App's thread
+count and the follower's current frames; a lap of 30 s or more logs its wall and its own CPU time.
 Host row builds and labels never take the conversation's `history_lock`.
 Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
 not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
