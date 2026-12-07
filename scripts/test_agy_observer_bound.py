@@ -1147,11 +1147,71 @@ def test_a_checkpoint_survives_a_partial_apply_fails_without_its_record_keys(tmp
 
 
 def test_a_partial_apply_reads_unfinished_and_fails_without_the_reconciled_write(tmp_path, monkeypatch):
-    """Between frames the source reads reconciled false; with that write switched off it reads as settled."""
+    """Between frames the source reads reconciled false, so the published card reads the delivery unfinished
+    (observation_pending, not complete). With the reconciled-false writes switched off (Transcript.observe's and the
+    first frame's), the source reads settled between frames and this test fails (shown by patch-and-restore)."""
+    from test_agy_runtime import publish_cards
+    from claude_headless import agy_reads
     fx = form_pending(tmp_path, N, 10)
     _apply_first_frame_only(fx)
     try:
         assert fx.store.agy_get('source', fx.sid, 1)['reconciled'] is False
+        publish_cards(fx.runtime)
+        body = json.loads(fx.store.db.execute('SELECT body FROM agy_cards WHERE host_uuid=?',
+                                              (fx.sid,)).fetchone()[0])
+        assert body['delivery']['observation_pending'] is True and body['delivery']['complete'] is False, body
+    finally:
+        fx.close()
+
+
+def test_a_checkpoint_survives_a_send_between_its_frames(tmp_path):
+    """The CHECKPOINT fixture's first run of §6 R2: after the observation frame and before the closing frame a
+    ``send`` (through Runtime.dispatch) voids the job. The next observation parses the later page with the raised
+    epoch; the record's and the source's context_epoch agree; native_model_mismatch equals the twin's."""
+    fx = Fixture(tmp_path, scale=1, record_extra=RUNNING)
+    rows = base_rows(3)
+    for i in range(300):
+        fx.result(f'r{i:05d}', completion_cursor=i)
+    fx.write(rows)
+    fx.boundary()
+    step = len(rows)
+    later = [row(step, 'CHECKPOINT', 'SYSTEM', 'checkpoint'), model(step + 1, model='another-model')]
+    later += [row(step + 2 + i) for i in range(400)] + [model(step + 402)]
+    fx.write(rows + later)
+    fx.save_point('delayed')
+    twin_record = fx.synchronous().store.agy_get('execution', fx.sid)
+    fx.restore('delayed')
+    mid = str(uuid.uuid4())
+
+    async def scenario():
+        await fx.runtime._observer_spawn()
+        held, release = _hold_frames(fx)
+        await fx.runtime.observer_tick()
+        while not held or len(held[0].frames) < 2:
+            await asyncio.sleep(0.002)
+        header, payload = held[0].frames.popleft()
+        assert fx.runtime.apply_frame(header, payload)
+        await fx.runtime.dispatch('send', execution_id=fx.record['execution_id'], generation=1,
+                                  message_uuid=mid, original='hello', submitted='hello')
+        for task in fx.session.prompt_tasks.values():
+            task.cancel()
+        release()
+        while fx.runtime.observer.job is not None:
+            await asyncio.sleep(0.002)
+        voided = dict(fx.runtime.observer.outcomes)
+        outcomes = await settle(fx)
+        await stop(fx)
+        return voided, outcomes
+    voided, outcomes = run(scenario())
+    try:
+        assert voided == {'void': 1} and 'applied' in outcomes
+        record, source = fx.store.agy_get('execution', fx.sid), fx.store.agy_get('source', fx.sid, 1)
+        later_rows = [entry for entry in fx.store.agy_records('native', fx.sid)
+                      if entry['normalized']['step_index'] > step + 200]
+        assert later_rows and all(entry['context_epoch'] == 1 for entry in later_rows)
+        assert record['context_epoch'] == source['context_epoch'] == twin_record['context_epoch'] == 1
+        assert record.get('native_model_mismatch') == twin_record.get('native_model_mismatch')
+        assert record['pending_inputs'] == [mid] and source['reconciled'] is True
     finally:
         fx.close()
 
