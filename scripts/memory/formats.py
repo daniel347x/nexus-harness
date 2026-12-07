@@ -21,13 +21,16 @@ class FormatError(ValueError):
     """A file's record or a desk-batch/1 required field cannot be read."""
 
 
-class _StringTimesLoader(yaml.SafeLoader):
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _StringTimesLoader(_YAML_SAFE_LOADER):
     pass
 
 
 _StringTimesLoader.yaml_implicit_resolvers = {
     key: [(tag, regex) for tag, regex in entries if tag != "tag:yaml.org,2002:timestamp"]
-    for key, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    for key, entries in _YAML_SAFE_LOADER.yaml_implicit_resolvers.items()
 }
 
 

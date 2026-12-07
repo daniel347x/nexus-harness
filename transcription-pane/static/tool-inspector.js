@@ -131,10 +131,12 @@
 
   function nativeSnapshot(data, held) {
     const raw = data.snapshot;
-    const host = held.source === 'host', provenance = host ? 'host-durable-feed' : 'recorded-jsonl';
+    const host = held.source === 'host', agy = host && held.provenance === 'host-agy-stored';
+    const provenance = agy ? 'host-agy-stored' : host ? 'host-durable-feed' : 'recorded-jsonl';
+    const rawBackend = agy ? 'antigravity' : 'claude';
     if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.selection?.backend !== 'claude' ||
         !sameNativeIdentity(data.identity, held.identity) || !sameNativeIdentity(data.selection.identity, held.identity) ||
-        !raw || raw.schemaVersion !== 1 || raw.backend !== 'claude' || raw.callRef !== held.callRef ||
+        !raw || raw.schemaVersion !== 1 || raw.backend !== rawBackend || raw.callRef !== held.callRef ||
         raw.fileEpoch !== held.fileEpoch || data.provenance !== provenance || raw.provenance !== provenance ||
         (host && (typeof raw.live !== 'boolean' || typeof raw.terminal !== 'boolean' || typeof raw.inputFinal !== 'boolean'))) {
       throw Object.assign(new Error('Selected native source/identity changed'), { status: 409 });
@@ -273,8 +275,9 @@
     panel.classList.toggle('held', true);
     $('inspector-outer-divider').hidden = false;
     $('inspector-clear').disabled = false;
+    const nativeWho = selected.provenance === 'host-agy-stored' ? 'Neon' : 'Claude';
     $('inspector-origin').textContent = selected.backend === 'claude' ?
-      `Claude · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
+      `${nativeWho} · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
       `OpenCode · ${selected.sessionTitle || 'Session'} · ${selected.sessionId}\n${selected.workspaceName || 'Workspace'} · ${selected.origin} · ${selected.instanceId}\nmessage ${selected.messageId} · part ${selected.partId}`;
     note('Reading selected stored call…'); // Incoming selections never focus an element.
   }

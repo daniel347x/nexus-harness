@@ -178,6 +178,12 @@ sets `agy_backfill.card = 0` in the same transaction, then wakes the publisher.
 Ordinary batch commits invoke the shared sync hook; `_inline` may wait on its raw lock
 and fsync on the calling thread.
 
+A checkpoint after the exact consuming invocation keeps `state: delivered` and
+the consuming receipt, with `residency: summary only`. `state: compacted` means
+compaction preceded proved consumption and remains required incomplete delivery.
+The same distinction applies to inline results and injected ranges, so existing
+phase, card and wait readers need no separate compaction exception.
+
 **The stored card** (§5.5, §5.7). `agy_reads.card_body` is the one card function and the
 only writer of `agy_cards.body`: record identity and writer occupancy, the `work_status`
 projection of the full delivery report (an unreconciled source reads
@@ -264,7 +270,7 @@ flowchart LR
 
 ## Every Antigravity operation and its cost
 
-The stored reads (`state`, `card`, `list`, `changes`, `select`, `inputs`, `events`, `turn_reply`, `receipt`,
+The stored reads (`state`, `card`, `list`, `changes`, `select`, `inputs`, `events`, `tool_step`, `turn_reply`, `receipt`,
 `resolve`, `export_original`, unbound `context`) run on a Reader worker while the Reader is on, else on the core
 by the same `agy_reads.answer`; every other row enters `Runtime.dispatch` on the core loop. `limit` and the id
 lists are at most 200 (`limit_too_large`); multi-row pages stay under 1 MiB with at least one row; a single
@@ -280,7 +286,8 @@ retained native history, R its result history, B its batches and U its input rec
 | `changes` | Indexed changed execution page and each execution's stored card | None | No | Indexed page of stored cards, at most 200 and under 1 MiB, optionally restricted to `ids`; with `hold_ms` (at most 30 s) the Reader holds it until a newer version (§5.8); no report is built for a read. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
 | `select` | Indexed stored role/program/socket/parent/execution selection and stored cards | None | No | Paged `{store, rows, has_more, next_after, version}` by host_uuid, at most 200 rows and under 1 MiB a page (part 1 R4). App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks`. |
 | `inputs` | `agy_reads.inputs_page`: the `agy_receipts_by_acceptance` index range after `seen` through `newest` | None | No | O(page), at most `limit` (default 200) receipts; `{complete, inputs, has_more, next_after, version}`, the caller continues with `after`. Answers before the kept order is built (Conductor's ruling [ap:YBGCZ7]). Program Core input observation, History. |
-| `events` | `agy_reads.events_page`: `agy_event_order` rows `offset` to `offset+limit` of the current order epoch, each native row by its key | None | No | O(page); the pin's rows byte for byte; `epoch` names the order epoch, so a pager restarts across a rebuild's flip. `order_pending` (retry 1 s) until the first build. App conversation and Refine; History adapter. |
+| `events` | `agy_reads.events_page`: `agy_event_order` rows `offset` to `offset+limit` of the current order epoch, each native row by its key; when a page carries `GENERIC`/`MODEL` tool steps, same-execution retained hooks and results supply call enrichment | None | No | O(page) + O(H+R) when a page has tool steps; `schema_version: 2`, `epoch: agy-rows/2:…:<order_epoch>`; `order_pending` (retry 1 s) until the first build. App conversation and Refine; History adapter. |
+| `tool_step` | `agy_reads.tool_step_read`: one `agy_event_order` identity lookup `(native_session_id, step_index)`, same-execution retained hooks/results, and the selected step's verified `original.bin` when linked | None | No | O(1) native lookup + O(H+R) evidence + one optional verified artifact read (8 MiB combined `bodyLimit`, never cropped); `order_pending` until the first build. App Inspect, `/m` tool bars, call stars and note context. |
 | `turn_reply` | `agy_reads.turn_reply_page`: the receipt, the next same-generation receipt by the receipt index, then the order's identity range between their steps | None | No | O(the turn's rows); `order_pending` for a completed turn until the first build. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
 | `receipt` | Exact execution/message receipt | None | No | Point read plus body size. Send reconciliation and App retained Send. |
 | `card` | One `agy_cards` row and its `agy_versions` row | None | No | O(1): the stored body as published, with `version`, `card_version` (equal means current) and `updated_at`; `card: null, card_pending: true` before its first publication; `None` for an unknown id. Seam 2's `card(session)` (P3), read by `session_card.from_neon_body`. |
@@ -384,12 +391,7 @@ measurements, not a measurement performed for this diagram.
   process reaper. Its newer landing decision [ap:5KH3SI] records Piece 1 live on
   `91b01d95`; the worktree names in earlier briefs are historical, not proof it is
   still unmerged.
-- **Held tool-call projection, [ap:JAH8L8]:** locked interface [ap:8WPOBJ] and Q&A
-  [ap:S4RF17] extend stored events with tool evidence and a `tool_step` snapshot seam.
-  Its saved producer/consumer branch is held, not this diagram's baseline. That
-  seam belongs beside stored `events`, not inside `state`, and its future read
-  cost still matters on the same host loop. The current empty call arrays are not
-  evidence that no native tools ran.
+- **Tool-call projection and injected-frame folding (from [ap:JAH8L8], landed on `agy_reads`):** `events` v2 (`agy-rows/2`) and `tool_step` live in `agy_reads.answer` and `reader.NEON_READER_OPERATIONS` so Reader workers serve them beside `events`. `GENERIC`/`MODEL` rows emit one call each; `BEGIN TOOL RESULT DATA` chunks keep their text on the Host and fold cleanly in the App (`result_frame` + `toolResults: 1` + `conversation-row.js`).
 - **Halted read-path fix, [ap:JT3L2U]:** its incomplete static caller census
   [ap:6X1ZM9] and final reconnaissance Result [ap:LI1A3Q] identify App, CLI,
   hooks, context MCP and engine paths above. The final Result corrects the

@@ -36,6 +36,7 @@ from .agy_lifecycle import (
     LifecycleTranscript,
     agy_attach_blockers,
     agy_fork_blockers,
+    forgotten_refusal,
     reconcile_history_on_attach,
     snapshot_fork_provenance,
 )
@@ -2192,7 +2193,7 @@ class Runtime:
                 'antigravity_native_resume': 1,
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
+                                          'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'close',
                                           'fork', 'resume', 'load', 'fork_call', 'card', 'resolve',
                                           'export_original'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
@@ -3041,7 +3042,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
+    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. A forgotten source is refused with code forgotten before any write or spawn (P4 N1.2). Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -3060,6 +3061,8 @@ class Runtime:
             source_record = self.store.agy_get('execution', source_sid)
             if source_record is None:
                 raise ValueError('no such source Antigravity execution')
+            if source_record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
+                raise forgotten_refusal('fork', source_record)
             source_session = self.sessions.get(source_sid)
             if source_session and source_session.last_hook_reference:
                 self.reconcile_owned(source_session.view())  # the fork's own boundary on its source
@@ -3150,7 +3153,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
+    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; a forgotten execution is refused with code forgotten before any write or spawn (P4 N1.2). Reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -3165,6 +3168,8 @@ class Runtime:
             record = self.store.agy_get('execution', sid)
             if record is None:
                 raise ValueError('no such Antigravity execution')
+            if record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
+                raise forgotten_refusal(mode, record)
             live_session = self.sessions.get(sid)
             evidence = owner_evidence(record)
             blockers = agy_attach_blockers(record, live_session, evidence)
@@ -3262,10 +3267,10 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events and turn_reply are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed, no history sorted (the kept order's range reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
+    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events, tool_step and turn_reply are stored reads, answered by agy_reads.answer on the core (or by the Reader when on): no observation, no write, no card computed, no history sorted (the kept order's range/identity reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
     # ]
     async def dispatch(self, operation, **params):
-        """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
+        """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""
         if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
             return agy_reads.answer(self.store.db, operation, **params)
         if operation == 'launch':

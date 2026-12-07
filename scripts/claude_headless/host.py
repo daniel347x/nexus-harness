@@ -2687,8 +2687,6 @@ class Host:
         self.forget_rows_deleted = self.forget_done = self.forget_batches = 0
         self.forget_failed = []
         self.forget_max_transaction_ms = 0
-        # N1.2: an agy- forget deletes its native conversation's own files in Antigravity's store, by recorded id.
-        self.agy_native_root = Path.home() / '.gemini' / 'antigravity-cli'
         # N2 (P4 rev 2.7 §12): the three once-only and never-forgotten slices' in-memory progress; the duplicate
         # walk's and the observation pass's cursors persist in meta.
         self._n2_duplicates_done = False
@@ -3071,42 +3069,38 @@ class Host:
     #   id=opc-neon-host@Host.remove_neon_files,
     #   slice_labels=opc-neon-host,opc-stores,
     #   kind=ast,
-    #   comment=Executor-only file step of an agy- forget, in one function by the recorded conversation id only (a canonical UUID, else refused): the run folder claude-headless/antigravity/<host_uuid>/, conversations/<id>.db with any -wal and -shm, and brain/<id>/. A file already gone is success, so a retry after a crash mid-unlink finishes; never conversation_summaries.db or any other shared Antigravity file; fails if anything named remains.,
+    #   comment=Executor-only file step of an agy- forget: the execution's run folder claude-headless/antigravity/<host_uuid>/ and nothing else. Nothing under ~/.gemini is touched: the native conversation's .db, -wal, -shm, brain/<id>/ and Antigravity's shared files are N1.4's, not cleared, and a missing one is no failure. A folder already gone is success, so a retry after a crash mid-removal finishes; fails if the folder remains.,
     # ]
-    def remove_neon_files(self, host_uuid, conversation):
-        """Run only in the executor (P4 rev 2.7 §6.1 N1.2): the execution's run folder, and its native conversation by
-        its recorded id only (``conversations/‹id›.db`` with any ``-wal`` and ``-shm``, and ``brain/‹id›/``). A missing
-        path is already gone. Answers the paths it removed; raises when anything named is still there."""
-        paths = [self.root / 'antigravity' / host_uuid]
-        if conversation is not None:
-            root = Path(self.agy_native_root)
-            paths += [root / 'conversations' / (conversation + suffix) for suffix in ('.db', '.db-wal', '.db-shm')]
-            paths.append(root / 'brain' / conversation)
+    def remove_neon_files(self, host_uuid):
+        """Run only in the executor (P4 rev 2.8 §6.1 N1.2): the execution's run folder, nothing else. The native
+        conversation under ``~/.gemini`` (its ``.db`` with ``-wal``/``-shm``, ``brain/‹id›/`` and Antigravity's shared
+        files) is never touched here: that deletion is N1.4, not cleared ([ap:CV9J3O]), so those files, present or
+        missing, are neither removed nor a failure. A missing folder is already gone. Answers the paths it removed;
+        raises when the folder is still there."""
+        path = self.root / 'antigravity' / host_uuid
         removed = []
-        for path in paths:
-            try:
-                if path.is_symlink() or not path.is_dir():
-                    path.unlink()
-                else:
-                    shutil.rmtree(path)
-                removed.append(str(path))
-            except FileNotFoundError:
-                pass  # already gone: a restart after removing just some of them
-        left = [str(path) for path in paths if path.exists() or path.is_symlink()]
-        if left:
-            raise RuntimeError('forget could not remove: ' + ', '.join(left))
+        try:
+            if path.is_symlink() or not path.is_dir():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+            removed.append(str(path))
+        except FileNotFoundError:
+            pass  # already gone: a restart after removing it
+        if path.exists() or path.is_symlink():
+            raise RuntimeError('forget could not remove: ' + str(path))
         return removed
 
     # @beacon[
     #   id=opc-neon-host@Host.run_neon_forget,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=The background deleter's agy- branch: the execution's other agy_records rows (every kind, hook_sha included) and its agy_events in measured Store.forget_batch slices, then remove_neon_files off the loop (the run folder and the recorded conversation's .db, -wal, -shm and brain/<id>/), then Store.agy_forget_finish clears pending in its last batch's transaction and republishes the tombstone card.,
+    #   comment=The background deleter's agy- branch: the execution's other agy_records rows (every kind, hook_sha included) and its agy_events in measured Store.forget_batch slices, then remove_neon_files off the loop (the run folder only; nothing under ~/.gemini, N1.4 not cleared), then Store.agy_forget_finish clears pending in its last batch's transaction and republishes the tombstone card, which keeps the recorded native conversation id.,
     # ]
     async def run_neon_forget(self, host_uuid):
-        """One admitted Neon forget, resumable from its tombstone at any point (P4 rev 2.7 §6.1 N1.2). ``pending`` stays
-        until the rows, the conversation's own files and the run folder are gone. A conversation id that is not a
-        canonical UUID is never turned into a path: the forget fails and stays pending."""
+        """One admitted Neon forget, resumable from its tombstone at any point (P4 rev 2.8 §6.1 N1.2). ``pending`` stays
+        until the rows and the run folder are gone. The native conversation is not this forget's: its files stay in
+        Antigravity's store (N1.4, not cleared), and the tombstone keeps its recorded id (``native.conversation``)."""
         store = self.store
         limit = 2000
         for table in NEON_FORGET_TABLES:
@@ -3124,10 +3118,7 @@ class Host:
         if record is None or not (record.get('forgotten') or {}).get('pending'):
             return
         conversation = record.get('native_session_id')
-        if conversation is not None and (not isinstance(conversation, str) or
-                                         str(uuid.UUID(conversation)) != conversation):
-            raise ValueError('the recorded native conversation id is not a canonical UUID; nothing is deleted')
-        await asyncio.get_running_loop().run_in_executor(None, self.remove_neon_files, host_uuid, conversation)
+        await asyncio.get_running_loop().run_in_executor(None, self.remove_neon_files, host_uuid)
         record = store.agy_get('execution', host_uuid)
         record['forgotten'] = {**{k: v for k, v in record['forgotten'].items() if k != 'pending'},
                                'native': {'conversation': conversation}}
@@ -5848,18 +5839,18 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop; an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
+    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop (admitting stored reads including events and tool_step while stopping); an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
     # ]
     async def dispatch(self, packet, reply=None):
-        """Dispatch each runtime to its owner; native stored reads remain available during a stop."""
+        """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if method == 'antigravity':
             operation = params.get('operation')
             if self.stopping and operation not in (
-                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply',
-                    'card', 'resolve', 'export_original'):
+                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'tool_step',
+                    'turn_reply', 'card', 'resolve', 'export_original'):
                 raise RuntimeError('host stopping; mutating work not admitted')
             answer = await self.antigravity.dispatch(**params)
             barrier = getattr(self, 'syncer', None)

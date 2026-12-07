@@ -92,7 +92,8 @@ flowchart TB
     SEND["steer or the Manager:<br/>oc_steer, after the commit"]
     RUNJ["run.json: outcome, receipt"]
     L5["ingest_level5 child<br/>mem ingest --levels 5, waited up to 900 s"]
-    RALL["read_rulings(cfg)<br/>git ls-files, then one git show<br/>per ruling ever written"]
+    RFATE["read_rulings(ruling_id=…)<br/>one day folder, one file"]
+    RFIN["read_rulings(paths=run items)<br/>one cat-file --batch of this run's blobs"]
     SYNC["sync_receipts<br/>MemoryWriter"]
     CNOTE["card notice to the Manager,<br/>detached desk explain"]
     SEAT --> PROXY
@@ -103,9 +104,9 @@ flowchart TB
     FATE --> MAIN
     FIN --> MAIN
     RULE --> EV --> ID --> MW --> SEND --> RUNJ --> L5
-    FATE --> RALL --> MW
-    FIN --> SYNC --> RALL
-    RALL --> CNOTE
+    FATE --> RFATE --> MW
+    FIN --> SYNC --> RFIN
+    RFIN --> CNOTE
     PROXY --> EV
 ```
 
@@ -115,8 +116,8 @@ flowchart TB
 |---|---|---|---|---|
 | any command but the read-only ones, `desk run` included, by a Desk, Manager or terminal caller (the keeper's child is terminal) (`oc_desk.main`) | every `desk/runs/DK-*/run.json` ever written | each finished, unsynced run's receipts | `writer.lock`, once per such run, before the command itself | the command fails before it starts |
 | `desk rule` | the run, its batch, the draft; `batch.confirm_offer` on offered runs; the index for the quotation check; the day's ruling folder at HEAD | one ruling file (`MemoryWriter`), then the message, `run.json` | SQLite up to 10 s; the counters `flock` (no limit); `writer.lock` up to 900 s; the delivery; the level-5 ingest child up to 900 s | `REFUSED: offer withdrawn` (exit 1, zero writes) when withdrawn; `FAILED: nexus-data busy` (exit 1): the DR id is spent, nothing is committed or sent |
-| `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | every ruling ever written (`read_rulings(cfg)`, 734 at the 12-07 incident), to find one id | the ruling's state and fate, re-read at HEAD under the lock | `writer.lock` up to 900 s | exit 1, the ruling keeps its old state |
-| `desk finish` | `batch.confirm_offer` on offered runs; every ruling ever written, to find this run's | receipt fields of the run's rulings (`sync_receipts`), then `run.json` | `writer.lock` up to 900 s | `REFUSED: offer withdrawn` (exit 1, never marks finished) when withdrawn; on lock busy the run stays `finished` and unsynced; the next writing command syncs it |
+| `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | one day folder and one file (`read_rulings(cfg, ruling_id=…)`) | the ruling's state and fate, re-read at HEAD under the lock | `writer.lock` up to 900 s | exit 1, the ruling keeps its old state |
+| `desk finish` | `batch.confirm_offer` on offered runs; only this run's rulings (`read_rulings(cfg, paths=…)` from `run.json`) | receipt fields of the run's rulings (`sync_receipts`), then `run.json` | `writer.lock` up to 900 s | `REFUSED: offer withdrawn` (exit 1, never marks finished) when withdrawn; on lock busy the run stays `finished` and unsynced; the next writing command syncs it |
 | `desk run` | modes, Dan's recent turns; CAS `offering(T) → claimed(T)` when offered | the run folder (`offer`, `first_input_uuid`), `counters.json`, CAS `claimed(T) → accepted(T) \| released(T)` | the seat's start (`message_uuid=first_input_uuid`) | lost claim → exit 1, no seat started, `run.json` `withdrawn`; `SeatError` → exit 3, `released`, recorded in `run.json` |
 
 **Where the Desk's writes queue:** nowhere that outlives the command. A write waits inside its own process, in
@@ -129,9 +130,7 @@ until one is written again.
 - **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s).
 - **A one-line write waits for bulk work** on nexus-data's lock, with a 2 s poll and no turn ([diagram](opc-export.md)).
 - **A Desk write can be dropped.** Nothing is persisted before the wait; `Busy` after 900 s is an exit 1.
-- **Reads that grow with history:** `cmd_fate` and `cmd_finish` read every ruling (one `git show` each on the Windows
-  disk) to find one id or one run; `cmd_cards` and `cmd_settled` parse every ruling before they filter, though
-  `read_rulings(ruling_id=…)` and `since_day` exist; `oc_desk.main` reads every run folder before each write.
+- **Reads that grow with history:** `oc_desk.main` still reads every run folder before each write. (Ruling reads no longer spawn per-file `git show` subprocesses: `cmd_fate` uses `ruling_id=`, `cmd_finish` uses `run.json` item paths, `cmd_settled` uses `since_day=`, and general/filtered reads use `desk-rulings.sqlite3` keyed by `HEAD:memory/rulings` and blob SHAs with an uncached `ls-tree` + `git cat-file --batch` fallback.)
 - **`desk rule` returns only after derived indexing:** its level-5 ingest child, up to 900 s.
 
 Code: `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`),

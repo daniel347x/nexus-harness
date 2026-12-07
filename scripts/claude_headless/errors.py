@@ -29,6 +29,7 @@ RAW_UNAVAILABLE = 'raw_unavailable'
 UNFILTERED_LIST = 'unfiltered_list'
 LIMIT_TOO_LARGE = 'limit_too_large'
 ORDER_PENDING = 'order_pending'
+FORGOTTEN = 'forgotten'  # a resume, load or fork of a forgotten execution's tombstone (P4 rev 2.8 §6.1 N1.2)
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

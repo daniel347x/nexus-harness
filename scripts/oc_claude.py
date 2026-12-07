@@ -1476,7 +1476,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Observes one Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; UNKNOWN retries to the caller deadline and done never closes the process. Preserves waiting, fork text and exits 0 done, 2 live, 4 attention, 5 unknown and 9 handed over.,
+#   comment=Observe Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; UNKNOWN retries to the caller deadline and done never closes the process. Final-text collectors announce turn end rather than report success; preserve waiting and 0/2/4/5/9 exits.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1526,7 +1526,8 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
                 out(f"⚠️ needs attention: {eid} ended without a final Result.")
                 return EXIT_ATTENTION
-            out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
+            out((f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
+                + f" · {describe(record)} · socket {record.get('socket') or '—'} · generation "
                 f"{record.get('generation')} · Max subscription (no per-call charge)")
             out("   " + _quota(host, record))
             if fork := fork_cache(record):
