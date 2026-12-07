@@ -1144,4 +1144,3 @@ def test_wrapper_writes_started_stdout_stderr_and_exit_atomically(tmp_path, monk
     assert exit_info["code"] == 0
     assert '"format":"desk-run/1"' in stdout
     assert "--offer-token tok-123 --offer-role inbox --offer-batch B0001" in stderr
-
