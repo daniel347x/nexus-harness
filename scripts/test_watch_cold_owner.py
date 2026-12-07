@@ -102,8 +102,8 @@ def test_unindexed_watch_owner_and_real_cold_rows_complete_without_live_escape(c
     meta, _feeds, reads, readers, metas, entries, reentered = cold_owner
     try:
         counts = switchboard.owned_watch_counts(store=meta.store, meta=meta)
-        assert counts == {OLD: 1, C1: 1}
         assert reads == [] and entries == [], "owner attribution must use the index, never cold source reads"
+        assert counts == {OLD: 1, C1: 1}
         if start == "program":
             assert meta.program(P).conductor["session"] == C1
         elif start == "socket":
@@ -144,7 +144,7 @@ def test_cold_row_conversions_keep_the_enclosing_store_and_reader(monkeypatch, p
     elif path == "socket selection":
         assert meta.socket(SOCKET).sessions[0].id == C1
     else:
-        child = {"id": W1, "facts": {"id": W1, "parent": C1, "labels": {"parent_seat": C1}}}
+        child = {"id": W1, "facts": {"id": W1, "parentID": C1}}
         meta._owners({W1: child}, fetch=True)
     # E2.1's pure row builders may make no count call (the documented whole-program display exception). Where a
     # count belongs to the row conversion, it must use this Meta, never a per-row live reader.

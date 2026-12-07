@@ -35,7 +35,13 @@ def entry(store, n):
 @pytest.fixture(params=("feed", "card row"))
 def neon_input(request):
     """A real feed hand-in, or its card/1 row hand-in, both entirely in memory."""
-    mem = F.MemoryAntigravity()
+    class PublishedNeon(F.MemoryAntigravity):
+        # E2.1's general memory double republishes a card from phase. This scenario scripts the publication itself,
+        # including the record-to-card lag, so keep the exact stored answer instead of rebuilding its levels.
+        def _row(self, card):
+            return dict(card)
+
+    mem = PublishedNeon()
     feeds = {"claude": F.MemoryClaude(), "opencode": F.MemoryOpenCode(), "antigravity": F.HostAntigravity(mem),
              "journal": F.MemoryJournal(), "records": F.MemoryRecords()}
     feeds["records"].roots[P] = {"name": f"{P} Demo #prog", "note": QUICK_NOTE, "id": "root-uuid",
