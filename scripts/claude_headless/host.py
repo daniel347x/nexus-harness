@@ -5090,7 +5090,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second core lifecycle pass: channel free-space observation, one bounded 20 ms cooperative Host.maintain_working_store slice (deferred under group sync), the Neon card backfill slice (Runtime.backfill_tick: at most one marked card a tick, computed off the loop), the Neon owner-side observer's tick (one request a tick to its worker process, Runtime.observer_tick), independent observer publication (every 10 s for due agenda operations), 60 s orphan recheck (ownership_unknown index) and every-live-process collection (default 180 s cadence). Releases startup selection notes and inventory with one malloc_trim and stamps settled cards once the Catalog serves; keeps only live sessions' last writes in memory; zero space pauses channel durability and positive space restores it automatically.,
+    #   comment=One-second lifecycle pass: drive both runtimes' outstanding release checklists, channel storage, bounded working-store and Neon backfill slices, the owner-side observer, agenda publication and the existing orphan and collection cadences; release startup notes once the Catalog serves.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:

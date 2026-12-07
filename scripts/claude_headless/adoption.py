@@ -210,7 +210,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Rebuilds the exact channels generation at committed offsets without replay; a proved-live same-boot process can retain its valid monotonic settled span while gap work and blockers still reset it.,
+#   comment=Rebuild the exact channels generation without replay and retain a valid same-boot settled span; stdin_closed keeps its close for the shared task, while an authorization with no EOF restores readiness and records close_not_written.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -291,7 +291,7 @@ def build(host, record, alive):
 #   id=opc@adoption.start,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Starts what takeover built, from the top of Host.serve or an orphan recheck: a live generation's catch-up first, so it holds the Send gate before its readers run, then the session's ordinary writer, readers and exit tasks.,
+#   comment=Start the adopted generation's catch-up then ordinary I/O; a journaled stdin_closed re-enters the shared close task's wait without another end of input.,
 # ]
 def start(host):
     starting, host.adopted_starts = host.adopted_starts, []

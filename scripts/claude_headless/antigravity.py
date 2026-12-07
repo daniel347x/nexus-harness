@@ -682,7 +682,7 @@ class ReconcileView:
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer and exact turn-bounded immutable receipts on channels or legacy pipes with optional only_if_idle typed SendBusy gating and per-input result boundaries; bind session/new, session/fork, session/resume and session/load (suppressing load replay from live spend/calls) in frame order with verified choice readback; close a positively logged failed MCP preload before first input (terminating a channels O_RDWR frontend after session/close) with typed never-written facts; commit frames and offsets via LifecycleTranscript, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
+#   comment=Own one ACP writer with immutable turn receipts and generation binding on channels or pipes; verify native identity and choices before input, retain frames and evidence without replay, and hand every failed setup and terminal release to the host-owned close task.,
 # ]
 class Native:
     """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
@@ -1577,7 +1577,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit one exact native input durably before scheduling ACP: the receipt commits deferred, then Syncer.durable, then the prompt frame (part 1 R5); duplicate receipt lookup precedes the existing idle gate and new receipts expose durable admission without confusing it with consumption or completion.,
+    #   comment=Admit one exact input durably before ACP: receipt then Syncer.durable then prompt; duplicate lookup precedes admission, and every new Send answers closing until the host-owned close ends, never reopening its generation.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
@@ -2823,7 +2823,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound native hook, reconcile transcript evidence, account schedule denials and effective post-hooks, attribute each PreInvocation to admitted input or the runtime and stamp its generation, then handle delivery and Stop work facts and durably retain the response.,
+    #   comment=Retain and deduplicate a generation-bound hook, reconcile evidence, account schedule denials and effective post-hooks, attribute PreInvocation and Stop, and retain the durable response; a hook from a closing or closed generation raises work_cut_by_close.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         record = self.bound(execution_id, generation, binding)

@@ -270,3 +270,94 @@ def test_a_defunct_child_is_reaped_only_after_an_hour_and_without_a_live_transpo
     assert census.reap_defunct([row], live_pids=[101]) == []
     assert census.reap_defunct([{**row, 'age_s': 3599}]) == []
     assert census.reap_defunct([row]) == [101] and reaped == [101]
+
+
+@pytest.mark.parametrize('branch', ['preload', 'other'])
+def test_every_spawned_setup_failure_hands_off_at_terminate(feed, monkeypatch, tmp_path, branch):
+    async def scenario():
+        from claude_headless import antigravity
+        session, calls = native(feed, monkeypatch, tmp_path)
+        process = session.process
+        session.process = None
+        session.record.update(cwd=str(tmp_path), snapshots=[], prompt_sha256='fixture', setup_complete=False)
+        feed.builder = lambda record, binding: {'argv': ['fixture'], 'env': {}, 'safe': {'transport': 'pipes'}}
+
+        async def spawn(*args, **kwargs):
+            return process
+
+        async def no_io():
+            return None
+
+        async def rpc(method, params, **kwargs):
+            calls.append(method)
+            if method == 'initialize':
+                return {'agentCapabilities': {'_meta': {'antigravity': {'systemPrompt': {
+                    'append': branch == 'preload'}}}}}
+            if method == 'session/new':
+                return {'sessionId': session.record['native_session_id']}
+            pytest.fail('A failed setup sent a close RPC instead of entering terminate.')
+
+        monkeypatch.setattr(antigravity.channels, 'spawn_pipes', spawn)
+        monkeypatch.setattr(antigravity, 'mcp_preload_outcome', lambda record: {
+            'state': 'failed', 'reason': 'Fixture MCP preload failed.'})
+        session.start_io, session.rpc = no_io, rpc
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (process.exit() or True))
+        await session.setup()
+        task = feed.close_tasks.get(session.sid)
+        if task:
+            await asyncio.wait_for(asyncio.shield(task), 2)
+        assert process.returncode == 0 and session.sid not in feed.sessions
+        assert session.record['close']['state'] == 'closed'
+        assert session.record['close']['decider']['ref'] == 'setup_failed'
+        assert session.record['start_failure']['closed']
+        assert 'session/close' not in calls
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reason', ['setup_failed', 'reconstruct'])
+def test_reconstruct_only_marks_the_close_until_the_post_serve_act(feed, monkeypatch, tmp_path, reason):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+        process = session.process
+        record = session.record
+        record['state'] = 'setup failed' if reason == 'setup_failed' else 'closing'
+        if reason == 'setup_failed':
+            record['start_failure'] = {'closed': False}
+        else:
+            record['close'] = {'state': 'closing', 'generation': 1}
+        session.save()
+        feed.sessions.pop(session.sid)
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (process.exit() or True))
+        feed.reconstruct(record)
+        adopted = feed.sessions[session.sid]
+        assert record['close_pending'] == reason and not adopted.ready.is_set()
+        assert not feed.close_tasks and process.returncode is None
+        with pytest.raises(host.SendBusy, match='closing'):
+            await adopted.send(1, '00000000-0000-4000-8000-000000000004', 'Input.', 'Input.')
+        await asyncio.wait_for(close_task.start(feed, adopted, first_step='terminate'), 2)
+        assert record['close']['state'] == 'closed' and session.sid not in feed.sessions
+        assert calls == []
+    asyncio.run(scenario())
+
+
+def test_release_stuck_is_one_item_and_ends_when_the_entry_releases(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        session.process.exit()
+        session.record.update(owner='gone', exited_at=0)
+        close_task.begin_release(feed, session)
+        session._release_drained = True
+
+        def stuck():
+            raise OSError('A fixture reader has not released.')
+
+        session.process.close_readers = stuck
+        close_task.release_tick(feed)
+        close_task.release_tick(feed)
+        opened = [row for row in session.record['items'] if row['reason'] == 'release_stuck']
+        assert len(opened) == 1 and opened[0]['detail']['outstanding'] == ['readers']
+        session.process.close_readers = lambda: None
+        close_task.release_tick(feed)
+        assert session.record['release']['released_at'] is not None
+        assert session.record['items'][0]['disposed']['how'] == 'cause_gone'
+    asyncio.run(scenario())

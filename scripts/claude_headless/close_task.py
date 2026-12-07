@@ -116,6 +116,14 @@ def _signal(proof, sig):
         return False
 
 
+def _witness_targets_alive(session):
+    if _alive(session.record):
+        return True
+    binding_hash, env_name = census.binding_of(session.record)
+    return any(census._remaining([row]) and census._bound(row['pid'], binding_hash, env_name)
+               for row in getattr(session, '_close_bound_targets', ()))
+
+
 async def _wait_exit(owner, session, seconds):
     """A process wait is shielded too: a step bound never cancels the exit observer."""
     process = session.process
@@ -134,7 +142,7 @@ async def _wait_exit(owner, session, seconds):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     until = time.monotonic() + seconds
-    while await asyncio.to_thread(_alive, session.record):
+    while await asyncio.to_thread(_witness_targets_alive, session):
         if time.monotonic() >= until:
             return False
         await asyncio.sleep(min(.05, max(0, until - time.monotonic())))
@@ -168,9 +176,10 @@ async def _census(owner, session):
     if found['processes']:
         raise_item(session, 'orphan_descendant', {'processes': found['processes'][:8],
                                                 'count': len(found['processes'])})
-    if found['defunct_children']:
-        raise_item(session, 'defunct_child', {'processes': found['defunct_children'][:8],
-                                            'count': len(found['defunct_children'])})
+    bound_pids = {row['pid'] for row in found['processes']} | {record.get('pid')}
+    own_defunct = [row for row in found['defunct_children'] if row['pid'] in bound_pids]
+    if own_defunct:
+        raise_item(session, 'defunct_child', {'processes': own_defunct[:8], 'count': len(own_defunct)})
     outcomes = await asyncio.to_thread(census.end_orphans, record)
     if outcomes:
         session.event('orphans_ended', {'processes': outcomes,
@@ -178,7 +187,11 @@ async def _census(owner, session):
         stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
         if stuck:
             raise_item(session, 'close_stuck', {'processes': stuck[:20], 'step': 'kill'})
-    all_live = [getattr(s.process, 'pid', None) for s in owner.sessions.values()
+    host = getattr(session, 'host', owner)
+    live_sessions = [*getattr(host, 'sessions', {}).values(),
+                     *getattr(getattr(host, 'antigravity', None), 'sessions', {}).values()]
+    live_sessions += list(owner.sessions.values())
+    all_live = [getattr(s.process, 'pid', None) for s in live_sessions
                 if s.process is not None and getattr(s.process, 'returncode', None) is None]
     reaped = await asyncio.to_thread(census.reap_defunct, found['defunct_children'], live_pids=all_live)
     found = await asyncio.to_thread(census.snapshot, record)
@@ -190,7 +203,9 @@ async def _census(owner, session):
     if _neon(session):
         from .antigravity import owner_evidence
         evidence = await asyncio.to_thread(owner_evidence, session.record)
-        evidence.update(census_checked=True, binding_processes=len(found['processes']))
+        evidence.update(census_checked=True, binding_processes=len(found['processes']),
+            frontend='absent' if evidence.get('process_absent') else 'alive',
+            lock_holders=[{'pid': row['pid'], 'binding': row['binding']} for row in found['lock_holders']])
         session.record['owner_evidence'] = evidence
     _save(session)
     return found
@@ -311,8 +326,32 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
             if drains:
                 await asyncio.gather(*drains, return_exceptions=True)
             session._release_drained = True
+            if getattr(session, 'lock_fd', None) is not None:
+                os.close(session.lock_fd)
+                session.lock_fd = None
+            if _neon(session):
+                from .antigravity import owner_evidence
+                previous = record.get('owner_evidence') or {}
+                fresh = await asyncio.to_thread(owner_evidence, record)
+                fresh.update(census_checked=previous.get('census_checked', False),
+                    binding_processes=previous.get('binding_processes'),
+                    frontend='absent' if fresh.get('process_absent') else 'alive',
+                    lock_holders=[])
+                if fresh.get('lock_held') is True:
+                    found = await asyncio.to_thread(census.snapshot, record)
+                    fresh['lock_holders'] = [{'pid': row['pid'], 'binding': row['binding']}
+                                             for row in found['lock_holders']]
+                record['owner_evidence'] = fresh
             record['owner'] = 'gone'
-            _end_items(session, {'close_stuck'})
+            evidence = record.get('owner_evidence') or {}
+            if not evidence.get('binding_processes'):
+                _end_items(session, {'close_stuck'})
+            if _neon(session) and evidence.get('lock_held') is True:
+                record['owner'] = 'unknown'
+                raise_item(session, 'owner_uncertain', {'frontend': evidence.get('frontend', 'absent'),
+                    'lock_holders': evidence.get('lock_holders', [])[:8]})
+            elif _neon(session):
+                _end_items(session, {'owner_uncertain'})
             _save(session)
             release_tick(owner)
             while key in owner.releasing:
@@ -332,7 +371,10 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
 async def run(owner, session, first_step='rpc'):
     """Finish one admitted generation; rpc is Neon session/close or Claude's already queued end of input."""
     record = session.record
-    _close(session, step=first_step)
+    changes = {'step': first_step}
+    if record.get('close_pending') in ('setup_failed', 'abandoned'):
+        changes['decider'] = decider('collector', record['close_pending'], attested=True)
+    _close(session, **changes)
     if hasattr(session, 'durable'):
         await session.durable()
     process = session.process
@@ -344,7 +386,7 @@ async def run(owner, session, first_step='rpc'):
                 await asyncio.wait_for(session.rpc('session/close', {'sessionId': record.get('native_session_id')}),
                                        RPC_S)
                 finished_by = 'reply'
-            except (TimeoutError, RuntimeError, OSError, ValueError):
+            except Exception:
                 finished_by = 'rpc_bound'
         elif first_step == 'rpc':
             await session.input_ended.wait()  # writer's stdin_closed, never the admission or a queued end_session
@@ -356,22 +398,20 @@ async def run(owner, session, first_step='rpc'):
             _close(session, step='terminate')
             if process is not None and getattr(process, 'stdin', None) is not None:
                 process.stdin.close()
-            if process is None and not _neon(session):
-                targets = []
-            elif process is None:
+            bound_targets = []
+            if process is None:
                 found = await asyncio.to_thread(census.snapshot, record)
-                targets = [record.get('process_witness')] + [
-                    {'pid': row['pid'], 'start_ticks': row['start_ticks'],
-                     'boot_id': (record.get('process_witness') or {}).get('boot_id')}
-                    for row in found['processes'] if row['state'] != 'Z']
-            else:
-                targets = [record.get('process_witness')]
+                bound_targets = [row for row in found['processes']
+                                 if row['pid'] != record.get('pid') and row['state'] != 'Z']
+                session._close_bound_targets = bound_targets
+            binding_hash, env_name = census.binding_of(record)
             for step, sig, bound, by in (('terminate', signal.SIGTERM, TERM_S, 'sigterm'),
                                          ('kill', signal.SIGKILL, KILL_S, 'sigkill')):
                 _close(session, step=step)
                 sent = False
-                for proof in targets:
-                    sent = await asyncio.to_thread(_signal, proof, sig) or sent
+                sent = await asyncio.to_thread(_signal, record.get('process_witness'), sig)
+                for row in bound_targets:
+                    sent = await asyncio.to_thread(census._signal_bound, row, binding_hash, env_name, sig) or sent
                 if sent:
                     finished_by = by
                 if await _wait_exit(owner, session, bound):
