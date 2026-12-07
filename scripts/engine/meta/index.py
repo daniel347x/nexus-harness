@@ -8,6 +8,9 @@ from __future__ import annotations
 import json
 import time
 
+from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep,
+                     step_retention_delete)
+
 SCHEMA_NAME = "meta.index"
 SCHEMA = (
     ("CREATE TABLE meta_cursors(feed TEXT PRIMARY KEY, cursor TEXT, store_identity TEXT, at REAL, state TEXT, "
@@ -50,6 +53,8 @@ SCHEMA = (
      # tells a consumer holding a version to start again
      "ALTER TABLE meta_sessions ADD COLUMN version INTEGER",
      "CREATE INDEX meta_sessions_version ON meta_sessions(version)"),
+    # 5 · P3 E3.2: expression index on age for bounded retention steps
+    ("CREATE INDEX IF NOT EXISTS meta_sessions_age ON meta_sessions(COALESCE(recency, created, 0))",),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
@@ -273,16 +278,44 @@ def drop(store) -> int:
         return sum(tx.execute(f"DELETE FROM {table}").rowcount for table in TABLES)
 
 
-# @beacon[
-#   id=engine-meta@index_prune,
-#   slice_labels=opc-program-core,
-#   kind=ast,
-#   comment=Delete old quiet session index rows when their program is absent or its stored status is not running or halted. The SQL checks busy and age, not native phase or archived state; paused programs have no separate exemption. This prunes rebuildable index rows and never closes or reaps runtime sessions.,
-# ]
-def prune(store, now: float, *, days: float = 30) -> int:
-    """Sessions archived or ended more than ``days`` ago that belong to no live program leave the index (§6)."""
+def prune_step(store, now: float, *, days: float = 30, after: tuple[float, int] | None = None,
+               delete_limit: int = RETENTION_DELETE_LIMIT,
+               examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
+    """One bounded indexed retention step over ``meta_sessions`` (P3 E3.2): examines at most ``examine_limit`` entries
+    in ``(COALESCE(recency, created, 0), rowid)`` order below ``now - days * 86400`` and deletes at most
+    ``delete_limit`` rows whose ``busy = 0`` and program is absent or not ``running``/``halted``, evaluated inside
+    the same ``BEGIN IMMEDIATE`` transaction."""
+    if not present(store):
+        return RetentionStep(0, 0, None, True)
+    ensure(store)
     old = now - days * 86400
     with store.write("meta") as tx:
-        return tx.execute("DELETE FROM meta_sessions WHERE COALESCE(recency, created, 0) < ? AND busy=0 AND "
-                          "(program IS NULL OR program NOT IN (SELECT handle FROM meta_programs WHERE status IN "
-                          "('running','halted')))", (old,)).rowcount
+        live = {r[0] for r in tx.execute("SELECT handle FROM meta_programs WHERE status IN ('running','halted')")}
+        return step_retention_delete(
+            tx, table="meta_sessions", age_expr="COALESCE(recency, created, 0)", cutoff=old, after=after,
+            columns="busy, program",
+            predicate=lambda row: row["busy"] == 0 and (row["program"] is None or row["program"] not in live),
+            delete_limit=delete_limit, examine_limit=examine_limit,
+        )
+
+
+# @beacon[
+#   id=engine-meta@index_prune,
+#   slice_labels=opc-program-core,opc-engine,opc-stores,
+#   kind=ast,
+#   comment=Delete old quiet session index rows in bounded 500-of-2000 indexed (COALESCE(recency, created, 0), rowid) steps (prune_step) with busy=0 and the non-running/non-halted program filter evaluated inside each deleting transaction; paused programs have no separate exemption. Prunes rebuildable index rows and never closes or reaps runtime sessions.,
+# ]
+def prune(store, now: float, *, days: float = 30, delete_limit: int = RETENTION_DELETE_LIMIT,
+          examine_limit: int = RETENTION_EXAMINE_LIMIT) -> int:
+    """Sessions archived or ended more than ``days`` ago that belong to no live program leave the index (§6),
+    drained in bounded indexed ``prune_step`` transactions."""
+    if not present(store):
+        return 0
+    total, cursor = 0, None
+    while True:
+        step = prune_step(store, now, days=days, after=cursor, delete_limit=delete_limit, examine_limit=examine_limit)
+        total += step.deleted
+        if step.exhausted:
+            break
+        cursor = step.cursor
+    return total

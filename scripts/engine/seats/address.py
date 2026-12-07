@@ -35,6 +35,8 @@ SCHEMA = (
      "role TEXT, tenure INTEGER, session TEXT, sender TEXT, kind TEXT, class TEXT NOT NULL, text TEXT NOT NULL, "
      "created_at REAL NOT NULL, state TEXT NOT NULL, detail TEXT)",
      "CREATE INDEX seats_deliveries_key ON seats_deliveries(key)"),
+    # 2 · P3 E3.2: age index for bounded retention steps
+    ("CREATE INDEX IF NOT EXISTS seats_deliveries_created_at ON seats_deliveries(created_at)",),
 )
 ROLE_PREFIX, PROGRAM_PREFIX, SOCKET_PREFIX = "role:", "program:", "socket:"
 MANAGER = "manager"

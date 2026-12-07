@@ -74,12 +74,7 @@ sequenceDiagram
 
 ## The engine's retention, in the same pass
 
-`Keeper._housekeeping` runs hourly inside a pass: `Seats.housekeeping` (each role queue pruned inside
-`queue.edit`, `policy.prune`, then `DELETE` of deliveries and recoveries older than 7 days), the Switchboard's,
-`Meta.housekeeping` (`meta.index.prune`: `DELETE` of index sessions older than 30 days), then `DELETE` of settled
-once-only records older than 7 days and of journal events older than 30 days. Each is one whole-range statement in a
-`BEGIN IMMEDIATE` transaction on the engine store's one writer, so a foreground queue write waits for the statement,
-and the pass waits for all of it.
+`Keeper._housekeeping` runs at most one retention step or one hourly piece per keeper pass in round-robin (P3 [ap:Y1I5DT] rev 2.6 §E3.2). The five age-pruned tables — `seats_deliveries` and `seats_recoveries` (7 days), `meta_sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine_once` (7 days) and `engine_events` (30 days) — each delete at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, evaluating eligibility (`busy`, the program filter, `settled`, `state <> 'sending'`) inside the deleting transaction. Each rule resumes after its last examined key, restarts from the oldest key only when it reaches its end (never on a clock), and sleeps one hour after a cycle that deleted nothing. Each role's `queue.edit` prune, `policy.prune`, `Seats.prune_offers` (`batch.prune_offer_folders`), `Switchboard.housekeeping`, `Meta._history_facts` and Meta's kinds-and-carriers pass each run in a pass of their own (Meta's kinds inserts and carrier updates are stepped in 500-row `ap`-ordered batches over one hourly snapshot's compact carrier map; the once-hourly snapshot JSON read still runs on one pass).
 
 ## The Desk seat's commands
 
@@ -131,7 +126,7 @@ until one is written again.
 
 ## Where it is fragile today
 
-- **Retention holds the writer.** The hourly whole-range `DELETE`s run on the engine store's one writer inside a pass.
+- **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s).
 - **A one-line write waits for bulk work** on nexus-data's lock, with a 2 s poll and no turn ([diagram](opc-export.md)).
 - **A Desk write can be dropped.** Nothing is persisted before the wait; `Busy` after 900 s is an exit 1.
 - **Reads that grow with history:** `cmd_fate` and `cmd_finish` read every ruling (one `git show` each on the Windows
@@ -142,7 +137,7 @@ until one is written again.
 Code: `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`),
 `scripts/engine/seats/batch.py` (`advance`, `_send`, `offer_to_desk`, `_offer`, `_desk`, `reconcile_offers`,
 `confirm_offer`, `claim_offer`, `accept_offer`, `release_offer`, `prune_offer_folders`, `DESK_TIMEOUT`,
-`DESK_CLAIM`), `scripts/engine/seats/offer_wrapper.py`, `scripts/engine/seats/__init__.py` (`Seats.housekeeping`),
-`scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`, `cmd_rule`, `cmd_fate`,
+`DESK_CLAIM`), `scripts/engine/seats/offer_wrapper.py`, `scripts/engine/seats/__init__.py` (`Seats.housekeeping`,
+`Seats.prune_offers`), `scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`, `cmd_rule`, `cmd_fate`,
 `cmd_finish`, `sync_receipts`, `read_rulings`, `allocate`, `ingest_level5`), `scripts/memory/gitwriter.py`
 (`MemoryWriter`).

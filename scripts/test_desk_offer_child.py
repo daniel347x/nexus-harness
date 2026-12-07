@@ -852,7 +852,7 @@ def test_orphan_offer_folders_are_reclaimed(tmp_path, monkeypatch):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "batch.json").write_text("{}", encoding="utf-8")
 
-    now = T0 + 200_000.0
+    now = T0 + 910.0
     os.utime(live_dir, (now - 90_000, now - 90_000))      # >1 day old, STILL named by row → keep!
     os.utime(young_orphan, (now - 3_600, now - 3_600))   # 1 hour old, unnamed → keep!
     os.utime(old_orphan, (now - 90_000, now - 90_000))   # >1 day old, unnamed → remove!
@@ -861,6 +861,18 @@ def test_orphan_offer_folders_are_reclaimed(tmp_path, monkeypatch):
     assert live_dir.exists()
     assert young_orphan.exists()
     assert not old_orphan.exists()
+
+    # Keeper's stepped hourly scheduler also runs `seats:offers` in its own isolated pass.
+    keeper_orphan = root / "orphan-keeper"
+    keeper_orphan.mkdir(parents=True, exist_ok=True)
+    (keeper_orphan / "batch.json").write_text("{}", encoding="utf-8")
+    os.utime(keeper_orphan, (now - 90_000, now - 90_000))
+    k = keeper(s, seats={"batch": {"spawn": spawn, "alive": lambda *a: True, "stop_unit": lambda *a: None}})
+    for step_i in range(len(k._hk_slots) + 2):
+        k.run_pass(now + step_i * 5)
+    assert live_dir.exists()
+    assert young_orphan.exists()
+    assert not keeper_orphan.exists()
 
 
 # ------------------------------------------------------------------ 17. Round-2 (1): accepted + token preserved

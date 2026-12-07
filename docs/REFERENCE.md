@@ -1675,8 +1675,9 @@ Program Core's observations: `seat.started`, `seat.ended` (phase done · attenti
 `socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
 watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
 is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
-kind recorded by a module that is not its writer, is refused. Hourly housekeeping prunes rows older than 30 days, and
-closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
+kind recorded by a module that is not its writer, is refused. Stepped retention (P3 E3.2) prunes rows older than 30 days
+in bounded 500-of-2,000 indexed `(age, rowid)` steps (at most one step or hourly piece per keeper pass), and
+`Switchboard.housekeeping` closes watches quiet for 7 days in a pass of its own. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
 `oc.sh switchboard status` read it too.
 
 ## Program Core and the Switchboard: `oc.sh meta` and `oc.sh switchboard`
@@ -1718,7 +1719,8 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
   children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
   most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
-  (only one live carrier) and `seen_at`, never its kind. The step also reads NEXUS journal `births`: explicit
+  (only one live carrier) and `seen_at`, never its kind, in stepped 500-row `ap`-ordered transactions over one compact
+  in-memory carrier map dropped when the cycle finishes (inferred kinds past 500 rows step the same way). The step also reads NEXUS journal `births`: explicit
   `record_kind` values become `source: birth` rows, replacing `inferred` or `backfill`, never `retype` or another
   birth. An unlisted word is stored as `unknown` with the word retained in `rule`; a derivative copies its source's
   stored kind. A missing or unreadable birth leaves inference running. `kindless [--since TIME] [--json]` lists

@@ -167,6 +167,7 @@ class Meta:
         self.clock = clock
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
         self._kind_retry: dict[tuple, tuple] = {}   # failed first-sight facts, retried without another Workflowy read
+        self._kinds_cycle: dict | None = None       # P3 E3.2 / [ap:MJHIQZ]: one hourly cycle's compact carrier map + tail
 
     @classmethod
     def open(cls, *, seats=None, **kw) -> "Meta":
@@ -441,12 +442,92 @@ class Meta:
                 report["errors"].append(f"export: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
         return report
 
-    def housekeeping(self, now: float | None = None) -> dict:
-        """Hourly session prune and first-sight kinds plus carrier counts from one local snapshot, never Workflowy.
+    def prune_sessions_step(self, now: float | None = None, *, days: float = 30,
+                            after: tuple[float, int] | None = None,
+                            delete_limit: int = 500, examine_limit: int = 2000):
+        """One bounded indexed retention step over ``meta_sessions`` (P3 E3.2)."""
+        now = self.clock() if now is None else now
+        return index.prune_step(self.store, now, days=days, after=after,
+                                delete_limit=delete_limit, examine_limit=examine_limit)
 
-        Nested records and pages outside tracked programs are inferred here until birth stamps exist. Each part's
-        error is named separately; neither an unread snapshot nor a typing failure stops the keeper's other work.
-        """
+    def housekeeping_history(self, now: float | None = None) -> dict:
+        """One hourly piece: record History's captured and forgotten facts past their cursor (bounded at HISTORY_LIMIT)."""
+        now = self.clock() if now is None else now
+        report = {"did": [], "errors": [], "done": True}
+        if index.present(self.store):
+            try:
+                self._history_facts(now, report)
+            except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
+                report["errors"].append(f"meta history facts: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
+        return report
+
+    def housekeeping_kinds_step(self, now: float | None = None, *, limit: int = 500) -> dict:
+        """One pass of Meta's hourly kinds-and-carriers cycle (P3 E3.2; ruling [ap:MJHIQZ]):
+        reads the local snapshot once per cycle, builds its compact carrier map and drops the raw nodes immediately,
+        commits inferred kinds in bounded 500-row transactions (stepped across passes when > 500), then reconciles
+        stored carriers in 500-row ``ap``-ordered transactions until exhausted, dropping the in-memory map at end."""
+        now = self.clock() if now is None else now
+        report = {"did": [], "errors": [], "done": False}
+        if self._kinds_cycle is None:
+            try:
+                _, nodes = (self.snapshot or record_kinds.read_snapshot)()
+            except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
+                report["errors"].append(f"meta snapshot: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+                report["done"] = True
+                return report
+            carriers = record_kinds.carrier_map(nodes)
+            remaining: list[dict] = []
+            try:
+                said = record_kinds.backfill_kinds(self.store, snapshot=nodes, archives=False, source="inferred",
+                                                   write_limit=limit)
+                report["errors"].extend(f"meta record kinds: {line}" for line in said["errors"])
+                if said["inserted"]:
+                    report["did"].append(f"meta: {said['inserted']} new record kind(s) inferred")
+                remaining = list(said.get("remaining") or [])
+            except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
+                report["errors"].append(f"meta record kinds: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
+            self._kinds_cycle = {"carriers": carriers, "remaining": remaining, "after": None,
+                                 "now": now, "reconciled": 0}
+            return report
+
+        cycle = self._kinds_cycle
+        if cycle["remaining"]:
+            chunk = cycle["remaining"][:limit]
+            cycle["remaining"] = cycle["remaining"][limit:]
+            try:
+                inserted = record_kinds.put_kinds_step(self.store, chunk)
+                if inserted:
+                    report["did"].append(f"meta: {inserted} new record kind(s) inferred")
+            except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
+                cycle["remaining"] = []
+                report["errors"].append(f"meta record kinds: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
+            return report
+
+        try:
+            count, after, exhausted = record_kinds.reconcile_carriers_step(
+                self.store, cycle["carriers"], now=cycle["now"], after=cycle["after"], limit=limit)
+        except Exception as error:  # noqa: BLE001 — a carrier change or unread count never stops the keeper
+            self._kinds_cycle = None
+            report["errors"].append(f"meta carriers: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+            report["done"] = True
+            return report
+        cycle["after"] = after
+        cycle["reconciled"] += count
+        if exhausted:
+            total = cycle["reconciled"]
+            self._kinds_cycle = None
+            if total:
+                report["did"].append(f"meta: {total} record carrier count(s) reconciled")
+            report["done"] = True
+        return report
+
+    def housekeeping(self, now: float | None = None) -> dict:
+        """Full hourly session prune, History facts, and first-sight kinds plus carrier counts from one local
+        snapshot, never Workflowy. Each write commits in bounded 500-row steps; the keeper invokes each piece and step
+        in its own pass."""
         now = self.clock() if now is None else now
         report = {"did": [], "errors": []}
         try:
@@ -455,30 +536,15 @@ class Meta:
                 report["did"].append(f"meta: {pruned} old session row(s) pruned")
         except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
             report["errors"].append(f"meta prune: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
-        if index.present(self.store):   # §3.3: History's captured and forgotten facts, past their cursor
-            try:
-                self._history_facts(now, report)
-            except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
-                report["errors"].append(f"meta history facts: {type(error).__name__}: "
-                                        f"{' '.join(str(error).split())[:200]}")
-        try:
-            _, nodes = (self.snapshot or record_kinds.read_snapshot)()
-        except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
-            report["errors"].append(f"meta snapshot: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
-            return report
-        try:
-            said = record_kinds.backfill_kinds(self.store, snapshot=nodes, archives=False, source="inferred")
-            report["errors"].extend(f"meta record kinds: {line}" for line in said["errors"])
-            if said["inserted"]:
-                report["did"].append(f"meta: {said['inserted']} new record kind(s) inferred")
-        except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
-            report["errors"].append(f"meta record kinds: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
-        try:
-            count = record_kinds.reconcile_carriers(self.store, nodes, now=now)
-            if count:
-                report["did"].append(f"meta: {count} record carrier count(s) reconciled")
-        except Exception as error:  # noqa: BLE001 — a carrier change or unread count never stops the keeper
-            report["errors"].append(f"meta carriers: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        hist = self.housekeeping_history(now)
+        report["did"].extend(hist["did"])
+        report["errors"].extend(hist["errors"])
+        while True:
+            step = self.housekeeping_kinds_step(now)
+            report["did"].extend(step["did"])
+            report["errors"].extend(step["errors"])
+            if step["done"]:
+                break
         return report
 
     # @beacon[
