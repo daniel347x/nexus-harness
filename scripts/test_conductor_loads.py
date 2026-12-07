@@ -646,6 +646,7 @@ def test_minimal_startup_and_lane2_backstop(monkeypatch, tmp_path, capsys):
     import oc_conductor_loads as cli
     wf = _PointRead(docs)
     monkeypatch.setattr(cli, "CLIENT", lambda: wf)
+    monkeypatch.setattr(cli, "CACHE_DIR", tmp_path / "startup-cache")
 
     async def pointers(program, client, *, base=None):
         assert program == "[ap:PROG]" and client is wf

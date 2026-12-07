@@ -905,34 +905,199 @@ def test_a_boundary_failure_arms_the_retry(tmp_path):
         fx.close()
 
 
+def ended(fx, *, proved=True):
+    """The generation's end as ``Native.exited`` records it (owner ``gone``), with the warm-restart facts a later
+    ``Runtime.reconstruct`` reads. ``proved``: its frontend process is absent (an exited process's pid) and its owner
+    lock free; otherwise the process is alive (this one), so ``owner_evidence`` proves nothing."""
+    import subprocess
+    from claude_headless.host import witness
+    if proved:
+        probe = subprocess.Popen(['true'])
+        probe.wait()
+        pid, proof = probe.pid, {'pid': probe.pid, 'start_ticks': '1', 'boot_id': 'x'}
+    else:
+        pid = os.getpid()
+        proof = witness(pid)
+    run_dir = Path(fx.session.record['run_dir'])
+    for name in ('owner.lock', 'stdout.bin', 'stderr.bin'):
+        (run_dir / name).write_bytes(b'')
+    fx.session.record.update(owner='gone', pid=pid, process_witness=proof, channels=antigravity.CHANNELS_PROTOCOL,
+                             acp_offsets={'stdout': 0, 'stderr': 0})
+    fx.session.save()
+
+
+def restart(fx):
+    """A host restart: a new Runtime reconstructs the stored execution, as the host's start does. Answers its watch."""
+    fx.host = SimpleNamespace(store=fx.store, changed=asyncio.Event(), syncer=DeferredFiles(), warm={})
+    fx.runtime = Runtime(fx.host)
+    fx.runtime.OBSERVER_QUIET_S = 0
+    fx.runtime.reconstruct(fx.store.agy_get('execution', fx.sid))
+    fx.session = fx.runtime.sessions[fx.sid]
+    return fx.runtime.watches[fx.sid]
+
+
+def observing(fx, *rounds):
+    """Run ``settle`` once per round (a round is its ``jobs`` bound, or None for all), then stop the runtime."""
+    async def observe():
+        try:
+            return [await settle(fx, **({} if jobs is None else {'jobs': jobs})) for jobs in rounds]
+        finally:
+            await stop(fx)
+    return run(observe())
+
+
 def test_a_gone_source_ends_the_obligation(tmp_path):
     fx = Fixture(tmp_path)
     rows = base_rows(2)
     fx.write(rows)
     fx.boundary()
     fx.path.unlink()  # ENOENT, and its owner proved gone: an exited process and a free lock
-    import subprocess
-    probe = subprocess.Popen(['true'])
-    probe.wait()
-    fx.session.record.update(pid=probe.pid, process_witness={'pid': probe.pid, 'start_ticks': '1', 'boot_id': 'x'})
-    fx.session.save()
-    (fx.run / 'owner.lock').write_bytes(b'')
+    ended(fx)
     watch = fx.runtime.watches[fx.sid]
     watch.unobserved = True
-
-    async def observe():
-        try:
-            first = await settle(fx)
-            return first, await settle(fx)
-        finally:
-            await stop(fx)
-    first, second = run(observe())
+    first, second = observing(fx, None, None)
     try:
         assert first == ['applied'] and second == []
-        assert fx.store.agy_get('execution', fx.sid)['observation_unavailable']['reason']
+        unavailable = fx.store.agy_get('execution', fx.sid)['observation_unavailable']
+        assert unavailable['reason'] and unavailable['generation'] == 1
         assert fx.session.record['observation_unavailable'] and watch.gone
         assert not fx.runtime._observer_candidate(fx.session, watch)
     finally:
+        fx.close()
+
+
+GAP = 'native complete prefix has a step gap'
+
+
+def test_a_gone_owner_ends_the_obligation(tmp_path, monkeypatch):
+    """§5.6 rev 13 (P1-3): once the owner is proved gone, one run that read the transcript to its end ends the
+    obligation; unfinished facts then carry observation_unavailable for that generation, for good."""
+    def gapped(name, *, pages=False, stored_failure=False, proved=True):
+        """A session whose transcript ends in a step gap (a malformed native file) after its last boundary."""
+        (tmp_path / name).mkdir()
+        fx = Fixture(tmp_path / name, record_extra={'cwd': str(tmp_path / name / 'cwd'), 'system_prompt': 'fixture'})
+        rows = base_rows(2)
+        later = [row(4 + i) for i in range(300)] if pages else []
+        gap = [model(len(rows) + len(later) + 1)]  # a model row one step past the next: a gap, not a batch
+        if stored_failure:
+            fx.write(rows + later + gap)
+            assert fx.boundary()['prefix_ok'] is False  # the exit's run already stored prefix_ok false
+        else:
+            fx.write(rows, line(later[0] if pages else gap[0])[:-1])
+            assert fx.boundary()['pending']  # the last boundary left a partial line: a candidate
+            fx.write(rows + later + gap)
+        ended(fx, proved=proved)
+        return fx
+
+    def unavailable(fx):
+        return fx.store.agy_get('execution', fx.sid).get('observation_unavailable')
+
+    # Proved gone: one job writes observation_unavailable with the run's own reason; no further job, across a
+    # host restart too.
+    fx = gapped('ends')
+    watch = fx.runtime.watches[fx.sid]
+    first, second = observing(fx, None, None)
+    assert first == ['applied'] and second == [], (first, second)
+    assert unavailable(fx)['reason'] == GAP and unavailable(fx)['generation'] == 1
+    assert fx.session.record['observation_unavailable'] == unavailable(fx)  # assigned in memory by its frame
+    assert watch.gone and watch.failures == 0 and watch.retry_at is None
+    assert fx.runtime.observer_health()['candidates'] == 0 and fx.runtime.observer_health()['failing'] == 0
+    watch = restart(fx)
+    assert watch.gone and not fx.runtime._observer_candidate(fx.session, watch)
+    assert observing(fx, None) == [[]]
+    fx.close()
+
+    # With pages left (more to observe), the pages are applied first; the run that reads to the end ends it.
+    fx = gapped('pages', pages=True)
+
+    async def paged():
+        try:
+            first = await settle(fx, jobs=1)
+            between = unavailable(fx), fx.store.agy_get('source', fx.sid, 1)['reason']
+            return first, between, await settle(fx)
+        finally:
+            await stop(fx)
+    first, between, rest = run(paged())
+    assert first == ['applied'] and between == (None, MORE_TO_OBSERVE), (first, between)
+    assert rest == ['applied'] and unavailable(fx)['reason'] == GAP, rest
+    assert fx.runtime.watches[fx.sid].gone
+    fx.close()
+
+    # With the owner alive (its process present), the same transcript keeps its backoff retry and never ends.
+    fx = gapped('alive', proved=False)
+    watch = fx.runtime.watches[fx.sid]
+    (outcomes,) = observing(fx, 1)
+    assert outcomes == ['applied'] and unavailable(fx) is None
+    assert fx.store.agy_get('source', fx.sid, 1)['prefix_ok'] is False
+    assert not watch.gone and watch.failures >= 1 and watch.retry_at is not None
+    assert fx.runtime._observer_candidate(fx.session, watch)
+    fx.close()
+
+    # An earlier run already stored prefix_ok false: nothing else changes, and its closing frame is still written.
+    fx = gapped('stored', stored_failure=True)
+    watch = fx.runtime.watches[fx.sid]
+    assert watch.failures == 1  # the boundary armed the retry
+    (outcomes,) = observing(fx, None)
+    assert outcomes == ['applied'] and unavailable(fx)['reason'] == GAP and watch.gone, outcomes
+    fx.close()
+
+    # A gone generation with no transcript reference (setup failed before SessionStart) ends at once; with its
+    # owner alive the job keeps answering its error and retrying.
+    for name, proved in (('noref', True), ('noref-alive', False)):
+        (tmp_path / name).mkdir()
+        fx = Fixture(tmp_path / name, record_extra={'last_hook_reference': None})
+        ended(fx, proved=proved)
+        fx.session.last_hook_reference = None
+        watch = fx.runtime._watch(fx.session)
+        watch.unobserved = True  # attached at reconstruction: observed once
+        (outcomes,) = observing(fx, 1)
+        if proved:
+            assert outcomes == ['applied'] and watch.gone
+            assert unavailable(fx)['reason'].startswith('no native transcript reference')
+        else:
+            assert outcomes == ['error'] and not watch.gone and unavailable(fx) is None
+            assert watch.retry_at is not None and fx.runtime._observer_candidate(fx.session, watch)
+        fx.close()
+
+    # Scoped to its generation: a resume or load starts the next generation with no observation_unavailable and
+    # its own obligation, across a restart too. (The resume is Runtime._attach itself; no frontend is started.)
+    async def no_setup(self):
+        return None
+    monkeypatch.setattr(Native, 'setup', no_setup)
+    fx = gapped('resume')
+    observing(fx, None)
+    assert unavailable(fx)['generation'] == 1
+    fx.host.launch_lock, fx.host.socket_path = asyncio.Lock(), tmp_path / 'resume' / 'host.sock'
+
+    async def resume():
+        try:
+            return await fx.runtime._attach(mode='resume', execution_id='agy-' + fx.sid)
+        finally:
+            fx.session = fx.runtime.sessions[fx.sid]
+            await stop(fx)  # the old host departs: its locks close
+    answer = run(resume())
+    record = fx.store.agy_get('execution', fx.sid)
+    assert answer['generation'] == record['generation'] == 2
+    assert 'observation_unavailable' not in record and 'observation_unavailable' not in fx.session.record
+    assert not fx.runtime._watch(fx.session).gone
+    for name in ('stdout.bin', 'stderr.bin'):
+        (Path(record['run_dir']) / name).write_bytes(b'')
+    watch = restart(fx)
+    assert watch.generation == 2 and not watch.gone and fx.runtime._observer_candidate(fx.session, watch)
+    (outcomes,) = observing(fx, None)
+    assert outcomes and outcomes[-1] == 'applied', outcomes  # its own obligation: a job for generation 2
+    assert unavailable(fx)['generation'] == 2 and watch.gone  # and, its owner gone too, its own end
+    fx.close()
+
+    # Reconstruction compares the generation: an earlier generation's end, or rev 12's (no generation), is not this
+    # one's.
+    for index, stale in enumerate(({'reason': 'rev 12', 'at': 1.0}, {'reason': 'earlier', 'generation': 1})):
+        (tmp_path / f'stale-{index}').mkdir()
+        fx = Fixture(tmp_path / f'stale-{index}', record_extra={'generation': 3})
+        ended(fx)
+        fx.session.record['observation_unavailable'] = stale
+        fx.session.save()
+        assert not restart(fx).gone
         fx.close()
 
 

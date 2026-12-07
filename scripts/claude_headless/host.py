@@ -3656,7 +3656,7 @@ class Host:
     #   id=opc@Host.measure_loop_lag,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Serve-owned one-second ticker records wake-up lateness over the last 60 seconds; reschedule from each observed wake rather than busy-looping missed ticks, with no control, restart or recovery action.,
+    #   comment=Serve-owned one-second ticker records wake-up lateness over the last 60 seconds and writes the memory-only CorePage at every wake so Readers publish the core's age; reschedule from each observed wake rather than busy-looping missed ticks, with no control, restart or recovery action.,
     # ]
     async def measure_loop_lag(self):
         """Observe the loop only; a delayed wake never authorizes an action or a work limit."""
@@ -3664,6 +3664,9 @@ class Host:
         while True:
             await asyncio.sleep(max(0, due - self.monotonic()))
             observed = self.monotonic()
+            page = getattr(self, 'core_page', None)
+            if page is not None:
+                page.write()
             self.loop_lag_samples.append((observed, max(0, observed - due) * 1000))
             while self.loop_lag_samples and self.loop_lag_samples[0][0] < observed - LOOP_LAG_WINDOW_SECONDS:
                 self.loop_lag_samples.popleft()
@@ -6093,9 +6096,11 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel (with a front door attached its listener accepts each connection in one pass, [ap:BQKQDF] 133), readiness, supervision and row lifecycle; the channel tail is tail_tick inline and the Syncer's raw round under group sync (line R2); the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
+    #   comment=Create the core's shared tick page before starting serve_parts so every Reader child receives it, then start adopted catch-up, the bound channel, readiness, supervision and row lifecycle; channel tail and Syncer ownership stay unchanged. Stop the parts before closing the page. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks without touching native processes.,
     # ]
     async def serve(self):
+        self.core_page = reader.CorePage()
+        self.core_page.write()
         for part in self.serve_parts:
             await part.start()  # attached modules (contract rev 1 §10): before the public socket binds ([ap:BQKQDF] 20)
         adoption.start(self)
@@ -6156,6 +6161,7 @@ class Host:
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
             self.loop_lag_task.cancel()
             await asyncio.gather(self.loop_lag_task, return_exceptions=True)
+            self.core_page.close()
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
             alarm_tasks = [task for task in [*self.supervisor.quota_wake.tasks.values(),
                                              *self.supervisor.conductor_notices.tasks.values(),

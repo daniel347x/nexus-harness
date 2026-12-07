@@ -598,13 +598,16 @@ FINISHED = ("done", "halted", "sealed")   # a program's own record says it has s
 #   id=oc-optimizer@declared_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A program's own record's status, its sessions' liveness aside: Program Core's one status rule (engine.meta.rules.program_status) over the view's lifecycle (seal records, program_interface.seal), its 📇 card's current Result and its root's quick_state with no open work, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread.,
+#   comment=A program's own record's status, its sessions' liveness aside: retain Program Core's paused answer before considering its underlying records; otherwise use Program Core's one status rule (engine.meta.rules.program_status) over the view's lifecycle (seal records, program_interface.seal), its 📇 card's current Result and its root's quick_state with no open work, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread and Core has no pause answer.,
 # ]
 def declared_status(view) -> str | None:
     """The program's own record's status, its sessions' liveness aside: Program Core's one status rule
     (engine.meta.rules.program_status) over the view's lifecycle (the seal records, program_interface.seal), its 📇
     card's current Result and its root's quick_state, with no open work, as oc_seal_status.record_finished reads "the
-    record says finished" → sealed · done · halted · running · UNKNOWN; None when the step has not read the root yet."""
+    record says finished" → sealed · paused · done · halted · running · UNKNOWN. Program Core's paused status wins
+    over the underlying record, without re-reading or deciding its pause here; None when the root is not read yet."""
+    if getattr(view, "status", None) == "paused":
+        return "paused"
     from engine.meta import rules
     records, lifecycle = getattr(view, "records", None), getattr(view, "lifecycle", None)
     if not isinstance(records, dict) and not (lifecycle or {}).get("sealed"):
@@ -725,11 +728,12 @@ def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
 #   id=oc-optimizer@pass_timing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Share pass timing between status and the doorbell: a busy or waiting session or an unreleased native socket keeps the current pass, unless that pass is released (the host shows it never ran, or the operator's release record in the state file names it); finished records never become due. Excludes recorded Tower-mode sessions (tower_history) so Tower passes never block or reset clock cadence. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence. Carries the newest finished pass's hot list even when a newer start never finished.,
+#   comment=Share pass timing between status and the doorbell: Program Core's paused status suspends due reporting without changing any stored schedule; otherwise a busy or waiting session or an unreleased native socket keeps the current pass, unless that pass is released (the host shows it never ran, or the operator's release record in the state file names it); finished records never become due. Excludes recorded Tower-mode sessions (tower_history) so Tower passes never block or reset clock cadence. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence. Carries the newest finished pass's hot list even when a newer start never finished.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
-    """→ {state, due_at, last, why, running, released, hot_list}: state is running · finished · skipped · none · due ·
-    later · unknown. `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state
+    """→ {state, due_at, last, why, running, released, hot_list}: state is paused · running · finished · skipped · none ·
+    due · later · unknown. Paused is Program Core's answer; the stored schedule is untouched for unpause.
+    `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state
     file's, else Program Core's. `released`: the passes that hold no slot though their reading would, one the host
     shows never ran ({session, by: host, why}; native_pass) or one the operator released ({session, by: operator, at,
     why, read}; cmd_release). `hot_list`: the newest finished pass's ({handle, done_at, session}), kept when a newer
@@ -763,6 +767,9 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
     hot = ({"handle": done["hot_list"], "done_at": done.get("at"), "session": done.get("session")}
            if done.get("hot_list") else None)
     out = {"last": last, "running": running and running["sid"], "released": released, "hot_list": hot}
+    if facts.get("status") == "paused":
+        return {**out, "state": "paused", "due_at": None,
+                "why": "Program Core reads paused; the optimizer schedule is kept until unpause"}
     if running:
         return {**out, "state": "running", "due_at": None,
                 "why": f"pass {running['sid']} is {running['state']}"
@@ -1327,6 +1334,7 @@ def render_status(row: dict, now: float) -> list[str]:
             "later": lambda: f"next due {_iso(t['due_at'])} (in {_span(t['due_at'] - now)})",
             "running": lambda: f"RUNNING · {t['running']}", "skipped": lambda: "skipped",
             "finished": lambda: "finished: no pass due", "none": lambda: "no further pass",
+            "paused": lambda: "paused: schedule kept until unpause",
             "unknown": lambda: "unknown"}[t["state"]]()
     status = row.get("status") or "?"
     if row.get("declared") in FINISHED and row.get("declared") != status:
@@ -1357,7 +1365,7 @@ def render_status(row: dict, now: float) -> list[str]:
 #   id=oc-optimizer@cmd_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session) with the newest finished pass's hot list (labelled with its done when a newer start never finished), when the next is due (pass_timing; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent, a running pass and each released one with why (never ran, or the operator's release: its time and reason); then the fleet once-over's newest run and report. Writes nothing.,
+#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session) with the newest finished pass's hot list (labelled with its done when a newer start never finished), when the next is due (pass_timing; Program Core's paused status keeps the schedule without reporting DUE; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent, a running pass and each released one with why (never ran, or the operator's release: its time and reason); then the fleet once-over's newest run and report. Writes nothing.,
 # ]
 def cmd_status(program: str | None, as_json: bool = False) -> int:
     now = _now()

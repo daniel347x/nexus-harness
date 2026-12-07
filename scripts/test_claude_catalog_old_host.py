@@ -92,12 +92,16 @@ def yesterday(tmp_path_factory):
 def test_yesterdays_host_starts_on_this_branchs_store_and_the_new_host_repairs_its_writes(tmp_path, yesterday):
     host, rng, records = base.build(tmp_path, 21, n=60)
     base.residents(host, rng, records, count=4)  # live fields on cards
-    # A live record, so its activity-only stage is deferred (coalescing is for live records only, [ap:BQKQDF] 97(1)).
+    # H2.1-wire: P2 §3.5 explicitly maps last_activity_at into card1.turn.boundary_at. This is no longer a
+    # recency-only card change; the boundary fact is written, without changing the coalescing algorithm.
     value = dict(records[0], state='ready', owner='host', exit_code=None, archived=None)
     host.store.put('sessions', value['native_uuid'], value)
     host.monotonic.value += 0.2
-    host.store.put('sessions', value['native_uuid'], dict(value, last_activity_at=base.NOW + 5))  # deferred
-    assert host.catalog.health()['catalog_state']['deferred'] >= 1
+    before_activity = host.catalog.version
+    host.store.put('sessions', value['native_uuid'], dict(value, last_activity_at=base.NOW + 5))
+    assert host.catalog.version == before_activity + 1
+    card = base.ask(host, 'session', {'id': value['execution_id']})['row']['card1']
+    assert card['format'] == 'card/1' and card['turn']['boundary_at']['at'] == base.NOW + 5
     version = base.ask(host, 'session', {'id': value['execution_id']})['version']
     host.store.db.close()
     os.close(host.host_lock)

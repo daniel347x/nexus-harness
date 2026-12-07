@@ -533,6 +533,63 @@ def test_a_running_program_is_unchanged(meta):
     assert O.doorbell({}, {**facts_, "first_started": NOW - 3 * HOUR, "last_active": NOW}, NOW)[0] == "ring"
 
 
+@pytest.mark.parametrize("next_due", [None, NOW - HOUR, NOW + HOUR])
+def test_program_core_pause_hides_due_without_changing_the_schedule(next_due, meta, state, monkeypatch, capsys):
+    """Program Core alone owns pause; unpause brings back the same schedule, not a new two-hour clock."""
+    program = "[ap:ROOTAA]"
+    st = {"reminders": {"due": NOW - HOUR, "sent": [], "inbox": None}}
+    if next_due is not None:
+        st.update(last_start={"at": NOW - 4 * HOUR, "session": "ses_pass"},
+                  last_done={"at": NOW - 3 * HOUR, "next": next_due, "hot_list": "[ap:HOTHOT]"})
+    O.save_state(program, st)
+    path = O.state_file(program)
+    before = path.read_bytes()
+    program_view = view(status="paused", records={"quick": {"state": "running"}, "card": None})
+    meta["meta"] = FakeMeta(program_view, {"ses_live": sess("ses_live", "busy", started=NOW - 3 * HOUR)})
+    monkeypatch.setattr(O, "STATE", state)
+    monkeypatch.setattr(O, "halted", lambda: None)
+    monkeypatch.setattr(O.time, "time", lambda: NOW)
+    # Also exercise a pause observed after the sweep selected its running-program inventory.
+    monkeypatch.setattr(O, "running_programs", lambda: ([program], None))
+    sent = {"ring": [], "inbox": [], "fleet": []}
+
+    assert O.program_status(program, NOW)["timing"]["state"] == "paused"
+    assert O.cmd_status(program) == 0
+    out = capsys.readouterr().out
+    assert "paused" in out and "DUE" not in out
+    assert O.cmd_status(program, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["programs"][0]["timing"]["state"] == "paused"
+    result = O.sweep(NOW, no_fleet=True, **stubs(sent))
+    assert result["programs"][0]["action"] == "none"
+    assert not sent["ring"] and not sent["inbox"] and result["fleet"]["active"] == []
+    assert path.read_bytes() == before
+
+    program_view.status = "running"  # the owner's answer changes; no optimizer pause record is written
+    timing = O.program_status(program, NOW)["timing"]
+    assert timing["due_at"] == (next_due if next_due is not None else NOW - HOUR)
+    assert timing["state"] == ("later" if next_due and next_due > NOW else "due")
+    result = O.sweep(NOW, no_fleet=True, **stubs(sent))
+    assert result["programs"][0]["action"] == ("none" if timing["state"] == "later" else "ring")
+    if timing["state"] == "due":
+        assert len(sent["ring"]) == 1 and "🏎️ Wall-clock optimizer due" in sent["ring"][0][1]
+
+
+@pytest.mark.parametrize("records", [
+    {"quick": {"state": "done"}, "card": None},
+    {"quick": None, "card": card("halted")},
+])
+def test_program_core_pause_is_not_overridden_by_an_underlying_finished_record(records, meta, state, capsys):
+    program_view = view(status="paused", records=records)
+    meta["meta"] = FakeMeta(program_view, {"ses_live": sess("ses_live", "idle", started=NOW - 3 * HOUR)})
+    facts_ = O.program_facts("[ap:ROOTAA]")
+    assert facts_["declared"] == "paused"  # preserve Core's answer, not a second pause rule
+    assert O.finished_reason(facts_) is None
+    assert O.pass_timing({}, facts_, NOW)["state"] == "paused"
+    assert O.cmd_status("[ap:ROOTAA]") == 0
+    out = capsys.readouterr().out
+    assert "paused" in out and "finished: no pass due" not in out and "DUE" not in out
+
+
 def test_a_pass_still_busy_reads_running_though_program_core_has_no_stamp_row(meta, state, capsys):
     """Leg 6's second item: an OpenCode pass reaches Program Core with no ANALYST.wallclock role; the state file's own
     record of the start finds it, read fresh, so start refuses (exit 2), the sweep rings nothing and status says so."""

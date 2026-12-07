@@ -183,6 +183,7 @@ STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a d
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
 CLAUDE_POLL = 3.0           # seconds between host observations while --queue waits
 CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery, or a send's acknowledgement, is watched (observation only)
+OPENCODE_STEER_WAIT = 60.0  # one wall-clock budget for the default OpenCode send and delivery observation
 # A Claude steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written):
 # said so, so the keeper's relay reads "not sent" (engine.seats.batch._sent) and its line may go again, once.
 NOT_SENT_LINE = "NOT SENT: nothing of this message reached the Claude host; it may be sent again (once)."
@@ -2500,17 +2501,50 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
     return page["page_uuid"], f"sub-session {target['id']}'s page {page['page']} (it names no sub-Dock)"
 
 
+async def _opencode_call(call, seconds: float):
+    """Bound a synchronous OpenCode call without an executor's shutdown joining a blocked HTTP reader.
+    A late reply is discarded, never followed by another send or a delivery hook."""
+    import threading
+
+    if seconds <= 0:
+        raise TimeoutError
+    loop = asyncio.get_running_loop()
+    answer = loop.create_future()
+
+    def settle(value, error):
+        if not answer.done():
+            if error is not None:
+                answer.set_exception(error)
+            else:
+                answer.set_result(value)
+
+    def work():
+        try:
+            value, error = call(), None
+        except BaseException as exc:  # propagate the call's failure on the caller's loop
+            value, error = None, exc
+        try:
+            loop.call_soon_threadsafe(settle, value, error)
+        except RuntimeError:  # the command already ended at its deadline
+            pass
+
+    threading.Thread(target=work, name="OpenCode steer", daemon=True).start()
+    return await asyncio.wait_for(answer, timeout=seconds)
+
+
 # @beacon[
 #   id=oc_steer@run_opencode,
-#   slice_labels=opc-basic,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Send one labelled OpenCode steer or next-turn queue item and confirm its exact msg_ in inbox or history, not by answer text. Foreground active state controls idle-worker admission; confirmed Conductor delivery updates allowed card and queue facts while Dan's words and Manager steers retain their existing recording policy. Sending arms no completion bell.,
+#   comment=Send one labelled OpenCode steer or next-turn queue item and confirm its exact msg_ in inbox or history, not by answer text. The default send and confirmation share a 60 s wall-clock budget (_opencode_call); an explicit --deliver-wait sets the delivery observation window while sending remains bounded at 60 s. No send receipt is NOT confirmed with acceptance unknown; an accepted msg_ whose delivery watch expires is pending, never delivered or resent. Foreground active state controls idle-worker admission; confirmed Conductor delivery updates allowed card and queue facts while Dan's words and Manager steers retain their existing recording policy. Sending arms no completion bell.,
 # ]
 async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
                        nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
     """Steer one OpenCode session and confirm it by its exact message ID, optionally pinned before send.
     A Conductor relay that says it was routed here gains the close line when the text omits it.
-    Dan's words and Manager steers into a program are recorded by default (_record_by_default)."""
+    Dan's words and Manager steers into a program are recorded by default (_record_by_default).
+    The default send and delivery check share 60 s, including blocked reads and history pagination.
+    An explicit --deliver-wait keeps its delivery window; no receipt or unproved delivery is ever called delivered."""
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
@@ -2603,14 +2637,30 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         print("DRY RUN — nothing sent, nothing written.")
         return 0
 
-    code, item = oc_prompt(sid, message, delivery=delivery, metadata={"stamp": steer_stamp(message, who)},
-                           **dispatch_hook(manager or program_hooks(args), sid, "opencode"))
+    send_kw = {"delivery": delivery, "metadata": {"stamp": steer_stamp(message, who)},
+               **dispatch_hook(manager or program_hooks(args), sid, "opencode")}
+    deadline = time.monotonic() + OPENCODE_STEER_WAIT
+    try:
+        code, item = await _opencode_call(lambda: oc_prompt(sid, message, **send_kw), OPENCODE_STEER_WAIT)
+    except TimeoutError:
+        print(f"NOT confirmed — no OpenCode send receipt within {OPENCODE_STEER_WAIT:g} s. Acceptance is unknown; "
+              "inspect before retrying, do not send twice blindly.")
+        return 1
     mid = item.get("id") if isinstance(item, dict) else None
     print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
     if code != 200 or not mid:
         print("NOT confirmed — the server did not accept the send. Inspect before retrying; do not send twice blindly.")
         return 1
-    state, detail = confirm_prompt(sid, mid)
+    # CLI defaults retain Claude's 120 s without silently extending OpenCode's budget. An in-process caller
+    # supplying deliver_wait without the parser's marker has also explicitly chosen its observation window.
+    explicit_wait = getattr(args, "deliver_wait_explicit", hasattr(args, "deliver_wait"))
+    wait_s = max(0.0, args.deliver_wait) if explicit_wait else max(0.0, deadline - time.monotonic())
+    confirm = (lambda: confirm_prompt(sid, mid, wait_s=wait_s)) if explicit_wait else (
+        lambda: confirm_prompt(sid, mid))  # keep the existing quick 4 s observation on a healthy default path
+    try:
+        state, detail = await _opencode_call(confirm, wait_s)
+    except TimeoutError:
+        state, detail = "pending", f"{mid} was accepted; delivery not confirmed before the wait ended (not resent)"
     ok = state != "missing"
     print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
@@ -2636,9 +2686,17 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     return 0
 
 
+class _DeliverWait(argparse.Action):
+    """Remember an explicit observation window without changing either native backend's existing default."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.deliver_wait_explicit = True
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The command line, shared by main() and in-process callers (oc_inbox_agent sends its batches and relays through
-    it, so every label and route is this script's own)."""
+    it, so every label and route is this script's own). Keep explicit --deliver-wait distinct from backend defaults."""
     ap = argparse.ArgumentParser(description="send a message to a program's live Conductor or worker, or to a Manager "
                                              "session (--manager), labelled with its true sender")
     ap.add_argument("program", nargs="?", help="program root or current standing agent page, e.g. [ap:Y3DWY2] "
@@ -2698,10 +2756,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max", type=float, default=CLAUDE_QUEUE_MAX,
                     help=f"Claude Code targets with --queue: seconds to watch for the turn to end (default {CLAUDE_QUEUE_MAX:.0f}); "
                          "exit 2 = still mid-turn, nothing sent; exit 5 = UNKNOWN, host unavailable at the deadline, nothing sent")
-    ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT,
-                    help=f"Claude Code targets: seconds to watch a mid-turn steer's delivery, or an idle send's "
-                         f"acknowledgement (default {CLAUDE_DELIVER_WAIT:.0f}); still queued or unacknowledged after "
-                         "it = exit 0 with the receipt id, never resent")
+    ap.set_defaults(deliver_wait_explicit=False)
+    ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT, action=_DeliverWait,
+                     help=f"Claude Code targets: seconds to watch a mid-turn steer's delivery, or an idle send's "
+                          f"acknowledgement (default {CLAUDE_DELIVER_WAIT:.0f}); still queued or unacknowledged after "
+                          "it = exit 0 with the receipt id, never resent. OpenCode: an explicit delivery observation "
+                          "window; by default the existing 4 s check shares a 60 s wall-clock cap with the send")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
     ap.add_argument("--model", help="Claude Code targets: switch the same conversation to anthropic/M[#level] first "
                                     "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")

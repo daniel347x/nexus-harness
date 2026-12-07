@@ -211,7 +211,7 @@ The separate usage topic owns account observations and the pooled token diagnost
 
 ## The owner-side observer: evidence after the last boundary
 
-Part 1 §5.6 ([ap:NQ6Z23] rev 12; built by H1 R2-observer, [ap:4T4TPY]). `Runtime.reconcile_owned(view)` is the
+Part 1 §5.6 ([ap:NQ6Z23] rev 13; built by H1 R2-observer, [ap:4T4TPY], and its gone-owner rule, [ap:HF3B2L]). `Runtime.reconcile_owned(view)` is the
 one observe-and-reconcile sequence. A native boundary runs it on the live session, on the loop. Evidence that
 lands after a session's last boundary (a last line completed, a page left `more to observe`, a task finished in
 its artifact) is completed by the observer, which never runs a step of the sequence on the loop.
@@ -224,7 +224,7 @@ flowchart LR
     Frames["frames: observation unit, effect units, closing unit; ≤ 200 puts and 1 MiB, or one indivisible unit"]
     Apply["Runtime.apply_frame, one loop step: attempt, generation, records_version and record-key digests checked; files (exclusive create), capture append, agy_put_encoded"]
     Store["agy_records; triggers move agy_versions.records_version"]
-    Tick -->|"(sid, generation, attempt), reference, baseline, dues"| Worker
+    Tick -->|"(sid, generation, attempt), reference, baseline, dues; an ended generation's owner facts"| Worker
     Worker --> Shadow --> Frames
     Frames -->|"non-blocking pipe reads"| Apply --> Store
     Apply -.->|"a write between frames: the rest is void, the session stays due"| Tick
@@ -234,6 +234,13 @@ flowchart LR
   own turn or task, `observation_pending`, or attached at reconstruction and not yet observed. Due on a stat change
   once the last boundary is 10 s old, a retry (1, 2, 4 … 60 s while a run ends incomplete), `more to observe`,
   `reconciled: false`, a running task every 30 s, or adoption. A job that brings nothing new applies nothing.
+- **The obligation ends** when the facts are finished, or once the generation's owner is proved gone (rev 13,
+  P1-3). For an ended generation the worker takes `owner_evidence` first (process absent, lock free); a proved-gone
+  owner's job is due, and when it reads the transcript to its end (no `more to observe`) with facts still
+  unfinished (`prefix_ok` false, a pending reason, a running turn or task), or there is no reference or no
+  transcript, the execution record carries `observation_unavailable` for that generation, written by a closing
+  frame though nothing else changed. The watch is then gone and its backoff over; `reconstruct` seeds it gone only
+  when the stored fact names the record's generation, and `_attach` drops it for the next generation.
 - **Unfinished reads unfinished:** `Transcript.observe` writes `source.reconciled: false` with new rows or a changed
   continuity, the first of several frames carries it, and only the closing frame (or a boundary's run) sets `true`.
 - **Pages:** the observer's observation takes at most 199 rows and 512 KiB, cut after a row or a whole parallel
