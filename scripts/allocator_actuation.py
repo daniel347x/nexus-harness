@@ -136,12 +136,15 @@ def _steer_receipt(result, record) -> dict:
     evidence = [line for line in footer + result["stderr"].splitlines() if line.strip()]
     text = "\n".join(evidence)
     sid = next((m[1] for line in header if (m := re.search(r"^\s*sid:\s+(\S+)", line))), None)
+    if sid is None:
+        sid = next((m[1] for line in header
+                    if (m := re.search(r"^STEER → .*(?:\(|,\s*)((?:cc-|agy-|ses_)[^)\s,]+)\)", line))), None)
     gate = next((m[1] for line in header if (m := re.search(r"\bstatus[:=]\s*(.*)", line))), None)
     mid = re.search(r"\bmsg_[A-Za-z0-9_-]+\b", text) or MESSAGE_ID.search(text)
     mid = (mid[0] if mid[0].startswith("msg_") else mid[1]) if mid else None
     # A terminal uncertainty overrides an earlier queued receipt. A record
     # failure's generic "WAS delivered" never upgrades queued to delivered.
-    if re.search(r"✅ delivered:|delivered: Claude received message", text):
+    if re.search(r"✅ delivered:|delivered: Claude received message|✅ (?:consumed|completed): Antigravity received message", text):
         state = "delivered"
     elif "✅ acknowledged:" in text:
         state = "acknowledged"
@@ -183,7 +186,7 @@ def _steer_receipt(result, record) -> dict:
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends, classifying backend across Claude (cc-), Antigravity/Neon (agy-), and OpenCode (ses_) via rules.backend_of.,
+#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends. _steer_receipt parses both compact and legacy steer receipts and classifies backend across Claude (cc-), Antigravity/Neon (agy-), and OpenCode (ses_) via rules.backend_of.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
     """Send once as Seat allocator with --allocator, never with a borrowed session identity.

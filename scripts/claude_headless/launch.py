@@ -66,9 +66,9 @@ ROLE_POLICY_PATH = PROFILE_PATH.with_name("claude-headless-roles.json")
 
 # @beacon[
 #   id=claude-headless@role_policy,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Validates repository persona and built-in tool choices per role; stored generations retain their original policy on resume.,
+#   comment=Validates repository persona and built-in tool choices per role from startup-pinned config/claude-headless-roles.json (schema-coupled to collector_envelope); stored generations retain their original policy on resume.,
 # ]
 def role_policy(role: str, source: Path | None = None) -> dict:
     """Repository-owned tool/persona policy; resumes retain their original launch choices."""

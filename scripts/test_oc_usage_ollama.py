@@ -222,6 +222,6 @@ def test_missing_ollama_key_does_not_break_the_whole_usage_command(tmp_path, mon
     monkeypatch.setattr(oc_usage.oc_usage_kimi, "kimi_usage", ok_kimi)
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out
-    assert "🦙 Ollama Cloud" in text and "no credential saved" in text
+    assert "ollama:main" in text and "no credential saved" in text
     assert "opencode auth login ollama-cloud" in text
-    assert "🌙 Kimi Code subscription" in text
+    assert "kimi:main" in text

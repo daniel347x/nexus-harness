@@ -1232,13 +1232,13 @@ a background wait the caller started itself wakes it. So every script that leave
 (`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
 `oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
 `oc.sh claude wait`, `ask`; a Manager's normal wait notification exits 0), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
-`claude info|socket`, `view`, `view --running`, `doorbells` with an unwatched start):
+`claude info|socket`, `view --running`, `doorbells` with an unwatched start; compact `oc.sh view` omits it as a pure read):
 
 The example below is the worker/internal numeric form; a Manager notification replaces that legend with the plain
 outcome instructions above.
 
 ```
-🛎️ No doorbell: nothing will wake you when ses_… stops (a top-level session sends no completion notice of its own). If you need to know, start `bash …/oc_seat.sh wait ses_… --max 3000` before you end your turn, with Bash run_in_background: true and timeout: 3600000 · exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · 9 handed over: stop
+🛎️ No doorbell (no auto-notice): `bash …/oc_seat.sh wait ses_… --max 3000` in bg (Bash run_in_background: true, timeout: 3600000) · exit 0 done · 2 running: re-arm · 4 attn · 5 UNKNOWN · 9 handed over
 ```
 
 The bracket says why nothing will wake the caller; the command is exact (the id, socket or `--fork` form, with the

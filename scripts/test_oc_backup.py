@@ -515,6 +515,7 @@ def test_the_real_config_loads_and_names_both_roots():
     assert cfg["groups"]["M"]["library"] == {"daily": "memory", "newest": 3}
     assert cfg["library_repository"] == {"source": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
                                          "newest": 3, "level": 6}
+    assert cfg["busy_fail_minutes"]["daily"] == 60 and cfg["busy_fail_minutes"]["library"] == 180
     assert {Path(path).name for path in cfg["groups"]["I"]["windows_startup_links"]} == {
         "AHK - MoveAllWindowsToCurrentMonitor.lnk",
         "AHK - NotesDirQuickOpen.lnk",
@@ -1457,11 +1458,23 @@ def test_status_shows_the_library_and_new_groups_and_goes_red_a_day_later(lenv):
     assert any("no daily set" in p for p in late["problems"])
 
 
-def test_units_render_the_hourly_unit_and_the_daily_library_job(env):
+def test_units_render_the_hourly_unit_and_the_split_daily_library_units(env):
     rendered = ob.render_units(env.cfg)
     assert "OnCalendar=*-*-* *:05:00" in rendered["wsl-backup-1h.timer"]
     assert "backup run --tier 1h --library-catch-up" in rendered["wsl-backup-1h.service"]
-    assert "backup run --tier daily --library" in rendered["wsl-backup-daily.service"]
+    daily = rendered["wsl-backup-daily.service"]
+    assert "OnSuccess=wsl-backup-library.service" in daily
+    assert "backup run --tier daily" in daily and "--library" not in daily
+    assert "TimeoutStartSec=3600" in daily and "Nice=10" in daily and "IOSchedulingClass=idle" in daily
+    assert "ProtectSystem=full" in daily
+    library = rendered["wsl-backup-library.service"]
+    assert "wsl-backup-library.service" in ob.UNITS
+    assert "wsl-backup-library.service" not in ob.TIMERS and "wsl-backup-library.timer" not in ob.UNITS
+    assert "wsl-backup-library.timer" not in ob.TIMERS
+    assert "backup library" in library and "TimeoutStartSec=10800" in library
+    assert "Nice=10" in library and "IOSchedulingClass=idle" in library and "ProtectSystem=full" in library
+    assert f"User={env.cfg['user']}" in library and f"Group={env.cfg['user']}" in library
+    assert f"Environment=HOME={env.cfg['home']}" in library
     assert not any("@" in text for text in rendered.values())
     sudoers = (ob.HERE / "sudoers" / "91-wsl-backup").read_text()
     rule = [line for line in sudoers.splitlines() if line and not line.startswith("#")]
@@ -2060,6 +2073,135 @@ def test_units_render_the_weekly_verify(env):
     service = rendered["wsl-backup-weekly.service"]
     assert "backup verify" in service and "TimeoutStartSec=5400" in service and "@" not in service
     assert "wsl-backup-weekly.timer" in ob.TIMERS
+
+
+def test_units_install_writes_library_service_and_enables_timers_only(env, tmp_path, monkeypatch):
+    unit_dir = tmp_path / "systemd"
+    unit_dir.mkdir()
+    monkeypatch.setattr(ob, "UNIT_DIR", unit_dir)
+    sudo_calls, capture_calls, run_calls = [], [], []
+    monkeypatch.setattr(ob.history_capture_units, "install_capture_units", lambda: capture_calls.append(True))
+
+    def fake_sudo(*command, input_text=None):
+        sudo_calls.append((command, input_text))
+        if command[0] == "tee":
+            Path(command[1]).write_text(input_text, encoding="utf-8")
+        return ""
+
+    def fake_run(argv, **kwargs):
+        run_calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="Result=success\n", stderr="")
+
+    monkeypatch.setattr(ob, "_sudo", fake_sudo)
+    monkeypatch.setattr(ob.subprocess, "run", fake_run)
+    assert ob.units(env.cfg, install=True) == 0
+    assert capture_calls == [True]
+    written = {Path(cmd[1]).name for cmd, _ in sudo_calls if cmd[0] == "tee"}
+    assert "wsl-backup-daily.service" in written and "wsl-backup-library.service" in written
+    assert written == set(ob.UNITS)
+    assert ("systemctl", "daemon-reload") in [cmd for cmd, _ in sudo_calls]
+    enables = [cmd for cmd, _ in sudo_calls if cmd[:3] == ("systemctl", "enable", "--now")]
+    assert enables == [("systemctl", "enable", "--now", *ob.TIMERS)]
+    shown = [argv[2] for argv in run_calls if argv[:2] == ["systemctl", "show"]]
+    assert "wsl-backup-library.service" in shown and "wsl-backup-daily.service" in shown
+
+
+def test_standalone_library_command_uses_lock_and_three_hour_busy_window(lenv, monkeypatch):
+    prepare(lenv)
+    run(lenv, "15m", 7)
+    assert ob.main(["--config", lenv.cfg["_path"], "library"]) == 0
+    last_ok = json.loads((lenv.root / "receipts/library-last-success.json").read_text(encoding="utf-8"))
+    assert last_ok["outcome"] == "ok" and last_ok["job"] == "library"
+    current = json.loads((lenv.root / "receipts/current-run.json").read_text(encoding="utf-8"))
+    assert current["state"] == "finished" and current["tier"] == "library"
+    assert not any(p.name.startswith("K-") for p in lenv.lib.rglob("*"))
+    # While wsl-backup-library.service holds the lock inside its 3-hour window, 15m skips cleanly and status stays ok.
+    lock_file = lenv.state / "run.lock"
+    now = T0 + timedelta(minutes=130)
+    with ob.run_lock(lenv.cfg, 0, "library") as lock:
+        assert lock["busy"] is False
+        started = (now - timedelta(minutes=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fd = os.open(lock_file, os.O_RDWR)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"pid": 1, "tier": "library", "started_at": started}).encode(), 0)
+        os.close(fd)
+        monkeypatch.setattr(ob, "utc_now", lambda: now)
+        code, entry = ob.run_snapshot(lenv.cfg, "15m", now=now)
+        assert code == 0 and entry["outcome"] == "skipped" and entry["expected"]
+        stuck = (now - timedelta(minutes=190)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fd = os.open(lock_file, os.O_RDWR)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"pid": 1, "tier": "library", "started_at": stuck}).encode(), 0)
+        os.close(fd)
+        code, entry = ob.run_snapshot(lenv.cfg, "15m", now=now)
+        assert code == ob.EXIT_FAILED and "limit 180" in entry["error"]
+    receipts = lenv.root / "receipts"
+    ob.write_json_atomic(receipts / "last-run.json", {"outcome": "skipped"})
+    finished = json.loads((receipts / "last-success.json").read_text(encoding="utf-8"))["finished_at"]
+    done = datetime.strptime(finished, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    ob.write_json_atomic(receipts / "current-run.json",
+                         {"state": "running", "tier": "library", "started_at": ob.iso(done + timedelta(minutes=5))})
+    busy = ob.status_report(lenv.cfg, now=done + timedelta(minutes=125))
+    assert busy["state"] == "ok", busy["problems"]
+    assert busy["in_progress"]["tier"] == "library"
+    late = ob.status_report(lenv.cfg, now=done + timedelta(minutes=195))
+    assert late["state"] == "red" and any("has not finished" in p and "limit 180" in p for p in late["problems"])
+
+
+@pytest.mark.parametrize("result", ["timeout", "exit-code", "success"])
+def test_status_reads_library_unit_result_beside_good_receipts(env, monkeypatch, result):
+    three_runs(env)
+    calls = backup_unit_read(monkeypatch, result, unit="library")
+    report = ob.status_report(env.cfg, now=T0 + timedelta(minutes=5))
+    assert report["state"] == ("ok" if result == "success" else "red"), report["problems"]
+    unit = report["units"]["wsl-backup-library.service"]
+    assert unit["result"] == result and unit["started_at"] == "2026-11-24T10:14:00Z"
+    assert unit["duration_seconds"] == 120 and unit["memory_peak_bytes"] == 64058990592
+    assert unit["recovered_at"] is None
+    assert "wsl-backup-library.service" in calls[0]
+    assert any("wsl-backup-library.service" in p and result in p for p in report["problems"]) == (result != "success")
+
+
+def test_failed_library_unit_clears_only_after_newer_good_library_receipt(env, monkeypatch):
+    three_runs(env)
+    backup_unit_read(monkeypatch, "timeout", unit="library")
+    now = T0 + timedelta(minutes=10)
+    # Earlier Library success, or newer daily/15m runs, or skipped/refused Library runs do not clear the failure.
+    ob.record_run(env.root, {"job": "library", "outcome": "ok", "started_at": ob.iso(T0 - timedelta(hours=2)),
+                             "finished_at": ob.iso(T0 - timedelta(hours=1))}, "library-")
+    ob.record_run(env.root, {"outcome": "ok", "tier": "daily", "started_at": ob.iso(T0 + timedelta(minutes=2)),
+                             "finished_at": ob.iso(T0 + timedelta(minutes=4))})
+    ob.record_run(env.root, {"job": "library", "outcome": "refused", "started_at": ob.iso(T0 + timedelta(minutes=5)),
+                             "finished_at": ob.iso(T0 + timedelta(minutes=6))}, "library-")
+    assert ob.status_report(env.cfg, now=now)["state"] == "red"
+    # A newer good Library receipt clears the timed-out wsl-backup-library.service without reset-failed.
+    recovered = ob.iso(T0 + timedelta(minutes=9))
+    ob.record_run(env.root, {"job": "library", "outcome": "ok", "started_at": ob.iso(T0 + timedelta(minutes=7)),
+                             "finished_at": recovered}, "library-")
+    report = ob.status_report(env.cfg, now=now)
+    assert report["state"] == "ok", report["problems"]
+    assert report["units"]["wsl-backup-library.service"]["recovered_at"] == recovered
+    # Even if library-last-success.json is missing, the runs.jsonl entry carrying job=library still clears it.
+    (env.root / "receipts/library-last-success.json").unlink()
+    report_from_log = ob.status_report(env.cfg, now=now)
+    assert report_from_log["state"] == "ok", report_from_log["problems"]
+    assert report_from_log["units"]["wsl-backup-library.service"]["recovered_at"] == recovered
+
+
+def test_never_run_library_unit_stays_green(env, monkeypatch):
+    three_runs(env)
+    output = (
+        "Id=wsl-backup-library.service\nLoadState=loaded\nActiveState=inactive\nResult=success\n"
+        "ExecMainStartTimestamp=\nExecMainExitTimestamp=\n"
+        "ExecMainStartTimestampMonotonic=0\nExecMainExitTimestampMonotonic=0\n"
+        "MemoryPeak=[not set]\n"
+    )
+    monkeypatch.setattr(ob, "_run_capture", lambda *args, **kwargs: (0, output.encode(), b""))
+    report = ob.status_report(env.cfg, now=T0 + timedelta(minutes=5))
+    assert report["state"] == "ok", report["problems"]
+    unit = report["units"]["wsl-backup-library.service"]
+    assert unit == {"result": "success", "started_at": None, "duration_seconds": None,
+                    "memory_peak_bytes": None, "recovered_at": None}
 
 
 def test_verify_reads_the_library_sets_and_catches_a_bad_export(lenv):

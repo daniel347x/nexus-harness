@@ -1008,7 +1008,46 @@ def test_plain_usage_uses_the_account_aware_chatgpt_read(monkeypatch, capsys):
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {})  # keep this legacy-shape test offline
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["claude"]["ok"] and data["chatgpt"]["account"]["label"] == "work"
+    assert set(data) == {"subscriptions"}
+    by_id = {row["id"]: row for row in data["subscriptions"]["accounts"]}
+    assert by_id["claude:personal"]["ok"] and by_id["chatgpt:work"]["account"]["label"] == "work"
+
+
+def test_default_text_is_compact_table_with_cap_line_and_verbose_detail(monkeypatch, capsys):
+    import oc_subscriptions as subs
+    readings = [
+        {
+            "id": "claude:personal", "provider": "claude",
+            "account": {"label": "personal", "active": True, "plan": "default_claude_max_20x"},
+            "ok": True, "status": "ok", "stale": False, "age_seconds": 29, "error": None,
+            "windows": [{
+                "id": "weekly", "label": "weekly", "unit": "percent", "percent_used": 81, "resets_at": NOW + 3600,
+                "pace": {"state": "hot", "line_per_hour": 0.092, "projected_percent_at_reset": {"h24": 834.1}},
+            }],
+            "balances": [{"id": "extra_usage", "kind": "spend_cap", "enabled": False, "remaining": None, "currency": "USD"}],
+            "banked_resets": [{"count": 2}], "models": None, "peak": None, "notes": [],
+        },
+        {
+            "id": "ledger:go", "provider": "ledger",
+            "account": {"label": "go", "active": None},
+            "ok": False, "status": "disabled", "stale": False, "age_seconds": None, "error": None,
+            "windows": [], "balances": [], "banked_resets": None, "models": None, "peak": None, "notes": [],
+        },
+    ]
+    compact = "\n".join(oc_usage._render_compact_table(readings, {}))
+    assert "claude:personal *" in compact
+    assert "wk 81%" in compact and "[hot, line 0.09/h →834%]" in compact and "2 banked" in compact
+    assert "+1 more disabled · --verbose" in compact
+    assert "ledger:go" not in compact
+    assert "Opus: no separate limit" not in compact
+    raw_claude = {
+        "ok": True, "plan": "default_claude_max_20x", "account": {"label": "personal", "epoch": 1, "identity": "a" * 24},
+        "windows": [{"label": "weekly", "percent": 81, "resets_at": NOW + 3600}],
+    }
+    verbose = "\n".join(oc_usage._render_subscription_blocks(readings, {"claude:personal": raw_claude}))
+    assert "Usage-ledger estimate · go · disabled" in verbose
+    assert "Opus: no separate limit" in verbose
+    assert subs is not None
 
 
 def test_provider_claude_reads_only_claude(monkeypatch, capsys):

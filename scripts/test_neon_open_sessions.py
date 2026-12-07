@@ -1,4 +1,4 @@
-"""The login counter is a native process reading; host cards only supply names."""
+"""The login counter groups native session identities; raw process counts still decide sign-in."""
 import json
 from pathlib import Path
 
@@ -86,6 +86,7 @@ def test_program_name_is_a_keyed_card_read_and_a_local_phrase(tmp_path):
     programs = Programs()
     result = nc.open_sessions(proc=tmp_path, connect=lambda **_: host, programs=programs)
     assert result["count"] == 2  # Stored gone cannot erase either live process.
+    assert result["sessionCount"] == 1
     assert len(host.calls) == 1  # Two PIDs, one exact stored identity; never list or changes.
     assert all(row["program"] == "[ap:PROG01]" and row["label"] == "The actual program phrase"
                and row["onHostList"] is True for row in result["sessions"])
@@ -144,6 +145,25 @@ def test_missing_environment_does_not_hide_a_native_process(tmp_path):
     folder = process(tmp_path, 10, ["/bin/agy", "acp"])
     (folder / "environ").unlink()
     assert nc.open_sessions(proc=tmp_path)["count"] == 1
+
+
+def test_session_count_groups_ids_but_each_unidentified_process_stays_visible(tmp_path):
+    process(tmp_path, 10, ["agy", "acp"], EID)
+    process(tmp_path, 11, ["/bin/agy", "acp"], EID)
+    process(tmp_path, 12, ["agy", "acp"], OTHER)
+    process(tmp_path, 13, ["agy", "acp"])
+    missing = process(tmp_path, 14, ["agy", "acp"], EID)
+    (missing / "environ").unlink()
+    process(tmp_path, 15, ["agy", "acp"], "not an execution id")
+    result = nc.open_sessions(proc=tmp_path, with_names=False)
+    assert result["count"] == 6 and result["sessionCount"] == 5
+    assert len(result["sessions"]) == 6
+    assert sum(row["execution_id"] is None for row in result["sessions"]) == 3
+
+
+def test_session_zero_is_independent_of_retained_host_records(tmp_path):
+    result = nc.open_sessions(proc=tmp_path, connect=lambda **_: pytest.fail("no host needed"))
+    assert result["count"] == 0 and result["sessionCount"] == 0
 
 
 def test_waiter_command_lines_reuse_the_process_reader(tmp_path, monkeypatch):

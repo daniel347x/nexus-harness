@@ -11,7 +11,7 @@ import sys
 import time
 import urllib.request
 
-from oc_common import WorkflowyHTTP
+from oc_common import WorkflowyHTTP, cap_list
 from oc_pins import SessionPins
 from program_cards import ProgramCards, GROUPS, GROUP_TITLES, core_of, group, pauses
 import oc_seal_ledger
@@ -119,15 +119,35 @@ def parser():
     mark.add_argument('--keep', nargs='+', metavar='CORE', help='mark existing stars Keep')
     mark.add_argument('--unkeep', nargs='+', metavar='CORE', help='remove the Keep mark')
     p.add_argument('--sync', action='store_true', help='heal every favorite from Workflowy in one bounded throwaway process')
-    p.add_argument('--json', action='store_true', help='emit the popup’s API envelope, with the full cleared entries when clearing')
+    p.add_argument('--all', action='store_true', help='include finished and forgettable programs (and their full card bodies in --json)')
+    p.add_argument('--json', action='store_true', help='emit compact groups JSON (omits finished bodies unless --all), with cleared entries when clearing')
     return p
+
+
+_FORGETTABLE_BODY_KEYS = ('purpose', 'progress', 'result', 'reports', 'owed')
+_JSON_KEEP_KEYS = ('schemaVersion', 'as_of', 'groups', 'cleared')
+
+
+def _compact_json(data, *, include_all=False):
+    """CLI JSON envelope: keep groups (and cleared), drop App-internal polling extras and finished card bodies unless --all."""
+    out = {k: data[k] for k in _JSON_KEEP_KEYS if k in data}
+    groups = []
+    for g in data.get('groups') or []:
+        if g.get('key') == 'forgettable' and not include_all:
+            programs = [{k: v for k, v in row.items() if k not in _FORGETTABLE_BODY_KEYS}
+                        for row in g.get('programs') or []]
+            groups.append({**g, 'programs': programs})
+        else:
+            groups.append(g)
+    out['groups'] = groups
+    return out
 
 
 # @beacon[
 #   id=oc-starred@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The agent twin of Cards: pane first or active local stars in timestamp/key order with cards/seals, boom liveness and Program Core's pause (program_cards.pauses) through the one group rule, so a paused program is in Paused and --clear (forgettable only) never clears its star; Keep/unkeep/Clear use SessionPins directly, whose program Clear retains exact metadata for restar. No confirmation; bounded throwaway sync heals active favorites without stale overwrite. --json Clear reports each removed star's whole entry (mark, notes and every other field), the exact Undo evidence, beside the unchanged view.,
+#   comment=The agent twin of Cards: pane first or active local stars in timestamp/key order with cards/seals, boom liveness and Program Core's pause through the one group rule; default text collapses Finished and forgettable to one cap_list line (--all expands); --json drops App-internal seals/reports/card_cores extras and finished card bodies unless --all, keeping full cleared Undo entries. Keep/unkeep/Clear use SessionPins directly.,
 # ]
 async def run(args):
     pins = SessionPins()
@@ -154,17 +174,23 @@ async def run(args):
             for row in cleared:
                 print(f'Cleared {row["core"]} · pinned_at {row["pinned_at"]}')
     if args.json:
-        print(json.dumps(data, ensure_ascii=False))
+        print(json.dumps(_compact_json(data, include_all=args.all), ensure_ascii=False))
     else:
         print('⭐ Favorites · ' + ' · '.join(f'{GROUP_TITLES[GROUPS.index(g["key"])]}: {len(g["programs"])}' for g in data['groups']))
         for g in data['groups']:
             if not g['programs']:
                 continue
             print('\n' + GROUP_TITLES[GROUPS.index(g['key'])])
-            for row in g['programs']:
+            if g['key'] == 'forgettable':
+                shown, more = cap_list(g['programs'], None if args.all else 0, noun='finished', flag='--all')
+            else:
+                shown, more = g['programs'], None
+            for row in shown:
                 print(f'  {row["root"]} · {row["title"]} · {row["reason"]}')
                 for item in (row.get('owed') or {}).get('items') or []:
                     print('    ' + item)
+            if more:
+                print('  ' + more)
     return 0
 
 

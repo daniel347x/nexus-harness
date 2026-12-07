@@ -93,7 +93,8 @@ def test_an_idle_dispatched_seat_is_refused_unless_force(env):
     env.sessions = [s]
     code, out = steer(env, sid=s["id"])
     assert code == 1 and "the worker is idle" in out and env.sent == []
-    assert "WORKER" in out and "top-level" in out and "oc.sh seat resume" in out and "[ap:SOCK01]" in out
+    assert f"STEER → worker [ap:SOCK01] in {PROG} ({s['id']})" in out and "oc.sh seat resume" in out
+    assert TEXT not in out and "=" * 10 not in out and "-" * 10 not in out
     code, out = steer(env, sid=s["id"], force=True)
     assert code == 0, out
     assert oc_steer.WORKER_REMINDER in env.sent[0][1]
@@ -129,7 +130,7 @@ def test_a_busy_dispatched_seat_gets_the_reminder_and_the_record_lands_under_its
     sid, message, delivery = env.sent[0]
     assert sid == s["id"] and delivery == "steer" and oc_steer.WORKER_REMINDER in message
     assert env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
-    assert "its session metadata" in out
+    assert f"STEER → worker [ap:SOCK01] in {PROG} ({s['id']})" in out and "📨 recorded under [ap:SOCK01]" in out
 
 
 def test_dans_and_manager_words_record_under_the_workers_socket_without_the_flag(env, monkeypatch):
@@ -139,11 +140,11 @@ def test_dans_and_manager_words_record_under_the_workers_socket_without_the_flag
     code, out = steer(env, sid=s["id"])                                       # Dan's ruling relayed, no --record
     assert code == 0, out
     assert env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
-    assert "record: under socket [ap:SOCK01]" in out and "· recorded (Dan's words always are)" in out
+    assert "📨 recorded under [ap:SOCK01]" in out and "Dan rules · relayed by Manager-Session-183" in out
     assert oc_steer.dans_words(env.recorded[0][0][4])
     monkeypatch.setattr(oc_steer, "identify", lambda: dict(MANAGER))
     code, out = steer(env, sid=s["id"], rules=False, asks=True)               # the Manager's own words
-    assert code == 0 and len(env.recorded) == 2 and "· recorded (Manager steers always are)" in out, out
+    assert code == 0 and len(env.recorded) == 2 and "📨 recorded under [ap:SOCK01]" in out, out
     assert env.recorded[1][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
     assert not oc_steer.dans_words(env.recorded[1][0][4])
     caller = {"kind": "conductor", "conversation": "ses_caller", "label": "Conductor -003 of [ap:PROG01]",
@@ -162,7 +163,7 @@ def test_manager_and_fork_words_record_by_default_into_an_opencode_conductor(env
               "stamp": session, "label": "session ses_caller"}
     monkeypatch.setattr(oc_steer, "identify", lambda: sender)
     code, out = steer(env, sid=c["id"], session=session, rules=False, asks=True)
-    assert code == 0 and "· recorded (Manager steers always are)" in out, out
+    assert code == 0 and "📨 recorded under" in out, out
     assert len(env.recorded) == 1 and env.recorded[0][1]["parent"] == PROG
     message = env.recorded[0][0][4]
     assert message.startswith("session ses_caller writes:" if fork else f"Manager-Session-{session} writes:")
@@ -221,7 +222,7 @@ def test_the_inbox_agent_rules_a_program_only_under_dans_standing_permission(env
     (sid, message, _), = env.sent
     assert sid == c["id"] and message == (f"Inbox-001 rules, under [ap:9YT8P2]: {TEXT} (from Inbox-001, not Dan; "
                                           "reply with oc.sh steer --manager)")
-    assert "kind: Inbox-001 rules, under [ap:9YT8P2] · its own, under Dan's standing permission" in out
+    assert "Inbox-001 rules, under [ap:9YT8P2] · its own, under Dan's standing permission" in out
     assert env.stamps[-1]["kind"] == "relay"
     for under in (None, "[ap:OTHER1]"):                    # any other ruling from it: refused, nothing sent
         code, out = steer(env, sid=c["id"], session=None, under=under)
@@ -269,8 +270,8 @@ def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch, alloca
                        "steer --manager 260-a)")
     if allocator:
         assert env.stamps == [{"v": 1, "kind": "steer", "sender": "allocator", "sender_kind": "allocator"}]
-    assert "taken at its next step boundary" in out and "🛎️" not in out and not env.resumed
-    assert env.recorded[0][1]["parent"] == "dock-260" and "WORKER" not in out
+    assert "✅ delivered:" in out and "🛎️" not in out and not env.resumed
+    assert env.recorded[0][1]["parent"] == "dock-260" and "WORKER" not in out and TEXT not in out
     code, out = steer(env, sid=mgr["id"], session="259")                 # --sid on it: the same rules
     assert code == 0 and len(env.sent) == 2, out
     assert env.sent[-1][0] == mgr["id"]
@@ -698,9 +699,9 @@ def test_an_open_page_still_tagged_mgr_inbox_receives_nothing_bare_manager_reach
     assert sid == mgrs["260"]["id"]
     assert message == (f"Conductor -003 of {PROG} writes: {TEXT} (from Conductor -003 of {PROG}, not Dan; reply with "
                        f'oc.sh steer "{PROG}")')
-    assert "conversation: the Manager on duty: the current primary, as no inbox agent covers" in out
+    assert f"STEER → Manager-Session-260 ({mgrs['260']['id']})" in out
     assert "#mgr-inbox" not in out and "several inboxes" not in out and "program inbox" not in out
-    assert f"record: in 📁 Working notes of {PROG} (always, from a non-Manager sender)" in out
+    assert f"📨 recorded under 📁 Working notes of {PROG}" in out
     (args, kwargs), = env.recorded
     assert kwargs["parent"] == "wn-uuid"
     assert kwargs["name"].startswith(f"📨 Steer · for the Manager (Manager-Session-260) · from Conductor -003 of {PROG}")
@@ -718,7 +719,7 @@ def test_an_overdue_or_stopped_inbox_agent_falls_back_to_the_primary_directly(en
     assert code == 0, out
     assert [s for s, _, _ in env.sent] == [mgrs["260"]["id"]]          # no #mgr-inbox sub-session step
     if manager == "current":
-        assert (f"conversation: the Manager on duty: the current primary, as the inbox agent does not cover ({status}: "
+        assert (f"⚠️  the current primary, as the inbox agent does not cover ({status}: "
                 "item 3 from worker waits for its disposition since 07:00 UTC)") in out
 
 
@@ -856,7 +857,7 @@ def test_manager_primary_reaches_the_current_primary_from_either_special_kind(en
     assert sid == mgrs["260"]["id"]                       # never the inbox, whichever primary the sender belongs to
     assert message == (f"Manager-Session-{sender} writes: {TEXT} (from Manager-Session-{sender}, not Dan; reply with "
                        f"oc.sh steer --manager {sender})")
-    assert "conversation: the current primary (`--manager primary`)" in out and "several" not in out
+    assert f"STEER → Manager-Session-260 ({mgrs['260']['id']})" in out and "several" not in out
 
 
 def test_manager_primary_and_bare_manager_from_a_conductor_both_reach_the_primary(env, monkeypatch):
@@ -871,7 +872,7 @@ def test_with_no_live_primary_nothing_falls_back_to_a_sub_session(env, monkeypat
     special_world(env, monkeypatch, manager_caller("259-b"), primary=False)
     code, out = steer(env, program=None, manager="primary", session="259-b", rules=False, asks=True)
     assert code == 1 and env.sent == [] and env.recorded == []
-    assert "STEER → the current primary   from Manager-Session-259-b" in out
+    assert "STEER → the current primary · from Manager-Session-259-b" in out
     assert "no conversation carries Manager-Session-260" in out
     assert "keep the message, say it in your own chat, and send it again at your next wake. Nothing sent." in out
     special_world(env, monkeypatch, CONDUCTOR, primary=False)
@@ -895,7 +896,7 @@ def test_a_worker_or_helper_messages_the_manager_as_itself_recorded_under_its_so
     assert code == 0, out
     sid, message, _ = env.sent[0]
     assert sid == mgrs["260"]["id"] and message.startswith(f"{label} writes: {TEXT} (from {label}, not Dan; reply with ")
-    assert f"record: in its socket {home} (always, from a non-Manager sender)" in out
+    assert f"📨 recorded under its socket {home}" in out
     (args, kwargs), = env.recorded
     assert kwargs["parent"] == home and f"from {label}" in kwargs["name"]
     code, out = ask_manager(env, manager="primary")

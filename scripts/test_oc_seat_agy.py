@@ -351,7 +351,10 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
 
     assert oc_seat.main(["info", eid]) == 0
     info = capsys.readouterr().out
-    assert "native-not-the-host-uuid" in info and "No completed native invocation" in info
+    assert "No completed native invocation" in info and "--- diagnostics ---" not in info
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
+    diag = capsys.readouterr().out
+    assert "native-not-the-host-uuid" in diag and "--- diagnostics ---" in diag
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 2
     assert f"{oc_doorbell.SEAT} wait {eid} --max 3000" in capsys.readouterr().out
     assert oc_seat.main(["socket", SOCKET]) == 0
@@ -459,7 +462,7 @@ def test_required_incomplete_delivery_is_never_success(host, delivery_state, cap
         {"result_id": "result-1", "tool_call_id": "call-1", "source_bytes": 323239,
          "state": delivery_state, "reason": "No consuming invocation proof"}]})
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
-    assert oc_seat.main(["info", eid]) == 0
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
     output = capsys.readouterr().out
     assert delivery_state in output and "call-1" in output and "323239" in output
 
