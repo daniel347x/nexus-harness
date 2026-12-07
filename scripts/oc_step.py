@@ -7,12 +7,13 @@ import asyncio
 import json
 import sys
 
-from conductor_bookkeeping import BookkeepingError, BookkeepingRuntime, execute_step, plan_step
+from conductor_bookkeeping import BookkeepingError, BookkeepingRuntime, execute_step, pack_finished, plan_step
 
 
 def parser():
     command = argparse.ArgumentParser(description=__doc__)
-    command.add_argument("page", help="The one authored return page, by AP-ID or UUID")
+    command.add_argument("page", nargs="?", help="The one authored return page, by AP-ID or UUID")
+    command.add_argument("--pack", action="store_true", help="Run the daily bookkeeping cut and Library pack without a return page")
     command.add_argument("--max", dest="max_s", type=int, help="Pass this many seconds unchanged to each existing wait owner")
     command.add_argument("--dry-run", action="store_true", help="Print the read-only plan; write and start nothing")
     command.add_argument("--json", action="store_true", help="Print the same plan or receipt as JSON")
@@ -20,6 +21,8 @@ def parser():
 
 
 def exit_code(receipt):
+    if receipt.get("kind") == "pack":
+        return 0 if receipt["ok"] else 4
     if receipt.get("kind") == "step" and "outcome" not in receipt:
         return 0
     return {"completed": 0, "still running": 3, "unknown": 3, "failed": 4,
@@ -27,6 +30,9 @@ def exit_code(receipt):
 
 
 async def run(args, *, runtime=None):
+    if args.pack:
+        return await asyncio.to_thread(pack_finished, dry_run=args.dry_run,
+                                       directory=getattr(runtime, "journal_directory", None))
     async def carry(owner):
         operation = plan_step if args.dry_run else execute_step
         return await operation(args.page, runtime=owner, max_s=args.max_s)
@@ -42,6 +48,16 @@ async def run(args, *, runtime=None):
 
 
 def render(receipt):
+    if receipt.get("kind") == "pack":
+        state = "dry run" if receipt["dry_run"] else "completed" if receipt["ok"] else "failed"
+        lines = [f"Conductor bookkeeping pack: {state}",
+                 f"Inputs cut: {receipt['cut']} · folders packed: {receipt['packed']} · abandoned: {receipt['abandoned']}",
+                 f"Skipped locked operations: {receipt['skipped_locked']}",
+                 f"Unreadable seal holds: {receipt['held_unreadable_seal']}"]
+        lines += [f"Library pack: {item['path']}" for item in receipt["archives"]]
+        if receipt["error"]:
+            lines.append(receipt["error"])
+        return "\n".join(lines)
     if "outcome" not in receipt:
         return "Dry run: no effects.\n" + json.dumps(receipt, ensure_ascii=False, indent=2)
     lines = [f"Conductor step: {receipt['outcome']} · {receipt['operation']}",
@@ -78,11 +94,14 @@ def render(receipt):
 #   id=oc-step@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The public step command executes by default or prints the same read-only plan on dry run; expose honest native wait outcomes receipts return coverage and exact re-arms without deciding the next job.,
+#   comment=Execute the authored step or replay its stored final receipt, with a read-only plan on dry run; --pack instead runs the daily bookkeeping cut and verified Library pack without opening Workflowy. Preserve native wait outcomes coverage and exact re-arms without deciding the next job.,
 # ]
 def main(argv=None):
-    """The CLI is an adapter; the shared engine owns every form and state effect."""
-    args = parser().parse_args(argv)
+    """Adapt authored steps and the daily store pass to the shared engine."""
+    command = parser()
+    args = command.parse_args(argv)
+    if not args.pack and not args.page:
+        command.error("the following arguments are required: page (unless --pack is given)")
     try:
         receipt = asyncio.run(run(args))
     except BookkeepingError as error:

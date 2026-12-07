@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The daily store census (P4 [ap:4DPUFC] rev 2.6).
+"""The daily store census (P4 [ap:4DPUFC] rev 2.6 plus the rev 2.7 activation clocks).
 
 One limits table; headers, allocated folder bytes, /proc RSS and owners' records.
 No live SQLite connection. Only --tables opens SQLite, on a temporary backup copy.
@@ -356,10 +356,10 @@ def map_reading(record, repo, now):
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure the one limits table and every top-level entry at idle I/O priority: SQLite headers only, one allocated-byte walk including bare-UUID Claude run folders, executable-path RSS, owners' atomic records, every installed backup unit and 24 hours of vitals. Absent folders count zero; missing status sources and pre-H1 counts never invent activation. Weekly dbstat is a separate backup-only step.,
+#   comment=Measure the one limits table and every top-level entry at idle priority: headers, allocated-byte walks, executable-path RSS, owners' records, installed backup units and vitals. Latch first-observation clocks in reports; N1 needs forget_neon in host health, S3 needs the snapshot store absent with snapshots false published. Missing evidence stays pending. Weekly dbstat is a separate backup-only step.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None):
-    """Measure paths and installed units as they exist, without opening SQLite or inventing activation clocks."""
+    """Measure read-only inputs and latch only observed activation evidence in the existing daily report."""
     home, proc, now = Path(home or Path.home()), Path(proc or "/proc"), time.time() if now is None else now
     previous = previous or {}
     supplied = sources is not None
@@ -387,13 +387,28 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     trees = _Trees(roots, targets)
     activations = dict(previous.get("activations") or {})
     activations.update(cache.get("activations") or {})
-    if any((line.get("source") or {}).get("type") in {"lifecycle", "vitals_loop"} for line in lines):
+    activation_names = {(line.get("judged_from") or {}).get("activation") for line in lines
+                        if isinstance(line.get("judged_from"), dict)}
+    if "N1" in activation_names or any(
+            (line.get("source") or {}).get("type") in {"lifecycle", "vitals_loop"} for line in lines):
         health = source("health", _host_health, {})
         antigravity = health.get("antigravity")
         if isinstance(antigravity, dict) and isinstance(antigravity.get("observer"), dict):
             activations.setdefault("H1", stamp(now))
         if isinstance(health.get("lifecycle"), dict):
             activations.setdefault("H2", stamp(now))
+        if "forget_neon" in (health.get("implemented") or []):
+            activations.setdefault("N1", stamp(now))
+    if "S3" in activation_names:
+        published = source("opencode_config", lambda: _json(HERE.parent / "config/opencode.json"), {})
+        if isinstance(published, dict) and published.get("snapshots") is False:
+            snapshot = home / ".local/share/opencode/snapshot"
+            try:
+                snapshot.lstat()
+            except FileNotFoundError:
+                activations.setdefault("S3", stamp(now))
+            except OSError as error:
+                errors["S3"] = f"{type(error).__name__}: {error}"
     # A path is a status source, not a second registry. The first observed activation stays in the reports.
     records = {}
     for line in lines:
@@ -403,7 +418,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
             records[line["id"]] = record
             activation = spec.get("activation") or ("C11.1" if spec.get("type") == "map" else None)
             if record and activation and epoch(record.get("at")) is not None:
-                activations.setdefault(activation, record["at"])
+                activations.setdefault(activation, stamp(now))
             if line["id"] == "history:trim" and record and epoch(record.get("last_trim_at")) is not None:
                 activations.setdefault("S1:first_trim", record["last_trim_at"])
     result = []
@@ -542,6 +557,8 @@ def _causes(line, now, baseline):
     found = []
     detail = {"owner": line["owner"], "value": value, "line": limit, "file_bytes": line.get("file_bytes"),
               "seven_days_earlier": baseline[1] if baseline else None, "projection": None}
+    if line.get("after_arrival") is True:
+        detail["after_arrival"] = True
     if line["kind"] == "sqlite":
         detail["tables_command"] = f"oc.sh census --tables {line['id']}"
     for key in ("rule", "record", "missing", "rule_missing", "duration_seconds", "memory_peak",
@@ -599,9 +616,10 @@ def _causes(line, now, baseline):
 #   id=oc-census@judge,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Judge every configured line by its way and activation clock, retaining once-per-subject/revision/reason causes in the census report. Windowed stores check their rule, slow stores alone check seven-day growth and the 90-day projection; unknown is never a claim that an open cause cleared.,
+#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report; unobserved legs read pending activation. Windowed stores check their rule, slow stores alone check growth and projection; unknown never clears an open cause. Only a literal after_arrival true on the line enters item detail, with no arrival registry.,
 # ]
 def judge(config, measured, *, previous=None, history=(), now=None):
+    """Derive keyed causes and the intake detail, including only an explicitly declared arrival flag."""
     now = time.time() if now is None else now
     previous = previous or {}
     old_items = {tuple(item["key"]): item for item in previous.get("items", [])}
@@ -618,7 +636,7 @@ def judge(config, measured, *, previous=None, history=(), now=None):
         start = _judged_at(line, measured.get("activations") or {})
         line["judged_at"] = stamp(start) if start else None
         if start is None:
-            line["judgment"] = "awaiting activation"
+            line["judgment"] = "pending activation"
         elif now < start:
             line["judgment"] = "not yet judged"
         else:

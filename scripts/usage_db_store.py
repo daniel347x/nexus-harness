@@ -101,12 +101,103 @@ LINES_TABLE_SQL = (
     "CREATE INDEX IF NOT EXISTS session_lines_program ON session_lines(program_root, line)",
 )
 
+# One aggregate table. The narrow quota witnesses have no call ids, tokens or
+# content: [timestamp, list-price cost, usage_known, optional token total].
+# Token totals are needed only for the existing stale XAI quota estimate.
+# They preserve both the
+# greedy first-use walk and a quota window cutting through a retired UTC day.
+DAILY_KEYS = ("day", "provider", "model", "program_root", "seat_role", "billing_account")
+DAILY_SUMS = (
+    "calls", "turns", "tool_calls", "tap_observations", "refusals", "call_tools",
+    "input_uncached", "cache_read", "cache_write", "output", "reasoning",
+    "reasoning_null", "unknown_usage", "unpriced_calls", "context_tokens", "context_count",
+    "no_start", "long_calls", "model_seconds", "unmatched_tap_count",
+)
+DAILY_COSTS = ("source_cost_usd", "api_proxy_usd", "glm_credits", "glm_peak_credits", "glm_offpeak_credits")
+DAILY_CLOCKS = ("first_call", "last_call", "first_allowance", "last_allowance", "first_at", "last_at")
+DAILY_COLUMNS = {
+    "day": "REAL NOT NULL",
+    **{key: "TEXT NOT NULL DEFAULT ''" for key in DAILY_KEYS[1:]},
+    **{key: "REAL NOT NULL DEFAULT 0" for key in DAILY_SUMS},
+    **{key: "REAL" for key in DAILY_COSTS + DAILY_CLOCKS},
+    "narrow_calls": "TEXT NOT NULL DEFAULT '[]'", "refusal_counts": "TEXT NOT NULL DEFAULT '{}'",
+}
+
+LIVE_TOTAL_METRICS = """
+    1 AS call_count,
+    c.reasoning IS NULL AS reasoning_null,
+    coalesce(c.usage_known,1)=0 AS unknown_usage,
+    c.api_proxy_usd IS NULL AND c.glm_credits IS NULL AS unpriced_calls,
+    c.context_tokens IS NOT NULL AS context_count,
+    c.model_start IS NULL AS no_start,
+    coalesce(c.model_end-c.model_start>900,0) AS long_calls,
+    CASE WHEN c.model_end>=c.model_start THEN c.model_end-c.model_start END AS model_seconds,
+    c.timestamp AS first_call, c.timestamp AS last_call,
+    coalesce(c.model_start,c.timestamp) AS first_at,
+    coalesce(c.model_end,c.timestamp) AS last_at,
+    0 AS folded, NULL AS folded_program_root, NULL AS folded_seat_role
+"""
+LIVE_TOTALS_SQL = f"SELECT c.*, {LIVE_TOTAL_METRICS} FROM calls c"
+
+
+def _totals_views(db):
+    daily = {
+        **{key: f"d.{key}" for key in CALL_COLUMNS if key in DAILY_COLUMNS},
+        "id": "'daily:'||json_array(" + ",".join(f"d.{key}" for key in DAILY_KEYS) + ")",
+        "session_id": "'daily:'||json_array(d.program_root,d.seat_role)",
+        "timestamp": "d.day", "tool_count": "d.call_tools", "source": "'daily'",
+        "model_start": "d.day", "model_end": "d.last_at",
+        "usage_known": "d.unknown_usage=0",
+    }
+    selected = ",".join(f"{daily.get(key, 'NULL')} AS {key}" for key in CALL_COLUMNS)
+    selected += """,d.calls AS call_count,d.reasoning_null,d.unknown_usage,d.unpriced_calls,
+        d.context_count,d.no_start,d.long_calls,d.model_seconds,d.first_call,d.last_call,
+        d.first_at,d.last_at,1 AS folded,d.program_root AS folded_program_root,d.seat_role AS folded_seat_role"""
+    db.execute("DROP VIEW IF EXISTS usage_totals")
+    db.execute(f"""CREATE VIEW usage_totals AS
+        {LIVE_TOTALS_SQL} LEFT JOIN sessions s ON s.id=c.session_id
+        WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
+        UNION ALL SELECT {selected} FROM daily d""")
+    db.execute("DROP VIEW IF EXISTS usage_ledger_calls")
+    db.execute("""CREATE VIEW usage_ledger_calls AS
+        SELECT c.provider,c.model,c.timestamp,c.api_proxy_usd,c.usage_known,
+               coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)
+               +coalesce(c.output,0)+coalesce(c.reasoning,0) AS tokens
+        FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
+        WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
+        UNION ALL
+        SELECT d.provider,d.model,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),
+               json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]')
+        FROM daily d,json_each(d.narrow_calls) j""")
+
+
+# @beacon[
+#   id=usage-db-store@totals_source,
+#   slice_labels=opc-basic,opc-stores,
+#   kind=ast,
+#   comment=The one totals seam: immutable daily prefixes plus detail at or after each session mark, with additive counts and honesty metrics. The narrow ledger projection preserves exact first-use times and partial-day quota costs.,
+# ]
+def totals_source(db, *, ledger=False):
+    """A SQL source for totals, or the quota's narrow exact accounting projection."""
+    view = "usage_ledger_calls" if ledger else "usage_totals"
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (view,)).fetchone():
+        return view
+    # A resident reader can encounter the pre-migration file until the next
+    # scheduled build. This is the same live source, not another retention path.
+    return "calls" if ledger else f"({LIVE_TOTALS_SQL})"
+
+
+def unmatched_tap_count(db):
+    """All-time unmatched witnesses, on both sides of the detail horizon."""
+    current = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    return current + db.execute("SELECT coalesce(sum(unmatched_tap_count),0) FROM daily").fetchone()[0]
+
 
 # @beacon[
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Opens and maintains only the independent ledger, including per-session fold marks and durable call bounds. Adds missing columns and tables and rebuilds query views without touching source databases; writer skip counts are connection-local receipt evidence, never fold progress.,
+#   comment=Maintains the independent ledger's daily aggregates keyed by UTC day provider model program role and account, per-session fold marks and durable bounds, and the one totals seam with narrow exact quota witnesses. Source databases stay untouched; skip counts are receipt evidence, never progress.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
@@ -151,6 +242,11 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         db.execute(statement)
     ensure_turn_columns(db)
     _ensure_columns(db)
+    db.execute("CREATE TABLE IF NOT EXISTS daily (" + ",".join(
+        f"{key} {decl}" for key, decl in DAILY_COLUMNS.items()) +
+        ",PRIMARY KEY (" + ",".join(DAILY_KEYS) + "))")
+    db.execute("CREATE INDEX IF NOT EXISTS daily_provider_day ON daily(provider,day)")
+    _totals_views(db)
     db.execute("DROP VIEW IF EXISTS call_details")
     db.execute("""
         CREATE VIEW call_details AS

@@ -76,9 +76,9 @@ def test_completed_receipt_freezes_after_the_last_publication_and_card_or_wait(o
     receipt = result["produce"]["receipt"]
     assert result["outcome"] == "completed" and receipt in runtime.frozen
     assert trace[-2:] == [("publication", True), ("receipt freeze", True)]
-    journal = B.OperationJournal(json.loads(Path(result["journal"]).with_name("input.json").read_text())["plan"],
-                                 directory=runtime.journal_directory)
-    journal.initialize()
+    # S8 cuts the finished input; publication's in-memory journal still proves
+    # the exact summary that was read back before that cut.
+    journal = current["journal"]
     assert B._record(runtime.notes[receipt][1], "conductor_run") == journal.summary()
     assert current["receipt row"] == next(row for row in journal.summary()["steps"] if row["name"] == "receipt")
     assert not any(effect["name"].startswith("receipt publication") for effect in journal.summary()["effects"])
@@ -124,7 +124,11 @@ def test_other_failed_and_unknown_passes_leave_receipts_writable(tmp_path, comma
 
 def test_stale_receipt_of_a_completed_pass_stays_writable_and_logs_why(operation, monkeypatch):
     _command, runtime, invoke = operation
-    exact_edit = B.exact_edit
+    exact_edit, publish, current = B.exact_edit, B.publish_receipt, {}
+
+    async def publication(journal, **kwargs):
+        current["journal"] = journal
+        return await publish(journal, **kwargs)
 
     async def stale_publication(journal, name, **kwargs):
         if name.startswith("receipt publication"):
@@ -135,14 +139,13 @@ def test_stale_receipt_of_a_completed_pass_stays_writable_and_logs_why(operation
         return await exact_edit(journal, name, **kwargs)
 
     monkeypatch.setattr(B, "exact_edit", stale_publication)
+    monkeypatch.setattr(B, "publish_receipt", publication)
     result = invoke()
     receipt = result["produce"]["receipt"]
     assert result["outcome"] == "completed"
     published = B._record(runtime.notes[receipt][1], "conductor_run")
     assert published["outcome"] == "completed" and published["next"] != result["next"]
-    journal = B.OperationJournal(json.loads(Path(result["journal"]).with_name("input.json").read_text())["plan"],
-                                 directory=runtime.journal_directory)
-    journal.initialize()
+    journal = current["journal"]
     assert {**published, "next": result["next"]} == journal.summary()  # The row matches; only stale next-action text differs.
     assert receipt not in runtime.frozen
     assert "conductor_run block differs from journal.summary()" in Path(result["journal"]).with_name("process.log").read_text()
@@ -170,7 +173,7 @@ def test_return_page_and_human_child_stay_writable_for_the_worker_and_html(tmp_p
         assert reply["edits_applied"] == 1
 
 
-def test_completed_repeat_is_read_only_unless_its_receipt_changes_then_thaws_edits_and_refreezes(operation):
+def test_completed_repeat_is_journal_first_read_only_replay_of_the_stored_final_receipt(operation, monkeypatch):
     _command, runtime, invoke = operation
     first = invoke()
     receipt = first["produce"]["receipt"]
@@ -189,10 +192,12 @@ def test_completed_repeat_is_read_only_unless_its_receipt_changes_then_thaws_edi
         return await call(family, verb, params, **kwargs)
 
     runtime.call = boundary
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("A completed repeat must not build an OperationJournal.")
+
+    monkeypatch.setattr(B, "OperationJournal", forbidden)
     updated = invoke()
-    changed = [(verb, params) for verb, params in sent
-               if params.get("node_handle") == receipt or receipt in params.get("handles", [])]
-    assert [verb for verb, _params in changed] == ["unfreeze", "edit", "freeze"]
-    assert changed[0][1]["handles"] == changed[-1][1]["handles"] == [receipt]
-    assert updated["outcome"] == "completed" and receipt in runtime.frozen
-    assert B._record(runtime.notes[receipt][1], "conductor_run")["next"] == data["next"]
+    assert not sent and runtime.applied == writes
+    assert updated == data and receipt in runtime.frozen
+    assert B._record(runtime.notes[receipt][1], "conductor_run")["next"] == first["next"]

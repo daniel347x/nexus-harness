@@ -1,6 +1,6 @@
 {
-  "revision": "P4-2.6-2",
-  "about": "P4 [ap:4DPUFC] rev 2.6 section 4: the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, not yet judged.",
+  "revision": "P4-2.7-1",
+  "about": "P4 [ap:4DPUFC] rev 2.6 limits with the rev 2.7 section 4.1 activation clocks: the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, pending activation. After the destination keeper declares arrival, set after_arrival to true on the affected lines and bump revision; the producer then carries that literal flag in item detail. It is absent today.",
   "roots": [
     "~/.local/state/opencode-companion",
     "~/.local/state/opencode",

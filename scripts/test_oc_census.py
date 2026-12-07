@@ -167,7 +167,7 @@ def test_absent_activation_sources_are_reported_without_a_fabricated_clock(censu
     line = row()
     line["judged_from"] = {"activation": "S4", "after_days": 14}
     report = census.judge(table(line), readings(census, line, 10**12), now=NOW)
-    assert report["items"] == [] and report["lines"][0]["judgment"] == "awaiting activation"
+    assert report["items"] == [] and report["lines"][0]["judgment"] == "pending activation"
 
 
 def test_tree_walk_uses_allocated_bytes_excludes_questions_and_does_not_follow_links(census, tmp_path, monkeypatch):
@@ -482,6 +482,7 @@ def test_activation_and_first_trim_clocks_survive_later_records(census, tmp_path
     path.write_text(json.dumps({"at": census.stamp(NOW - DAY), "ok": True,
                                 "last_trim_at": census.stamp(NOW - 2 * DAY)}))
     first = census.measure(selected, home=tmp_path, sources={}, now=NOW)
+    assert first["activations"]["S1"] == census.stamp(NOW)
     path.write_text(json.dumps({"at": census.stamp(NOW), "ok": True, "last_trim_at": census.stamp(NOW)}))
     second = census.measure(selected, home=tmp_path, sources={}, now=NOW + 60, previous=first)
     assert second["activations"] == first["activations"]
@@ -541,7 +542,7 @@ def test_old_host_antigravity_count_is_not_an_h1_activation_record(census, tmp_p
     config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "loop"]}
     data = census.measure(config, home=tmp_path, now=NOW, sources={"health": {"antigravity": 3}, "vitals": []})
     assert "H1" not in data["activations"]
-    assert census.judge(config, data, now=NOW)["lines"][0]["judgment"] == "awaiting activation"
+    assert census.judge(config, data, now=NOW)["lines"][0]["judgment"] == "pending activation"
 
 
 def test_claude_live_includes_bare_uuid_run_folders_but_not_neon(census, tmp_path):
@@ -588,3 +589,115 @@ def test_backup_unit_discovery_includes_successful_inactive_units(census, monkey
     monkeypatch.setattr(census.subprocess, "run", run)
     assert {r["Id"] for r in census._unit_rows(NOW)} == set(names)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("arrival, included", [(None, False), (False, False), ("true", False), (1, False), (True, True)])
+def test_after_arrival_is_only_an_explicit_true_on_the_limits_line(census, arrival, included):
+    line = {**row(), "after_arrival": arrival}
+    report = census.judge(table(line), readings(census, line, 101), now=NOW)
+    detail = report["items"][0]["detail"]
+    assert ("after_arrival" in detail) == included
+    if included:
+        assert detail["after_arrival"] is True
+
+
+def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, monkeypatch):
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    import oc_standing
+    from engine.seats import Seats, queue
+    from engine.store import Store
+
+    seats = Seats(Store.memory())
+    monkeypatch.setattr(Seats, "open", classmethod(lambda cls: seats))
+    calls = []
+
+    def run(argv, **kwargs):
+        assert argv[:3] == ["/bin/bash", str(census.HERE / "oc.sh"), "standing"]
+        calls.append(argv[3:])
+        monkeypatch.setattr("sys.stdin", io.StringIO(kwargs.get("input", "")))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = oc_standing.main(argv[3:])
+            except SystemExit as exit:
+                code = exit.code
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    normal = row(id="store:normal")
+    arrived = {**row(id="store:arrived"), "after_arrival": True}
+    workflowy = row(id="workflowy:held")
+    config = table(normal, arrived, workflowy)
+    inputs = measured(*[{**line, "value": 101} for line in config["lines"]])
+    first = census.judge(config, inputs, now=NOW)
+    assert census.intake_available() is True
+    census.publish_items(first, available=True)
+    assert first["intake"]["error"] is None and len(first["intake"]["published_keys"]) == 3
+    opened = {r["item"]["key"][0]: r for r in queue.open_items(queue.read(seats.store, "watch"))}
+    assert opened["store:normal"]["default"] == {"how": "steer", "target": "[ap:2250HK]"}
+    assert opened["store:arrived"]["default"] == {"how": "dan"}
+    assert opened["workflowy:held"]["default"] == {"how": "dan"}
+    assert all(r["source"] == "census" for r in opened.values())
+    second = census.judge(config, inputs, previous=first, now=NOW + 60)
+    census.publish_items(second, available=True, previous=first)
+    assert len(calls) == 2  # capability probe and one batch, no duplicate intake
+    cleared_inputs = measured(*[{**line, "value": 0 if line["id"] == "store:normal" else 101}
+                                for line in config["lines"]])
+    cleared = census.judge(config, cleared_inputs, previous=second, now=NOW + 120)
+    census.publish_items(cleared, available=True, previous=second)
+    assert calls[-1] == ["item", "clear", "--json", "-"]
+    assert len(queue.open_items(queue.read(seats.store, "watch"))) == 2
+
+
+@pytest.mark.parametrize("published, present, activated", [
+    ({}, False, False),
+    ({"snapshots": True}, False, False),
+    ({"snapshots": False}, True, False),
+    ({"snapshots": False}, False, True),
+])
+def test_s3_clock_needs_published_snapshots_off_and_absent_store(census, tmp_path, published, present, activated):
+    snapshot = tmp_path / ".local/share/opencode/snapshot"
+    if present:
+        snapshot.mkdir(parents=True)
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "store:opencode-side"]}
+    data = census.measure(config, home=tmp_path, sources={"opencode_config": published}, now=NOW)
+    report = census.judge(config, data, now=NOW)
+    assert ("S3" in data["activations"]) == activated
+    if activated:
+        assert data["activations"]["S3"] == census.stamp(NOW)
+        assert report["lines"][0]["judged_at"] == census.stamp(NOW + 14 * DAY)
+        assert report["lines"][0]["judgment"] == "not yet judged"
+    else:
+        assert report["lines"][0]["judgment"] == "pending activation"
+    assert report["items"] == []
+
+
+@pytest.mark.parametrize("implemented, activated", [(["forget"], False), (["forget", "forget_neon"], True)])
+def test_n1_clock_comes_only_from_the_running_hosts_forget_neon_capability(census, tmp_path, implemented, activated):
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "store:neon"]}
+    data = census.measure(config, home=tmp_path, sources={"health": {"implemented": implemented}}, now=NOW)
+    assert ("N1" in data["activations"]) == activated
+    report = census.judge(config, data, now=NOW)
+    assert report["lines"][0]["judgment"] == ("not yet judged" if activated else "pending activation")
+    if activated:
+        assert data["activations"]["N1"] == census.stamp(NOW)
+        assert report["lines"][0]["judged_at"] == census.stamp(NOW + 7 * DAY)
+    assert report["items"] == []
+
+
+def test_activation_clocks_are_kept_in_the_existing_daily_report(census, tmp_path):
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"]
+                if r["id"] in {"store:opencode-side", "store:neon"}]}
+    sources = {"opencode_config": {"snapshots": False}, "health": {"implemented": ["forget_neon"]}}
+    inputs = census.measure(config, home=tmp_path, sources=sources, now=NOW)
+    report = census.judge(config, inputs, now=NOW)
+    assert report["activations"] == {"S3": census.stamp(NOW), "N1": census.stamp(NOW)}
+    folder = tmp_path / "reports"
+    census.save_report(report, folder)
+    next_day = census.measure(config, home=tmp_path, sources=sources,
+                              previous=census._latest(folder), now=NOW + DAY)
+    assert next_day["activations"] == report["activations"]

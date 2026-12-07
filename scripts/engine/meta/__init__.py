@@ -1668,17 +1668,13 @@ class Meta:
     #   id=engine-meta@Meta.reaping,
     #   slice_labels=opc-program-core,opc-watch-items,
     #   kind=ast,
-    #   comment=Read the watch queue's open count and oldest current item age for the reaping line, without a host call. Resident and past_grace remain the host health.lifecycle reading; a reopened item's age starts at reopened_at.,
+    #   comment=Ask the watch owner for its queue's open count and oldest current age for the reaping line, without a host call or a foreign table read in Meta. Resident and past_grace remain host health.lifecycle facts; a reopened item's age starts at reopened_at.,
     # ]
     def reaping(self, now: float | None = None) -> dict:
         """The queue half of P3 §4.8's reaping line, read-only (including before its additive schema is installed)."""
-        from ..seats import watch
+        from ..seats.watch import reaping
         now = self.clock() if now is None else now
-        rows = self.store.read("SELECT body FROM seats_items WHERE role=? AND state='new'", (watch.ROLE,)) \
-            if self.store.read("SELECT name FROM sqlite_master WHERE type='table' AND name='seats_items'") else []
-        opened = [json.loads(row["body"]) for row in rows]
-        ages = [max(0.0, now - float(entry.get("reopened_at", entry["item"]["raised_at"]))) for entry in opened]
-        return {"items_open": len(opened), "oldest_item_s": max(ages) if ages else None}
+        return reaping(self.store, at=now)
 
     def _tenure_ended(self, role: str, sid: str):
         """Seats' record that ``sid``'s tenure of ``role`` ended (``<ending>:<role>#<number>``: a handover or a

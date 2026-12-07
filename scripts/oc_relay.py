@@ -57,6 +57,30 @@ from oc_common import prose_flag
 from oc_landing import read_landing
 
 
+# @beacon[
+#   id=oc-relay@retained_ledger_rows,
+#   slice_labels=opc-basic,opc-relay-series,
+#   kind=ast,
+#   comment=Exports a relay family's retained calls and tools plus its programs' daily history. Past the detail horizon the export names daily totals instead of inventing retired calls or tool inputs.,
+# ]
+def retained_ledger_rows(db, ids):
+    """The ledger export used by Sources.ledger; historical detail is explicitly coarse."""
+    marks = ",".join("?" for _ in ids)
+    result = {
+        "calls": [dict(r) for r in db.execute(
+            f"SELECT * FROM calls WHERE session_id IN ({marks}) ORDER BY timestamp,id", ids)],
+        "tools": [dict(r) for r in db.execute(
+            f"SELECT * FROM tool_calls WHERE session_id IN ({marks}) ORDER BY started_at,id", ids)],
+    }
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='daily' AND type='table'").fetchone():
+        daily = [dict(r) for r in db.execute(
+            f"SELECT * FROM daily WHERE program_root IN (SELECT program_root FROM sessions WHERE id IN ({marks})) "
+            "ORDER BY day,provider,model,billing_account", ids)]
+        if daily:
+            result.update(daily=daily, history_note="past 30 days: daily totals")
+    return result
+
+
 class FormError(ValueError):
     """A malformed locked relay form, with a checkable explanation."""
 
@@ -1939,10 +1963,8 @@ class Runtime:
                     raise OSError("The leg's session is missing from the refreshed ledger")
                 ids = [row["id"] for row in sessions]
                 placeholders = ",".join("?" for _ in ids)
-                calls = [dict(row) for row in db.execute(
-                    f"SELECT * FROM calls WHERE session_id IN ({placeholders}) ORDER BY timestamp,id", ids)]
-                tools = [dict(row) for row in db.execute(
-                    f"SELECT * FROM tool_calls WHERE session_id IN ({placeholders}) ORDER BY started_at,id", ids)]
+                retained = retained_ledger_rows(db, ids)
+                calls, tools = retained["calls"], retained["tools"]
                 by_id = {row["id"]: row for row in sessions}
                 for tool in tools:
                     tool["backend"] = by_id[tool["session_id"]]["backend"]
@@ -1952,8 +1974,9 @@ class Runtime:
                 owners = self.process_owners(tools, worktree) if any(
                     killed_pids(*((command_input(t)[0], command_input(t)[1] or worktree))) for t in tools) else {}
                 return known({"sessions": sessions, "calls": calls, "tools": tools, "worktree": worktree,
-                              "scratch": scratch, "backend": by_id[sid]["backend"], "process_owners": owners,
-                              "refresh": receipt, "refreshed_at": build["completed_at"]})
+                               "scratch": scratch, "backend": by_id[sid]["backend"], "process_owners": owners,
+                               "refresh": receipt, "refreshed_at": build["completed_at"],
+                               **{k: v for k, v in retained.items() if k not in ("calls", "tools")}})
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             if _attempt == 0 and locals().get("attempt", 0) == 0 and is_sqlite_locked(exc):
                 return self.ledger(sid, started, worktree, scratch, roots=roots, _attempt=1)

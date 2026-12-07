@@ -60,11 +60,16 @@ def test_projection_failure_does_not_gate_execution(tmp_path, monkeypatch):
     first = execute(runtime)
     assert len(runtime.started) == len(runtime.waited) == 1 and first["outcome"] == "completed"
     assert first["observations"]["pending"] and first["observations"]["limitations"]
+    journal = Path(first["journal"])
+    before = journal.read_bytes()
     monkeypatch.setattr(B, "observe_return", original)
     result = execute(runtime)
-    assert not result["observations"]["pending"] and len(runtime.started) == 1
-    rows = [json.loads(line) for line in Path(result["observations"]["path"]).read_text().splitlines()]
-    assert len({r["return_id"] for r in rows}) == 2
+    # Locked S8 replays the final journal, including its honest pending
+    # coverage, without constructing an executor or retrying publications.
+    assert result == first and len(runtime.started) == 1 and journal.read_bytes() == before
+    known, _limitations = B._known_handoff_observations(journal.parent.parent)
+    assert len(known) == 2 and result["observations"]["pending"]
+    assert json.loads(before)["observation_records"] == result["observation_records"]
 
 
 @pytest.mark.parametrize("quick", [False, True])
@@ -95,9 +100,15 @@ def test_interrupted_final_line_is_repaired_from_the_durable_pending_record(tmp_
     result = execute(runtime)
     path = Path(result["observations"]["path"])
     lines = path.read_bytes().splitlines(keepends=True)
-    path.write_bytes(b"".join(lines[:-1]) + lines[-1][:15])
-    repaired = execute(runtime)
-    assert not repaired["observations"]["pending"]
+    torn = b"".join(lines[:-1]) + lines[-1][:15]
+    path.write_bytes(torn)
+    repeated = execute(runtime)
+    assert repeated == result and path.read_bytes() == torn
+    known, limitations = B._known_handoff_observations(path.parent)
+    assert episode()["return_id"] in known and any("incomplete" in item for item in limitations)
+    # The existing append owner, not a completed repeat or another repair
+    # engine, still repairs that exact tail from its durable episode.
+    B.observe_return(known[episode()["return_id"]], observation_file=str(path))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert {r["return_id"] for r in rows} == {episode()["return_id"]}
 

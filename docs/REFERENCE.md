@@ -381,7 +381,7 @@ until the normal idle-only restart, then need post-activation certification.
 
 Forms, HOME, explicit per-job carry, receipts/recovery, observation output and
 measuring-only sizes: [conductor-bookkeeping.md](conductor-bookkeeping.md).
-Completed passes freeze only their final receipt when its block equals `journal.summary()`; stale receipts are logged and left writable, changed repeats unfreeze/edit/refreeze, and return pages and their human children stay writable.
+Completed passes freeze only their final receipt when its block equals `journal.summary()`; stale receipts are logged and left writable, finished repeats replay the stored final journal receipt without loading input or writing to Workflowy, and return pages and their human children stay writable.
 The commands carry decisions, never make them; no running program adopts them
 merely because the scripts or Toolkit wording changed.
 

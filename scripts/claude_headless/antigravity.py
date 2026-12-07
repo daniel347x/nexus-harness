@@ -2146,7 +2146,7 @@ class Runtime:
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
                                           'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
-                                          'fork', 'resume', 'load', 'fork_call'],
+                                          'fork', 'resume', 'load', 'fork_call', 'card', 'resolve'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}

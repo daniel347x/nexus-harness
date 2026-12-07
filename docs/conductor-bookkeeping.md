@@ -21,6 +21,7 @@ remain available, not mandatory duplicate work after a scripted effect succeeds.
 
 ```text
 oc.sh step PAGE [--max SECONDS] [--dry-run] [--json]
+oc.sh step --pack [--dry-run] [--json]
 oc.sh handoff PROGRAM --file ABSOLUTE_PATH [--dry-run] [--json]
 ```
 
@@ -500,7 +501,7 @@ successor is established.
 ## Receipts and interruption
 
 Operation identity is program UUID, instruction UUID (or hand-over session number)
-and authored `id`. After preflight the exact input and digest are retained under:
+and authored `id`. After preflight the exact resume input and digest are retained under:
 
 ```text
 ~/.local/state/opencode-companion/conductor-bookkeeping/PROGRAM_CORE/OPERATION_KEY/
@@ -514,17 +515,60 @@ receipt AP is beneath the submitted return page, or beneath live state/the quick
 root for hand-over. It records operation, source, input digest, journal path,
 ordered steps/effects, outcome and the exact next unfinished act. It never claims
 an unacknowledged AP was published. This is evidence, not a second registry.
-Only a completed pass's final receipt, read back equal to `journal.summary()`, freezes; stale text stays writable and is logged, changed repeats unfreeze/edit/refreeze, and the return page and its human child stay writable.
+Only a completed pass's final receipt, read back equal to `journal.summary()`,
+freezes; stale text stays writable and is logged. An unfinished pass can update
+its owned receipt through unfreeze/edit/refreeze. The return page and its human
+child stay writable.
 
 Repeat the same command/id to resume the same receipt; completed effects do not
-run again. A later worker-filled page is recovered from its submitted snapshot,
-not overwritten by the old prompt. A genuinely new continuation uses a new id.
+run again. After final publication, `input.json` is atomically cut to identity:
+kind, program, root ids, page and resolved instruction id, operation id, input
+digest and the exact submitted text. The program tree and other context are
+removed. A finished repeat reads and prints its stored final `journal.json`
+receipt before constructing an `OperationJournal`, loading input or publishing
+anything to Workflowy. Identity-only inputs cannot be executed.
+An unfinished operation keeps its full submitted snapshot, so a later
+worker-filled page is recovered without overwriting it with the old prompt.
+A genuinely new continuation uses a new id.
 Unknown capture/send/start outcomes retain their invocation keys and evidence;
 reconcile, do not allocate replacements. A program mutation section ends before
 the long wait; a duplicate active invocation joins its operation rather than
 competing with it. No lease, heartbeat or new waiter service is introduced. A
 resume is proved only by a stamped input newer than the prior-input witness
 recorded with its intent; an unread witness leaves the start unknown.
+
+### Working store retention
+
+`step --pack` is the daily pass, including its first activation run; it opens no
+Workflowy connection. It cuts finished inputs left whole by an interruption or
+older code, and packs operation folders 14 days after their final receipt.
+An unfinished operation of a sealed program is cut and marked `abandoned`,
+with its 14 days counted from the seal. Unsealed unfinished inputs stay whole.
+An unreadable seal ledger keeps those inputs and counts the holds, without
+stopping finished operations from being cut or packed.
+
+The pass takes each program's `pack.lock` and tries each operation's existing
+`execution.lock` without waiting; a locked operation stays for the next run.
+It extends one `ManagerLibrary/conductor-bookkeeping/PROGRAM_CORE/YYYY-MM.tar.gz`
+per program and finish month, atomically publishes it and reads every member back
+before removing a source folder. Existing monthly originals remain in that file.
+Old completed journals without a finish clock use their last persisted
+modification time, recorded before the cut.
+
+History's `prune` calls the same pack after all of a program's conversations are
+observed trimmed, allowing an earlier pack. `returns.jsonl` stays byte-identical
+through ordinary cuts and daily packs, and stays whole while the program is
+unsealed. At a sealed program's trim it goes into the Library with the last
+operations; a skipped locked operation keeps it until a later trim pass.
+
+`oc-census.service` runs `step --pack` before the census, under its own timeout
+of 1800 seconds with failure ignored. The daily pass atomically writes
+`conductor-bookkeeping/pack-status.json` with UTC `at`, `ok`, `cut`, `packed`,
+`abandoned`, `held_unreadable_seal`, `skipped_locked` and `error`; the census's
+`bookkeeping:cut` line reads it. A filtered History pack does not refresh this
+daily record. `--dry-run` reports the same decisions without writing or removing
+anything. New unit installation remains the Manager's activation step; no
+service restart is needed. Contract and fixture evidence: [ap:H8ECGZ].
 
 ## Return observations and size measurements
 
@@ -576,6 +620,9 @@ before later successor writes; preview counts are projected. Sizes are measuring
 only, not a threshold stop, warning or reason for an extra model call.
 
 Projection publication failure is surfaced with its exact pending write but
-does not gate an otherwise valid execution or wake another Conductor. Resume
-repairs that same observation; until then, complete coverage and any saving are
+does not gate an otherwise valid execution or wake another Conductor. An
+unfinished resume repairs that same observation through the existing append
+owner. A finished repeat replays its recorded coverage unchanged; its journal
+keeps the durable pending episodes, and the hand-over reader reports a torn
+projection's limits. Until repaired, complete coverage and any saving are
 unproved. Retain the projection through the after bundle and final report.

@@ -20,7 +20,8 @@ from engine.meta.rules import label_role as role_of_label
 from engine.meta.rules import ViewEntries
 from opencode_parts import has_parts
 from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
-from usage_db_store import (fold_skip_counts, skip_folded, state_get, state_put, upsert_call, upsert_session)
+from usage_db_store import (fold_skip_counts, skip_folded, state_get, state_put, unmatched_tap_count,
+                            upsert_call, upsert_session)
 
 OC_DB = Path.home() / ".local/share/opencode/opencode.db"
 # An assistant row's split parts (OpenCode 2.4.2's session_part), read in SQL like its inline content: the tools in
@@ -559,7 +560,7 @@ def ingest_tap(db, path, since, until):
                 "billing_evidence": "Historical account is absent from the usage tap"})
             db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
             diagnostics["supplemental_direct_calls"] += 1
-    diagnostics["unmatched"] = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    diagnostics["unmatched"] = unmatched_tap_count(db)
     skipped = fold_skip_counts(db) - skipped_before
     if skipped:
         diagnostics["skipped_folded_rows"] = sum(skipped.values())

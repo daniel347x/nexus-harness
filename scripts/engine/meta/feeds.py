@@ -1085,7 +1085,7 @@ class LibraryHistory:
 #   id=engine-meta@HostHolds,
 #   slice_labels=opc-program-core,opc-host-callers,
 #   kind=ast,
-#   comment=The hold step's owner verbs (P3 Y1I5DT E1.5) through seat_turn's routers. advertised(backend) reads the host's lists (health.implemented for cc-, antigravity_operations for agy-) from one health answer: once a pass while either lists hold, at most once a minute while neither does or no host answers (the Conductor's ruling TELNDI 4), so the inert step asks the host as little as it can. hold and release ask the owner; nothing here decides.,
+#   comment=The hold step's explicit named seat_turn router seam (P3 E1.5): hold and release ask the owner, and advertised reads the routers' existing host lists from one health answer. Cache once a pass while either lists hold, at most once a minute while neither does or no host answers (TELNDI 4). Import only those named operations; nothing here decides or closes a session.,
 # ]
 class HostHolds:
     """The hold step's owner verbs (P3 [ap:Y1I5DT] E1.5), through ``seat_turn``'s routers: ``advertised(backend)``
@@ -1101,26 +1101,26 @@ class HostHolds:
         self._health, self._at, self._clock = None, 0.0, clock
 
     def advertised(self, backend: str) -> bool:
-        import seat_turn
+        from seat_turn import _advertised, _connect
         listed = self._health is not None and any(
-            seat_turn._advertised(b, type("Listed", (), {"health": self._health})()) for b in ("claude", "antigravity"))
+            _advertised(b, type("Listed", (), {"health": self._health})()) for b in ("claude", "antigravity"))
         keep = self.LIST_SECONDS if listed else self.UNLISTED_SECONDS
         if self._health is None or self._clock() - self._at > keep:
             try:
-                host = seat_turn._connect("claude")
+                host = _connect("claude")
             except Exception:  # noqa: BLE001 — no host: nothing is advertised
                 self._health, self._at = {}, self._clock()
                 return False
             self._health, self._at = dict(getattr(host, "health", None) or {}), self._clock()
-        return seat_turn._advertised(backend, type("Listed", (), {"health": self._health})())
+        return _advertised(backend, type("Listed", (), {"health": self._health})())
 
     def hold(self, session: str, cls: str, ref: str) -> dict:
-        import seat_turn
-        return seat_turn.hold(session, cls, ref)
+        from seat_turn import hold
+        return hold(session, cls, ref)
 
     def release(self, session: str, ref: str, told: dict) -> dict:
-        import seat_turn
-        return seat_turn.release(session, ref, told)
+        from seat_turn import release
+        return release(session, ref, told)
 
 
 class SeatBaseMap:
@@ -1128,8 +1128,8 @@ class SeatBaseMap:
     ``{handle: session}`` map; a malformed file raises (SystemExit), which the step reads as unreadable."""
 
     def read(self) -> dict:
-        import oc_seat
-        return oc_seat.read_map()
+        from oc_seat import read_map
+        return read_map()
 
 
 def production() -> dict:
