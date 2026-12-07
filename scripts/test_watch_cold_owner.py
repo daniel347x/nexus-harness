@@ -40,6 +40,7 @@ def cold_owner(monkeypatch, tmp_path):
     meta, feeds, _clock = build()
     mem = F.MemoryAntigravity()
     feeds["antigravity"] = F.HostAntigravity(mem)
+    meta.feeds["antigravity"] = feeds["antigravity"]
     feeds["claude"].put(stored_claude(C1, socket=SOCKET))
     feeds["records"].sockets[SOCKET] = {"name": "A fixture socket", "note": "", "id": "socket-uuid"}
     index.ensure(meta.store)
