@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import time
 
-from .agy_context import Transcript, digest
+from .agy_context import Transcript, digest, latest_model_invocation
 from .agy_delivery import Delivery, canonical, sha
 
 
@@ -105,17 +105,9 @@ def agy_attach_blockers(record: dict, live_session, evidence: dict) -> list[str]
 
 
 def _latest_planner_invocation(store, sid: str, generation: int) -> dict | None:
-    entries = [
-        entry for entry in store.agy_records('native', sid)
-        if entry.get('generation') == generation
-        and (entry.get('normalized') or {}).get('type') == 'PLANNER_RESPONSE'
-        and (entry.get('normalized') or {}).get('source') == 'MODEL'
-        and entry.get('status') == 'DONE'
-    ]
-    if not entries:
+    latest = latest_model_invocation(store, sid, generation)
+    if latest is None:
         return None
-    entries.sort(key=lambda e: e['normalized']['step_index'])
-    latest = entries[-1]
     return {
         'step_index': latest['normalized']['step_index'],
         'cursor': latest['normalized']['cursor'],
@@ -443,6 +435,12 @@ class LifecycleTranscript(Transcript):
         super().__init__(store, record)
         self._fork_seed_step: int | None = None
 
+    def _initial_last_step(self, source):
+        last = super()._initial_last_step(source)
+        if last < 0 and self._fork_seed_step is not None:
+            return self._fork_seed_step
+        return last
+
     def rows(self):
         actual = super().rows()
         if not actual and self._fork_seed_step is not None:
@@ -462,14 +460,14 @@ class LifecycleTranscript(Transcript):
                 or path.name != 'transcript_full.jsonl'):
             return None, None
         try:
-            raw = path.read_bytes()
+            with path.open('rb') as handle:
+                first_line = handle.readline()
         except OSError:
             return None, None
-        nl = raw.find(b'\n')
-        if nl < 0:
+        if not first_line.endswith(b'\n'):
             return None, None
         try:
-            first = json.loads(raw[:nl].decode('utf-8'))
+            first = json.loads(first_line[:-1].decode('utf-8'))
         except (UnicodeError, ValueError):
             return None, None
         if not isinstance(first, dict) or type(first.get('step_index')) is not int:
@@ -500,7 +498,7 @@ class LifecycleTranscript(Transcript):
         is_fork = bool(self.record.get('forked_from'))
         source = self.source()
         first_step = None
-        if is_fork and source.get('offset', 0) == 0 and not super().rows() and not source.get('continuity_lost'):
+        if is_fork and source.get('offset', 0) == 0 and source.get('last_step', -1) < 0 and not source.get('continuity_lost'):
             first_step, err = self._peek_fork_first_step(payload, source)
             if err is not None:
                 return self.unavailable(err, source, continuity_lost=True)
@@ -511,21 +509,26 @@ class LifecycleTranscript(Transcript):
         finally:
             self._fork_seed_step = None
         if is_fork:
-            committed = super().rows()
             boundary = self.record.get('fork_boundary') or {}
-            if committed and not boundary.get('established'):
-                prov = self.record.get('fork_provenance') or {}
-                established = {
-                    'established': True,
-                    'source_last_step': prov.get('source_last_step'),
-                    'child_start_step': committed[0]['step_index'],
-                    'child_first_cursor': committed[0]['cursor'],
-                }
-                self.record['fork_boundary'] = established
-                observed['fork_boundary'] = established
-                with self.store.batch(defer_sync=True):
-                    self.store.agy_put('source', self.sid, observed, self.generation)
-                    self.store.agy_put('execution', self.sid, self.record)
+            if not boundary.get('established'):
+                entries = getattr(self, '_last_observed_entries', ())
+                first_row = entries[0]['normalized'] if entries else None
+                if first_row is None and observed.get('last_step', -1) >= 0:
+                    committed = super().rows()
+                    first_row = committed[0] if committed else None
+                if first_row is not None:
+                    prov = self.record.get('fork_provenance') or {}
+                    established = {
+                        'established': True,
+                        'source_last_step': prov.get('source_last_step'),
+                        'child_start_step': first_row['step_index'],
+                        'child_first_cursor': first_row['cursor'],
+                    }
+                    self.record['fork_boundary'] = established
+                    observed['fork_boundary'] = established
+                    with self.store.batch(defer_sync=True):
+                        self.store.agy_put('source', self.sid, observed, self.generation)
+                        self.store.agy_put('execution', self.sid, self.record)
             if not self.record.get('fork_first_call'):
                 first_call = _latest_planner_invocation(self.store, self.sid, self.generation)
                 if first_call is not None:

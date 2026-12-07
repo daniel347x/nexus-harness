@@ -252,6 +252,56 @@ class Delivery:
     def results(self):
         return self.store.agy_records('result', self.sid)
 
+    def _results_where(self, clause, args, predicate):
+        """Select matching result keys via SQLite + ShadowStore overlay, reading each match through agy_get."""
+        db = getattr(self.store, 'db', None)
+        if db is None:
+            return [r for r in self.results() if predicate(r)]
+        overlay = getattr(self.store, 'overlay', None) or {}
+        sql = (f"SELECT rowid, record_key FROM agy_records WHERE kind='result' AND host_uuid=? AND ({clause}) "
+               'ORDER BY rowid')
+        matched = []
+        for rowid, key in db.execute(sql, (self.sid, *args)).fetchall():
+            if ('result', self.sid, key) in overlay:
+                continue
+            rec = self.store.agy_get('result', self.sid, key)
+            if rec is not None and predicate(rec):
+                matched.append((rowid, rec))
+        if overlay:
+            base = 1 << 62
+            for (kind, owner, key), (pos, text) in overlay.items():
+                if kind == 'result' and owner == self.sid:
+                    rec = json.loads(text)
+                    if predicate(rec):
+                        matched.append((base + pos, rec))
+        matched.sort(key=lambda item: item[0])
+        return [rec for _, rec in matched]
+
+    def _batches_where(self, clause, args, predicate):
+        """Select matching batch keys via SQLite + ShadowStore overlay, reading each match through agy_get."""
+        db = getattr(self.store, 'db', None)
+        if db is None:
+            return [b for b in self.store.agy_records('batch', self.sid) if predicate(b)]
+        overlay = getattr(self.store, 'overlay', None) or {}
+        sql = (f"SELECT rowid, record_key FROM agy_records WHERE kind='batch' AND host_uuid=? AND ({clause}) "
+               'ORDER BY rowid')
+        matched = []
+        for rowid, key in db.execute(sql, (self.sid, *args)).fetchall():
+            if ('batch', self.sid, key) in overlay:
+                continue
+            rec = self.store.agy_get('batch', self.sid, key)
+            if rec is not None and predicate(rec):
+                matched.append((rowid, rec))
+        if overlay:
+            base = 1 << 62
+            for (kind, owner, key), (pos, text) in overlay.items():
+                if kind == 'batch' and owner == self.sid:
+                    rec = json.loads(text)
+                    if predicate(rec):
+                        matched.append((base + pos, rec))
+        matched.sort(key=lambda item: item[0])
+        return [rec for _, rec in matched]
+
     # @beacon[
     #   id=opc-neon-host@Delivery.put,
     #   slice_labels=opc-neon-host,
@@ -395,8 +445,13 @@ class Delivery:
             'required': is_workflowy and original_error(payload)['state'] != 'error',
             'reason': 'original retained; native acceptance and consuming invocation are not yet observed'}
         # A second source for one completed call is a visible conflict, not a replacement.
-        conflicts = [r for r in self.results() if r.get('tool_call_id') == call['id'] and
-                     r.get('native_session_id') == native and r.get('source_sha256') not in (None, digest)]
+        conflicts = self._results_where(
+            "json_extract(body,'$.tool_call_id')=? AND json_extract(body,'$.native_session_id')=? "
+            "AND json_extract(body,'$.source_sha256') IS NOT NULL AND json_extract(body,'$.source_sha256')!=?",
+            (call['id'], native, digest),
+            lambda r: (r.get('tool_call_id') == call['id'] and r.get('native_session_id') == native
+                       and r.get('source_sha256') not in (None, digest)),
+        )
         if conflicts:
             result.update(state='incomplete', reason='same native call returned changed source bytes',
                           conflicting_result_ids=[r['result_id'] for r in conflicts])
@@ -456,10 +511,16 @@ class Delivery:
         if type(after) is not int or after < 0:
             raise ValueError('PreInvocation has no valid native step watermark')
         after -= 1
-        eligible = sorted((r for r in self.results() if r['state'] == 'retained' and
-                           r['route'] == 'injected' and r['completion_cursor'] <= watermark and
-                           type(r.get('native_step_index')) is int and r['native_step_index'] <= after),
-                          key=lambda r: (r['completion_cursor'], r['tool_call_id']))
+        eligible = sorted(
+            self._results_where(
+                "json_extract(body,'$.state')='retained' AND json_extract(body,'$.route')='injected'",
+                (),
+                lambda r: (r['state'] == 'retained' and r['route'] == 'injected'
+                           and r['completion_cursor'] <= watermark
+                           and type(r.get('native_step_index')) is int and r['native_step_index'] <= after),
+            ),
+            key=lambda r: (r['completion_cursor'], r['tool_call_id']),
+        )
         if not eligible:
             return {}
         if not continuity.get('ok'):
@@ -521,13 +582,122 @@ class Delivery:
                     result.update(state='emitted', reason='hook response emitted; native acceptance still unproved')
                     self.put(result)
 
+    def _reconcile_batch(self, batch, rows, continuity, pending):
+        """Reconcile one committed batch and its results against ``rows`` (steps > batch['after_step'])."""
+        for rid in batch['result_ids']:
+            result = self.store.agy_get('result', self.sid, rid)
+            if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
+                continue  # Pending work is not a disposition of a known failure.
+            if not continuity.get('ok') and not pending:
+                delivered_at = result.get('delivered_at_invocation')
+                proof = result.get('proof') or {}
+                intact_step = continuity.get('committed_last_step')
+                if (continuity.get('committed_prefix_intact') and type(intact_step) is int
+                        and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
+                        and delivered_at['step_index'] <= intact_step
+                        and proof.get('accepted') is True and proof.get('delivered') is True
+                        and result.get('state') == 'delivered'):
+                    result.update(residency='historical delivery retained; later native suffix unavailable')
+                    self.put(result)
+                    continue
+                result.update(state='unknown', residency='unknown',
+                              reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
+                self.put(result)
+                continue
+            try:
+                from .agy_delivery_evidence import verify_native_delivery
+                proof = verify_native_delivery(self.origin(result), self.chunks(result), rows, batch['after_step'])
+            except (OSError, ValueError) as error:
+                result.update(state='incomplete', reason=str(error), residency='unknown')
+                self.put(result)
+                continue
+            state = proof['state']
+            # A later checkpoint changes residency, not the immutable past consuming receipt.
+            delivered_at = result.get('delivered_at_invocation')
+            if proof.get('delivered') and delivered_at is None:
+                result['delivered_at_invocation'] = proof['next_invocation']
+                delivered_at = result['delivered_at_invocation']
+            checkpoints = [row for row in rows if row['type'] == 'CHECKPOINT' and
+                           delivered_at and row['step_index'] > delivered_at['step_index']]
+            if checkpoints:
+                state = 'compacted'
+                reason = 'historical delivery retained; a later native checkpoint changed current residency'
+            else:
+                reason = proof['reason']
+            # While a callback is still before any model call, zero accepted ranges
+            # are pending, not a fictional failure and not permission to re-emit.
+            later_model = any(row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL' and
+                               row['step_index'] > batch['after_step'] for row in rows)
+            later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
+                                  row['step_index'] > batch['after_step'] for row in rows)
+            observed = proof.get('native_order') or []
+            pending_ranges = (pending and not proof.get('intervening_checkpoint') and
+                              observed == list(range(len(observed))) and
+                              all(entry['count'] <= 1 for entry in proof['range_occurrences']))
+            if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
+                    (not later_sdk_input or pending_ranges) and
+                    result['state'] in ('prepared', 'emitted', 'accepted')):
+                state, reason = result['state'], result['reason']
+            result.update(state=state, reason=reason, proof=proof,
+                          residency='full original observed' if state == 'delivered' else
+                          'summary only' if state == 'compacted' else 'not proven')
+            self.put(result)
+        states = [self.store.agy_get('result', self.sid, rid)['state'] for rid in batch['result_ids']]
+        batch_results = [self.store.agy_get('result', self.sid, rid) for rid in batch['result_ids']]
+        if (rows and batch_results and all(state in ('accepted', 'delivered') for state in states) and
+                all(r.get('proof', {}).get('accepted') for r in batch_results)):
+            # P3 proves each result. P1 additionally owns the queue's
+            # cross-result order. Read proof cursors in observed row order;
+            # never sort conflicting native evidence into the prepared plan.
+            at_cursor, expected = {}, []
+            for result in batch_results:
+                expected.extend((result['result_id'], chunk['index'])
+                                for chunk in result['manifest']['chunks'])
+                for occurrence in result['proof']['range_occurrences']:
+                    if occurrence['count'] == 1 and len(occurrence['cursors']) == 1:
+                        at_cursor.setdefault(occurrence['cursors'][0], []).append(
+                            (result['result_id'], occurrence['index']))
+            observed = [identity for row in rows for identity in at_cursor.get(row.get('cursor'), [])]
+            ambiguous = any(len(identities) != 1 for identities in at_cursor.values())
+            if ambiguous or observed != expected:
+                failed_state = 'unknown' if ambiguous else 'incomplete'
+                reason = ('cross-result native order is ambiguous at a shared proof cursor' if ambiguous else
+                          'native cross-result order differs from the committed batch')
+                states = [failed_state] * len(states)
+                batch.update(state=failed_state, reason=reason, native_batch_order=observed)
+                for result in batch_results:
+                    result.update(state=failed_state, reason=reason, native_batch_order=observed)
+                    self.put(result)
+        invocations = [self.store.agy_get('result', self.sid, rid).get('proof', {}).get('next_invocation')
+                       for rid in batch['result_ids']]
+        if (states and all(state == 'delivered' for state in states) and
+                any(invocation != invocations[0] for invocation in invocations)):
+            states = ['incomplete'] * len(states)
+            for rid in batch['result_ids']:
+                result = self.store.agy_get('result', self.sid, rid)
+                result.update(state='incomplete', reason='batch ranges did not precede one shared native invocation')
+                self.put(result)
+            batch.update(state='incomplete', reason='results crossed different native invocation boundaries')
+        if states and all(state == 'delivered' for state in states):
+            batch.update(state='delivered')
+        elif states and all(state in ('accepted', 'delivered') for state in states):
+            batch.update(state='accepted')
+        elif 'compacted' in states:
+            batch.update(state='compacted', reason='native checkpoint changed required batch residency')
+        elif 'unknown' in states:
+            batch.update(state='unknown', reason='at least one result has uncertain native delivery')
+        elif 'incomplete' in states:
+            batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
+        self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
+
     # @beacon[
     #   id=opc-neon-host@Delivery.reconcile,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Recheck every retained result and batch against completed native rows, preserving historical delivery through qualified later frontiers; rewrite observation, result and batch facts through ordinary commits even without new progress.,
+    #   comment=Reconcile delivery incrementally on new rows and non-terminal results/batches (or full rows for direct callers), preserving historical delivery through qualified frontiers and checkpoint/pending/continuity transitions.,
     # ]
-    def reconcile(self, rows, continuity):
+    def reconcile(self, rows, continuity, *, incremental=False, prev_through_step=None,
+                  through_step=None, prev_source=None):
         """Use the stable prefix while qualifying a pending or failed observation.
 
         No mutable suffix can prove current residency, acceptance or a new
@@ -536,124 +706,272 @@ class Delivery:
         """
         pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
                        not continuity.get('continuity_lost'))
-        for result in self.results():
-            result['observation_pending'] = pending
-            if pending:
-                result.update(observation_reason=continuity['reason'])
-            else:
-                result.pop('observation_reason', None)
-            self.put(result)
-        for batch in self.store.agy_records('batch', self.sid):
-            for rid in batch['result_ids']:
-                result = self.store.agy_get('result', self.sid, rid)
-                if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
-                    continue  # Pending work is not a disposition of a known failure.
-                if not continuity.get('ok') and not pending:
-                    delivered_at = result.get('delivered_at_invocation')
-                    proof = result.get('proof') or {}
-                    intact_step = continuity.get('committed_last_step')
-                    if (continuity.get('committed_prefix_intact') and type(intact_step) is int
-                            and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
-                            and delivered_at['step_index'] <= intact_step
-                            and proof.get('accepted') is True and proof.get('delivered') is True
-                            and result.get('state') == 'delivered'):
-                        result.update(residency='historical delivery retained; later native suffix unavailable')
-                        self.put(result)
-                        continue
-                    result.update(state='unknown', residency='unknown',
-                                  reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
-                    self.put(result)
-                    continue
-                try:
-                    from .agy_delivery_evidence import verify_native_delivery
-                    proof = verify_native_delivery(self.origin(result), self.chunks(result), rows, batch['after_step'])
-                except (OSError, ValueError) as error:
-                    result.update(state='incomplete', reason=str(error), residency='unknown')
-                    self.put(result)
-                    continue
-                state = proof['state']
-                # A later checkpoint changes residency, not the immutable past consuming receipt.
-                delivered_at = result.get('delivered_at_invocation')
-                if proof.get('delivered') and delivered_at is None:
-                    result['delivered_at_invocation'] = proof['next_invocation']
-                    delivered_at = result['delivered_at_invocation']
-                checkpoints = [row for row in rows if row['type'] == 'CHECKPOINT' and
-                               delivered_at and row['step_index'] > delivered_at['step_index']]
-                if checkpoints:
-                    state = 'compacted'
-                    reason = 'historical delivery retained; a later native checkpoint changed current residency'
-                else:
-                    reason = proof['reason']
-                # While a callback is still before any model call, zero accepted ranges
-                # are pending, not a fictional failure and not permission to re-emit.
-                later_model = any(row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL' and
-                                   row['step_index'] > batch['after_step'] for row in rows)
-                later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
-                                      row['step_index'] > batch['after_step'] for row in rows)
-                observed = proof.get('native_order') or []
-                pending_ranges = (pending and not proof.get('intervening_checkpoint') and
-                                  observed == list(range(len(observed))) and
-                                  all(entry['count'] <= 1 for entry in proof['range_occurrences']))
-                if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
-                        (not later_sdk_input or pending_ranges) and
-                        result['state'] in ('prepared', 'emitted', 'accepted')):
-                    state, reason = result['state'], result['reason']
-                result.update(state=state, reason=reason, proof=proof,
-                              residency='full original observed' if state == 'delivered' else
-                              'summary only' if state == 'compacted' else 'not proven')
-                self.put(result)
-            states = [self.store.agy_get('result', self.sid, rid)['state'] for rid in batch['result_ids']]
-            batch_results = [self.store.agy_get('result', self.sid, rid) for rid in batch['result_ids']]
-            if (rows and batch_results and all(state in ('accepted', 'delivered') for state in states) and
-                    all(r.get('proof', {}).get('accepted') for r in batch_results)):
-                # P3 proves each result. P1 additionally owns the queue's
-                # cross-result order. Read proof cursors in observed row order;
-                # never sort conflicting native evidence into the prepared plan.
-                at_cursor, expected = {}, []
-                for result in batch_results:
-                    expected.extend((result['result_id'], chunk['index'])
-                                    for chunk in result['manifest']['chunks'])
-                    for occurrence in result['proof']['range_occurrences']:
-                        if occurrence['count'] == 1 and len(occurrence['cursors']) == 1:
-                            at_cursor.setdefault(occurrence['cursors'][0], []).append(
-                                (result['result_id'], occurrence['index']))
-                observed = [identity for row in rows for identity in at_cursor.get(row.get('cursor'), [])]
-                ambiguous = any(len(identities) != 1 for identities in at_cursor.values())
-                if ambiguous or observed != expected:
-                    failed_state = 'unknown' if ambiguous else 'incomplete'
-                    reason = ('cross-result native order is ambiguous at a shared proof cursor' if ambiguous else
-                              'native cross-result order differs from the committed batch')
-                    states = [failed_state] * len(states)
-                    batch.update(state=failed_state, reason=reason, native_batch_order=observed)
-                    for result in batch_results:
-                        result.update(state=failed_state, reason=reason, native_batch_order=observed)
-                        self.put(result)
-            invocations = [self.store.agy_get('result', self.sid, rid).get('proof', {}).get('next_invocation')
-                           for rid in batch['result_ids']]
-            if (states and all(state == 'delivered' for state in states) and
-                    any(invocation != invocations[0] for invocation in invocations)):
-                states = ['incomplete'] * len(states)
-                for rid in batch['result_ids']:
-                    result = self.store.agy_get('result', self.sid, rid)
-                    result.update(state='incomplete', reason='batch ranges did not precede one shared native invocation')
-                    self.put(result)
-                batch.update(state='incomplete', reason='results crossed different native invocation boundaries')
-            if states and all(state == 'delivered' for state in states):
-                batch.update(state='delivered')
-            elif states and all(state in ('accepted', 'delivered') for state in states):
-                batch.update(state='accepted')
-            elif 'compacted' in states:
-                batch.update(state='compacted', reason='native checkpoint changed required batch residency')
-            elif 'unknown' in states:
-                batch.update(state='unknown', reason='at least one result has uncertain native delivery')
-            elif 'incomplete' in states:
-                batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
-            self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
-        self.reconcile_inline(rows, continuity)
-        if pending:
+        if not incremental:
             for result in self.results():
+                result['observation_pending'] = pending
+                if pending:
+                    result.update(observation_reason=continuity['reason'])
+                else:
+                    result.pop('observation_reason', None)
+                self.put(result)
+            for batch in self.store.agy_records('batch', self.sid):
+                self._reconcile_batch(batch, rows, continuity, pending)
+            self.reconcile_inline(rows, continuity)
+            if pending:
+                for result in self.results():
+                    result['residency'] = 'unverified beyond the completed native prefix'
+                    self.put(result)
+            return None
+
+        from . import agy_context
+        ok = bool(continuity.get('ok'))
+        prev_source = prev_source or {}
+        prev_pending = bool(prev_source.get('pending') and prev_source.get('prefix_ok') and
+                            not prev_source.get('continuity_lost'))
+        prev_ok = bool(prev_source.get('ok'))
+        recovered = (not prev_ok and not prev_pending) and (ok or pending)
+        prev_step = prev_through_step if type(prev_through_step) is int else -1
+        cur_step = (through_step if type(through_step) is int
+                    else (continuity.get('last_step') if type(continuity.get('last_step')) is int else prev_step))
+        new_rows = rows
+        checkpoints_in_new = [r['step_index'] for r in new_rows if r.get('type') == 'CHECKPOINT']
+        max_checkpoint = max(checkpoints_in_new) if checkpoints_in_new else None
+        awaiting = list(prev_source.get('inline_awaiting_invocation') or [])
+        awaiting_set = set(awaiting)
+        cleared_batch_ids = set()
+        cleared_inline_ids = set()
+        newly_seen_inline = []
+
+        # 1. Stamp observation_pending / observation_reason only on results whose flag/reason differs.
+        if pending:
+            cur_reason = continuity['reason']
+            to_stamp = self._results_where(
+                "json_extract(body,'$.observation_pending') IS NOT 1 "
+                "OR json_extract(body,'$.observation_reason') IS NOT ?",
+                (cur_reason,),
+                lambda r: r.get('observation_pending') is not True or r.get('observation_reason') != cur_reason,
+            )
+            for result in to_stamp:
+                was_unseen = 'observation_pending' not in result
+                result['observation_pending'] = True
+                result['observation_reason'] = cur_reason
+                self.put(result)
+                if was_unseen and result.get('route') == 'inline' and (
+                        result.get('state') == 'retained'
+                        or (result.get('state') in ('delivered', 'compacted')
+                            and not result.get('delivered_at_invocation'))):
+                    newly_seen_inline.append(result['result_id'])
+        else:
+            to_clear = self._results_where(
+                "json_extract(body,'$.observation_pending') IS NOT 0 "
+                "OR json_extract(body,'$.observation_reason') IS NOT NULL",
+                (),
+                lambda r: r.get('observation_pending') is not False or 'observation_reason' in r,
+            )
+            for result in to_clear:
+                was_unseen = 'observation_pending' not in result
+                was_pending = bool(result.get('observation_pending'))
+                result['observation_pending'] = False
+                result.pop('observation_reason', None)
+                self.put(result)
+                if was_pending:
+                    if result.get('batch_id'):
+                        cleared_batch_ids.add(result['batch_id'])
+                    if result.get('route') == 'inline':
+                        cleared_inline_ids.add(result['result_id'])
+                if was_unseen and result.get('route') == 'inline' and (
+                        result.get('state') == 'retained'
+                        or (result.get('state') in ('delivered', 'compacted')
+                            and not result.get('delivered_at_invocation'))):
+                    newly_seen_inline.append(result['result_id'])
+
+        # 2. Unavailable / lost continuity (non-steady error path): classify all batches & inline results.
+        if not ok and not pending:
+            for batch in self.store.agy_records('batch', self.sid):
+                self._reconcile_batch(batch, [], continuity, False)
+            inline_all = self._results_where(
+                "json_extract(body,'$.route')='inline'",
+                (),
+                lambda r: r.get('route') == 'inline',
+            )
+            self._reconcile_inline_unavailable(inline_all, continuity)
+            return awaiting
+
+        # 3. Batches: non-terminal batches always; delivered batches on CHECKPOINT or cleared pending.
+        batch_clause = "COALESCE(json_extract(body,'$.state'),'') NOT IN ('delivered','compacted')"
+        batch_args = ()
+        if max_checkpoint is not None:
+            batch_clause = "COALESCE(json_extract(body,'$.state'),'') != 'compacted'"
+        batches = self._batches_where(
+            batch_clause, batch_args,
+            lambda b: b.get('state') not in (('compacted',) if max_checkpoint is not None else ('delivered', 'compacted')),
+        )
+        seen_batches = {b['batch_id'] for b in batches}
+        for bid in sorted(cleared_batch_ids):
+            if bid not in seen_batches:
+                batch = self.store.agy_get('batch', self.sid, bid)
+                if batch is not None:
+                    batches.append(batch)
+                    seen_batches.add(bid)
+        for batch in batches:
+            batch_rows = agy_context.native_rows_range(
+                self.store, self.record, start_step=batch['after_step'] + 1)
+            self._reconcile_batch(batch, batch_rows, continuity, pending)
+
+        # 4. Inline results: only new/unseen retained, newly-reached steps, awaiting-invocation,
+        # checkpoint-affected delivered, cleared-pending, or recovered unknown results.
+        candidate_ids = []
+        seen_inline = set()
+
+        def add_candidate(rid):
+            if rid not in seen_inline:
+                seen_inline.add(rid)
+                candidate_ids.append(rid)
+
+        for rid in newly_seen_inline:
+            add_candidate(rid)
+        for rid in awaiting:
+            add_candidate(rid)
+        for rid in sorted(cleared_inline_ids):
+            add_candidate(rid)
+        for result in self._results_where(
+            "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state')='retained' "
+            "AND json_extract(body,'$.native_step_index') > ?",
+            (prev_step,),
+            lambda r: (r.get('route') == 'inline' and r.get('state') == 'retained'
+                       and type(r.get('native_step_index')) is int and r['native_step_index'] > prev_step),
+        ):
+            add_candidate(result['result_id'])
+        if max_checkpoint is not None:
+            for result in self._results_where(
+                "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state')='delivered' "
+                "AND json_extract(body,'$.native_step_index') < ?",
+                (max_checkpoint,),
+                lambda r: (r.get('route') == 'inline' and r.get('state') == 'delivered'
+                           and type(r.get('native_step_index')) is int and r['native_step_index'] < max_checkpoint),
+            ):
+                add_candidate(result['result_id'])
+        if recovered:
+            for result in self._results_where(
+                "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state')='unknown'",
+                (),
+                lambda r: r.get('route') == 'inline' and r.get('state') == 'unknown',
+            ):
+                add_candidate(result['result_id'])
+
+        for rid in candidate_ids:
+            result = self.store.agy_get('result', self.sid, rid)
+            if result is None or result.get('route') != 'inline':
+                awaiting_set.discard(rid)
+                continue
+            if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
+                continue
+            try:
+                raw = Path(result['artifact_path']).read_bytes()
+                if len(raw) != result['source_bytes'] or sha(raw) != result['source_sha256']:
+                    raise ValueError('inline original bytes changed')
+                text = raw.decode('utf-8')
+            except (OSError, UnicodeError, ValueError):
+                result.update(state='incomplete', reason='inline original is unavailable or changed')
+                self.put(result)
+                awaiting_set.discard(rid)
+                continue
+            step = result.get('native_step_index')
+            if type(step) is not int:
+                awaiting_set.discard(rid)
+                continue
+            if step > cur_step:
+                continue
+            # Already delivered/compacted with receipt: only checkpoint transition or residency restore needed.
+            if result['state'] in ('delivered', 'compacted') and result.get('delivered_at_invocation'):
+                awaiting_set.discard(rid)
+                if result['state'] == 'compacted':
+                    result.update(reason='native checkpoint changed inline result residency',
+                                  residency='summary only')
+                    self.put(result)
+                elif max_checkpoint is not None and max_checkpoint > step:
+                    result.update(state='compacted',
+                                  reason='native checkpoint changed inline result residency',
+                                  residency='summary only')
+                    self.put(result)
+                elif rid in cleared_inline_ids:
+                    result.update(residency='full original observed')
+                    self.put(result)
+                continue
+            # Check boundary & subsequent invocation from step onward.
+            if rid in awaiting_set and result['state'] == 'retained':
+                # Boundary already matched at step in an earlier increment; check only new_rows for invocation.
+                invocation = next((row for row in new_rows if row['step_index'] > step
+                                   and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'), None)
+                if invocation:
+                    result.setdefault('delivered_at_invocation', {
+                        key: invocation[key] for key in ('cursor', 'step_index', 'model')})
+                    checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in new_rows)
+                    result.update(state='compacted' if checkpoint else 'delivered',
+                                  reason='native inline boundary and subsequent invocation observed'
+                                  if not checkpoint else 'native checkpoint changed inline result residency',
+                                  residency='summary only' if checkpoint else 'full original observed')
+                    self.put(result)
+                    awaiting_set.discard(rid)
+                continue
+            if step > prev_step:
+                step_rows = [row for row in new_rows if row['step_index'] >= step]
+            else:
+                step_rows = agy_context.native_rows_range(self.store, self.record, start_step=step)
+            boundary = next((row for row in step_rows if row['step_index'] == step
+                             and row['type'] == 'GENERIC' and row['source'] == 'MODEL'), None)
+            if boundary and any(text in value for value in boundary['content_texts']):
+                invocation = next((row for row in step_rows if row['step_index'] > step
+                                   and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'), None)
+                if invocation:
+                    result.setdefault('delivered_at_invocation', {
+                        key: invocation[key] for key in ('cursor', 'step_index', 'model')})
+                    checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in step_rows)
+                    result.update(state='compacted' if checkpoint else 'delivered',
+                                  reason='native inline boundary and subsequent invocation observed'
+                                  if not checkpoint else 'native checkpoint changed inline result residency',
+                                  residency='summary only' if checkpoint else 'full original observed')
+                    self.put(result)
+                    awaiting_set.discard(rid)
+                else:
+                    awaiting_set.add(rid)
+            else:
+                awaiting_set.discard(rid)
+
+        # 5. Pending residency qualification: only results whose residency is not yet set to unverified.
+        if pending:
+            unqualified = self._results_where(
+                "COALESCE(json_extract(body,'$.residency'),'') != 'unverified beyond the completed native prefix'",
+                (),
+                lambda r: r.get('residency') != 'unverified beyond the completed native prefix',
+            )
+            for result in unqualified:
                 result['residency'] = 'unverified beyond the completed native prefix'
                 self.put(result)
+
+        return sorted(awaiting_set)
+
+    def _reconcile_inline_unavailable(self, inline_results, continuity):
+        for result in inline_results:
+            delivered_at = result.get('delivered_at_invocation')
+            intact_step = continuity.get('committed_last_step')
+            if (continuity.get('committed_prefix_intact') and type(intact_step) is int
+                    and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
+                    and delivered_at['step_index'] <= intact_step
+                    and result.get('state') == 'delivered'):
+                try:
+                    raw = Path(result['artifact_path']).read_bytes()
+                    intact_file = len(raw) == result['source_bytes'] and sha(raw) == result['source_sha256']
+                except (OSError, KeyError):
+                    intact_file = False
+                if intact_file:
+                    result.update(residency='historical delivery retained; later native suffix unavailable')
+                    self.put(result)
+                    continue
+            result.update(state='unknown', residency='unknown',
+                          reason='inline native source continuity is unavailable: ' +
+                          continuity.get('reason', 'unknown'))
+            self.put(result)
 
     def reconcile_inline(self, rows, continuity):
         pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
