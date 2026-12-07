@@ -265,7 +265,7 @@ def test_a_closed_process_keeps_only_what_outlives_it():
 def test_a_live_record_no_resident_session_owns_reads_unknown():
     card = _card(copy.deepcopy(BASE), resident=False)
     assert card['process']['state'] == 'unknown' and 'owner' in card['unknown']
-    assert sc.may_close(card, mode='forced')['code'] == 'owner_uncertain'
+    assert sc.may_close(card, mode='forced')['ok']  # P2 rev 2.4: the act still confirms the frontend witness.
 
 
 def test_the_tombstone_class_and_identity():
