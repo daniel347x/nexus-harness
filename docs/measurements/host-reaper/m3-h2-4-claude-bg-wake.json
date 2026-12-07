@@ -1,0 +1,135 @@
+{
+  "commit": "59c396b968b98281ea70958a95223337ea817883",
+  "tree": "24b0ad9c03c11195d4a8c3c64b418f4c31c7f1b5",
+  "measurement": "M3",
+  "readings": {
+    "method": "Real Claude quick seat (quick-haiku55-low) launched via oc.sh seat quick on an isolated scratch host running materialized commit 59c396b9 with --_grace-override '{\"job\": 30}' and caller CLAUDE*/CC_CONTEXT_*/AGY_CONTEXT_* environment variables removed. Turn 1 started a run_in_background 90 s sleep and ended idle; observed through wake arrival/consumption and automatic collector close.",
+    "socket": "[ap:AMDZFS]",
+    "execution_id": "cc-e27d75bf-ef17-4a53-8577-2ecdf55f4132",
+    "generation": 1,
+    "lifetime_class": "job",
+    "grace_override": {
+      "job": 30
+    },
+    "scratch_host_pid": 1617042,
+    "native_pid": 1626625,
+    "native_process_witness": {
+      "pid": 1626625,
+      "start_ticks": "58177289",
+      "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc"
+    },
+    "background_task_id": "b7bny6r8t",
+    "background_task_duration_ms": 90081,
+    "timeline_wall_seconds": {
+      "launch_intent": 1796650196.383,
+      "process_started": 1796650196.391,
+      "background_task_started": 1796650203.026,
+      "turn_1_result_and_idle": 1796650203.73,
+      "task_notification_and_wake_start": 1796650293.075,
+      "turn_2_wake_consumed_and_settled": 1796650294.03,
+      "collection_readback_requested": 1796650324.8,
+      "collection_readback_snapshot": 1796650324.853,
+      "input_close_authorized": 1796650324.903,
+      "collection_close_authorized": 1796650324.908,
+      "stdin_closed": 1796650324.917,
+      "process_collected": 1796650324.92,
+      "process_exit": 1796650325.173,
+      "process_drains_settled": 1796650325.536,
+      "release_and_close_finalized": 1796650325.795
+    },
+    "unsettled_wait_during_background_sleep_seconds": 89.345,
+    "premature_close_before_wake": false,
+    "observed_unsettled_card_state_during_sleep": {
+      "owner": "host",
+      "state": "ready",
+      "phase": "waiting",
+      "settled": false,
+      "turn_state": "idle",
+      "work_running": 1,
+      "may_close_code": "wake_due",
+      "settled_since_present": false
+    },
+    "turn_1_reply": "M3 background sleep started.",
+    "turn_2_wake_reply": "M3 wake consumed.",
+    "settled_age_seconds_at_readback_and_close_auth": 30.758,
+    "settled_age_seconds_at_process_collected": 30.884,
+    "wall_seconds_from_turn_2_idle_to_readback": 30.77,
+    "collection_refusal": null,
+    "collection_proof": {
+      "settled_age_seconds": 30.88433317502495,
+      "request_id": "80bafc51-aa9e-44a1-b685-83d7953f00f0",
+      "response_cursor": "2531ac91731f468b8ca349b8f05303a5:125",
+      "snapshot_cursor": "2531ac91731f468b8ca349b8f05303a5:126",
+      "pid": 1626625,
+      "decider": {
+        "kind": "collector",
+        "ref": "grace:job:30",
+        "attested": true
+      }
+    },
+    "close": {
+      "state": "closed",
+      "step": null,
+      "generation": 1,
+      "timed_out": false,
+      "finished_by": "natural_exit",
+      "decider": {
+        "kind": "collector",
+        "ref": "grace:job:30",
+        "attested": true
+      },
+      "requested_at": 1796650324.9048967,
+      "closed_at": 1796650325.7946985
+    },
+    "release": {
+      "generation": 1,
+      "outstanding": [],
+      "released_at": 1796650325.7946937,
+      "previous": []
+    },
+    "stdout_event_counts": {
+      "control_response:": 9,
+      "system:session_state_changed": 8,
+      "command_lifecycle:": 3,
+      "system:init": 2,
+      "system:status": 4,
+      "user:": 4,
+      "stream_event:": 44,
+      "assistant:": 5,
+      "control_request:": 3,
+      "rate_limit_event:": 1,
+      "system:background_tasks_changed": 3,
+      "system:task_started": 1,
+      "result:success": 2,
+      "system:task_updated": 1,
+      "system:task_notification": 1
+    },
+    "terminal_census": {
+      "owner": "gone",
+      "state": "exited",
+      "exit_code": 0,
+      "by_binding_cc_context": {
+        "processes": [],
+        "defunct_children": [],
+        "lock_holders": []
+      },
+      "by_binding_oc_memory": {
+        "processes": [],
+        "defunct_children": [],
+        "lock_holders": []
+      },
+      "remaining_scratch_processes": 0
+    },
+    "checks": {
+      "scratch_host_ran_target_commit": true,
+      "background_task_observed_running": true,
+      "stayed_unsettled_past_30s_grace_during_90s_sleep": true,
+      "wake_arrived_and_consumed": true,
+      "collector_closed_automatically_after_30s_grace": true,
+      "terminal_owner_gone_and_process_absent": true,
+      "clean_census_and_zero_defunct": true,
+      "scratch_host_stopped_cleanly": true
+    }
+  },
+  "pass": true
+}
