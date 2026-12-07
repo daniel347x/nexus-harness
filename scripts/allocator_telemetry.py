@@ -906,10 +906,14 @@ DEMAND_DERIVATION = {
 #   id=allocator-telemetry@derive_demand_language,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Derives fixed working daily and occasional duty and burst plus the quick Conductor prior from the fourteen-day population with primary idle gaps removed and full program-day evidence; never run at a look.,
+#   comment=Returns the fixed demand population preserved before any fold, or derives it from full detail when not yet preserved. Duty burst and quick Conductor evidence remain exact; no coarse daily row is substituted for per-call run clocks.,
 # ]
 def derive_demand_language(db):
-    """Reproduce the fixed rev 3 population, read-only; never tune to its result."""
+    """Read the preserved fixed population, or reproduce it from full detail; never tune to its result."""
+    from usage_db_store import state_get
+    saved = state_get(db, "allocator:demand_derivation")
+    if saved is not None:
+        return saved
     from oc_allocator import DEFAULT_REMAINING_HOURS
     from oc_allocator_compile import LANGUAGE
     from oc_usage_db import stamp

@@ -2,8 +2,9 @@
 
     server.Handler._tokens_route  →  PaneTokens.answer(body, gone=…)  →  one read-only snapshot of usage.sqlite
 
-The atom is one round trip (a `calls` row); every figure is a sum over round trips grouped by dimensions, nothing is
-stored or pre-aggregated here. The ledger is opened read-only (`mode=ro`, one `BEGIN` per answer), never through
+The totals seam combines retained round trips with the ledger's daily historical aggregates. Lifetime and account
+totals remain exact; past 30 days the pane explicitly reports daily totals rather than per-call dimensions.
+The ledger is opened read-only (`mode=ro`, one `BEGIN` per answer), never through
 usage_db_store.connect (that one creates and alters tables), and nothing here labels, prices or writes.
 
 What a window holds is `oc.sh view --usage`'s own rule, so the totals are its totals: a round trip belongs to the window
@@ -46,6 +47,7 @@ import sqlite3
 import statistics
 import threading
 import time
+from usage_db_store import totals_source
 
 SCHEMA = 1
 BODY_LIMIT = 16 * 1024
@@ -78,13 +80,13 @@ EXTRA_SQL = {
     'leg': 'c.segment_id', 'hour': f'(CAST({START} + :off AS INTEGER) % 86400) / 3600',
 }
 MEASURE_SQL = (
-    'count(*)', 'sum(coalesce(c.tool_count,0))', 'sum(coalesce(c.input_uncached,0))', 'sum(coalesce(c.cache_read,0))',
+    'sum(c.call_count)', 'sum(coalesce(c.tool_count,0))', 'sum(coalesce(c.input_uncached,0))', 'sum(coalesce(c.cache_read,0))',
     'sum(coalesce(c.cache_write,0))', 'sum(coalesce(c.output,0))', 'sum(coalesce(c.reasoning,0))',
-    'sum(c.reasoning IS NULL)', 'sum(coalesce(c.usage_known,1)=0)', 'sum(c.context_tokens)', 'count(c.context_tokens)',
-    'sum(c.api_proxy_usd)', 'sum(c.glm_credits)', 'sum(c.api_proxy_usd IS NULL AND c.glm_credits IS NULL)',
-    'sum(c.model_start IS NULL)', f'sum(c.model_end - c.model_start > {LONG_TRIP})',
-    f'sum({START} < :lo OR {START} >= :t)',
-    'sum(CASE WHEN c.model_end >= c.model_start THEN c.model_end - c.model_start END)',
+    'sum(c.reasoning_null)', 'sum(c.unknown_usage)', 'sum(c.context_tokens)', 'sum(c.context_count)',
+    'sum(c.api_proxy_usd)', 'sum(c.glm_credits)', 'sum(c.unpriced_calls)',
+    'sum(c.no_start)', 'sum(c.long_calls)',
+    f'sum(CASE WHEN {START} < :lo OR {START} >= :t THEN c.call_count ELSE 0 END)',
+    'sum(c.model_seconds)',
 )
 (TRIPS, TOOLS, FRESH, CACHE_READ, CACHE_WRITE, OUTPUT, REASONING, REASONING_NULL, USAGE_UNKNOWN, CONTEXT, CONTEXT_N, USD,
  CREDITS, UNPRICED, NO_START, LONG, EDGE, MODEL_SECONDS) = range(len(MEASURE_SQL))
@@ -97,6 +99,7 @@ TOTAL_NAMES = {TRIPS: 'trips', TOOLS: 'toolCalls', FRESH: 'fresh', CACHE_READ: '
 SERIES = ('trips', 'fresh', 'cacheRead', 'cacheWrite', 'output', 'reasoning', 'usd', 'points')
 HIST_EDGES = tuple(m * 10 ** e for e in range(2, 8) for m in (1, 2, 5))          # 100 … 50 M, per round trip
 SESSION_EDGES = tuple(m * 10 ** e for e in range(4, 10) for m in (1, 2, 5))      # 10 K … 5 B, per session
+HISTORY_NOTE = 'past 30 days: daily totals'
 
 
 class TokensError(Exception):
@@ -309,6 +312,20 @@ class Directory:
                         'role': None, 'row': None, 'title': None, 'parent': None, 'first': None, 'last': None,
                         'model': None, 'shape': None, 'grown': False, 'line': None, 'serves': None,
                         'basis': 'no session row in the ledger', 'kind': 'unknown', 'component': None}
+        if 'daily' in have:
+            # Sessions stay whole. Resolve a retired ownership root through the
+            # same current directory as its live suffix, not a frozen UI lane.
+            representatives = {(e['root'], e['role'] or ''): e for e in self.sessions.values()}
+            for root, role, first, last in conn.execute(
+                    'SELECT program_root,seat_role,min(first_call),max(last_call) FROM daily '
+                    'WHERE calls>0 GROUP BY program_root,seat_role'):
+                sid = 'daily:' + json.dumps([root, role], ensure_ascii=False, separators=(',', ':'))
+                original = representatives.get((root, role)) or self.unknown
+                e = dict(original)
+                e.update(id=sid, root=root, role=role or None, first=first, last=last,
+                         line=None, basis=HISTORY_NOTE, kind='unknown', component=None, row=None,
+                         title=HISTORY_NOTE, parent=None, model=None)
+                self.sessions[sid] = e
         self._life = None
         self.marks = self._marks(conn) if 'quota_readings' in have else {}
 
@@ -316,12 +333,12 @@ class Directory:
         return self.sessions.get(sid) or self.unknown
 
     def life(self, conn):
-        """Every program's lifetime totals (never summed into a window): read once per build, on first need."""
+        """Exact lifetime totals from the daily-plus-detail seam; read once per build, on first need."""
         if self._life is None:
             life = collections.defaultdict(lambda: [0, 0, None, None])
             for sid, trips, tokens, first, last in conn.execute(
-                    f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                    'FROM calls c GROUP BY c.session_id'):
+                    f'SELECT c.session_id, sum(c.call_count), sum({TOKENS}), min(c.first_call), max(c.last_call) '
+                    f'FROM {totals_source(conn)} c GROUP BY c.session_id'):
                 slot = life[self.entry(sid)['program']]
                 slot[0] += trips
                 slot[1] += tokens or 0
@@ -509,6 +526,7 @@ class Fold:
         return (raw if raw else '~none'), (MISSING if not raw else 'value')
 
     def sql(self, pieces, ids):
+        """Weighted totals through the shared seam; historical bucket and filter detail is daily."""
         cols = ''.join(f', {EXTRA_SQL[name]}' for name in self.extras)
         group = ''.join(f', {4 + i}' for i in range(len(self.extras) + (1 if pieces else 0)))
         where = 'c.timestamp < :t' if pieces else 'c.timestamp >= :f AND c.timestamp < :t'
@@ -516,7 +534,7 @@ class Fold:
             where = 'c.session_id IN (SELECT value FROM json_each(:ids)) AND ' + where
         return (f'SELECT CAST((min(max({START}, :lo), :hi) - :t0) / :size AS INTEGER), c.session_id, c.provider{cols}'
                 + (', c.timestamp < :f' if pieces else '') + ', ' + ', '.join(MEASURE_SQL)
-                + f', min({START}), max(coalesce(c.model_end, c.timestamp)) FROM calls c WHERE {where} '
+                + f', min(c.first_at), max(c.last_at) FROM {totals_source(self.conn)} c WHERE {where} '
                 f'GROUP BY 1, 2, 3{group}')
 
     def run(self, grid, *, pieces=False, ids=None, charts=True):
@@ -700,7 +718,7 @@ class Cache:
 
 def _frontier(conn):
     """(asOf, how it is known, the build's completion, the newest round trip): the ledger's edge."""
-    newest = conn.execute('SELECT max(timestamp) FROM calls').fetchone()[0]
+    newest = conn.execute(f'SELECT max(last_call) FROM {totals_source(conn)}').fetchone()[0]
     have = conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone()
     row = conn.execute('SELECT until, completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL '
                        'ORDER BY until DESC LIMIT 1').fetchone() if have else None
@@ -727,8 +745,8 @@ def _base(conn, lib, directory, f, t):
     spend, programs = collections.defaultdict(lib.usage.Spend), {}
     tokens = 0
     for sid, provider, trips, usd, credits, unpriced, tok in conn.execute(
-            f'SELECT c.session_id, c.provider, count(*), sum(c.api_proxy_usd), sum(c.glm_credits), '
-            f'sum(c.api_proxy_usd IS NULL AND c.glm_credits IS NULL), sum({TOKENS}) FROM calls c '
+            f'SELECT c.session_id, c.provider, sum(c.call_count), sum(c.api_proxy_usd), sum(c.glm_credits), '
+            f'sum(c.unpriced_calls), sum({TOKENS}) FROM {totals_source(conn)} c '
             'WHERE c.timestamp >= ? AND c.timestamp < ? GROUP BY c.session_id, c.provider', (f, t)):
         row = {'calls': trips, 'unpriced_calls': unpriced or 0, 'api_proxy_usd': usd, 'glm_credits': credits}
         spend[lib.posture.spend_family(provider, split_other=True)].add(row)
@@ -1174,7 +1192,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
     for at, provider, label, model, usd, credits, cost, trips, unpriced in conn.execute(
             f"SELECT CAST({START} / :step AS INTEGER), c.provider, coalesce(c.billing_account, ''), coalesce(c.model, ''), "
             'sum(coalesce(c.api_proxy_usd, 0)), sum(coalesce(c.glm_credits, 0)), sum(coalesce(c.source_cost_usd, c.api_proxy_usd, 0)), '
-            'count(*), sum(c.api_proxy_usd IS NULL AND c.glm_credits IS NULL) FROM calls c '
+            f'sum(c.call_count), sum(c.unpriced_calls) FROM {totals_source(conn)} c '
             'WHERE c.timestamp >= :lo AND c.timestamp < :t GROUP BY 1, 2, 3, 4', {'step': step, 'lo': origin, 't': t}):
         if at is None or not lo_step <= at <= hi_step:
             continue
@@ -1364,7 +1382,7 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
     # fold files them, so each program's role tokens and each outside session's tokens split exactly into their models.
     models, by_program, by_session = collections.Counter(), {}, {}
     query = (f'SELECT CAST((min(max({START}, :lo), :hi) - :t0) / :size AS INTEGER), c.session_id, c.model, sum({TOKENS}) '
-             'FROM calls c WHERE c.timestamp >= :f AND c.timestamp < :t GROUP BY 1, 2, 3')
+             f'FROM {totals_source(conn)} c WHERE c.timestamp >= :f AND c.timestamp < :t GROUP BY 1, 2, 3')
     for bucket, sid, model, tokens in conn.execute(query, {'f': f, 't': t, 't0': t0, 'size': size, 'lo': f, 'hi': t - 0.001}):
         key = model or '~none'
         models[key] += tokens or 0                     # every model the view names, a round trip of unknown usage's too
@@ -1411,10 +1429,10 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Tokens answer from one read-only ledger snapshot: the window (last N seconds up to the newest completed build, or from/to) holds the round trips oc.sh view --usage counts (timestamp in the half-open window; program by _program, forklift_programs, _lane; points by point_rates through Spend and _project), each filed whole in the bucket of its start, clamped to the window. Folds by one or two of 17 dimensions with program, shape and filter selection, keeps top N series plus every missing, program-wide and several row (never folded into other), and adds whole pieces (touched lines from their first round trip; unlined work by session), one program's lines (usage_db_lines.coverage with per-session bars), histograms and the honesty counts (unplaced, unknown, unpriced, filed by recorded time or at an edge, over 15 min). With two dimensions the pivot also carries its split bucket by bucket (_split: each timeline series in each bucket by every column it has there, sparse, the columns the pivot table folds away named beside it), which the timeline's pop-up reads. Every answer carries the frontier (asOf, builtAt) and buildSeconds, the measured pace of the newest builds (_pace), for a page that follows the ledger. Asked with burn it adds the grid's subscription burn (_burn: pills, windows, periods and their cells, and each pill's meter at the ledger's edge, now), kept by build in Cache.burns; without it the answer is as it was. Asked with gauges (a window and a bucket only) it returns _gauges' answer instead: the same fold by program and seat role given whole, for the Running list's gauges. Reads only.,
+#   comment=One read-only Tokens answer through the shared daily-plus-detail totals seam. Lifetime program and account totals stay exact; pieces and per-call dimensions past 30 days visibly say daily totals. Retains the existing window, Spend and points owners, pivot, quota grids, gauges and build frontier without a new store or writer.,
 # ]
 def compute(conn, plan_, cache=None, lib=None, clock=time.time):
-    """The answer for one normalized request (plan) on one read-only connection; `cache` carries what a build keeps."""
+    """One read-only answer, with exact lifetime totals and visibly coarse retired detail."""
     lib = lib or _Lib()
     cache = cache if cache is not None else Cache()
     asof, source, built, newest = _frontier(conn)
@@ -1463,6 +1481,9 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
         loose = len(members)
         if touched:
             members |= {sid for sid, e in directory.sessions.items() if (e['root'], e['line']) in touched}
+        programs = {directory.entry(sid)['program'] for sid in members}
+        members |= {sid for sid, e in directory.sessions.items()
+                    if sid.startswith('daily:') and e['program'] in programs}
         starts = [directory.entry(sid)['first'] for sid in members if directory.entry(sid)['first'] is not None]
         extent = min(starts + [f])
         pieces = {'lines': len(touched), 'sessions': loose, 'from': extent,
@@ -1579,6 +1600,13 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
         answer['hist'] = _hist(conn, directory, fold, plan_, (f, t), pieces is not None and members, narrow)
     if plan_['burn']:                                    # only when asked: an answer without it is as it always was
         answer['burn'] = _burn(conn, lib, cache, directory.tables, (t0, size, count), t, asof)
+    if 'daily' in directory.tables and conn.execute(
+            'SELECT 1 FROM daily WHERE calls>0 AND day<? AND (day>=? OR ?) LIMIT 1',
+            (t, f, plan_['mode'] == 'pieces')).fetchone():
+        # The existing browser renders unavailable/linesNote as a nonblocking
+        # account of lost detail. Totals still flow through the shared seam.
+        answer['unavailable'].append(HISTORY_NOTE)
+        answer['linesNote'] = HISTORY_NOTE
     return answer
 
 
@@ -1594,19 +1622,21 @@ def _lines(conn, lib, directory, labels, program, window, grid, rates):
     t0, size, count = grid
     whole, several = lib.lines.WHOLE, lib.lines.SEVERAL
     life = {}
+    ids = json.dumps([sid for sid, e in directory.sessions.items() if e['root'] == program])
     for sid, trips, first, last, tokens, usd in conn.execute(
-            f'SELECT c.session_id, count(*), min({START}), max(coalesce(c.model_end, c.timestamp)), sum({TOKENS}), '
-            'sum(c.api_proxy_usd) FROM session_lines l JOIN calls c ON c.session_id = l.session_id '
-            'WHERE l.program_root = ? GROUP BY c.session_id', (program,)):
+            f'SELECT c.session_id, sum(c.call_count), min(c.first_at), max(c.last_at), sum({TOKENS}), '
+            f'sum(c.api_proxy_usd) FROM {totals_source(conn)} c '
+            'WHERE c.session_id IN (SELECT value FROM json_each(?)) GROUP BY c.session_id', (ids,)):
         life[sid] = {'trips': trips, 'first': first, 'last': last, 'tokens': tokens or 0, 'usd': usd}
     inside = collections.defaultdict(lambda: {'trips': 0, 'tokens': 0, 'buckets': {},
                                               'spend': collections.defaultdict(lib.usage.Spend)})
     for bucket, sid, provider, trips, tokens, usd, credits, unpriced in conn.execute(
-            f'SELECT CAST((min(max({START}, :f), :hi) - :t0) / :size AS INTEGER), c.session_id, c.provider, count(*), '
+            f'SELECT CAST((min(max({START}, :f), :hi) - :t0) / :size AS INTEGER), c.session_id, c.provider, sum(c.call_count), '
             f'sum({TOKENS}), sum(c.api_proxy_usd), sum(c.glm_credits), '
-            'sum(c.api_proxy_usd IS NULL AND c.glm_credits IS NULL) FROM session_lines l '
-            'JOIN calls c ON c.session_id = l.session_id WHERE l.program_root = :p AND c.timestamp >= :f '
-            'AND c.timestamp < :t GROUP BY 1, 2, 3', {'f': f, 't': t, 'hi': t - 0.001, 't0': t0, 'size': size, 'p': program}):
+            f'sum(c.unpriced_calls) FROM {totals_source(conn)} c '
+            'WHERE c.session_id IN (SELECT value FROM json_each(:ids)) AND c.timestamp >= :f '
+            'AND c.timestamp < :t GROUP BY 1, 2, 3',
+            {'f': f, 't': t, 'hi': t - 0.001, 't0': t0, 'size': size, 'ids': ids}):
         slot = inside[sid]
         bucket = min(max(int(bucket), 0), count - 1)
         slot['trips'] += trips
@@ -1701,6 +1731,8 @@ def _hist(conn, directory, fold, plan_, window, members, narrow):
 
     sessions = collections.defaultdict(lambda: collections.Counter())
     for sid, tokens in chosen.items():
+        if sid.startswith('daily:'):
+            continue  # Retired per-session distributions cannot be reconstructed from a daily program cell.
         bin_ = next((i for i, edge in enumerate(SESSION_EDGES) if tokens < edge), len(SESSION_EDGES))
         e = directory.entry(sid)
         sessions[(e['model'] or 'model unknown') if by == 'model' else e['kind'] if by == 'kind' else 'all'][bin_] += 1

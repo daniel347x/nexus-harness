@@ -1328,9 +1328,13 @@ def _estimated_series(conn: sqlite3.Connection, provider: str, account: str, win
         return None
     started = float(row[0])
     spent, spent_args = _until_clause("timestamp", until, inclusive=False)
+    from usage_db_store import totals_source
+    source = totals_source(conn, ledger=True)
+    tokens_sql = ("tokens" if source != "calls" else
+                  "COALESCE(input_uncached,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)"
+                  "+COALESCE(output,0)+COALESCE(reasoning,0)")
     tokens = conn.execute(
-        "SELECT SUM(COALESCE(input_uncached,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)"
-        "+COALESCE(output,0)+COALESCE(reasoning,0)) FROM calls WHERE provider=? AND timestamp>=?" + spent,
+        f"SELECT SUM({tokens_sql}) FROM {source} WHERE provider=? AND timestamp>=?" + spent,
         (spec["calls_provider"], started) + spent_args).fetchone()[0]
     tokens = float(tokens or 0.0)
     estimated_percent = float(row[1]) + tokens / spec["tokens_per_point"]
@@ -1398,7 +1402,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db@attach_pace,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attach existing pacing while retaining ledger and pooled Neon estimate markers; native and hand observation clocks remain independent of cache sampling.,
+#   comment=Attaches pacing from the full 40-day reading series retained inside the 45-day horizon. Stale token estimates use exact narrow retired witnesses through the totals seam; ledger and pooled Neon estimates remain marked.,
 # ]
 def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
                 now: float | None = None) -> dict:
@@ -1457,7 +1461,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read newest windows and balances at their source clocks with typed Neon provenance; historical replay retains its moment cut and never promotes an estimate to an independent meter.,
+#   comment=Reads the unchanged 40-day windows and balances series, with exact stale token estimates through the totals seam and typed Neon provenance. Historical replay keeps its moment cut and never promotes an estimate to an independent meter.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
                 until: float | None = None, *, read_only: bool = False) -> list[dict]:

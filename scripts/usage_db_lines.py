@@ -295,7 +295,7 @@ COVERAGE_SQL = """
            sum(coalesce(c.input_uncached, 0) + coalesce(c.cache_read, 0) + coalesce(c.cache_write, 0)
                + coalesce(c.output, 0) + coalesce(c.reasoning, 0)) AS tokens,
            min(coalesce(c.model_start, c.timestamp)) AS first_at, max(coalesce(c.model_end, c.timestamp)) AS last_at
-    FROM session_lines l JOIN calls c ON c.session_id = l.session_id
+    FROM session_lines l JOIN {source} c ON c.session_id = l.session_id
     {where}
     GROUP BY 1, 2, 3, 4, 5, 6
 """
@@ -305,12 +305,32 @@ COVERAGE_SQL = """
 #   id=usage-db-lines@coverage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=What the stored labels place, in tokens: by program shape and, for full programs, by line basis (how much a rule placed, how much is unplaced); with a program, its lines and each line's components (one per kind and name, whichever rule placed each session) with sessions, tokens and first and last round trip. Read-only.,
+#   comment=Reads retained line detail and daily historical totals without losing program tokens. Past the 30-day detail horizon line and component attribution is explicitly coarse; current stored labels still describe the retained suffix. Read-only.,
 # ]
 def coverage(db, program: str | None = None) -> dict:
-    """Token shares by program shape and line basis (all programs), or one program's lines and components."""
+    """Token shares with exact program totals and explicitly coarse retired line detail."""
     where, params = ("WHERE l.program_root = ?", (program,)) if program else ("", ())
-    rows = [dict(r) for r in db.execute(COVERAGE_SQL.format(where=where), params)]
+    from usage_db_store import totals_source
+    source = totals_source(db)
+    rows = [dict(r) for r in db.execute(COVERAGE_SQL.format(where=where, source=source), params)]
+    historical = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='daily' AND type='table'").fetchone():
+        historical = [dict(r) for r in db.execute("""
+            SELECT d.folded_program_root AS program_root,coalesce(p.kind,'none') AS program_shape,NULL AS line,
+                   'past 30 days: daily totals' AS line_basis,'unknown' AS kind,NULL AS component,0 AS sessions,
+                   sum(d.input_uncached+d.cache_read+d.cache_write+d.output+d.reasoning) AS tokens,
+                   min(coalesce(d.first_at,d.first_call)) AS first_at,max(coalesce(d.last_at,d.last_call)) AS last_at
+            FROM """ + source + """ d LEFT JOIN programs p ON p.id=d.folded_program_root
+            WHERE d.folded=1 AND d.call_count>0""" + (" AND d.folded_program_root=?" if program else "") +
+            " GROUP BY d.folded_program_root,p.kind",
+            params)]
+        # A program's shape remains a current session label, not its kind word.
+        for row in historical:
+            shape = db.execute("SELECT program_shape FROM session_lines WHERE program_root=? LIMIT 1",
+                               (row["program_root"],)).fetchone()
+            if shape:
+                row["program_shape"] = shape[0]
+        rows += historical
     total = sum(r["tokens"] or 0 for r in rows) or 1
 
     def share(key, subset):
@@ -325,6 +345,8 @@ def coverage(db, program: str | None = None) -> dict:
     result = {"rules": LINES_VERSION, "program": program, "tokens": total if rows else 0,
               "shapes": share("program_shape", rows),
               "full_line_basis": share("line_basis", [r for r in rows if r["program_shape"] == "full"])}
+    if historical:
+        result["history_note"] = "past 30 days: daily totals"
     if program:
         lines: dict = {}
         for r in rows:

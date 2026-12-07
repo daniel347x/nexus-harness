@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import oc_usage_api as api
+from usage_db_store import totals_source
 
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
 STALE_AFTER = 45 * 60          # the call loader runs every 15 minutes (oc.sh usage_db timers)
@@ -63,7 +64,7 @@ def _spend(db: sqlite3.Connection, providers: list[str], since: float, until: fl
     rows = db.execute(
         f"SELECT model, COALESCE(SUM(api_proxy_usd), 0), COUNT(*), "
         f"SUM(CASE WHEN api_proxy_usd IS NULL AND usage_known = 1 THEN 1 ELSE 0 END) "
-        f"FROM calls WHERE provider IN ({marks}) AND timestamp >= ? AND timestamp <= ? GROUP BY model",
+        f"FROM {totals_source(db, ledger=True)} WHERE provider IN ({marks}) AND timestamp >= ? AND timestamp <= ? GROUP BY model",
         (*providers, since, until))
     return {str(model): {"usd": float(usd or 0), "calls": int(calls or 0), "unpriced": int(unpriced or 0)}
             for model, usd, calls, unpriced in rows}
@@ -86,10 +87,10 @@ def _share_used(spend: dict[str, dict], limits: dict[str, float]) -> tuple[float
 #   id=oc-usage-ledger@window_bounds,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Find one configured ledger window's bounds using the existing billing-month anchor rolling lookback Monday UTC reset or first-use opening reconstructed from retained allowance-bearing calls; no provider clock is invented.,
+#   comment=Find one ledger window's bounds with the existing reset rules; the exact first-use walk reads narrow retired accounting witnesses plus live calls through the totals seam, never just a day's first and last times.,
 # ]
 def window_bounds(db: sqlite3.Connection, providers: list[str], window: dict, now: float) -> tuple[float, float | None]:
-    """A ledger estimate's lower bound and reset; absent reset modes retain rolling behavior."""
+    """A ledger estimate's exact lower bound and reset, across both sides of the detail horizon."""
     if window.get("anchor"):
         return _anchor_start(window["anchor"], now)
     seconds = int(window["seconds"])
@@ -103,7 +104,7 @@ def window_bounds(db: sqlite3.Connection, providers: list[str], window: dict, no
         # A free call opens no allowance window. Unpriced usage may have spent
         # allowance, so retain its timing rather than silently skipping it.
         calls = db.execute(
-            f"SELECT timestamp FROM calls WHERE provider IN ({marks}) AND timestamp <= ? "
+            f"SELECT timestamp FROM {totals_source(db, ledger=True)} WHERE provider IN ({marks}) AND timestamp <= ? "
             f"AND usage_known=1 AND (api_proxy_usd > 0 OR api_proxy_usd IS NULL) ORDER BY timestamp",
             (*providers, now))
         start = None
@@ -120,10 +121,10 @@ def window_bounds(db: sqlite3.Connection, providers: list[str], window: dict, no
 #   id=oc-usage-ledger@parse_ledger,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Turn priced calls into estimated account-share points with per-model allowances and each configured rolling first-use Monday UTC or billing-month reset; name unpriced and unlimited calls without treating estimates as provider meters.,
+#   comment=Turn the totals seam's exact narrow accounting into estimated account-share points under each existing reset rule, including a window cutting a retired day. Unpriced and unlimited calls remain named; this is not a provider meter.,
 # ]
 def parse_ledger(db: sqlite3.Connection, settings: dict, now: float) -> dict:
-    """Estimate each configured window from its real reset rule and retained calls."""
+    """Estimate each window from its reset rule and the exact retired-plus-live accounting seam."""
     providers = list(settings["providers"])
     limits = {str(k): float(v) for k, v in settings["limits"].items()}
     windows, notes, spent = [], [], {}
