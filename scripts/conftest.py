@@ -60,6 +60,7 @@ EXCLUSIVE = {
     "test_engine_meta.py::test_budgets_a_pass_over_5000_cards_a_cold_and_an_indexed_program":
         "performance budget: 0.05 s and 1 s passes over 5000 cards",
     "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
+    "test_neon_close_race.py": "real-process proof: real Neon seats on a scratch host (opt-in, marked slow)",
     "test_observer_budget_real.py": "real-process proofs; a 0.3-2.5 s cleanup window",
     "test_oc_allocator_journal.py::test_many_attempts_have_a_small_indexed_read": "performance budget: 0.1 s",
     "test_oc_allocator_price.py::test_sweep_efficiency_and_hundred_rows_within_five_seconds":
@@ -81,6 +82,8 @@ def pytest_configure(config):
     """Register the `exclusive` marker; give each xdist worker its own TMPDIR beneath the runner's private one, so a
     fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers."""
     config.addinivalue_line("markers", "exclusive: runs alone after the parallel pass of run_tests.sh --parallel N")
+    config.addinivalue_line("markers", "slow: a long real-runtime proof, opt-in by its own environment switch; "
+                                       "`-m 'not slow'` leaves it out")
     worker, base = os.environ.get("PYTEST_XDIST_WORKER"), os.environ.get("TMPDIR")
     if worker and base:
         own = Path(base) / worker
