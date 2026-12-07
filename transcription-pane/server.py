@@ -4743,7 +4743,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._telemetry_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/telemetry for the desktop sidebar and phone Programs rows: the /m origin policy (_claude_origin), exactly one program=CORE or 1–40 exact sid= ids, answered by PaneTelemetry (oc_telemetry in-process, local records only, read-only).,
+    #   comment=GET /api/telemetry for the desktop sidebar and phone Programs rows: the /m origin policy (_claude_origin), exactly one program=CORE or 1–40 exact sid= ids; PaneTelemetry answers its last memo with computedAt immediately or computing when cold, without waiting for its background refresh.,
     # ]
     def _telemetry_route(self, query):
         try:

@@ -4,7 +4,7 @@ when the App passes one core, so the next CPU episode names its consumer.
 A witness only, and it must stay one: it reads /proc/self and sys._current_frames(); it never attaches a debugger,
 signals a thread or takes a lock a request waits on. A request hands over its timing with one deque append after
 its reply; the pane-sampler thread folds them into the minute and writes every line but a slow request's own.
-Every line goes to the App's log (stderr, transcription-pane.log) beside ClaudeList's slow-lap and missed-row lines.
+Every line goes to the App's log (stderr, transcription-pane.log) beside ClaudeList's slow-lap lines.
 """
 from __future__ import annotations
 

@@ -10,6 +10,7 @@ delete, the separate credential-free Library set in the Manager Library, and the
 readers of its status (the CLI, the Manager App's 💾 box, the Windows watchdog).
 Configuration: `config/backup.json` (groups, ladder, shrink limits, stale and busy
 minutes); units: `scripts/systemd/wsl-backup-*`. People's guide: `docs/backup.md`.
+Status implementation: commit `3a456d98`, P4 §9 ([ap:XH67GS]).
 
 ## Tiers and groups
 
@@ -75,24 +76,30 @@ masks values on the staged copy, and a scrub that cannot finish never blocks the
 
 ```mermaid
 flowchart LR
-    Status["status_report<br/>oc.sh backup status [--json]<br/>newest copy per tier vs stale_minutes,<br/>alarms, verify, disk"]
+    Status["status_report<br/>oc.sh backup status [--json]<br/>receipts plus each service's last result,<br/>start, duration and MemoryPeak"]
     App["Manager App: backup_status.BackupStatus<br/>(GET /api/backup/status, 45 s reuse)<br/>→ backup-warning.js createWatch<br/>(amber 💾 after 5 min of red)"]
     Receipts[("E:\\WSL-Backup\\receipts\\<br/>last-success, current-run, ALARM, library-last-run")]
+    Units["systemctl show wsl-backup-*.service<br/>failed or timed out → red<br/>a newer good tier run clears it"]
     Watch["Windows watchdog<br/>wsl_backup_watchdog.ps1 (hourly)<br/>reads the receipt files itself"]
     Restore["restore_group (to a side folder)<br/>restore_in_place (B, D, E, F; refuses<br/>while the owner runs; moves the old aside)<br/>restore_git_group (K)"]
 
     Receipts --> Status --> App
+    Units --> Status
     Receipts --> Watch
 ```
 
-`status_report` reads receipts, not the systemd unit's result: the newest good run
+`status_report` reads receipts and the systemd services' last results: the newest good run
 against `stale_minutes` (45 minutes), the newest daily base and the Library set
 against theirs (1,560 minutes each), a run still marked running past
 `busy_fail_minutes`, the last Library run's recorded outcome, and latched alarms. A
-snapshot and a Library set are each published whole, by one rename at their end, so a
-daily run the service manager stops at its `TimeoutStartSec` (3,600 s for the snapshot
-and the Library job together) publishes nothing for the step it was in, and the unit
-can read failed while `status` stays green until a stale limit passes.
+snapshot and a Library set are each published whole, by one rename at their end. A
+daily run stopped at its `TimeoutStartSec` (3,600 s for the snapshot and the Library
+job together) is red immediately, even with a fresh base receipt. A newer good run
+of the same tier clears that old unit failure; a different tier or a skipped run
+does not. Missing `MemoryPeak` is unknown, never red. The App consumes this verdict;
+the Windows watchdog retains its independent receipt and WSL-availability checks.
+The census owns the duration and size lines. The Library remains in the daily
+unit until Sunday 2026-12-13's run decides whether it needs its own unit.
 
 ## What grows
 

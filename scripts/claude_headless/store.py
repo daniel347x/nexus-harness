@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 
+from . import agy_reads
 from .errors import EVENT_NOT_RETAINED, RAW_UNAVAILABLE, coded, error_code
 from .lexical import parse_record
 from .wire import member_raw
@@ -652,9 +653,16 @@ class Store:
         CREATE INDEX IF NOT EXISTS agy_versions_by_program ON agy_versions(program,host_uuid);
         CREATE INDEX IF NOT EXISTS agy_versions_by_socket ON agy_versions(socket,host_uuid);
         CREATE INDEX IF NOT EXISTS agy_versions_by_parent ON agy_versions(parent,host_uuid);
+        -- Part 1 ([ap:NQ6Z23] §5.4, §5.7): each execution's stored card, and its persistent marks (card 0 =
+        -- publication owed; ordered 0 = the kept order owed). derived_version: the head this code last derived at.
+        CREATE TABLE IF NOT EXISTS agy_cards(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS agy_backfill(host_uuid TEXT PRIMARY KEY, card INTEGER NOT NULL,
+          ordered INTEGER NOT NULL, order_epoch INTEGER NOT NULL DEFAULT 0, building_epoch INTEGER, schedule TEXT);
         INSERT OR IGNORE INTO agy_meta VALUES ('version','0');
+        INSERT OR IGNORE INTO agy_meta VALUES ('derived_version','0');
         ''')
         self.seed_agy_versions()
+        self.mark_underived_agy()
         indexing = None if indexed else round(time.monotonic() - started, 3)
         if indexing is not None and not self.db.execute('SELECT EXISTS(SELECT 1 FROM events)').fetchone()[0]:
             indexing = None  # a new, empty store: nothing was migrated
@@ -672,6 +680,7 @@ class Store:
         # or with False when the write failed or rolled back. Neither may raise.
         self.record_hook = None
         self.commit_hook = None
+        self.agy_card_hook = None  # Part 1 §5.7: agy_card_hook(host_uuid) after a changed agy_put; wakes the card publisher
         # Line E's seam (slice 9, contract rev 1 §9; None until the agenda attaches): journal_hook(table, sid, key, body,
         # rowid) runs inside a non-session row's own transaction, right after its write in put, the one write point of
         # the journal tables the agenda derives from. It never raises. journal_commit_hook(committed), the agenda's own
@@ -1195,24 +1204,34 @@ class Store:
 
     def agy_version(self):
         """The Antigravity store's complete-through head, independent of native event cursors."""
-        return int(self.db.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0])
+        return agy_reads.head(self.db)
+
+    def mark_underived_agy(self):
+        """Part 1 §5.7: a start that finds ``agy_meta.version`` above ``derived_version`` knows an older writer
+        committed without derived rows (or this store predates them): every execution written since is marked for its
+        card and its order, and the backfill publishes it. Marks persist across restarts."""
+        derived = int(self.db.execute("SELECT value FROM agy_meta WHERE key='derived_version'").fetchone()[0])
+        head = self.agy_version()
+        if head > derived:
+            self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered) SELECT host_uuid, 0, 0 FROM agy_versions '
+                            'WHERE version>? ON CONFLICT(host_uuid) DO UPDATE SET card=0, ordered=0', (derived,))
+            self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(head),))
 
     # @beacon[
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically; execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
+    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. Execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
-        """One transaction for the record, version and selectors; events are not the change cursor. An unchanged
-        body (the same JSON text as the stored one, compared verbatim) writes nothing ([ap:NQ6Z23] N6)."""
+        """One transaction for the record, version, selectors and the card mark; events are not the change cursor. An
+        unchanged body (the same JSON text as the stored one, compared verbatim) writes nothing ([ap:NQ6Z23] N6). A
+        commit only marks; no commit publishes a card (§5.7)."""
         if kind not in ('execution', 'receipt', 'control', 'hook', 'call', 'result',
                         'batch', 'source', 'native'):
             raise ValueError('unsupported Antigravity record kind')
         text = json.dumps(body, ensure_ascii=False)
-        stored = self.db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
-                                 (kind, host_uuid, str(key))).fetchone()
-        if stored is not None and stored[0] == text:
+        if agy_reads.record_text(self.db, kind, host_uuid, key) == text:
             return
         with self.batch():
             self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
@@ -1226,78 +1245,24 @@ class Store:
                                  body.get('parent'), host_uuid))
             self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
                             (kind, host_uuid, str(key), text))
-
-    # @beacon[
-    #   id=opc@Store.agy_changes,
-    #   slice_labels=opc-claude-seats,
-    #   kind=ast,
-    #   comment=Read one indexed page of changed native executions ordered by version and host UUID, honoring the caller's limit without another cap; while more rows remain the cursor is complete through the last returned version, otherwise through the store head.,
-    # ]
-    def agy_changes(self, since=0, limit=200):
-        """The Catalog's complete-through semantics, in Antigravity's separate key space."""
-        if type(since) is not int or since < 0:
-            raise ValueError('since is a nonnegative Antigravity version')
-        if type(limit) is not int or limit < 1:
-            raise ValueError('limit is a positive integer')
-        rows = self.db.execute(
-            "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
-            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
-            'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
-        more = len(rows) > limit
-        entries = [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows[:limit]]
-        return {'store': self.identity, 'version': entries[-1]['version'] if more else self.agy_version(),
-                'has_more': more, 'rows': entries}
-
-    # @beacon[
-    #   id=opc@Store.agy_select,
-    #   slice_labels=opc-claude-seats,
-    #   kind=ast,
-    #   comment=Read native executions by indexed stored role or launch identity; program and parent compare verbatim, socket uses Catalog normalization, and role selection reads only execution metadata without transcript scans or an implicit cap.,
-    # ]
-    def agy_select(self, by, value):
-        """Read indexed role or launch facts; role is stored authority, never a title or transcript inference."""
-        from .catalog.rules import socket_core
-        if by not in ('role', 'program', 'socket', 'parent', 'execution_id'):
-            raise ValueError('select is by role, program, socket, parent or execution_id')
-        if not isinstance(value, str):
-            raise ValueError('select value is text')
-        if by == 'role':
-            rows = self.db.execute(
-                "SELECT r.body, v.version, v.updated_at FROM agy_records AS r INDEXED BY agy_records_by_role "
-                "JOIN agy_versions AS v ON v.host_uuid=r.host_uuid "
-                "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? "
-                'ORDER BY r.host_uuid', (value,)).fetchall()
-            return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
-        if by == 'execution_id':
-            from .antigravity import host_id
-            column, key = 'host_uuid', host_id(value)
-        else:
-            column, key = by, socket_core(value) if by == 'socket' else value
-        index = '' if by == 'execution_id' else f' INDEXED BY agy_versions_by_{by}'
-        rows = self.db.execute(
-            f"SELECT r.body, v.version, v.updated_at FROM agy_versions AS v{index} "
-            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
-            f'WHERE v.{column}=? ORDER BY v.host_uuid', (key,)).fetchall()
-        return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+            self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered) VALUES (?,0,0) '
+                            'ON CONFLICT(host_uuid) DO UPDATE SET card=0', (host_uuid,))
+            self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(version),))
+        if self.agy_card_hook is not None:
+            self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
 
     def agy_get(self, kind, host_uuid, key=''):
-        row = self.db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
-                              (kind, host_uuid, str(key))).fetchone()
-        return json.loads(row[0]) if row else None
+        return agy_reads.get(self.db, kind, host_uuid, key)
 
     # @beacon[
     #   id=opc@Store.agy_records,
     #   slice_labels=opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Read and JSON-decode every matching Neon record in rowid order without paging; kind and optional owner constrain the query. Without host_uuid this walks the requested kind across executions; context_report requests one execution's retained native records before filtering its generation.,
+    #   comment=Read and JSON-decode every matching Neon record in rowid order without paging (a delegate to agy_reads.records); kind and optional owner constrain the query. No Neon reply walks a kind whole without a host_uuid; context_report requests one execution's retained native records before filtering its generation.,
     # ]
     def agy_records(self, kind, host_uuid=None):
         """Complete matching records or an explicit decode error; never a cropped inventory."""
-        sql, args = 'SELECT body FROM agy_records WHERE kind=?', (kind,)
-        if host_uuid is not None:
-            sql += ' AND host_uuid=?'
-            args += (host_uuid,)
-        return [json.loads(row[0]) for row in self.db.execute(sql + ' ORDER BY rowid', args)]
+        return agy_reads.records(self.db, kind, host_uuid)
 
     # @beacon[
     #   id=opc@Store.agy_event,

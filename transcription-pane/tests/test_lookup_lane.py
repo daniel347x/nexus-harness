@@ -330,3 +330,76 @@ def test_row_stays_until_a_snapshot_holds_it(lane):
     assert store.snapshot.records.get(execution)['version'] >= newer
     assert store.snapshot.rows.get(execution)['title'] == 'Neon Manager, second card'
     assert execution not in store.lookup_rows
+
+
+def test_claude_row_never_overwrites_a_held_row(lane):
+    """An unversioned Claude lookup fills an absent id, but cannot replace the follower's own held record."""
+    facade, host, store = lane([claude(1, manager=True)])
+    manager = claude(7, manager=True, label='Claude Manager, lookup row')
+    execution = manager['execution_id']
+    host.rows[execution] = deepcopy(manager)
+    assert ids(facade.sessions(executionId=execution)) == [execution]
+    assert store.lookup_rows[execution].version is None
+    assert execution not in store.rows
+
+    held = {**manager, 'label': 'Claude Manager, follower row'}
+    touched = set()
+    store._hold([held], touched)  # the follower acquired its own row before the lookup drain
+    reads = len(host.calls)
+    store._drain_lookups(touched)
+
+    assert store.rows[execution] == held, 'the unversioned lookup overwrote the held record'
+    assert store.snapshot.records.get(execution) == held
+    assert store.snapshot.rows.get(execution)['title'] == 'Claude Manager, follower row'
+    assert execution in touched and execution in store.one_rows
+    assert len(host.calls) == reads, 'draining a lookup made another host read'
+
+
+def test_answer_serves_the_snapshot_row_over_an_unversioned_lookup(lane):
+    """The lookup returns after a follower publish: both rows exist, and exact answers must use the snapshot."""
+    facade, host, store = lane([claude(1, manager=True)])
+    manager = claude(8, manager=True, label='Claude Manager, lookup row')
+    execution = manager['execution_id']
+    host.rows[execution] = deepcopy(manager)
+    held = host.gate('exact-list')
+    answers = []
+    asker = ask(facade, execution, answers)
+    try:
+        assert held.entered.wait(5), 'the ask made no read of its own'
+        host.put({**manager, 'label': 'Claude Manager, snapshot row'})
+        store.follow()
+        assert store.snapshot.rows.get(execution)['title'] == 'Claude Manager, snapshot row'
+    finally:
+        held.release.set()
+        asker.join(5)
+    assert not asker.is_alive()
+    entry = store.lookup_rows[execution]
+    assert entry.version is None and entry.row['title'] == 'Claude Manager, lookup row'
+    assert answers and [r['title'] for r in answers[0]['sessions']] == ['Claude Manager, snapshot row']
+
+    reads = len(host.calls)
+    answer = facade.sessions(executionId=execution)
+    assert [r['title'] for r in answer['sessions']] == ['Claude Manager, snapshot row']
+    assert len(host.calls) == reads, 'an already held exact row was read again'
+
+
+def test_claude_row_leaves_once_a_snapshot_holds_it(lane):
+    """An unversioned row stays in the table while absent from the snapshot, then retires on publication."""
+    facade, host, store = lane([claude(1, manager=True)])
+    manager = claude(9, manager=True, label='Claude Manager, lookup row')
+    execution = manager['execution_id']
+    host.rows[execution] = deepcopy(manager)  # no changes event: the next lap must drain the lookup table
+    snapshot = store.snapshot
+    assert ids(facade.sessions(executionId=execution)) == [execution]
+    assert store.snapshot is snapshot and snapshot.rows.get(execution) is None
+    assert store.lookup_rows[execution].version is None
+
+    store.follow()
+
+    assert store.snapshot.rows.get(execution)['title'] == 'Claude Manager, lookup row'
+    assert store.snapshot.records.get(execution).get('version') is None
+    assert execution not in store.lookup_rows, 'the published unversioned row did not retire its lookup'
+    reads = len(host.reads('list', execution_ids=[execution]))
+    assert reads == 1
+    assert ids(facade.sessions(executionId=execution)) == [execution]
+    assert len(host.reads('list', execution_ids=[execution])) == reads

@@ -12,7 +12,7 @@ import pytest
 from claude_headless.antigravity import Native, Runtime, phase
 from claude_headless.store import Store
 from test_agy_context import record_at
-from test_agy_runtime import Harness, PEER, observation_wait, until
+from test_agy_runtime import Harness, PEER, observation_wait, settled_state, until
 from test_agy_warm_adoption import WarmHarness, controls
 
 
@@ -223,8 +223,9 @@ def test_fresh_setup_burst_finishes_and_collects_normally(tmp_path, monkeypatch)
                 execution_id=session.record['execution_id'], generation=1, message_uuid=mid,
                 original='ordinary work', submitted='ordinary work')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
-            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'done'
-            observed = SimpleNamespace(runtime=rig.host.antigravity, record=session.record, boundary=boundary)
+            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'done'
+            observed = SimpleNamespace(runtime=rig.host.antigravity, record=session.record, boundary=boundary,
+                                       session=session)
             wait = observation_wait(observed, monkeypatch, tmp_path)
             assert wait() == 0
             control = rig.host.store.agy_records('control', session.sid)
@@ -267,7 +268,7 @@ def test_warm_reconstruction_rechecks_headers_without_replay(tmp_path, foreign):
             assert len(controls(rig.host.store, first.sid, 'session/prompt')) == 1
             (tmp_path / 'continue').write_text('Finish the original fixture input.')
             await until(lambda: rig.host.store.agy_get('receipt', first.sid, mid).get('completed'))
-            state = rig.host.antigravity.state(first.record['execution_id'])
+            state = settled_state(rig.host.antigravity, first.record['execution_id'])
             assert state['phase'] == ('unknown' if foreign else 'done')
         finally:
             await rig.finish()

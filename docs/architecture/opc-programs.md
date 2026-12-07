@@ -61,7 +61,7 @@ flowchart TD
     Build["_build: changed rows only (ClaudeFacade._list_row),<br/>labels, publish one immutable snapshot + seq log"]
     Lane["ClaudeList.lookup, on the asking request: an exact row the snapshot lacks;<br/>list(execution_ids=[id]) or antigravity select by execution_id;<br/>one read per id at a time, at most 4 in flight across the App"]
     Table["lookup table (locked): read by exact-row answers;<br/>a row leaves once a published snapshot holds its id at its version"]
-    Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, no caller label"]
+    Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, caller: app (R0, f8305a07)"]
     Host["Claude host (one core loop)"]
 
     Follower --> Lap
@@ -90,15 +90,27 @@ flowchart LR
     Read["OpenCodePrograms._read (background)<br/>GET /api/session pages of 500 until unchanged,<br/>GET /api/session/active, Meta places batch;<br/>full scan when the last is older than universe_idle_scan_minutes"]
     Row["opencode_row: program, Conductor number,<br/>parent from typed launch metadata + Meta"]
     Universe["universe(): one membership rule:<br/>live or waiting · ★ or 📌 · unsealed activity<br/>inside idle_unsealed_days · the view's age window"]
-    Scan["SealScan: every 30 min a niced child<br/>oc.sh seal --unsealed --json<br/>(one Workflowy root read per unsealed program)"]
+    Scan["SealScan: every 30 min a niced child<br/>oc.sh seal --unsealed --json<br/>--root-cache PATH, last --changed-since MARK"]
+    Roots["Child-owned seal-roots.json<br/>{program: {version, root, read_at}}<br/>write beside, then rename"]
+    WF["Workflowy root reads: moved versions, missing entries,<br/>or programs not indexed by Program Core;<br/>full at start, daily, or unreadable Program Core / root file"]
+    Judge["Every program rejudged each scan:<br/>fresh cards, seal ledger, session stars and clock"]
     OCS["OpenCode service :4096"]
     Meta["engine Program Core (Meta)"]
 
     OCS --> Read
     Meta --> Read
     Read --> Row --> Universe
-    Scan --> Seal2["seal queue / ⏳ 🔓 filters"]
+    Scan --> Roots
+    Meta -->|"read-only program versions"| Scan
+    Scan --> WF
+    Roots --> Judge
+    WF --> Judge
+    Judge --> Seal2["seal queue / ⏳ 🔓 filters"]
 ```
+
+W2.7's delta from base `6a9e1839` is recorded in [ap:7CJ1T2], including the landed commit and fixture evidence.
+The pane keeps only MARK and the final status rows; the seal child owns the root-read file under
+`$XDG_STATE_HOME/opencode-companion/pane/` (`~/.local/state` when unset).
 
 ## Where cost grows with programs and sessions
 
@@ -109,7 +121,9 @@ flowchart LR
 - `/api/opencode/programs`: walks OpenCode sessions in pages of 500 until an unchanged
   member, plus a periodic uncapped scan; `/api/opencode/activity` adds up to eight
   per-session message reads per refresh.
-- `SealScan`: one Workflowy root read per unsealed program every 30 minutes.
+- `SealScan`: every 30 minutes, one local version read and all local status inputs; Workflowy root reads only for
+  moved versions, missing entries or unindexed programs. A full scan reads every unsealed root at start, daily,
+  or when Program Core or the root file cannot be read.
 - Each list page is a deep copy of up to 200 rows or 4 MiB.
 
 The rounds list has no route of its own: `conversation-rounds.js` paints it from the

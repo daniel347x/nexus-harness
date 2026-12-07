@@ -6,6 +6,7 @@ not reported and stays NULL. Missing usage is NULL, never manufactured zero.
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,9 @@ SESSION_COLUMNS = {
     "loaded_context": "INTEGER", "act_kind": "TEXT", "phase_flag": "TEXT",
     "stamp_v": "INTEGER", "stamp_row": "TEXT", "stamp_row_by": "TEXT", "stamp_launcher": "TEXT",
     "stamp_program": "TEXT", "stamp_socket": "TEXT",
+    # The prefix belongs to the fold; source re-ingest owns only the suffix.
+    "folded_through": "REAL", "folded_first_call": "REAL", "folded_last_call": "REAL",
+    "folded_call_count": "INTEGER NOT NULL DEFAULT 0", "call_count": "INTEGER NOT NULL DEFAULT 0",
 }
 REFUSAL_COLUMNS = {
     "id": "TEXT PRIMARY KEY", "timestamp": "REAL NOT NULL", "provider": "TEXT", "account": "TEXT",
@@ -102,12 +106,12 @@ LINES_TABLE_SQL = (
 #   id=usage-db-store@connect,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Opens and maintains only the independent ledger. Adds missing columns and tables for calls, launch stamps, turns, session lines, refusal and ChatGPT login observations and rebuilds the query views without touching source databases.,
+#   comment=Opens and maintains only the independent ledger, including per-session fold marks and durable call bounds. Adds missing columns and tables and rebuilds query views without touching source databases; writer skip counts are connection-local receipt evidence, never fold progress.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=60)
+    db = sqlite3.connect(path, timeout=60, factory=LedgerConnection)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
@@ -205,6 +209,52 @@ def state_put(db, key, value):
                (key, json.dumps(value, separators=(",", ":"))))
 
 
+class LedgerConnection(sqlite3.Connection):
+    """In-memory writer skip counts for receipts, not a second retention marker."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.folded_skips = Counter()
+
+
+def fold_skip_counts(db):
+    """A snapshot, so one build reports only its own skips on a reused connection."""
+    return Counter(getattr(db, "folded_skips", {}))
+
+
+def count_fold_skip(db, table, count=1):
+    counts = getattr(db, "folded_skips", None)
+    if counts is not None:
+        counts[table] += count
+
+
+def folded_mark(db, session_id):
+    # History's facts writer also supports a turns-only fixture without sessions.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions' AND type='table'").fetchone():
+        return None
+    row = db.execute("SELECT folded_through FROM sessions WHERE id=?", (session_id,)).fetchone()
+    return row[0] if row else None
+
+
+def skip_folded(db, table, row, clock="timestamp"):
+    """Leave both a retired source row and a retired existing identity untouched.
+
+    Claude's call id is global, not session-scoped: a late fork claim or clock
+    correction must not replace a protected row through a different owner.
+    The selected clock is also the fold's selection clock for this table.
+    """
+    mark = folded_mark(db, row.get("session_id"))
+    at = row.get(clock)
+    retired = mark is not None and at is not None and at < mark
+    if not retired:
+        retired = db.execute(
+            f"SELECT 1 FROM {table} r JOIN sessions s ON s.id=r.session_id "
+            f"WHERE r.id=? AND r.{clock}<s.folded_through", (row["id"],)).fetchone() is not None
+    if retired:
+        count_fold_skip(db, table)
+    return retired
+
+
 def _upsert(db, table, row, columns):
     row = {k: v for k, v in row.items() if k in columns}
     keys = list(row)
@@ -218,19 +268,43 @@ def _upsert(db, table, row, columns):
 
 
 def upsert_call(db, row):
+    if skip_folded(db, "calls", row):
+        return 0
     return _upsert(db, "calls", row, CALL_COLUMNS)
 
 
 def upsert_session(db, row):
+    if folded_mark(db, row["id"]) is not None:
+        # Source classifiers may supply whole-life bounds derived only from
+        # surviving source files. The fold's prefix and merged bounds are ours.
+        row = {k: v for k, v in row.items() if k not in (
+            "first_call", "last_call", "call_count", "folded_through",
+            "folded_first_call", "folded_last_call", "folded_call_count")}
     return _upsert(db, "sessions", row, SESSION_COLUMNS)
 
 
 def upsert_refusal(db, row):
+    if skip_folded(db, "refusals", row):
+        return 0
     return _upsert(db, "refusals", row, REFUSAL_COLUMNS)
 
 
 def update_session_bounds(db):
-    db.execute("""UPDATE sessions SET
-        first_call=(SELECT min(timestamp) FROM calls WHERE session_id=sessions.id),
-        last_call=(SELECT max(timestamp) FROM calls WHERE session_id=sessions.id)
-        WHERE id IN (SELECT DISTINCT session_id FROM calls)""")
+    """Merge the fold's durable prefix with live suffix bounds, without accumulating twice."""
+    db.execute("""WITH pieces AS (
+        SELECT c.session_id AS id, min(c.timestamp) AS first_at,
+               max(c.timestamp) AS last_at, count(*) AS n
+        FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
+        WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
+        GROUP BY c.session_id
+        UNION ALL
+        SELECT id,folded_first_call,folded_last_call,folded_call_count
+        FROM sessions WHERE folded_call_count>0
+    ), bounds AS (
+        SELECT id,min(first_at) AS first_at,max(last_at) AS last_at,sum(n) AS n
+        FROM pieces GROUP BY id
+    ) UPDATE sessions SET
+        first_call=(SELECT first_at FROM bounds WHERE bounds.id=sessions.id),
+        last_call=(SELECT last_at FROM bounds WHERE bounds.id=sessions.id),
+        call_count=(SELECT n FROM bounds WHERE bounds.id=sessions.id)
+        WHERE id IN (SELECT id FROM bounds)""")

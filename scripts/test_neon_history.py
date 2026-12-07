@@ -11,6 +11,7 @@ from claude_headless.store import Store
 from test_agy_feed import execution
 from test_agy_manager import _native
 from test_oc_history import FakeSources, FakeTelemetry, body, isolated_settings  # noqa: F401
+from test_agy_runtime import stored
 
 
 @pytest.fixture
@@ -32,6 +33,8 @@ def native(tmp_path):
         if operation == 'receipt':
             return store.agy_get('receipt', sid, params['message_uuid'])
         assert operation in ('events', 'inputs', 'select', 'changes')
+        if operation in ('select', 'changes'):
+            return stored(runtime, operation, **params)  # part 1 R2: stored reads, once the publisher has run
         return getattr(runtime, operation)(**params)
 
     yield SimpleNamespace(store=store, record=record, runtime=runtime, call=call, calls=calls)

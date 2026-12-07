@@ -32,7 +32,7 @@ import time
 from engine.meta.rules import fork_boundary_epoch
 from oc_claude_usage import (FIELDS, auth_kind, classify, fork_base,
                               short_title, timestamp, usage_generation)
-from usage_db_store import state_get, state_put, upsert_call, upsert_session
+from usage_db_store import (fold_skip_counts, state_get, state_put, upsert_call, upsert_session)
 
 # A transcript file older than the requested window by more than this margin
 # cannot hold a response inside it; mtimes and row timestamps are written
@@ -800,6 +800,7 @@ class _ClaudeIngest:
     def run(self):
         """Continue the last successful source interval before advancing its durable cursor."""
         started = time.perf_counter()
+        skipped_before = fold_skip_counts(self.db)
         if not self.projects.is_dir():
             return {"status": "Native Claude projects root is unavailable"}
         key = "claude:" + str(self.projects)
@@ -823,6 +824,9 @@ class _ClaudeIngest:
             self.timing_pending = set()
             self.diagnostics["timing_failure"] = type(error).__name__
         self._emit()
+        skipped = fold_skip_counts(self.db) - skipped_before
+        if skipped:
+            self.diagnostics["skipped_folded_rows"] = skipped["calls"]
         state_put(self.db, key, {"since": min(requested_since, previous.get("since", requested_since)),
                                 "until": max(self.until, previous.get("until", self.until))})
         self.diagnostics["elapsed_seconds"] = round(time.perf_counter() - started, 3)
@@ -833,7 +837,7 @@ class _ClaudeIngest:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Streams native transcripts from byte offsets across timer gaps. Merges response counters and fork claims, recovers monthly and annual attribution from the response's own generation, and joins optional call clocks.,
+#   comment=Streams native transcripts from byte offsets across timer gaps. Merges global response ids and fork claims, recovers generation-specific account attribution and optional clocks, and counts call replays skipped at the resolved owner's per-session fold mark.,
 # ]
 def ingest_claude(db, projects, records, since, until, timings=None):
     """Upsert native Claude responses and sessions, continuing any intervening build gap.
@@ -843,6 +847,8 @@ def ingest_claude(db, projects, records, since, until, timings=None):
     ``call-timings`` folder (None: no clocks), and all times are epoch
     seconds. A prior successful cursor continues through a later requested
     lookback; an explicitly wider historical start still backfills that window.
+    Resolved-owner calls before their session's fold mark are left alone and
+    counted; transcript claims remain available for later fork attribution.
     Returns a diagnostics dictionary; a missing projects root returns
     a status instead of raising. The caller owns the transaction.
     """

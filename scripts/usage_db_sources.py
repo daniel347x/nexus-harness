@@ -20,7 +20,7 @@ from engine.meta.rules import label_role as role_of_label
 from engine.meta.rules import ViewEntries
 from opencode_parts import has_parts
 from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
-from usage_db_store import state_get, state_put, upsert_call, upsert_session
+from usage_db_store import (fold_skip_counts, skip_folded, state_get, state_put, upsert_call, upsert_session)
 
 OC_DB = Path.home() / ".local/share/opencode/opencode.db"
 # An assistant row's split parts (OpenCode 2.4.2's session_part), read in SQL like its inline content: the tools in
@@ -290,10 +290,11 @@ def _stamp_columns(stamp):
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls. Tool names and first output come from the inline content and from OpenCode 2.4.2's split parts (session_part); the first build that reads parts re-reads, once, every call since the first part. Excludes fork copies and projects native failure clocks and unscoped execution authorization without assigning a saved login.,
+#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls, counting replays skipped before each session's fold mark. Reads inline and split parts, excludes fork copies and projects native failure clocks and unscoped authorization without assigning a saved login.,
 # ]
 def ingest_opencode(db, source, since, until):
-    """Continue the source cursor and observe native, unattributed ChatGPT failures."""
+    """Continue the source cursor; preserve retired calls and observe native, unattributed ChatGPT failures."""
+    skipped_before = fold_skip_counts(db)
     path = str(source.execute("PRAGMA database_list").fetchone()[2])
     key = "opencode:" + path
     previous = state_get(db, key, {})
@@ -388,6 +389,9 @@ def ingest_opencode(db, source, since, until):
     if catch_up:
         state_put(db, parts_key, {"since": first_part / 1000 if first_part is not None else None})
         diagnostics["parts_reread_since"] = first_part / 1000 if first_part is not None else None
+    skipped = fold_skip_counts(db) - skipped_before
+    if skipped:
+        diagnostics["skipped_folded_rows"] = skipped["calls"]
     return dict(diagnostics)
 
 
@@ -395,9 +399,11 @@ def ingest_opencode(db, source, since, until):
 #   id=usage-db-sources@ingest_tap,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Streams the OpenAI tap from a persisted byte offset, enriches exact native responses, and counts usage-bearing direct responses absent from native sessions under an explicit unattributed group without duplicating native calls.,
+#   comment=Streams the OpenAI tap from its persisted byte offset, preserves session fold marks and counts skipped replays. Enriches exact native responses and counts direct responses under an explicit unattributed group without duplicating native calls.,
 # ]
 def ingest_tap(db, path, since, until):
+    """Read scalar tap witnesses, leaving both retired observations and calls untouched."""
+    skipped_before = fold_skip_counts(db)
     if not path.exists():
         return {"status": "Usage tap is unavailable"}
     key = "tap:" + str(path)
@@ -430,6 +436,9 @@ def ingest_tap(db, path, since, until):
             payload = {k: row.get(k) for k in ("session", "model", "response_id", "response_service_tier", "usage", "ms", "status", "call_id", "agent", "kind", "reasoning", "response_model", "event_counts")}
             rid = row.get("response_id")
             identity = "response:" + rid if rid else hashlib.sha256(line).hexdigest()
+            if skip_folded(db, "tap_observations", {"id": identity, "session_id": row.get("session"),
+                                                   "timestamp": at}):
+                continue
             db.execute("INSERT INTO tap_observations VALUES (?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,service_tier=excluded.service_tier",
                        (identity, row.get("session"), at, rid, row.get("response_service_tier"), row.get("model"), json.dumps(payload)))
             diagnostics["observations"] += 1
@@ -438,6 +447,8 @@ def ingest_tap(db, path, since, until):
     # New native rows may arrive after the tap, so revisit unmatched witnesses.
     observations = db.execute("SELECT * FROM tap_observations WHERE timestamp>=? AND timestamp<? AND (matched_call IS NULL OR matched_call LIKE 'tap:%')", (since, until)).fetchall()
     for row in observations:
+        if skip_folded(db, "tap_observations", dict(row)):
+            continue
         candidates = db.execute("SELECT id FROM calls WHERE response_id=? AND source='opencode'", (row["response_id"],)).fetchall() if row["response_id"] else []
         payload = json.loads(row["payload"])
         usage = payload.get("usage") or {}
@@ -449,6 +460,13 @@ def ingest_tap(db, path, since, until):
                  usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"], usage["reasoning_tokens"])).fetchall()
         if len(candidates) == 1:
             cid = candidates[0][0]
+            native = db.execute("SELECT * FROM calls WHERE id=?", (cid,)).fetchone()
+            if skip_folded(db, "calls", dict(native)):
+                continue
+            previous = (db.execute("SELECT * FROM calls WHERE id=?", (row["matched_call"],)).fetchone()
+                        if row["matched_call"] and row["matched_call"].startswith("tap:") else None)
+            if previous is not None and skip_folded(db, "calls", dict(previous)):
+                continue
             db.execute("UPDATE calls SET response_id=coalesce(response_id,?), service_tier=coalesce(?,service_tier) WHERE id=?",
                        (row["response_id"], row["service_tier"], cid))
             db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
@@ -493,6 +511,9 @@ def ingest_tap(db, path, since, until):
             db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
             diagnostics["supplemental_direct_calls"] += 1
     diagnostics["unmatched"] = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    skipped = fold_skip_counts(db) - skipped_before
+    if skipped:
+        diagnostics["skipped_folded_rows"] = sum(skipped.values())
     return dict(diagnostics)
 
 

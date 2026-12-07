@@ -617,11 +617,9 @@ from last use, independently of other tabs. `since=instance.seq` returns only ch
 and removed execution ids from the App's ten-minute change log; a foreign or expired token,
 or a delta above 500 rows or 4 MiB, returns a full list instead. Exact `executionId` or `uuid`
 lookups return one row or an empty list, never a whole-list walk. A row not yet in the snapshot
-(a just-launched Manager) waits up to twelve seconds for the follower's next checkpoint inside its
-current lap (its start, after the change drain or refill, each membership step, before the build),
-which reads that one row and publishes it at once; it no longer waits for the end of the next lap.
-A miss logs, at most once a minute, how long the follower has been in its lap, the App's thread
-count and the follower's current frames; a lap of 30 s or more logs its wall and its own CPU time.
+(a just-launched Manager) is read by the asking request itself (the lookup lane: one stored read,
+one per id at a time, at most four across the App), never by waiting on the follower's lap; the
+follower's next lap takes it into the snapshot. A lap of 30 s or more logs its wall and its own CPU time.
 Host row builds and labels never take the conversation's `history_lock`.
 Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
 not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
@@ -972,8 +970,8 @@ busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers s
 thread, local records only and no Workflowy call; it probes the program's sessions first (OpenCode rows/last
 seq/last update, a Claude transcript's size) and reuses its last answer while none moved, else reclassifies the
 implementer candidates (parsed messages from the tool's incremental disk cache) and re-reads another role's session
-only if its own probe moved. A request waits up to 8 s, else answers `computing`. MCI (338 sessions): about 0.6 s the
-first time, 0.15 s after a change, a few milliseconds unchanged. A telemetry rule change in `oc_telemetry.py`
+only if its own probe moved. A request answers the last memo with its `computedAt` immediately, or `computing`
+when cold; it never waits for the worker. A telemetry rule change in `oc_telemetry.py`
 reaches the pane at its next restart.
 
 The regenerable disk parses in `~/.local/state/opencode-companion/telemetry/` are collected silently on CLI
@@ -1664,9 +1662,17 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   minutes later (the script looks before it writes). An `account` refusal pauses everything until Resume and nothing
   is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
   again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
-  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and
-  every 30 minutes, independently of `universe_idle_scan_minutes`, with a five-minute process-group
-  deadline and `--seal-notes` hourly, keeping the last answer when one fails.
+  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json --root-cache PATH` (nice 19) a minute
+  after start and every 30 minutes, independently of `universe_idle_scan_minutes`, with a five-minute
+  process-group deadline and `--seal-notes` hourly, keeping the last answer when one fails. It passes the last
+  `--changed-since MARK` between full scans at start and every 24 hours. The child alone reads and replaces
+  `$XDG_STATE_HOME/opencode-companion/pane/seal-roots.json` (the usual `~/.local/state` when unset):
+  `{CORE: {version, root, read_at}}`. Only unchanged Workflowy root reads are reused; cards, seal lines, session
+  stars and every status judgment are refreshed each scan. Missing cache entries and unindexed programs are read;
+  an unreadable root file or Program Core makes the whole scan full. The pane retains MARK, never the root file's
+  contents. The child's JSON returns the next MARK under `changed_since` (URL-safe base64 of the JSON
+  `{CORE: version}` map, or `null` without readable Program Core); an unreadable MARK also scans fully.
+  Without the new flags, CLI callers keep the existing listing output and exit codes.
 - **Release uses that same queue and route**, not a release store or another poll. In Programs and the shared Running
   strip (desktop and phone), an unsealed program's ⋯ offers **📤 Release** beside Seal; the selection bar's
   **Actions ▾** offers it for the same eligible programs. A half-written seal that offers Finish, a sealed program,
