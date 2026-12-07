@@ -9,7 +9,7 @@ code that makes Workflowy smaller.
 the stored budget line `oc.sh managers` shows, and the notice that reaches the
 Manager. It observes and reports only: it is not a write limit (the 1 MiB note ceiling
 is the NEXUS daemon's) and it deletes nothing in Workflowy.
-Measurement implementation: commit `1e70f74d`, P4 §10 ([ap:XH67GS]).
+Measurement and census inventory: commit `5f549d09`, P4 §10 ([ap:XH67GS]).
 
 ## The nightly measurement
 
@@ -24,6 +24,9 @@ flowchart TD
     Store["~/.local/state/opencode-companion/workflowy-size/<br/>status.json (budget and comparison) · reports/ · nights/<br/>30 nights kept (prune)"]
     Notice["notice file → oc.sh archive_schedule --deliver-size<br/>→ Manager on duty (local-only route)"]
     Managers["oc.sh managers: workflowy_size_health → status()<br/>'Workflowy: N MB of text against a 50 MB budget (×)'<br/>overdue after 36 h"]
+    Census["oc_census (19:30 UTC)<br/>config/census.json owns the three lines:<br/>finished full program > 4 MB;<br/>old Manager Session block > 30 MB;<br/>archive hold > 3 days"]
+    Facts["seal reader over measured root facts and local cards;<br/>archive daily Release facts and schedule/holds.json"]
+    Watch["the existing standing-item intake<br/>→ watch seat → card through the Manager"]
 
     Slot --> Start --> Cache --> Measure --> Compare
     Compare --> Relay
@@ -31,6 +34,8 @@ flowchart TD
     Relay --> Store
     Compare -- "alerts or relay findings" --> Notice
     Store --> Managers
+    Store --> Census
+    Facts --> Census --> Watch
 ```
 
 A bare `oc.sh wfsize` is a dry measurement of the same cache with top-ten tables and
@@ -39,8 +44,8 @@ writes no state. A failure is isolated: `failure()` keeps the last budget line, 
 
 ## Reading the numbers
 
-- The budget (50 MB of text) is a constant in `oc_wfsize.py`, shown as a multiple; it
-  drives no action.
+- The budget (50 MB of text) is shown as a multiple. The census reads it as its
+  `workflowy` line; this module itself takes no archive action.
 - The measured size falls only when the archive's cut, sealed-program archive or
   `carry_forward` deletes nodes from Workflowy; nothing here triggers them.
 - The source is the daemon's own on-disk cache snapshot, so the reading is as fresh as
@@ -53,3 +58,13 @@ writes no state. A failure is isolated: `failure()` keeps the last budget line, 
 - The existing daily alerts remain: node crossings at 100 KiB, program additions
   over 1 MB and document additions over 2 MB. Baselines stay quiet; reports and their
   compact measurements keep 30 calendar nights, plus an undelivered notice's evidence.
+- The nightly report includes every program's size and pure seal-reader root facts,
+  not only the largest ten. Manager Session blocks are disjoint top-level children
+  beneath Manager Sessions, either one session Dock or a containing block; their
+  bytes use the same name-plus-note measure. The census compares each block's newest
+  session number with the current primary.
+- `workflowy:finished`, `workflowy:manager-sessions` and `workflowy:held` name the
+  qualifying programs or blocks in their item detail, with size or held time.
+  States come from the shared seal reader and the archive's existing Release and
+  held records. Unavailable facts stay unknown and do not clear an open item.
+  No new mark, archive rule, registry or notice route is introduced.
