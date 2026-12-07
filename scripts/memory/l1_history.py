@@ -374,7 +374,9 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
     """Incremental archive ingest, the bounded versioned Reply migration, and the recent native (Neon) live turns
     persisted into the index; History is never written. ``agy`` is the shared live Antigravity source."""
     from memory.l1_migration import remove_doc, replace_doc
+    from memory import retention
     db = args.store
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     full = bool(getattr(args, "full", False))
     after = 0 if full else int(get_meta(db, "l1_archived_at", 0))
     filter_migrate = get_meta(db, "l1_filter_version") != FILTER_VERSION
@@ -419,6 +421,9 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
                 else:
                     counts["migration"][key] += value
             for companion in doc["companions"]:
+                if retention.is_expired(3, companion["event_ts"], companion.get("modified_ts"),
+                                        now, cfg, admission=True):
+                    continue
                 counts["companions_changed"] += db.upsert_doc(companion, companion["chunks"], companion["edges"])
         # A corrected filter must remove a turn that a previous version kept.
         prefix = f"h:{session['key']}#"
@@ -446,6 +451,9 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
             else:
                 counts["migration"][field] += value
         for companion in doc.get("companions") or ():
+            if retention.is_expired(3, companion["event_ts"], companion.get("modified_ts"),
+                                    now, cfg, admission=True):
+                continue
             counts["live_companions"] += db.upsert_doc(companion, companion["chunks"], companion["edges"])
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)

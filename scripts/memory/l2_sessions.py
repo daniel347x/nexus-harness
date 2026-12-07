@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import time
 
-from memory import chunking, edges, quote, store
+from memory import chunking, edges, quote, retention, store
 from memory.labels import NY
 from memory.search import date_bound
 from oc_export import Source
@@ -67,8 +67,14 @@ def record_time(row, name="modified") -> int:
     return 0
 
 
+def is_program_subtree(name) -> bool:
+    """True for #prog-root subtrees and old program-cut Docks (#sift-sessions--suppress / earlier record, cut at -NNN)."""
+    text = plain(name)
+    return "#prog-root" in text.split() or retention.is_misfiled_l2_cut(text)
+
+
 def outline(records, root_id, *, include_programs=False):
-    """Walk raw records in outline order, excluding complete program subtrees."""
+    """Walk raw records in outline order, excluding complete program and program-cut subtrees."""
     by_id = {row["id"]: row for row in records}
     children = defaultdict(list)
     for row in records:
@@ -80,7 +86,7 @@ def outline(records, root_id, *, include_programs=False):
     while stack:
         node_id, depth = stack.pop()
         row = by_id[node_id]
-        if not include_programs and "#prog-root" in plain(row.get("name")).split():
+        if not include_programs and is_program_subtree(row.get("name")):
             continue
         yield row, depth
         stack.extend((child, depth + 1) for child in reversed(children[node_id]))
@@ -90,7 +96,7 @@ def outline(records, root_id, *, include_programs=False):
 #   id=opc-memory@l2_render_page,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Renders a raw cached page in outline order with completed descendants retained and program text excluded; keeps its AP handle tags and full source-subtree dates so a new program tag cannot leave stale Manager text.,
+#   comment=Renders a raw cached page in outline order with completed descendants retained and program or program-cut subtrees excluded; keeps its AP handle tags and full source-subtree dates so a new program tag cannot leave stale Manager text.,
 # ]
 def render_page(records, root_id) -> tuple[str, str, dict]:
     """Return the title, Markdown and source metadata for one cached page."""
@@ -304,7 +310,7 @@ async def _ingest(args, cfg, wf, archive_paths=None):
               "missing_roots": 0, "programs_skipped": 0,
               "archive_files": 0, "archive_bytes": 0, "archive_files_unchanged": 0}
     full = bool(getattr(args, "full", False))
-    now = int(time.time() * 1000)
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     if level == 6:
         docks = [{"id": handle} for handle in
                  (getattr(args, "l6_dock", None) or cfg.get("l6_docks", []))]
@@ -338,12 +344,19 @@ async def _ingest(args, cfg, wf, archive_paths=None):
                     store.delete_doc(db, key)
                     counts["deleted"] += 1
                 continue
+            if level == 2 and retention.is_misfiled_l2_cut(plain(row.get("name"))):
+                # Skip admitting old program-cut Docks; existing rows leave only via explicit prune-misfiled-l2.
+                counts["programs_skipped"] += 1
+                continue
             match = SESSION.search(plain(row.get("name")))
             if level == 2 and match and match[2]:
                 await scan(row, terrain, match.group(), True, archive)
                 continue
             counts["pages"] += 1
             modified = terrain.modified(row["id"])
+            if retention.is_expired(level, record_time(row, "created"), modified, now, cfg, admission=True):
+                counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
+                continue
             if unchanged(db, {**row, "modifiedAt": modified}, full=full):
                 counts["unchanged"] += 1
                 continue
@@ -398,7 +411,7 @@ async def _ingest(args, cfg, wf, archive_paths=None):
 #   id=opc-memory@l2_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Partitions complete cache exports or requested Library archives into Manager pages and named level-six Dock pages, skipping unchanged sources before rendering and exact quote verification; retains completed pages and cuts Desk stamps without a tab.,
+#   comment=Partitions complete cache exports or requested Library archives into Manager pages and named level-six Dock pages, skipping program-cut Docks, expired L2 sources and unchanged sources before rendering and exact quote verification; retains completed pages and cuts Desk stamps without a tab.,
 # ]
 def ingest(args, cfg, *, wf=None, archive_paths=None):
     """CLI entry point; ``wf`` and ``archive_paths`` are fake-only test seams."""

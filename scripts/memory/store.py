@@ -224,7 +224,7 @@ def add_edges(db, edges):
              json_text(e.get("meta_json", e.get("meta", {})))))
 
 
-def delete_doc(db, key: str):
+def delete_doc(db, key: str, *, all_edges: bool = False):
     row = db.execute("SELECT doc_id,level FROM docs WHERE key=?", (key,)).fetchone()
     if row is None:
         return
@@ -238,10 +238,21 @@ def delete_doc(db, key: str):
     else:
         db.execute(f"DELETE FROM fts_l{row['level']} WHERE rowid IN "
                    "(SELECT chunk_id FROM chunks WHERE doc_id=?)", (row["doc_id"],))
-    db.execute("""DELETE FROM edges WHERE (src=? OR substr(src,1,?)=?)
-                  AND how IN ('mechanical','explicit','verified')""", (key, len(key) + 1, key + "¶"))
-    # Stamp edges point into the doc and are owned by its ingestion.
-    db.execute("DELETE FROM edges WHERE dst=? AND rel='appears_in' AND how='mechanical'", (key,))
+    prefix = key + "¶"
+    upper = key + chr(ord("¶") + 1)
+    if all_edges:
+        # Whole-document pruning removes declared edges and incoming links via indexed range scans.
+        db.execute("DELETE FROM edges WHERE src=? OR (src>=? AND src<?)", (key, prefix, upper))
+        db.execute("""DELETE FROM edges WHERE (dst=? OR (dst>=? AND dst<?))
+                      AND rel IN ('appears_in','copy_of','reply_context')""", (key, prefix, upper))
+        db.execute("""UPDATE chunks SET canonical_ref=NULL
+                      WHERE norm_sha IN (SELECT norm_sha FROM chunks WHERE doc_id=? AND retrievable=1)
+                        AND canonical_ref>=? AND canonical_ref<?""", (row["doc_id"], prefix, upper))
+    else:
+        db.execute("""DELETE FROM edges WHERE (src=? OR (src>=? AND src<?))
+                      AND how IN ('mechanical','explicit','verified')""", (key, prefix, upper))
+        # Stamp edges point into the doc and are owned by its ingestion.
+        db.execute("DELETE FROM edges WHERE dst=? AND rel='appears_in' AND how='mechanical'", (key,))
     db.execute("DELETE FROM docs WHERE doc_id=?", (row["doc_id"],))
 
 
