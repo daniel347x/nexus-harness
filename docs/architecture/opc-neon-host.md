@@ -133,6 +133,27 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Phase done | Pure `phase` / `_phase_with_flags` over the above evidence | A settled turn can be done with an owned, still-live frontend. An unsettled gone owner is attention, never running history. |
 | Socket Result collected | `oc_agy.collection` after phase done, required delivery and an execution/input-attributed Result or PARTIAL | This is report collection, **not process collection**. It sends no close. |
 
+### Native schedule accounting (P2 H2.2)
+
+`Runtime.pre_tool` denies native `schedule` for every harness seat and records each
+denied call once, by call id and generation. `PostToolUse` proves an effective call;
+a denied pre-hook is effective only if acceptance M1 finds that the runtime ignores
+the deny (`SCHEDULE_DENY_HONOURED`). Those hook facts keep their timing and source.
+
+`Transcript.observe` retains typed `tool_names`. The one `Runtime.reconcile_owned`
+sequence, on live and observer shadow views alike, unions schedule requests by native
+step and origin generation in `schedule_scan.requests`; it never latches transcript
+requests as effective hooks. The card writer computes the nonnegative request surplus
+over denials per generation each time it builds the card.
+
+At activation and a later resume, `Runtime.scan_schedule_prefix` reads all generations'
+retained committed captures in a worker thread, including the current pre-upgrade prefix,
+then unions its result on the loop. Attach frontiers preserve the original generation
+across overlapping captures. An empty source committed nothing; a missing or short
+capture after committed rows is a lost generation (`schedule_scan.lost`), never complete
+coverage. `prefix_through` meets `live_from - 1` only after the prefix and live suffix
+join. New executions start at their first step with no prefix debt.
+
 Protocol enums, hooks, process witnesses and strict transcript prefixes provide
 runtime-level evidence. The phase is their host projection, not a native single status
 API. Current compatibility parsers still match native text wrappers and task markers;

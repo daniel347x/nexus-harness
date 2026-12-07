@@ -58,6 +58,7 @@ CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
 ORDER_RETRY_S = 30  # a failed kept-order computation is retried after this long (§6 R3)
+SCHEDULE_DENY_HONOURED = True  # P2 §4.5; M1 at H2 acceptance records whether the native deny is honoured.
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -286,19 +287,85 @@ def has_background_work(record):
     return bool((isinstance(items, list) and items) or record.get('fully_idle') is False)
 
 
-def note_schedule(record, call, generation, cursor):
-    """Retain one native ``schedule`` call (timer or cron) on the execution record.
+def note_schedule(record, call, generation, cursor, *, source='hook'):
+    """Retain an effective native ``schedule`` hook (P2 §4.5 rules 1 and 3), once per call.
 
-    Its firing starts a turn with no input after a Stop that reported fullyIdle true (ticket HN2K34), so no idle fact
-    covers it. Cancels and exhausted iterations are not tracked: a retained schedule refuses idle-guarded close for
-    the execution's life, across generations, and only an operator close ends such a session.
+    PostToolUse proves it ran; a denied PreToolUse is effective only if M1 finds the deny unhonoured. Transcript
+    requests are never latched here: neon_card subtracts denials from their per-generation count at every build.
+    Effective hooks do not expire; the watch seat ends such a session.
     """
     args = call.get('args') if isinstance(call.get('args'), dict) else {}
     schedules = record.setdefault('native_schedules', [])
     if not any(item.get('tool_call_id') == call.get('id') for item in schedules):
         schedules.append({'tool_call_id': call.get('id'), 'generation': generation, 'hook_cursor': cursor,
-                          **{key: copy.deepcopy(args[key]) for key in (
-                              'CronExpression', 'DurationSeconds', 'IsDaemon', 'MaxIterations') if key in args}})
+                          'source': source,
+                           **{key: copy.deepcopy(args[key]) for key in (
+                               'CronExpression', 'DurationSeconds', 'IsDaemon', 'MaxIterations') if key in args}})
+
+
+def _origin_generation(generation, step, sources):
+    """Follow attach frontiers to the generation that first committed this step, including repeated resumes."""
+    seen = set()
+    while generation not in seen:
+        seen.add(generation)
+        source = sources.get(generation) or {}
+        prior, through = source.get('attached_from_generation'), source.get('attached_prior_last_step')
+        if type(prior) is not int or type(through) is not int or step > through:
+            break
+        generation = prior
+    return generation
+
+
+# @beacon[
+#   id=opc-session-lifecycle@scan_schedule_prefix,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,
+#   kind=ast,
+#   comment=Read every generation's retained committed transcript prefix in a worker thread; union requests by step with their origin generation, including the current pre-H2 prefix, and distinguish empty captures from lost committed rows.,
+# ]
+def _scan_schedule_prefix(path, sid):
+    """P2 §4.5's one-time prefix job: one read-only snapshot, no live store or file write."""
+    with contextlib.closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        row = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=? AND record_key=''",
+                         (sid,)).fetchone()
+        record = json.loads(row[0]) if row else {}
+        sources = {int(key): json.loads(body) for key, body in db.execute(
+            "SELECT record_key, body FROM agy_records WHERE kind='source' AND host_uuid=?", (sid,))}
+        requests, lost, through = {}, [], -1
+        first = (record.get('fork_boundary') or {}).get('child_start_step')
+        if type(first) is not int:
+            first = (record.get('fork_boundary') or {}).get('source_last_step', -1) + 1
+        for generation, source in sorted(sources.items()):
+            offset = source.get('offset', 0)
+            if not offset:
+                continue  # No source, or an empty committed source, is not a lost capture.
+            capture = source.get('capture_path')
+            if not capture:
+                capture = str(Path(record['run_dir']).parent / f'generation-{generation}'
+                              / f'transcript-{generation}.bin')
+            try:
+                with Path(capture).open('rb') as handle:
+                    raw = handle.read(offset)
+                if len(raw) != offset or not raw.endswith(b'\n'):
+                    raise ValueError('retained capture is shorter than its committed prefix')
+                last = first - 1
+                for line in raw.splitlines():
+                    row = json.loads(line)
+                    step = row['step_index']
+                    if type(step) is not int:
+                        raise ValueError('retained row has no step identity')
+                    last = max(last, step)
+                    if step >= first and row.get('type') == 'PLANNER_RESPONSE' and any(
+                            isinstance(call, dict) and call.get('name') == 'schedule'
+                            for call in row.get('tool_calls') or []):
+                        requests.setdefault(str(step), _origin_generation(generation, step, sources))
+                if last != source.get('last_step', last):
+                    raise ValueError('retained capture does not reach the committed last step')
+                through = max(through, last)
+            except (OSError, ValueError, KeyError, TypeError):
+                lost.append(generation)
+        return {'requests': requests, 'prefix_through': max(through, first - 1), 'lost': lost,
+                'checked': list(sources)}
 
 
 # @beacon[
@@ -634,6 +701,9 @@ class Native:
         self.adopted = False
         self._replaying_load = False
         self.catchup = {name: asyncio.Event() for name in ('stdout', 'stderr')}
+        record.setdefault('schedule_denied', [])
+        for schedule in record.get('native_schedules') or []:
+            schedule.setdefault('source', 'hook')  # Pre-H2 code did not deny these calls.
 
     async def start_io(self):
         """Start the existing writer and drains, on either a fresh or attached process."""
@@ -1706,6 +1776,7 @@ class Runtime:
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
         self.watches = {}
         self.observer = _Observer()
+        self.schedule_tasks = set()
 
     async def start(self):
         self.card_pool = ThreadPoolExecutor(max_workers=CARD_WORKERS, thread_name_prefix='agy-card')
@@ -1722,6 +1793,31 @@ class Runtime:
                 session.ready.set()
         self.observer.stopping = False
         await self._observer_spawn()
+        task = asyncio.create_task(self.scan_schedule_prefix())
+        self.schedule_tasks.add(task)
+        task.add_done_callback(self.schedule_tasks.discard)
+
+    async def scan_schedule_prefix(self, session=None):
+        """Scan each resident execution once at activation, or one execution on a later resume, off the loop.
+
+        The loop only unions the worker's result into the live map: a boundary or an observer frame that accounted
+        a suffix meanwhile keeps its keys. No compare-and-set can lose that progress."""
+        sessions = [session] if session is not None else list(self.sessions.values())
+        for session in sessions:
+            result = await asyncio.to_thread(_scan_schedule_prefix, self.store.root / 'host.sqlite3', session.sid)
+            current = self.sessions.get(session.sid)
+            if current is None:
+                continue
+            scan = current.record.setdefault('schedule_scan', {
+                'requests': {}, 'prefix_through': None, 'live_from': None})
+            requests = scan.setdefault('requests', {})
+            for step, origin in result['requests'].items():
+                requests[step] = min(requests.get(step, origin), origin)
+            prefix = scan.get('prefix_through')
+            scan['prefix_through'] = max(prefix if type(prefix) is int else -1, result['prefix_through'])
+            checked = set(result.get('checked', result['lost']))
+            scan['lost'] = sorted(set(result['lost']) | (set(scan.get('lost') or []) - checked))
+            current.save()
 
     # @beacon[
     #   id=opc-neon-host@Runtime.stop,
@@ -1741,7 +1837,8 @@ class Runtime:
         if observer.link is not None:
             link, observer.link = observer.link, None
             await link.stop()
-        tasks = [*self.setup_tasks.values(), *self.card_tasks.values(), *(task for task in (self.card_task,) if task)]
+        tasks = [*self.setup_tasks.values(), *self.card_tasks.values(), *self.schedule_tasks,
+                 *(task for task in (self.card_task,) if task)]
         for session in self.sessions.values():
             tasks.extend(session.tasks)
             tasks.extend(session.prompt_tasks.values())
@@ -2290,7 +2387,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconcile_owned,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=observe and reconcile over a view: the live session at a native boundary, a shadow view for the observer; never from a read,
+    #   comment=Observe and reconcile over a live or shadow view, never from a read; retain schedule request counts by step and origin generation without latching them, then reconcile delivery, receipts and tasks.,
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
@@ -2300,6 +2397,24 @@ class Runtime:
         native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
         observer on a shadow view; never from a read. Answers the observation's continuity."""
         source = view.transcript.observe(view.hook_reference)
+        scan = view.record.setdefault('schedule_scan', {'requests': {}, 'prefix_through': None, 'live_from': None})
+        sources = {entry['generation']: entry for entry in view.store.agy_records('source', view.sid)
+                   if type(entry.get('generation')) is int}
+        for entry in view.store.agy_records('native', view.sid):
+            if entry.get('generation') != view.record['generation']:
+                continue
+            row = entry.get('normalized') or {}
+            step = row.get('step_index')
+            if type(step) is not int or 'tool_names' not in row:
+                continue
+            live_from = scan.get('live_from')
+            scan['live_from'] = step if live_from is None else min(live_from, step)
+            boundary = view.record.get('fork_boundary') or {}
+            if boundary.get('established') and scan.get('prefix_through') == boundary.get('source_last_step'):
+                scan['prefix_through'] = boundary['child_start_step'] - 1
+            if row.get('type') == 'PLANNER_RESPONSE' and 'schedule' in (row.get('tool_names') or []):
+                origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
+                scan['requests'].setdefault(str(step), origin)
         view.delivery.reconcile(view.transcript.rows(), source)
         if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
                and call.get('native_status') == 'completed' for call in view.store.agy_records('call', view.sid)):
@@ -2582,7 +2697,9 @@ class Runtime:
                       'context_binding_hash': sha(binding.encode()), 'owner': 'owned',
                       'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
                       'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None,
-                      'fully_idle': None, 'pending_inputs': [], 'context_epoch': 0,
+                       'fully_idle': None, 'pending_inputs': [], 'context_epoch': 0,
+                       'schedule_denied': [],
+                       'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': None},
                       'first_launched_at': time.time(), 'choices': {'verified': False},
                       'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
                       'snapshots': [{'path': str(path), 'sha256': sha(path.read_bytes())} for path in
@@ -2633,7 +2750,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound native hook, observe transcript evidence, handle tool delivery or invocation, native schedule calls (which refuse idle-guarded close) and Stop work facts, then durably retain its response; callback emission is acknowledged separately and is not native acceptance.,
+    #   comment=Retain and deduplicate a generation-bound native hook, reconcile transcript evidence, retain effective PostToolUse schedule hooks while the pre-tool handler accounts denials, and handle invocation and Stop work facts; durably retain the response, with callback emission acknowledged separately.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         record = self.bound(execution_id, generation, binding)
@@ -2687,8 +2804,8 @@ class Runtime:
             else:
                 source = {'ok': False, 'reason': 'session/new identity is not returned yet'}
             try:
-                if event in ('PreToolUse', 'PostToolUse') and (payload.get('toolCall') or {}).get('name') == 'schedule':
-                    note_schedule(session.record, payload['toolCall'], generation, cursor)
+                if event == 'PostToolUse' and (payload.get('toolCall') or {}).get('name') == 'schedule':
+                    note_schedule(session.record, payload['toolCall'], generation, cursor, source='hook')
                 if event == 'PreToolUse':
                     response = {'decision': 'auto_approve'}
                     response_text = await self.pre_tool(session, payload, raw, response, cursor)
@@ -2754,11 +2871,20 @@ class Runtime:
     #   id=opc-manager@Runtime.pre_tool,
     #   slice_labels=opc-manager,opc-claude-seats,
     #   kind=ast,
-    #   comment=Native PreToolUse retains shared root-search and delete policy. A Manager self-fork command gets one invocation-only environment binding in a separate rewritten argument fact while immutable original shell words remain correspondence authority; Workflowy keeps its existing lexical injector and uncertain-effect rule.,
+    #   comment=Deny every native schedule and retain its de-duplicated generation denial; only an unhonoured deny latches an effective hook. Other tools retain shared shell policy, Manager invocation bindings and Workflowy's lexical injector and uncertain-effect rule.,
     # ]
     async def pre_tool(self, session, payload, raw, response, cursor):
-        """Apply shared shell protections, bind a Manager self-call, or inject one Workflowy invocation."""
+        """Deny native schedule; otherwise apply shared shell policy, bind a self-call, or inject Workflowy."""
         call = payload.get('toolCall') or {}
+        if call.get('name') == 'schedule':
+            denied = session.record.setdefault('schedule_denied', [])
+            if not any(item.get('tool_call_id') == call.get('id') for item in denied):
+                denied.append({'tool_call_id': call.get('id'), 'generation': session.record['generation'],
+                               'hook_cursor': cursor})
+            if not SCHEDULE_DENY_HONOURED:
+                note_schedule(session.record, call, session.record['generation'], cursor, source='hook')
+            return canonical({'decision': 'deny', 'reason':
+                              'native schedule is not available to harness seats; wake through background waits'})
         if call.get('name') == 'run_command':
             from .root_search import judge
             from .delete_guard import check
@@ -3045,6 +3171,8 @@ class Runtime:
                 'owner': 'owned', 'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
                 'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None, 'fully_idle': None,
                 'pending_inputs': [], 'active_response': None, 'final_response': None,
+                'schedule_denied': [],
+                'schedule_scan': {'requests': {}, 'prefix_through': provenance['source_last_step'], 'live_from': None},
                 'context_epoch': source_record.get('context_epoch', 0),
                 'first_launched_at': time.time(), 'choices': {'verified': False},
                 'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
@@ -3167,6 +3295,9 @@ class Runtime:
             session.last_hook_reference = record.get('last_hook_reference')
             self.sessions[sid] = session
             self.setup_tasks[sid] = asyncio.create_task(session.setup())
+            task = asyncio.create_task(self.scan_schedule_prefix(session))
+            self.schedule_tasks.add(task)
+            task.add_done_callback(self.schedule_tasks.discard)
             return await self.answer_state(record['execution_id'])
 
     async def resume(self, *, execution_id, model=None, effort=None):
