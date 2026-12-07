@@ -1949,9 +1949,9 @@ def _desk_off(spawn) -> bool:
 
 # @beacon[
 #   id=engine-seats@_desk,
-#   slice_labels=opc-engine,opc-desk-delivery,
+#   slice_labels=opc-engine,opc-desk-delivery,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
+#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Default LAUNCHER currently points inside the keeper's startup-pinned snapshot (<C0>/scripts/oc.sh), which bypasses source_entry.sh. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
 # ]
 def _desk(path: str, *, offer_token: str | None = None, offer_role: str | None = None,
           offer_batch: str | None = None, launcher: str | None = None,

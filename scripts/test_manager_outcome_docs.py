@@ -52,5 +52,8 @@ def test_cli_help_explains_clean_manager_outcomes_without_changing_other_consume
         oc_view.main(["--help"])
     assert raised.value.code == 0
     text = " ".join(capsys.readouterr().out.split())
-    assert "exits 0 for proven Manager text, 2 for other callers and JSON" in text
-    assert "exit 0 for a proven Manager, 2 for other callers" in text
+    assert "pending: 0 Manager, 2 others/JSON" in text
+    assert "pending: 0 Manager, 2 others" in text
+    ref = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
+    assert "exits 2 (0 for proven Manager text)" in ref
+    assert "exit 0 for a proven Manager and 2 for other callers" in ref

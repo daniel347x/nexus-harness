@@ -34,6 +34,13 @@ PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `
 # §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
 # least one row; a single record (state, card, receipt, an event row) is answered whole, at the size its writer gave it.
 PAGE_BYTES = (1 << 20) - 4096
+# Worst-case bytes reader._Reads.with_writer appends after agy_reads.answer: one `,"writer":{...}` from
+# CorePage.writer() on the top-level `changes` reply, and two (outer `row['writer']` and nested
+# `row['card1']['writer']`) on every row carrying a dict `card1` (`changes`, `select`, `list`).
+_WRITER_BYTES = len(json.dumps(
+    {'writer': {'tick_age_ms': 1.7976931348623157e+308, 'stalled': False}},
+    ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+_CARD1_WRITER_BYTES = 2 * _WRITER_BYTES
 # §7 T3: card computations made under a read, in this process (health.antigravity.card_computes_on_read, the core's and
 # its Reader workers'). A read never computes a card, so it stays 0; card_body counts one made inside `answer`.
 READ_COUNTS = {'card_computes_on_read': 0}
@@ -1218,10 +1225,16 @@ def _encoded(row):
     return len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
 
 
-def _page(entries, build, limit):
+def _writer_bytes(row):
+    """Worst-case bytes ``reader._Reads.with_writer`` adds to one row carrying a dict ``card1``."""
+    return _CARD1_WRITER_BYTES if isinstance(row, dict) and isinstance(row.get('card1'), dict) else 0
+
+
+def _page(entries, build, limit, *, budget=PAGE_BYTES, writer_rows=False):
     """§5.8's bound on a multi-row page: rows built from ``entries`` in order (``build`` answers None for an entry that
-    names no row), at most ``limit`` of them and ``PAGE_BYTES`` of encoded rows, at least one (a row larger than the
-    bound is a page by itself, whole). Answers the rows and whether entries remain after them."""
+    names no row), at most ``limit`` of them and ``budget`` of encoded rows (reserving ``reader._Reads.with_writer``
+    per-row overhead when ``writer_rows`` is true), at least one (a row larger than the bound is a page by itself,
+    whole). Answers the rows and whether entries remain after them."""
     rows, size = [], 0
     for entry in entries:
         if len(rows) >= limit:
@@ -1229,8 +1242,8 @@ def _page(entries, build, limit):
         row = build(entry)
         if row is None:
             continue
-        size += _encoded(row) + 1
-        if rows and size > PAGE_BYTES:
+        size += _encoded(row) + (_writer_bytes(row) if writer_rows else 0) + 1
+        if rows and size > budget:
             return rows, True
         rows.append(row)
     return rows, False
@@ -1286,7 +1299,8 @@ def _changes(conn, since=0, limit=None, ids=None, hold_ms=None):
     the last row's version, else complete through the store's version in this read (§5.8). ``ids`` restricts it."""
     hold_term(hold_ms)
     entries, more = versions_page(conn, since, _limit(limit), None if ids is None else _hosts(ids, 'ids'))
-    rows, cut = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]), len(entries))
+    rows, cut = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]),
+                      len(entries), budget=PAGE_BYTES - _WRITER_BYTES, writer_rows=True)
     more = more or cut  # the row bound, or the byte bound before it
     return {'store': identity(conn), 'version': rows[-1]['version'] if more else head(conn), 'has_more': more,
             'rows': rows}
@@ -1297,7 +1311,8 @@ def _select(conn, by, value, after=None, limit=None):
     ``has_more`` and ``next_after`` (§5.8); there is no unpaged form."""
     limit = _limit(limit)
     entries = selected(conn, by, value, after, limit)
-    rows, more = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]), limit)
+    rows, more = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]),
+                       limit, writer_rows=True)
     return {'store': identity(conn), 'rows': rows, 'has_more': more,
             'next_after': rows[-1]['host_uuid'] if more else None, 'version': head(conn)}
 
@@ -1317,7 +1332,7 @@ def _listed(conn, execution_ids=None, socket=None, after=None, limit=None):
         members = socket_members(conn, socket)
         wanted = members if wanted is None else sorted(set(wanted) & set(members))
     rows, more = _page([sid for sid in wanted if after is None or sid > after],
-                       lambda sid: stored_state(conn, 'agy-' + sid), limit)
+                       lambda sid: stored_state(conn, 'agy-' + sid), limit, writer_rows=True)
     return {'rows': rows, 'has_more': more, 'next_after': rows[-1]['host_uuid'] if more else None,
             'version': head(conn)}
 
@@ -1337,7 +1352,7 @@ def _context(conn, execution_id, generation, **_):
 #   id=opc-neon-host@agy_reads.answer,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=The one answer for every stored Neon operation (including v2 events and tool_step), on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB with at least one row; one record whole); a stale or absent card answers phase unknown,
+#   comment=The one answer for every stored Neon operation (including v2 events and tool_step), on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB after Reader writer decoration with at least one row; one record whole); a stale or absent card answers phase unknown,
 # ]
 def answer(conn, operation, **params):
     """The one answer for a stored Neon operation over ``conn`` (the core's connection, or a Reader worker's

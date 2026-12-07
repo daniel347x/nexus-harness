@@ -24,8 +24,8 @@ a "folder" gets its own folder and retention. A SQLite database is copied
 only by a one-step online backup into the staging folder on the Linux disk, checked with quick_check, then
 compressed into the snapshot.
 
-The Library job (after the daily base) builds a daily set from the newest good local snapshots into
-E:\\WSL-Backup\\.staging-library, credential-free while library_credentials is "none" (credential files left out,
+The Library job (wsl-backup-library.service, started on wsl-backup-daily.service success) builds a daily set from the
+newest good local snapshots into E:\\WSL-Backup\\.staging-library, credential-free while library_credentials is "none" (credential files left out,
 OpenCode's credential tables emptied, every known secret value masked, then every byte searched for each value),
 and moves each folder into ManagerLibrary\\system-backup under a new name, never overwriting and never inside
 SyncBack's 08:45-09:15 window; weekly it adds the host database and the full transcripts.
@@ -74,7 +74,7 @@ UNIT_SOURCE_DIR = HERE / "systemd"
 UNIT_DIR = Path("/etc/systemd/system")
 UNITS = ("wsl-backup-15m.service", "wsl-backup-15m.timer", "wsl-backup-1h.service", "wsl-backup-1h.timer",
          "wsl-backup-6h.service", "wsl-backup-6h.timer", "wsl-backup-daily.service", "wsl-backup-daily.timer",
-         "wsl-backup-weekly.service", "wsl-backup-weekly.timer")
+         "wsl-backup-library.service", "wsl-backup-weekly.service", "wsl-backup-weekly.timer")
 TIMERS = ("wsl-backup-15m.timer", "wsl-backup-1h.timer", "wsl-backup-6h.timer", "wsl-backup-daily.timer",
           "wsl-backup-weekly.timer")
 
@@ -1859,7 +1859,7 @@ def _cleanup_leftovers(cfg, zones_):
 #   id=backup@run_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup run: publishes this tier's snapshots under the single-flight lock, latches shrink alarms and thins after a clean run. Daily includes ordinary K and its optional second disk; these local snapshots stay out of the Library, whose job makes its own nexus-data capture. The Library job or hourly catch-up follows under the same lock. Exit 0 ok or skipped, 1 failed, 3 alarm.,
+#   comment=oc.sh backup run: publishes this tier's snapshots under the single-flight lock, latches shrink alarms and thins after a clean run. Daily includes ordinary K and its optional second disk; these local snapshots stay out of the Library, whose standalone unit makes its own nexus-data capture. The Library job (when requested) or hourly catch-up follows under the same lock. Exit 0 ok or skipped, 1 failed, 3 alarm.,
 # ]
 def run_snapshot(cfg, tier, now=None, library=None):
     """Snapshot this tier, copy K to its configured second disk if enabled, thin, then run the Library job if due."""
@@ -3121,7 +3121,7 @@ def _library_guarded(cfg, root, now=None, weekly=None, dry_run=False, catch_up=F
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The Library job under the existing run lock: builds the daily set, separate memory and nexus-data recovery items, exports and due weekly items in staging, verifies them and publishes new dated folders outside SyncBack's window. Independent retention runs only after a clean job with no alarm; a dry run moves nothing.,
+#   comment=The standalone Library job (oc.sh backup library, run by wsl-backup-library.service) under the existing run lock: builds the daily set, separate memory and nexus-data recovery items, exports and due weekly items in staging, verifies them and publishes new dated folders outside SyncBack's window. Independent retention runs only after a clean job with no alarm; a dry run moves nothing.,
 # ]
 def run_library(cfg, now=None, weekly=None, dry_run=False):
     """Build the daily Library items and due weekly copies under the existing run lock."""
@@ -3360,7 +3360,7 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status reads receipts and each distinct backup service's last result, start, duration and MemoryPeak. Failed units stay red until a newer good run of that tier; a base completed before its unit's Library timeout does not clear it. Missing MemoryPeak is unknown. Existing stale-copy, Library, verification, Git-miss, alarm and disk readings remain; the App consumes this verdict and the Windows watchdog retains its independent receipt checks.,
+#   comment=oc.sh backup status reads receipts and each distinct backup service's (including wsl-backup-library.service) last result, start, duration and MemoryPeak. Failed units stay red until a newer good run of that tier (a Library receipt for wsl-backup-library.service); an earlier base completed before a unit failed does not clear it. Missing MemoryPeak is unknown. Existing stale-copy, Library, verification, Git-miss, alarm and disk readings remain; the App consumes this verdict and the Windows watchdog retains its independent receipt checks.,
 # ]
 def status_report(cfg, now=None):
     """Report receipt and unit health, clearing an old unit failure with a newer good tier run."""
@@ -3381,9 +3381,9 @@ def status_report(cfg, now=None):
     out["last_success"] = last_success
     out["last_failure"] = last_failure
     out["alarm"] = alarm
-    # A unit can time out after publishing its base, without writing a failed run receipt.
+    # A unit can time out after publishing an earlier base, without writing a failed run receipt.
     # Read the known services explicitly (systemctl globs see only loaded units), plus any
-    # additional loaded backup service, such as the Library unit if it is built later.
+    # additional loaded backup service.
     services = [name for name in UNITS if name.endswith(".service")]
     properties = ("Id", "LoadState", "Result", "ActiveState", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
                   "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "MemoryPeak")
@@ -3444,7 +3444,7 @@ def status_report(cfg, now=None):
                 begin, finish = receipt_time(row.get("started_at")), receipt_time(row.get("finished_at"))
                 # The failed unit's own base is not a later good run: it finished
                 # before the Library timeout. A manual success after that failure is.
-                if (row.get("outcome") == "ok" and row.get("tier") == tier and begin and finish
+                if (row.get("outcome") == "ok" and (row.get("tier") or row.get("job")) == tier and begin and finish
                         and begin > started and finish > (ended or started)):
                     recovered.append(finish)
         recovered_at = iso(max(recovered)) if recovered else None
@@ -4601,7 +4601,7 @@ def render_units(cfg):
 #   id=oc-backup@units,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Shows or installs backup and History-capture system units bound to the canonical stable_entry oc.sh path so each run dispatches published origin/main; preserves unchanged units and enables configured timers.,
+#   comment=Shows or installs backup (including OnSuccess-triggered wsl-backup-library.service) and History-capture system units bound to the canonical stable_entry oc.sh path so each run dispatches published origin/main; preserves unchanged units and enables configured timers.,
 # ]
 def units(cfg, install):
     """Show backup and History timers; install both sets from the standard backup setup step."""
@@ -4714,7 +4714,8 @@ def main(argv=None):
     command = sub.add_parser("run", help="one snapshot, then thinning")
     command.add_argument("--tier", choices=TIERS, required=True)
     then = command.add_mutually_exclusive_group()
-    then.add_argument("--library", action="store_true", help="then the Library job, under the same lock (daily)")
+    then.add_argument("--library", action="store_true",
+                      help="then the Library job, under the same lock (optional; daily unit chains wsl-backup-library.service)")
     then.add_argument("--library-catch-up", action="store_true",
                       help="then the Library job, only when today's set is missing (hourly)")
     command.add_argument("--json", action="store_true")

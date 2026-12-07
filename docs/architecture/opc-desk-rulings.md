@@ -224,7 +224,7 @@ of JSON files as a queryable operational database.
 |---|---|---|---|
 | **Warm hit** (`_try_warm_read`, lines 695–725) | `cmd_cards`, `cmd_settled`, `cmd_history --since` when `meta.tree == HEAD:memory/rulings` | 1 `git rev-parse --verify -q HEAD:memory/rulings` → SQLite open (`timeout=2`, `isolation_level=None`) → single WAL read snapshot checking `meta(version, repo, tree)` + `_query_cached_rulings` (`SELECT path, record_json … ORDER BY path`) + `json.loads` per returned row. | `cmd_cards --open`: `O(k_open + log N)` via `rulings_outcome_state`. `cmd_settled` / windowed `cmd_history`: `O(k_window + log N)` via `rulings_day` (plus any `day IS NULL` rows). Unfiltered `cmd_cards`: `O(k_cards)`. `cmd_history --since 0`: `O(N)` scan + JSON decode. No index on `program`, `run`, `written_ts`, `show_dan`, or `report`. |
 | **First read after any ruling commit** (tree SHA miss, lines 790–907; triggered by every `desk rule`, `desk fate`, `sync_receipts`, or `desk explain` commit) | Same callers after any commit under `memory/rulings` | (1) `git rev-parse HEAD:memory/rulings` (`O(1)`); (2) `_try_warm_read` runs `SELECT path, blob FROM rulings` into `hint_cached` (line 713, **full-table scan #1**); (3) `_ls_ruling_blobs(nexus, tree=tree)` runs `git ls-tree -r -z <tree>` and parses every committed `.md` entry; (4) diffs all `N` entries vs `hint_cached` in Python; (5) one `git cat-file --batch` + `CSafeLoader` parse + `json.dumps` for `k_changed` blobs (`k_changed = N` on cold fill or version bump, regardless of caller filters); (6) inside `BEGIN IMMEDIATE` (holding the write lock), runs `SELECT path, blob FROM rulings` AGAIN (line 850, **full-table scan #2**), computes `missing`, `removed`, and `upserts` across all `N` entries (lines 852–872), writes changed rows, stamps `meta.tree` (or **deletes** `meta.tree` on line 880 if `parse_errors` is non-empty, forcing a permanent miss on every subsequent call), queries and commits; (7) loops all `N` `entries` (line 897) to collect `parse_errors`. | **`O(N)` on every commit-invalidated read** (hundreds of times/day): 1 full `ls-tree` over all `N` ruling paths + **2 full SQLite `rulings` table scans** + 3 in-lock `O(N)` Python diffs + `O(k_changed)` blob fetch/parse. Cold cache fill is `O(N)` blobs + `O(N)` YAML parses + `O(N)` inserts. |
-| **Fallback on 2 s SQLite lock error or missing cache** (lines 775–889 → 961–979) | Same callers whenever `_read_rulings_cached` returns `None` (no `cache_dir`, `sqlite3.Error` past 2 s, `OSError`, `JSONDecodeError`, or `TypeError`) | `_ls_ruling_blobs(nexus)` runs `git ls-tree -r -z HEAD -- memory/rulings`, filters `since_day` in Python, runs one `git cat-file --batch` for all surviving blobs, YAML-parses each with `CSafeLoader`, and filters in Python. | **`cmd_cards --open` (`since_day=None`): `O(N)` blob bytes + `O(N)` YAML parses** over all history. Windowed `cmd_settled`/`cmd_history`: `O(N)` `ls-tree` + `O(k_window)` blob reads/parses. |
+| **Fallback on 2 s SQLite lock error or missing cache** (lines 775–889 → 961–979) | Same callers whenever `_read_rulings_cached` returns `None` (no `cache_dir`, outer handler catches `sqlite3.Error` past 2 s, `OSError`, or `JSONDecodeError`; plus local `json.dumps` `TypeError` inside `_fetch_ruling_blobs` returning `False` — other `TypeError`s propagate) | `_ls_ruling_blobs(nexus)` runs `git ls-tree -r -z HEAD -- memory/rulings`, filters `since_day` in Python, runs one `git cat-file --batch` for all surviving blobs, YAML-parses each with `CSafeLoader`, and filters in Python. | **`cmd_cards --open` (`since_day=None`): `O(N)` blob bytes + `O(N)` YAML parses** over all history. Windowed `cmd_settled`/`cmd_history`: `O(N)` `ls-tree` + `O(k_window)` blob reads/parses. |
 | **`ruling_id=`** (lines 942–960) | `cmd_fate`, `cmd_explain` explicit IDs, `cmd_history --id`, `cmd_finish` extra `cards.json` IDs | Bypasses `_read_rulings_cached`; extracts `YYYY/MM/DD` from `DR-YYYYMMDD-NNN`, runs `git ls-tree -r --name-only HEAD -- memory/rulings/YYYY/MM/DD/`, then one `git show HEAD:<path>` + YAML parse. | **`O(d)`** where `d` is rulings on that one day (~150–200/day); does not grow with total history `N`. |
 | **`paths=`** (lines 633–642, 961–966) | `cmd_finish` (item paths from `run.json`) | Bypasses `_read_rulings_cached`; deduplicates `k` paths, pins `HEAD` when `k > 200`, runs `git ls-tree -r -z <rev> -- <chunk>` in 200-path chunks, then one `git cat-file --batch` + YAML parse for those `k` blobs. | **`O(k)`** in the run's item count; does not grow with total history `N` (repeats reads just done per-item in `sync_receipts`). |
 
@@ -241,7 +241,7 @@ Distinguishing what is built on `origin/main` from what exists only as unbuilt o
 
 - **The engine's one SQLite store and Program Core as its reader (built).** `scripts/engine/store.py` (`Store.open`, `Store.write`) provides one durable SQLite database on the WSL ext4 disk (refuses `/mnt/`, WAL, `synchronous=FULL`, per-module table-prefix SQLite authorizer, `engine_schema`, `engine_once`, `engine_events`). Program Core (`Meta`, `docs/architecture/opc-program-core.md`, *"The database and observation path"*) runs inside `Keeper.run_pass` (nominal 5 s cadence, `meta_*` rebuildable tables + durable `meta_records`/`meta_retypes` + `engine_events`) and is strictly a **reader** of external feeds (OpenCode, Claude Catalog, Neon stored cards, NEXUS activity journal, Workflowy notes); `ProgramCards` is the one writer of local typed card sections. Program Core reads no Desk ruling store and holds no Desk ruling rows today.
 - **Record kinds (`config/record_kinds.toml`, built).** `config/record_kinds.toml` (`list_version = 1`) defines 19 program record words plus `page` and `unknown`, including `decision` (*"A Conductor's decision or a Manager's or the Desk's ruling recorded in the program"*, tag `prog-decision`) and `steer` (*"A delivered message as recorded, including a follow-up or Ruling receipt"*, tag `prog-steer`). Production script creators stamp `record_kind` at Workflowy birth (`b8c3e2ad`, K6), and Program Core projects accepted births from the NEXUS activity journal into `meta_records` (`oc.sh meta kind`). Those kinds classify Workflowy Anchor Points inside programs, not the Desk's ruling files in `nexus-data`. The same file also lists four Docket entry kinds under `[entries.*]` (`question`, `notice`, `act`, `wait`), for which no store holds an entry yet (`docs/architecture/opc-program-core.md` lines 311–312).
-- **The Desk's run and offer path through the engine (built, `17706605` / P3 E3.1).** `scripts/engine/seats/batch.py:offer_to_desk` decides offered items, commits an `offering` claim with a UUID token into `seats_batches` in the engine SQLite store, and spawns a detached transient child (`oc-desk-offer-<token>`) running `oc.sh desk run` (`scripts/oc_desk.py:cmd_run`) so the keeper's pass never waits on Desk startup. `cmd_run` writes `desk/runs/DK-…/run.json` (carrying `offer` for offered runs, `null` for hand-started runs), executes CAS `offering(T) → claimed(T)` before starting the Desk seat, and promotes `claimed(T) → accepted(T)` on launch (or `released(T)` on failure); `batch.reconcile_offers` settles accepted items to state `desk` in `seats_items`. `batch.confirm_offer` (`scripts/engine/seats/batch.py:1005–1032`) is the one shared linearization point on `seats_batches(role, batch)` enforced by `cmd_rule` and `cmd_finish` (and contracted for S10.2 `gitwriter.drain`). Once launched, no engine table tracks the Desk's rulings or open cards: `seats_items` prunes settled `desk` items after 7 days regardless of ruling state (`docs/architecture/opc-desk-delivery.md` lines 315, 329–331).
+- **The Desk's run and offer path through the engine (built, `17706605` / P3 E3.1).** `scripts/engine/seats/batch.py:offer_to_desk` decides offered items, commits an `offering` claim with a UUID token into `seats_batches` in the engine SQLite store, and spawns a detached transient child (`oc-desk-offer-<token>`) running `oc.sh desk run` (`scripts/oc_desk.py:cmd_run`) so the keeper's pass never waits on Desk startup. `cmd_run` writes `desk/runs/DK-…/run.json` (carrying `offer` for offered runs, `null` for hand-started runs), executes CAS `offering(T) → claimed(T)` before starting the Desk seat, and promotes `claimed(T) → accepted(T)` on launch (or `released(T)` on failure); `batch.reconcile_offers` settles accepted items to state `desk` in `seats_items`. `batch.confirm_offer` (`scripts/engine/seats/batch.py:1005–1032`) is the one shared linearization point on `seats_batches(role, batch)` enforced by `cmd_rule` and `cmd_finish` (and contracted — not yet built — for S10.2 `gitwriter.drain`). Once launched, no engine table tracks the Desk's rulings or open cards: `seats_items` prunes settled `desk` items after 7 days regardless of ruling state (`docs/architecture/opc-desk-delivery.md` lines 315, 329–331).
 - **T10QLX's Docket (designed, unbuilt, not cleared by its Tower).** Reviewed design `[ap:3ULS14]` rev 2 proposes `docket_*` tables inside the engine's one SQLite store (`docket_decisions` rows `D-NNNN`, graph edges, independent facts, computed next-act owner, keeper recurring check, engine-owned delivery via `Door`, `desk rule` recording a revision on the row). On `main`, only read/card seams exist with zero production callers (`engine/meta/rules.py:rebuild_reading`, `milestone_verdict`; `ProgramCards.typed_wait`, `milestone`; `[entries.*]` in `record_kinds.toml`). No `docket_*` table, CLI, or keeper step is built. Its Tower flight `[ap:0CNNI8]` ruled **not cleared** with ten open blocking questions **R1–R10** (including R3: one writer per fact, *"Program Core must remain a reader and ProgramCards its existing writer"*, and R6: operational ruling authority precedence), and Dan approved Opus RECON `[ap:53CJ6I]` recommendations 1–5 (`[ap:3X5TLR]`) for its next design pass. Its own current-state table (`[ap:3ULS14]` line 68; `opc-desk-delivery.md` line 317 on unmerged branch `t10qlx/leg9-ground-truth`, head `1019ce2e`, pin `95a5d8ae`, not merged or Tower-cleared) places rulings in `nexus-data` Git, and its human account `[ap:ZB60KZ]` never names Desk rulings.
 - **Locked destination legs S10 and M1 (locked spec `[ap:4DPUFC]` rev 2.8, `[ap:LV2G12]` rev 3.2 §2; not yet built into `oc_desk.py`).**
   - **S10 · nexus-data's write path** (`[ap:4DPUFC]` §11c, assigned to Destination build `[ap:2250HK]`): keeps rulings in `nexus-data` Git, splits `run.lock` from `writer.lock` (S10.1), adds foreground turn + ext4 durable request queue `requests/active/` + `confirm_offer` in `gitwriter.drain` + removes `oc_desk.main`'s run scan (S10.2), narrows reads and adds a Git-committed `memory/rulings/open-cards.json` kept list (S10.3), detaches `cmd_rule`'s level-5 ingest child (S10.4), relocates the writable `nexus-data` copy to Linux ext4 `~/nexus-data` with E: as a read-only fast-forwarded view (S10.5), and adds size/commit-time/churn alarms (S10.6).
@@ -262,3 +262,120 @@ where already present).
 | `scripts/memory/claims.py` | `read_topics`, `cmd_claim_add` |
 | `scripts/oc_mem.py` | `status_data`, `main` |
 | `transcription-pane/desk_history.py` | `DeskHistory` |
+
+---
+
+## Proposed: after the redesign (not built)
+
+*Proposed Architecture delta for `[ap:GF1M66]` Leg 3 (rev 2, amended for Tower landing `[ap:STII2G]` round 1; candidate `desk_*` slice of `[ap:TE5SN4]`'s one shared database schema and one API; design only — nothing below is built or activated yet). Full specification and lifecycle checks live in `[ap:3TBSI8]` rev 2.*
+
+**What disappears before anything is added (deletion test first):**
+- **Stores collapsed from 4 to 1 authority + 1 derived cache:** Store 3 (`desk-rulings.sqlite3`, `[ap:75PI5Q]` stopgap) is deleted; Store 1 (`nexus-data/memory/rulings/`) is retired as an operational store (frozen pre-cutover history after one idempotent import); Store 2's operational files (`run.json`, `cards.json`, `counters.json` + lock) move into `desk_*` tables (run folders keep optional raw debug scratch only, never scanned by Desk commands).
+- **Removed paths & planned sidecars:** `oc_desk.py` drops `read_rulings`, `_read_rulings_cached` (+ 5 helpers), `ruling_files`, `sync_receipts`, `main()`'s 416-run glob loop, `cmd_explain`'s 416-run glob + per-item `Repo.show`, `allocate()`'s 9P glob/lock, synchronous `ingest_level5`, broken regex `send_state`, and all `MemoryWriter` / `writer.lock` calls. Locked S10.3's `open-cards.json` sidecar and S10.2's Desk kinds (`rule`/`fate`/`receipts`/`report`/`mode`) in `gitwriter.py` are superseded before build.
+- **Unchanged invariants:** `Store.write(module)` single-module-per-transaction isolation (`scripts/engine/store.py`, module `"desk"` added beside `engine`/`seats`/`meta`/`sb`, plus read-only `Store.read_snapshot()` for consistent multi-SELECT WAL snapshots); `batch.confirm_offer` monotonic offer latch persisted into `desk_runs.offer_accepted_at_ms`; Program Core (`meta_*`) strictly read-only; `ProgramCards` sole local card writer; no blind resend after dispatch (`oc_steer.dispatch_hook` post-compose `message_sha256` + `attempt_seq` fencing + `Door.look` + `oc_steer.may_resume` R10 pause gating across all 3 runtimes); zero Desk I/O on the 5 s `Keeper.run_pass` or read-only `oc-engine-check.timer`.
+
+### Proposed store architecture (1 authority + 1 derived search cache)
+
+```mermaid
+flowchart TB
+    subgraph WRITERS["Desk writers (zero nexus-data writer.lock, zero run-folder scans)"]
+        RUN["oc_desk.cmd_run<br/>CAS offer claim -> desk_runs + desk_run_items + desk_counters"]
+        RULE["oc_desk.cmd_rule<br/>open_reader quote check -> confirm_offer latch -> atomic desk tx -> DeliverySeam -> detached L5 kick"]
+        FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice DeliverySeam -> enroll explain"]
+        FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) + updated_seq"]
+        EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + updated_seq"]
+        MODE["oc_desk.cmd_mode<br/>desk_modes primary-key write"]
+        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> spawns detached per-item units:<br/>oc-desk-deliver-&lt;key&gt; · oc-desk-explain · abandoned-run check"]
+    end
+
+    subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
+        SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer<br/>irreversible CLAIMED -> ACCEPTED latch")]
+        subgraph DESKMOD["desk_* slice (module 'desk', scripts/engine/desk/)"]
+            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_runs (offer_accepted_at_ms) · desk_run_items<br/>desk_deliveries (attempt_seq, partial idx active)<br/>desk_modes · desk_counters · desk_import_errors")]
+            COLD[("Cold payload & audit tables (same DB, same tx)<br/>desk_ruling_bodies · desk_ruling_notes<br/>desk_ruling_evidence · desk_ruling_fates")]
+        end
+        META[("meta_* (Program Core: strictly read-only)<br/>docket_* (future T10QLX: reads desk_rulings via decision_id)")]
+    end
+
+    subgraph DERIVED["Derived search & vector cache (~/.cache/.../memory/, ext4)"]
+        IDX[("index.sqlite3 (M1: 180d L5 window, read-only open_reader)<br/>docs(level=5, path='desk:DR-...'), chunks, fts_l5, vec, edges<br/>watermark: l5_desk_store_id + l5_desk_seq + l5_desk_seq_digest")]
+    end
+
+    subgraph FROZEN["Frozen pre-cutover history (read-only after C2 import)"]
+        GIT[("nexus-data/memory/rulings/<br/>837+ pre-cutover DR-*.md files<br/>zero new Desk commits")]
+    end
+
+    subgraph READERS["Ruling readers (one shared Python API: engine.desk via Store.read_snapshot)"]
+        CARDS["cmd_cards --open<br/>partial index desk_rulings_open_cards: O(k_open + log N)"]
+        SETTLED["cmd_settled --since<br/>partial index desk_rulings_settled: O(k_window + log N)"]
+        HIST["cmd_history --since | --id + App DeskHistory<br/>written_at_ms / PK lookup: O(k_window + log N)"]
+        L5ING["l45_files.ingest_rulings (15 min timer + detached kick)<br/>Store.read_snapshot() WHERE updated_seq > l5_desk_seq:<br/>incremental O(k_changed + log N) · 180d keyset rebuild O(k_180d + log N)"]
+        MEM["oc.sh mem search / show / walk<br/>M1 store.open_reader(cfg)"]
+    end
+
+    SEAM[["DeliverySeam (oc_steer + dispatch_hook message_sha256 + may_resume R10 + Door.look;<br/>single cutover swap point for TE5SN4 messages_as_rows / broker / T10QLX Door)<br/>logical addresses, attempt_seq fencing, never blind resend"]]
+
+    RUN -->|"1. seats tx: claim/accept"| SEATS
+    RUN -->|"2. desk tx"| HOT
+    RULE -->|"1. seats tx: confirm_offer latch"| SEATS
+    RULE -->|"2. one atomic desk tx"| HOT
+    RULE -->|"same desk tx"| COLD
+    RULE -->|"read-only quote check"| IDX
+    RULE -->|"3. bound-target delivery"| SEAM
+    SEAM -->|"receipt + updated_seq"| HOT
+    RULE -.->|"4. detached non-blocking kick"| L5ING
+    FIN -->|"confirm_offer"| SEATS
+    FIN --> HOT
+    FIN -->|"card_notice"| SEAM
+    FATE --> HOT
+    FATE --> COLD
+    EXP --> HOT
+    MODE --> HOT
+    SWEEP -->|"reconcile / spawn detached"| SEAM
+    SWEEP -.->|"partial index read"| HOT
+
+    CARDS -.->|"Store.reader()"| HOT
+    SETTLED -.->|"Store.reader()"| HOT
+    HIST -.->|"Store.reader()"| HOT
+    HIST -.->|"cold join"| COLD
+    L5ING -.->|"Store.reader() updated_seq"| HOT
+    L5ING -.->|"structured notes & evidence"| COLD
+    L5ING -->|"under ingest.lock"| IDX
+    MEM -.->|"open_reader (RO)"| IDX
+    GIT -.->|"one-time idempotent C2 import only"| HOT
+    META -.->|"future Docket reads"| HOT
+```
+
+### Proposed write and read sequence (after redesign, not built)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Caller (Desk seat, Manager, App)
+    participant D as oc_desk.py
+    participant API as engine.desk (Store / WAL ext4)
+    participant S as seats_batches (confirm_offer)
+    participant DEL as DeliverySeam (oc_steer / Door)
+    participant I as index.sqlite3 (L5 derived)
+
+    Note over C,I: Write path (desk rule) — zero writer.lock, zero 9P glob, zero sync L5 wait
+    C->>D: oc.sh desk rule --run DK-... --file draft.yaml
+    D->>I: store.open_reader(cfg) (read-only quote evaluation; no write lock)
+    D->>S: batch.confirm_offer(store, offer) if offer_accepted_at_ms IS NULL (irreversible CLAIMED -> ACCEPTED latch)
+    D->>API: BEGIN IMMEDIATE (module 'desk', <5 ms on ext4):<br/>verify desk_runs active & offer_accepted_at_ms, check live_item(run_id,item_ref),<br/>bump desk_counters, INSERT desk_rulings + bodies/notes/evidence + desk_deliveries,<br/>UPDATE desk_run_items.ruling_id, bump updated_seq -> COMMIT
+    opt outcome delivers (TO_PROGRAM or to-manager)
+        D->>API: claim desk_deliveries row (attempt_seq + 1, pid, start_ticks)
+        D->>DEL: resolve logical address -> on_dispatch persists (session,backend,mid,sha256) WHERE attempt_seq=? AND state='claimed'
+        DEL-->>D: structured outcome (delivered | logged | failed | uncertain; may_resume R10 preserved)
+        D->>API: UPDATE desk_deliveries WHERE attempt_seq=? + desk_rulings.delivery_state + updated_seq -> COMMIT
+    end
+    D--)I: spawn detached oc-desk-ingest-<id> (non-blocking; 15-min timer backstop pulls updated_seq > l5_desk_seq)
+
+    Note over C,I: Read paths — O(k + log N) forever, single WAL snapshot (Store.read_snapshot)
+    C->>D: oc.sh desk cards --open
+    D->>API: BEGIN DEFERRED (RO): partial index desk_rulings_open_cards + bodies/notes join -> COMMIT
+    C->>D: oc.sh desk settled --since 24h
+    D->>API: BEGIN DEFERRED (RO): partial index desk_rulings_settled (written_at_ms >= cutoff) -> COMMIT
+    C->>D: oc.sh mem ingest --levels 5
+    I->>API: Store.read_snapshot(): verify (store_id, seq_digest) -> SELECT WHERE updated_seq > l5_desk_seq ORDER BY updated_seq LIMIT B
+```

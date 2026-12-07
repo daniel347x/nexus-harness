@@ -5,12 +5,12 @@ installed together with these units) and the [store view](opc-stores.md) (which 
 each group copies).
 
 **Scope:** `oc.sh backup` (`scripts/oc_backup.py`) as it runs today: the five system
-timers, the groups each tier copies into `E:\WSL-Backup\`, the guards around its one
+timers plus `OnSuccess`-triggered `wsl-backup-library.service`, the groups each tier copies into `E:\WSL-Backup\`, the guards around its one
 delete, the separate credential-free Library set in the Manager Library, and the
 readers of its status (the CLI, the Manager App's 💾 box, the Windows watchdog).
 Configuration: `config/backup.json` (groups, ladder, shrink limits, stale and busy
 minutes); units: `scripts/systemd/wsl-backup-*`. People's guide: `docs/backup.md`.
-Status implementation: commit `3a456d98`, P4 §9 ([ap:XH67GS]).
+Status and unit-split implementation: P4 §9 (`3a456d98` [ap:XH67GS]; Library split [ap:LCUDLA]).
 
 ## Tiers and groups
 
@@ -19,7 +19,8 @@ flowchart TD
     T15["wsl-backup-15m.timer · every 15 min"]
     T1h["wsl-backup-1h.timer · hh:05"]
     T6h["wsl-backup-6h.timer · 00/6:20"]
-    Tday["wsl-backup-daily.timer · 05:15<br/>service: backup run --tier daily --library<br/>TimeoutStartSec=3600"]
+    Tday["wsl-backup-daily.timer · 05:15<br/>service: backup run --tier daily<br/>TimeoutStartSec=3600 · OnSuccess=wsl-backup-library.service"]
+    Slib["wsl-backup-library.service · OnSuccess= (no timer)<br/>service: backup library<br/>TimeoutStartSec=10800 (3 h)"]
     Twk["wsl-backup-weekly.timer · Sun 05:45<br/>verify"]
     Run["run_snapshot (single-flight run lock)<br/>check_root → pack each group of the tier<br/>→ receipt → shrink_alarms → plan_thinning"]
     A["A tree: ~/.config, companion state,<br/>registries and logins (15m, daily)"]
@@ -33,14 +34,15 @@ flowchart TD
     K["K git: every clone under __repos (daily)"]
     L["L tree: the engine's Library folder (daily)"]
     M["M sqlite: memory index.sqlite3 (daily)"]
-    Lib["run_library (same lock, after the daily)<br/>daily set, weekly host DB + transcripts,<br/>memory and nexus-data items → Library"]
+    Lib["run_library (same single-flight lock; excludes ordinary K)<br/>daily set, weekly host DB + transcripts,<br/>memory and nexus-data items → Library"]
     Local["E:\\WSL-Backup\\ (marked root)"]
     LibDir["ManagerLibrary\\system-backup\\"]
 
     T15 --> Run
     T1h --> Run
     T6h --> Run
-    Tday --> Run --> Lib
+    Tday --> Run
+    Tday -- "OnSuccess=" --> Slib --> Lib
     Twk --> Verify["verify_backup (checksums, quick_check,<br/>git fsck, Library)"]
     Run --> A & B & C & D & E & F & G & HIJ & K & L & M
     A & B & C & D & E & F & G & HIJ & K & L & M --> Local
@@ -88,18 +90,22 @@ flowchart LR
     Receipts --> Watch
 ```
 
-`status_report` reads receipts and the systemd services' last results: the newest good run
-against `stale_minutes` (45 minutes), the newest daily base and the Library set
-against theirs (1,560 minutes each), a run still marked running past
-`busy_fail_minutes`, the last Library run's recorded outcome, and latched alarms. A
-snapshot and a Library set are each published whole, by one rename at their end. A
-daily run stopped at its `TimeoutStartSec` (3,600 s for the snapshot and the Library
-job together) is red immediately, even with a fresh base receipt. A newer good run
-of the same tier clears that old unit failure; a different tier or a skipped run
-does not. Missing `MemoryPeak` is unknown, never red. The App consumes this verdict;
-the Windows watchdog retains its independent receipt and WSL-availability checks.
-The census owns the duration and size lines. The Library remains in the daily
-unit until Sunday 2026-12-13's run decides whether it needs its own unit.
+`status_report` reads receipts and the systemd services' last results (including
+`wsl-backup-library.service`): the newest good run against `stale_minutes` (45 minutes),
+the newest daily base and the Library set against theirs (1,560 minutes each), a run
+still marked running past `busy_fail_minutes` (`daily` 60 minutes, `library` 180 minutes),
+the last Library run's recorded outcome, and latched alarms. A snapshot and a Library set
+are each published whole, by one rename at their end. `wsl-backup-daily.service` runs
+the daily groups alone under `TimeoutStartSec=3600` and chains
+`wsl-backup-library.service` via `OnSuccess=wsl-backup-library.service`; the Library
+unit runs `oc.sh backup library` under `TimeoutStartSec=10800` (3 h) and no Library item
+moves to the weekly unit. Any service stopped at its `TimeoutStartSec` is red
+immediately, even with fresh receipts from another tier. A newer good run of the same
+tier (a newer good Library receipt for `wsl-backup-library.service`) clears that old unit
+failure; a different tier, a skipped run, or an earlier base does not. Missing
+`MemoryPeak` is unknown, never red. The App consumes this verdict; the Windows watchdog
+retains its independent receipt and WSL-availability checks. The census owns the
+45-minute daily-run, 500 GB snapshot-set and 1 TiB free-disk lines.
 
 ## What grows
 

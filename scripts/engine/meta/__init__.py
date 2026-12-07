@@ -2808,12 +2808,15 @@ def _whole(floor) -> str:
 #   id=engine-meta@calling_session,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Reads the calling session id from CC_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID only; currently omits AGY_CONTEXT_EXECUTION_ID (same gap in oc_switchboard._caller).,
+#   comment=Reads the calling session id across all three runtimes: CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, or OPENCODE_SESSION_ID.,
 # ]
 def calling_session() -> str | None:
-    """The session this process runs in, as its runtime names it (CC_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID): the
-    one reading of "the caller" (``session(None)``, the Switchboard's waits)."""
-    return os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID") or None
+    """The session this process runs in, as its runtime names it (CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID,
+    OPENCODE_SESSION_ID): the one reading of "the caller" (``session(None)``, the Switchboard's waits)."""
+    return (os.environ.get("CC_CONTEXT_EXECUTION_ID")
+            or os.environ.get("AGY_CONTEXT_EXECUTION_ID")
+            or os.environ.get("OPENCODE_SESSION_ID")
+            or None)
 
 
 def _core(value) -> str | None:

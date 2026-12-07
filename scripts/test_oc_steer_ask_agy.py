@@ -661,46 +661,72 @@ def test_ask_agy_print_answer_spill_uses_agy_short_prefix(monkeypatch, tmp_path)
 # --------------------------------------------------------------------------- E3: oc_common.current_conductor
 
 def test_current_conductor_resolves_agy_row_and_enforces_r9(monkeypatch):
-    host = FakeAgyHost(make_record())
-    wf = FakeWF(f"{PROG} Neon", _agy_root_note(EID, number=2, extra_rows=(
-        '    - number: 1\n      opencode_session_id: "ses_old1"\n      entry_action: start\n      state: stopped\n'
-    )))
-    monkeypatch.setattr(oc_agy, "connect", lambda **k: host)
-    monkeypatch.setattr(oc_common, "Workflowy", lambda: wf)
-    # OpenCode down does not break an agy- newest bound row
-    monkeypatch.setattr(oc_common, "sessions_by_id", lambda: (_ for _ in ()).throw(OSError("opencode down")))
+    import oc_meta
+    from engine.meta import Meta, feeds as meta_feeds
+    from engine.store import Store
+    from test_engine_meta import T0, meta_over
 
+    def _agy_card(sid, **over):
+        rec = {
+            "id": sid, "execution_id": sid, "backend": "antigravity", "role": "worker",
+            "owner": "owned", "occupied": True, "archived": False, "forgotten": None,
+            "state": "ready", "ready": True, "own_turn": "idle", "fully_idle": True,
+            "program": PROG, "created": T0, "updated": T0,
+            "labels": {"standing_role": "conductor", "program_core": "PROG99", "registry_n": 2},
+        }
+        rec.update(over)
+        return rec
+
+    def _build_meta(*, roots, agy_cards=(), opencode=(), silent=()):
+        m = meta_over(roots=roots, opencode=list(opencode), silent=set(silent) - {"antigravity"})
+        mem_agy = meta_feeds.MemoryAntigravity()
+        for c in agy_cards:
+            mem_agy.put(c["id"], **{k: v for k, v in c.items() if k != "id"})
+        m.feeds["antigravity"] = meta_feeds.HostAntigravity(mem_agy)
+        if "antigravity" in silent:
+            def down(*_, **__):
+                raise ConnectionError("antigravity host down")
+            for verb in ("select", "session", "page", "active", "changes", "inputs", "phase"):
+                if hasattr(m.feeds["antigravity"], verb):
+                    setattr(m.feeds["antigravity"], verb, down)
+        return m
+
+    reg_agy = [
+        {"number": 1, "opencode_session_id": "ses_old1", "state": "stopped"},
+        {"number": 2, "execution": {"backend": "antigravity", "id": EID}, "state": "running"},
+    ]
+    roots_agy = {PROG: {"name": f"{PROG} Neon", "note": "", "registry": reg_agy}}
+
+    # OpenCode down does not break an agy- newest bound row
+    m1 = _build_meta(roots=roots_agy, agy_cards=[_agy_card(EID)], silent={"opencode"})
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: m1)
     assert asyncio.run(oc_common.current_conductor(PROG)) == (EID, 2)
-    assert wf.reads == 1
 
     # Host says session absent -> returns None, never falls back to older OpenCode row -001
-    host.records.clear()
+    m2 = _build_meta(roots=roots_agy, agy_cards=[], opencode=[{"id": "ses_old1", "time": {"created": T0 * 1000, "updated": T0 * 1000}}])
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: m2)
     assert asyncio.run(oc_common.current_conductor(PROG)) is None
 
     # Host unreachable -> raises ConductorUnknown naming antigravity backend
-    monkeypatch.setattr(oc_agy, "connect", lambda **k: (_ for _ in ()).throw(oc_backend.SeatError("no host", 8)))
+    m3 = _build_meta(roots=roots_agy, silent={"antigravity"})
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: m3)
     with pytest.raises(ConductorUnknown) as exc:
         asyncio.run(oc_common.current_conductor(PROG))
     assert "antigravity" in str(exc.value)
 
     # Sealed program (recorded in the seal index ledger, R8) -> returns None even if host is unreachable
-    import oc_seal_ledger
-    wf_sealed = FakeWF(f"{PROG} Sealed", _agy_root_note(EID, number=2, sealed=True))
-    monkeypatch.setattr(oc_common, "Workflowy", lambda: wf_sealed)
-    monkeypatch.setattr(oc_seal_ledger, "latest", lambda: {"PROG99": {"outcome": "completed", "seal": "[ap:SEAL01]", "sealed_at": 1000}})
+    roots_sealed = {PROG: {"name": f"{PROG} Sealed", "note": _agy_root_note(EID, number=2, sealed=True), "registry": reg_agy}}
+    m4 = _build_meta(roots=roots_sealed, silent={"antigravity"})
+    m4.feeds["records"].seals[PROG] = {"outcome": "completed", "seal": "[ap:SEAL01]", "sealed_at": 1000}
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: m4)
     assert asyncio.run(oc_common.current_conductor(PROG)) is None
 
-    # Non-agy newest bound row delegates cleanly to engine.meta.rules.current_conductor with a single Workflowy read
-    monkeypatch.setattr(oc_seal_ledger, "latest", lambda: {})
-    wf_oc = FakeWF(f"{PROG} OpenCode", (
-        "```yaml\nprogram_interface:\n  program: \"[ap:PROG99]\"\n  sessions:\n"
-        "    - number: 3\n      opencode_session_id: \"ses_live3\"\n      entry_action: start\n      state: running\n```\n"
-    ))
-    monkeypatch.setattr(oc_common, "Workflowy", lambda: wf_oc)
-    monkeypatch.setattr(oc_common, "sessions_by_id", lambda: {"ses_live3": {"id": "ses_live3"}})
-    monkeypatch.setattr(oc_common, "claude_live_checker", lambda: (lambda _sid: False))
+    # Non-agy newest bound row delegates cleanly through Meta across OpenCode rows
+    reg_oc = [{"number": 3, "opencode_session_id": "ses_live3", "state": "running"}]
+    roots_oc = {PROG: {"name": f"{PROG} OpenCode", "note": "", "registry": reg_oc}}
+    m5 = _build_meta(roots=roots_oc, opencode=[{"id": "ses_live3", "time": {"created": T0 * 1000, "updated": T0 * 1000}}])
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: m5)
     assert asyncio.run(oc_common.current_conductor(PROG)) == ("ses_live3", 3)
-    assert wf_oc.reads == 1
 
 
 # --------------------------------------------------------------------------- Additional edge-case coverage

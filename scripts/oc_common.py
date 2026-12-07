@@ -87,7 +87,7 @@ __all__ = [
     "ap_core", "registry_rows", "registry_from_note", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
     "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
-    "program_short_name", "today", "hms", "read_text_source", "prose_flag", "short_help", "parse_model",
+    "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
     "cap_line", "cap_list",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "newest_session_row", "judge_manager_session",
@@ -382,43 +382,11 @@ from engine.meta.rules import current_conductor as _meta_current_conductor  # no
 #   id=oc-common@current_conductor,
 #   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
 #   kind=ast,
-#   comment=Resolve a program's current Conductor across OpenCode, Claude and Antigravity rows (R9): handles an agy- newest bound row read-only via oc_agy.state until engine.meta.rules.current_conductor learns Antigravity liveness, and delegates every other row to engine.meta.rules.current_conductor without reading Workflowy twice.,
+#   comment=Resolve a program's current Conductor across OpenCode, Claude, and Antigravity (R9) by delegating directly to engine.meta.rules.current_conductor (Meta acting_conductor); inline agy- shim deleted.,
 # ]
-async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
-    """Resolve the program's current Conductor across OpenCode, Claude and Antigravity (R9)."""
-    from engine.meta.rules import ConductorUnknown, lifecycle, program_handle, seal_pointer, tenures
-    import oc_backend
-    import oc_seal_ledger
-    async with (workflowy or Workflowy)() as wf:
-        name, note = await wf.read_note(program)
-    rows = tenures(registry_rows(note))
-    bound = sorted((t for t in rows if t.get("session")), key=lambda t: int(t.get("number") or 0), reverse=True)
-    if bound and oc_backend.is_agy_handle(bound[0]["session"]):
-        sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]),
-                           seal_pointer(note))["sealed"]
-        if sealed:
-            return None
-        sid, number = str(bound[0]["session"]), int(bound[0].get("number") or 0)
-        import oc_agy
-        try:
-            host = oc_agy.connect(wait=False)
-            live = oc_agy.state(host, sid) is not None
-        except oc_backend.SeatError:
-            raise ConductorUnknown(f"{program}: UNKNOWN: row -{number:03d} ({sid}), the newest bound, is on the "
-                                   "antigravity backend, which cannot be read now") from None
-        return (sid, number) if live else None
-
-    class _CachedWF:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def read_note(self, _handle):
-            return name, note
-
-    return await _meta_current_conductor(program, workflowy=_CachedWF)
+async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple[str, int] | None:
+    """Resolve the program's current Conductor across OpenCode, Claude, and Antigravity (R9) via Meta."""
+    return await _meta_current_conductor(program, workflowy=workflowy, meta=meta)
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:
@@ -531,49 +499,6 @@ def prose_flag(parser, flag, *, file_flags=(), group=None, required=False, strip
                              "Use a file or a quoted heredoc for long prose or $, backticks and quotes.")
     target.add_argument(*files, **file_options)
     return inline
-
-
-# @beacon[
-#   id=oc-common@short_help,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Split a parser's -h/--help onto a terse synopsis ending with a --help-full pointer while --help-full prints the parser's complete argparse help; works on top-level parsers and subparsers.,
-# ]
-def short_help(parser: argparse.ArgumentParser, synopsis: str) -> argparse.ArgumentParser:
-    """Serve a terse synopsis on -h/--help and the full argparse help on --help-full.
-
-    Plain -h/--help prints `synopsis` followed by `Full help: --help-full` (unless the
-    last line of `synopsis` already mentions `--help-full`) and exits 0. `--help-full`
-    prints the parser's complete `format_help()` (description, subcommands, every flag
-    and epilog) and exits 0. Works on ordinary parsers (`add_help=True`), `add_help=False`
-    parsers, and subparsers, whether called before or after options are registered.
-    """
-    body = synopsis.lstrip("\n").rstrip()
-    last = body.splitlines()[-1] if body else ""
-    if "--help-full" not in last:
-        body = f"{body}\n\nFull help: --help-full" if body else "Full help: --help-full"
-    short_text = body + "\n"
-
-    full_print = parser.print_help
-    if not parser.add_help:
-        parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS,
-                            help="show concise help and exit")
-
-    class _FullHelpAction(argparse.Action):
-        def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
-            super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
-
-        def __call__(self, p, namespace, values, option_string=None):
-            full_print()
-            p.exit(0)
-
-    parser.add_argument("--help-full", action=_FullHelpAction, help="show full help with all details and exit")
-
-    def _print_short(file=None):
-        (sys.stdout if file is None else file).write(short_text)
-
-    parser.print_help = _print_short
-    return parser
 
 
 def parse_model(spec: str) -> tuple[str, str]:

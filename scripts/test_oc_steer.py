@@ -194,3 +194,26 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
             reresolve=lambda: addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
                                                 status=ResolveStatus.SEALED, reason="program sealed"),
         )
+
+
+def test_u06_wiohdg_trimmed_receipt_keeps_canonical_address_and_omits_echo(capsys):
+    """Keep-both invariant: WIOHDG W1 C2 trimmed receipt (no bars/echo/quota) AND U06-L2 canonical address."""
+    oc_steer._print_steer_header(
+        f"{PROG}-002", COND1, "Dan rules · relayed by Manager-Session-300",
+        canonical=f"program:{PROG}", dry_run=False, status="idle", message="Secret echo body.",
+        record_preview=f"in {PROG}",
+    )
+    live_out = capsys.readouterr().out
+    assert f"STEER → {PROG}-002 ({COND1}) · Dan rules · relayed by Manager-Session-300" in live_out
+    assert f"  address: program:{PROG}" in live_out
+    assert "Secret echo body." not in live_out and "=" * 10 not in live_out and "-" * 10 not in live_out
+
+    oc_steer._print_steer_header(
+        f"{PROG}-002", COND1, "Dan rules · relayed by Manager-Session-300",
+        canonical=f"program:{PROG}", dry_run=True, status="idle", message="Dry preview body.",
+        record_preview=f"in {PROG}",
+    )
+    dry_out = capsys.readouterr().out
+    assert f"  address: program:{PROG}" in dry_out
+    assert "Dry preview body." in dry_out and "status: idle" in dry_out and f"record: in {PROG}" in dry_out
+    assert "=" * 10 not in dry_out and "-" * 10 not in dry_out

@@ -83,7 +83,12 @@ def meta_for(lk, win):
     roots = {lk["ap"]: {"name": f"{lk['ap']} {lk.get('title') or ''}", "note": "", "registry": lk.get("rows") or []}}
     if win is None:
         return meta_over(roots=roots, silent=("claude", "opencode"))
-    claude = [card(s["id"], program=lk["ap"], title=s.get("title") or "") for s in win.claude]
+    claude = []
+    for s in win.claude:
+        rec = oc_claude_view.host_record(s["id"]) or {}
+        claude.append(card(s["id"], program=lk["ap"], title=s.get("title") or "",
+                           busy=bool(rec.get("primary_turn_open") or rec.get("native_session_state") == "running"),
+                           waiting=bool(rec.get("background_tasks"))))
     silent = tuple(k for k in ("claude", "opencode") if win.source_status.get(k) != "ok")
     return meta_over(roots=roots, claude=claude, opencode=list(win.sessions), silent=silent)
 
@@ -158,7 +163,7 @@ def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_withou
     c, m = card["conductor"], moves(card)
     assert c["status"] == "gone" and c["number"] == 3 and "its row still says running" in c["why"]
     line = next(x for x in e.card_lines(card) if x.startswith("conductor:"))
-    assert line.startswith(f"conductor: {COND} · -003 · gone · no longer on the Claude host")
+    assert line.startswith(f"conductor: {COND} · -003 · gone · ") and "has no live session" in line
     assert not m["ask"]["open"] and not m["tell"]["open"] and not m["offer"]["open"]
     assert "Conductor -003 is gone" in m["ask"]["why"] and "the boom reads its history" in m["ask"]["why"]
     assert m["resume"]["open"] and "--force" not in m["resume"]["command"]

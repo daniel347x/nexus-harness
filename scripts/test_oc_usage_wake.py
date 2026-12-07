@@ -491,7 +491,7 @@ def test_cli_wake_runs_the_declared_wake_then_a_forced_read(monkeypatch, capsys,
     assert oc_usage.main(["--wake", "grok"]) == 0
     text = capsys.readouterr().out
     assert text.startswith("⏰ meter wake · grok: done — OpenCode renewed the subscription token\n")
-    assert "🛸 Grok subscription" in text
+    assert "grok:main" in text and "wk 57%" in text
     assert woken == [("grok", "main", None)] and reads[0] == ("grok", {"force": True})  # never a second wake
     assert oc_usage.main(["--wake", "grok", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)

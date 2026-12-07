@@ -70,8 +70,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
                                    each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
-  GET  /api/neon/sessions          a fresh exact native agy process count from `oc.sh neon_close --open --json`;
+  GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_close --open --json`;
                                    stored host cards name only those live processes; no cache, history walk or count timeout
+  GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
+                                   pages the host's live inventory; no cache, history walk or count timeout
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
   GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every
@@ -3907,10 +3909,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._neon_sessions_route,
     #   slice_labels=opc-pane,opc-neon-host,
     #   kind=ast,
-    #   comment=GET /api/neon/sessions runs the existing neon_close script's read-only --open --json census through the shared child runner, with no cache or timeout. The exact native process count is independent of stored host names. Shared origin checks apply; a failed or malformed reading is unavailable, never zero.,
+    #   comment=GET /api/neon/sessions runs the existing neon_close --open --json census through the shared child runner without cache or timeout. Distinct live execution ids count sessions, with each unidentified process counted separately; the independent native process figure decides sign-in. Shared origin checks apply; incomplete readings are unavailable, never zero.,
     # ]
     def _neon_sessions_route(self, query):
-        """One explicit count button press: fixed read-only command, no time limit and no close operation."""
+        """One deliberate native census: sessions count identities, while sign-in still counts every process."""
         try:
             self._claude_origin()
             if self.command != "GET":
@@ -3931,13 +3933,54 @@ class Handler(BaseHTTPRequestHandler):
                     or reading["count"] < 0 or not isinstance(reading.get("sessions"), list)
                     or len(reading["sessions"]) != reading["count"]
                     or not all(isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
-                               and isinstance(row.get("label"), str) for row in reading["sessions"])):
-                raise ToolError(502, "Neon process count unavailable: the census did not return a complete reading")
+                               and isinstance(row.get("label"), str)
+                               and (row.get("execution_id") is None or isinstance(row["execution_id"], str))
+                               for row in reading["sessions"])
+                    or len({row["pid"] for row in reading["sessions"]}) != reading["count"]
+                    or type(reading.get("sessionCount")) is not int
+                    or reading["sessionCount"] != len({
+                        row.get("execution_id") or row["pid"] for row in reading["sessions"]})):
+                raise ToolError(502, "Neon session count unavailable: the census did not return a complete reading")
             return self._glimpse_json(200, reading)
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
         except OSError:
-            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Neon process count unavailable: the census could not run"})
+            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Neon session count unavailable: the census could not run"})
+
+    # @beacon[
+    #   id=opc-pane@Handler._claude_open_sessions_route,
+    #   slice_labels=opc-pane,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=GET /api/claude/open-sessions runs unbog show --json through the existing child runner for each deliberate title-bar press, without cache or timeout. It reuses the host's paged live inventory, never a new host API or process census; origin and complete-reading checks preserve unavailable rather than an invented zero.,
+    # ]
+    def _claude_open_sessions_route(self, query):
+        """Fresh public Claude census, separate from the cached conversation list and all controls."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "Claude session counts are GET only")
+            if query:
+                raise ToolError(400, "Claude session counts take no query")
+            runner = getattr(self.server, "claude_sessions_runner", standing_agents.run_child)
+            code, out, _ = runner(["bash", str(HERE.parent / "scripts" / "oc.sh"),
+                                   "unbog", "show", "--json"], HERE.parent, timeout=None)
+            try:
+                reading = json.loads(out)
+            except (ValueError, TypeError):
+                reading = None
+            if (code != 0 or not isinstance(reading, dict) or reading.get("schemaVersion") != 1
+                    or reading.get("ok") is not True or type(reading.get("count")) is not int
+                    or reading["count"] < 0 or not isinstance(reading.get("sessions"), list)
+                    or len(reading["sessions"]) != reading["count"]
+                    or not all(isinstance(row, dict) and isinstance(row.get("execution_id"), str)
+                               and isinstance(row.get("label"), str) for row in reading["sessions"])
+                    or len({row["execution_id"] for row in reading["sessions"]}) != reading["count"]):
+                raise ToolError(502, "Claude session count unavailable: the census did not return a complete reading")
+            return self._glimpse_json(200, reading)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+        except OSError:
+            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Claude session count unavailable: the census could not run"})
 
     # @beacon[
     #   id=opc-pane@_program_shape_route,
@@ -5446,6 +5489,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"schemaVersion": 1, "status": "size", "error": "glimpse response exceeds 16 MiB wire limit"})
         return self._send(code, raw)
 
+    # @beacon[
+    #   id=opc-pane@Handler._resolve_commit_root,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Resolves a 40-hex commit root for /src/companion/<commit>/ or /src/nexus/<commit>/ from the server's startup-pinned source dict or already-materialized SourceStore directory without Git I/O.,
+    # ]
     def _resolve_commit_root(self, repository: str, commit: str, pinned_attr: str) -> pathlib.Path | None:
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             return None
@@ -5496,6 +5545,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset from published snapshot"})
 
+    # @beacon[
+    #   id=opc-pane@Handler._companion_asset_file,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Serves companion browser assets (transcription-pane/static files and shared watcher JS) from /src/companion/<commit>/ via _resolve_commit_root with immutable caching and origin guard on guarded assets; returns 404 for unknown or unmaterialized commits.,
+    # ]
     def _companion_asset_file(self, path):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
@@ -5670,9 +5725,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._dispatch,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; stamps served HTML with commit-addressed /src/companion/<commit>/ and /src/nexus/<commit>/ asset URLs (serving pinned or already-materialized immutable commits, 404 unknown), exposes source identity on /api/pane-quiet, routes the explicit Neon process count to its read-only census funnel, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch sends paths under /oc/ and JSON /api/send through the existing _claude_origin policy before upstream access; HTML routes currently read HTML_ROUTE_MAP from the startup-pinned companion_source and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
@@ -5722,6 +5777,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._backup_status_route(parsed.query)
         if parsed.path == "/api/neon/sessions":
             return self._neon_sessions_route(parsed.query)
+        if parsed.path == "/api/claude/open-sessions":
+            return self._claude_open_sessions_route(parsed.query)
         if parsed.path == "/api/desk/history":
             return self._desk_history_route(parsed.query)
         if parsed.path == "/api/desk/explain":

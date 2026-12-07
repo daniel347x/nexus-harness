@@ -333,12 +333,14 @@ def test_default_json_is_additive_and_text_keeps_existing_prefix(monkeypatch, ca
     assert extended[:len(baseline)] == baseline
     assert oc_usage.main(["--json"]) == 0  # the new provider answered even though both legacy readings failed
     data = json.loads(capsys.readouterr().out)
-    assert {"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "subscriptions"} == set(data)
-    # The suite's private host socket has no listener. No host is different from an empty host.
-    assert data["claude"] == claude and data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
+    assert set(data) == {"subscriptions"}
+    by_id = {row["id"]: row for row in data["subscriptions"]["accounts"]}
+    assert by_id["kimi:main"]["ok"] and by_id["zai:main"]["ok"]
+    assert not any(k in data for k in ("claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai"))
 
+    # Focused --provider claude --json still carries claude and claude_frame_line for the Manager App.
     monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
-    assert oc_usage.main(["--json"]) == 0
+    assert oc_usage.main(["--provider", "claude", "--json"]) == 1
     line = json.loads(capsys.readouterr().out)["claude_frame_line"]
     assert "no rate-limit frame for this account on the host yet" in line and "account work" in line
 
