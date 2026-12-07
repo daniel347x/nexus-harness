@@ -2,8 +2,8 @@
 
 ``claude_card(record, *, live)`` builds a Claude session's ``card/1`` from its stored record and the Catalog's live
 fields; ``neon_card(record, *, source, delivery=None)`` builds Neon's from its record and stored source. Both call
-``session_card``'s
-constructors and decide nothing ``session_card`` decides: they map facts, the pure functions judge them.
+``session_card``'s constructors and decide nothing ``session_card`` decides: they map facts, the pure functions judge
+them.
 
 Pure: no I/O, no clock read, no host object. ``agy_reads.card_body`` calls ``neon_card`` in the publisher's worker
 thread; the Catalog's card body gains ``card1`` from ``claude_card`` in H2.1-wire.
@@ -186,7 +186,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: map work and unfinished observation, the whole absence proof and effective schedule counts without a file or clock read; card_body adds it to the stored card off the loop.,
+#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: map work and unfinished observation, the whole absence proof, effective schedule counts and summarized current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
@@ -194,7 +194,8 @@ def neon_card(record, *, source, delivery=None):
     ``source`` is the generation's stored row (``Transcript.source``'s one keyed read), not a transcript. An idle
     unfinished observation reads unknown work. A never-turned generation is natively idle by construction; after a
     turn, non-idleness with neither task nor wake leaves coverage unknown. The optional full stored delivery report
-    contributes current-turn faults only; a close-gate build omits it and lists ``delivery`` in ``unknown``.
+    contributes a current-turn delivery fault (the count, with details retained in the report); a close-gate build
+    omits it and lists ``delivery`` in ``unknown``.
     The constructors own the shape, list caps and defaults; this writer only maps the host's facts."""
     from .antigravity import _is_current_turn_result, terminal_error
 
@@ -262,10 +263,11 @@ def neon_card(record, *, source, delivery=None):
     if delivery is None:
         unknown.append('delivery')
     else:
-        faults.extend({'code': 'delivery_incomplete', 'detail': row.get('reason')}
-                      for row in delivery.get('results') or ()
-                      if row.get('required') and _is_current_turn_result(record, row) and
-                      row.get('state') in ('incomplete', 'unknown', 'compacted'))
+        bad = sum(bool(row.get('required')) and _is_current_turn_result(record, row) and
+                  row.get('state') in ('incomplete', 'unknown', 'compacted')
+                  for row in delivery.get('results') or ())
+        if bad:
+            faults.append({'code': 'delivery_incomplete', 'detail': {'count': bad}})
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
     return card(
         id=record.get('execution_id'), runtime='neon', native_id=record.get('native_session_id'), generation=generation,
