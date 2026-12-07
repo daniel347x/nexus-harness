@@ -158,7 +158,9 @@ def test_an_opencode_start_records_both_ids_first_then_creates_and_sends_under_t
     rec = record_of(sid)
     assert wire.records_at_create == [True]                       # recorded before the session existed
     assert (rec["backend"], rec["session"], rec["socket"]) == ("opencode", sid, SOCKET)
-    assert rec["text"] == oc_seat.quick_prompt(sid=sid, socket=SOCKET, program=PROGRAM, helper=False)
+    # the input carries its own result boundary's attribution request (P3 [ap:Y1I5DT] E1.3)
+    assert rec["text"] == oc_seat.quick_prompt(sid=sid, socket=SOCKET, program=PROGRAM, helper=False,
+                                               attachment=oc_seat.oc_agy.result_instructions(rec["result_boundary"]))
     # Today's two requests and nothing else (no receipt read): each body is today's plus the starter's own id.
     (create_method, create_route, create), (prompt_method, prompt_route, prompt) = wire.calls
     assert (create_method, create_route, prompt_method, prompt_route) == (
@@ -295,8 +297,10 @@ def test_a_claude_start_records_both_ids_first_and_delivers_under_the_recorded_u
     rec = record_of(eid)
     assert launched_with_record == [True]                             # recorded before the session existed
     assert (rec["backend"], rec["session"]) == ("claude", eid)
+    # the input carries its own result boundary's attribution request (P3 [ap:Y1I5DT] E1.3)
     assert rec["text"] == oc_seat.quick_prompt(sid=eid, socket=SOCKET, program=PROGRAM, helper=False,
-                                               as_said="as your instructions say")
+                                               as_said="as your instructions say",
+                                               attachment=oc_seat.oc_agy.result_instructions(rec["result_boundary"]))
     assert host.sent == [rec["text"]] and list(host.receipts) == [rec["message_id"]]
 
 

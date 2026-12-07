@@ -118,6 +118,12 @@ ATTRIBUTION = ("execution_id", "message_uuid", "attributed", "note_revision")
 # meta_cursors' row for History's facts (§3.3: captured, forgotten): the newest History time (ms) already recorded
 HISTORY_FACTS = "history.facts"
 HISTORY_LIMIT = 500          # History rows one hourly read records at most (the rest next hour)
+# meta_cursors' rows of the hold step (P3 [ap:Y1I5DT] E1.4, E1.5): the seat-base map last read (JSON {handle: session})
+# and the step's own memory (JSON {seen, held, left, version, identity}); neither is a feed
+SEATBASES = "seatbases"
+HOLDS = "holds"
+HOLD_PAGES = 10              # pages of changed session rows the hold step reads per pass at most (the rest next pass)
+_CANONICAL_UUID = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class NoSuchProgram(LookupError):
@@ -1421,21 +1427,157 @@ class Meta:
     #   id=engine-meta@Meta.claims,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=E7O4O0 §3.3's claims for many sessions at once, read-only (holds.claims_of over the index rows, Seats' holders read once and each session's owned Switchboard watches): a standing tenure, a retained base, an armed watch; every claim reads admitted False (admission under the Send gate, and its order, are MMKPV7's).,
+    #   comment=E7O4O0 §3.3's claims for many sessions at once, read-only (holds.claims_of over the index rows, Seats' holders read once, the seat-base map read once (the last one read when it is unreadable, E1.4) and each session's owned Switchboard watches): a standing tenure, a registered base, an armed watch; every claim reads admitted False (admit_holds asks the owner for tenure and base).,
     # ]
     def claims(self, ids) -> dict[str, list[dict]]:
         """The claims (§3.3 of [ap:E7O4O0]) each of ``ids`` carries that Program Core can read, ``{id: [claim]}`` in
-        the order asked (``holds.claims_of``): the standing role it holds, a retained base (its stamped class) and the
-        open Switchboard watches it owns. None is admitted as a hold here: that is the owner's act, under the Send
-        gate, in the order the host build's specification ([ap:MMKPV7]) sets."""
+        the order asked (``holds.claims_of``): the standing role it holds, a registered base (its stamped class while
+        it is a value in the seat-base map, P3 E1.4) and the open Switchboard watches it owns. None is admitted here:
+        that is the owner's act, which ``admit_holds`` asks for."""
         from .holds import claims_of
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
         holders, rows = self._holds(), {}
+        current, previous = self._seatbases()
+        registered = current if current is not None else previous
         for at in range(0, len(wanted), BATCH):
             rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
         return {sid: claims_of(sid, role=holders.get(sid),
                                lifetime_class=_lifetime(rows[sid]) if sid in rows else "unknown",
-                               watches=_owned_watches(sid, store=self.store, meta=self)) for sid in wanted}
+                               watches=_owned_watches(sid, store=self.store, meta=self),
+                               base_registered=sid in registered) for sid in wanted}
+
+    def _seatbases(self) -> tuple[dict | None, dict]:
+        """The seat-base map (``packages/seatbases.json``, the one registry of bases, E1.4) as ``{session id: handle}``
+        now (None when it cannot be read: an unreadable map changes nothing) and as last read (``SEATBASES``)."""
+        previous = _registered(_load((index.cursors(self.store).get(SEATBASES) or {}).get("cursor")))
+        port = (self.feeds or {}).get("seatbases")
+        if port is None:
+            return None, previous
+        try:
+            now_map = port.read()
+        except (Exception, SystemExit):  # noqa: BLE001 — read_map stops loudly on a malformed file: unreadable
+            return None, previous
+        return (_registered(now_map), previous) if isinstance(now_map, dict) else (None, previous)
+
+    # @beacon[
+    #   id=engine-meta@Meta.admit_holds,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=P3 E1.5's hold step, the keeper's after Meta.step: inert until the host lists hold (health.implemented for cc-, antigravity_operations for agy-; nothing read, nothing asked). Claude and Neon sessions only: claims (tenure; base while registered in the seat-base map, E1.4) against the holds their cards show, through holds.plan; asks the owner (seat_turn.hold, then seat_turn.release with decider keeper naming the record: a handover, a stand-down, a map handle left), each once a pass (a miss retried next pass); records hold.admitted, hold.released, hold.refused, hold.orphaned (before E2's intake) and its cursors in one meta transaction. An unreadable map changes nothing for bases.,
+    # ]
+    def admit_holds(self, now: float | None = None) -> dict:
+        """The hold step (P3 [ap:Y1I5DT] E1.5) → ``{did, errors}``. Does nothing while no host lists ``hold``. Claims
+        come from Seats' holders and the seat-base map; the sessions whose cards show a standing tenure or base hold are
+        found through ``index.session_changes`` (its own version cursor) and remembered (``HOLDS``). Each admit and
+        release is asked once a pass, inside the pass's host leg; a refusal or a miss is tried again next pass."""
+        from . import holds as _holds_mod
+        now = self.clock() if now is None else now
+        report: dict = {"did": [], "errors": []}
+        port = (self.feeds or {}).get("holds")
+        if port is None:
+            return report
+        live = tuple(b for b in ("claude", "antigravity") if _quiet(port.advertised, b))
+        if not live:
+            return report                               # inert until the host advertises the verbs (FA Q4)
+        index.ensure(self.store)
+        state = _load((index.cursors(self.store).get(HOLDS) or {}).get("cursor")) or {}
+        seen, holding, left = dict(state.get("seen") or {}), set(state.get("held") or ()), dict(state.get("left") or {})
+        version, identity = int(state.get("version") or 0), state.get("identity")
+        for _ in range(HOLD_PAGES):                     # cards that show a standing tenure or base hold, as they change
+            page = index.session_changes(self.store, version, identity=identity)
+            if page["reset"]:
+                holding = set()
+            identity, version = page["identity"], page["version"]
+            holding.update(r["id"] for r in page["rows"] if _standing(r))
+            if not page["has_more"]:
+                break
+        current, previous = self._seatbases()
+        if current is not None:
+            left.update({sid: handle for sid, handle in previous.items() if sid not in current})
+            for sid in [s for s in left if s in current]:
+                del left[sid]
+        registered = current if current is not None else {}
+        holders = self._holds()
+        wanted = [sid for sid in dict.fromkeys([*holders, *registered, *previous, *holding, *left])
+                  if _route(sid) in live]
+        rows: dict[str, dict] = {}
+        for at in range(0, len(wanted), BATCH):
+            rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
+        claims, held = {}, {}
+        for sid, row in rows.items():
+            if _backend(row) not in live:
+                continue
+            mine = _holds_mod.claims_of(sid, role=holders.get(sid), lifetime_class=_lifetime(row),
+                                        base_registered=sid in registered)
+            facts = row.get("facts") or {}
+            cards = [h for h in facts.get("holds") or () if isinstance(h, dict)]
+            if current is None:                         # unreadable map: no base admission, release or orphan
+                cards = [h for h in cards if h.get("class") != "base"]
+            for h in cards:
+                if h.get("released") is not None or (h.get("class"), h.get("ref")) in {(c["class"], c["ref"])
+                                                                                     for c in mine}:
+                    continue
+                if h.get("class") == "tenure" and str(h.get("ref") or "").startswith("role:"):
+                    record = self._tenure_ended(str(h["ref"])[5:], sid)
+                    if record is not None:              # ended with a record: released; unread (False): kept as is
+                        mine.append({"class": "tenure", "session": sid, "ref": h["ref"], "expiry": None,
+                                     "admitted": False, **({"ended": record} if record else {})})
+                elif h.get("class") == "base" and sid in left:
+                    mine.append({"class": "base", "session": sid, "ref": h.get("ref"), "expiry": None,
+                                 "admitted": False, "ended": f"seatbases:{left[sid]}"})
+            claims[sid] = mine
+            held[sid] = {"holds": cards, "close": facts.get("close"), "closed": _closed(row)}
+        plan = _holds_mod.plan(claims, held, seen, now)
+        out: list[tuple] = []
+        for claim in plan.admit:
+            asked = _quiet(port.hold, claim["session"], claim["class"], claim["ref"]) or {}
+            ok = bool(asked.get("ok"))
+            out.append(("hold.admitted" if ok else "hold.refused", claim["session"],
+                        {"class": claim["class"], "ref": claim["ref"], "verb": "hold",
+                         **({} if ok else {"code": asked.get("code") or "unanswered"})}))
+            if ok:
+                holding.add(claim["session"])
+        for gone in plan.release:
+            told = decider("keeper", gone["record"])
+            asked = _quiet(port.release, gone["session"], gone["ref"], told) or {}
+            ok = bool(asked.get("ok"))
+            out.append(("hold.released" if ok else "hold.refused", gone["session"],
+                        {"class": gone["class"], "ref": gone["ref"], "verb": "release", "decider": told,
+                         **({} if ok else {"code": asked.get("code") or "unanswered"})}))
+        for lost in plan.orphaned:                      # E2's intake makes it the item hold_orphaned
+            out.append(("hold.orphaned", lost["session"], {"class": lost["class"], "ref": lost["ref"],
+                                                           "since": lost["since"]}))
+        holding = {sid for sid in holding if sid not in rows or _standing(rows[sid])
+                   or any(c["session"] == sid for c in plan.admit)}
+        left = {sid: handle for sid, handle in left.items() if sid not in rows or _standing(rows[sid], "base")}
+        with self.store.write("meta") as tx:
+            for kind, sid, fields in out:
+                tx.event(kind, at=now, session=sid, program=(rows.get(sid) or {}).get("program"),
+                         backend=_backend(rows.get(sid)), **fields)
+            index.set_cursor(tx, HOLDS, json.dumps({"seen": plan.seen, "held": sorted(holding), "left": left,
+                                                    "version": version, "identity": identity}, sort_keys=True), now=now)
+            if current is not None:
+                index.set_cursor(tx, SEATBASES, json.dumps({h: s for s, h in current.items()}, sort_keys=True),
+                                 now=now)
+        if out:
+            counts: dict[str, int] = {}
+            for kind, _, _ in out:
+                counts[kind] = counts.get(kind, 0) + 1
+            report["did"].append("holds: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
+        return report
+
+    def _tenure_ended(self, role: str, sid: str):
+        """Seats' record that ``sid``'s tenure of ``role`` ended (``<ending>:<role>#<number>``: a handover or a
+        stand-down), None when it holds no such record, False when Seats cannot be read (nothing decided this pass)."""
+        if self.seats is None:
+            return None
+        try:
+            tenure = getattr(self.seats.holds(role, sid), "tenure", None)
+        except Exception:  # noqa: BLE001 — unread: never an orphan on a guess
+            return False
+        if tenure is None or getattr(tenure, "session", sid) != sid or getattr(tenure, "ended_at", None) is None:
+            return None
+        return f"{getattr(tenure, 'ending', None) or 'ended'}:{role}#{getattr(tenure, 'number', '?')}"
 
     # @beacon[
     #   id=engine-meta@Meta._busy_now,
@@ -2101,7 +2243,8 @@ def _claude_row(card: dict, *, store: Store | None = None, meta: "Meta | None" =
                       "native_session_state": card.get("native_session_state"),
                       "waiting": bool(card.get("waiting")),
                       "exit_code": card.get("exit_code"), "close_reason": card.get("close_reason"),
-                      "decider": card.get("decider")}}   # the host's typed close decider, when it records one
+                      "decider": card.get("decider"),    # the host's typed close decider, when it records one
+                      "holds": card.get("holds"), "close": card.get("close")}}   # the card's holds and close (P2 §3.2)
 
 
 # @beacon[
@@ -2128,7 +2271,8 @@ def _opencode_row(s: dict, active) -> dict:
 AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "delivery_attention", "occupied", "own_turn",
              "fully_idle", "wake_pending", "tasks", "pending_inputs", "delivery", "terminal_error", "reasons",
              "native_session_id", "generation", "agy_version", "updated_at", "last_input_uuid",
-             "decider")   # the host's typed close decider, when its card records one (E7O4O0 §2.6)
+             "decider",   # the host's typed close decider, when its card records one (E7O4O0 §2.6)
+             "holds", "close")   # the card's holds and its close (P2 [ap:DSXMTG] §3.2), which the hold step reads
 
 
 # @beacon[
@@ -2200,6 +2344,37 @@ def _close_fact(row: dict) -> dict:
     except ValueError:            # a decider the card cannot type is no decider
         told = decider("unknown")
     return {"proof": {k: facts.get(k) for k in keys}, "decider": told}
+
+
+def _route(session: str) -> str:
+    """A session id's backend by its grammar, as seat_turn routes: ``agy-`` Neon, ``cc-`` or a bare canonical UUID
+    Claude, anything else OpenCode."""
+    low = str(session or "").strip().lower()
+    if low.startswith("agy-"):
+        return "antigravity"
+    return "claude" if low.startswith("cc-") or _CANONICAL_UUID.fullmatch(low) else "opencode"
+
+
+def _registered(mapping) -> dict:
+    """A seat-base map ``{handle: session}`` as ``{session id: handle}``, each value read by the id grammar (a bare
+    canonical UUID is the Claude id ``cc-<uuid>``, P3 E1.4); anything that is not a flat string map reads empty."""
+    if not isinstance(mapping, dict):
+        return {}
+    out = {}
+    for handle, value in mapping.items():
+        if isinstance(handle, str) and isinstance(value, str) and value.strip():
+            sid = value.strip()
+            out[("cc-" + sid.lower()) if _CANONICAL_UUID.fullmatch(sid.lower()) else sid] = handle
+    return out
+
+
+def _standing(row: dict, cls: str | None = None) -> bool:
+    """Whether a session row's card shows a standing (unreleased) tenure or base hold (of ``cls`` when given)."""
+    for h in ((row or {}).get("facts") or {}).get("holds") or ():
+        if isinstance(h, dict) and h.get("released") is None and h.get("class") in ("tenure", "base") \
+                and (cls is None or h.get("class") == cls):
+            return True
+    return False
 
 
 def _location(row: dict) -> str | None:

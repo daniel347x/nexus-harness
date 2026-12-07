@@ -4,6 +4,7 @@ import json
 import pytest
 
 import oc_agy
+import oc_landing
 import oc_backend
 import oc_seat
 import oc_socket_wait
@@ -32,7 +33,7 @@ class Host:
 
 
 def record(phase="done", count=160):
-    boundary = oc_agy.result_boundary(EID, SOCKET, MID)
+    boundary = oc_landing.result_boundary(EID, SOCKET, MID)
     # A few megabytes of retained proof data, including content that must not be
     # rendered even for a sampled result. Shared objects keep the fixture cheap.
     proof = {"accepted": True, "delivered": True,
@@ -60,7 +61,7 @@ def record(phase="done", count=160):
 
 
 def landed(monkeypatch, body="Current assignment report."):
-    marker = oc_agy.result_boundary(EID, SOCKET, MID)["marker"]
+    marker = oc_landing.result_boundary(EID, SOCKET, MID)["marker"]
     note = f"Task\n\n## Result\n{marker}\n{body}\n"
     monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: note)
     return note

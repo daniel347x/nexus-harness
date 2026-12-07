@@ -922,13 +922,16 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
         ("action.done", {"action": "start_seat", "outcome": "done", "to": "[ap:SOCK02]"}))}
     # pause.changed (U03, [ap:2UPBBM] §5.2) is Program Core's own record of a pause, read by meta changes and later the
     # Docket; the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3) are the state machine's records: the inbox's log shows
-    # none of them (oc_inbox_agent.RECORD_ONLY: render_journal answers None), so nothing new reaches the Manager
-    records = {"pause.changed", "session.closed", "session.captured", "session.forgotten"}
+    # none of them (oc_inbox_agent.RECORD_ONLY: render_journal answers None), so nothing new reaches the Manager; nor
+    # the hold step's acts and orphan (P3 [ap:Y1I5DT] E1.5: hold.admitted, released, refused, orphaned)
+    records = {"pause.changed", "session.closed", "session.captured", "session.forgotten",
+               "hold.admitted", "hold.released", "hold.refused", "hold.orphaned"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
                                                                        "seat.gone", "seat.failed", "seat.rested",
                                                                        "seat.stalled", "seat.waiting", *records}
-    assert all(oc_inbox_agent.render_journal({**base, "event": kind, "decider": {"kind": "history", "ref": "x"}})
+    assert all(oc_inbox_agent.render_journal({**base, "event": kind, "decider": {"kind": "keeper", "ref": "x",
+                                                                                 "attested": False}})
                is None for kind in records)
     assert "running → done" in lines["leg.changed"] and "seated Conductor -002" in lines["conductor.seated"]
 

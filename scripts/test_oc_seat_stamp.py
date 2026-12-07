@@ -452,7 +452,16 @@ def test_an_attachment_changes_no_label_no_launch_stamp_and_no_send_stamp(runtim
         runs.append((start_path(runtime, path, program=program, **boom, **extra), capsys.readouterr().out))
     assert all(run == runs[0] for run in runs)                           # labels/metadata, stamp, output: unchanged
     assert oc_stamp.read_launch_stamp(runs[0][0][1])["warnings"] == []
-    (text, stamp), *rest = sent
+    # every start's input carries its own result boundary's attribution request (P3 [ap:Y1I5DT] E1.3), its own input
+    # id inside it, once and before the attachment; apart from that request the four inputs are as before
+    import re
+    request = re.compile(r"\n\nWhen you land this assignment's ## Result or PARTIAL in your socket, put this exact "
+                         r"attribution line immediately after its heading, before any title, gate record or human "
+                         r"link:\nResult execution: \S+ · first input \S+\nAppend a new current result section and "
+                         r"preserve earlier reports as history\. This line identifies this execution and first input; "
+                         r"it adds no task or write permission\.")
+    assert all(len(request.findall(t)) == 1 for t, _ in sent)
+    (text, stamp), *rest = [(request.sub("", t), s) for t, s in sent]
     assert rest == [(text, stamp), (text, stamp), (text + "\n\n" + attachment, stamp)]
     assert stamp["kind"] == "launch" and stamp["socket"] == "[ap:SOCKET]" and "packet" not in runs[-1][1]
 

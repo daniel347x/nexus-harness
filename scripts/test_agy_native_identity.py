@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import uuid
+import oc_landing
 
 import pytest
 
@@ -215,7 +216,7 @@ def test_fresh_setup_burst_finishes_and_collects_normally(tmp_path, monkeypatch)
             assert not session.record.get('protocol_unknown_reason')
             import oc_agy
             mid = str(uuid.uuid4())
-            boundary = oc_agy.result_boundary(session.record['execution_id'], session.record['socket'], mid)
+            boundary = oc_landing.result_boundary(session.record['execution_id'], session.record['socket'], mid)
             session.record['labels']['result_boundary'] = json.dumps(boundary)
             session.save()
             await rig.client.acall('antigravity', operation='send',

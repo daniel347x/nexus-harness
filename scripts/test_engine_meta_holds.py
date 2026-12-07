@@ -26,7 +26,9 @@ def test_a_decider_is_a_kind_and_one_reference_never_prose():
 
 def test_claims_are_read_and_never_admitted():
     assert claims_of("s1") == []
-    got = claims_of("s1", role="watch", lifetime_class="base", watches=2)
+    # a base claim stands only while the session is registered in the seat-base map (P3 [ap:Y1I5DT] E1.4)
+    assert [c["class"] for c in claims_of("s1", lifetime_class="base")] == []
+    got = claims_of("s1", role="watch", lifetime_class="base", watches=2, base_registered=True)
     assert [c["class"] for c in got] == ["tenure", "base", "watch"]
     assert all(c["admitted"] is False and c["expiry"] is None for c in got)
 
@@ -43,6 +45,8 @@ def test_meta_reads_a_standing_tenure_and_a_retained_base():
     for s in (base, holder):
         f["opencode"].write(s)
     assert meta.step(T0)["errors"] == []
+    assert meta.claims(["ses_base0001"])["ses_base0001"] == []          # stamped base, not registered (E1.4)
+    meta.feeds["seatbases"] = SimpleNamespace(read=lambda: {"b1": "ses_base0001"})   # the seat-base map
     got = meta.claims(["ses_base0001", "ses_watch001", "ses_unseen01"])
     assert [c["class"] for c in got["ses_base0001"]] == ["base"]
     assert [(c["class"], c["ref"]) for c in got["ses_watch001"]] == [("tenure", "role:watch")]

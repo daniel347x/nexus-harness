@@ -309,6 +309,7 @@ import gpt62_launch_guard  # noqa: E402 — Dan's model ruling, applied only to 
 from claude_headless.client import list_all
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
 import oc_agy  # noqa: E402 — fresh native workers through the same host, with distinct host ids
+import oc_landing  # noqa: E402 — the one result boundary for every runtime (P3 E1.3)
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
 import oc_fork_packet  # noqa: E402  — fixed reads for Manager self-forks
 import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a job with no id, a manager-quick child
@@ -1815,7 +1816,7 @@ def fork_agy(a) -> int:
                      if base_labels.get("conductor_id") else None)
     eid = oc_agy.new_execution_id()
     mid = str(uuid.uuid4())
-    boundary = oc_agy.result_boundary(eid, a.socket, mid)
+    boundary = oc_landing.result_boundary(eid, a.socket, mid)
     labels, provenance = vocab.antigravity(
         vocab.Start("fork", launch_stamp_for(launcher="oc_seat.fork", program=program,
                                              socket=a.socket, row=getattr(a, "row", None), facts=facts),
@@ -2373,7 +2374,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits Antigravity's ## Result attribution instruction for file-only seats (boom answerer), optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary), and optional socket_source reuses cmd_quick's single socket read without a second Workflowy call. Helper selection and optional native socket-result handling retain their existing owners.,
+#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send, with the msg_ id's result boundary (P3 E1.3, result_stamp) kept in the first-input record and its attribution line asked for in the input, as every runtime's start does. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits the ## Result attribution instruction for file-only seats (boom answerer) on every runtime, optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary), and optional socket_source reuses cmd_quick's single socket read without a second Workflowy call. Helper selection and optional native socket-result handling retain their existing owners.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2433,6 +2434,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                   map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
                                   attachment=attachment, line=line, parent=parent,
                                   **({"allocated": allocated} if allocated is not None else {}),
+                                  **({"socket_result": False} if not socket_result else {}),
                                   **({"socket_source": socket_source} if socket_source is not None else {}))
     parent_program = None
     if parent_seat:
@@ -2468,9 +2470,12 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                           agent=agent, model=model_str, variant=variant, context_target=target)
     wait_quick_mcp()
     sid = new_session_id()
+    mid = new_message_id(time.time() * 1000)            # the input id, chosen before the send (P3 E1.3)
+    boundary, result_attachment = result_stamp(sid, socket, mid, attachment, socket_result=socket_result)
     first = record_first_input(sid, "opencode", quick_prompt(sid=sid, socket=socket, program=program, helper=helper,
-                                                             map_handles=map_handles, attachment=attachment),
-                               send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
+                                                             map_handles=map_handles, attachment=result_attachment),
+                               send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
+                               message_id=mid, result_boundary=boundary)
     with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
         code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR,
                                     id=sid)
@@ -2539,7 +2544,7 @@ def prompt_labels(composed: dict) -> dict:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start a quick Claude worker or helper with composed doctrine immutable labels maps and optional inline material. Preserve the preallocated first input and native on_id handoff; optionally emit session socket and agent to allocated immediately after registration before delivery. Existing quota cap parent and numbering owners stay unchanged.,
+#   comment=Start a quick Claude worker or helper with composed doctrine immutable labels maps and optional inline material. Preserve the preallocated first input and native on_id handoff; the first input's UUID is chosen before the send and its result boundary (oc_landing.result_boundary, P3 E1.3) is kept with the first-input record, its attribution line asked for in the input unless socket_result=False. Optionally emit session socket and agent to allocated immediately after registration before delivery. Existing quota cap parent and numbering owners stay unchanged.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2547,7 +2552,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                        lookup_conductor: bool = True, conductor_n: int | None = None,
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                        default_row: str | None = None, attachment: str | None = None, line: str | None = None,
-                       parent: tuple[str, str | None] | None = None, allocated=None, socket_source=None) -> str:
+                       parent: tuple[str, str | None] | None = None, allocated=None, socket_source=None,
+                       socket_result: bool = True) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2596,11 +2602,14 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
         print(f"⚡ QUICK {who.upper()} {execution_id} · {agent} ({choice['model_ref']} · Claude Code on Max) · "
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
 
+    mid = str(uuid.uuid4())                             # the input UUID, chosen before the send (P3 E1.3)
+    boundary, result_attachment = result_stamp(eid, socket, mid, attachment, socket_result=socket_result)
     with claude_hints():
         first = record_first_input(eid, "claude", quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                                                as_said="as your instructions say",
-                                                               map_handles=map_handles, attachment=attachment),
-                                   send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
+                                                               map_handles=map_handles, attachment=result_attachment),
+                                   send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
+                                   message_id=mid, result_boundary=boundary)
         res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
                               prompt=first["text"],
                               role="helper" if helper else "worker", cwd=QUICK_DIR, **provenance, agent=agent,
@@ -2654,7 +2663,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
         boundary = None
         result_attachment = attachment
     else:
-        boundary = oc_agy.result_boundary(eid, socket, mid)
+        boundary = oc_landing.result_boundary(eid, socket, mid)
         if socket_result:
             result_attachment = oc_agy.result_instructions(boundary)
             if attachment and not attachment.isspace():
@@ -2763,6 +2772,21 @@ def first_input_path(sid: str) -> Path:
     ~/.local/state/opencode-companion/first-inputs (OC_FIRST_INPUT_DIR overrides the folder)."""
     folder = Path(os.environ.get("OC_FIRST_INPUT_DIR") or Path.home() / ".local/state/opencode-companion/first-inputs")
     return folder / (re.sub(r"[^A-Za-z0-9_.-]", "_", sid) + ".json")
+
+
+def result_stamp(session: str, socket: str, input_id: str, attachment: str | None, *,
+                 socket_result: bool = True) -> tuple[dict, str | None]:
+    """A start's result boundary (P3 [ap:Y1I5DT] E1.3), exactly as Neon's starts stamp it: ``oc_landing.result_boundary``
+    for the input chosen before the send, and the attachment its first input carries, which asks for the boundary's
+    attribution line first (``oc_agy.result_instructions``) unless ``socket_result`` is False (a file-only seat, no
+    Result). → ``(boundary, attachment)``."""
+    boundary = oc_landing.result_boundary(session, socket, input_id)
+    if not socket_result:
+        return boundary, attachment
+    text = oc_agy.result_instructions(boundary)
+    if attachment and not attachment.isspace():
+        text += "\n\n" + attachment
+    return boundary, text
 
 
 # @beacon[
@@ -7698,7 +7722,7 @@ def cmd_resume_agy(a) -> int:
     a.resume_scope = {"backend": "antigravity", "sid": eid, "prior_input_uuid": record.get("last_input_uuid")}
     mid = str(uuid.uuid4())
     no_result = oc_agy._result_not_required(record)
-    boundary = oc_agy.result_boundary(eid, a.socket, mid) if (a.socket and not no_result) else None
+    boundary = oc_landing.result_boundary(eid, a.socket, mid) if (a.socket and not no_result) else None
     message, sender = getattr(a, "message", None), getattr(a, "sender", None)
     if message is None:
         text = follow_up_prompt(eid, a.socket)
