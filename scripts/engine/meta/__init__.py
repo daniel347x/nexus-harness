@@ -58,8 +58,8 @@ How a command-line reader asks Meta (the reader contract, M1a; every reader move
   (``test_engine_meta.meta_over``), never a stubbed answer alone; the conftest fence ``_no_live_meta`` refuses
   ``oc_meta.open_meta`` in every test, so a test hands the reader its ``meta_over`` (patching ``open_meta``).
 
-Imports: the Store and Meta's own modules only (§2, guard §9); it reads Seats through ``holder()`` on the object it is
-handed, and the live sources through the feeds' lazily imported readers.
+Imports: the Store and Meta's own modules (§2, guard §9), plus the exact P3 owner seams in ``META_IMPORT_SEAMS``.
+It reads Seats through ``holder()`` on the object it is handed, and live sources through the feeds' lazy readers.
 """
 from __future__ import annotations
 
@@ -190,11 +190,12 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Once per keeper pass, meta tx A commits OpenCode rows, events and cursor before any host call, then its watch intake follows in a replayable seats transaction. Tx B plans Claude/Neon and Workflowy with A's sessions in memory, commits their rows, attributed landings, events, programs and cursors, then intakes their open items and reopens expired dispositions. Socket no-node readings raise one program_core cause after two passes; the watch cursor commits with its key index so no intake is lost between the module transactions. Feed isolation, event names and ownership rules stay unchanged.,
+    #   comment=Once per keeper pass, meta tx A commits OpenCode rows, events and cursor before any host call, then its watch intake follows in a replayable seats transaction. Tx B reads owned-watch counts once through the Switchboard's named reader and plans Claude/Neon and Workflowy with A's sessions in memory, then commits rows, landings, events, programs and cursors and intakes open items. Socket no-node readings raise one program_core cause after two passes; the watch cursor commits with its key index. Feed isolation, event names and ownership rules stay unchanged.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
-        events and cursor, committed before any host call; B, everything else, planned with A's sessions in memory.
+        events and cursor, committed before any host call; B, everything else, planned with A's sessions in memory
+        and one batch of owned-watch counts from the Switchboard.
         Birth kinds persist before fallback inference in B's transaction. The watch intake follows each commit on
         its own replayable seats cursor (Store's module transactions never nest across owners).
 
@@ -322,12 +323,14 @@ class Meta:
         watch_items.sync(self, now, report, terms=False)
 
         # Part B: everything else, as before; its planning sees A's sessions, events and touched programs in memory
+        from ..switchboard import owned_watch_counts
+        watch_counts = owned_watch_counts(store=self.store, meta=self)
         claude = feed("claude", lambda: _feeds.read_claude(self.feeds["claude"], _load((cursors.get("claude") or {})
                                                                                        .get("cursor"))))
         if claude is not None:
             for card in claude.items:
                 if card.get("id"):
-                    changed[card["id"]] = watch_items.preserve(_claude_row(card), card)
+                    changed[card["id"]] = watch_items.preserve(_claude_row(card, counts=watch_counts), card)
             moved["claude"] = (json.dumps(claude.cursor), (claude.cursor or {}).get("store"))
             if claude.reset:
                 report["did"].append("claude: the Catalog's store changed: resynced from 0")
@@ -1347,7 +1350,7 @@ class Meta:
     #   id=engine-meta@Meta.session,
     #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Read one session from SQLite or a cold source. Fresh mode reads backend phase and source facts without updating the index, then applies Meta vocabulary and coverage rules. Antigravity phase and record questions each select a stored card, making two exact-id reads without live transcript observation; this is not an atomic snapshot or universal seat-state parity.,
+    #   comment=Read one session from SQLite or a cold source. Fresh mode reads backend phase and source facts without updating the index; Claude source rows use this Meta's store and the Switchboard owner's watch-count reader. Apply Meta vocabulary and coverage rules. Antigravity phase and record questions each select a stored card without live transcript observation; this is not an atomic snapshot or universal seat-state parity.,
     # ]
     def session(self, id: str | None = None, *, fresh: bool = False) -> SessionView:  # noqa: A002 — §3's name
         sid = id or calling_session()
@@ -1380,7 +1383,7 @@ class Meta:
                 raise NoSuchSession(f"no source has the session {sid}")
             now = self.clock()
             if found is not None:
-                fresh_row = _row_of(backend, found)
+                fresh_row = _row_of(backend, found, store=self.store, meta=self)
                 if row is None:
                     view_row = _own(fresh_row, self._owners({sid: fresh_row}, fetch=True).owner(sid),
                                     self._holds().get(sid))
@@ -1465,7 +1468,7 @@ class Meta:
     #   id=engine-meta@Meta.claims,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=E7O4O0 §3.3's claims for many sessions at once, read-only (holds.claims_of over the index rows, Seats' holders read once, the seat-base map read once (the last one read when it is unreadable, E1.4) and each session's owned Switchboard watches): a standing tenure, a registered base, an armed watch; every claim reads admitted False (admit_holds asks the owner for tenure and base).,
+    #   comment=E7O4O0 §3.3's claims for many sessions at once, read-only: index rows, Seats' holders, the seat-base map (the last one read when unreadable, E1.4), and the Switchboard owner's batch watch counts, each read once. Claims are a standing tenure, a registered base or an armed watch; every claim reads admitted False (admit_holds asks the owner for tenure and base).,
     # ]
     def claims(self, ids) -> dict[str, list[dict]]:
         """The claims (§3.3 of [ap:E7O4O0]) each of ``ids`` carries that Program Core can read, ``{id: [claim]}`` in
@@ -1473,7 +1476,9 @@ class Meta:
         it is a value in the seat-base map, P3 E1.4) and the open Switchboard watches it owns. None is admitted here:
         that is the owner's act, which ``admit_holds`` asks for."""
         from .holds import claims_of
+        from ..switchboard import owned_watch_counts
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
+        counts = owned_watch_counts(store=self.store, meta=self) if wanted else {}
         holders, rows = self._holds(), {}
         current, previous = self._seatbases()
         registered = current if current is not None else previous
@@ -1481,7 +1486,7 @@ class Meta:
             rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
         return {sid: claims_of(sid, role=holders.get(sid),
                                lifetime_class=_lifetime(rows[sid]) if sid in rows else "unknown",
-                               watches=_owned_watches(sid, store=self.store, meta=self),
+                               watches=counts.get(sid, 0),
                                base_registered=sid in registered) for sid in wanted}
 
     def _seatbases(self) -> tuple[dict | None, dict]:
@@ -1635,12 +1640,14 @@ class Meta:
     #   id=engine-meta@Meta._busy_now,
     #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Refresh an in-memory session batch: share OpenCode active and per-location shell reads (a location whose registry failed makes only its sessions UNKNOWN, E7O4O0 §2.5), use owned watches and phase checks to confirm waiting exits, and read Claude cards per id with waiting classification. Select one stored Antigravity card per id and replace phase and facts without observing live transcripts. Backend failures qualify coverage rather than proving idle; no index row is persisted here.,
+    #   comment=Refresh an in-memory session batch with one Switchboard-owned watch-count read, shared OpenCode active and per-location shell reads (a failed location makes only its sessions UNKNOWN, E7O4O0 §2.5), phase checks for waiting exits, and Claude cards per id with waiting classification. Select stored Antigravity cards without live transcript observation. Backend failures qualify coverage rather than proving idle; no index row is persisted here.,
     # ]
     def _busy_now(self, ids, rows: dict) -> dict:
         """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place:
-        OpenCode active + batch shells() (fail-closed) + owned_watches, Claude card is_waiting + owned_watches, and
+        OpenCode active + batch shells() (fail-closed), Claude waiting, one shared batch of owned-watch counts, and
         Antigravity stored Runtime.card refreshing busy/archived/phase/phase_at/facts → typed coverage entry."""
+        from ..switchboard import owned_watch_counts
+        counts = owned_watch_counts(store=self.store, meta=self) if ids else {}
         read = {}
         for backend in ("opencode", "claude", "antigravity"):
             mine = [sid for sid in ids if rules.backend_of(sid) == backend]
@@ -1677,7 +1684,7 @@ class Meta:
                                 now[sid] = {"busy": 1}
                             elif failed and _location(rows[sid]) in failed:   # its shells unread: unknown, never idle
                                 now[sid] = {"busy": 0, "phase": UNREAD}
-                            elif shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0:
+                            elif shells.get(sid) or counts.get(sid, 0) > 0:
                                 now[sid] = {"busy": 0, "phase": "waiting"}
                             elif rows[sid].get("phase") == "waiting":
                                 p, _ = feed.phase(sid)
@@ -1697,7 +1704,7 @@ class Meta:
                             orow = _opencode_row(found, active)
                             if not orow["busy"] and failed and _location(orow) in failed:
                                 orow["phase"] = UNREAD
-                            elif not orow["busy"] and (shells.get(sid) or _owned_watches(sid, store=self.store, meta=self) > 0):
+                            elif not orow["busy"] and (shells.get(sid) or counts.get(sid, 0) > 0):
                                 orow["phase"] = "waiting"
                             now[sid] = {**orow, "place": UNKNOWN}
                         else:
@@ -1706,9 +1713,9 @@ class Meta:
                     for sid in mine:
                         card = self.feeds["claude"].session(sid)
                         if sid not in rows:
-                            now[sid] = {**_claude_row(card, store=self.store, meta=self), "place": UNKNOWN} if card else _gone(sid, backend)
+                            now[sid] = {**_claude_row(card, counts=counts), "place": UNKNOWN} if card else _gone(sid, backend)
                         elif card:
-                            waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(sid, store=self.store, meta=self) > 0)
+                            waiting = bool(card.get("waiting")) or (not card.get("busy") and counts.get(sid, 0) > 0)
                             patch = {"busy": 0 if waiting else (1 if card.get("busy") else 0),
                                      "archived": 1 if card.get("archived") else 0}
                             if waiting:
@@ -2028,7 +2035,7 @@ class Meta:
         found = self._port(backend).session(sid)
         if not found:
             raise NoSuchSession(f"no source has the session {sid}")
-        row = _row_of(backend, found)
+        row = _row_of(backend, found, store=self.store, meta=self)
         return _own(row, self._owners({sid: row}, fetch=True).owner(sid), self._holds().get(sid))
 
     def _port(self, backend: str):
@@ -2231,57 +2238,19 @@ class _Plan:
 
 # ---------------------------------------------------------------------- rows from the feeds
 
-def _owned_watches(sid: str | None, *, store: Store | None = None, meta: "Meta | None" = None) -> int:
-    """How many open stage-2 Switchboard watches ``sid`` owns (read-only over sb_* tables; 0 when unavailable).
-
-    Reads the engine store directly so engine.meta never imports engine.switchboard (spec VXED27 §9 guard).
-    """
-    if not sid:
-        return 0
-    try:
-        own = store is None
-        if own:
-            from ..store import default_path
-            if not default_path().exists():
-                return 0
-            store = Store.reader()
-        try:
-            rows = store.read("SELECT id, owner, program, rule FROM sb_watches WHERE state IN ('open','rang') AND "
-                              "mode='deliver' AND (owner=? OR owner LIKE 'conductor:%')", (f"session:{sid}",))
-            if not rows:
-                return 0
-            switch = {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
-            armed = {r["watch"] for r in store.read("SELECT watch FROM sb_commitments WHERE state='armed'")}
-            conductors: dict = {}
-            n = 0
-            for r in rows:
-                core = _core(r["program"])
-                off, opted = switch.get(core or "", (0, 0))
-                if not opted or off or (switch.get("*") or (0, 0))[0]:
-                    continue
-                if r["rule"] not in (None, "doorbell", "return") and r["id"] not in armed:
-                    continue
-                if r["owner"].startswith("conductor:"):
-                    if core not in conductors:
-                        conductors[core] = ((meta or Meta(store)).program(f"[ap:{core}]").conductor or {}).get("session")
-                    if conductors[core] != sid:
-                        continue
-                n += 1
-            return n
-        finally:
-            if own:
-                store.close()
-    except Exception:  # noqa: BLE001 — unreadable or no sb_* tables: never hides a stop
-        return 0
-
-
-def _claude_row(card: dict, *, store: Store | None = None, meta: "Meta | None" = None) -> dict:
+def _claude_row(card: dict, *, store: Store | None = None, meta: "Meta | None" = None,
+                counts: dict[str, int] | None = None) -> dict:
+    """A Claude host row, using the owner's batch watch counts (or its one-session read for an exact lookup)."""
+    from ..switchboard import owned_watch_counts
     s = rules.card_session(card)
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     md = s.get("metadata") or {}
     stamp = oc_stamp.read_launch_stamp(labels) or {}
     leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
-    waiting = bool(card.get("waiting")) or (not card.get("busy") and _owned_watches(card.get("id"), store=store, meta=meta) > 0)
+    sid = card.get("id")
+    if counts is None:
+        counts = owned_watch_counts(store=store, meta=meta, session=sid) if sid and not card.get("busy") else {}
+    waiting = bool(card.get("waiting")) or (not card.get("busy") and counts.get(sid, 0) > 0)
     return {"id": card.get("id"), "backend": "claude", "socket": _core(card.get("socket") or md.get("socket")),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
@@ -2350,10 +2319,10 @@ def _antigravity_row(card: dict) -> dict:
                       "result_boundary": labels.get("result_boundary")}}
 
 
-def _row_of(backend: str, found: dict, active=()) -> dict:
-    """One session read from its backend as an index row: the step's and every cold read's one mapping."""
+def _row_of(backend: str, found: dict, active=(), *, store: Store | None = None, meta: "Meta | None" = None) -> dict:
+    """One session as an index row; exact Claude reads use the same store and watch owner as the enclosing Meta."""
     if backend == "claude":
-        return _claude_row(found)
+        return _claude_row(found, store=store, meta=meta)
     if backend == "antigravity":
         return _antigravity_row(found)
     return _opencode_row(found, set(active))
