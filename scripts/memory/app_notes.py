@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import time
 
-from memory import chunking, edges, l1_history, note_parts, note_verification, refs, store
+from memory import chunking, edges, l1_history, note_parts, note_verification, refs, retention, store
 from memory.l2_sessions import finish_doc, verified_page
 
 
@@ -286,12 +286,13 @@ def inventory(db):
 #   id=opc-memory@app_notes.ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Ingests App notes with exact typing and an independent authorship check; strictly migrates L1 quotation edges before summaries and reports before and after counts decisions and revoked edges without writing App stores.,
+#   comment=Ingests App notes with exact typing and an independent authorship check; keeps all L1 spans and undated L3 summaries while skipping dated L3 summaries past L3's retention window; strictly migrates L1 quotation edges before summaries and reports before and after counts decisions and revoked edges without writing App stores.,
 # ]
 def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=None) -> dict:
     """The CLI's ingest lock covers typing, independent verification and index writes."""
     from memory.l1_migration import remove_doc, replace_doc
     db = args.store
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     notes = read_sources() if notes is None else notes
     resolve_roots(db, notes, resolver=resolver)
     counts = {"notes": len(notes), "unchanged": 0, "classified": 0, "labelled": 0,
@@ -389,6 +390,9 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
                     counts["levels_changed"].append(1)
         expected = set()
         for doc, chunks, linked in documents(db, note, partition):
+            if doc["level"] != 1 and retention.is_expired(
+                    doc["level"], doc["event_ts"], doc.get("modified_ts"), now, cfg, admission=True):
+                continue
             expected.add(doc["key"])
             if doc["level"] == 1:
                 changed, migration = replace_doc(db, {**doc, "chunks": chunks, "edges": linked},

@@ -1,8 +1,9 @@
-"""Explicit M1 copy-and-re-encode conversion; never called by ingest.
+"""Explicit M1 copy-and-re-encode conversion with per-level windows; never called by ingest.
 
 The live command is an operator act, with no other memory caller during the
 Manager-picked quiet moment. A copy proof takes neither timer nor ingest lock.
-All levels stay: the 90-day window waits for Dan's answer.
+Aged-out documents above level 1 leave whole according to retention_days; level 1
+(Dan's own words) is never windowed.
 """
 from __future__ import annotations
 
@@ -69,6 +70,15 @@ def counts(db):
             for table in TABLES if table != "meta"}
 
 
+def level_counts(db, level: int) -> dict:
+    return {
+        "docs": db.execute("SELECT count(*) FROM docs WHERE level=?", (level,)).fetchone()[0],
+        "chunks": db.execute("SELECT count(*) FROM chunks WHERE level=?", (level,)).fetchone()[0],
+        "vec": db.execute("SELECT count(*) FROM vec v JOIN chunks c USING(chunk_id) WHERE c.level=?",
+                          (level,)).fetchone()[0],
+    }
+
+
 def answers(db, cfg, now):
     return [search.search(db, search.Query(question, levels=[1], no_vectors=True,
                                           history=True, live=False, top=3, now_ms=now),
@@ -99,16 +109,47 @@ def sync_directory(path):
         os.close(fd)
 
 
-def copy_rows(source, target, table):
+def _doc_key_of(ref: str | None) -> str:
+    return ref.rsplit("¶", 1)[0] if ref else ""
+
+
+def copy_rows(source, target, table, *, excluded_doc_ids=frozenset(), excluded_doc_keys=frozenset(),
+              excluded_chunk_ids=frozenset()):
     columns = [row["name"] for row in source.execute(f"PRAGMA table_info({table})")]
     sql = f"INSERT OR REPLACE INTO {table}({','.join(columns)}) VALUES(" + ",".join("?" for _ in columns) + ")"
     cursor = source.execute(f"SELECT * FROM {table}")
+    copied = 0
     while rows := cursor.fetchmany(BATCH_ROWS):
         if table == "meta":
             rows = [row for row in rows if row["key"] not in ("schema_version", "vector_encoding")]
+        elif table == "docs" and excluded_doc_ids:
+            rows = [row for row in rows if row["doc_id"] not in excluded_doc_ids]
+        elif table == "chunks" and excluded_doc_ids:
+            filtered = []
+            for row in rows:
+                if row["doc_id"] in excluded_doc_ids:
+                    continue
+                if row["canonical_ref"] and _doc_key_of(row["canonical_ref"]) in excluded_doc_keys:
+                    values = dict(row)
+                    values["canonical_ref"] = None
+                    filtered.append(tuple(values[column] for column in columns))
+                else:
+                    filtered.append(row)
+            rows = filtered
+        elif table == "edges" and excluded_doc_keys:
+            rows = [
+                row for row in rows
+                if _doc_key_of(row["src"]) not in excluded_doc_keys
+                and not (row["rel"] in ("appears_in", "copy_of", "reply_context")
+                         and _doc_key_of(row["dst"]) in excluded_doc_keys)
+            ]
+        elif table == "embedding_docs" and excluded_doc_keys:
+            rows = [row for row in rows if row["doc_key"] not in excluded_doc_keys]
         elif table == "vec":
             encoded = []
             for row in rows:
+                if excluded_chunk_ids and row["chunk_id"] in excluded_chunk_ids:
+                    continue
                 values = dict(row)
                 space = SPACES.get(row["space"])
                 dimensions = (space.dimensions if space else 1024 if row["space"] == "pplx-ctx-1024"
@@ -117,30 +158,56 @@ def copy_rows(source, target, table):
                 values["v"] = codec.pack(row["v"], dimensions)
                 encoded.append(tuple(values[column] for column in columns))
             rows = encoded
-        target.executemany(sql, rows)
-        target.commit()
+        if rows:
+            target.executemany(sql, rows)
+            target.commit()
+            copied += len(rows)
+    return copied
 
 
 # @beacon[
 #   id=opc-memory@build_compact_copy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Copies every indexed level in batches into a new incremental-vacuum file, re-encodes vectors and rebuilds external-content FTS; quick_check and the fixed level-one searches precede atomic publication.,
+#   comment=Copies in-window levels in batches into a new incremental-vacuum file, leaving out aged-out documents above level 1 whole, re-encodes vectors and rebuilds external-content FTS; quick_check, unwindowed-level preservation and fixed level-one searches precede atomic publication.,
 # ]
-def build_copy(source, destination, cfg):
-    """Prove a new compact file while leaving the read-only source untouched."""
+def build_copy(source, destination, cfg, *, now_ms: int | None = None):
+    """Prove a new compact windowed file while leaving the read-only source untouched."""
+    from memory import retention
     source, destination = Path(source), Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = temporary_file(destination.parent, destination.name + ".compact-")
-    now, started = int(time.time() * 1000), time.monotonic()
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    started = time.monotonic()
+    window_table = retention.windows(cfg)
     try:
         with closing(reader(source, cfg)) as old:
             old.execute("BEGIN")
             before, original_counts = measure(old), counts(old)
+            unwindowed = [lvl for lvl, days in window_table.items() if days is None]
+            before_unwindowed = {lvl: level_counts(old, lvl) for lvl in unwindowed}
             before_answers = answers(old, cfg, now)
+            excluded_doc_ids: set[int] = set()
+            excluded_doc_keys: set[str] = set()
+            pruned_by_level = {str(lvl): 0 for lvl in range(1, 7)}
+            for row in old.execute("SELECT doc_id, key, level, event_ts, modified_ts FROM docs"):
+                if retention.is_expired(row["level"], row["event_ts"], row["modified_ts"], now, cfg):
+                    excluded_doc_ids.add(row["doc_id"])
+                    excluded_doc_keys.add(row["key"])
+                    pruned_by_level[str(row["level"])] += 1
+            excluded_chunk_ids: set[int] = set()
+            if excluded_doc_ids:
+                for row in old.execute("SELECT chunk_id, doc_id FROM chunks"):
+                    if row["doc_id"] in excluded_doc_ids:
+                        excluded_chunk_ids.add(row["chunk_id"])
+            copied_counts = {}
             with closing(store.open_index(temporary, cfg=cfg)) as new:
                 for table in TABLES:
-                    copy_rows(old, new, table)
+                    n = copy_rows(old, new, table, excluded_doc_ids=excluded_doc_ids,
+                                  excluded_doc_keys=excluded_doc_keys,
+                                  excluded_chunk_ids=excluded_chunk_ids)
+                    if table != "meta":
+                        copied_counts[table] = n
                 store.set_meta(new, "vec_generation", int(store.get_meta(old, "vec_generation", "0")) + 1)
                 for level in range(1, 7):
                     new.execute(f"INSERT INTO fts_l{level}(fts_l{level}) VALUES('rebuild')")
@@ -152,16 +219,22 @@ def build_copy(source, destination, cfg):
                 after_answers = answers(new, cfg, now)
                 if before_answers != after_answers:
                     raise ValueError("fixed level 1 search changed")
-                if counts(new) != original_counts:
+                if counts(new) != copied_counts:
                     raise ValueError("converted index row counts changed")
+                for lvl in unwindowed:
+                    if level_counts(new, lvl) != before_unwindowed[lvl]:
+                        raise ValueError(f"unwindowed level {lvl} row counts changed")
                 new.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
                 after = measure(new)
         sync_file(temporary)
         os.replace(temporary, destination)
         sync_directory(destination.parent)
         return {"source": str(source), "destination": str(destination),
-                "window": "none; Dan's answer is pending", "encoding": codec.ENCODING,
-                "quick_check": check, "counts": original_counts, "before": before, "after": after,
+                "window": retention.window_summary(cfg), "encoding": codec.ENCODING,
+                "pruned": {"documents": len(excluded_doc_ids), "chunks": len(excluded_chunk_ids),
+                           "by_level": pruned_by_level},
+                "quick_check": check, "counts": copied_counts, "original_counts": original_counts,
+                "before": before, "after": after,
                 "level_1_searches": [{"question": question, "now_ms": now, "before": before_hit,
                                       "after": after_hit}
                                      for question, before_hit, after_hit in zip(
@@ -175,7 +248,7 @@ def build_copy(source, destination, cfg):
 #   id=opc-memory@compact_index,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Explicit operator conversion stops both memory timers, drains the existing ingest lock, retains a complete read-only-source backup, proves the new file and swaps atomically; copy proofs touch neither timers nor the configured live index.,
+#   comment=Explicit operator conversion stops both memory timers, drains the existing ingest lock, retains a complete read-only-source backup, proves the new windowed compact file and swaps atomically; copy proofs touch neither timers nor the configured live index.,
 # ]
 def run(args, cfg):
     """Convert only on explicit request; the Manager supplies the quiet moment."""
@@ -206,7 +279,7 @@ def run(args, cfg):
             sync_directory(index.parent)
             with closing(reader(index)) as new, closing(reader(retained)) as old:
                 check = [r[0] for r in new.execute("PRAGMA integrity_check")]
-                if check != ["ok"] or counts(new) != counts(old):
+                if check != ["ok"] or counts(new) != result["counts"] or level_counts(new, 1) != level_counts(old, 1):
                     raise ValueError("post-swap index verification failed")
             result.update(destination=str(index), retained_original=str(retained),
                           post_swap_integrity_check=check,

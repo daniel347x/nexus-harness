@@ -2740,7 +2740,9 @@ class Runtime:
         not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
         native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
         observer on a shadow view; never from a read. The missing-hook predicate reads only open calls by key.
-        Answers the observation's continuity."""
+        Answers the observation's continuity; a forgotten execution's tombstone (P4 N1.2) is skipped: None."""
+        if view.record.get('forgotten'):
+            return None
         source = view.transcript.observe(view.hook_reference)
         scan = view.record.setdefault('schedule_scan', {'requests': {}, 'prefix_through': None, 'live_from': None})
         sources = {entry['generation']: entry for entry in view.store.agy_records('source', view.sid)
@@ -3101,6 +3103,9 @@ class Runtime:
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""
         record = self.bound(execution_id, generation, binding)
+        if record.get('forgotten'):
+            # P4 N1.2: a late hook for a forgotten execution finds its tombstone, writes nothing, gets the default.
+            return {'callback_id': None, 'response_text': canonical({}), 'forgotten': True}
         sid = record['host_uuid']
         session = self.sessions.get(sid)
         payload = json.loads(raw)

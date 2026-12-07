@@ -218,7 +218,7 @@ def unreviewed_envelope_names(record):
 #   id=opc@rules.collection_refusal,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists, while every idle-proof check keeps refusing with its typed code.,
+#   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists (including stripped starter env names), while every idle-proof check keeps refusing with its typed code.,
 # ]
 def collection_refusal(record, generation=None):
     """Why this process may not be collected as ``{code, text}``, or None: its own native capability evidence.
@@ -227,7 +227,8 @@ def collection_refusal(record, generation=None):
     Claude Code release that drops or renames one refuses exactly the processes that lack it.
     Unreviewed-name envelope reasons (``unknown_profile_keys``, ``unknown_env_names``) do not
     refuse collection (P2 §4.10, N7); :func:`unreviewed_envelope_names` reports names still
-    unreviewed against today's lists for the host-wide ``envelope_unreviewed`` item.
+    unreviewed against today's reviewed and parent-stripped lists (including stripped starter env
+    names) for the host-wide ``envelope_unreviewed`` item.
     ``generation`` is the live session's generation (the record's own when not given).
     """
     generation = record.get('generation') if generation is None else generation

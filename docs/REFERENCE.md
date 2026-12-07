@@ -1353,7 +1353,12 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   nothing reads the posture). One batch is out at a time, except that an urgent item (one the table sends at once)
   goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
   an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
-  spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
+  spec [ap:UPUFQU] §8.10, P3 [ap:Y1I5DT] §E3.1) in a detached transient user unit (`oc-desk-offer-<token>`,
+  `engine/seats/offer_wrapper.py`) so the keeper pass never waits on a Desk start; `batch.reconcile_offers` settles
+  outcomes on a later pass, using monotonic CAS ownership on `seats_batches` (`offering → claimed → accepted |
+  released | withdrawn`) and `batch.confirm_offer` (enforced by `desk rule` and `desk finish`, and by P4 S10
+  `gitwriter.drain` before commit) so no withdrawn Desk run can rule or finish while the primary also holds the
+  batch: the Desk keeps the items it accepts, and the primary gets the rest under their own positions
   (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
   the Desk answers what it takes. A program's question goes the other way (Dan, [ap:C7XHYT]): a message the inbox held
   by the table's `hold` row (a program's question, or a HALT stated only in its words; a recorded HALT rings as itself)
@@ -1366,7 +1371,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   under its current holder's page and left out of an urgent batch's at-once copy (with no urgent item that keeps the
   copy, the batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
   does not take it, keep `role:allocator`.
-  A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
+  A Desk that cannot start, fails, never answers within 120 s (with host-receipt confirmation before withdrawing a
+  claimed launch), or leaves an unstarted offer past 180 s leaves the whole batch to the primary:
   nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
@@ -1669,8 +1675,9 @@ Program Core's observations: `seat.started`, `seat.ended` (phase done · attenti
 `socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
 watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
 is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
-kind recorded by a module that is not its writer, is refused. Hourly housekeeping prunes rows older than 30 days, and
-closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
+kind recorded by a module that is not its writer, is refused. Stepped retention (P3 E3.2) prunes rows older than 30 days
+in bounded 500-of-2,000 indexed `(age, rowid)` steps (at most one step or hourly piece per keeper pass), and
+`Switchboard.housekeeping` closes watches quiet for 7 days in a pass of its own. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
 `oc.sh switchboard status` read it too.
 
 ## Program Core and the Switchboard: `oc.sh meta` and `oc.sh switchboard`
@@ -1712,7 +1719,8 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
   children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
   most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
-  (only one live carrier) and `seen_at`, never its kind. The step also reads NEXUS journal `births`: explicit
+  (only one live carrier) and `seen_at`, never its kind, in stepped 500-row `ap`-ordered transactions over one compact
+  in-memory carrier map dropped when the cycle finishes (inferred kinds past 500 rows step the same way). The step also reads NEXUS journal `births`: explicit
   `record_kind` values become `source: birth` rows, replacing `inferred` or `backfill`, never `retype` or another
   birth. An unlisted word is stored as `unknown` with the word retained in `rule`; a derivative copies its source's
   stored kind. A missing or unreadable birth leaves inference running. `kindless [--since TIME] [--json]` lists
@@ -2466,7 +2474,7 @@ OpenRouter start still runs as asked). It warns and never refuses; an unreadable
 `OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
 Kimi, but an explicit Kimi choice is allowed. A helper (`--helper` or `--parent-seat`) instead chooses among the four
 DeepSeek subscription pools by room left at start, even without a program: coldest posture band first, with ladder
-order breaking ties. Wall pools and the program's `closed:` families are skipped; its closed set is the allocator's
+order breaking ties. Wall pools and the program's `closed:` families are skipped (and helpers of a background parent or background helper stamp also skip Neon through `background_seat_policy`, while ordinary helpers keep Neon); its closed set is the allocator's
 look unioned with the line its Conductor records in ConductorState `allocator:` or `quick_state.allocator`.
 An agent name alone does not pin a pool: fixed-pool starts, including live proofs and tests, pass `--model`, or the
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at

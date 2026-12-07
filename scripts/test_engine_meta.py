@@ -1521,7 +1521,7 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
     monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
         "text": "Complete doctrine fixture\n", "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
         "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}], "warnings": [], "drift": []})
-    agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="ANALYST.wallclock")
+    agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="IMPL.primary")
     agy_none = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK08]", program=P)
 
     def _agy_card(rec):
@@ -1529,7 +1529,7 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
 
     agy_card_row = _agy_card(fake_agy.rows[agy_row])
     agy_card_none = _agy_card(fake_agy.rows[agy_none])
-    assert _antigravity_row(agy_card_row)["role"] == "ANALYST.wallclock"
+    assert _antigravity_row(agy_card_row)["role"] == "IMPL.primary"
     assert _antigravity_row(agy_card_none)["role"] is None
 
     mem_agy = F.MemoryAntigravity()
@@ -1549,5 +1549,5 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
     assert meta.step(T0 + 10)["errors"] == []
     assert meta.session(cc_row).role == "ANALYST.wallclock"
     assert meta.session(cc_none).role is None
-    assert meta.session(agy_row).role == "ANALYST.wallclock"
+    assert meta.session(agy_row).role == "IMPL.primary"
     assert meta.session(agy_none).role is None

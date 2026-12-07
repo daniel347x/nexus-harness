@@ -2134,15 +2134,17 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   id=oc-seat@helper_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. A program line that cannot be read in time binds as last read live (closed_families last_known; the ladders page likewise), so a slow read never starts a helper on a family the line closes, and it never skips the by-room choice (no earlier reading: closes nothing, named in the one line). One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
+#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line, and skipping Neon when background is set (background_seat_policy). Explicit --model pins a pool unless its program closes it; company-facing uses its own order. A program line that cannot be read in time binds as last read live (closed_families last_known; the ladders page likewise), so a slow read never starts a helper on a family the line closes, and it never skips the by-room choice (no earlier reading: closes nothing, named in the one line). One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
 # ]
 def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
-                program: str | None = None) -> tuple[str, str | None, str | None]:
+                program: str | None = None, background: bool = False) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a helper, with or without a program. Ordinary DeepSeek subscription names choose
-    by room at start; --model is a deliberate pool choice, subject to the existing program closures. New helper bases
-    use the same choice with cast names, then keep their fixed model for forks. A program line that cannot be read
-    binds as last read live and still takes the by-room choice, the warning in its one line. Unreadable posture warns
-    and keeps the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
+    by room at start; --model is a deliberate pool choice, subject to the existing program closures. When `background`
+    is True (a background parent or stamp from background_seat_policy.background_role), step_down skips Neon even on a
+    cached or edited helpers ladder; ordinary parents' helpers keep Neon as today. New helper bases use the same choice
+    with cast names, then keep their fixed model for forks. A program line that cannot be read binds as last read live
+    and still takes the by-room choice, the warning in its one line. Unreadable posture warns and keeps the request
+    unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
     if posture.disabled():
         return agent, model, variant
@@ -2180,7 +2182,8 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
         return agent, model, variant
     allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
     rung = posture.step_down(agent, closure.families, ladders, families, model=model,
-                             company_facing=company, bands=bands, cash_routes=allowed_cash)
+                             company_facing=company, bands=bands, cash_routes=allowed_cash,
+                             forbid_neon=background)
     origin = (f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): " if closed else "")
     if rung is None:
         raise SystemExit(f"❌ {origin}no rung of the helpers ladder {source} is on an open family "
@@ -2440,13 +2443,17 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
         raise SystemExit(f"❌ attachment: text, not {type(attachment).__name__}: nothing started")
     helper = bool(parent_seat) or helper
     parent = quick_parent(parent_seat) if parent_seat else None   # the one read of the lead, for either backend
+    from background_seat_policy import background_role, check_launch
+    helper_role = "background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None
     if helper:
+        is_background = bool(background_role(standing_role=standing_role, row=row or default_row,
+                                             launcher=launcher, role=helper_role))
         agent, model, variant = helper_seat(agent, model=model, variant=variant,
-                                            program=program or (parent[1] if parent else None))
-    from background_seat_policy import check_launch
+                                            program=program or (parent[1] if parent else None),
+                                            background=is_background)
     try:
         check_launch(agent=agent, model=model, standing_role=standing_role, row=row or default_row,
-                     launcher=launcher, role="background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None)
+                     launcher=launcher, role=helper_role)
     except ValueError as error:
         raise oc_backend.SeatError(f"❌ {error}") from None
     if seat_backend(agent, model) == "antigravity":

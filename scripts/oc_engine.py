@@ -867,7 +867,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: Claude health judges answer latency; its count row judges live excess plus policy-overdue owners, never busy/idle retention. CLAUDE_PROCESS_EXCESS, the three-look climb and retelling measure that leak population. Missing counts hold the episode, not a second host outage; old raw-count memory adopts the new basis without a ring. Other jobs retain their existing rules; a timer's job whose journal holds no run records (oc-vitals' LogLevelMax=notice) reads systemd's own last result instead (unit_last_run: Result, ExecMainExitTimestamp, ExecMainStatus), its last good run remembered across looks because systemd clears it while a run goes.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; for systemd-backed JOBS, both not-installed (not switch.get('installed')) and installed-and-disabled (active != active and enabled not in ENABLED) currently return silent off, while unreadable/stopped/down/restarted alert after STALE_AFTER and active timers judge journalctl runs (falling back to unit_last_run when journal is empty) plus oc-export bookmark lag. For answers rows, Claude health judges answer latency; claude-host judges live excess plus policy-overdue owners (CLAUDE_PROCESS_EXCESS, three-look climb and retelling; missing counts hold the episode), workflowy-tab requests one episode replacement, and ports/Windows task files judge connection or mtime freshness.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict at this look (judge_jobs, the rules)."""

@@ -51,10 +51,10 @@ def alive_map(states: dict):
 def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stops_the_rest(monkeypatch):
     s, backend = wired()
     seen: list[str] = []
-    real_settle, real_step = Keeper._settle, s.step
+    real_settle, real_step, real_hk = Keeper._settle, s.step, Keeper._housekeeping
     monkeypatch.setattr(Keeper, "_settle", lambda self, now: seen.append("intents") or real_settle(self, now))
     monkeypatch.setattr(s, "step", lambda *a, **k: seen.append("seats") or real_step(*a, **k))
-    monkeypatch.setattr(s, "housekeeping", lambda now: seen.append("housekeeping") or "")
+    monkeypatch.setattr(Keeper, "_housekeeping", lambda self, now: seen.append("housekeeping") or real_hk(self, now))
     from engine.switchboard import Switchboard
     monkeypatch.setattr(Switchboard, "step", lambda self, now=None, world=None: seen.append("switchboard") or
                         {"did": [], "errors": []})
@@ -67,8 +67,12 @@ def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stop
     beat = k.heartbeat()
     assert seen == ["intents", "meta", "switchboard", "seats", "housekeeping"] and first["pass"] == 1   # Meta first
     assert (beat["pass"], beat["started_at"]) == (1, T0) and beat["ended_at"] >= T0
-    k.run_pass(T0 + 5)
-    assert seen[-4:] == ["intents", "meta", "switchboard", "seats"] and k.heartbeat()["pass"] == 2   # hourly upkeep
+    # E3.2 runs each quiet hourly piece in its own pass; once all finish, later passes inside the hour skip housekeeping
+    for step_i in range(1, len(k._hk_slots) + 2):
+        k.run_pass(T0 + step_i * 5)
+    seen.clear()
+    k.run_pass(T0 + 120)
+    assert seen == ["intents", "meta", "switchboard", "seats"] and k.heartbeat()["pass"] == len(k._hk_slots) + 3
     monkeypatch.setattr(clock, "nudge", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("queue unreadable")))
     s.hand_over("inbox", to=A, now=T0)
     s.hand_over("allocator", to=B, now=T0)
@@ -77,7 +81,7 @@ def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stop
     assert report["errors"]["seats"] == ["inbox:undisposed: RuntimeError: queue unreadable",
                                         "watch:items: RuntimeError: queue unreadable"]
     assert any("allocator:wake" in line for line in report["steps"]["seats"])   # the other roles ran
-    assert Keeper(s.store, s, boot_at=None, world={"meta": {"feeds": memory_feeds()}}).number == 3   # counts on
+    assert Keeper(s.store, s, boot_at=None, world={"meta": {"feeds": memory_feeds()}}).number == len(k._hk_slots) + 4
 
 
 def test_the_capture_context_names_the_pass_its_step_and_its_workflowy_deadline_mid_pass(monkeypatch):

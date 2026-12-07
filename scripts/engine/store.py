@@ -74,7 +74,11 @@ ENGINE_SCHEMA: tuple = (
      "module TEXT NOT NULL, program TEXT, session TEXT, subject TEXT, body TEXT NOT NULL)",
      "CREATE INDEX engine_events_at ON engine_events(at)",
      "CREATE INDEX engine_events_program ON engine_events(program, at)"),
+    # 4 · P3 E3.2: age index for bounded retention steps on settled once-only records
+    ("CREATE INDEX IF NOT EXISTS engine_once_outcome_at ON engine_once(outcome_at)",),
 )
+RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
+RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
 # The journal's closed list of event kinds (P7; unit 2's spec [ap:VXED27] §7): one writer and one meaning per kind.
 # An unknown kind is refused, and so is a kind recorded by a module that is not its writer (the guard §9).
 # Meta's observations: what a feed showed it. pause.changed (U03, [ap:2UPBBM] §5.2): a root re-read found its pause
@@ -131,6 +135,89 @@ class Pending:
     key: str
     intent: dict
     intent_at: float
+
+
+@dataclass(frozen=True)
+class RetentionStep:
+    """Outcome of one bounded retention step inside a single ``BEGIN IMMEDIATE`` transaction (P3 E3.2)."""
+    examined: int
+    deleted: int
+    cursor: tuple[float, int] | None
+    exhausted: bool
+
+
+def step_retention_delete(
+    tx: "Tx",
+    *,
+    table: str,
+    age_expr: str,
+    cutoff: float,
+    after: tuple[float, int] | None = None,
+    columns: str = "",
+    predicate=None,
+    nullable_age: bool = False,
+    delete_limit: int = RETENTION_DELETE_LIMIT,
+    examine_limit: int = RETENTION_EXAMINE_LIMIT,
+) -> RetentionStep:
+    """Delete at most ``delete_limit`` eligible rows chosen from at most ``examine_limit`` bare-index entries in
+    ``(age_expr, rowid)`` ascending order strictly after ``after`` and below ``cutoff``, inside the caller's open
+    ``BEGIN IMMEDIATE`` transaction. Two-branch resume seeks ``(age = ? AND rowid > ?)`` then ``(age > ? AND age < ?)``
+    so SQLite uses the age index directly with no table scan or temp B-tree even when many rows share one age."""
+    if delete_limit < 1 or examine_limit < 1:
+        raise ValueError("retention delete_limit and examine_limit must be positive")
+    select_cols = f"rowid AS _rowid, {age_expr} AS _age" + (f", {columns}" if columns else "")
+    fetch_limit = min(delete_limit + 1, examine_limit) if predicate is None else examine_limit
+    if after is None:
+        where = f"{age_expr} IS NOT NULL AND {age_expr} < ?" if nullable_age else f"{age_expr} < ?"
+        candidates = tx.execute(
+            f"SELECT {select_cols} FROM {table} WHERE {where} ORDER BY {age_expr}, rowid LIMIT ?",
+            (cutoff, fetch_limit),
+        ).fetchall()
+    else:
+        last_age, last_rowid = after[0], int(after[1])
+        if last_age >= cutoff:
+            candidates = []
+        else:
+            candidates = tx.execute(
+                f"SELECT {select_cols} FROM {table} WHERE {age_expr} = ? AND rowid > ? ORDER BY rowid LIMIT ?",
+                (last_age, last_rowid, fetch_limit),
+            ).fetchall()
+            rem = fetch_limit - len(candidates)
+            if rem > 0:
+                candidates.extend(
+                    tx.execute(
+                        f"SELECT {select_cols} FROM {table} WHERE {age_expr} > ? AND {age_expr} < ? "
+                        f"ORDER BY {age_expr}, rowid LIMIT ?",
+                        (last_age, cutoff, rem),
+                    ).fetchall()
+                )
+    to_delete: list[int] = []
+    examined = 0
+    last_key = after
+    hit_delete_cap = False
+    for row in candidates:
+        if len(to_delete) >= delete_limit:
+            hit_delete_cap = True
+            break
+        examined += 1
+        last_key = (row["_age"], int(row["_rowid"]))
+        if predicate is None or predicate(row):
+            to_delete.append(int(row["_rowid"]))
+    deleted = 0
+    if to_delete:
+        for at in range(0, len(to_delete), 500):
+            chunk = to_delete[at:at + 500]
+            deleted += tx.execute(
+                f"DELETE FROM {table} WHERE rowid IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ).rowcount
+    exhausted = (not hit_delete_cap) and (len(candidates) < fetch_limit)
+    return RetentionStep(
+        examined=examined,
+        deleted=deleted,
+        cursor=None if exhausted else last_key,
+        exhausted=exhausted,
+    )
 
 
 def default_path() -> Path:
