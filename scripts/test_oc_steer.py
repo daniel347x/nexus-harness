@@ -1,0 +1,196 @@
+"""Unit U06-L2 tests for oc_steer: positional manager/role:primary/role:inbox -> run_manager,
+unified Seats.resolve for socket:/program:/--sid, Desk-408 per-lap + pre-admission re-resolution
+in claude_queue & agy_queue, _reply_hint formatting, and reusable canonical address printing.
+"""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace as NS
+
+import pytest
+
+import oc_agy
+import oc_claude
+import oc_steer
+from engine.seats import ResolveStatus, address as addr_mod
+
+PROG = "[ap:PROG01]"
+SOCK = "[ap:SOCK01]"
+COND1 = "cc-c0000000-0000-4000-8000-000000000001"
+COND2 = "cc-c0000000-0000-4000-8000-000000000002"
+AGY1 = "agy-a0000000-0000-4000-8000-000000000001"
+AGY2 = "agy-a0000000-0000-4000-8000-000000000002"
+
+
+def test_u06_reply_hint_formats_canonical_addresses():
+    assert oc_steer._reply_hint("socket:[ap:SOCK01]") == 'oc.sh steer "socket:[ap:SOCK01]"'
+    assert oc_steer._reply_hint("program:[ap:PROG01]") == 'oc.sh steer "program:[ap:PROG01]"'
+    assert oc_steer._reply_hint("role:allocator") == 'oc.sh steer "role:allocator"'
+    assert oc_steer._reply_hint("session:cc-1234") == 'oc.sh steer "session:cc-1234"'
+    assert oc_steer._reply_hint("oc.sh steer --manager") == "oc.sh steer --manager"
+    assert oc_steer._reply_hint(None) is None
+
+
+@pytest.mark.parametrize("positional, expected_handle", [
+    ("manager", "current"),
+    ("role:primary", "primary"),
+    ("primary", "primary"),
+    ("role:inbox", "inbox"),
+    ("inbox", "inbox"),
+])
+def test_u06_positional_manager_and_roles_route_to_run_manager(tmp_path, monkeypatch, positional, expected_handle):
+    msg = tmp_path / "m.txt"
+    msg.write_text("Need Manager input.", encoding="utf-8")
+    seen = []
+
+    async def fake_run_manager(args, text, handle, **kw):
+        seen.append((handle, text))
+        return 0
+
+    def must_not_run_standing(*a, **k):
+        raise AssertionError("positional Manager address must enter run_manager, never run_standing!")
+
+    monkeypatch.setattr(oc_steer, "identify", lambda: {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"})
+    monkeypatch.setattr(oc_steer, "run_manager", fake_run_manager)
+    monkeypatch.setattr(oc_steer, "run_standing", must_not_run_standing)
+
+    ns = oc_steer.build_parser().parse_args([positional, "--asks", "--file", str(msg)])
+    rc = asyncio.run(oc_steer.run(ns))
+    assert rc == 0
+    assert seen == [(expected_handle, "Need Manager input.")]
+
+
+def test_u06_socket_and_fallback_program_flag_route_through_seats_resolve(tmp_path, monkeypatch, capsys):
+    msg = tmp_path / "m.txt"
+    msg.write_text("Ruling for worker.", encoding="utf-8")
+    seen_resolve = []
+    sent_calls = []
+
+    def fake_resolve(handle, *, fallback_program=None):
+        seen_resolve.append((handle, fallback_program))
+        return addr_mod.Resolved(
+            handle, "program", target=PROG, status=ResolveStatus.LIVE, session=COND1,
+            canonical=f"program:{PROG}", program=PROG,
+            redirect_note=f"socket:{SOCK} has no live current worker (ended); routed to {PROG}'s current Conductor (-001).",
+        )
+
+    async def fake_run_claude(args, target, short, row, text, nnn, **kw):
+        sent_calls.append((target["id"], target.get("canonical"), args.program))
+        return 0
+
+    monkeypatch.setattr(oc_steer, "identify", lambda: {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"})
+    monkeypatch.setattr(oc_steer, "manager_session_and_source", lambda a: ("300", "config"))
+    monkeypatch.setattr(oc_steer, "verify_manager_session", lambda n, s: asyncio.sleep(0, result=(True, n)))
+    monkeypatch.setattr(oc_steer, "_seats_resolve_fresh", fake_resolve)
+    monkeypatch.setattr(oc_steer, "claude_target", lambda sid: {
+        "id": sid, "backend": "claude", "title": "Cond 1", "host": NS(),
+        "record": {"execution_id": sid, "role": "conductor", "program": PROG, "owner": "host"},
+    })
+    monkeypatch.setattr(oc_steer, "run_claude", fake_run_claude)
+
+    ns = oc_steer.build_parser().parse_args([
+        f"socket:{SOCK}", "--fallback-program", PROG, "--asks", "--file", str(msg),
+    ])
+    rc = asyncio.run(oc_steer.run(ns))
+    assert rc == 0
+    assert seen_resolve == [(f"socket:{SOCK}", PROG)]
+    assert sent_calls == [(COND1, f"program:{PROG}", PROG)]
+    out = capsys.readouterr().out
+    assert "routed to" in out
+
+
+def test_u06_desk408_claude_queue_reresolves_per_lap_and_switches_on_handover(monkeypatch):
+    """Desk-408: claude_queue re-resolves logical target per lap; switches live on handover, refuses on retired."""
+    busy_rec = {"execution_id": COND1, "role": "conductor", "owner": "host", "state": "ready",
+                "generation": 1, "native_session_state": "running", "primary_turn_open": True}
+    idle_rec = {"execution_id": COND2, "role": "conductor", "owner": "host", "state": "ready",
+                "generation": 1, "native_session_state": "idle", "primary_turn_open": False}
+    records = {COND1: busy_rec, COND2: idle_rec}
+    host = NS(
+        health={"implemented": ["steer"], "escalations_at_send": "recorded"},
+        call=lambda m, **p: records[p["execution_id"]] if m == "state" else [],
+    )
+    laps = {"n": 0}
+
+    def reresolve():
+        laps["n"] += 1
+        if laps["n"] == 1:
+            return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG, status=ResolveStatus.LIVE,
+                                     session=COND1, canonical=f"program:{PROG}", program=PROG)
+        return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG, status=ResolveStatus.LIVE,
+                                 session=COND2, canonical=f"program:{PROG}", program=PROG,
+                                 redirect_note=f"handover to {COND2}")
+
+    now = [0.0]
+    lines = []
+    got = oc_steer.claude_queue(
+        host, COND1, deadline=60.0, out=lines.append, poll=1.0,
+        sleep=lambda s: now.__setitem__(0, now[0] + 1.0), clock=lambda: now[0],
+        reresolve=reresolve,
+    )
+    assert got is not None
+    verdict, _reason, rec = got
+    assert verdict == "open"
+    assert rec["execution_id"] == COND2
+
+    # When logical target becomes terminal non-live (no successor), refuses instead of hitting retired COND1!
+    with pytest.raises(SystemExit, match="REFUSED"):
+        oc_steer.claude_queue(
+            host, COND1, deadline=60.0, out=lines.append, poll=1.0,
+            sleep=lambda s: now.__setitem__(0, now[0] + 1.0), clock=lambda: now[0],
+            reresolve=lambda: addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
+                                                status=ResolveStatus.NOT_LIVE, reason="Conductor ended"),
+        )
+
+
+def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monkeypatch):
+    """Desk-408: agy_queue re-resolves logical target per lap; switches live on handover, refuses on retired."""
+    base = {
+        "backend": "antigravity", "role": "worker", "owner": "owned", "occupied": True,
+        "durability": "verified", "state": "ready", "ready": True, "setup_complete": True,
+        "choices": {"verified": True, "native_model_id": "gemini-4-neon-xhigh"},
+        "generation": 1, "pending_inputs": [], "pending_message_uuids": [],
+        "wake_pending": False, "native_retry_active": False,
+        "tasks": {"coverage": "complete", "items": []},
+        "labels": {"standing_role": "conductor"},
+    }
+    busy_rec = {**base, "execution_id": AGY1, "own_turn": "running", "active_response": "resp-1",
+                "fully_idle": False, "phase": "running", "busy": True}
+    idle_rec = {**base, "execution_id": AGY2, "own_turn": "idle", "active_response": None,
+                "fully_idle": True, "phase": "done", "busy": False}
+    records = {AGY1: busy_rec, AGY2: idle_rec}
+    host = NS(health={"antigravity_operations": ["send_only_if_idle"]})
+    now = [0.0]
+    monkeypatch.setattr(oc_agy, "state", lambda h, eid: records.get(eid))
+    monkeypatch.setattr(oc_agy, "wait", lambda eid, **kw: (now.__setitem__(0, now[0] + float(kw.get("max_s") or 1.0)), 0)[1])
+
+    laps = {"n": 0}
+
+    def reresolve():
+        laps["n"] += 1
+        if laps["n"] == 1:
+            return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG, status=ResolveStatus.LIVE,
+                                     session=AGY1, canonical=f"program:{PROG}", program=PROG)
+        return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG, status=ResolveStatus.LIVE,
+                                 session=AGY2, canonical=f"program:{PROG}", program=PROG,
+                                 redirect_note=f"handover to {AGY2}")
+
+    lines = []
+    got = oc_steer.agy_queue(
+        host, AGY1, deadline=60.0, out=lines.append, poll=1.0,
+        sleep=lambda s: now.__setitem__(0, now[0] + max(1.0, s)), clock=lambda: now[0],
+        reresolve=reresolve,
+    )
+    assert got is not None
+    verdict, _reason, rec = got
+    assert verdict == "open"
+    assert rec["execution_id"] == AGY2
+
+    # When logical target becomes SEALED / NOT_LIVE during wait, refuses cleanly!
+    with pytest.raises(SystemExit, match="REFUSED"):
+        oc_steer.agy_queue(
+            host, AGY1, deadline=60.0, out=lines.append, poll=1.0,
+            sleep=lambda s: now.__setitem__(0, now[0] + 1.0), clock=lambda: now[0],
+            reresolve=lambda: addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
+                                                status=ResolveStatus.SEALED, reason="program sealed"),
+        )

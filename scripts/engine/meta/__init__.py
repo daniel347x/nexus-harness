@@ -1415,17 +1415,30 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@Meta.session,
-    #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
+    #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-addressing,
     #   kind=ast,
-    #   comment=Read one session from SQLite or a cold source. Fresh mode reads backend phase and source facts without updating the index; Claude source rows use this Meta's store and the Switchboard owner's watch-count reader. Apply Meta vocabulary and coverage rules. Antigravity phase and record questions each select a stored card without live transcript observation; this is not an atomic snapshot or universal seat-state parity.,
+    #   comment=Read one session from SQLite (index_only=True: zero feed I/O; miss returns not_indexed+silent), cold source fallback on miss (default), or fresh=True backend phase and source read without updating the index; fresh and index_only are mutually exclusive. Apply Meta vocabulary and coverage rules; Antigravity selects a stored card without live transcript observation.,
     # ]
-    def session(self, id: str | None = None, *, fresh: bool = False) -> SessionView:  # noqa: A002 — §3's name
+    def session(self, id: str | None = None, *, fresh: bool = False, index_only: bool = False) -> SessionView:  # noqa: A002 — §3's name
+        if fresh and index_only:
+            raise ValueError("fresh and index_only are mutually exclusive")
         sid = id or calling_session()
         if not sid:
             raise NoSuchSession("no session id given, and this process names none (CC_CONTEXT_EXECUTION_ID, "
                                 "OPENCODE_SESSION_ID)")
         row = index.session(self.store, sid)
         coverage = self._coverage()
+        if index_only:
+            if row is None:
+                backend = rules.backend_of(sid)
+                coverage = {
+                    **coverage,
+                    backend: coverage_entry("silent", why="not indexed (index_only)"),
+                    "index": coverage_entry("not_indexed", why=NOT_INDEXED),
+                }
+                return self._session_view({"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
+                                          self._holds().get(sid), coverage)
+            return self._session_view(row, self._holds().get(sid), coverage)
         if fresh:
             backend = rules.backend_of(sid)
             try:
@@ -1805,23 +1818,98 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@socket,
-    #   slice_labels=opc-program-core,
+    #   slice_labels=opc-program-core,opc-addressing,
     #   kind=ast,
-    #   comment=Read an indexed socket and its attributed sessions or make an unindexed read-only source observation. A cold socket without known sessions selects every offered backend and can hydrate missing ancestors. Preserve coverage and unknown evidence; returning a view does not persist a leg row.,
+    #   comment=Read a socket and its attributed sessions with explicit modes: index_only=True reads SQLite only (miss returns not_indexed+silent); fresh=True runs _fresh_on_socket and overlays fresh rows onto indexed meta_sessions marking rows absent from ok backends as phase=gone while retaining created timestamps so ended/tombstoned B never revives A; default preserves cold-read fallback for actions._sessions_on.,
     # ]
-    def socket(self, handle: str) -> SocketView:
+    def socket(self, handle: str, *, fresh: bool = False, index_only: bool = False) -> SocketView:
+        if fresh and index_only:
+            raise ValueError("fresh and index_only are mutually exclusive")
         socket = rules.program_handle(handle) or str(handle)
         leg = index.leg(self.store, socket)
         coverage = self._listing(self._coverage())     # its sessions from the index (a read now replaces the backends')
         problems = []
         core = rules.socket_core(socket)     # no [ap:] core: it names no session by socket, never every session
-        on = index.sessions(self.store, socket=core) if core else []
+        indexed_on = index.sessions(self.store, socket=core) if core else []
+        on = list(indexed_on)
         if core is None:
             coverage = {**coverage, "sessions": coverage_entry("none_named", why=NO_SOCKET_CORE)}
         if leg is not None and leg.get("status") in OPEN_LEGS and not leg.get("noted"):   # W6: never read from its note
             coverage = {**coverage, "legs": coverage_entry("unnoted", why=f"this open leg is {UNNOTED}: listed on its "
                                                            "title alone, it may have landed")}
-        if leg is None:
+        if index_only:
+            if leg is None:
+                if not on:
+                    miss_cov = {
+                        **coverage,
+                        "workflowy": coverage_entry("silent", why="not indexed (index_only)"),
+                        "index": coverage_entry("not_indexed", why=NOT_INDEXED),
+                    }
+                    for b in BACKENDS:
+                        if not is_not_offered(miss_cov.get(b)):
+                            miss_cov[b] = coverage_entry("silent", why="not indexed (index_only)")
+                    coverage = miss_cov
+                    leg = {"socket": socket, "program": None, "line": None, "leg": None, "status": UNKNOWN,
+                           "heading": None, "marker": None, "human": None}
+                else:
+                    line = next((r.get("line") or vocab.line_of(r.get("facts")) for r in on
+                                 if r.get("line") or vocab.line_of(r.get("facts"))), None)
+                    leg_n = next((r.get("leg") for r in on if r.get("leg") is not None), None)
+                    leg = {"socket": socket, "program": None, "line": line, "leg": leg_n, "status": UNKNOWN,
+                           "heading": None, "marker": None, "human": None}
+                    coverage = {**coverage, "index": coverage_entry("not_indexed", why="leg not indexed (index_only)")}
+        elif fresh:
+            fresh_rows, said = self._fresh_on_socket(socket)
+            by_id = {r["id"]: dict(r) for r in indexed_on}
+            fresh_ids = {r["id"] for r in fresh_rows}
+            for sid_k, r in by_id.items():
+                if sid_k not in fresh_ids:
+                    b = _backend(r)
+                    if coverage_state(said.get(b)) == "ok":
+                        r["phase"] = "gone"
+                        r["busy"] = 0
+                        if b == "antigravity":
+                            r["facts"] = {**(r.get("facts") or {}), "phase": "gone"}
+            for fr in fresh_rows:
+                prev = by_id.get(fr["id"])
+                if prev is not None:
+                    merged = {**prev, **fr}
+                    if not merged.get("program") and prev.get("program"):
+                        merged["program"] = prev["program"]
+                    if not merged.get("created") and prev.get("created"):
+                        merged["created"] = prev["created"]
+                    if not merged.get("line") and prev.get("line"):
+                        merged["line"] = prev["line"]
+                    if merged.get("leg") is None and prev.get("leg") is not None:
+                        merged["leg"] = prev["leg"]
+                    by_id[fr["id"]] = merged
+                else:
+                    by_id[fr["id"]] = fr
+            on = list(by_id.values())
+            if leg is None:
+                try:
+                    found, read = self.feeds["records"].socket(socket), {"workflowy": coverage_entry("ok", fresh=True)}
+                except Exception as error:  # noqa: BLE001 — its records unread: coverage, never an exception (§3)
+                    found, read = None, {"workflowy": coverage_entry("silent", why=type(error).__name__, fresh=True)}
+                read.update(said)
+                coverage = {**coverage, **read}
+                if found is None and not on and not _any_silent(read):
+                    raise NoSuchSocket(f"no source has the socket {handle}")
+                judged = self._judge_landing(found or {}, on)
+                status, heading = judged["status"], judged["heading"]
+                if found is None and is_silent(read.get("workflowy")):
+                    status, heading = UNKNOWN, None
+                line = next((r.get("line") or vocab.line_of(r.get("facts")) for r in on
+                             if r.get("line") or vocab.line_of(r.get("facts"))), None)
+                leg_n = next((r.get("leg") for r in on if r.get("leg") is not None), None)
+                leg = {"socket": socket, "program": None, "line": line, "leg": leg_n, "status": status,
+                       "heading": heading, "marker": judged["marker"], "human": judged["human"]}
+                coverage = {**coverage, "index": coverage_entry("not_indexed", why="read from its records now",
+                                                                fresh=True)}
+            else:
+                coverage = {**coverage, **said,
+                            "index": coverage_entry("fresh", why="read fresh from its sources now", fresh=True)}
+        elif leg is None:
             try:
                 found, read = self.feeds["records"].socket(socket), {"workflowy": coverage_entry("ok", fresh=True)}
             except Exception as error:  # noqa: BLE001 — its records unread: coverage, never an exception (§3)
@@ -1859,12 +1947,25 @@ class Meta:
     #   id=engine-meta@program,
     #   slice_labels=opc-engine,opc-program-core,opc-addressing,
     #   kind=ast,
-    #   comment=Read one program from the index or its sources when fresh or unindexed. Join indexed members, freshly discovered sessions and History-pruned members through shared ownership rules, with linked-index coverage qualifying cold membership. Return records, tenures, legs and optional shape without persisting fresh source answers.,
+    #   comment=Read one program with explicit modes: index_only=True reads SQLite meta_* (+ local seal_ledger) only with zero _fresh_program or _pruned History I/O (miss returns not_indexed+silent); fresh=True reads sources without persisting; default preserves cold fallback and History join.,
     # ]
-    def program(self, handle: str, *, shape: bool = False, fresh: bool = False) -> ProgramView:
+    def program(self, handle: str, *, shape: bool = False, fresh: bool = False,
+                index_only: bool = False) -> ProgramView:
+        if fresh and index_only:
+            raise ValueError("fresh and index_only are mutually exclusive")
         p = rules.program_handle(handle) or str(handle)
         row = None if fresh else index.program(self.store, p)
         coverage = self._coverage()
+        if index_only:
+            if row is None:
+                snapshot = {"row": {"handle": p, "name": None, "kind": UNKNOWN, "registry": [], "version": 0},
+                            "legs": [], "tenures": [], "members": []}
+                coverage = {**coverage, "workflowy": coverage_entry("silent", why="not indexed (index_only)"),
+                            "index": coverage_entry("not_indexed", why=NOT_INDEXED)}
+            else:
+                snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
+                            "tenures": index.tenures(self.store, p), "members": index.sessions(self.store, program=p)}
+            return self._program_view(p, snapshot, self._listing(coverage), shape=shape)
         if row is None:
             snapshot = self._fresh_program(p)
             idx = (coverage_entry("fresh", why="read fresh from its sources now", fresh=True) if fresh else

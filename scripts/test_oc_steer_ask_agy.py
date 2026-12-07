@@ -487,6 +487,14 @@ def agy_ask_env(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_steer, "freeze_record", lambda *a, **k: asyncio.sleep(0, result=None))
     monkeypatch.setattr(oc_ask, "edit_note", lambda h, n: env.edits.append((h, n)))
     monkeypatch.setattr(oc_ask, "append_line", lambda h, line: env.pointers.append((h, line)))
+
+    def _offline_resolve(handle: str):
+        from engine.seats import ResolveStatus, address as addr_mod
+        h = (handle or "").strip().strip("`'\"")
+        return addr_mod.Resolved(h, "session", target=h, status=ResolveStatus.LIVE,
+                                 session=h, canonical=f"session:{h}")
+
+    monkeypatch.setattr(oc_ask, "_resolve_full", _offline_resolve)
     q = tmp_path / "q.md"
     q.write_text("What is the status of Piece E?", encoding="utf-8")
     env.question = q
@@ -494,18 +502,40 @@ def agy_ask_env(monkeypatch, tmp_path):
 
 
 def test_ask_resolve_recognises_agy_id_socket_and_program(monkeypatch):
-    assert oc_ask.resolve(EID) == (EID, "", None, None)
+    from engine.meta import Meta
+    from engine.meta.feeds import (
+        HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords,
+    )
+    from engine.seats import Seats
+    from engine.store import Store
 
-    monkeypatch.setattr(oc_ask, "oc_status", lambda: (False, {}))
-    monkeypatch.setattr(oc_ask, "oc_sessions", lambda: [])
-    monkeypatch.setattr(oc_seat, "socket_rows", lambda sock, *a: [(1000, EID, "idle", "seat · Antigravity", "")]
-                        if sock == "[ap:SOCK9]" else [])
-    assert oc_ask.resolve("[ap:SOCK9]") == (EID, "the newest of 1 session(s) on [ap:SOCK9]", "[ap:SOCK9]", None)
+    store = Store.memory()
+    seats = Seats(store)
+    agy_host = MemoryAntigravity(feed=True)
+    agy_host.put(EID, program=PROG, socket=None, created=100.0, owner="owned", occupied=True, phase="done",
+                 busy=False, labels={"title": "Cond", "program": PROG, "standing_role": "conductor"})
+    W_AGY = "agy-99999999-1111-4000-8000-000000000099"
+    agy_host.put(W_AGY, program=PROG, socket="[ap:SOCK9]", created=200.0, owner="owned", occupied=True, phase="done",
+                 busy=False, labels={"title": "Worker", "program": PROG, "socket": "[ap:SOCK9]"})
+    records = MemoryRecords()
+    records.roots[PROG] = {
+        "name": "Prog", "note": "", "id": "u-prog",
+        "registry": [{"number": 4, "execution": {"backend": "antigravity", "id": EID}, "state": "running"}],
+    }
+    feeds = {
+        "claude": MemoryClaude(), "opencode": MemoryOpenCode(),
+        "antigravity": HostAntigravity(agy_host),
+        "journal": MemoryJournal(), "records": records, "history": MemoryHistory(),
+    }
+    meta = Meta(store, seats, feeds=feeds, clock=lambda: 500.0)
+    meta.step(500.0)
+    monkeypatch.setattr(oc_ask, "_open_resolver", lambda: (seats, meta, lambda: None))
 
-    async def fake_cc(prog):
-        return (EID, 4) if prog == PROG else None
-    monkeypatch.setattr(oc_ask, "current_conductor", fake_cc)
-    assert oc_ask.resolve(PROG) == (EID, f"the current Conductor of {PROG} (registry row -004)", None, PROG)
+    assert oc_ask.resolve(EID)[0] == EID
+    assert oc_ask.resolve("[ap:SOCK9]")[0] == W_AGY
+    assert oc_ask.resolve("[ap:SOCK9]")[2] == "[ap:SOCK9]"
+    assert oc_ask.resolve(PROG)[0] == EID
+    assert oc_ask.resolve(PROG)[3] == PROG
 
 
 def test_ask_agy_sends_only_if_idle_and_reads_answer_from_turn_reply_never_gemini(agy_ask_env, monkeypatch, capsys):

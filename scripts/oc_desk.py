@@ -128,37 +128,98 @@ def allocate(cfg, key, *, day=None):
 #   id=opc-memory@desk_target_of,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Parses an inbox item's reply/program/sid syntax (role:, program:, socket:, or 'oc.sh steer ... --sid ...') into {role} or {target, sid, socket} without executing the reply string.,
+#   comment=Parses an inbox item's reply/program/sid/socket syntax with precedence role: > socket:[ap:S] > session:<sid> > program:[ap:P], preserving socket: discriminators and optional fallback_program without executing the reply string.,
 # ]
 def target_of(item):
-    """Normalize the inbox's address syntax without executing its command text."""
-    reply = str(item.get("reply") or "")
-    if reply.startswith("role:") or str(item.get("program") or "").startswith("role:"):
-        role = (reply if reply.startswith("role:") else item["program"]).split(":", 1)[1]
+    """Normalize the inbox's address syntax without executing its command text.
+    Precedence: role: > socket:[ap:S] (carrying fallback_program) > session:<sid> (carrying fallback_program) > program:[ap:P]."""
+    reply = str(item.get("reply") or "").strip()
+    prog_raw = str(item.get("program") or "").strip()
+    sock_field = str(item.get("socket") or "").strip() or None
+    sid_field = str(item.get("sid") or "").strip() or None
+
+    # 1. Role targets first
+    if reply.lower().startswith("role:") or prog_raw.lower().startswith("role:"):
+        role = (reply if reply.lower().startswith("role:") else prog_raw).split(":", 1)[1].strip().lower()
         return {"role": role}
     if re.search(r"→\s*(?:role:)?allocator\b", reply):
         return {"role": "allocator"}
-    target, sid, socket = item.get("program"), item.get("sid"), None
-    if reply.startswith(("program:", "socket:")):
-        kind, value = reply.split(":", 1)
-        target = target or value
-        socket = value if kind == "socket" else None
-    elif "steer" in reply:
+
+    steer_prog = steer_sid = steer_sock = steer_fb = None
+    if "steer" in reply:
         words = shlex.split(reply)
-        for flag in ("--sid", "--socket"):
-            if flag in words:
-                value = words[words.index(flag) + 1]
-                if flag == "--sid":
-                    sid = value
-                else:
-                    socket = value
         if "--manager" in words:
-            return {"role": words[words.index("--manager") + 1] if words.index("--manager") + 1 < len(words)
-                    else "manager"}
-        if not target:
-            start = next((i for i, w in enumerate(words) if w == "steer"), -1)
-            target = next((w for w in words[start + 1:] if re.fullmatch(r"\[ap:[A-Z0-9]+\]", w)), None)
-    return {"target": target or socket, "sid": sid, "socket": socket}
+            idx = words.index("--manager")
+            return {"role": words[idx + 1].lower() if idx + 1 < len(words) else "manager"}
+        for flag in ("--sid", "--socket", "--fallback-program"):
+            if flag in words and words.index(flag) + 1 < len(words):
+                val = words[words.index(flag) + 1]
+                if flag == "--sid":
+                    steer_sid = val
+                elif flag == "--socket":
+                    steer_sock = val
+                else:
+                    steer_fb = val
+        start = next((i for i, w in enumerate(words) if w == "steer"), -1)
+        for w in words[start + 1:]:
+            if w.lower().startswith("socket:"):
+                steer_sock = w.split(":", 1)[1]
+                break
+            if w.lower().startswith("program:"):
+                steer_prog = w.split(":", 1)[1]
+                break
+            if re.fullmatch(r"\[ap:[A-Z0-9]+\]", w, re.I):
+                steer_prog = w
+                break
+
+    item_prog = prog_raw.split(":", 1)[1].strip() if prog_raw.lower().startswith("program:") else (prog_raw or None)
+    fb_prog = item_prog or steer_prog or steer_fb
+
+    # 2. socket:[ap:S] (precedence over session:/program:; preserves fallback_program)
+    if reply.lower().startswith("socket:"):
+        sock = reply.split(":", 1)[1].strip()
+        out = {"target": f"socket:{sock}", "sid": None, "socket": sock}
+        if fb_prog and fb_prog.upper() != sock.upper():
+            out["fallback_program"] = fb_prog
+        return out
+    if steer_sock:
+        out = {"target": f"socket:{steer_sock}", "sid": None, "socket": steer_sock}
+        if fb_prog and fb_prog.upper() != steer_sock.upper():
+            out["fallback_program"] = fb_prog
+        return out
+    if sock_field:
+        sock = sock_field.split(":", 1)[1].strip() if sock_field.lower().startswith("socket:") else sock_field
+        out = {"target": f"socket:{sock}", "sid": None, "socket": sock}
+        if fb_prog and fb_prog.upper() != sock.upper():
+            out["fallback_program"] = fb_prog
+        return out
+
+    # 3. session:<sid> / legacy --sid (preserves fallback_program)
+    if reply.lower().startswith("session:"):
+        sid = reply.split(":", 1)[1].strip()
+        out = {"target": f"session:{sid}", "sid": sid, "socket": None}
+        if fb_prog:
+            out["fallback_program"] = fb_prog
+        return out
+    if steer_sid:
+        return {"target": steer_prog or item_prog, "sid": steer_sid, "socket": None}
+    if sid_field:
+        out = {"target": f"session:{sid_field}", "sid": sid_field, "socket": None}
+        if fb_prog:
+            out["fallback_program"] = fb_prog
+        return out
+
+    # 4. program:[ap:P] / bare handle
+    if reply.lower().startswith("program:"):
+        prog = reply.split(":", 1)[1].strip()
+        return {"target": prog, "sid": None, "socket": None}
+    return {"target": item_prog or steer_prog, "sid": None, "socket": None}
+
+
+def _desk_accepts_role(item, address) -> bool:
+    """Only the allocator's own notice (sender_kind == 'allocator', role == 'allocator') may be taken by the Desk
+    under a role: address; non-allocator messages addressed to role:allocator and all other roles stay with the Manager."""
+    return address.get("role") == "allocator" and item.get("sender_kind") == "allocator"
 
 
 def load_batch(args):
@@ -220,11 +281,12 @@ def first_message(batch, run, label, path, cfg, modes, session, feed=None):
              f"Finish: oc.sh desk finish --run {run}", ""]
     for item in batch["items"]:
         address = target_of(item)
-        if address.get("role"):
+        if address.get("role") and not _desk_accepts_role(item, address):
             continue
         mode = records.mode_for(modes, item.get("program"))
+        prog_line = f"role:{address['role']}" if address.get("role") else (item.get("program") or address.get("target"))
         lines += [f"## {item['ref']} · {item.get('sender') or 'sender not supplied'}",
-                  f"Program: {item.get('program') or address.get('target')}",
+                  f"Program: {prog_line}",
                   f"Bar: {','.join(map(str, mode['bar']))} · Grill Me: {mode['grill']}",
                   "Pass this bar explicitly as --bar in every decision search.",
                   json.dumps(item, ensure_ascii=False), ""]
@@ -279,7 +341,7 @@ def _with_engine_store(engine_store, fn):
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat. When given --offer-token/--offer-role/--offer-batch, records offer in run.json, preallocates eid and first_input_uuid, executes CAS offering(T)->claimed(T) before calling start_seat(message_uuid=first_input_uuid) (starts no seat and marks run.json withdrawn if the row moved), and promotes claimed(T)->accepted(T) on launch success or released(T) on SeatError. Hand-started runs carry offer: null. Explicit dry run only prints the first message and writes nothing.,
+#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, accepts offered allocator own notices (sender_kind allocator, role:allocator) while keeping non-allocator role targets unaccepted, reads modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat with CAS offer tracking. Explicit dry run prints the first message and writes nothing.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None):
@@ -294,7 +356,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
     items = []
     for item in batch["items"]:
         target = target_of(item)
-        if target.get("role"):
+        if target.get("role") and not _desk_accepts_role(item, target):
             items.append({"ref": item["ref"], "accepted": False,
                           "why": f"role target ({target['role']}): answered by the Manager as before"})
         else:
@@ -443,21 +505,37 @@ def steer(argv):
 #   id=opc-memory@desk_steer_argv,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Builds oc.sh steer argv for a Desk ruling: refuses {role} targets with ValueError and appends '--sid <sid> --force' whenever item['sid'] or the parsed reply carries a session id (targeting an instance instead of socket:[ap:S]).,
+#   comment=Builds oc.sh steer argv for a Desk ruling: emits role:allocator for offered allocator own notices (refusing other role targets), emits socket:[ap:S] with optional --fallback-program and zero --sid/--force for socket targets, and retains legacy --sid --force only for legacy steer-string rows until L3 cleanup.,
 # ]
 def steer_argv(item, label, outcome, path):
     """Send a Desk ruling through the existing queue, including an idle-only native Conductor."""
     import oc_steer
     address = target_of(item)
     if address.get("role"):
-        raise ValueError("a role target stays with the Manager")
-    argv = [address["target"]]
+        if not _desk_accepts_role(item, address):
+            raise ValueError("a role target stays with the Manager")
+        argv = [f"role:{address['role']}"]
+    else:
+        argv = [address["target"]]
     if hasattr(oc_steer, "DESK_PERMISSION"):
         argv += ["--desk", label.split("-")[1]]
         argv += ["--asks"] if outcome == "returned" else ["--rules", "--under", oc_steer.DESK_PERMISSION]
     else:
         argv += ["--asks"]
     argv += ["--queue", "--record", "--file", str(path)]
+    if address.get("role"):
+        return argv
+    target = str(address.get("target") or "")
+    if target.startswith("socket:"):
+        if address.get("fallback_program"):
+            argv += ["--fallback-program", address["fallback_program"]]
+        if address.get("socket"):
+            argv += ["--socket", address["socket"]]
+        return argv
+    if target.startswith("session:"):
+        if address.get("fallback_program"):
+            argv += ["--fallback-program", address["fallback_program"]]
+        return argv
     if address.get("sid"):
         argv += ["--sid", address["sid"], "--force"]
     if address.get("socket"):
@@ -537,8 +615,10 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
     rid = f"DR-{day}-NNN" if args.dry_run else f"DR-{day}-{allocate(cfg, 'DR-' + day, day=day):03d}"
     outcome = draft["outcome"]
+    addr = target_of(item)
+    to_addr = f"role:{addr['role']}" if addr.get("role") else addr.get("target")
     to, voice = (("primary", "asks") if outcome == "to-manager" else
-                 (target_of(item).get("target"), "writes" if outcome == "returned" else "rules, under " + DESK_PERMISSION))
+                 (to_addr, "writes" if outcome == "returned" else "rules, under " + DESK_PERMISSION))
     ruling = records.build_ruling(draft, evaluation, item, ruling_id=rid, desk=run["desk"], run=run["run"],
         session=run.get("session") or "starting", to=to, label=f"{run['desk']} {voice}")
     ruling["grill"]["proxy_session"] = run.get("proxy_session")
