@@ -125,11 +125,16 @@ async def collect_session(host, session):
         # input on its next turn, with no await after the final recheck, so that journal is on disk first.
         with host.store.deferred():
             refusal = collection_refusal(session)
-            if refusal != session.record.get('collection_refusal'):
+            refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
+            if refusal_text != session.record.get('collection_refusal'):
                 # Logged once per change: a missing capability refuses this process, loudly.
-                if refusal:
-                    session.event('collection_refused', {'reason': refusal, 'execution_action': 'none; left running'})
-                session.update(collection_refusal=refusal)
+                if refusal_text:
+                    session.event('collection_refused', {
+                        'reason': refusal_text,
+                        'code': refusal['code'] if isinstance(refusal, dict) else None,
+                        'execution_action': 'none; left running',
+                    })
+                session.update(collection_refusal=refusal_text)
         blockers = settlement_blockers(session.record, require_native=True)
         # The first initialize omits the task level on a never-tasked process (2.1.299, 2.1.300).
         # Seed it with a repeat readback, never close on this first observation.

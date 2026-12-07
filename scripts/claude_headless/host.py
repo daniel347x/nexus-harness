@@ -5281,10 +5281,11 @@ class Host:
             session = self.sessions[sid]
             from .collection import collection_refusal
             refusal = collection_refusal(session)
+            refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
             return {**session.record, 'settled_age_seconds': (max(0, self.monotonic() - session.settled_since)
                 if session.settled_since is not None else None),
                 'collection_threshold_seconds': self.collection_threshold,
-                'collection_eligible': refusal is None, 'collection_refusal': refusal,
+                'collection_eligible': refusal is None, 'collection_refusal': refusal_text,
                 'collection_check_in_progress': session.collection_in_progress,
                 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, session.record)}
         record = self.store.get('sessions', sid)
