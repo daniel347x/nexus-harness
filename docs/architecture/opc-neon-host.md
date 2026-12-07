@@ -123,7 +123,7 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Fact | Producer and authority | Qualification |
 | --- | --- | --- |
 | Registered, starting, initializing, ready | `Runtime.launch`, `Native.setup`; host bookkeeping and ACP setup/config replies | Ready is setup readiness, not completion or a certified MCP tool catalog. |
-| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation` | Host intent and a native hook are separate witnesses. |
+| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation`, with `turned_generation` and `turn_started_by` (`input` for an admitted unresolved receipt or active response, otherwise `runtime`) | Host intent and a native hook are separate witnesses. |
 | Own turn idle, fully idle | Native `Stop` hook and its typed `fullyIdle` field | Idle alone does not prove empty background work, delivery or a positive prompt response. |
 | Background tasks and wake pending | `Transcript.background_settlement`, native task artifacts and `SYSTEM_MESSAGE` completion, `manage_task` observations, `Native.reconcile_background_tasks` | A matched completion can make a wake due; it does not prove the wake turn finished. |
 | Final response | Correlated ACP `session/prompt` response with `stopReason == end_turn` | Receipt completion also needs an exact native input consumption witness. |
@@ -153,6 +153,15 @@ across overlapping captures. An empty source committed nothing; a missing or sho
 capture after committed rows is a lost generation (`schedule_scan.lost`), never complete
 coverage. `prefix_through` meets `live_from - 1` only after the prefix and live suffix
 join. New executions start at their first step with no prefix debt.
+
+Each task carries its origin generation and an end reason. The task reconciler ends
+an earlier generation's unresolved transcript task as `died_with_generation` only
+when that generation's close or owner evidence proves its process absent. It stays
+visible as an ended task, but is neither running work nor a pending wake. Without
+that proof the task stays running and work coverage is unknown. A new generation
+that has run no turn is idle by construction; replayed rows do not start new work.
+Both host records store the lifecycle containers (`holds`, `items`, `close`, `release`).
+Claude's record writer clears its settled span for an unreleased standing hold.
 
 Protocol enums, hooks, process witnesses and strict transcript prefixes provide
 runtime-level evidence. The phase is their host projection, not a native single status

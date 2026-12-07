@@ -281,10 +281,11 @@ _TERMINAL_TASK_STATES = frozenset({
 
 
 def has_background_work(record):
-    """True when an Antigravity record has running background tasks or fully_idle is False."""
+    """True for running tasks or a non-idle native level; ended generation tasks are history, never live work."""
     tasks = record.get('tasks')
     items = tasks.get('items') if isinstance(tasks, dict) else None
-    return bool((isinstance(items, list) and items) or record.get('fully_idle') is False)
+    return bool((isinstance(items, list) and any(item.get('state', 'running') == 'running' for item in items))
+                or record.get('fully_idle') is False)
 
 
 def note_schedule(record, call, generation, cursor, *, source='hook'):
@@ -718,6 +719,16 @@ class Native:
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
     def save(self):
+        from session_card import _close
+        self.record.setdefault('holds', [])
+        self.record.setdefault('items', [])
+        self.record.setdefault('release', {
+            'generation': self.record['generation'], 'outstanding': [], 'released_at': None})
+        close = self.record.get('close')
+        if not isinstance(close, dict) or close.get('generation') != self.record['generation']:
+            self.record['close'] = _close(None, self.record['generation'])
+        self.record.setdefault('turn_started_by', None)
+        self.record.setdefault('turned_generation', None)
         if self.record.get('terminal_error'):
             self.record['terminal_error'] = terminal_error(self.record['terminal_error'])
         self.store.agy_put('execution', self.sid, self.record)
@@ -1307,11 +1318,23 @@ class Native:
     #   id=opc@agy_reconcile_background_tasks,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Reconcile transcript task starts and completions with manage_task observations and the Stop frontier; infer pending wakes from step ordering while preserving unknown task coverage and explicit native text fallbacks.,
+    #   comment=Reconcile task starts, completions and manage_task observations with the Stop frontier; bind every task to its origin generation, end a proved-absent earlier generation's task as died_with_generation, keep unproved earlier work unknown, and infer wakes only from live work.,
     # ]
     def reconcile_background_tasks(self, *, save=True):
-        """Reconcile committed transcript async starts/completions and manage_task items into record.tasks & wake_pending."""
+        """Reconcile generation-bound tasks and wakes; a replay never resurrects a witnessed-absent process's work."""
         generation = self.record.get('generation')
+        sources = {entry['generation']: entry for entry in self.store.agy_records('source', self.sid)
+                   if type(entry.get('generation')) is int}
+        history = {item['generation']: item for item in self.record.get('generation_history') or []
+                   if type(item.get('generation')) is int}
+
+        def absent(origin):
+            prior = history.get(origin) or {}
+            close = prior.get('close') or {}
+            evidence = prior.get('owner_evidence') or {}
+            return (close.get('state') == 'closed' or
+                    evidence.get('process_absent') is True and evidence.get('lock_held') is False)
+
         entries = sorted(
             (e for e in self.store.agy_records('native', self.sid) if e.get('generation') == generation),
             key=lambda e: (e.get('normalized') or {}).get('step_index', -1),
@@ -1320,11 +1343,15 @@ class Native:
         completed = {}
         latest_model_step = -1
         max_entry_step = -1
+        current_progress = False
         for entry in entries:
             norm = entry.get('normalized') or {}
             step = norm.get('step_index')
             if type(step) is not int:
                 continue
+            origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
+            if origin == generation and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE'):
+                current_progress = True
             if step > max_entry_step:
                 max_entry_step = step
             if (norm.get('type') == 'PLANNER_RESPONSE' and norm.get('source') == 'MODEL'
@@ -1338,11 +1365,11 @@ class Native:
                 if kind == 'native async start':
                     prev = started.get(tid)
                     if prev is None or step >= prev['step']:
-                        started[tid] = {'step': step, 'cursor': norm.get('cursor')}
+                        started[tid] = {'step': step, 'cursor': norm.get('cursor'), 'generation': origin}
                 elif kind == 'matching task completion':
                     prev = started.get(tid)
                     if prev is None or step >= prev['step']:
-                        started[tid] = {'step': step, 'cursor': norm.get('cursor')}
+                        started[tid] = {'step': step, 'cursor': norm.get('cursor'), 'generation': origin}
                     cstep = settlement.get('step_index')
                     if type(cstep) is int:
                         cprev = completed.get(tid)
@@ -1350,7 +1377,8 @@ class Native:
                             completed[tid] = {
                                 'step': cstep,
                                 'outcome': settlement.get('outcome') or 'finished',
-                                'cursor': settlement.get('cursor'),
+                                 'cursor': settlement.get('cursor'),
+                                 'generation': origin,
                             }
             comp = entry.get('task_completion')
             if isinstance(comp, dict) and isinstance(comp.get('task_id'), str):
@@ -1362,7 +1390,8 @@ class Native:
                         completed[tid] = {
                             'step': cstep,
                             'outcome': comp.get('outcome') or 'finished',
-                            'cursor': comp.get('cursor', norm.get('cursor')),
+                             'cursor': comp.get('cursor', norm.get('cursor')),
+                             'generation': origin,
                         }
 
         if self.record.get('fully_idle') is True:
@@ -1373,18 +1402,26 @@ class Native:
         cleared = self.record.get('tasks_cleared') or {}
 
         active_transcript = {}
+        earlier_unknown = False
         for tid, info in started.items():
             comp = completed.get(tid)
             if comp is not None and comp['step'] >= info['step']:
                 continue
+            origin = info['generation']
+            earlier = type(origin) is int and origin < generation
+            died = earlier and absent(origin)
+            if earlier and not died:
+                earlier_unknown = True
             cleared_step = cleared.get(tid)
-            if type(cleared_step) is int and cleared_step >= info['step']:
+            if not earlier and type(cleared_step) is int and cleared_step >= info['step']:
                 continue
-            if idle_step is not None and info['step'] <= idle_step:
+            if not earlier and idle_step is not None and info['step'] <= idle_step:
                 continue
             active_transcript[tid] = {
                 'id': tid,
-                'state': 'running',
+                'generation': origin,
+                'state': 'ended' if died else 'running',
+                'end_reason': 'died_with_generation' if died else None,
                 'source': 'transcript',
                 'start_step': info['step'],
                 'cursor': info['cursor'],
@@ -1397,6 +1434,23 @@ class Native:
             if not isinstance(item, dict) or not isinstance(item.get('id'), str):
                 continue
             tid = item['id']
+            if item.get('source') == 'transcript' and tid in started:
+                continue
+            item = dict(item, generation=item.get('generation', generation),
+                        end_reason=item.get('end_reason'))
+            if item.get('state') in _TERMINAL_TASK_STATES:
+                state = item['state']
+                item.update(state='ended', end_reason=(
+                    'failed' if state in ('failed', 'error') else
+                    'cancelled' if state in ('canceled', 'cancelled', 'killed') else 'finished'))
+            origin = item['generation']
+            if type(origin) is int and origin < generation:
+                if item.get('state') == 'ended' or absent(origin):
+                    item.update(state='ended', end_reason=item.get('end_reason') or 'died_with_generation')
+                else:
+                    earlier_unknown = True
+                merged.setdefault(tid, item)
+                continue
             if item.get('source') == 'transcript':
                 continue
             item_step = item.get('step_index')
@@ -1409,22 +1463,34 @@ class Native:
             merged.setdefault(tid, item)
 
         coverage = old_tasks.get('coverage', 'unknown')
-        if coverage == 'complete' and active_transcript:
+        running_transcript = {tid: item for tid, item in active_transcript.items() if item['state'] == 'running'}
+        if coverage == 'complete' and running_transcript:
             old_ids = {i.get('id') for i in old_items if isinstance(i, dict)}
-            if any(tid not in old_ids for tid in active_transcript):
+            if any(tid not in old_ids for tid in running_transcript):
                 coverage = 'unknown'
+        never_turned = (self.record.get('turned_generation') != generation
+                        and self.record.get('own_turn') == 'idle' and not current_progress
+                        and self.record.get('fully_idle') is None)
+        if earlier_unknown:
+            coverage = 'unknown'
+        elif never_turned and not any(item.get('state', 'running') == 'running' for item in merged.values()):
+            coverage = 'complete'  # No turn in this generation could have started native work.
 
         new_tasks = {'coverage': coverage, 'items': list(merged.values())}
 
         old_wake = self.record.get('wake_pending')
         own_turn = self.record.get('own_turn')
+        live_completions = {tid: info for tid, info in completed.items()
+                            if info.get('generation') == generation}
         if own_turn == 'running':
             new_wake = None
-        elif idle_step is not None and not any(info['step'] > idle_step for info in completed.values()):
+        elif never_turned and not earlier_unknown:
+            new_wake = False
+        elif idle_step is not None and not any(info['step'] > idle_step for info in live_completions.values()):
             new_wake = False
         elif any(info['outcome'] == 'finished' and info['step'] > latest_model_step
                  and (idle_step is None or info['step'] > idle_step)
-                 for info in completed.values()):
+                 for info in live_completions.values()):
             new_wake = True
         elif old_wake is True:
             new_wake = None
@@ -2750,7 +2816,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound native hook, reconcile transcript evidence, retain effective PostToolUse schedule hooks while the pre-tool handler accounts denials, and handle invocation and Stop work facts; durably retain the response, with callback emission acknowledged separately.,
+    #   comment=Retain and deduplicate a generation-bound native hook, reconcile transcript evidence, account schedule denials and effective post-hooks, attribute each PreInvocation to admitted input or the runtime and stamp its generation, then handle delivery and Stop work facts and durably retain the response.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         record = self.bound(execution_id, generation, binding)
@@ -2827,7 +2893,12 @@ class Runtime:
                         prior['invocation'] = copy.deepcopy(observed_invocation)
                     self.store.agy_put('call', sid, prior, call.get('id'))
                 elif event == 'PreInvocation':
-                    session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None)
+                    admitted = bool(session.record.get('active_response')) or any(
+                        receipt.get('generation') == generation and receipt.get('admitted')
+                        and not receipt.get('responded') for receipt in self.store.agy_records('receipt', sid))
+                    session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None,
+                                          turn_started_by='input' if admitted else 'runtime',
+                                          turned_generation=generation)
                     self.missing_hooks(session, cursor)
                     response = session.delivery.prepare(payload, key, continuity=source, watermark=cursor)
                 elif event == 'Stop':
@@ -3232,6 +3303,8 @@ class Runtime:
                 'protocol_unknown_reason': record.get('protocol_unknown_reason'),
                 'last_input_uuid': record.get('last_input_uuid'),
                 'owner_evidence': copy.deepcopy(evidence),
+                'close': copy.deepcopy(record.get('close')),
+                'release': copy.deepcopy(record.get('release')),
             })
             folder = Path(record['run_dir']).parent
             run = private_dir(folder / f'generation-{new_gen}')

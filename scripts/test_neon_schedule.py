@@ -192,6 +192,18 @@ def test_a_rerun_never_counts_twice(seat, tmp_path):
         shadow.close()
 
 
+def test_a_lost_earlier_capture_stays_unknown_even_when_a_later_capture_overlaps_it(seat):
+    runtime, session = seat
+    capture(session, 1, [planner()]).unlink()
+    capture(session, 2, [planner(), planner(1)], attached_from=1, attached_step=0)
+    session.record['generation'] = 2
+    session.transcript = Transcript(session.store, session.record)
+    session.save()
+    asyncio.run(runtime.scan_schedule_prefix(session))
+    assert session.record['schedule_scan']['lost'] == [1]
+    assert card(session)['schedule']['coverage'] == 'unknown'
+
+
 def test_a_prefix_merge_preserves_a_live_request_added_during_the_scan(seat, monkeypatch):
     runtime, session = seat
     session.record['schedule_scan'] = {'requests': {'4': 1}, 'prefix_through': -1, 'live_from': 4}
