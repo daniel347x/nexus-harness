@@ -228,7 +228,7 @@ def test_a_claude_fresh_worker(host, opencode, monkeypatch):
     assert host.sent == [with_boundary(sid, "[ap:SOCK]", oc_seat.dispatch_prompt(sid=sid, socket="[ap:SOCK]",
                                                                                  program="[ap:PROG]", lead=False))]
     assert f"🚀 WORKER {sid} · opus55 (anthropic/claude-opus-5-5#high · Claude Code on Max) · fresh" in out
-    assert "acknowledged by Claude" in out and "🔋 Max quota" in out
+    assert "🔋 Max quota" in out and "acknowledged by Claude" not in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                              # hints restored after the start
 
 

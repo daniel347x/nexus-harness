@@ -2311,11 +2311,92 @@ def prompt_labels(composed: dict) -> dict:
     return labels
 
 
+def _compact_quota_line(line: str) -> str:
+    """Keep utilization, account label, and actionable exhaustion/overage/warning fields; drop provenance noise."""
+    if not line.startswith("🔋 Max quota:"):
+        return line
+    body = line[len("🔋 Max quota:"):].strip()
+    kept: list[str] = []
+    for raw in body.split(" · "):
+        seg = raw.strip()
+        if not seg:
+            continue
+        if seg in ("api/oauth/usage", "Claude Code login", "annual native frame"):
+            continue
+        if seg.startswith(("as of ", "native as of ")):
+            continue
+        if seg in ("native overage rejected", "native overage unknown"):
+            continue
+        if seg.startswith("account "):
+            seg = re.sub(r"\s*\(login [^)]*\)$", "", seg)
+        elif seg.startswith("unknown (no rate-limit frame"):
+            seg = "unknown"
+        else:
+            seg = seg.replace(" (resets ?)", "")
+        kept.append(seg)
+    return "🔋 Max quota: " + " · ".join(kept) if kept else line
+
+
+def _claude_start_out(*, fork: bool = False) -> Callable[[str], None]:
+    """Filter Claude start chatter: compact the one quota line, hide routine parent fork-login prose, keep warnings."""
+    def _emit(line: str) -> None:
+        text = str(line)
+        if text.startswith("🔋 Max quota:"):
+            print(_compact_quota_line(text), flush=True)
+            return
+        if fork and text.startswith("🔑 fork login:") and " · parent:" in text and "labelled " not in text:
+            return
+        print(text, flush=True)
+    return _emit
+
+
+def _actionable_posture_lines(lines: list[str]) -> list[str]:
+    """Keep only actionable posture warnings on worker starts (never the routine band stamp line)."""
+    warnings = [line for line in lines if line.startswith("⚠️")]
+    if warnings:
+        return warnings
+    return [line for line in lines if "unreadable" in line or "failed" in line]
+
+
+def _is_fork_wait_chatter(line: str, fork: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if line.startswith(("⚙️ ", "🛫 ", "⏳ ")) and fork in line:
+        return True
+    if line.startswith((f"· {fork} turn ended", f"✅ {fork} done", f"· {fork} idle ·", f"✅ {fork} idle ·")):
+        return True
+    if re.match(r"^\s+excludes \$[0-9.]+ copied history\b", line):
+        return True
+    if re.match(r"^\s+turn\s+\d+:", line):
+        return True
+    if re.match(r"^\s+\+\d+ more turns · --all$", line):
+        return True
+    if line.startswith("   🍴 ") and "first-turn cache HIT:" in line and "MISS" not in line:
+        return True
+    if stripped == "---" or (len(stripped) >= 20 and set(stripped) == {"-"}):
+        return True
+    return False
+
+
+def _trim_fork_wait_output(captured: str, fork: str, report: str) -> str:
+    """Drop routine polling/turn/warm-cache chatter before a done fork's report; preserve warnings and report verbatim."""
+    report_first = report.splitlines()[0] if report else None
+    out: list[str] = []
+    in_report = False
+    for line in captured.splitlines():
+        if not in_report and report_first is not None and line == report_first:
+            in_report = True
+        if in_report or not _is_fork_wait_chatter(line, fork):
+            out.append(line)
+    return "\n".join(out) + ("\n" if out else "")
+
+
 # @beacon[
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start a quick Claude worker or helper with composed doctrine immutable labels maps and optional inline material. Preserve the preallocated first input and native on_id handoff; the first input's UUID is chosen before the send and its result boundary (oc_landing.result_boundary, P3 E1.3) is kept with the first-input record, its attribution line asked for in the input unless socket_result=False. Optionally emit session socket and agent to allocated immediately after registration before delivery. Existing quota cap parent and numbering owners stay unchanged.,
+#   comment=Start a quick Claude worker or helper with composed doctrine immutable labels maps and optional inline material. Preserve the preallocated first input and native on_id handoff; the first input's UUID is chosen before the send and its result boundary (oc_landing.result_boundary, P3 E1.3) is kept with the first-input record, its attribution line asked for in the input unless socket_result=False. Prints one compact quota line and the worker header, omitting routine acknowledged-delivery chatter while warning on unacknowledged delivery. Optionally emit session socket and agent to allocated immediately after registration before delivery. Existing quota cap parent and numbering owners stay unchanged.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2386,10 +2467,9 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                               prompt=first["text"],
                               role="helper" if helper else "worker", cwd=QUICK_DIR, **provenance, agent=agent,
                               context_target=target, labels=labels, execution_id=eid, on_id=announce,
-                              stamp=first["stamp"], message_uuid=first["message_id"])
-    print(f"   first message {res['message_uuid'][:8]} · "
-          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
-          flush=True)
+                              out=_claude_start_out(), stamp=first["stamp"], message_uuid=first["message_id"])
+    if not res["acknowledged"]:
+        print(f"   ⚠️ first message {res['message_uuid'][:8]} · accepted and durable, not yet acknowledged", flush=True)
     return eid
 
 
@@ -2397,7 +2477,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias only for ordinary program work; standing background and their helper roles refuse before first-input writes or host contact. Preserve exact input attribution file-only result mode composition and native ownership; retry only a typed closed never-written MCP preload failure and publish only the ready execution.,
+#   comment=Launch the host-only Neon alias only for ordinary program work; standing background and their helper roles refuse before first-input writes or host contact. Preserve exact input attribution file-only result mode composition and native ownership; prints the one worker header and warns only on non-accepted first-input delivery; retry only a typed closed never-written MCP preload failure and publish only the ready execution.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
@@ -2531,8 +2611,9 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
-    print(f"   registered · first message {first['message_id']} · {oc_agy.receipt_state(receipt)} "
-          "(durable admission and native consumption are separate)", flush=True)
+    state = oc_agy.receipt_state(receipt)
+    if state not in ("accepted", "consumed"):
+        print(f"   ⚠️ first message {first['message_id'][:8]} · {state}", flush=True)
     return eid
 
 
@@ -3843,7 +3924,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=The one Manager fork entry routes the actual calling runtime: native Neon uses its transported current-call binding and the existing native fork, packet Result and bell; Claude and OpenCode retain their role/call/context proofs and in-lock claims. Preserve model/level inheritance, exact title words and runtime-local login handling; Neon context remains advisory.,
+#   comment=The one Manager fork entry routes the actual calling runtime: native Neon uses its transported current-call binding and the existing native fork, packet Result and bell; Claude and OpenCode retain their role/call/context proofs and in-lock claims. Emits one compact quota line and one concise fork header (id, model, title, receipt/result), hiding routine parent-login and acknowledged-delivery chatter while keeping warnings. Preserve model/level inheritance, exact title words and runtime-local login handling; Neon context remains advisory.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
@@ -3961,8 +4042,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
 
     def announce(execution_id: str, _record: dict) -> None:
         started.append(execution_id)
-        print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {execution_id} · fork of {me} (Manager-Session-"
-              f"{session}) · {choice['model_ref']} · Claude Code on Max · {title}"
+        print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {execution_id} · {choice['model_ref']} · {title}"
               + (f" · {'receipt' if forklift else 'result'} {receipt}" if receipt else ""), flush=True)
         savers.append(oc_fork_packet.save_when_ready(pending, execution_id, texts))
 
@@ -3981,8 +4061,9 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
         with claude_hints():
             res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
                                   role="worker", cwd=record["cwd"], **provenance, labels=labels, execution_id=eid,
-                                  on_id=announce, fork_from=me, fork_self_binding=binding, host=host,
-                                  precheck=precheck, stamp=send_stamp_for("launch", leg=1),
+                                  on_id=announce, out=_claude_start_out(fork=True), fork_from=me,
+                                  fork_self_binding=binding, host=host, precheck=precheck,
+                                  stamp=send_stamp_for("launch", leg=1),
                                   **({"login": login} if login is not None else {}))
     except (SystemExit, oc_backend.SeatError) as e:
         if not started:
@@ -3998,9 +4079,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
                 if receipt:
                     drop_fork_receipt(receipt)
         raise
-    print(f"   first message {res['message_uuid'][:8]} · "
-          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
-          flush=True)
+    if not res["acknowledged"]:
+        print(f"   ⚠️ first message {res['message_uuid'][:8]} · accepted and durable, not yet acknowledged", flush=True)
     return ManagerFork(eid, call, background, savers[0] if savers else None)
 
 
@@ -4008,7 +4088,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
 #   id=oc-seat@_start_manager_fork_agy,
 #   slice_labels=opc-manager,opc-claude-seats,
 #   kind=ast,
-#   comment=Adapt the Manager fork entry to the native owner: bind the invocation and immutable title/kind, resolve explicit versus inherited thinking levels, claim once, then reuse native fork, packet, Result and exact first-input receipt. No transcript search or second fork engine.,
+#   comment=Adapt the Manager fork entry to the native owner: bind the invocation and immutable title/kind, resolve explicit versus inherited thinking levels, claim once, then reuse native fork, packet, Result and exact first-input receipt. Prints one concise fork header (id, model, title, receipt/result) and warns only on non-accepted first-input delivery. No transcript search or second fork engine.,
 # ]
 def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None, variant: str | None,
                             model: str | None, row: str | None, login: str | None, env: dict) -> "ManagerFork":
@@ -4076,9 +4156,8 @@ def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None,
             launched = True
             claims[call]["state"] = "allocated"
             save()
-            print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {eid} · fork of {me} "
-                  f"(Manager-Session-{session}) · {choice['model_ref']} · Antigravity · {title}"
-                  + (f" · result {receipt}" if receipt else ""), flush=True)
+            print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {eid} · {choice['model_ref']} · {title}"
+                  + (f" · {'receipt' if forklift else 'result'} {receipt}" if receipt else ""), flush=True)
             texts = {oc_fork_packet.LAUNCH_DOCTRINE: launch_doctrine(
                 sid=eid, session=session, title=title, forklift=forklift, bell=bell, runtime="antigravity")}
             saver = oc_fork_packet.save_when_ready(pending, eid, texts)
@@ -4095,7 +4174,9 @@ def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None,
             print(f"⚠️ the fork or first-input outcome is unknown: inspect {eid}; no launch or Send was repeated.",
                   flush=True)
         raise
-    print(f"   first message {mid[:8]} · {oc_agy.receipt_state(ack)}", flush=True)
+    ack_state = oc_agy.receipt_state(ack)
+    if ack_state not in ("accepted", "consumed"):
+        print(f"   ⚠️ first message {mid[:8]} · {ack_state}", flush=True)
     return ManagerFork(eid, call, background, saver)
 
 
@@ -5565,7 +5646,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. A fresh seat whose job names a standing pack (*standing-pack.md) gets no default map unless --map or --map-levels; --map-levels N assigns the maps' reading levels 1 to N. Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
+#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. A fresh seat whose job names a standing pack (*standing-pack.md) gets no default map unless --map or --map-levels; --map-levels N assigns the maps' reading levels 1 to N. Prints only actionable posture warnings on worker starts (never the routine band stamp line). Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5776,11 +5857,11 @@ def cmd_quick(a) -> int:
                         mapped, _ = resolve_worker_ladder(role_box["role"], row, pol)
                         if mapped:
                             warning_ladder = mapped
-            for posture_line in posture.posture_lines(
+            for posture_line in _actionable_posture_lines(posture.posture_lines(
                     [(warning_ladder, "worker", model or posture.model_of_agent(agent))],
                     flag="--agent", closure=closure, company_facing=company,
                     **({"ladders": cached_ladders, "cash_routes": cached_cash, "ladders_source": cached_source}
-                       if cached_ladders is not None else {})):
+                       if cached_ladders is not None else {}))):
                 print(posture_line, flush=True)
         rec = getattr(a, "_receipt", None)
 
@@ -5873,7 +5954,7 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, reports allocation, then sends the first prompt under existing admission and under a msg_ id minted before the send, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for. A pre-pass reads once for later native forks rather than creating an sb base.,
+#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, prints one concise worker header before delivery, then sends the first prompt under existing admission and under a msg_ id minted before the send, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for. A pre-pass reads once for later native forks rather than creating an sb base.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -5935,7 +6016,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
         if allocated is not None:
             allocated(session=sid, socket=socket, agent=agent)
         print(f"🚀 {'LEAD SEAT' if lead else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(explicit, agent)}) · "
-              f"fresh, no seat base · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
+              f"fresh · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
         mid = new_message_id(time.time() * 1000)        # the input id, chosen before the send (P3 E1.3)
         boundary, asks = result_stamp(sid, socket, mid, None)
         first = record_first_input(sid, "opencode", dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead,
@@ -5950,7 +6031,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
 #   id=oc-seat@start_dispatch_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Starts a fresh Claude Code Max seat with the cast prompt and launch stamp, adding PLAN THEN READ to a pre-pass's first message. Its first input's UUID is chosen before the send and its result boundary (P3 E1.3, result_stamp) kept with the first-input record, the attribution line asked for in the input. The native owner admits and acknowledges the launch, and optional allocated(session, socket, agent) fires at registration before delivery. Labels and record fields through engine.meta.vocab, with the line.,
+#   comment=Starts a fresh Claude Code Max seat with the cast prompt and launch stamp, adding PLAN THEN READ to a pre-pass's first message. Its first input's UUID is chosen before the send and its result boundary (P3 E1.3, result_stamp) kept with the first-input record, the attribution line asked for in the input. Prints one compact quota line and one concise header, omitting routine acknowledged-delivery chatter while warning on unacknowledged delivery. The native owner admits and acknowledges the launch, and optional allocated(session, socket, agent) fires at registration before delivery. Labels and record fields through engine.meta.vocab, with the line.,
 # ]
 def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                           model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -5984,7 +6065,7 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
     def announce(execution_id: str, _record: dict) -> None:
         if allocated is not None:
             allocated(session=execution_id, socket=socket, agent=agent)
-        print(f"🚀 {who} {execution_id} · {agent} ({choice['model_ref']} · Claude Code on Max) · fresh, no seat base · "
+        print(f"🚀 {who} {execution_id} · {agent} ({choice['model_ref']} · Claude Code on Max) · fresh · "
               f"socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
 
     mid = str(uuid.uuid4())                             # the input UUID, chosen before the send (P3 E1.3)
@@ -5997,11 +6078,10 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
         res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
                               prompt=first["text"],
                               role="worker", cwd=CAST_CWD, **provenance, agent=agent, context_target=target,
-                              labels=labels, execution_id=eid, on_id=announce,
+                              labels=labels, execution_id=eid, on_id=announce, out=_claude_start_out(),
                               stamp=first["stamp"], message_uuid=first["message_id"])
-    print(f"   first message {res['message_uuid'][:8]} · "
-          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
-          flush=True)
+    if not res["acknowledged"]:
+        print(f"   ⚠️ first message {res['message_uuid'][:8]} · accepted and durable, not yet acknowledged", flush=True)
     return eid
 
 
@@ -6813,7 +6893,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 #   id=oc-seat@fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Manager fork bell requires a leading receipt and populated Programs block, allowing healthy restated narrative without ROUTE or Worker metadata. A zero-tool native fork gets one continuation; re-arms wait on its existing receipt UUID. Retain launch lookup, RING, handover and Inbox claims.,
+#   comment=The Manager fork bell requires a leading receipt and populated Programs block, allowing healthy restated narrative without ROUTE or Worker metadata. Strips routine polling, turn-ended, and warm cache-HIT chatter before a done fork's report while keeping warnings, cache misses, and full non-done diagnostics. A zero-tool native fork gets one continuation; re-arms wait on its existing receipt UUID. Retain launch lookup, RING, handover and Inbox claims.,
 # ]
 def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
               keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic,
@@ -6847,21 +6927,35 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             bell = _ring_on(fork, caller, keep_others=keep_others, force=force)
             if bell.refused:
                 return oc_backend.EXIT_HANDED_OVER
+        import contextlib
+        import io
         final: list[str] = []
         native = oc_backend.is_agy_handle(fork)
         message_uuid = None
         while True:
-            if native:
-                code = oc_agy.wait_turn(fork, max_s=max(0, max_s - (clock() - t0)),
-                                       superseded=bell.handed_over if bell else None,
-                                       tail=FORK_RESULT_TAIL, result_text=final, message_uuid=message_uuid)
-            else:
-                code = wait_any(fork, max_s, bell.handed_over if bell else None,
-                                tail=FORK_RESULT_TAIL, result_text=final)
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    if native:
+                        code = oc_agy.wait_turn(fork, max_s=max(0, max_s - (clock() - t0)),
+                                               superseded=bell.handed_over if bell else None,
+                                               tail=FORK_RESULT_TAIL, result_text=final, message_uuid=message_uuid)
+                    else:
+                        code = wait_any(fork, max_s, bell.handed_over if bell else None,
+                                        tail=FORK_RESULT_TAIL, result_text=final)
+            except BaseException:
+                if partial := buf.getvalue():
+                    print(partial, end="", flush=True)
+                raise
+            captured = buf.getvalue()
             report = final[-1].strip() if final else ""
             header = FORK_REPORT.match(report)
             reported = bool(header and PROGRAMS_BLOCK.search(report, header.end()))
             if not native or code != oc_backend.EXIT_DONE or reported or message_uuid is not None:
+                shown = (_trim_fork_wait_output(captured, fork, report)
+                         if (code == oc_backend.EXIT_DONE and reported) else captured)
+                if shown:
+                    print(shown, end="" if shown.endswith("\n") else "\n", flush=True)
                 break
             # A new input, not a replay of the fork or its first Send. Its stable UUID
             # makes another doorbell observe the same one-time continuation.
@@ -6871,12 +6965,18 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             labels = record.get("labels") or {}
             message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{fork}:manager fork plan continuation"))
             if labels.get("fork_source") != "manager":
+                if captured:
+                    print(captured, end="" if captured.endswith("\n") else "\n", flush=True)
                 break
             if oc_agy.call(host, "receipt", execution_id=fork, message_uuid=message_uuid) is not None:
                 continue  # Admission can precede prompt(): follow the existing input, never send it again.
             if coverage.get("state") != "observed" or (coverage.get("counts") or {}).get("PreToolUse") != 0:
+                if captured:
+                    print(captured, end="" if captured.endswith("\n") else "\n", flush=True)
                 break
             if bell and (gone := bell.handed_over()):
+                if captured:
+                    print(captured, end="" if captured.endswith("\n") else "\n", flush=True)
                 print(gone, flush=True)
                 return oc_backend.EXIT_HANDED_OVER
             print(f"↪ {fork} ended with no tool calls and no report; continuing once.", flush=True)
