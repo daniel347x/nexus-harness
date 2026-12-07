@@ -47,9 +47,24 @@ def detail_of(meta, row: dict) -> dict:
         # P3 rev 2.5 E2.1 (B5): no launcher stamps an OpenCode Manager, so its class is derived from the one Manager
         # test, oc_running.is_manager_session (its agent, and no ownership stamp), never from a title
         cls = "manager"
-    program = row.get("program")
-    p = index.program(meta.store, program) if program else None
-    return {"class": cls, "program": program, "program_status": (p or {}).get("status")}
+    # its program's state is never the raw meta_programs.status column: the judgment reads program_state (F1)
+    return {"class": cls, "program": row.get("program")}
+
+
+# @beacon[
+#   id=engine-meta-items@program_state,
+#   slice_labels=opc-program-core,opc-watch-items,
+#   kind=ast,
+#   comment=End audit 2 F1 (V2FQPR): the program state the watch's default judgment reads is Program Core's one status rule, the indexed ProgramView.status (Meta.program: lifecycle, seal, pause, card verdict, open work), never the raw meta_programs.status column. None while the program is not indexed or its view cannot be read, never a manufactured done or sealed; no cold source read from the keeper's pass.,
+# ]
+def program_state(meta, program: str | None) -> str | None:
+    """Program Core's derived state for ``program`` (``Meta.program(...).status``), or None: not indexed, unreadable."""
+    if not program or index.program(meta.store, program) is None:
+        return None
+    try:
+        return meta.program(program).status
+    except Exception:  # noqa: BLE001 — an unreadable state is no state: never done or sealed
+        return None
 
 
 def _released_at(hold: dict) -> float | None:
@@ -59,16 +74,20 @@ def _released_at(hold: dict) -> float | None:
     return float(released) if isinstance(released, (int, float)) and not isinstance(released, bool) else None
 
 
-def facts_of(meta, entry: dict) -> dict | None:
+def facts_of(meta, entry: dict, states: dict | None = None) -> dict | None:
     """Meta's facts for one watch row's judgment (P3 §4.5, L4; §4.6): its session's class (B5 for OpenCode), its
-    program's Program Core state (status, version) and current Conductor with its liveness, whether a hold stands, its
-    last native boundary (the card's ``turn.boundary_at``; an OpenCode session's own update time), a ``stays`` release
-    naming the item, and the owner evidence the host's current item names. None: its subject is no indexed session."""
+    program's Program Core state (``program_state``, the derived status; ``states`` shares one reading per program in
+    a pass) with its index version and current Conductor's liveness, whether a hold stands, its last native boundary
+    (the card's ``turn.boundary_at``; an OpenCode session's own update time), a ``stays`` release naming the item, and
+    the owner evidence the host's current item names. None: its subject is no indexed session."""
     row = index.session(meta.store, entry["item"]["key"][0])
     if row is None:
         return None
     own = detail_of(meta, row)
     program = own["program"] or (entry["item"].get("detail") or {}).get("program")
+    states = {} if states is None else states
+    if program not in states:
+        states[program] = program_state(meta, program)
     p = index.program(meta.store, program) if program else None
     conductor = (p or {}).get("conductor")
     known = index.session(meta.store, conductor) if conductor else None
@@ -82,7 +101,7 @@ def facts_of(meta, entry: dict) -> dict | None:
     current = next((i for i in card.get("items") or () if isinstance(i, dict)
                     and list(i.get("key") or ()) == list(entry["item"]["key"])), None)
     evidence = (current or entry["item"]).get("detail") or {}
-    return {"class": own["class"], "program": program, "program_status": (p or {}).get("status"),
+    return {"class": own["class"], "program": program, "program_status": states[program],
             "version": (p or {}).get("version"), "conductor": conductor,
             "conductor_live": bool(conductor) and (known is None or _live(known)),
             "held": any(h.get("released") is None for h in holds),
@@ -96,18 +115,18 @@ def facts_of(meta, entry: dict) -> dict | None:
 #   id=engine-meta-items@judge,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.5 (L4), each keeper pass after tx B: Meta's facts for every new watch row whose subject is a session, and for OpenCode's own items in any state (the keeper's deadline abort reads fresh facts), handed to the watch owner's judge, which judges the default again when its program's state or the session's facts changed, at a reopen and at the 24-hour step. Local index reads only; no host read.,
+#   comment=P3 rev 2.5 §4.5 (L4), each keeper pass after tx B: Meta's facts for every new watch row whose subject is a session, and for OpenCode's own items in any state (the keeper's deadline abort reads fresh facts), handed to the watch owner's judge, which judges the default again when its program's derived state (program_state: card, seal, pause, open work; end audit 2 F1) or the session's facts changed, at a reopen and at the 24-hour step. Indexed reads only, one program view per program a pass; no host read.,
 # ]
 def judge(meta, now: float) -> list[int]:
     """Hand the watch owner Meta's facts for the rows it judges → the rows it judged again."""
-    facts = {}
+    facts, states = {}, {}
     for entry in indexed(meta.store):
         subject, reason = entry["item"]["key"][0], entry["item"]["reason"]
         if entry["source"] == "census":
             continue
         if entry["state"] != "new" and not (str(subject).startswith("ses_") and reason in CORE_REASONS):
             continue
-        found = facts_of(meta, entry)
+        found = facts_of(meta, entry, states)
         if found is not None:
             facts[entry["n"]] = found
     return judge_rows(meta.store, facts, at=now)

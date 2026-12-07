@@ -139,7 +139,7 @@ flowchart LR
     H -->|"hold_orphaned after two passes without a claim or ending record"| IT
     CEN["Daily census: standing item raise / clear --json"] --> WQ
     IT --> WQ["watch role: seats_items and seats_item_keys<br/>disposed keys stay indexed until their cause ends"]
-    TXB -->|"after tx B: facts per row (class, program state, Conductor, holds, boundary)"| JD["watch.judge: the default judged again;<br/>part 2's final-close deadline"]
+    TXB -->|"after tx B: facts per row (class, derived program state, Conductor, holds, boundary)"| JD["watch.judge: the default judged again;<br/>part 2's final-close deadline"]
     JD --> WQ
     WQ -->|"items nudge, 30 min undisposed"| WS["Existing watch holder"]
     WS -->|"close / stay / release, typed watch_seat item:N"| HOST
@@ -191,9 +191,11 @@ kind. Its holder alone disposes items through `oc.sh standing item watch`; host
 refusals leave the item new.
 
 A row's default is not fixed at intake (P3 rev 2.5, L4): after tx B, Meta hands
-`watch.judge` its facts for each new row (the session's class, its program's status,
-version and Conductor, its holds and last native boundary), and the owner judges the
-default again when they change, at a reopen and at the 24-hour step. An `owner` card
+`watch.judge` its facts for each new row (the session's class; its program's state as
+Program Core derives it, `ProgramView.status` through `items.program_state`, never the
+raw `meta_programs.status` column, and none while unreadable; its version and Conductor;
+its holds and last native boundary), and the owner judges the default again when they
+change, at a reopen and at the 24-hour step. An `owner` card
 goes to the session's nearest live owner: a job's live Conductor through oc_steer's
 program relay, labelled `Standing seats writes:`; else the Manager on duty; a
 Manager's to the Desk, else Dan. It names the terminal act (`oc.sh seat close ‹id›
