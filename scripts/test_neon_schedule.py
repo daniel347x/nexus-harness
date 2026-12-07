@@ -180,6 +180,8 @@ def test_a_rerun_never_counts_twice(seat, tmp_path):
     reference = source_at(tmp_path, session.record, [planner(), planner(1)])
     runtime.reconcile_owned(session.view(reference))
     before = copy.deepcopy(session.record['schedule_scan'])
+    assert before['requests'] == {'0': 1, '1': 1}
+    assert before['live_from'] == 0
     runtime.reconcile_owned(session.view(reference))
     assert session.record['schedule_scan'] == before
     shadow = ShadowStore(session.store.root / 'host.sqlite3')

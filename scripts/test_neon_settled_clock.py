@@ -54,7 +54,9 @@ def test_the_settling_write_sets_the_span_and_an_unrelated_write_preserves_it(se
 
 def test_a_hold_clears_the_span_and_release_starts_a_new_one(seat):
     _runtime, session, now, _reference = seat
-    session.record['holds'] = [{'class': 'tenure', 'ref': 'fixture', 'released': None}]
+    from session_card import decider, hold
+    session.record['holds'] = [hold('tenure', 'fixture', admitted_at=1,
+                                    admitted_by=decider('session', 'fixture'))]
     session.save()
     assert session.record['settled_since'] is None
     now[0] = 250
@@ -145,7 +147,8 @@ def test_the_stored_containers_exist_on_both_records(seat):
     cc.settled_since, cc.settlement_probe = None, None
     cc.update()
     assert all(name in cc.record for name in ('holds', 'items', 'close', 'release'))
-    cc.record['holds'] = [{'class': 'tenure', 'ref': 'fixture', 'released': None}]
+    from session_card import decider, hold
+    cc.record['holds'] = [hold('tenure', 'fixture', admitted_at=1, admitted_by=decider('session', 'fixture'))]
     cc.update()
     assert cc.record['settled_since'] is None
 
