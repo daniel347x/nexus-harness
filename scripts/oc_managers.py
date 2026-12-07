@@ -1089,19 +1089,69 @@ def reaping_health(standing: dict | None, *, health: dict | None = None) -> dict
                     f" · watch items {queue.get('items_open', 'unknown')} · oldest {age}"}
 
 
+def _compact_store_item(item: dict) -> dict:
+    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    out = {
+        "key": item.get("key"),
+        "reason": item.get("reason"),
+        "raised_at": item.get("raised_at"),
+        "owner": detail.get("owner"),
+        "disposed": item.get("disposed"),
+    }
+    val = detail.get("value")
+    if isinstance(val, (int, float, str)):
+        out["value"] = val
+    elif detail.get("duration_seconds") is not None:
+        out["duration_seconds"] = detail["duration_seconds"]
+    line = detail.get("line")
+    if line is not None:
+        out["line"] = line
+    return out
+
+
 # @beacon[
 #   id=oc-managers@stores_health,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Read only the census's newest stored report for the Stores line; a result older than 36 hours reads stale. Never measure a store or contact the watch intake from the Manager directory.,
+#   comment=Read only the census's newest stored report and return a compact summary (line, at, revision, counts, open items, raised/cleared keys) without the full lines or entries arrays; a result older than 36 hours reads stale. Never measure a store or contact the watch intake from the Manager directory.,
 # ]
 def stores_health() -> dict:
-    """The census owns measurement and items; the Manager directory only reads its last report."""
+    """The census owns measurement and items; the Manager directory only reads a compact summary of its last report."""
     try:
         import oc_census
-        return oc_census.status()
+        raw = oc_census.status()
     except Exception:
         return {"line": "Stores: unavailable, census report could not be read"}
+    if not isinstance(raw, dict):
+        return {"line": "Stores: unavailable, census report could not be read"}
+    items = raw.get("items") or []
+    raised = raw.get("raised") or []
+    cleared = raw.get("cleared") or []
+    lines = raw.get("lines") or []
+    entries = raw.get("entries") or []
+    crossed = len({item["key"][0] for item in items if isinstance(item, dict) and item.get("key")})
+    out: dict = {"line": raw.get("line") or "Stores: unavailable"}
+    if raw.get("at") is not None:
+        out["at"] = raw["at"]
+    if raw.get("revision") is not None:
+        out["revision"] = raw["revision"]
+    out["counts"] = {
+        "lines": len(lines),
+        "entries": len(entries),
+        "crossed": crossed,
+        "items": len(items),
+        "raised": len(raised),
+        "cleared": len(cleared),
+    }
+    out["items"] = [_compact_store_item(i) for i in items if isinstance(i, dict)]
+    out["raised"] = [i["key"] if isinstance(i, dict) and "key" in i else i for i in raised]
+    out["cleared"] = list(cleared)
+    if raw.get("source_errors"):
+        out["source_errors"] = raw["source_errors"]
+    intake_err = (raw.get("intake") or {}).get("error") if isinstance(raw.get("intake"), dict) else None
+    if intake_err:
+        out["intake_error"] = intake_err
+    return out
 
 
 # @beacon[
