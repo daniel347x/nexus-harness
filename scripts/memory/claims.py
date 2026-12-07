@@ -719,7 +719,7 @@ def _start_run(args, cfg):
 
 # @beacon[
 #   id=memory-claims@cmd_claims_run,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
 #   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; builds Eastern-day digests filled helper prompts and HEAD inventory launches the explicitly configured frontier seat and reports SeatError as exit three without retry.,
 # ]

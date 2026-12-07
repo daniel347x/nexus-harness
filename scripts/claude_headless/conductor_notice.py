@@ -124,7 +124,7 @@ def compose(record, program, recipient):
 
 # @beacon[
 #   id=opc@ConductorNotices,
-#   slice_labels=opc-claude-restart,
+#   slice_labels=opc-claude-restart,opc-addressing,
 #   kind=ast,
 #   comment=After a verified account switch, delivers each staged program's notice once to its CURRENT Conductor on either backend: recipient/id/text recorded before any send, exact Claude receipt or OpenCode prompt evidence reconciled first, ended Claude Conductors resumed through resume_snapshot's single-writer guards, never a Manager and never a generation still on the old login.,
 # ]

@@ -376,7 +376,7 @@ from engine.meta.rules import current_conductor as _meta_current_conductor  # no
 
 # @beacon[
 #   id=oc-common@current_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
 #   kind=ast,
 #   comment=Resolve a program's current Conductor across OpenCode, Claude and Antigravity rows (R9): handles an agy- newest bound row read-only via oc_agy.state until engine.meta.rules.current_conductor learns Antigravity liveness, and delegates every other row to engine.meta.rules.current_conductor without reading Workflowy twice.,
 # ]

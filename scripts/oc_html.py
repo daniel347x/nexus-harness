@@ -477,7 +477,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 
 # @beacon[
 #   id=oc-html@open_report,
-#   slice_labels=opc-html-report,opc-basic,
+#   slice_labels=opc-html-report,opc-basic,opc-addressing,
 #   kind=ast,
 #   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]

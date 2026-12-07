@@ -113,6 +113,12 @@ def allocate(cfg, key, *, day=None):
         return highest + 1
 
 
+# @beacon[
+#   id=opc-memory@desk_target_of,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
+#   kind=ast,
+#   comment=Parses an inbox item's reply/program/sid syntax (role:, program:, socket:, or 'oc.sh steer ... --sid ...') into {role} or {target, sid, socket} without executing the reply string.,
+# ]
 def target_of(item):
     """Normalize the inbox's address syntax without executing its command text."""
     reply = str(item.get("reply") or "")
@@ -323,6 +329,12 @@ def steer(argv):
     return int(rc or 0), buf.getvalue()
 
 
+# @beacon[
+#   id=opc-memory@desk_steer_argv,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
+#   kind=ast,
+#   comment=Builds oc.sh steer argv for a Desk ruling: refuses {role} targets with ValueError and appends '--sid <sid> --force' whenever item['sid'] or the parsed reply carries a session id (targeting an instance instead of socket:[ap:S]).,
+# ]
 def steer_argv(item, label, outcome, path):
     """Send a Desk ruling through the existing queue, including an idle-only native Conductor."""
     import oc_steer

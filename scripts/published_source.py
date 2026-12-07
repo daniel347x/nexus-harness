@@ -670,6 +670,12 @@ def _git_common_checkout(origin_dir: Path) -> Path | None:
     return None
 
 
+# @beacon[
+#   id=opc-source@stable_entry,
+#   slice_labels=opc-runtime-code,opc-addressing,
+#   kind=ast,
+#   comment=Canonical resolver mapping a relative path (such as 'scripts/oc.sh') from any materialized runtime snapshot or worktree back to the canonical checkout path that re-enters source_entry.sh -> latest published origin/main instead of pinning a snapshot SHA.,
+# ]
 def stable_entry(relative_path: str, *, origin: str | Path) -> Path:
     """Resolve a stable canonical checkout entry path from a bound snapshot or any checkout/worktree."""
     ident = identity_from_file(origin)

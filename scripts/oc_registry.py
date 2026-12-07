@@ -834,6 +834,12 @@ async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason
     return result
 
 
+# @beacon[
+#   id=oc-registry@register,
+#   slice_labels=opc-basic,opc-program-core,opc-addressing,
+#   kind=ast,
+#   comment=Manual Conductor registration path allocating the next row number from full history. Currently splits session_id as 'claude' if cc- else 'opencode', misclassifying agy- sessions.,
+# ]
 async def register(wf, program, *, session_id=None, authority, action="resume", human_present=True, briefs=(),
                    model=None, variant=None):
     """The manual startup path: allocate from full history, append one live row."""

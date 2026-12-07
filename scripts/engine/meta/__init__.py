@@ -1857,7 +1857,7 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@program,
-    #   slice_labels=opc-engine,opc-program-core,
+    #   slice_labels=opc-engine,opc-program-core,opc-addressing,
     #   kind=ast,
     #   comment=Read one program from the index or its sources when fresh or unindexed. Join indexed members, freshly discovered sessions and History-pruned members through shared ownership rules, with linked-index coverage qualifying cold membership. Return records, tenures, legs and optional shape without persisting fresh source answers.,
     # ]
@@ -2598,7 +2598,7 @@ def _gone(sid: str, backend: str) -> dict:
 
 # @beacon[
 #   id=engine-meta@_state,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-addressing,
 #   kind=ast,
 #   comment=Project Meta session rows into ended, busy, waiting, idle or UNKNOWN. Silent coverage is unknown for every backend; not-offered coverage is unknown specifically for Antigravity. Native rows delegate to _agy_state; non-native unread phases remain unknown rather than idle.,
 # ]
@@ -2624,7 +2624,7 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
 
 # @beacon[
 #   id=engine-meta@_agy_state,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-addressing,
 #   kind=ast,
 #   comment=Project Antigravity stored cards into Meta state: archived or missing records end; gone owners remain busy without positively released occupancy, otherwise settled done ends and faults need attention. Owned waiting, attention and unknown stay distinct from busy and idle. These are stored source facts, not a fresh process-exit observation.,
 # ]
@@ -2703,6 +2703,12 @@ def _whole(floor) -> str:
     return "whole from the beginning" if n == 0 else f"whole since {_iso(n / 1000)}" if n else "not known whole"
 
 
+# @beacon[
+#   id=engine-meta@calling_session,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Reads the calling session id from CC_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID only; currently omits AGY_CONTEXT_EXECUTION_ID (same gap in oc_switchboard._caller).,
+# ]
 def calling_session() -> str | None:
     """The session this process runs in, as its runtime names it (CC_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID): the
     one reading of "the caller" (``session(None)``, the Switchboard's waits)."""

@@ -74,6 +74,12 @@ def _group(row):
     return 'standalone', None
 
 
+# @beacon[
+#   id=opc@observer_recovery_route,
+#   slice_labels=opc-basic,opc-claude-restart,opc-addressing,
+#   kind=ast,
+#   comment=Classifies a Conductor session id for restart recovery notices; currently recognizes only cc- and ses_, raising ValueError on Antigravity/Neon (agy-) Conductors.,
+# ]
 def _route(value):
     if value is None:
         return {'status': 'pending', 'problem': 'No current Conductor found; Manager must reconcile the current registry.'}

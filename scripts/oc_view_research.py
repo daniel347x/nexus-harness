@@ -445,7 +445,7 @@ def _toc(bundle: dict, scratch: Path, packet_text: str, packet_path: str) -> dic
 
 # @beacon[
 #   id=oc-view-research@prepare_research,
-#   slice_labels=opc-basic,opc-boom,
+#   slice_labels=opc-basic,opc-boom,opc-addressing,
 #   kind=ast,
 #   comment=Prepare the standing or tool gatherer's existing packet inventory current rounds frame references and table of contents, with the appropriate select-never-answer or gather-never-answer brief. Keep FINALs first and whole, leg Results watched, asking and company-facing helper rules, earlier questions and measured budgets. Each fallback has a distinct manifest and dossier path; source inputs remain shared.,
 # ]
@@ -1621,7 +1621,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 
 # @beacon[
 #   id=oc-view-research@trim_research,
-#   slice_labels=opc-boom,
+#   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
 #   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (capturing a socket-kind child; else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
 # ]
