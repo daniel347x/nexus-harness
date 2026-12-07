@@ -14,8 +14,10 @@ The Slice Catalog topic is `opc-memory`.
 
 ## Meaning search and historical questions
 
-All levels use Perplexity's contextual 9B at its native 2,048 dimensions, stored
-as normalized float16 vectors in `pplx-ctx-2048`. The named space determines
+All levels use Perplexity's contextual 9B at its native 2,048 dimensions in
+`pplx-ctx-2048`. Converted indexes store normalized four-bit coordinates,
+1,024 bytes per vector instead of 4,096; this is lossy quantization, not a
+different model or a smaller embedding width. The named space determines
 the model and width for both documents and queries; equal widths alone never
 make different models compatible. DECISION [ap:DDPHW7] supersedes the spec's
 one-space and local-fallback wording.
@@ -69,8 +71,8 @@ again. Receipts list selected and deferred pages, token estimates and the run bi
 space conversion, `oc.sh mem embed --rebuild-cache` rebuilds all six derived
 matrices once. `oc.sh mem embed --retire-space pplx-ctx-1024` removes the old
 space's remaining rows and matrix files, compacts the derived index, and reports
-the bytes reclaimed. Hold `state_dir/ingest.lock` across deployment, conversion
-and maintenance so the timer skips ingest until the swap is complete.
+the bytes reclaimed. Converted indexes keep their derived matrices packed too,
+decoding scoring blocks in memory rather than writing another float16 copy.
 
 ## Words, replies and source context
 
@@ -204,6 +206,31 @@ for older cards. Older reports without a lead show no explanation fold.
 If a start is killed and retried before its external effect is visible,
 recovery can leave a stray never-landed page or duplicate writer work;
 it is not an exactly-once transaction across the services.
+
+## Index storage and conversion
+
+Fresh indexes use incremental auto-vacuum and external-content FTS5 views over
+`chunks`: text is stored once, with headings and document titles still searchable.
+Committing corrections returns freed pages incrementally. Opening an existing
+index or running ingest does not convert it or rewrite all its vectors.
+
+The explicit conversion is `bash scripts/oc.sh mem compact --json`, run by the
+Conductor at a quiet moment the Manager picks, with no other memory callers.
+Search is unavailable for those minutes. The command stops both memory timers,
+drains the existing ingest lock, retains a complete SQLite backup including
+committed WAL pages, and copies rows in batches into a new file with the new
+schema and re-encoded vectors. It rebuilds FTS, runs `quick_check` and five fixed
+level 1 keyword searches, then atomically replaces the index and restarts both
+timers, with an integrity check and retained-original row count check after
+the swap. It never uses `VACUUM INTO` or starts from the ingest timer.
+Keep the reported `index.sqlite3.pre-compact-…` original until the next verified
+good group M backup. A proof on a backup copy uses
+`mem compact --copy INPUT --output OUTPUT --json`; it touches neither the
+configured live index nor the timers.
+
+All levels currently keep their rows. The 90-day source-activity window above
+level 1, and any change to the census line's kind, wait for Dan's answer
+([ap:4DPUFC] §11b). Dan's own words at level 1 have no window.
 
 ## Where things live
 

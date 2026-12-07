@@ -113,9 +113,27 @@ class Index(sqlite3.Connection):
     def add_edges(self, edges):
         return add_edges(self, edges)
 
+    # @beacon[
+    #   id=opc-memory@commit_and_reclaim,
+    #   slice_labels=opc-memory,
+    #   kind=ast,
+    #   comment=Commits index changes and returns freed pages incrementally on converted files; opening or committing an unconverted file never launches a whole-file rewrite.,
+    # ]
+    def commit(self):
+        """Return committed free pages on converted files, never rewrite old ones."""
+        super().commit()
+        if self.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+            self.execute("PRAGMA incremental_vacuum").fetchall()
 
+
+# @beacon[
+#   id=opc-memory@open_index,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Creates fresh indexes with incremental reclaim and external-content full-text views over chunks; existing files stay in their current format until the explicit copy-and-re-encode conversion.,
+# ]
 def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> Index:
-    """Open the index and migrate derived embedding freshness without a refill."""
+    """Open without a bulk migration; only new files get the compact schema."""
     if path is None:
         from memory.config import load
         cfg = cfg or load()
@@ -126,14 +144,18 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
     db = sqlite3.connect(str(path), factory=Index, timeout=10)
     db.row_factory = sqlite3.Row
     db.config, db.live_info = cfg or {}, {"on": False, "reason": "not requested"}
+    fresh = db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone() is None
+    if fresh:
+        # SQLite needs this before the first table, not after the file is filled.
+        db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone() is None:
+    if fresh:
+        from memory.codec import ENCODING
         db.executescript(SCHEMA)
-        for level in range(1, 7):
-            db.execute(f"""CREATE VIRTUAL TABLE fts_l{level} USING fts5(
-                text, heading, title, tokenize='unicode61 remove_diacritics 2')""")
-        set_meta(db, "schema_version", "1")
+        create_fts(db)
+        set_meta(db, "schema_version", "2")
+        set_meta(db, "vector_encoding", ENCODING)
         db.commit()
     # NULL witnesses adopt existing vectors as current until their document changes.
     if "page_sha" not in {r["name"] for r in db.execute("PRAGMA table_info(vec)")}:
@@ -141,6 +163,17 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
     db.execute(EMBED_SCHEMA)
     db.commit()
     return db
+
+
+def create_fts(db):
+    """Each external content view projects one level's retrievable chunks."""
+    for level in range(1, 7):
+        db.execute(f"""CREATE VIEW fts_content_l{level} AS
+            SELECT c.chunk_id,c.text,c.heading,d.title FROM chunks c JOIN docs d USING(doc_id)
+            WHERE c.level={level} AND c.retrievable=1""")
+        db.execute(f"""CREATE VIRTUAL TABLE fts_l{level} USING fts5(
+            text, heading, title, content='fts_content_l{level}', content_rowid='chunk_id',
+            tokenize='unicode61 remove_diacritics 2')""")
 
 
 def get_meta(db, key: str, default=None):
@@ -195,8 +228,16 @@ def delete_doc(db, key: str):
     row = db.execute("SELECT doc_id,level FROM docs WHERE key=?", (key,)).fetchone()
     if row is None:
         return
-    db.execute(f"DELETE FROM fts_l{row['level']} WHERE rowid IN "
-               "(SELECT chunk_id FROM chunks WHERE doc_id=?)", (row["doc_id"],))
+    if get_meta(db, "schema_version") == "2":
+        # External-content deletes need the OLD token values, before cascading
+        # chunks or replacing the document's title.
+        db.execute(f"""INSERT INTO fts_l{row['level']}(fts_l{row['level']},rowid,text,heading,title)
+            SELECT 'delete',c.chunk_id,c.text,c.heading,d.title
+            FROM chunks c JOIN docs d USING(doc_id) WHERE c.doc_id=? AND c.retrievable=1""",
+            (row["doc_id"],))
+    else:
+        db.execute(f"DELETE FROM fts_l{row['level']} WHERE rowid IN "
+                   "(SELECT chunk_id FROM chunks WHERE doc_id=?)", (row["doc_id"],))
     db.execute("""DELETE FROM edges WHERE (src=? OR substr(src,1,?)=?)
                   AND how IN ('mechanical','explicit','verified')""", (key, len(key) + 1, key + "¶"))
     # Stamp edges point into the doc and are owned by its ingestion.
@@ -208,10 +249,10 @@ def delete_doc(db, key: str):
 #   id=opc-memory@upsert_doc,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Replaces changed current documents FTS chunks and owned edges without version history; ingested_ts records replacement while unchanged L3-L6 vectors and cadence survive and L1-L2 vectors refresh.,
+#   comment=Replaces current documents and their external full-text entries without another text copy; unchanged L3-L6 meaning vectors survive in either storage encoding while L1-L2 refresh immediately.,
 # ]
 def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
-    """Replace source rows now; retain unchanged meaning only at the hourly levels."""
+    """Replace current text and its postings; retain unchanged hourly-level vectors."""
     from memory.quote import normalize
     d = dict(doc)
     chunks = [dict(c) for c in chunks]
@@ -229,6 +270,7 @@ def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
             "SELECT * FROM embedding_docs WHERE doc_key=?", (d["key"],))]
         if old:
             from memory.spaces import SPACES
+            from memory.codec import index_sizes
             seeded = {r["space"] for r in cadence}
             for row in db.execute("""SELECT c.text,c.class,c.retrievable,v.*
                     FROM chunks c JOIN vec v USING(chunk_id) WHERE c.doc_id=? ORDER BY c.seq""",
@@ -239,7 +281,7 @@ def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
                     retained[(row["text"], row["class"], row["retrievable"])].append(vector)
                 space = SPACES.get(row["space"])
                 if (space and row["space"] not in seeded and row["model"] == space.model
-                        and len(row["v"]) == space.dimensions * 2):
+                        and len(row["v"]) in index_sizes(db, space.dimensions)):
                     # Legacy vectors predate cadence receipts. Their last source
                     # ingestion is a lower bound on when they were embedded.
                     cadence.append({"doc_key": d["key"], "space": space.name,
