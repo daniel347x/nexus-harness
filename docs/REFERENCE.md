@@ -351,6 +351,41 @@ inputs and real post-merge proof, not something ordinary dispatch/wait runs auto
 reports schema/SOURCE compatibility, not provider-cache retention or candidate-binary execution. Script-only seat
 changes need no service restart; installed plugin/config changes still use the existing activation procedure.
 
+## Seat bases, follow-ups and live model preflight
+
+- **OpenCode seat bases (`create`, `fork --base sb-…`, `list`):** `oc.sh seat create` renders the one fenced block
+  under `## Manifest` on the conductor's seat-base node (`oc_pack.parse_manifest`: `map [ap:…]` required, optional
+  `skyview [ap:…]`, then `note | ap | file | dock | estate | symbol | render | text` in reading order; never a worker
+  clause), sends it as the only message to a parked top-level OpenCode session (`kind=warm`; the model answers `ACK`)
+  and maps its handle `sb-…` (a hash of the exact snapshot bytes plus `agent|model|variant`) in
+  `packages/seatbases.json` (metadata: `role`, `agent`, `model`, `variant`, `program`, `maps`, `skyview`, `seat_base`,
+  `conductor_sid/_n`; [ap:MCC7MG], [ap:QBMHEQ]). A byte-identical `create` reuses a live parked session; an unknown or
+  gone handle stops loudly (`create` again). Nothing is kept warm and provider retention is not promised; a MISS never
+  blocks a job or removes inherited reading. `fork --base sb-… --socket "[ap:S]"` forks the parked top-level session
+  (keeping the prompt-cache key shared with its source; metadata `kind=seat|helper`, `warm_sid`, `socket`,
+  `parent_seat`) and sends the one worker line (read the Primary Worker Clause, then your socket). A base parked on an
+  earlier day misses on its first fork (OpenCode's system prompt carries the date): `fork` warns and `list` marks it
+  stale.
+- **Thinking level (`--variant`):** part of a session's model (`{providerID, id, variant}`). `create` stamps
+  `--variant` (else the agent file's `#variant`) on the base; every fork copies it and `resume` keeps it
+  (`fork --variant` / `resume --variant` switch it on that one session, which may miss the cache). Dispatched workers
+  run at their agent file's level unless `dispatch --variant`.
+- **Follow-ups (`resume`):** `resume SID --socket "[ap:S]"` sends a follow-up to an idle seat in the same session,
+  naming `[ap:BQP053]` and the socket, and prints only the follow-up's turns. Context is checked first
+  (`--check-only` exits `0` ok · `3` at/past `--land-by`: fork a fresh seat instead; `--force` overrides;
+  `--window`/`--land-by` override on OpenCode and refuse on Claude, where the host owns the target).
+  `resume cc-… --model anthropic/M [--variant V]` switches the same Claude conversation (history kept) before sending:
+  it checks host `seat_settings_switch` support and context fit against the new model's measured window, applies
+  `set_model`/`apply_effort` and verifies native readback (else nothing is sent; expect one prompt-cache miss on the
+  first call after a model switch; OpenCode `--model` is not implemented).
+- **First-input idempotency & live model preflight (OpenCode):** `quick` picks and records a session's id and first
+  message id before creating anything (`record_first_input`), so an interrupted start finishes the same session and
+  first message via `finish_first_input` instead of repeating. On OpenCode, `/api/model` can return HTTP 200 with an
+  empty or partly populated catalog while a cold location's plugins activate: `oc_seat` retries inconclusive reads and
+  model-policy mismatches with backoff, warns with the reason if still inconclusive (never "not enabled") while keeping
+  the requested model and thinking pinned without falling back to a default model, and still refuses explicit
+  disabled/unsupported/non-priority responses after rechecking.
+
 ## Unattended execution readiness
 
 The separate native Claude transport foundation is `scripts/claude_host.sh` / `claude_host.py`:
@@ -1260,12 +1295,11 @@ conversation id is separate. Native setup, durable first-input admission and nat
 Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
 A checkpoint after proved tool-result consumption changes residency to summary only, not delivery to incomplete;
 a checkpoint before consumption remains unresolved.
-Ordinary wait prints one final bounded settlement: exact host/native ids, generation, work qualifiers, socket
-collection, delivery counts and at most three result samples (required unresolved results first), with retained run,
-sample artifact/manifest paths and the explicit `seat info agy-UUID` inspection command. Long diagnostic scalars are
-labelled truncated; range/frame arrays and tool/source content are not printed. `--tail` still controls the collected
-Result excerpt. `info` is the detailed inspection route and can be large; redirect it to a file when inspecting a
-long history. Delivery proof/residency qualifications remain visible; a pointer is not delivery.
+Ordinary wait prints the concise outcome line and `--tail` Result excerpt; on attention or failure it prints
+deduplicated reasons once and points to `seat info agy-UUID --diagnostics`. `seat info agy-UUID` prints concise status
+by default (`--tail N` reads the committed `turn_reply`); `seat info agy-UUID --diagnostics` is the detailed
+inspection route (raw host, delivery and context records; can be large — redirect to a file when inspecting a long
+history). Delivery proof/residency qualifications remain visible; a pointer is not delivery.
 Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
 they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
 qualification remain the integration owner's, not a side effect of a seat command.
