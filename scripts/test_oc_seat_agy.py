@@ -12,6 +12,7 @@ import uuid
 import pytest
 
 import oc_agy
+import oc_landing
 import oc_backend
 import oc_common
 import oc_doorbell
@@ -715,8 +716,8 @@ def test_foreign_execution_or_input_result_cannot_complete_current_assignment(ho
     settle(record)
     boundary = json.loads(record["labels"]["result_boundary"])
     for wrong in (
-        oc_agy.result_boundary("agy-" + str(uuid.uuid4()), SOCKET, boundary["message_uuid"]),
-        oc_agy.result_boundary(eid, SOCKET, str(uuid.uuid4())),
+        oc_landing.result_boundary("agy-" + str(uuid.uuid4()), SOCKET, boundary["message_uuid"]),
+        oc_landing.result_boundary(eid, SOCKET, str(uuid.uuid4())),
     ):
         host.socket_note = "Task\n\n## Result\n" + wrong["marker"] + "\nNot this assignment.\n"
         assert oc_agy.collection(record)[0] == 4

@@ -20,6 +20,15 @@ from oc_backend import SeatError
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
 
+def attributed(sid: str) -> str:
+    """The attribution request a start's first input carries (P3 [ap:Y1I5DT] E1.3), from that start's own result
+    boundary in its first-input record: the input id is chosen per start, so the line is its own."""
+    import json
+    boundary = json.loads(oc_seat.first_input_path(sid).read_text(encoding="utf-8"))["result_boundary"]
+    assert boundary["execution_id"] == sid
+    return "\n\n" + oc_seat.oc_agy.result_instructions(boundary)
+
+
 @pytest.fixture(autouse=True)
 def socket_names(monkeypatch):
     """Optional title enrichment stays offline; numbering has its own all-path suite."""
@@ -100,7 +109,8 @@ def test_claude_quick_worker_start(host, monkeypatch):
     assert (labels["kind"], labels["quick"], labels["manager_session"], labels["variant"]) == ("seat", True, "183", "high")
     assert (labels["conductor_id"], labels["conductor_n"], labels["composer"]) == ("ses_cond", 2, "quick-worker")
     assert host.sent == [f"You are a QUICK WORKER (session {sid}) in program [ap:ROOT]. Your socket is [ap:JOB]: its "
-                         "note is your prompt. Read it in full and follow it, as your instructions say."]
+                         "note is your prompt. Read it in full and follow it, as your instructions say."
+                         + attributed(sid)]
     assert f"⚡ QUICK WORKER {sid} · quick-opus55-high (anthropic/claude-opus-5-5#high · Claude Code on Max)" in out
     assert "acknowledged by Claude" in out and "🔋 Max quota" in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                                # hints restored after the start
@@ -128,7 +138,7 @@ def test_fresh_first_message_names_every_supplied_map(host, monkeypatch, maps, s
     text = host.sent[-1] if backend == "claude" else sent[-1]
     base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False,
                                as_said="as your instructions say" if backend == "claude" else "as your instructions file says")
-    assert text == base + " " + sentence
+    assert text == base + " " + sentence + attributed(sid)
 
 
 # ------------------------------------------------------------------------------------ the first-message attachment
@@ -182,7 +192,7 @@ def test_a_long_attachment_reaches_the_first_message_whole_and_changes_nothing_e
         if not maps:
             assert base == (f"You are a QUICK WORKER (session {sid}) in program [ap:ROOT]. Your socket is [ap:JOB]: "
                             f"its note is your prompt. Read it in full and follow it, {as_said}.")
-        assert text == (base + "\n\n" + ATTACHMENT if attachment == ATTACHMENT else base)
+        assert text == base + attributed(sid) + ("\n\n" + ATTACHMENT if attachment == ATTACHMENT else "")
         assert "material line" not in out
         launches.append(dict(host.launched) if backend == "claude" else dict(created))
     assert all(launch == launches[0] for launch in launches)
@@ -207,7 +217,7 @@ def test_the_boom_call_shapes_start_a_programless_seat_with_its_attachment_and_t
     claude = oc_seat.seat_backend(agent, None) == "claude"
     base = oc_seat.quick_prompt(sid=sid, socket="[ap:BOOM01]", program=None, helper=False,
                                 as_said="as your instructions say" if claude else "as your instructions file says")
-    assert (host.sent if claude else sent) == [base + "\n\n" + ATTACHMENT]
+    assert (host.sent if claude else sent) == [base + attributed(sid) + "\n\n" + ATTACHMENT]
     if claude:
         fields, target = host.launched["labels"], host.launched["context_target"]
         assert host.launched["program"] is None and host.launched["role"] == "worker"
@@ -319,7 +329,7 @@ def test_opencode_helper_under_a_claude_worker(host, monkeypatch):
     assert sid == "ses_help" and created["agent"] == "quick-ds41-flash"
     assert created["metadata"]["parent_seat"] == lead["execution_id"] and created["metadata"]["program"] == "[ap:ROOT]"
     assert created["metadata"]["kind"] == "helper" and "launch" not in [m for m, _ in host.calls]
-    assert created["sent"].endswith("as your instructions file says.")
+    assert created["sent"].endswith("as your instructions file says." + attributed(sid))
 
 
 def test_claude_helper_under_an_opencode_worker(host, monkeypatch):

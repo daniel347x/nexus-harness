@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import uuid
+import oc_landing
 
 import pytest
 
@@ -229,7 +230,7 @@ def observation_owner(tmp_path):
                   last_input_uuid=mid, fully_idle=None, wake_pending=None, final_response=None,
                   tasks={'coverage': 'unknown', 'items': []}, socket='[ap:OFFLINE]')
     import oc_agy
-    boundary = oc_agy.result_boundary(record['execution_id'], record['socket'], mid)
+    boundary = oc_landing.result_boundary(record['execution_id'], record['socket'], mid)
     record['labels'] = {'result_boundary': json.dumps(boundary)}
     prefix = [
         {'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
@@ -902,7 +903,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
         native_id = '11111111-2222-4333-8444-555555555555'
         record = record_at(tmp_path, native=native_id)
         mid = str(uuid.uuid4())
-        boundary = oc_agy.result_boundary(record['execution_id'], '[ap:SOCK22]', mid)
+        boundary = oc_landing.result_boundary(record['execution_id'], '[ap:SOCK22]', mid)
         record.update(
             state='ready', setup_complete=True, own_turn='running', active_response='rpc-1',
             tasks={'coverage': 'unknown', 'items': []}, wake_pending=False, fully_idle=None,

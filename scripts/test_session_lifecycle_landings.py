@@ -10,6 +10,7 @@ lands the socket once a newer input is its current episode.
 import pytest
 
 import oc_agy
+import oc_landing
 from engine.meta import Meta, _Plan, index, rules
 from engine.meta.feeds import MemoryRecords
 from engine.store import Store
@@ -22,14 +23,14 @@ AGY = "agy-00000000-0000-4000-8000-000000000013"
 
 
 def test_u6_neon_collection_rejects_previous_input_result_on_same_socket():
-    old_boundary = oc_agy.result_boundary(AGY, SOCKET, OLD)
+    old_boundary = oc_landing.result_boundary(AGY, SOCKET, OLD)
     note = "The socket task.\n\n## Result\n" + old_boundary["marker"] + "\nThe older assignment landed.\n"
     record = {"execution_id": AGY, "socket": SOCKET, "phase": "done", "last_input_uuid": OLD,
               "last_input_result_boundary": old_boundary, "delivery": {"required_incomplete": False}}
     read = lambda socket: note if socket == SOCKET else pytest.fail("Unexpected socket")
     assert oc_agy.collection(record, read=read)[0] == 0
     # New input, same session and note, with a valid boundary for the new episode.
-    record.update(last_input_uuid=NEW, last_input_result_boundary=oc_agy.result_boundary(AGY, SOCKET, NEW))
+    record.update(last_input_uuid=NEW, last_input_result_boundary=oc_landing.result_boundary(AGY, SOCKET, NEW))
     code, why = oc_agy.collection(record, read=read)
     assert code == oc_agy.EXIT_ATTENTION
     assert "without a Result attributed" in why

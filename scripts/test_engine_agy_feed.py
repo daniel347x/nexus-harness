@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import oc_agy
+import oc_landing
 import oc_inbox_agent as inbox
 import oc_meta
 from engine.meta import Meta, rules
@@ -39,7 +40,7 @@ SETTLED = {"phase": "done", "own_turn": "idle", "fully_idle": True, "wake_pendin
 
 
 def marker(eid=AGY, mid=MID, socket=SOCK):
-    return oc_agy.result_boundary(eid, socket, mid)["marker"]
+    return oc_landing.result_boundary(eid, socket, mid)["marker"]
 
 
 def note(*sections) -> str:
@@ -52,7 +53,7 @@ def launch(host, eid=AGY, *, program=None, socket=SOCK, mid=MID, **card):
     with the launch labels (vocab.antigravity: the boundary as a JSON string) and launch facts."""
     host.take_input(eid, mid, LAUNCH, at=T0 - 29)
     labels = {"kind": "seat", "quick": True, "title": f"⚡ quick worker · {socket}",
-              "result_boundary": json.dumps(oc_agy.result_boundary(eid, socket, mid), ensure_ascii=False),
+              "result_boundary": json.dumps(oc_landing.result_boundary(eid, socket, mid), ensure_ascii=False),
               **({"program": program} if program else {})}
     return host.put(eid, program=program, socket=socket, labels=labels, created=T0 - 30, recency=T0 - 29,
                     **{"phase": "running", **card})

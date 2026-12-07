@@ -20,6 +20,7 @@ from claude_headless.client import Client, HostError
 from claude_headless.host import Host, SendBusy, witness
 from claude_headless.store import Store
 import oc_agy
+import oc_landing
 import oc_backend
 import oc_socket_wait
 from test_agy_context import model_row, record_at, source_at
@@ -453,7 +454,7 @@ def test_c3_per_input_result_attribution_and_result_required_false(tmp_path):
             eid_uuid = str(uuid.uuid4())
             eid = 'agy-' + eid_uuid
             mid1 = str(uuid.uuid4())
-            b1 = oc_agy.result_boundary(eid, '[ap:SOCK1]', mid1)
+            b1 = oc_landing.result_boundary(eid, '[ap:SOCK1]', mid1)
             _, session = await rig.launch(
                 host_uuid=eid_uuid, socket='[ap:SOCK1]',
                 labels={'kind': 'seat', 'quick': True, 'result_boundary': json.dumps(b1)})
@@ -467,7 +468,7 @@ def test_c3_per_input_result_attribution_and_result_required_false(tmp_path):
 
             # Turn 2: explicit per-input boundary stored on receipt 2
             mid2 = str(uuid.uuid4())
-            b2 = oc_agy.result_boundary(eid, '[ap:SOCK2]', mid2)
+            b2 = oc_landing.result_boundary(eid, '[ap:SOCK2]', mid2)
             await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
                                    message_uuid=mid2, original='second task', submitted='second task',
                                    only_if_idle=True, result_boundary=b2)
@@ -622,7 +623,7 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         record = record_at(tmp_path)
         mid = str(uuid.uuid4())
         socket = '[ap:CF06OK]'
-        boundary = oc_agy.result_boundary(record['execution_id'], socket, mid)
+        boundary = oc_landing.result_boundary(record['execution_id'], socket, mid)
         record.update(
             state='ready', setup_complete=True, own_turn='running', active_response='rpc-cf06',
             pending_inputs=[mid], last_input_uuid=mid, fully_idle=None, wake_pending=None,
@@ -769,7 +770,7 @@ def test_c6_honesty_guards_truncated_unhooked_and_post_gap_results_stay_attentio
         record = record_at(tmp_path)
         mid = str(uuid.uuid4())
         socket = '[ap:CF06BAD]'
-        boundary = oc_agy.result_boundary(record['execution_id'], socket, mid)
+        boundary = oc_landing.result_boundary(record['execution_id'], socket, mid)
         record.update(
             state='ready', setup_complete=True, own_turn='idle', active_response=None,
             pending_inputs=[], last_input_uuid=mid, fully_idle=True, wake_pending=False,

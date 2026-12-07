@@ -598,12 +598,6 @@ def socket_occupied(record: dict) -> bool:
     )
 
 
-def result_boundary(eid: str, socket: str, message_uuid: str) -> dict:
-    """The fresh assignment's output identity, retained with its existing input and launch labels."""
-    return {"execution_id": eid, "socket": socket, "message_uuid": message_uuid,
-            "marker": f"Result execution: {eid} · first input {message_uuid}"}
-
-
 def result_instructions(boundary: dict) -> str:
     """Report attribution only, not another doctrine composer or a new task grant."""
     return ("When you land this assignment's ## Result or PARTIAL in your socket, put this exact attribution line "
@@ -731,7 +725,8 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
     if not socket:
         return EXIT_ATTENTION, "The quick worker has no recorded socket."
     try:
-        expected = result_boundary(record["execution_id"], socket, target_mid)
+        import oc_landing
+        expected = oc_landing.result_boundary(record["execution_id"], socket, target_mid)
         if boundary != expected or not target_mid:
             raise ValueError("The input Result boundary does not match this execution and input.")
     except (KeyError, TypeError, ValueError):
