@@ -7742,6 +7742,64 @@ def cmd_cancel(a) -> int:
     return 0
 
 
+def _close_caller(env) -> tuple[str | None, str | None]:
+    """The session this process runs in, with its private binding when its runtime gives one (P3 [ap:Y1I5DT] E1.6):
+    Antigravity's AGY_CONTEXT_EXECUTION_ID / AGY_CONTEXT_BINDING, OpenCode's OPENCODE_SESSION_ID (no binding), Claude's
+    CC_CONTEXT_EXECUTION_ID / CC_CONTEXT_BINDING; the nearest runtime decides where several are set, as
+    start_conductor_fork reads them. (None, None): no calling session."""
+    cc, agy, oc = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("AGY_CONTEXT_EXECUTION_ID"), env.get("OPENCODE_SESSION_ID")
+    nearest = oc_doorbell.nearest_runtime(env) if sum(bool(x) for x in (cc, agy, oc)) > 1 else None
+    if agy and (not cc or nearest == "antigravity"):
+        return agy, env.get("AGY_CONTEXT_BINDING") or None
+    if oc and (not cc or nearest == "opencode"):
+        return oc, None
+    if cc:
+        return cc, env.get("CC_CONTEXT_BINDING") or None
+    return None, None
+
+
+def _caller_kind(caller: str) -> str:
+    """The CLI's own derivation, for a caller the host cannot prove (CF-08): a session Program Core reads stamped
+    ``manager`` (its lifetime class, never a title) is ``manager``, any other session ``session``."""
+    try:
+        import oc_meta
+        return "manager" if oc_meta.open_meta().session(caller).lifetime_class == "manager" else "session"
+    except Exception:  # noqa: BLE001 — unread: a session, never promoted to a Manager by guess
+        return "session"
+
+
+# @beacon[
+#   id=oc-seat@cmd_close,
+#   slice_labels=opc-seat-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=`oc.sh seat close ID [--force] [--why REF] [--decider dan|manager]` (P3 E1.6, seam 6): the one by-hand close, through seat_turn.close. The decider is the calling session (its private binding passed so the host records {manager | session, its id, attested true}; the CLI's own derivation from the stamped class serves only callers the host cannot prove); with no calling session --decider is required and recorded as told, --why its reference. Refusals (no_process for OpenCode, not_advertised until the host lists hold) close nothing.,
+# ]
+def cmd_close(a) -> int:
+    import seat_turn
+    from engine.meta.holds import decider
+    caller, binding = _close_caller(os.environ)
+    if caller and a.decider:
+        print(f"❌ seat close: {caller} calls this, so the close is that session's decision; --decider is only for a "
+              "close no session asks for (Dan's or a Manager's from a terminal). Nothing closed.")
+        return 2
+    if caller:
+        told = decider(_caller_kind(caller), caller)
+    elif a.decider:
+        told = decider(a.decider, a.why or None)
+    else:
+        print("❌ seat close: no calling session (CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID or "
+              "OPENCODE_SESSION_ID), so say who decided it: --decider dan|manager [--why REF]. Nothing closed.")
+        return 2
+    answer = seat_turn.close(a.sid, told, force=a.force, binding=binding)
+    if not answer["ok"]:
+        print(f"❌ seat close {a.sid}: {answer['code']}: {answer['why']}. Nothing closed.")
+        return 8 if answer["code"] in ("not_advertised", "no_host") else 1
+    proof = " (the host proves it from the caller's binding)" if binding else ""
+    print(f"✅ seat close {a.sid}: asked of its owner{' (forced)' if a.force else ''} · decider {told['kind']}"
+          f"{' ' + str(told['ref']) if told['ref'] else ''}{proof}")
+    return 0
+
+
 # @beacon[
 #   id=oc-seat@cmd_resolve,
 #   slice_labels=opc-claude-seats,
@@ -8059,6 +8117,14 @@ def parser() -> argparse.ArgumentParser:
     ca.add_argument("sid")
     prose_flag(ca, "--note", required=True, help="why (e.g. switched to the cast row's fallback)")
     ca.set_defaults(fn=cmd_cancel)
+    cl = sub.add_parser("close", help="close a Claude (cc-…) or Neon (agy-…) session through its owner, recording who "
+                        "decided it: the calling session (proved by its binding), else --decider dan|manager")
+    cl.add_argument("sid")
+    cl.add_argument("--force", action="store_true", help="pass the owner's idle gate (a busy session is closed)")
+    cl.add_argument("--why", help="the decider's reference when no session calls (one short handle, e.g. [ap:X])")
+    cl.add_argument("--decider", choices=("dan", "manager"),
+                    help="who decided, when no session calls (required then; recorded as told, never attested)")
+    cl.set_defaults(fn=cmd_close)
     rs = sub.add_parser("resolve", help="a Claude seat (cc-…) only: disposition an escalation or a recovery after "
                         "inspecting it (oc_seat info)")
     rs.add_argument("sid")

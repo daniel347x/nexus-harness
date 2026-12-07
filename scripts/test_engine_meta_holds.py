@@ -12,10 +12,12 @@ from test_engine_meta import P, T0, build
 
 
 def test_a_decider_is_a_kind_and_one_reference_never_prose():
-    assert decider("history", "trim plan 2026-12-06T19:00Z") == {"kind": "history", "ref": "trim plan 2026-12-06T19:00Z"}
+    # every decider carries attested (P3 [ap:Y1I5DT] §4.4, E1.1), false unless the host proved the caller
+    assert decider("history", "trim plan 2026-12-06T19:00Z") == {"kind": "history",
+                                                                 "ref": "trim plan 2026-12-06T19:00Z", "attested": False}
     assert decider("session", "cc-00000000-0000-4000-8000-000000000001")["kind"] == "session"   # CF-08
-    assert decider("unknown") == {"kind": "unknown", "ref": None}
-    assert set(DECIDER_KINDS) >= {"collector", "watch_seat", "manager", "dan", "history", "unknown"}
+    assert decider("unknown") == {"kind": "unknown", "ref": None, "attested": False}
+    assert set(DECIDER_KINDS) >= {"collector", "keeper", "watch_seat", "manager", "dan", "history", "unknown"}
     for kind, ref in (("someone", None), ("manager", "closed it because\nit looked idle"), ("dan", " "),
                       ("collector", {"rule": "grace"}), ("collector", True)):
         with pytest.raises(ValueError):

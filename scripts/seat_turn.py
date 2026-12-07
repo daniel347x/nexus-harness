@@ -5,6 +5,13 @@
     read_state(handle, *, host=None) -> tuple[str, str, TurnEnd]
     state_dict(session_id, backend, turn) -> dict
     format_state_line(session_id, backend, turn) -> str
+    hold(session, cls, ref, expiry=None) -> dict            # P3 [ap:Y1I5DT] §4.1: the owner's verbs (seams 5, 6)
+    release(session, ref, decider) -> dict
+    close(session, decider, *, force=False, binding=None) -> dict
+
+The three routers answer ``{"ok": True, "session", "verb", "answer"}`` or the typed refusal ``{"ok": False, "session",
+"verb", "code", "why"}``; ``not_advertised`` (the host's lists do not name ``hold`` yet) changes nothing and has no
+fallback to the old close.
 
 ``TurnEnd`` (frozen): ``phase`` · ``error`` · ``reasons`` · ``evidence`` · ``owner`` · ``resumable`` ·
 ``delivery_attention`` · ``live`` (property).
@@ -206,3 +213,151 @@ def format_state_line(session_id: str, backend: str, turn: TurnEnd) -> str:
     if turn.delivery_attention:
         parts.append("delivery_attention")
     return " · ".join(parts)
+
+
+# ------------------------------------------------------------------ the owner's verbs (P3 [ap:Y1I5DT] §4.1, E1.6)
+
+HOLD_CLASSES = ("tenure", "base", "stays")   # P2 [ap:DSXMTG] §3.4: an armed watch is never a hold
+
+
+def _backend_of(session: str) -> str:
+    """The id's grammar, as ``turn_end`` routes: ``agy-`` Neon, ``cc-`` or a bare canonical UUID Claude, else OpenCode."""
+    import oc_backend
+    if oc_backend.is_agy_handle(session):
+        return "antigravity"
+    if oc_backend.is_claude_handle(session):
+        return "claude"
+    return "opencode"
+
+
+def _execution_id(session: str) -> str:
+    """A Claude id in the host's ``cc-`` form (a bare canonical UUID gains its prefix); others unchanged."""
+    s = session.strip()
+    return s if not s or s.startswith(("cc-", "agy-")) or _backend_of(s) != "claude" else "cc-" + s.lower()
+
+
+def _connect(backend: str):
+    """The owner's host for ``backend`` (the test seam): the Claude host's connection, or the same host checked for
+    the Antigravity interface. Raises what the connection raises."""
+    if backend == "antigravity":
+        import oc_agy
+        return oc_agy.connect(wait=False)
+    import oc_backend
+    return oc_backend.connect(require_seats=False, wait=False)
+
+
+def _advertised(backend: str, host) -> bool:
+    """Whether the host lists ``hold`` (P2 §4.11, FA Q4): ``health.implemented`` for Claude, ``antigravity_operations``
+    for Neon. Listed means hold, release and the decider-taking close are live; nothing else is read."""
+    health = getattr(host, "health", None) or {}
+    listed = health.get("implemented") if backend == "claude" else health.get("antigravity_operations")
+    return "hold" in (listed or ())
+
+
+def _refused(session: str, verb: str, code: str, why: str) -> dict:
+    return {"ok": False, "session": session, "verb": verb, "code": code, "why": why}
+
+
+def _owner_call(session: str, verb: str, act) -> dict:
+    """Route one verb to its owner: OpenCode refused before any host is asked; a host that does not list ``hold``
+    refused ``not_advertised`` with no call at all; a host error refused with its code. ``act(host, backend, eid)``
+    makes the owner's call."""
+    backend = _backend_of(session)
+    if backend == "opencode":
+        if verb == "close":
+            return _refused(session, verb, "no_process", "an OpenCode session has no process to close; its records "
+                                                         "are History's to delete")
+        return _refused(session, verb, "no_holds", "an OpenCode session has no owner process to hold it")
+    try:
+        host = _connect(backend)
+    except Exception as error:  # noqa: BLE001 — an absent or older host is a refusal, never a fallback
+        return _refused(session, verb, getattr(error, "code", None) or "no_host",
+                        " ".join(str(error).split())[:300] or type(error).__name__)
+    if not _advertised(backend, host):
+        return _refused(session, verb, "not_advertised", f"the {backend} host does not list hold yet (its hold, "
+                                                         "release and decider-taking close are not live); nothing "
+                                                         "was changed")
+    try:
+        answer = act(host, backend, _execution_id(session))
+    except ValueError as error:                       # the owner refused the request itself (a bad class, an expiry)
+        return _refused(session, verb, "refused", " ".join(str(error).split())[:300])
+    except Exception as error:  # noqa: BLE001 — the owner's code, unchanged (SeatError carries it)
+        return _refused(session, verb, getattr(error, "code", None) or type(error).__name__,
+                        " ".join(str(error).split())[:300] or type(error).__name__)
+    return {"ok": True, "session": session, "verb": verb, "answer": answer}
+
+
+def _typed(decider: dict) -> dict:
+    from engine.meta.holds import is_decider
+    if not is_decider(decider):
+        raise ValueError(f"a decider is engine.meta.holds.decider(kind, ref, attested), not {decider!r}")
+    return decider
+
+
+# @beacon[
+#   id=seat-turn@hold,
+#   slice_labels=opc-seat-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=P3 §4.1's hold router (seam 5): asks the session's owner to hold it (class tenure, base or stays; an armed watch is never a hold), routed by the id's grammar to the Claude host's hold method or Neon's antigravity hold. Refused no_holds for OpenCode and not_advertised (no call, no fallback) until the host lists hold.,
+# ]
+def hold(session: str, cls: str, ref: str, expiry: float | None = None) -> dict:
+    """Ask the owner to hold ``session`` for ``cls`` (``HOLD_CLASSES``) on ``ref`` until ``expiry`` (absolute wall time;
+    None for tenure and base). → the routed answer or a typed refusal (module docstring). ValueError for a class
+    that is never a hold."""
+    if cls not in HOLD_CLASSES:
+        raise ValueError(f"a hold's class is one of {', '.join(HOLD_CLASSES)}, not {cls!r}")
+
+    def act(host, backend, eid):
+        params = {"execution_id": eid, "class": cls, "ref": ref, "expiry": expiry}
+        if backend == "antigravity":
+            import oc_agy
+            return oc_agy.call(host, "hold", **params)
+        return host.call("hold", **params)
+    return _owner_call(session, "hold", act)
+
+
+# @beacon[
+#   id=seat-turn@release,
+#   slice_labels=opc-seat-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=P3 §4.1's release router (seam 5): asks the session's owner to release the hold named ref, recording the typed decider (holds.decider; the engine's keeper for a claim that ended with a record). Refused no_holds for OpenCode and not_advertised (no call) until the host lists hold.,
+# ]
+def release(session: str, ref: str, decider: dict) -> dict:
+    """Ask the owner to release ``session``'s hold ``ref``, decided by ``decider`` (a typed ``holds.decider``). → the
+    routed answer or a typed refusal. ValueError for an untyped decider."""
+    told = _typed(decider)
+
+    def act(host, backend, eid):
+        if backend == "antigravity":
+            import oc_agy
+            return oc_agy.call(host, "release", execution_id=eid, ref=ref, decider=told)
+        return host.call("release", execution_id=eid, ref=ref, decider=told)
+    return _owner_call(session, "release", act)
+
+
+# @beacon[
+#   id=seat-turn@close,
+#   slice_labels=opc-seat-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=P3 §4.1's close router (seam 6), the only by-hand close (oc.sh seat close and the watch disposition call it; the engine never does, NP6): the Claude host's close_input (its generation read once) or Neon's antigravity close, with the typed decider, force, and the caller's private binding so the host records {manager | session, its id, attested true} itself. Refused no_process for OpenCode and not_advertised (no fallback to the old close) until the host lists hold.,
+# ]
+def close(session: str, decider: dict, *, force: bool = False, binding: str | None = None) -> dict:
+    """Ask the owner to close ``session``, decided by ``decider`` (typed; the host overrides it with its own proof when
+    ``binding``, the calling session's private binding, verifies). ``force`` passes the owner's idle gate. → the routed
+    answer or a typed refusal. ValueError for an untyped decider."""
+    told = _typed(decider)
+
+    def act(host, backend, eid):
+        params = {"execution_id": eid}
+        if backend == "antigravity":
+            import oc_agy
+            params.update(force=bool(force), decider=told)
+            if binding:
+                params["binding"] = binding
+            return oc_agy.call(host, "close", **params)
+        record = host.call("state", execution_id=eid)          # the generation the close names, read once
+        params.update(generation=(record or {}).get("generation"), decider=told, force=bool(force))
+        if binding:
+            params["binding"] = binding
+        return host.call("close_input", **params)
+    return _owner_call(session, "close", act)
