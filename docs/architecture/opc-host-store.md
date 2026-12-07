@@ -246,12 +246,12 @@ flowchart TD
     Viewer["HistoryArchive<br/>read-only lists, glance and events<br/>no live runtime authority"]
     Sweep["oc-history-sweep.timer, daily<br/>Keep clock and one-time dated Manager notice<br/>trim-status.json for the census"]
     Plan["History trim_plan / verified / prune<br/>max(seal-age deadline, activation + 7 days),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
-    Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record<br/>or OpenCode session and all message parts"]
-    Forget["Claude Host.forget<br/>proved-gone owner only<br/>archived tombstone and forget_pending"]
+    Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record;<br/>OpenCode session and all message parts;<br/>Neon run folder, native files and export_original rows"]
+    Forget["Host.forget (Claude; Neon once N1 advertises forget_neon)<br/>proved-gone / closed-with-proof owner only<br/>tombstone and pending deletion"]
     Delete["OpenCode native DELETE<br/>History outer plan orders children first<br/>(oc_history._trim_descendants); native<br/>Session.remove removes parent before children"]
-    Worker["Claude run_forgets<br/>file projection first, then indexed table slices,<br/>run folder and native transcript files"]
+    Worker["Host background deleter<br/>Claude: file projection, tables, run &amp; transcript;<br/>Neon (N1): agy_records, agy_events, run &amp; native files"]
     Done["Observed completed deletion<br/>stamp History pruned_at and export again"]
-    Exempt["Neon live copy retained<br/>no full original or native restore implementation"]
+    Gate["Neon held under R3 until host advertises<br/>closed-with-proof card/1, export_original &amp; forget_neon"]
 
     CS --> Capture
     OS --> Capture
@@ -261,10 +261,10 @@ flowchart TD
     History --> Viewer
     History --> Plan
     Sweep --> Plan
-    Plan -->|"Claude or OpenCode"| Originals
+    Plan -->|"Claude, OpenCode or eligible Neon"| Originals
     Originals --> Forget --> Worker --> Done
     Originals --> Delete --> Done
-    Plan -->|"Neon"| Exempt
+    Plan -->|"Neon before N1"| Gate
     Done --> History
 ```
 
@@ -370,8 +370,13 @@ path, bypassed on recovery).
   Native files and host record alone do not reproduce old host arrival clocks.
 - **Neon:** committed conversation rows, native/source continuity, execution
   and receipt identities, delivery evidence and native transcript/capture
-  files remain live. History supports its compact conversation copy, not an
-  implemented universal original/restore/delete cycle.
+  files remain live until History's per-backend Neon trim adapter (S2) writes
+  and reads back the verified three-part original (run folder, native
+  `conversations/<id>.db` with `-wal`/`-shm` and `brain/<id>/`, and
+  `agy_records`/`agy_events` from P1's `export_original` under one `cut`) and
+  the host advertises `export_original` and `forget_neon` (N1). History's
+  `restore` writes files without replacement and sends paged `reinstate` rows
+  followed by its commit.
 
 ## Runtime lifecycle matrix (Claude vs Neon vs OpenCode)
 
@@ -384,14 +389,9 @@ What is now true on `main` after the working-store cleanup:
 | Logical working-store retirement & v2 slimming | Yes: closed-stream delta retirement, thinking-token coalescing, `row_parts` & legacy-set deletion, canonical v2 permissions/incidents (`Store.retire_stream_batch`, `Host.maintain_working_store`) | **No:** zero logical retirement, slimming or `working_store` tracking of `agy_records`, `agy_events`, `agy_versions`, `agy_meta` or `antigravity/` artifacts | **No** (separate store; no host event-row cleanup) |
 | Idle process reaping | Yes: `collection.collect_session` (180 s cadence, 10,800 s settled threshold) | **No:** explicit close only, no idle reaper | Service-owned execution; no idle reaper in host |
 | Permanent compact History | Yes (`reduce_claude`) | Yes (`reduce_antigravity`) | Yes (`reduce_opencode`) |
-| Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **No:** trim-exempt in `oc_history.py`; no full original, no native restore, no `forget` / `agy_*` deletion | Yes: verified full originals, restore, and native `DELETE` — History's outer plan orders removals children first (`oc_history._trim_descendants`), whereas native `Session.remove` removes the parent aggregate before recursively removing its native children (see [opc-opencode-sessions.md](opc-opencode-sessions.md)) |
+| Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **History side built (S2), gated on N1:** per-backend Neon trim adapter (`_NeonTrimAdapter`), 3-part verified original from P1 `export_original` + run folder + native files, `Host.forget` routing and paged `reinstate` restore (`antigravity:agy-…`). Neon rows stay held under R3 until the host advertises closed-with-proof `card/1`, `export_original` and `forget_neon` (N1) | Yes: verified full originals, restore, and native `DELETE` — History's outer plan orders removals children first (`oc_history._trim_descendants`), whereas native `Session.remove` removes the parent aggregate before recursively removing its native children (see [opc-opencode-sessions.md](opc-opencode-sessions.md)) |
 
-Claude and Neon therefore share `host.sqlite3`'s physical durability and
-page-reclamation/compaction infrastructure, **but still do not share one
-logical retention lifecycle**, and **Neon still has no full-original / restore
-/ delete cycle**. OpenCode remains in its separate native store. A universal
-create → retain → compact → delete lifecycle across all three runtimes does not
-yet exist on `main`.
+Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/compaction infrastructure; History's trim, verified full original, `forget` routing and paged `reinstate` restore now run through one per-backend adapter for Claude, OpenCode and Neon, while Neon's host-side closure point, `forget_neon` and `reinstate` branch await N1 activation. OpenCode remains in its separate native store.
 
 ## Source owners
 
