@@ -1,19 +1,20 @@
-"""Neon Piece 2 standing seats (contract [ap:IA22MR] §4 + [ap:483727] + [ap:17JJDA] + [ap:6SEDIG]):
-Q4 standing launch mode, RealStarter --standing-role, CLI --to agy-… liveness validation,
-recurring wake & busy-holder retry (clock arrival retry + batch role-relay retry),
-oc_inbox_agent agy- target/guard/session_of, standing-role agy- steer routing,
-warm-restart / resume / unknown / stop+close+hand-over lifecycle, and pick_standing capability gate.
+"""Neon Piece 2 standing seats under Dan's Neon exclusion (12-07 contract): a standing or background role never
+launches or is adopted on Neon, whatever the host capability or posture, while the readers, deliveries and
+retries of tenures that already existed keep working and Kimi and every other non-Neon route stay allowed.
+Covered here: Q4 standing launch refusal, RealStarter --standing-role on a non-Neon seat, CLI --to agy-…
+refusal (dry run included), recurring wake & busy-holder retry (clock arrival retry + batch role-relay retry)
+over historical Neon tenures, oc_inbox_agent agy- target/guard/session_of, standing-role agy- steer routing,
+warm-restart / resume / unknown / stop+close+hand-over, and pick_standing's refusal of Neon rungs.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import os
 import sys
 import types
 from types import SimpleNamespace
-import uuid
+from unittest import mock
 
 import pytest
 
@@ -73,6 +74,19 @@ def ready_agy_record(eid: str = AGY1, *, role: str = "worker", standing_role: st
     }
     record.update(extra)
     return record
+
+
+def historical_neon_tenure(seats, role: str, session: str = AGY1, *, page: str | None = None,
+                           title: str | None = None, ending: str = "handover", tell: bool = True,
+                           now: float = T0):
+    """Fixture data only: seed a tenure that already existed before Dan's Neon exclusion (12-07).
+
+    The reader, delivery and retry tests need an old Neon holder to test against, and a new one can no longer be
+    created. The policy is patched for this one store write and restored before anything under test runs, so no
+    behavior test runs behind a bypass; the record is an ordinary tenure from there on."""
+    import background_seat_policy
+    with mock.patch.object(background_seat_policy, "check_launch", lambda **_kwargs: None):
+        return seats.hand_over(role, to=session, page=page, title=title, ending=ending, tell=tell, now=now)
 
 
 class MultiAgyHost:
@@ -223,45 +237,35 @@ def launch_host(monkeypatch):
     return fake
 
 
-# ------------------------------------------------------------------ 1 · Q4 standing launch mode
+# ------------------------------------------------------------------ 1 · Q4 standing launch mode, off Neon
 
-def test_q4_standing_launch_mode_sets_standing_labels_and_omits_result_boundary(launch_host, capsys):
+def test_q4_standing_launch_on_neon_refuses_before_any_first_input_or_host_contact(launch_host, capsys):
+    """Dan's Neon exclusion (12-07): a standing role never launches on Neon, whatever the posture or host says."""
     rc = oc_seat.main([
         "quick", "--agent", ALIAS, "--socket", "[ap:INBX01]", "--row", "MGR_TOOL.inbox",
         "--title", "Inbox-001", "--target", "0.3", "--standing-role", "inbox", "--no-wait", "--json",
     ])
-    assert rc == 0
+    assert rc == 1
     receipt = oc_receipt.read_receipt(capsys.readouterr().out)
-    eid = receipt["session"]
-    assert eid.startswith("agy-")
-    row = launch_host.rows[eid]
-    labels = row["labels"]
-    assert row["role"] == "worker"
-    assert labels["standing_role"] == "inbox"
-    assert labels["result_required"] == "false"
-    assert labels["kind"] == "seat" and labels["quick"] is True
-    assert labels["row"] == "MGR_TOOL.inbox"
-    assert row["context_target"] == 0.3
-    assert "result_boundary" not in labels
-    first = json.loads(oc_seat.first_input_path(eid).read_text(encoding="utf-8"))
-    assert "result_boundary" not in first
-    assert "Result execution:" not in first["text"]
-    assert "When you land this assignment's ## Result or PARTIAL" not in first["text"]
-    code, detail = oc_agy.collection(row)
-    assert code == oc_backend.EXIT_ERROR and "result_required=false" in detail
+    assert receipt["outcome"] == "failed" and receipt["session"] is None
+    assert "Neon is forbidden for standing or background role inbox" in receipt["error"]["message"]
+    assert launch_host.rows == {} and launch_host.calls == []
+    assert list(oc_seat.first_input_path("agy-probe").parent.glob("agy-*.json")) == []
 
 
-def test_q4_standing_launch_mcp_retry_preserves_standing_role(launch_host):
-    launch_host.preload_failures = 1
-    eid = oc_seat.start_quick(
-        agent=ALIAS, socket="[ap:ALLC01]", row="MGR_TOOL.allocator", title="Allocator-001",
-        target=0.3, standing_role="allocator",
-    )
-    assert len(launch_host.rows) == 2
-    row = launch_host.rows[eid]
-    assert row["labels"]["standing_role"] == "allocator"
-    assert row["labels"]["result_required"] == "false"
-    assert "result_boundary" not in row["labels"]
+def test_q4_standing_role_on_a_kimi_seat_is_not_refused_by_the_policy(monkeypatch):
+    """Every non-Neon route stays allowed: the policy refuses the model, never the standing role itself."""
+    import background_seat_policy as policy
+    policy.check_launch(agent="quick-kimi31-max", standing_role="allocator", row="MGR_TOOL.allocator")
+    policy.check_launch(model="kimi-code-plan-global/k3.1-pro#max", standing_role="inbox")
+
+    class Reached(Exception):
+        """Raised from the ordinary backend choice: the start got past the Neon policy."""
+
+    monkeypatch.setattr(oc_seat, "seat_backend", lambda agent, model=None: (_ for _ in ()).throw(Reached()))
+    with pytest.raises(Reached):
+        oc_seat.start_quick(agent="quick-kimi31-max", socket="[ap:ALLC01]", row="MGR_TOOL.allocator",
+                            standing_role="allocator", lookup_conductor=False)
 
 
 def test_q4_standing_role_flag_refused_with_fork_self_and_keeps_claude_unchanged(monkeypatch):
@@ -273,9 +277,18 @@ def test_q4_standing_role_flag_refused_with_fork_self_and_keeps_claude_unchanged
     assert sid.startswith("cc-") and "standing_role" not in seen
 
 
-# ------------------------------------------------------------------ 2 · RealStarter & CLI adoption
+# ------------------------------------------------------------------ 2 · RealStarter & CLI adoption, off Neon
 
-def test_real_starter_passes_standing_role_and_adopts_agy_receipt(monkeypatch):
+def test_real_starter_refuses_a_neon_seat_before_the_seat_start(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("no seat start for a Neon standing seat"))
+    role = load_roles().role("inbox")
+    with pytest.raises(ValueError, match="Neon is forbidden for standing or background role inbox"):
+        handover.RealStarter().start(role, "[ap:INBX01]", "Inbox-001", ALIAS, explicit=True)
+
+
+def test_real_starter_passes_standing_role_on_a_kimi_seat(monkeypatch):
     import subprocess
 
     calls = []
@@ -287,34 +300,35 @@ def test_real_starter_passes_standing_role_and_adopts_agy_receipt(monkeypatch):
     def run(command, **kwargs):
         calls.append(command)
         rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
-            "ok", session=AGY1, socket="[ap:INBX01]", agent=ALIAS, allocation="created", ignited=True))
-        return Done(f"⚡ QUICK WORKER {AGY1}\n{rec}\n")
+            "ok", session="ses_kimi0000000000001", socket="[ap:INBX01]", agent="quick-kimi31-max",
+            allocation="created", ignited=True))
+        return Done(f"⚡ QUICK WORKER ses_kimi0000000000001\n{rec}\n")
 
     monkeypatch.setattr(subprocess, "run", run)
     role = load_roles().role("inbox")
-    assert handover.RealStarter().start(role, "[ap:INBX01]", "Inbox-001", ALIAS, explicit=True) == AGY1
+    assert handover.RealStarter().start(role, "[ap:INBX01]", "Inbox-001", "quick-kimi31-max",
+                                        explicit=True) == "ses_kimi0000000000001"
     assert "--standing-role" in calls[0]
     idx = calls[0].index("--standing-role")
     assert calls[0][idx + 1] == "inbox"
 
 
-@pytest.mark.parametrize("case, record, expected_rc", [
-    ("alive-owned", ready_agy_record(AGY1), 0),
-    ("closed-gone", ready_agy_record(AGY1, owner="gone", state="closed", phase="attention"), 2),
-    ("unknown-owner", ready_agy_record(AGY1, owner="unknown", state="ownership_unknown", phase="unknown"), 2),
-    ("absent", None, 2),
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+@pytest.mark.parametrize("record", [
+    ready_agy_record(AGY1),
+    ready_agy_record(AGY1, owner="gone", state="closed", phase="attention"),
+    None,
 ])
-def test_standing_hand_over_to_agy_adopts_live_and_refuses_closed_gone_unknown(
-        monkeypatch, capsys, case, record, expected_rc):
+def test_standing_hand_over_to_agy_refuses_before_host_read_or_tenure(monkeypatch, capsys, extra, record):
+    """A Neon adoption refuses even in dry run, before the liveness read and with no tenure written."""
     host = MultiAgyHost(*([record] if record is not None else []))
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: host)
-    rc = standing.main(["hand-over", "allocator", "--to", AGY1, "--page", "[ap:AGYP01]"])
-    assert rc == expected_rc, capsys.readouterr()
-    holder = Seats.open().holder("allocator")
-    if expected_rc == 0:
-        assert holder is not None and holder.session == AGY1 and holder.backend == "antigravity"
-    else:
-        assert holder is None
+    rc = standing.main(["hand-over", "allocator", "--to", AGY1, "--page", "[ap:AGYP01]", *extra])
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "Neon is forbidden for standing or background role allocator" in captured.err
+    assert host.calls == []                                   # no liveness read either
+    assert Seats.open().holder("allocator") is None
 
 
 def test_standing_hand_over_to_malformed_agy_id_refuses(monkeypatch, capsys):
@@ -330,7 +344,7 @@ def test_recurring_wake_delivers_identical_wake_text_twice_and_retries_busy_send
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: host)
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
-    s.hand_over("allocator", to=AGY1, page="[ap:AGYP01]", now=T0)
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:AGYP01]")
     clock.record_done(s.store, "allocator", "wake", next_at=T0 + 50 * M, now=T0)
 
     # First wake while holder is busy: refused cleanly, key freed, retried after 30 s.
@@ -363,7 +377,7 @@ def test_oc_inbox_agent_target_guard_and_session_of_recognize_antigravity(monkey
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
     monkeypatch.setattr(inbox, "seats", lambda: s)
-    s.hand_over("inbox", to=AGY1, page="[ap:INBX01]", now=T0)
+    historical_neon_tenure(s, "inbox", AGY1, page="[ap:INBX01]")
 
     tgt = inbox.target(check_host=False, now=T0 + M)
     assert tgt is not None and tgt["session"] == AGY1 and tgt["backend"] == "antigravity"
@@ -374,7 +388,7 @@ def test_oc_inbox_agent_target_guard_and_session_of_recognize_antigravity(monkey
     monkeypatch.delenv("CC_CONTEXT_EXECUTION_ID", raising=False)
     assert inbox._session_of(None) == AGY1
 
-    s.hand_over("inbox", to=AGY2, page="[ap:INBX02]", tell=False, now=T0 + 2 * M)
+    historical_neon_tenure(s, "inbox", AGY2, page="[ap:INBX02]", tell=False, now=T0 + 2 * M)
     with pytest.raises(inbox.Retired, match="You are retired: Inbox-002 holds the inbox"):
         inbox._guard()
     assert inbox._session_of(None) == AGY1   # retired session's own id still identified for refusal
@@ -388,7 +402,7 @@ def test_busy_neon_inbox_arrival_queues_for_retry_and_delivers_once_idle_or_afte
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
     monkeypatch.setattr(inbox, "seats", lambda: s)
     monkeypatch.setattr(Seats, "open", classmethod(lambda cls, *a, **k: s))
-    s.hand_over("inbox", to=AGY1, page="[ap:INBX01]", now=T0)
+    historical_neon_tenure(s, "inbox", AGY1, page="[ap:INBX01]")
 
     duty = {"kind": "inbox", "how": "inbox", "inbox": inbox.target(check_host=False, now=T0 + 5), "warnings": []}
     who = {"kind": "conductor", "label": "Conductor -001 of [ap:PROG01]", "program": "[ap:PROG01]",
@@ -418,12 +432,13 @@ def test_busy_neon_inbox_arrival_queues_for_retry_and_delivers_once_idle_or_afte
     item_after = queue.read(s.store, "inbox")["items"]["1"]
     assert "arrival_retry" not in item_after and item_after["message_id"] == host.sends[0]["message_uuid"]
 
-    # Second item admitted while AGY1 is busy, then inbox hands over to AGY2 before retry fires.
+    # Second item admitted while AGY1 is busy; the role then changes hands to AGY2 before retry fires (an older
+    # tenure, seeded as fixture data: a Neon handover itself is refused now).
     host.records[AGY1]["own_turn"] = "running"
     monkeypatch.setattr("time.time", lambda: T0 + 100)
     assert asyncio.run(oc_steer.run_inbox(args, "Second notice.", {}, duty, who=who,
                                           allocator=False, sender=None, note=None)) == 0
-    s.hand_over("inbox", to=AGY2, page="[ap:INBX02]", tell=False, now=T0 + 105)
+    historical_neon_tenure(s, "inbox", AGY2, page="[ap:INBX02]", tell=False, now=T0 + 105)
     step2 = s.step(T0 + 100 + clock.RETRY_AFTER + 1)
     assert any("Inbox-002" in line and "delivered" in line for line in step2["did"])
     assert host.sends[-1]["execution_id"] == AGY2
@@ -462,7 +477,7 @@ def test_busy_neon_allocator_relay_waits_and_retries_without_failing_or_bouncing
                                                      "antigravity": AgyAdapter()}))
     s.hand_over("inbox", to="ses_inbox0000000001", now=T0)
     s.hand_over("primary", to=PRIMARY, title="Manager-Session-341", ending="adopted", tell=False, now=T0)
-    s.hand_over("allocator", to=AGY1, page="[ap:ALLC01]", now=T0)
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:ALLC01]")
 
     n1 = queue.admit(s.store, "inbox", {"state": "held", "held_at": T0, "sender": "Seat allocator",
                                         "sender_kind": "allocator", "reply": "role:allocator",
@@ -522,8 +537,8 @@ def test_oc_steer_standing_role_routes_current_and_ended_agy_session_or_page(mon
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
     monkeypatch.setattr(Seats, "open", classmethod(lambda cls, *a, **k: s))
-    s.hand_over("allocator", to=AGY1, page="[ap:ALLC01]", now=T0)
-    s.hand_over("allocator", to=AGY2, page="[ap:ALLC02]", tell=False, now=T0 + 60)
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:ALLC01]")
+    historical_neon_tenure(s, "allocator", AGY2, page="[ap:ALLC02]", tell=False, now=T0 + 60)
 
     resolved_old_sid = oc_steer.standing_role(AGY1)
     assert resolved_old_sid is not None and resolved_old_sid.role == "allocator"
@@ -543,7 +558,7 @@ def test_warm_restart_kept_holder_stays_owned_and_takes_next_wake_without_handov
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: host)
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
-    s.hand_over("allocator", to=AGY1, page="[ap:ALLC01]", now=T0)
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:ALLC01]")
     clock.record_done(s.store, "allocator", "wake", next_at=T0 + 50 * M, now=T0)
 
     # Warm restart keeps holder adopted (owner='owned', generation=1): recovery leaves it alone, wake delivers on gen 1.
@@ -554,23 +569,47 @@ def test_warm_restart_kept_holder_stays_owned_and_takes_next_wake_without_handov
     assert len(host.sends) == 1 and host.sends[0]["generation"] == 1
 
 
-def test_proved_gone_standing_holder_resumes_on_next_wake_generation_2(monkeypatch):
+def test_proved_gone_standing_holder_is_refused_not_resumed_on_next_wake(monkeypatch):
+    """A retained background Neon execution gets no new generation: the resume inside the send refuses, nothing is
+    sent, and the wake reports the typed refusal instead of waking a retired holder."""
     host = MultiAgyHost(ready_agy_record(AGY1, standing_role="allocator", generation=1,
                                          owner="gone", state="closed", phase="attention"))
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: host)
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
-    s.hand_over("allocator", to=AGY1, page="[ap:ALLC01]", now=T0)
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:ALLC01]")
     clock.record_done(s.store, "allocator", "wake", next_at=T0 + 50 * M, now=T0)
 
-    # Option 2 (Conductor [ap:6SEDIG]): proven-gone standing holder follows Claude's resume rule -> gen 2 on wake.
     assert standing.read_session(AGY1, resumable=True).alive is True
     assert ("allocator", "alive") in recover.step_result(s, now=T0 + 10 * M, wall=lambda *a: None).outcomes
-    s.step(T0 + 50 * M)
-    ops = [op for op, _ in host.calls]
-    assert "resume" in ops and ops.index("resume") < ops.index("send")
-    assert len(host.sends) == 1 and host.sends[0]["generation"] == 2
+    did = s.step(T0 + 50 * M)["did"]
+    assert any("waits:" in line and "Neon is forbidden" in line for line in did), did
+    assert "resume" not in [op for op, _ in host.calls] and host.sends == []
+    assert s.holder("allocator").session == AGY1
+    assert host.records[AGY1]["generation"] == 1
+
+
+def test_native_resume_and_load_refuse_a_retained_background_generation():
+    """oc_agy.resume/load read the retained record and refuse it before any generation is created."""
+    class RecordHost:
+        health = {"antigravity_interface": 1, "antigravity_native_resume": 1, "antigravity_native_load": 1,
+                  "antigravity_operations": ["state", "resume", "load"]}
+
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, operation=None, **params):
+            self.calls.append(operation)
+            assert operation == "state", f"no mutating call may reach the host (got {operation!r})"
+            return ready_agy_record(AGY1, standing_role="allocator", owner="gone", state="closed",
+                                    phase="attention")
+
+    for operation in (oc_agy.resume, oc_agy.load):
+        host = RecordHost()
+        with pytest.raises(oc_backend.SeatError, match="Neon is forbidden for standing or background"):
+            operation(host, AGY1)
+        assert host.calls == ["state"]
 
 
 def test_unknown_owner_held_as_unknown_never_resumed_or_replaced(monkeypatch):
@@ -580,7 +619,7 @@ def test_unknown_owner_held_as_unknown_never_resumed_or_replaced(monkeypatch):
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: host)
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
-    s.hand_over("allocator", to=AGY1, page="[ap:ALLC01]", now=T0)
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:ALLC01]")
     clock.record_done(s.store, "allocator", "wake", next_at=T0 + 50 * M, now=T0)
 
     assert standing.read_session(AGY1, resumable=True).alive is None
@@ -592,72 +631,103 @@ def test_unknown_owner_held_as_unknown_never_resumed_or_replaced(monkeypatch):
     assert all(op != "resume" for op, _ in host.calls)
 
 
-def test_explicit_stop_close_and_hand_over_produces_fresh_successor(monkeypatch):
-    host = MultiAgyHost(ready_agy_record(AGY1, standing_role="allocator", generation=1),
-                        ready_agy_record(AGY2, standing_role="allocator", generation=1))
+def test_explicit_stop_close_then_a_non_neon_successor_takes_the_next_wake(monkeypatch):
+    """Stopping and closing a retained Neon holder still works; its successor must be a non-Neon seat."""
+    from test_engine_seats import FakeBackend, FakeStarter
+    host = MultiAgyHost(ready_agy_record(AGY1, standing_role="allocator", generation=1))
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: host)
     store = Store.memory()
-    s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
-    s.hand_over("allocator", to=AGY1, page="[ap:ALLC01]", now=T0)
+    successor = FakeBackend("opencode")
+    s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter(), "opencode": successor}))
+    historical_neon_tenure(s, "allocator", AGY1, page="[ap:ALLC01]")
 
-    # Explicit stop -> bounded close -> fresh successor hand-over.
+    # Explicit stop -> bounded close of the old Neon execution.
     ended = s.stand_down("allocator", now=T0 + 10)
     assert ended.ending == "stood_down" and s.holder("allocator") is None
+    assert [m["execution_id"] for m in host.sends] == [AGY1]          # only the stand-down line, once
+    assert "You are stood down: nobody holds the allocator now" in host.sends[0]["submitted"]
     closed = oc_agy.close(host, AGY1)
     assert closed["closed"] is True and host.records[AGY1]["owner"] == "gone"
     assert standing.read_session(AGY1, resumable=False).alive is False
 
-    from test_engine_seats import FakeStarter
-    done = s.hand_over("allocator", starter=FakeStarter(AGY2), now=T0 + 20)
-    assert done.tenure.session == AGY2 and done.tenure.title == "Allocator-002"
+    # The fresh successor is a non-Neon seat: the ladder's pick, started on an OpenCode session.
+    done = s.hand_over("allocator", starter=FakeStarter("ses_allocator00000002"), now=T0 + 20)
+    assert done.tenure.session == "ses_allocator00000002" and done.tenure.title == "Allocator-002"
+    assert done.tenure.backend == "opencode"
+    sent_before = len(host.sends)
     clock.record_done(s.store, "allocator", "wake", next_at=T0 + 30, now=T0 + 25)
     s.step(T0 + 30)
-    assert host.sends[-1]["execution_id"] == AGY2
+    assert [row["session"] for row in successor.sent] == ["ses_allocator00000002"]
+    assert len(host.sends) == sent_before                            # the Neon execution is never written to again
+    assert not any("Allocator wake due" in m["submitted"] for m in host.sends)
     with pytest.raises(Refused, match="You are retired: Allocator-002 holds the allocator"):
         s.done("allocator", "wake", session=AGY1, now=T0 + 35)
 
 
-# ------------------------------------------------------------------ 8 · pick_standing capability gate & live-role refusal
+def test_a_prepared_handover_refuses_a_neon_ladder_pick_before_the_page(monkeypatch):
+    """The ladder's pick is checked before the session page is written or a seat started."""
+    class NeonStarter:
+        def pick(self, role):
+            return "quick-neon-xhigh", "fake ladder: cold"
 
-@pytest.mark.parametrize("live_role", ["inbox_agent", "inbox"])
-def test_pick_standing_refuses_native_alias_on_inbox_even_when_host_advertises_capability(tmp_path, live_role):
-    (tmp_path / "quick-sol62-high.md").write_text("model: openai/gpt-6.2#high\n", encoding="utf-8")
-    ladders = {live_role: {"preferred": ["neon-xhigh", "sol62-high"]}}
-    pick = posture.pick_standing(
-        live_role, ladders, {"chatgpt": "cold"}, posture.call_families(),
-        agents=tmp_path, native_standing=lambda: (True, ""),
-    )
-    assert pick is not None and pick.agent == "quick-sol62-high"
-    assert "neon-xhigh" in pick.detail and "live role" in pick.detail
+        def template(self, role):
+            return "You are {number}: your page is {page}."
+
+        def page(self, role, title, text):
+            pytest.fail("a Neon pick must not reach the page write")
+
+        def start(self, role, page, title, agent, *, explicit):
+            pytest.fail("a Neon pick must not reach the seat start")
+
+    s = Seats(Store.memory(), load_roles())
+    with pytest.raises(ValueError, match="Neon is forbidden for standing or background role allocator"):
+        s.hand_over("allocator", starter=NeonStarter(), now=T0)
+    assert s.holder("allocator") is None
 
 
-@pytest.mark.parametrize("role", ["allocator_agent", "allocator", "proof_standing"])
-def test_pick_standing_gates_allocator_and_non_live_roles_on_antigravity_send_only_if_idle(
-    tmp_path, monkeypatch, role
-):
+def test_a_new_standing_tenure_cannot_be_adopted_on_neon():
+    """The retained-record check: a Neon session is never registered as a role's holder."""
+    s = Seats(Store.memory(), load_roles())
+    with pytest.raises(ValueError, match="Neon is forbidden for standing or background role allocator"):
+        s.hand_over("allocator", to=AGY2, page="[ap:ALLC02]", now=T0)
+    assert s.holder("allocator") is None
+
+
+# ------------------------------------------------------------------ 8 · pick_standing never picks Neon
+
+@pytest.mark.parametrize("role", ["inbox_agent", "inbox", "allocator_agent", "allocator", "proof_standing"])
+@pytest.mark.parametrize("capability", [lambda: (True, ""), lambda: (False, "no antigravity_send_only_if_idle")])
+def test_pick_standing_never_picks_a_neon_rung_whatever_the_host_capability(tmp_path, role, capability):
+    """[ap:IA22MR] §4/§6 superseded by Dan's 12-07 instruction: Neon is excluded before the ladder is read."""
     (tmp_path / "quick-sol62-high.md").write_text("model: openai/gpt-6.2#high\n", encoding="utf-8")
     ladders = {role: {"preferred": ["neon-xhigh", "sol62-high"]}}
-    families = posture.call_families()
+    pick = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, posture.call_families(),
+                                 agents=tmp_path, native_standing=capability)
+    assert pick is not None and pick.agent == "quick-sol62-high"
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in pick.detail
 
-    # 1. Host advertises antigravity_send_only_if_idle: native alias accepted.
-    monkeypatch.setattr(oc_agy, "connect", lambda **_k: MultiAgyHost(only_if_idle=True))
-    ok_pick = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
-    assert ok_pick is not None and ok_pick.agent == "quick-neon-xhigh"
-    assert "neon" in ok_pick.detail
 
-    # 2. Host lacks antigravity_send_only_if_idle: native alias skipped loudly.
-    monkeypatch.setattr(oc_agy, "connect", lambda **_k: MultiAgyHost(only_if_idle=False))
-    no_cap = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
-    assert no_cap is not None and no_cap.agent == "quick-sol62-high"
-    assert "antigravity_send_only_if_idle" in no_cap.detail
+@pytest.mark.parametrize("role", ["inbox_agent", "allocator_agent"])
+def test_pick_standing_keeps_kimi_and_every_non_neon_route(tmp_path, role):
+    """The Kimi and non-Neon assertions stay: only Neon is excluded, never the role or another family."""
+    for name, model in {"quick-kimi31-max": "kimi-code-plan-global/k3.1-pro#max",
+                        "quick-sol62-high": "openai/gpt-6.2#high",
+                        "quick-opus55-max": "anthropic/claude-opus-5-5#max"}.items():
+        (tmp_path / f"{name}.md").write_text(f"model: {model}\n", encoding="utf-8")
+    bands = {"kimi": "cold", "chatgpt": "hot", "claude": "wall"}
+    kimi = posture.pick_standing(role, {role: {"preferred": ["kimi31-max"]}}, bands,
+                                 posture.call_families(), agents=tmp_path)
+    assert kimi is not None and kimi.agent == "quick-kimi31-max"
+    mixed = posture.pick_standing(role, {role: {"preferred": ["neon-xhigh", "kimi31-max", "sol62-high"]}},
+                                  bands, posture.call_families(), agents=tmp_path)
+    assert mixed is not None and mixed.agent == "quick-kimi31-max"
 
-    # 3. Host unreachable: native alias skipped loudly.
-    monkeypatch.setattr(oc_agy, "connect", lambda **_k: (_ for _ in ()).throw(
-        oc_backend.SeatError("no Antigravity host", oc_backend.EXIT_NO_HOST)))
-    down = posture.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=tmp_path)
-    assert down is not None and down.agent == "quick-sol62-high"
-    assert "unreachable" in down.detail.lower() or "no antigravity host" in down.detail.lower()
+
+def test_pick_standing_with_only_neon_rungs_picks_nothing(tmp_path):
+    (tmp_path / "quick-sol62-high.md").write_text("model: openai/gpt-6.2#high\n", encoding="utf-8")
+    assert posture.pick_standing("allocator", {"allocator": {"preferred": ["neon-xhigh"]}},
+                                 {"chatgpt": "cold"}, posture.call_families(), agents=tmp_path) is None
 
 
 def test_conftest_clears_inherited_agy_context_env_family(monkeypatch):
