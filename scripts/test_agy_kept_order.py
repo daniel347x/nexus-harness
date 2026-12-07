@@ -78,11 +78,16 @@ class Pin:
             identity = (native, entry['normalized']['step_index'])
             first.setdefault(identity, entry)
         ordered = sorted(first.items(), key=lambda item: (conversations[item[0][0]], item[0][1]))
+        window = ordered[offset:offset + limit]
+        hooks, results = (agy_reads._step_evidence(self.store.db, sid) if any(
+            (entry['normalized']['type'], entry['normalized']['source']) == ('GENERIC', 'MODEL')
+            for _, entry in window) else ({}, {}))
         rows = []
-        for seq, ((native, step), entry) in enumerate(ordered[offset:offset + limit], offset):
+        for seq, ((native, step), entry) in enumerate(window, offset):
             row = entry['normalized']
+            tool_step = (row['type'], row['source']) == ('GENERIC', 'MODEL')
             kind = ('user' if (row['type'], row['source']) == ('USER_INPUT', 'USER_EXPLICIT') else
-                    'assistant' if (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
+                    'assistant' if tool_step or (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
             texts = row.get('payload_texts') if kind == 'user' else None
             if texts is None:
                 texts = row.get('content_texts') or []
@@ -94,7 +99,7 @@ class Pin:
                             text = text[len('<USER_REQUEST>\n'):end]
                         unwrapped.append(text)
                     texts = unwrapped
-            text = '\n'.join(texts)
+            text = '' if tool_step else '\n'.join(texts)
             stamp = entry.get('created_at')
             if not isinstance(stamp, str) or not stamp:
                 arrival = entry.get('arrival_at')
@@ -107,13 +112,14 @@ class Pin:
                 'generation': entry['generation'], 'native_session_id': native, 'step_index': step,
                 'native_type': row['type'], 'native_source': row['source'],
                 'native_status': entry['status'], 'model': row.get('model'),
-                'isMeta': kind == 'meta', 'partial': False, 'calls': [],
+                'isMeta': kind == 'meta', 'partial': False,
+                'calls': [agy_reads._step_call(entry, hooks, results)] if tool_step else [],
             })
         total = len(ordered)
         more = offset + len(rows) < total
-        return {'schema_version': 1, 'store': self.store.identity, 'execution_id': record['execution_id'],
+        return {'schema_version': 2, 'store': self.store.identity, 'execution_id': record['execution_id'],
                 'host_uuid': sid, 'generation': record['generation'],
-                'epoch': 'agy-rows/1:' + self.store.identity + ':' + sid,
+                'epoch': 'agy-rows/2:' + self.store.identity + ':' + sid,
                 'offset': offset, 'total': total, 'has_more': more,
                 'next_offset': offset + len(rows) if more else None, 'rows': rows}
 
