@@ -1341,10 +1341,12 @@ inbox work and unavailable backend reads are explicit. A fork bell that rang at 
 and a program bell does not follow a successor Conductor. Native Managers use the same waiter registry and typed
 Manager role. Their task inventory reports the native owner's actual coverage; a task whose command is not exposed
 does not invent a target or prove a matching wait. No restart required.
-The engine's watches are listed under their own heading: its keeper (live or down) and each program it watches, open
-or rang, with whether the keeper looks at it now. A start the engine watches counts as watched (`engine/watch`). They
-are read from the engine's store, never registered as a Manager's waiters. While the keeper runs, the Manager arms no
-doorbell of its own on a program it launches: the launch registered it with the engine.
+The engine's watches appear under their own heading: its keeper (live or down) and active open watches, while
+already-rang/idle watches collapse to one count line pointing to `oc.sh inbox_agent watches` (`--session` and
+`--manager` collapse all engine watches to that count line, and `--all` collapses Managers with no live doorbells). A
+start the engine watches still counts as watched (`engine/watch`). They are read from the engine's store, never
+registered as a Manager's waiters. While the keeper runs, the Manager arms no doorbell of its own on a program it
+launches: the launch registered it with the engine.
 
 ## Watch coverage and the primary's check-in
 
