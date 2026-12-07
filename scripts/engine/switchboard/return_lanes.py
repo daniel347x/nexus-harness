@@ -1310,20 +1310,24 @@ class ReturnLanes:
         the pending once keys, the program's queued lines, the observation projection's unpublished values and named
         gaps (§6.12), and ``switch`` — the existing stage-2 switch as it reads for the program (``off``, ``opted_in``,
         ``live`` and ``stage``: 2 when it is opted in and on, else 1; ``stage`` None with no program). The switch alone
-        never adopts: U1's ``return_loop_enabled`` also needs the program's own ``return_loop: adopted``."""
+        never adopts: U1's ``return_loop_enabled`` also needs the program's own ``return_loop: adopted``.
+        Program filtering applies to actions and pending keys before their display windows, as it does to watches."""
         core = _core(program)
         live = bool(program) and self.sb.live(program)
         switch = {**self.sb.switch(program), "live": live, "stage": (2 if live else 1) if program else None}
         rows = [w for w in watches.live(self.store)
                 if w.get("rule") == RETURN_WATCH_RULE and (not core or _core(w.get("program")) == core)]
+        scope = " AND UPPER(program) IN (?, ?)" if core else ""
+        params = (core, f"[AP:{core}]") if core else ()
         acts = [{k: r[k] for k in ("id", "kind", "event", "commitment", "rule", "program", "target", "key", "state",
                                    "would", "intended_at", "done_at")}
                 for r in self.store.read("SELECT * FROM sb_actions WHERE kind IN "
                                          "('route_return','run_page','run_return_start','prepare_message',"
-                                         "'fork_return') "
-                                         "ORDER BY id DESC LIMIT 50")]
-        pending = [dict(r) for r in self.store.read("SELECT key, intent_at FROM engine_once WHERE outcome IS NULL "
-                                                    "AND key LIKE 'sb:%' ORDER BY intent_at LIMIT 50")]
+                                         "'fork_return')" + scope + " ORDER BY id DESC LIMIT 50", params)]
+        scope = " AND UPPER(a.program) IN (?, ?)" if core else ""
+        pending = [dict(r) for r in self.store.read(
+            "SELECT e.key, e.intent_at FROM engine_once e LEFT JOIN sb_actions a ON a.key=e.key "
+            "WHERE e.outcome IS NULL AND e.key LIKE 'sb:%'" + scope + " ORDER BY e.intent_at LIMIT 50", params)]
         return {"watches": rows, "actions": acts, "pending": pending, "digest": digest.queued(self.store, program),
                 "due": due_items(self.store, program, time.time()),
                 "observations": self._observation_status(core), "switch": switch}
@@ -1353,7 +1357,8 @@ class ReturnLanes:
         settlement through the existing owner, without a new key, timer, queue or native read. A relay
         target's SeriesStore is read here (never ``relay wait`` in the keeper): an active check or repair is running
         work, not a return; only its exposed stop or finished series is the external return; a dead owner's recovery
-        routes to its Conductor, never ``relay start`` again."""
+        routes to its Conductor, never ``relay start`` again. Held notices rest while the switch is off or the
+        indexed current recipient is unavailable, instead of respawning a child on every pass."""
         said = []
         for w in watches.live(self.store):
             if w.get("rule") != RETURN_WATCH_RULE or watches.on_duty(w) or w.get("mode") != "deliver":
@@ -1361,7 +1366,8 @@ class ReturnLanes:
             episodes = _episode_records(w)
             for episode in episodes.values():
                 if episode.get("hold") and episode.get("state") != "owned":
-                    said += self._reroute_hold({**w, "episode": episode}, now)
+                    if self.sb.live(w.get("program")):
+                        said += self._reroute_hold({**w, "episode": episode}, now)
                 elif episode.get("candidate") or episode.get("state") == "claimed":
                     row = return_actions._row(self.store, episode.get("route_action") or 0, by_id=True)
                     evidence = (row or {}).get("evidence") or {}
@@ -1376,7 +1382,7 @@ class ReturnLanes:
         return {"did": said, "errors": []}
 
     def _reroute_hold(self, w: dict, now: float) -> list[str]:
-        """Retain its original once intent and dispatch that route, never a lifetime event=None replacement key."""
+        """Dispatch the original route when a held notice has a live switch and qualified indexed recipient."""
         episode = w.get("episode") or {}
         row = return_actions._row(self.store, episode.get("route_action") or 0, by_id=True)
         if row is None:
@@ -1385,6 +1391,17 @@ class ReturnLanes:
             row = return_actions._view(rows[0]) if rows else None
         if row is None:
             return []
+        if episode.get("hold"):
+            if not self.sb.live(w.get("program")):
+                return []
+            try:
+                current, _ = acting_conductor(self.sb.meta.program(w.get("program"), fresh=False))
+            except Exception:  # noqa: BLE001 — an unreadable recipient is still held, never a reason to respawn
+                current = None
+            if current is None:
+                return []
+            if ((row.get("evidence") or {}).get("continuation") or {}).get("owner") == "recipient":
+                _update_evidence(self.store, row, continuation={"owner": "child"})
         return_actions.intend_once(self.store, row)
         return [return_actions.settle(self.store, row["key"], now=now, alive=self.sb.world.get("alive"),
                                       spawner=self.sb.world.get("spawn_action"))]
@@ -1948,11 +1965,11 @@ def _pending(store: Store, row: dict, evidence: dict, *, owner: str = "child") -
 
 
 def _retain_delivery(store: Store, row: dict, w: dict, episode: dict, delivery: dict, *, now=None) -> str:
-    """An unaccepted notice keeps this same route child; only its original wake may be reconciled or reopened."""
+    """An unaccepted notice rests with its recipient condition; only the original route resumes when it clears."""
     why = delivery.get("why") or f"its notice is {delivery.get('held') or delivery.get('refused') or 'unproved'}"
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "state": "waking",
                                    "delivery": delivery, "hold": {"kind": "delivery", "why": why, "at": now}})
-    return _pending(store, row, {"delivery": delivery, "why": why})
+    return _pending(store, row, {"delivery": delivery, "why": why}, owner="recipient")
 
 
 def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="handled", handled_at=None):
@@ -2908,20 +2925,19 @@ def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: d
 
 def _settle_route_reconcile(sb, store: Store, row: dict, act, w: dict, episode: dict, wake: dict, intent: dict,
                             *, now=None) -> str:
-    """One wake intent: the Door reconciles it by its own message id (``receipt``), never a second message."""
+    """Reconcile the original Door identity, or its saved accepted receipt when that Door row is absent."""
     now = time.time() if now is None else now
     receipt = sb.seats.door.receipt(wake["key"])
     state = receipt.state if receipt is not None else ((wake.get("receipt") or {}).get("state"))
     if state in ("delivered", "pending"):
+        message_id, session = (receipt.message_id, receipt.session) if receipt is not None else ((wake.get("receipt") or {}).get("message_id"), (wake.get("receipt") or {}).get("session"))
         attached = _take_attached(sb, row, episode, wake["key"], state)
         _observe_receipt(store, w, episode, wake=wake,
-                         receipt={"state": state, "message_id": getattr(receipt, "message_id", None),
-                                  "session": getattr(receipt, "session", None)}, now=now)
+                         receipt={"state": state, "message_id": message_id, "session": session}, now=now)
         _finish_delivery(store, w, episode, now=now)
         return _close(store, row, act, "done",
                       {"settled": f"its notice is out under {(intent or {}).get('message_id')}", "receipt": state,
-                       "digest": attached, "wake_key": wake["key"], "message_id": receipt.message_id,
-                       "session": receipt.session},
+                       "digest": attached, "wake_key": wake["key"], "message_id": message_id, "session": session},
                       now=now)
     return _retain_delivery(store, row, w, episode,
                             {"held": "unknown", "receipt": state, "wake": wake,

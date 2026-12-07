@@ -114,12 +114,11 @@ def _print_status(out: dict) -> None:
 
 
 def _message_verb(a) -> int:
-    """U2's message surface (contract [ap:YTGG90] §§5.3, 6.7): ``note``, ``return-message`` and
-    ``return-message-receipt``, each a thin adapter over ``ReturnLanes`` on the one engine store. Exit 0 · 2 · 3 · 4
-    as the module says; the receipt is JSON (``note`` without ``--json``: one line)."""
+    """U2's request-file verbs: validate JSON before opening the store, then call the existing ReturnLanes owner.
+    Unreadable or malformed files exit 2; message receipts are JSON, note and arming receipts honor --json."""
     from conductor_return_rules import ReturnRuleError
     from engine.switchboard import Switchboard, return_lanes
-    as_json = a.verb != "note" or a.json
+    as_json = a.verb in ("return-message", "return-message-receipt") or a.json
 
     def say(value: dict, line: str) -> None:
         print(json.dumps(value, ensure_ascii=False, default=str) if as_json else line)
@@ -131,7 +130,11 @@ def _message_verb(a) -> int:
                                   code="malformed_rule", field="file") from None
         sb = Switchboard.open()
         by = _caller() or "terminal"
-        if a.verb == "note":
+        if a.verb == "return-arm":
+            got = sb.returns.arm(request, by=by)
+            say(got, f"↩ armed {got['operation']}: {len(got['watches'])} watch(es), {len(got['commitments'])} "
+                     f"commitment(s); " + "; ".join(str(sorted(r)) for r in got["receipts"]))
+        elif a.verb == "note":
             if not isinstance(request, dict) or return_lanes._core(request.get("program")) != \
                     return_lanes._core(a.program) or request.get("id") != a.note_id:
                 raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
@@ -291,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
         from engine.switchboard import return_actions
         print(json.dumps(return_actions.run(int(a.id)), ensure_ascii=False, default=str))
         return 0
-    if a.verb in ("note", "return-message", "return-message-receipt"):
+    if a.verb in ("return-arm", "note", "return-message", "return-message-receipt"):
         return _message_verb(a)
 
     from conductor_return_rules import ReturnRuleError   # as return_lanes does: engine.switchboard never exported it
@@ -301,13 +304,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.verb == "return-fork-proof":
             return _return_fork_proof(sb, a)
-        if a.verb == "return-arm":
-            request = json.loads(open(a.file, encoding="utf-8").read())
-            got = sb.returns.arm(request, by=by)
-            print(json.dumps(got, ensure_ascii=False, default=str) if a.json else
-                  f"↩ armed {got['operation']}: {len(got['watches'])} watch(es), {len(got['commitments'])} "
-                  f"commitment(s); " + "; ".join(str(sorted(r)) for r in got["receipts"]))
-            return 0
         if a.verb == "return-status":
             got = sb.returns.status(a.program)
             print(json.dumps(got, ensure_ascii=False, default=str, indent=1) if a.json else
