@@ -119,7 +119,8 @@ work and does not prevent collection.
 
 The writer uses native `end_session` on channels or stdin EOF on pipes.
 P2 H2.3 ([ap:DSXMTG] rev 2.4; implementation [ap:0LDEJ5], branch only until H2
-activation) hands that actual end of input to the same `close_task.run` used by Neon.
+activation; source checkpoints `86189821` and `b87e7042`) hands that actual end of
+input to the same `close_task.run` used by Neon.
 The task waits 30 s from the writer's journaled `stdin_closed`, then confirms the
 process witness and sends SIGTERM, waits 10 s, sends SIGKILL after another witness
 check, and waits 10 s. A survivor raises one `close_stuck` and is only waited for:

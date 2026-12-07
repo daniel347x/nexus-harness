@@ -279,9 +279,11 @@ def begin_release(owner, session):
             previous.append({key: copy.deepcopy(value) for key, value in prior.items() if key != 'previous'})
         session.record['release'] = {'generation': session.record['generation'],
                                     'outstanding': list(ENTRIES), 'released_at': None, 'previous': previous}
+        if _neon(session):
+            session.record['state'] = 'closing'  # reconstruct must finish an interrupted natural-exit release too
         session._release_drained = False
         owner.releasing[key] = session
-        _save(session)
+        _close(session, state='closing', step='release')
 
 
 # @beacon[

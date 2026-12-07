@@ -346,7 +346,8 @@ tool call, on a fresh client connection. Neither script has a periodic polling l
 
 ## What actually releases processes?
 
-P2 H2.3 ([ap:DSXMTG] rev 2.4; implementation record [ap:0LDEJ5]) replaces the
+P2 H2.3 ([ap:DSXMTG] rev 2.4; source checkpoints `86189821` and `b87e7042`,
+implementation record [ap:0LDEJ5]) replaces the
 cancellable `Native.close` with `close_task.run(owner, session, first_step='rpc')`.
 The branch is not live until H2's activation. Diagram A, from [ap:ITBZJE]:
 
@@ -374,6 +375,9 @@ closing write and its durability fence, then creates the task inside that lock.
 The caller waits outside it with `wait_for(shield(task), timeout)`. A timeout changes
 only the caller's answer and `close.timed_out`; a second close returns the existing
 close, and Send refuses `closing`. Nothing reopens the generation.
+An interrupted natural-exit release also keeps the record `closing`, so reconstruction
+finishes it. The diagram's `closed` means frontend exit; `close.state` becomes `closed`
+when the release checklist is empty.
 
 A reconstructed close re-enters at `terminate`, never a second ACP close.
 Reconstruction marks pending acts only; failed setups are never readied, and the

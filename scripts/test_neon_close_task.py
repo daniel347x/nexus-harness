@@ -515,6 +515,7 @@ def test_an_exited_adopted_frontend_waits_for_serve_before_the_census(feed, monk
         if protection:
             assert not checked, 'The census ran before the host bound its listener.'
             assert not task.done()
+            assert session.record['state'] == 'closing' and session.record['close']['state'] == 'closing'
         else:
             with pytest.raises(AssertionError, match='before the host bound'):
                 assert not checked, 'The census ran before the host bound its listener.'
