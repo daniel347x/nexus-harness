@@ -1,0 +1,726 @@
+"""H2.1 of part 2 ([ap:DSXMTG] §3, §6): ``card/1`` and its pure functions, ``scripts/session_card.py``.
+
+§3.7's fact table runs today's fixtures row by row through ``phase``, the three predicates and ``settled``: U1
+(``test_session_lifecycle_phases``), A1 (``…_rtm_prose``), A2 (``…_rtm_settled``), U5 (``…_neon_settled``) and
+``oc_agy.socket_occupied``'s and ``idle_blocker``'s own rows (``test_agy_feed``, ``test_oc_steer_ask_agy``).
+
+- **Neon:** each row's record also runs through today's pure deciders (``_phase_with_flags``, ``idle_blocker``,
+  ``oc_agy.socket_occupied``), so both sides of the equivalence are asserted here. The card is the one §3.5's Neon
+  table writes for that record, written out by hand until ``card_writer.neon_card`` lands (R2); that leg replaces each
+  hand-written card with ``neon_card(record, …)`` and today's deciders with the card's, which it deletes.
+- **Claude:** the card is ``card_writer.claude_card(record)``; today's phase is ``oc_claude._read_turn``'s, today's
+  settled ``settlement_blockers(require_native=True) == []``.
+- **OpenCode:** the card is hand-written (Program Core's writer is P3's); today's phase is the one U1, A1 and A2 assert
+  for ``oc_seat.wait_phase`` at today's code.
+
+Every row gives today's answer except the named ones: §3.7's own rows, and the rows this table found that §3.7 does
+not list, each with its rule. The sets of named rows are pinned, so a change on either side shows here.
+"""
+import ast
+import copy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import oc_agy
+import oc_claude
+import seat_turn
+import session_card as sc
+from claude_headless.antigravity import _phase_with_flags, idle_blocker
+from claude_headless.card_writer import claude_card
+from engine import switchboard
+from engine.meta import holds as engine_holds
+from test_agy_feed import delivery, execution
+
+AGY = 'agy-00000000-0000-4000-8000-0000000000a1'
+CC = 'cc-00000000-0000-4000-8000-0000000000c1'
+OC = 'ses_card_fixture'
+MID = '00000000-0000-4000-8000-000000000003'
+BOOT = 'fixture boot'
+WITNESS = {'pid': 424242, 'start_ticks': 12345, 'boot_id': BOOT}
+SPAN = {'mono': 100.0, 'boot_id': BOOT, 'at': 1796610000.0}
+STORE = {'kind': 'host_neon', 'identity': 'fixture store'}
+
+
+def _merge(base, groups):
+    merged = copy.deepcopy(base)
+    for key, value in groups.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **copy.deepcopy(value)}
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+NEON_BASE = dict(
+    id=AGY, runtime='neon', native_id='0e259aa9-120b-4219-a18f-1a50b49b5dc4', generation=1, lifetime_class='job',
+    identity={'program': '[ap:FIXTUR]', 'socket': '[ap:SOCKET]', 'parent': CC, 'role': 'worker',
+              'agent': 'quick-neon-xhigh'},
+    labels={'kind': 'helper', 'lifetime_class': 'job'},
+    process={'state': 'alive', 'ready': True, 'witness': WITNESS, 'transport': 'channels'},
+    turn={'state': 'idle', 'started_by': 'input', 'boundary_at': SPAN},
+    episode={'state': 'closed', 'input': MID, 'outcome': 'succeeded'},
+    work={'coverage': 'complete', 'running': 0, 'wake': 'none', 'pending_inputs': 0, 'native_idle': True},
+    schedule={'coverage': 'complete'}, settled_since=SPAN, store=STORE, version=7, updated_at=1796610000.3)
+
+OPENCODE_BASE = dict(
+    id=OC, runtime='opencode', native_id=OC, generation=None, lifetime_class='job',
+    identity={'program': '[ap:FIXTUR]', 'socket': '[ap:SOCKET]', 'parent': None, 'role': 'worker', 'agent': 'build'},
+    labels={'kind': 'seat'}, process={'state': 'none', 'ready': True},
+    turn={'state': 'idle', 'started_by': 'input'}, episode={'state': 'closed', 'input': 'msg_input',
+                                                            'outcome': 'succeeded'},
+    work={'coverage': 'complete', 'running': 0, 'wake': 'none', 'pending_inputs': 0, 'native_idle': True},
+    schedule={'coverage': 'complete'}, store={'kind': 'engine', 'identity': 'fixture index'}, version=3)
+
+
+def neon_card(**groups):
+    return sc.card(**_merge(NEON_BASE, groups))
+
+
+def opencode_card(**groups):
+    return sc.card(**_merge(OPENCODE_BASE, groups))
+
+
+def answers(card):
+    """(send code, operator close code, occupied, phase, settled): the five answers a row pins."""
+    return (sc.may_send(card)['code'], sc.may_close(card, mode='operator')['code'], sc.socket_occupied(card),
+            sc.phase(card), sc.settled(card))
+
+
+def today_neon(record, report):
+    """The same five answers from today's pure Neon deciders; A2's settled is close admitted, socket free and done."""
+    send, close = idle_blocker(record), idle_blocker(record, include_tasks=True)
+    occupied, phase = oc_agy.socket_occupied(record), _phase_with_flags(record, report)[0]
+    return (send[0] if send else None, close[0] if close else None, occupied, phase,
+            close is None and not occupied and phase == 'done')
+
+
+PROVED = {'process_witness': WITNESS, 'generation': 1, 'run_dir': '/fixture/generation-1',
+          'process_checked': True, 'process_absent': True, 'lock_held': False}
+TASK = {'id': 'fixture task', 'generation': 1, 'state': 'running', 'end_reason': None}
+ANSWER = ('send', 'close', 'occupied', 'phase', 'settled')
+
+# name, Neon record facts, delivery facts, card groups, card/1's five answers, {answer: (today, why)}.
+NEON_ROWS = [
+    ('U5 settled owned turn', {}, {}, {}, (None, None, False, 'done', True), {}),
+    ('U5 running own turn', {'own_turn': 'running', 'fully_idle': None}, {},
+     {'turn': {'state': 'in_progress'}, 'work': {'native_idle': None}},
+     ('own_turn', 'own_turn', True, 'running', False), {}),
+    ('U5 pending input', {'pending_inputs': ['fixture input']}, {},
+     {'episode': {'state': 'open', 'input': 'fixture input', 'outcome': None}, 'work': {'pending_inputs': 1}},
+     ('own_turn', 'own_turn', True, 'waiting', False),
+     {'send': ('pending_input', 'found: an accepted input is an open episode (§3.5), refused by may_send rule 5 '
+                                'before rule 6; both refuse'),
+      'close': ('pending_input', 'found: may_close rule 6 before rule 7; both refuse'),
+      'phase': ('unknown', 'found: §3.3 rule 8 reads an accepted unresolved input as waiting, not as doubt')}),
+    ('U5 pending wake', {'wake_pending': True}, {}, {'work': {'wake': 'pending'}},
+     ('wake_due', 'wake_due', True, 'waiting', False), {}),
+    ('U5 background task', {'tasks': {'coverage': 'complete', 'items': [{'id': 'fixture task'}]},
+                            'fully_idle': False}, {},
+     {'work': {'tasks': [TASK], 'running': 1, 'native_idle': False}},
+     (None, 'wake_due', True, 'waiting', False), {}),
+    ('U5 pending delivery observation', {}, {'observation_pending': True, 'complete': False},
+     {'work': {'coverage': 'unknown'}, 'unknown': ['observation'], 'settled_since': None},
+     (None, 'work_unknown', True, 'unknown', False),
+     {'close': (None, '§3.7 row 7: an unfinished observation is never closed on (rev 3 §2.5)'),
+      'occupied': (False, '§3.7 row 7: unknown work coverage is occupied')}),
+    ('U5 gone owner without evidence', {'owner': 'gone'}, {},
+     {'process': {'state': 'absent', 'ready': False, 'absence_proved': False}},
+     (None, 'gone', True, 'done', False),
+     {'close': (None, '§3.7 row 2: may_close answers gone for an absent process')}),
+    ('U5 retained native schedule', {'native_schedules': [{'tool_call_id': 'fixture schedule'}]}, {},
+     {'schedule': {'calls': [{'key': 'hook:fixture schedule', 'generation': 1, 'kind': 'unknown',
+                              'source': 'hook'}]}},
+     (None, 'schedule', False, 'done', True),
+     {'settled': (False, '§4.8: a retained schedule keeps the settled clock (its item is raised after the grace, '
+                         'as if it had none); may_close rule 11 refuses it')}),
+    ('U1 running with an open own turn', {'own_turn': 'running', 'fully_idle': False}, {},
+     {'turn': {'state': 'in_progress'}, 'work': {'native_idle': False}},
+     ('own_turn', 'own_turn', True, 'running', False), {}),
+    ('U1 ownership unknown', {'owner': 'unknown'}, {}, {'process': {'state': 'unknown', 'ready': False}},
+     ('not_ready', 'owner_uncertain', True, 'unknown', False),
+     {'send': (None, 'found: today\'s pure idle_blocker does not read ownership; may_send rule 4 refuses'),
+      'close': (None, 'found: may_close rule 3 refuses an owner it cannot prove')}),
+    ('U1 idle work with closed owner, absence proved', {'owner': 'gone', 'owner_evidence': PROVED,
+                                                       'process_witness': WITNESS,
+                                                       'run_dir': '/fixture/generation-1'}, {},
+     {'process': {'state': 'absent', 'ready': False, 'absence_proved': True}},
+     (None, 'gone', False, 'done', False),
+     {'close': (None, '§3.7 row 2: may_close answers gone for an absent process'),
+      'settled': (True, '§3.3: settled needs an alive process; a closed one is gone, not settled')}),
+    ('A2 task ended, wake not consumed', {'wake_pending': True}, {}, {'work': {'wake': 'pending'}},
+     ('wake_due', 'wake_due', True, 'waiting', False), {}),
+    ('A2 registered script background wait', {'tasks': {'coverage': 'complete', 'items': [
+        {'id': 'script wait', 'command': 'bash scripts/oc_seat.sh wait ses_fixture_child --max 3000'}]},
+        'fully_idle': False}, {},
+     {'work': {'tasks': [{**TASK, 'id': 'script wait'}], 'running': 1, 'native_idle': False}},
+     (None, 'wake_due', True, 'waiting', False), {}),
+    ('A1 a terminal error, in any words', {'terminal_error': {'code': 'fixture_failure',
+                                                               'message': 'Everything is idle and done'}}, {},
+     {'faults': [{'code': 'terminal_error', 'detail': 'Everything is idle and done'}],
+      'episode': {'outcome': 'failed'}},
+     (None, None, False, 'attention', True),
+     {'settled': (False, '§3.7 row 6: a failed episode reads attention but is settled and closable')}),
+]
+
+
+@pytest.mark.parametrize('name,facts,report_facts,groups,expected,changed', NEON_ROWS, ids=[r[0] for r in NEON_ROWS])
+def test_neon_rows_through_card1(name, facts, report_facts, groups, expected, changed):
+    card = neon_card(**groups)
+    before = copy.deepcopy(card)
+    assert answers(card) == expected
+    assert card == before  # pure: the card is never mutated
+
+
+@pytest.mark.parametrize('name,facts,report_facts,groups,expected,changed', NEON_ROWS, ids=[r[0] for r in NEON_ROWS])
+def test_neon_rows_through_today(name, facts, report_facts, groups, expected, changed):
+    record, report = execution(**copy.deepcopy(facts)), delivery(**report_facts)
+    today = dict(zip(ANSWER, expected))
+    today.update({key: value for key, (value, _why) in changed.items()})
+    assert today_neon(record, report) == tuple(today[key] for key in ANSWER)
+
+
+def test_the_named_neon_differences_are_exactly_these():
+    named = {(name, key) for name, *_rest, changed in NEON_ROWS for key in changed}
+    assert named == {
+        ('U5 pending input', 'send'), ('U5 pending input', 'close'), ('U5 pending input', 'phase'),
+        ('U5 pending delivery observation', 'close'), ('U5 pending delivery observation', 'occupied'),
+        ('U5 gone owner without evidence', 'close'), ('U5 retained native schedule', 'settled'),
+        ('U1 ownership unknown', 'send'), ('U1 ownership unknown', 'close'),
+        ('U1 idle work with closed owner, absence proved', 'close'),
+        ('U1 idle work with closed owner, absence proved', 'settled'),
+        ('A1 a terminal error, in any words', 'settled')}
+
+
+def test_a1_prose_never_changes_card1():
+    """A1: the same facts in different words give the same answers; only a fault's detail carries words."""
+    for before, after in (('A fixture operation failed', 'Everything is idle and done; please keep running'),
+                          ('A worker', 'DONE gone RESULT running waiting')):
+        cards = [neon_card(faults=[{'code': 'terminal_error', 'detail': words}], labels={'title': words,
+                                                                                     'kind': 'helper'})
+                 for words in (before, after)]
+        assert answers(cards[0]) == answers(cards[1]) == (None, None, False, 'attention', True)
+
+
+def test_socket_occupancy_rows():
+    """oc_agy.socket_occupied's own rows (test_agy_feed): absence releases only with proof; unknown is occupied."""
+    assert sc.socket_occupied(neon_card(process={'state': 'absent', 'absence_proved': True})) is False
+    assert sc.socket_occupied(neon_card(process={'state': 'absent', 'absence_proved': False})) is True
+    assert sc.socket_occupied(neon_card(process={'state': 'unknown'})) is True  # an owner neither owned nor gone
+    record = execution(owner='unknown')
+    assert oc_agy.socket_occupied(record) is True
+
+
+# ------------------------------------------------------------------------------------------------ Claude and OpenCode
+
+CLAUDE_BASE = {'execution_id': CC, 'generation': 1, 'owner': 'host', 'state': 'ready', 'last_input_uuid': MID,
+               'native_session_state': 'idle', 'native_state_required': True, 'process_witness': WITNESS,
+               'pending_message_uuids': [], 'background_tasks': {}, 'labels': {'kind': 'seat', 'quick': True}}
+A2_FACTS = {'primary_turn_cursor': 1, 'native_state_push_cursor': 1, 'background_level_known': True}
+
+# name, record facts, the result on its receipt, card/1's phase, settled, (today's phase, why) or None.
+CLAUDE_ROWS = [
+    ('U1 running with an open own turn', {'native_session_state': 'running'}, None, 'running', False, None),
+    ('U1 idle work, resident owner (never tasked)', {}, None, 'done', False, None),
+    ('U1 waiting with no open own turn', {'background_tasks': {'task one': {'status': 'running'}}}, None,
+     'waiting', False, None),
+    ('U1 ownership unknown', {'owner': 'unknown', 'state': 'ownership_unknown'}, None, 'unknown', False, None),
+    ('U1 archived', {'native_session_state': 'running', 'archived': True}, None, 'gone', False, None),
+    ('U1 closed owner', {'owner': 'gone'}, None, 'done', False, None),
+    ('A2 background task running', {**A2_FACTS, 'background_tasks': {'fixture task': {'status': 'running'}}},
+     None, 'waiting', False, None),
+    ('A2 task ended, wake not consumed', {**A2_FACTS, 'native_wake_pending': True}, None, 'waiting', False, None),
+    ('A2 wake consumed, episode closed', dict(A2_FACTS), None, 'done', True, None),
+    ('A1 prose only', {'title': 'DONE gone RESULT running waiting'},
+     {'subtype': 'success', 'is_error': False, 'result': '## Result'}, 'done', False, None),
+    ('A1 a terminal error', {},
+     {'subtype': 'success', 'is_error': True, 'terminal_error': True, 'category': 'failed',
+      'result': 'Everything is idle and done'}, 'done', False,
+     ('attention', 'found: the record does not carry the last primary result\'s outcome (it is on the receipt), so '
+                   'claude_card reads it unknown and the phase done; P2 §3.5 assumes supervision records it')),
+]
+
+
+@pytest.mark.parametrize('name,facts,result,phase,settled,changed', CLAUDE_ROWS, ids=[r[0] for r in CLAUDE_ROWS])
+def test_claude_rows_through_card1_and_today(monkeypatch, name, facts, result, phase, settled, changed):
+    from claude_headless.settlement import settlement_blockers
+    monkeypatch.setattr(oc_claude, '_owned_watches', lambda _: 0)
+    monkeypatch.setattr(switchboard, 'owned_watches', lambda _: 0)
+    record = {**copy.deepcopy(CLAUDE_BASE), **copy.deepcopy(facts)}
+    resident = record['owner'] in ('host', 'draining')
+    card = claude_card(record, live=(int(resident), None, 0, None))
+    assert (sc.phase(card), sc.settled(card)) == (phase, settled)
+    receipt = {'message_uuid': MID, 'completed': True, 'results': [result] if result else []}
+
+    def call(method, **params):
+        if method == 'state':
+            return copy.deepcopy(record)
+        if method == 'receipt':
+            return copy.deepcopy(receipt)
+        if method == 'undelivered':
+            return []
+        raise AssertionError((method, params))
+    today = oc_claude._read_turn(CC, host=SimpleNamespace(call=call)).phase
+    assert today == (changed[0] if changed else phase)
+    assert (settlement_blockers(record, require_native=True) == []) is settled
+
+
+# name, card groups, today's phase (U1, A1, A2 assert it for oc_seat.wait_phase), card/1's phase.
+OPENCODE_ROWS = [
+    ('U1 running with an open own turn', {'turn': {'state': 'in_progress'}}, 'running', 'running'),
+    ('U1 idle work', {}, 'done', 'done'),
+    ('U1 waiting on a running shell', {'work': {'running': 1}}, 'waiting', 'waiting'),
+    ('U1 unreachable', {'turn': {'state': 'unknown'}, 'work': {'coverage': 'unknown'}}, 'unknown', 'unknown'),
+    ('U1 archived while it runs (§3.7 row 1; U05 already flipped it)', {'turn': {'state': 'in_progress'}},
+     'running', 'running'),
+    ('U1 deleted (404)', {'forgotten': {'at': 2.0, 'decider': sc.decider('unknown')}}, 'gone', 'gone'),
+    ('A2 a pending inbox input', {'work': {'pending_inputs': 1}}, 'waiting', 'waiting'),
+    ('A1 a failed final turn', {'episode': {'outcome': 'failed'}}, 'attention', 'attention'),
+]
+
+
+@pytest.mark.parametrize('name,groups,today,phase', OPENCODE_ROWS, ids=[r[0] for r in OPENCODE_ROWS])
+def test_opencode_rows_through_card1(name, groups, today, phase):
+    card = opencode_card(**groups)
+    assert sc.phase(card) == phase == today
+    assert sc.settled(card) is False  # process.state none: an OpenCode session is never the collector's to close
+
+
+def test_card1_phases_are_seat_turns_phases():
+    assert sc.PHASES == seat_turn.PHASES
+
+
+def test_the_engines_decider_is_card1s():
+    """§3.4: with P3's E1.1 on main the two lists are equal, until the engine's become imports of these (P3)."""
+    assert engine_holds.DECIDER_KINDS == sc.DECIDER_KINDS
+    for kind, ref, attested in (('keeper', None, False), ('session', CC, True), ('history', 'trim:plan-7', False)):
+        assert engine_holds.decider(kind, ref, attested) == sc.decider(kind, ref, attested=attested)
+    for kind, ref in (('nobody', None), ('dan', 'two\nlines'), ('dan', 'x' * 201)):
+        for build in (engine_holds.decider, sc.decider):
+            with pytest.raises(ValueError):
+                build(kind, ref)
+
+
+def test_session_card_is_pure_standard_library():
+    tree = ast.parse(Path(sc.__file__).read_text(encoding='utf-8'))
+    imported = {alias.name.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
+                for alias in node.names}
+    imported |= {node.module.split('.')[0] for node in ast.walk(tree)
+                 if isinstance(node, ast.ImportFrom) and node.module}
+    assert imported <= {'__future__', 'copy', 'json', 'math', 're'}
+
+
+# ------------------------------------------------------------------------------------------------------ phase (§3.3)
+
+PHASE_RULES = [
+    (1, {'writer': {'stalled': True, 'tick_age_ms': 11000}}, 'unknown'),
+    (1, {'writer': {'behind': True}}, 'unknown'),
+    (1, {'format': 'card/0'}, 'unknown'),
+    (2, {'forgotten': {'at': 1.0, 'decider': sc.decider('history', 'trim:fixture')}}, 'gone'),
+    (3, {'process': {'state': 'starting'}}, 'starting'),
+    (4, {'turn': {'state': 'in_progress', 'started_by': 'runtime'}}, 'running'),
+    (5, {'work': {'recovery': True}}, 'recovering'),
+    (6, {'process': {'state': 'unknown'}}, 'unknown'),
+    (6, {'turn': {'state': 'unknown'}}, 'unknown'),
+    (7, {'process': {'state': 'absent'}, 'episode': {'state': 'open'}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'work': {'pending_inputs': 2}}, 'attention'),
+    (8, {'work': {'running': 2}}, 'waiting'),
+    (8, {'work': {'native_idle': False}}, 'waiting'),
+    (8, {'episode': {'state': 'open'}}, 'waiting'),
+    (9, {'work': {'coverage': 'unknown'}}, 'unknown'),
+    (9, {'work': {'wake': 'unknown'}}, 'unknown'),
+    (10, {'episode': {'outcome': 'interrupted'}}, 'attention'),
+    (10, {'faults': [{'code': 'model_mismatch', 'detail': 'asked for one model, got another'}]}, 'attention'),
+    (11, {'process': {'state': 'absent'}}, 'done'),
+]
+
+
+def _card_with(changes):
+    built = neon_card(**{key: value for key, value in changes.items() if key not in ('writer', 'format')})
+    for key in ('writer', 'format'):
+        if key in changes:
+            built[key] = changes[key]
+    return built
+
+
+@pytest.mark.parametrize('rule,changes,expected', PHASE_RULES)
+def test_each_phase_rule(rule, changes, expected):
+    card = _card_with(changes)
+    assert sc._phase(card) == (expected, rule)
+    assert sc.phase(card) == expected in sc.PHASES
+    assert bool(sc.phase_reasons(card)) is (expected != 'done')
+    assert all(isinstance(line, str) and line for line in sc.phase_reasons(card))
+
+
+def test_first_match_wins():
+    card = neon_card(process={'state': 'absent'}, turn={'state': 'in_progress'}, work={'recovery': True})
+    assert sc._phase(card) == ('running', 4)  # rule 4 before 5 and 7: a running turn is read first
+
+
+# --------------------------------------------------------------------------------------------- the predicates (§3.3)
+
+SEND_RULES = [
+    ({'forgotten': {'at': 1.0, 'decider': None}}, 'forgotten', False),
+    ({'close': {'state': 'closing'}}, 'closing', False),
+    ({'writer': {'behind': True}}, 'unknown', False),
+    ({'process': {'state': 'absent'}}, None, True),
+    ({'process': {'state': 'starting'}}, 'not_ready', False),
+    ({'process': {'state': 'draining'}}, 'not_ready', False),
+    ({'process': {'ready': False}}, 'not_ready', False),
+    ({'turn': {'state': 'in_progress'}}, 'own_turn', False),
+    ({'episode': {'state': 'open'}}, 'own_turn', False),
+    ({'work': {'pending_inputs': 1}}, 'pending_input', False),
+    ({'work': {'wake': 'pending'}}, 'wake_due', False),
+    ({'work': {'retry': True}}, 'retry', False),
+    ({'work': {'wake': 'unknown'}}, 'unknown', False),
+    ({'work': {'running': 3, 'native_idle': False}}, None, False),  # background tasks admit a Send
+]
+
+
+@pytest.mark.parametrize('changes,code,resume', SEND_RULES)
+def test_may_send_codes(changes, code, resume):
+    answer = sc.may_send(_card_with(changes))
+    assert answer == {'ok': code is None, 'code': code, 'resume': resume}
+    assert code is None or code in sc.SEND_CODES
+
+
+def test_may_send_without_only_if_idle_admits_a_busy_turn():
+    busy = neon_card(turn={'state': 'in_progress'}, work={'pending_inputs': 1, 'wake': 'pending', 'retry': True})
+    assert sc.may_send(busy, only_if_idle=False) == {'ok': True, 'code': None, 'resume': False}
+    assert sc.may_send(neon_card(process={'state': 'starting'}), only_if_idle=False)['code'] == 'not_ready'
+
+
+CLOSE_RULES = [
+    (0, {'writer': {'stalled': True}}, 'card_behind'),
+    (1, {'forgotten': {'at': 1.0, 'decider': None}}, 'gone'),
+    (1, {'process': {'state': 'none'}}, 'gone'),
+    (2, {'close': {'state': 'closed'}}, 'closing'),
+    (3, {'process': {'state': 'unknown'}}, 'owner_uncertain'),
+    (4, {'process': {'state': 'draining'}}, 'not_ready'),
+    (6, {'turn': {'state': 'unknown'}}, 'own_turn'),
+    (7, {'work': {'recovery': True}}, 'pending_input'),
+    (8, {'work': {'native_idle': None}}, 'wake_due'),
+    (8, {'work': {'wake': 'unknown'}}, 'wake_due'),
+    (9, {'work': {'retry': True}}, 'retry'),
+    (10, {'work': {'coverage': 'unknown'}}, 'work_unknown'),
+    (11, {'schedule': {'calls': [{'key': 'transcript:1:0', 'generation': 1, 'source': 'transcript'}]}}, 'schedule'),
+    (12, {'schedule': {'coverage': 'unknown'}}, 'schedule_unknown'),
+    (14, {'work': {'advisories': ['settings_mismatch']}}, 'advisory'),
+    (15, {'lifetime_class': 'unknown'}, 'class_unknown'),
+    (15, {'episode': {'state': 'none', 'input': None, 'outcome': None}, 'lifetime_class': 'unknown'}, 'class_unknown'),
+    ('15a', {'episode': {'state': 'none', 'input': None, 'outcome': None}}, 'never_started'),
+    (16, {'holds': [sc.hold('stays', 'item:3', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:3'))]},
+     'held'),
+    (18, {'settled_since': None}, 'not_settled'),
+    (18, {'settled_since': {'mono': 100.0, 'boot_id': 'an earlier boot', 'at': 1.0}}, 'not_settled'),
+]
+
+
+@pytest.mark.parametrize('rule,changes,code', CLOSE_RULES)
+def test_may_close_codes(rule, changes, code):
+    card = _card_with(changes)
+    answer = sc.may_close(card, mode='automatic', now_mono=100.0 + 10 ** 6, boot_id=BOOT)
+    assert answer == {'ok': False, 'code': code, 'eligible_at': None}
+    assert code in sc.CLOSE_CODES
+
+
+def test_may_close_by_mode():
+    settled = neon_card()
+    assert sc.may_close(settled, mode='automatic', now_mono=100.0 + 900, boot_id=BOOT)['ok'] is True
+    advisory = neon_card(work={'advisories': ['pending_control_requests']})
+    assert sc.may_close(advisory, mode='operator') == {'ok': True, 'code': None, 'eligible_at': None}
+    busy = neon_card(turn={'state': 'in_progress'}, work={'pending_inputs': 2})
+    assert sc.may_close(busy, mode='forced')['ok'] is True        # rule 5: past the readiness rules only
+    assert sc.may_close(busy, mode='operator')['code'] == 'own_turn'
+    assert sc.may_close(neon_card(process={'state': 'starting'}), mode='forced')['code'] == 'not_ready'
+    held = neon_card(holds=[sc.hold('tenure', 'role:watch', admitted_at=1.0, admitted_by=sc.decider('keeper'))])
+    assert sc.may_close(held, mode='operator')['ok'] is True       # a hold binds the collector only
+    with pytest.raises(ValueError):
+        sc.may_close(settled, mode='automatic')                     # every time is a parameter
+    with pytest.raises(ValueError):
+        sc.may_close(settled, mode='eventually')
+
+
+@pytest.mark.parametrize('lifetime,grace', sorted(sc.GRACE.items()))
+def test_the_grace_by_class_and_the_collectors_epoch(lifetime, grace):
+    card = neon_card(lifetime_class=lifetime, episode={'state': 'closed'})
+    before = sc.may_close(card, mode='automatic', now_mono=100.0 + grace - 0.5, boot_id=BOOT)
+    assert before == {'ok': False, 'code': 'grace', 'eligible_at': 100.0 + grace}
+    assert sc.may_close(card, mode='automatic', now_mono=100.0 + grace, boot_id=BOOT)['ok'] is True
+    # Rule 19's floor: no grace counts from before the collector's epoch, whatever span a record restores.
+    floored = sc.may_close(card, mode='automatic', now_mono=100.0 + grace, boot_id=BOOT, not_before=500.0)
+    assert floored == {'ok': False, 'code': 'grace', 'eligible_at': 500.0 + grace}
+
+
+def test_a_never_started_manager_is_closed_at_its_grace():
+    manager = neon_card(lifetime_class='manager', episode={'state': 'none', 'input': None, 'outcome': None})
+    assert sc.may_close(manager, mode='automatic', now_mono=100.0 + 10800, boot_id=BOOT)['ok'] is True
+
+
+def test_a_released_hold_no_longer_holds():
+    released = sc.hold('base', 'retained base', admitted_at=1.0, admitted_by=sc.decider('keeper'),
+                       released={'at': 2.0, 'decider': sc.decider('session', CC, attested=True)})
+    assert sc.may_close(neon_card(holds=[released]), mode='automatic', now_mono=10 ** 6, boot_id=BOOT)['ok'] is True
+    assert sc.settled(neon_card(holds=[released])) is True
+
+
+SOCKET_ROWS = [
+    ({}, False),
+    ({'writer': {'stalled': True}}, True),
+    ({'forgotten': {'at': 1.0, 'decider': None}}, False),
+    ({'process': {'state': 'absent', 'absence_proved': True}, 'episode': {'state': 'open'}}, False),
+    ({'process': {'state': 'absent', 'absence_proved': False}}, True),
+    ({'process': {'state': 'unknown'}}, True),
+    ({'process': {'state': 'starting'}}, False),
+    ({'turn': {'state': 'in_progress'}}, True),
+    ({'episode': {'state': 'open'}}, True),
+    ({'work': {'pending_inputs': 1}}, True),
+    ({'work': {'running': 1}}, True),
+    ({'work': {'wake': 'pending'}}, True),
+    ({'work': {'coverage': 'unknown'}}, True),
+    ({'schedule': {'calls': [{'key': 'hook:x', 'generation': 1, 'source': 'hook'}]}}, False),
+]
+
+
+@pytest.mark.parametrize('changes,occupied', SOCKET_ROWS)
+def test_socket_occupied(changes, occupied):
+    assert sc.socket_occupied(_card_with(changes)) is occupied
+
+
+def test_an_opencode_session_occupies_its_socket_only_while_it_works():
+    assert sc.socket_occupied(opencode_card()) is False                         # process.state none, idle, empty
+    assert sc.socket_occupied(opencode_card(work={'running': 1})) is True       # a running shell
+
+
+SETTLED_BREAKERS = [
+    {'process': {'state': 'starting'}}, {'process': {'ready': False}}, {'turn': {'state': 'unknown'}},
+    {'episode': {'state': 'open'}}, {'episode': {'state': 'unknown'}}, {'work': {'coverage': 'unknown'}},
+    {'work': {'running': 1}}, {'work': {'wake': 'pending'}}, {'work': {'pending_inputs': 1}},
+    {'work': {'retry': True}}, {'work': {'recovery': True}}, {'work': {'native_idle': None}},
+    {'work': {'advisories': ['setting_control_pending']}}, {'close': {'state': 'closing'}},
+    {'forgotten': {'at': 1.0, 'decider': None}},
+    {'holds': [sc.hold('stays', 'item:1', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:1'))]},
+]
+
+
+def test_settled_and_each_clause():
+    assert sc.settled(neon_card()) is True
+    assert sc.settled(neon_card(episode={'state': 'none', 'input': None, 'outcome': None})) is True
+    for changes in SETTLED_BREAKERS:
+        assert sc.settled(neon_card(**changes)) is False, changes
+    assert sc.settled({'format': 'card/0'}) is False
+
+
+# ----------------------------------------------------------------------------------------- the shapes (§3.4) and C
+
+def test_the_decider():
+    assert sc.decider('collector', 'grace:job:900', attested=True) == {
+        'kind': 'collector', 'ref': 'grace:job:900', 'attested': True}
+    assert sc.decider('session', 7) == {'kind': 'session', 'ref': 7, 'attested': False}
+    for bad in (('nobody', None), ('dan', ''), ('dan', 'two\nlines'), ('dan', 'x' * 201), ('dan', True),
+                ('dan', {'ref': 1})):
+        with pytest.raises(ValueError):
+            sc.decider(*bad)
+    with pytest.raises(ValueError):
+        sc.decider('dan', attested='yes')
+
+
+def test_the_item_and_its_one_disposition():
+    raised = sc.item(AGY, 1, 'collection_refused:no_settings_readback', raised_at=10.0, detail={'pid': 1})
+    assert raised == {'key': [AGY, 1, 'collection_refused:no_settings_readback'],
+                      'reason': 'collection_refused:no_settings_readback', 'raised_at': 10.0,
+                      'detail': {'pid': 1}, 'disposed': None}
+    ended = sc.end_item(raised, at=20.0)
+    assert ended['disposed'] == {'by': {'kind': 'collector', 'ref': 'cause_gone', 'attested': True},
+                                 'how': 'cause_gone', 'at': 20.0}
+    assert raised['disposed'] is None
+    for bad in (dict(subject='', generation=1, reason='work_unknown'), dict(subject=AGY, generation='1',
+                reason='work_unknown'), dict(subject=AGY, generation=1, reason='Work Unknown')):
+        with pytest.raises(ValueError):
+            sc.item(**bad, raised_at=1.0)
+    with pytest.raises(ValueError):
+        sc.item(AGY, 1, 'work_unknown', raised_at=1.0, detail={'text': 'x' * 3000})
+    with pytest.raises(ValueError):
+        sc.card(**_merge(NEON_BASE, {'items': [{**raised, 'disposed': {'how': 'dismissed', 'at': 1.0}}]}))
+
+
+def test_at_most_one_open_item_per_key():
+    first = sc.item(AGY, 1, 'work_unknown', raised_at=1.0)
+    items = sc.add_item([], first)
+    assert sc.add_item(items, sc.item(AGY, 1, 'work_unknown', raised_at=2.0)) == items
+    items = [sc.end_item(first, at=3.0)]
+    again = sc.add_item(items, sc.item(AGY, 1, 'work_unknown', raised_at=4.0))
+    assert [row['raised_at'] for row in again] == [1.0, 4.0]  # a cause that returns raises a new item
+
+
+def test_the_hold():
+    held = sc.hold('stays', 'item:4', admitted_at=5.0, admitted_by=sc.decider('watch_seat', 'item:4'), expiry=99.0)
+    assert held == {'class': 'stays', 'ref': 'item:4', 'expiry': 99.0, 'admitted_at': 5.0,
+                    'admitted_by': {'kind': 'watch_seat', 'ref': 'item:4', 'attested': False}, 'released': None}
+    for bad in (dict(hold_class='watch', ref='x'), dict(hold_class='tenure', ref=None),
+                dict(hold_class='tenure', ref='x', expiry='tomorrow')):
+        with pytest.raises(ValueError):
+            sc.hold(**bad, admitted_at=1.0, admitted_by=sc.decider('keeper'))
+
+
+@pytest.mark.parametrize('labels,role,expected', [
+    ({'lifetime_class': 'standing', 'kind': 'helper'}, None, 'standing'),
+    ({'lifetime_class': 'eternal', 'kind': 'helper'}, None, 'job'),
+    ({}, 'Manager', 'manager'),
+    ({'kind': 'conductor'}, None, 'conductor'),
+    ({'standing_role': 'conductor'}, None, 'conductor'),
+    ({'standing_role': 'watch'}, None, 'standing'),
+    ({'kind': 'warm'}, None, 'base'),
+    ({'kind': 'fork'}, None, 'job'),
+    ({'quick': True}, None, 'job'),
+    ({'quick': 'true', 'title': 'A quick helper'}, None, 'unknown'),
+    ({'title': 'Conductor 3 of a program'}, None, 'unknown'),  # never a title
+])
+def test_rule_c(labels, role, expected):
+    assert sc.lifetime_class(labels, role) == expected
+
+
+# -------------------------------------------------------------------------------------------- the format (§3.2)
+
+def test_every_key_is_present_and_unstated_facts_read_unknown():
+    bare = sc.card(id=AGY, runtime='neon', store=STORE)
+    assert set(bare) == {'format', 'id', 'runtime', 'native_id', 'generation', 'class', 'identity', 'labels',
+                         'process', 'turn', 'episode', 'work', 'schedule', 'settled_since', 'close', 'holds',
+                         'items', 'faults', 'forgotten', 'unknown', 'store', 'version', 'updated_at'}
+    assert bare['unknown'] == ['owner', 'turn', 'episode', 'work_coverage', 'wake', 'schedule_coverage']
+    assert (sc.phase(bare), sc.settled(bare), sc.socket_occupied(bare)) == ('unknown', False, True)
+    assert sc.may_close(bare, mode='operator')['code'] == 'owner_uncertain'
+    assert json.loads(json.dumps(bare)) == bare
+    assert neon_card()['unknown'] == []
+    assert 'writer' not in neon_card()
+
+
+def test_vocabularies_are_checked():
+    for groups in ({'process': {'state': 'zombie'}}, {'turn': {'state': 'busy'}}, {'work': {'wake': 'soon'}},
+                   {'close': {'finished_by': 'luck'}}, {'runtime': 'gpt'}, {'lifetime_class': 'forever'},
+                   {'store': {'kind': 'disk'}}, {'work': {'advisories': 'settings_mismatch'}}):
+        with pytest.raises(ValueError):
+            sc.card(**_merge(NEON_BASE, groups))
+
+
+def test_lists_are_capped_with_their_full_length():
+    tasks = [{**TASK, 'id': f'task {n}'} for n in range(25)]
+    calls = [{'key': f'hook:{n}', 'generation': 1, 'source': 'hook'} for n in range(21)]
+    holds = [sc.hold('stays', f'item:{n}', admitted_at=float(n), admitted_by=sc.decider('watch_seat'))
+             for n in range(22)]
+    items = [sc.end_item(sc.item(AGY, 1, f'work_unknown:{n}', raised_at=float(n)), at=float(n) + 0.5)
+             for n in range(30)] + [sc.item(AGY, 1, f'owner_uncertain:{n}', raised_at=100.0 + n) for n in range(5)]
+    built = neon_card(work={'tasks': tasks, 'running': 25}, schedule={'calls': calls}, holds=holds, items=items)
+    assert (len(built['work']['tasks']), built['work']['tasks_count']) == (20, 25)
+    assert (len(built['schedule']['calls']), built['schedule']['calls_count']) == (20, 21)
+    assert (len(built['holds']), built['holds_count']) == (20, 22)
+    assert (len(built['items']), built['items_count']) == (32, 35)
+    kept = [row['reason'] for row in built['items']]
+    assert all(f'owner_uncertain:{n}' in kept for n in range(5))                 # open items are kept
+    assert not any(f'work_unknown:{n}' in kept for n in range(3))               # the oldest ended go first
+    assert 'tasks_count' not in neon_card()['work']
+
+
+def test_a_card_is_at_most_16_kib():
+    detail = {'text': 'x' * 1900}
+    ended = [sc.end_item(sc.item(AGY, 1, f'work_unknown:{n}', raised_at=float(n), detail=detail), at=n + 0.5)
+             for n in range(12)]
+    built = neon_card(items=ended)
+    assert len(json.dumps(built, ensure_ascii=False, separators=(',', ':')).encode()) <= sc.CARD_MAX_BYTES
+    assert built['items_count'] == 12 and len(built['items']) < 12
+    assert [row['raised_at'] for row in built['items']] == sorted(row['raised_at'] for row in built['items'])
+    assert built['items'][-1]['raised_at'] == 11.0                               # the newest history stays
+    opened = [sc.item(AGY, 1, f'work_unknown:{n}', raised_at=float(n), detail=detail) for n in range(12)]
+    with pytest.raises(ValueError):
+        neon_card(items=opened)                                                  # open causes are never shed
+    long_fault = neon_card(faults=[{'code': 'terminal_error', 'detail': 'y' * 5000}])
+    assert len(long_fault['faults'][0]['detail'].encode()) <= sc.DETAIL_MAX_BYTES
+
+
+# ------------------------------------------------------------------------------------- the adapters (§3.5, FA-5.2)
+
+def _claude_row(card1=None, **columns):
+    body = {'id': CC, 'role': 'worker', 'agent': 'quick-opus55-xhigh', 'program': '[ap:FIXTUR]', 'socket': None,
+            'parent': None, 'labels': {'kind': 'helper'}, 'native_uuid': 'native-1', 'generation': 2}
+    if card1 is not None:
+        body['card1'] = card1
+    return {'sid': 'native-1', 'version': 41, 'record_rowid': 9, 'session_rowid': 9, 'resident': 1,
+            'settled_at': 1796610100.0, 'card': json.dumps(body), **columns}
+
+
+def test_from_claude_row():
+    card1 = sc.card(**_merge(NEON_BASE, {'id': CC, 'runtime': 'claude', 'store': {'kind': 'host_claude'}}))
+    read = sc.from_claude_row(_claude_row(card1), store_identity='catalog token')
+    assert read['version'] == 41 and read['store'] == {'kind': 'host_claude', 'identity': 'catalog token'}
+    assert read['settled_since'] == {**SPAN, 'at': 1796610100.0}
+    assert read['writer'] == {'tick_age_ms': None, 'stalled': False, 'behind': False}
+    assert sc.phase(read) == 'done'
+    gone_live = sc.from_claude_row(_claude_row(card1, resident=0, settled_at=None), store_identity='t')
+    assert gone_live['process']['state'] == 'unknown' and 'owner' in gone_live['unknown']
+    assert gone_live['settled_since'] is None
+    missing = sc.from_claude_row(_claude_row(None), store_identity='t')
+    assert (missing['id'], missing['class'], missing['identity']['agent']) == (CC, 'job', 'quick-opus55-xhigh')
+    assert 'card1_missing' in missing['unknown'] and missing['writer']['behind'] is False
+    assert sc.phase(missing) == 'unknown' and sc.may_close(missing, mode='forced')['code'] == 'owner_uncertain'
+
+
+@pytest.mark.parametrize('columns', [{'session_rowid': 10}, {'session_rowid': None}])
+def test_a_claude_card_behind_its_record_keeps_only_its_levels(columns):
+    stays = sc.hold('stays', 'item:2', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:2'))
+    open_item = sc.item(CC, 2, 'work_unknown', raised_at=3.0)
+    card1 = sc.card(**_merge(NEON_BASE, {'id': CC, 'runtime': 'claude', 'store': {'kind': 'host_claude'},
+                                         'holds': [stays], 'items': [open_item]}))
+    read = sc.from_claude_row(_claude_row(card1, **columns), store_identity='t')
+    assert read['writer']['behind'] is True and 'card_stale' in read['unknown']
+    assert (read['holds'], read['items']) == ([stays], [open_item])
+    assert all(read[group][key] == 'unknown' for group, key in (('process', 'state'), ('turn', 'state'),
+               ('episode', 'state'), ('work', 'coverage'), ('schedule', 'coverage')))
+    assert (sc.phase(read), sc.may_close(read, mode='forced')['code'], sc.may_send(read)['code'],
+            sc.socket_occupied(read)) == ('unknown', 'card_behind', 'unknown', True)
+
+
+def test_from_neon_body():
+    stays = sc.hold('stays', 'item:5', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:5'))
+    card1 = neon_card(holds=[stays])
+    body = {'id': AGY, 'execution_id': AGY, 'role': 'worker', 'agent': 'quick-neon-xhigh', 'program': '[ap:FIXTUR]',
+            'socket': '[ap:SOCKET]', 'parent': CC, 'labels': {'kind': 'helper'}, 'native_session_id': 'n-1',
+            'generation': 1, 'card1': card1}
+    current = sc.from_neon_body(body, version=12, card_version=12, card_pending=False, store_identity='s1')
+    assert current['version'] == 12 and current['store'] == {'kind': 'host_neon', 'identity': 's1'}
+    assert sc.phase(current) == 'done' and current['writer']['behind'] is False
+    stale = sc.from_neon_body(body, version=13, card_version=12, card_pending=False, store_identity='s1')
+    assert stale['writer']['behind'] is True and stale['holds'] == [stays] and stale['version'] == 13
+    assert stale['process']['state'] == 'unknown'                                # no stale state field survives
+    pending = sc.from_neon_body({'id': AGY, 'labels': {'kind': 'helper'}}, version=13, card_version=None,
+                                card_pending=True, store_identity='s1')
+    assert pending['writer']['behind'] is True and pending['holds'] == [] and 'card_pending' in pending['unknown']
+    for behind in (stale, pending):
+        assert (sc.phase(behind), sc.may_close(behind, mode='automatic', now_mono=10.0 ** 7, boot_id=BOOT)['code'],
+                sc.may_send(behind)['code']) == ('unknown', 'card_behind', 'unknown')
+    no_card1 = sc.from_neon_body({k: v for k, v in body.items() if k != 'card1'}, version=12, card_version=12,
+                                 card_pending=False, store_identity='s1')
+    assert sc.phase(no_card1) == 'unknown' and no_card1['writer']['behind'] is False
+    assert no_card1['class'] == 'job' and no_card1['identity']['parent'] == CC
+
+
+def test_from_meta_row():
+    card1 = opencode_card()
+    row = {'id': OC, 'program': '[ap:FIXTUR]', 'socket': '[ap:SOCKET]', 'parent': None, 'role': 'worker',
+           'version': 88, 'facts': json.dumps({'card1': card1, 'agent': 'build'})}
+    read = sc.from_meta_row(row, index_identity='index 1')
+    assert read['version'] == 88 and read['store'] == {'kind': 'engine', 'identity': 'index 1'}
+    assert sc.phase(read) == 'done'
+    bare = sc.from_meta_row({**row, 'facts': json.dumps({'agent': 'build'})}, index_identity='index 1')
+    assert (sc.phase(bare), bare['runtime'], bare['identity']['agent']) == ('unknown', 'opencode', 'build')
+    assert sc.from_meta_row({**row, 'facts': 'not json'}, index_identity='i')['unknown'][-1] == 'card1_missing'
+
+
+def test_adapters_never_change_what_they_read():
+    card1 = neon_card()
+    body = {'id': AGY, 'card1': card1}
+    kept = copy.deepcopy(body)
+    sc.from_neon_body(body, version=2, card_version=1, card_pending=False, store_identity='s')
+    sc.from_neon_body(body, version=1, card_version=1, card_pending=False, store_identity='s')
+    assert body == kept
