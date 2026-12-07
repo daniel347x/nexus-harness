@@ -20,9 +20,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252 (Manager-Session-021 lesson)
     try:
@@ -84,7 +87,8 @@ __all__ = [
     "ap_core", "registry_rows", "registry_from_note", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
     "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
-    "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
+    "program_short_name", "today", "hms", "read_text_source", "prose_flag", "short_help", "parse_model",
+    "cap_line", "cap_list",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "newest_session_row", "judge_manager_session",
     "SUB_SESSIONS_CONTAINER", "sub_session_pages",
@@ -529,6 +533,49 @@ def prose_flag(parser, flag, *, file_flags=(), group=None, required=False, strip
     return inline
 
 
+# @beacon[
+#   id=oc-common@short_help,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Split a parser's -h/--help onto a terse synopsis ending with a --help-full pointer while --help-full prints the parser's complete argparse help; works on top-level parsers and subparsers.,
+# ]
+def short_help(parser: argparse.ArgumentParser, synopsis: str) -> argparse.ArgumentParser:
+    """Serve a terse synopsis on -h/--help and the full argparse help on --help-full.
+
+    Plain -h/--help prints `synopsis` followed by `Full help: --help-full` (unless the
+    last line of `synopsis` already mentions `--help-full`) and exits 0. `--help-full`
+    prints the parser's complete `format_help()` (description, subcommands, every flag
+    and epilog) and exits 0. Works on ordinary parsers (`add_help=True`), `add_help=False`
+    parsers, and subparsers, whether called before or after options are registered.
+    """
+    body = synopsis.lstrip("\n").rstrip()
+    last = body.splitlines()[-1] if body else ""
+    if "--help-full" not in last:
+        body = f"{body}\n\nFull help: --help-full" if body else "Full help: --help-full"
+    short_text = body + "\n"
+
+    full_print = parser.print_help
+    if not parser.add_help:
+        parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS,
+                            help="show concise help and exit")
+
+    class _FullHelpAction(argparse.Action):
+        def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+            super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+        def __call__(self, p, namespace, values, option_string=None):
+            full_print()
+            p.exit(0)
+
+    parser.add_argument("--help-full", action=_FullHelpAction, help="show full help with all details and exit")
+
+    def _print_short(file=None):
+        (sys.stdout if file is None else file).write(short_text)
+
+    parser.print_help = _print_short
+    return parser
+
+
 def parse_model(spec: str) -> tuple[str, str]:
     """'openrouter/deepseek/deepseek-v4.1-flash' → ('openrouter', 'deepseek/deepseek-v4.1-flash');
     'anthropic/claude-fable-5-1' → ('anthropic', 'claude-fable-5-1'). Split at the FIRST slash."""
@@ -538,6 +585,65 @@ def parse_model(spec: str) -> tuple[str, str]:
     if not provider or not model:
         raise SystemExit(f"--model must be providerID/modelID (got '{spec}')")
     return provider, model
+
+
+# ----------------------------------------------------------------------------- output
+
+
+# @beacon[
+#   id=oc-common@cap_line,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Format the one trailing cap line for omitted list rows (e.g. '+70 more finished · --all'), returning None when nothing was omitted.,
+# ]
+def cap_line(omitted: int, *, flag: str = "--all", noun: str = "") -> str | None:
+    """One trailing line naming how many rows were left out and the flag that shows them.
+
+    Returns None when omitted <= 0.
+    Exact wording:
+      - without noun: '+70 more · --all'
+      - with noun:    '+70 more finished · --all'
+    """
+    if isinstance(omitted, bool):
+        raise ValueError(f"omitted must be an int, not bool (got {omitted!r})")
+    if omitted <= 0:
+        return None
+    noun_text = (noun or "").strip()
+    flag_text = (flag or "").strip()
+    head = f"+{omitted} more {noun_text}" if noun_text else f"+{omitted} more"
+    return f"{head} · {flag_text}" if flag_text else head
+
+
+# @beacon[
+#   id=oc-common@cap_list,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Cap a list to at most limit items (head by default, or last limit when tail=True; limit=None disables capping and limit=0 hides all) and return (shown, cap_line).,
+# ]
+def cap_list(
+    items: Iterable[_T],
+    limit: int | None,
+    *,
+    flag: str = "--all",
+    noun: str = "",
+    tail: bool = False,
+) -> tuple[list[_T], str | None]:
+    """Slice `items` to at most `limit` rows and build the trailing cap line via `cap_line`.
+
+    - `limit=None` disables capping and returns `(list(items), None)`.
+    - `limit=0` hides every row and returns `([], cap_line(len(items), ...))` (or `([], None)` when empty).
+    - `tail=True` keeps the last `limit` items (chronological turns/logs); default keeps the first `limit`.
+    - Raises ValueError when `limit < 0` or a bool is passed by mistake.
+    """
+    rows = list(items)
+    if limit is None:
+        return rows, None
+    if isinstance(limit, bool) or limit < 0:
+        raise ValueError(f"limit must be >= 0 or None (got {limit!r})")
+    if len(rows) <= limit:
+        return rows, None
+    shown = [] if limit == 0 else (rows[-limit:] if tail else rows[:limit])
+    return shown, cap_line(len(rows) - len(shown), flag=flag, noun=noun)
 
 
 # ----------------------------------------------------------------------------- config
