@@ -235,7 +235,9 @@ def test_info_and_the_wait_done_line_show_the_base_and_the_cache(host, monkeypat
     line = (f"🍴 forked from {eid_of(1)} · first-turn cache HIT: read "
             "69.7 KT of the base's 69.8 KT (100%), wrote 0.1 KT · warm: no extra cost")
     code, out = cli(monkeypatch, "info", rec["execution_id"])
-    assert code == 0 and line in out and "seat_base=" in out
+    assert code == 0 and line in out and "labels:" not in out
+    code, diag = cli(monkeypatch, "info", rec["execution_id"], "--diagnostics")
+    assert code == 0 and "seat_base=" in diag
     code, out = cli(monkeypatch, "wait", rec["execution_id"])
     assert code == 0 and line in out and out.index("✅") < out.index(line) < out.index("PROMPT WRITTEN")
 

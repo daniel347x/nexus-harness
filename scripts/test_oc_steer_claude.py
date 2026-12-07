@@ -96,7 +96,7 @@ def test_confirmed_resume_line_carries_queue_words_and_record_prints_entry(steer
     monkeypatch.setattr(oc_allocator_queue, "event", event)
     assert steer(steer_env, queue_note="Dan, 334: resume", record=True)[0] == 0
     assert any(kw.get("resume") for _, _, kw in events)
-    assert any(kw.get("show_rules") for _, _, kw in events)
+    assert not any(kw.get("show_rules") for _, _, kw in events)
     assert steer_env.resumed[-1][1] == {"halted_only": False}
 
 
@@ -109,7 +109,7 @@ def test_dans_words_record_by_default_but_a_conductors_words_still_need_the_flag
     conductor(steer_env)
     code, out = steer(steer_env)                                # Dan's ruling relayed, no --record
     assert code == 0, out
-    assert "kind: Dan rules · relayed by Manager-Session-183 · recorded (Dan's words always are)" in out
+    assert f"STEER → {PROG}-002 (" in out and "Dan rules · relayed by Manager-Session-183" in out
     assert len(steer_env.recorded) == 1 and steer_env.recorded[0][0][4] == MESSAGE and "📨 recorded under" in out
     assert oc_steer.dans_words(steer_env.recorded[0][0][4])
     who = {"kind": "conductor", "conversation": "cc-caller", "label": "Conductor -003 of [ap:PROG01]", "program": PROG}
@@ -128,7 +128,7 @@ def test_manager_words_record_by_default_on_claude_without_counting_as_dans(stee
     monkeypatch.setattr(oc_steer, "identify", lambda: sender)
     code, out = steer(steer_env, rules=bool(under), asks=not under, session=session, under=under)
     assert code == 0, out
-    assert "· recorded (Manager steers always are)" in out and len(steer_env.recorded) == 1
+    assert "📨 recorded under" in out and len(steer_env.recorded) == 1
     message = steer_env.recorded[0][0][4]
     assert message.startswith("session cc-caller writes:" if fork else
                               f"Manager-Session-{session} " + ("rules, under [ap:DELEG1]:" if under else "writes:"))
@@ -445,8 +445,9 @@ def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer
     code, out = steer(steer_env, record=True)
     assert code == 0, out
     assert steer_env.host.sent == [MESSAGE]                                    # exactly one send, the composed relay
-    assert "[Claude Code]" in out and "status: its own turn is closed, waiting in the background" in out
+    assert f"STEER → {PROG}-002 ({eid})" in out
     assert "acknowledged" in out
+    assert STEER_TEXT not in out and "=" * 20 not in out and "-" * 20 not in out and "Max quota" not in out
     (args, kwargs), = steer_env.recorded
     assert args[3] == eid and args[4] == MESSAGE and args[5] == "waiting in background"
     assert kwargs == {"worker_socket": None, "is_worker": False, "parent": PROG}   # no 📁 Working notes: the root
@@ -727,7 +728,7 @@ def test_a_claude_seat_started_by_oc_seat_dispatch_is_steered_as_a_worker(steer_
 def test_a_claude_worker_waiting_on_its_helper_in_background_takes_the_steer(steer_env):
     wid = worker(steer_env, native_session_state="running", background_tasks={"t": {}})
     code, out = steer(steer_env, sid=wid, no_reminder=True)
-    assert code == 0 and steer_env.host.sent == [MESSAGE] and "WORKER" in out
+    assert code == 0 and steer_env.host.sent == [MESSAGE] and f"STEER → worker [ap:SOCK01] in {PROG} ({wid})" in out
 
 
 # ------------------------------------------------------------------------------------ steering a Manager conversation
@@ -771,7 +772,7 @@ def test_a_sub_session_steers_the_current_manager_labelled_as_itself(steer_env, 
     assert code == 0, out
     assert steer_env.host.sent == [f"Manager-Session-260-a writes: {STEER_TEXT} (from Manager-Session-260-a, not Dan; "
                                    "reply with oc.sh steer --manager 260-a)"]
-    assert "Dan writes" not in out and "rule: Manager-Session-260 is the current Manager" in out
+    assert "Dan writes" not in out and f"STEER → Manager-Session-260 ({ids['260']})" in out
     assert "acknowledged" in out and "🛎️" not in out and not steer_env.resumed
     (args, kwargs), = steer_env.recorded
     assert args[3] == ids["260"] and kwargs["parent"] == "dock-260-0000"
@@ -800,7 +801,7 @@ def test_other_managers_reach_closed_sub_sessions_with_status_but_no_reopen_inst
     message, = steer_env.host.sent
     assert message.startswith(f"Manager-Session-{sender} writes: You are sub-session {target}, and your page ")
     assert f"is 🔚 closed.\n\n{STEER_TEXT}" in message and "Reopen" not in message
-    assert "is closed (🔚): the message includes its page status" in out
+    assert f"STEER → Manager-Session-{target} (" in out
     assert message.endswith(f"(from Manager-Session-{sender}, not Dan; reply with oc.sh steer --manager {sender})")
 
 
@@ -816,7 +817,7 @@ def test_managers_reach_current_and_older_primaries_with_honest_labels(steer_env
     assert message.endswith(f"(from Manager-Session-{sender}, not Dan; reply with oc.sh steer --manager {sender})")
     if target != "260":
         assert f"You are Manager-Session-{target}, no longer the current Manager; Manager-Session-260 is current." in message
-        assert f"rule: Manager-Session-{target} is no longer the current Manager (Manager-Session-260 is)" in out
+        assert f"STEER → Manager-Session-{target} (" in out
     else:
         assert message == (f"Manager-Session-{sender} writes: {STEER_TEXT} "
                            f"(from Manager-Session-{sender}, not Dan; reply with oc.sh steer --manager {sender})")
@@ -1364,3 +1365,123 @@ def test_a_steer_to_a_programs_conductor_carries_the_switchboards_digest_taken_o
         assert digest.queued(store, PROG) == []
         assert [r["taken_key"] for r in store.read("SELECT taken_key FROM sb_digest")] == [mid]
     assert digest.HEADER not in steer(steer_env)[1].split("STEER →")[-1]   # taken once: the next steer is plain
+
+
+def test_compact_steer_receipt_omits_echo_bars_quota_and_queue_json(steer_env, monkeypatch):
+    """Contract [ap:S0CH1Y] C2: live steer prints a concise receipt (no message echo, no bars, no quota, no queue JSON);
+    --dry-run keeps the composed message, status and record preview without bars or quota."""
+    import oc_allocator_queue
+    events = []
+    async def event(program, args=None, **kw):
+        events.append((program, args, kw))
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    eid, _ = conductor(steer_env)
+    steer_env.steer_file.write_text('Dan said: "Ship the concise receipt."', encoding="utf-8")
+    code, dry = steer(steer_env, dry_run=True)
+    assert code == 0, dry
+    assert "DRY RUN" in dry and "Ship the concise receipt." in dry and "status:" in dry and "record:" in dry
+    assert "=" * 10 not in dry and "-" * 10 not in dry and "Max quota" not in dry
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert f"STEER → {PROG}-002 ({eid}) · Dan rules · relayed by Manager-Session-183" in out
+    assert "✅ acknowledged: Claude echoed message " in out
+    assert "📨 recorded under " in out and "→ [ap:" in out
+    assert "Ship the concise receipt." not in out
+    assert "=" * 10 not in out and "-" * 10 not in out
+    assert "Max quota" not in out and "🎛️" not in out and "allocator_queue set" not in out
+    assert not any(kw.get("show_rules") for _, _, kw in events)
+
+
+def test_manager_header_fields_handles_records_without_target_or_optional_keys():
+    """C2 Leg 3 regression: direct callers passing minimal manager dicts without `target` or optional keys never crash."""
+    label, warns, rec, extra = oc_steer._manager_header_fields(
+        {"message": "Notice", "header": [], "kind": "notice"}, "Manager-Session-260", "Native Manager",
+    )
+    assert label == "Manager-Session-260" and warns == [] and rec is None and extra == []
+
+    label, _, _, _ = oc_steer._manager_header_fields({}, "", "Native Manager")
+    assert label == "Native Manager"
+
+    label, _, _, _ = oc_steer._manager_header_fields({"target": "Manager-Session-260"}, "", None)
+    assert label == "Manager-Session-260"
+
+    label, _, _, _ = oc_steer._manager_header_fields({"target": "260-a"}, "Manager-Session-260-a", None)
+    assert label == "Manager-Session-260-a"
+
+    label, _, _, _ = oc_steer._manager_header_fields({"inbox_item": 7}, "Inbox-001", None)
+    assert label == "Inbox-001 📥7"
+
+    label, warns, rec, extra = oc_steer._manager_header_fields(
+        {"header": ["⚠️ stale", "record: in Dock", "conversation: live"]}, "Manager-Session-260", None,
+    )
+    assert label == "Manager-Session-260" and warns == ["⚠️ stale"] and rec == "in Dock" and extra == ["conversation: live"]
+
+
+def test_manager_receipt_without_target_key_works_across_claude_and_opencode(steer_env, monkeypatch, capsys):
+    """C2 Leg 3 regression: run_claude and run_opencode accept minimal manager dicts lacking target/header/kind."""
+    from types import SimpleNamespace
+    eid = eid_of(9)
+    rec = live(9, role="Manager", title="Native Manager", native_session_state="idle", primary_turn_open=False)
+    steer_env.host.records[eid] = rec
+    a = SimpleNamespace(
+        program=None, rules=False, asks=True, socket=None, force=False, no_reminder=False,
+        queue=False, max=60.0, deliver_wait=30.0, deliver_wait_explicit=False, dry_run=True,
+        record=False, model=None, variant=None,
+    )
+    minimal = {"message": "A retained Manager notice"}
+    code = asyncio.run(oc_steer.run_claude(
+        a, {"host": steer_env.host, "id": eid, "title": "Native Manager", "record": rec},
+        "Manager-Session-260", None, "body", "183", manager=minimal,
+        who={"kind": "session", "label": "session ses_fixture"},
+    ))
+    out_cc = capsys.readouterr().out
+    assert code == 0 and f"STEER → Manager-Session-260 ({eid}) · " in out_cc
+
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {"ses_mgr9": "idle"}))
+    code_oc = asyncio.run(oc_steer.run_opencode(
+        a, {"id": "ses_mgr9", "title": "Native Manager", "metadata": {}},
+        "Manager-Session-260", None, "body", "183", manager=minimal,
+        who={"kind": "session", "label": "session ses_fixture"},
+    ))
+    out_oc = capsys.readouterr().out
+    assert code_oc == 0 and "STEER → Manager-Session-260 (ses_mgr9) · " in out_oc
+
+
+def test_compact_receipt_keeps_open_escalations_and_deduplicates_with_recovery(steer_env):
+    """C2 Leg 4 regression: open escalations on a recording host appear as one warning line (on open, steer, and
+    resume), without duplicating when a superseded scheduled recovery is also reported."""
+    eid, rec = conductor(steer_env)
+    steer_env.host.health = {**(steer_env.host.health or {}), "escalations_at_send": "recorded"}
+    rec.update(pending_escalations=["inc-1"])
+
+    code, out = steer(steer_env)
+    assert code == 0, out
+    esc_lines = [line for line in out.splitlines() if "open escalation(s)" in line]
+    assert len(esc_lines) == 1
+    assert esc_lines[0].lstrip().startswith("⚠️ ")
+    assert f"oc.sh seat info {eid}" in esc_lines[0] and "oc.sh seat resolve" in esc_lines[0]
+    assert "✅ acknowledged" in out and STEER_TEXT not in out and "=" * 10 not in out
+
+    # Combined with a superseded scheduled recovery: both lines appear once, with no duplication.
+    rec.update(native_session_state="idle", primary_turn_open=False, pending_message_uuids=[], pending_recovery="rec-9")
+    steer_env.host.recs[eid] = [{"recovery_id": "rec-9", "status": "scheduled", "reason": "terminal_error"}]
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert out.count("supersedes it") == 1
+    assert out.count("open escalation(s)") == 1
+    assert any(line.lstrip().startswith("ℹ️ ") and "supersedes it" in line and "open escalation(s)" not in line
+               for line in out.splitlines())
+    assert any(line.lstrip().startswith("⚠️ ") and "open escalation(s)" in line for line in out.splitlines())
+
+    # Mid-turn steer with open escalation still warns.
+    rec.update(pending_recovery=None, native_session_state="running", primary_turn_open=True, pending_message_uuids=[])
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert out.count("open escalation(s)") == 1 and "✅ delivered" in out
+
+    # Ended process resume with open escalation still warns.
+    rec.update(owner="gone", state="exited", native_session_state="idle", primary_turn_open=False,
+               pending_message_uuids=[])
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert out.count("open escalation(s)") == 1 and "resumes the same conversation" in out and "✅ acknowledged" in out

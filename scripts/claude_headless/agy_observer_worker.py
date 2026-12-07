@@ -186,8 +186,8 @@ def _closing_only(record, reason, transcript=None):
 
 
 def _birth_proved_never_turned(store, record):
-    """Birth-proof rule B ([ap:MR7K3Q] item 2): proved ready, never-turned generation with no transcript reference,
-    no current-generation receipts, and no committed native rows in this snapshot."""
+    """Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no transcript reference,
+    clean/absent source, no current-generation receipts, and no committed native rows in this snapshot."""
     from .antigravity import birth_proof_record
     if not birth_proof_record(record):
         return False
@@ -310,8 +310,9 @@ def run_job(request, send, stopped=lambda: False):
         snapshot = json.loads(json.dumps(record))
         view = shadow_view(store, record, reference)
         if birth_proof:
-            # Rule B ([ap:MR7K3Q] item 2): proved ready, never-turned generation with no reference and no native rows
-            # runs generation-bound task reconciliation on its read-only shadow and commits by checked frame.
+            # Birth-proof rule B (P1 rev 13.2 §5.6, P2 rev 2.6 §6 H2.3): proved ready, never-turned generation with
+            # no reference and no committed native/receipt rows runs only generation-bound reconcile_background_tasks
+            # on its read-only shadow and commits by checked frame.
             store.phase = 'effects'
             Native.reconcile_background_tasks(view)
             facts = _facts(store, sid, generation)

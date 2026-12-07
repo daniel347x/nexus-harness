@@ -838,11 +838,12 @@ async def move_closed_rows(wf, program, *, close_numbers=(), report=None, reason
 #   id=oc-registry@register,
 #   slice_labels=opc-basic,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=Manual Conductor registration path allocating the next row number from full history. Currently splits session_id as 'claude' if cc- else 'opencode', misclassifying agy- sessions.,
+#   comment=Manual Conductor registration path allocating the next row number from full history across all three backends (Claude, Antigravity/Neon, and OpenCode) via rules.backend_of.,
 # ]
 async def register(wf, program, *, session_id=None, authority, action="resume", human_present=True, briefs=(),
                    model=None, variant=None):
     """The manual startup path: allocate from full history, append one live row."""
+    from engine.meta.rules import backend_of
     from oc_launch import compose_row
     await move_closed_rows(wf, program)
     _, note = await wf.read_note(program)
@@ -852,10 +853,11 @@ async def register(wf, program, *, session_id=None, authority, action="resume", 
     raw = compose_row(number, action, human_present, authority, list(briefs), indent + "  ").rstrip()
     row = yaml.safe_load(raw)[0]
     if session_id:
-        execution = {"backend": "claude" if session_id.startswith("cc-") else "opencode", "id": session_id}
+        backend = backend_of(session_id)
+        execution = {"backend": backend, "id": session_id}
         if model:
             execution.update(model=model, variant=variant)
-        if session_id.startswith("cc-"):
+        if backend != "opencode":
             raw = re.sub(r"opencode_session_id:[^\n]*", "execution: " + json.dumps(execution), raw, count=1)
         else:
             raw = re.sub(r"opencode_session_id:[^\n]*", "opencode_session_id: " + json.dumps(session_id), raw, count=1)

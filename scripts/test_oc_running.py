@@ -298,14 +298,19 @@ class Lean(unittest.TestCase):
 
 
 class Reads(unittest.TestCase):
-    def run_mode(self, active, sessions, no_workflowy=False, inventory_error=None, verify_programs=False, db=None):
+    def run_mode(self, active, sessions, no_workflowy=False, inventory_error=None, verify_programs=False, db=None,
+                 claude=None, agy=None):
         buf = io.StringIO()
+        claude_inv = claude if claude is not None else {"ok": True, "sessions": [], "status": {}, "note": ""}
+        agy_inv = agy if agy is not None else {"status": "ok", "sessions": [], "status_map": {}, "note": ""}
         with patch.object(R, "oc_get", return_value=active) as get, \
              patch.object(R, "oc_list", return_value=sessions, side_effect=inventory_error) as listing, \
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
              patch.object(R, "proxy_states", return_value={}), \
              patch.object(R, "running_pool_labels", return_value={}), \
              patch.object(C, "oc_running_shells", return_value={}), \
+             patch("oc_claude_view.inventory", return_value=claude_inv), \
+             patch.object(oc_view_now, "agy_inventory", return_value=agy_inv), \
              patch.object(oc_view_now, "db_sessions", return_value=db), \
              patch.object(V, "oc_messages", side_effect=AssertionError("history forbidden")), \
              patch.object(V, "push_modal", side_effect=AssertionError("modal forbidden")), \
@@ -337,7 +342,13 @@ class Reads(unittest.TestCase):
         self.assertEqual(code, 0)
         listing.assert_not_called()
         roots.assert_not_called()
-        self.assertIn("No running sessions observed", out)  # The fixture's Claude host is unavailable.
+        self.assertIn("No sessions running", out)
+        code2, out2, _, listing2, roots2 = self.run_mode(
+            {}, [], claude={"ok": False, "sessions": [], "status": {}, "note": "Claude host unavailable"})
+        self.assertEqual(code2, 2)
+        listing2.assert_not_called()
+        roots2.assert_not_called()
+        self.assertIn("No running sessions observed", out2)
 
     def test_default_no_workflowy_and_verification_is_opt_in(self):
         active = {"c": {"type": "running"}}

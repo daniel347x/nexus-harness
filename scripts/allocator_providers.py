@@ -237,9 +237,9 @@ def _validate(data, source: Path) -> None:
 
 # @beacon[
 #   id=allocator-providers@load_provider_data,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-runtime-code,
 #   kind=ast,
-#   comment=Reads and shape-checks the one provider-policy data file with maker families display names model variants twins Claude subscription tokens rules seat caps peak clocks defaults conversions and the unified provider refusal table; returns cached plain JSON and keeps policy values in the file.,
+#   comment=Reads and shape-checks the one provider-policy data file (currently startup-pinned config/allocator-providers.json, cached per process via lru_cache) with maker families display names model variants twins Claude subscription tokens rules seat caps peak clocks defaults conversions and the unified provider refusal table.,
 # ]
 @lru_cache(maxsize=8)
 def load_provider_data(path: str | Path | None = None) -> dict:

@@ -75,7 +75,7 @@ def test_an_opencode_manager_is_its_top_level_manager_session_only():
 
 def test_the_nearest_runtime_is_read_from_the_process_ancestry():
     assert D.nearest_runtime({"CLAUDE_PID": str(os.getppid())}) == "claude"
-    assert D.nearest_runtime({"CLAUDE_PID": "1"}) in (None, "opencode")     # an unrelated pid is never matched
+    assert D.nearest_runtime({"CLAUDE_PID": "1"}) in (None, "opencode", "antigravity")  # an unrelated pid is never matched
 
 
 def test_native_ancestry_and_wake_wording_use_the_actual_runtime(monkeypatch):
@@ -331,30 +331,34 @@ def test_the_wake_line_says_nothing_will_wake_you_and_names_the_background_form_
     claude = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime="claude")
     opencode = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime="opencode")
     terminal = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime=None)
-    for line in (claude, opencode, terminal):
-        assert line.startswith("🛎️ No doorbell: nothing will wake you when ses_W stops (a top-level session sends no "
-                               "completion notice of its own). If you need to know, start ")
-        assert f"`{D.SEAT} wait ses_W --max 3000` before you end your turn" in line and "\n" not in line
-        assert line.endswith("exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never "
-                             "done · 9 handed over: stop")
-    assert "Bash run_in_background: true and timeout: 3600000" in claude and "shell tool" not in claude
-    assert "the shell tool's background: true" in opencode and "run_in_background" not in opencode
-    assert "Claude Code: Bash run_in_background: true" in terminal and "OpenCode: the shell tool's" in terminal
+    agy = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime="antigravity")
+    for line in (claude, opencode, terminal, agy):
+        assert line.startswith("🛎️ No doorbell (no auto-notice): ")
+        assert f"`{D.SEAT} wait ses_W --max 3000`" in line and "\n" not in line
+        assert line.endswith("exit 0 done · 2 running: re-arm · 4 attn · 5 UNKNOWN · 9 handed over")
+        assert len(line.encode("utf-8")) < 300
+    assert all(len(x.encode("utf-8")) < 275 for x in (claude, opencode, agy))
+    assert "Bash run_in_background: true, timeout: 3600000" in claude and "shell" not in claude
+    assert "shell background: true" in opencode and "run_in_background" not in opencode
+    assert "run_command non-daemon" in agy
+    assert "Claude run_in_background/3600000" in terminal and "OpenCode background: true" in terminal
     assert D.SEAT.endswith("/opencode-companion/scripts/oc_seat.sh") and D.SEAT == oc_seat.SEAT_HINT
     socket = D.seat_wake_line("the job on [ap:S]", D.ONLY_LOOKS, wait='--socket "[ap:S]" --max 3000', runtime=None)
-    assert "when the job on [ap:S] stops (this call only looks)" in socket and 'wait --socket "[ap:S]" --max 3000`' in socket
+    assert "(read-only)" in socket and 'wait --socket "[ap:S]" --max 3000`' in socket
+    non_cmd = D.wake_line("the 2 unwatched sessions above stop", D.ONLY_LOOKS, "each one's re-arm line above", runtime=None)
+    assert non_cmd.startswith("🛎️ No doorbell when the 2 unwatched sessions above stop (read-only): each one's re-arm line above ")
     assert "-016 (ses_N)" in D.handoff_line("-016 (ses_N)") and "you need none" in D.handoff_line("x")
 
 
 def test_rang_prints_the_wake_line_only_when_the_session_still_runs():
     for code in (2, 5):
         got, out = run(oc_seat.rang, "ses_R", code, wait="ses_R --max 60 --tail 20000")
-        assert got == code and out.count("🛎️") == 1 and "(this wait has ended)" in out
+        assert got == code and out.count("🛎️") == 1 and "(wait ended)" in out
         assert f"`{D.SEAT} wait ses_R --max 60 --tail 20000`" in out
     for code in (0, 1, 4, 9):
         assert run(oc_seat.rang, "ses_R", code) == (code, "")
     got, out = run(oc_seat.no_doorbell, "ses_N")
-    assert got == 0 and "when ses_N stops (a top-level session sends no completion notice of its own)" in out
+    assert got == 0 and out.startswith("🛎️ No doorbell (no auto-notice):") and "wait ses_N --max 3000`" in out
 
 
 # ------------------------------------------------------------------------------------ an idle owner of a running shell

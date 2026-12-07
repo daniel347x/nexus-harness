@@ -56,8 +56,11 @@ header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
   #neon-login-copy[data-neon-pulse="true"] { animation: none; border-color: #ffe39e; }
 }
 .neon-session-report { inset: 48px auto auto 12px; margin: 0; width: min(620px, calc(100vw - 24px)); max-height: 75vh; overflow: auto; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: 13px/1.4 system-ui, sans-serif; overflow-wrap: anywhere; }
-#neon-session-summary { display: block; margin-bottom: 8px; font-size: 22px; }
-#neon-session-list { padding-left: 20px; } #neon-session-list:empty { display: none; }
+#neon-session-summary, #claude-session-summary { display: block; margin-bottom: 8px; font-size: 22px; }
+#neon-session-list, #claude-session-list { padding-left: 20px; }
+#neon-session-list:empty, #claude-session-list:empty { display: none; }
+.neon-session-report hr { margin: 14px 0; border: 0; border-top: 1px solid var(--line); }
+.neon-session-report details { margin-top: 8px; }
 .dim { color: var(--dim); }
 .small { font-size: 12px; }
 .status { margin-left: auto; font-size: 12px; color: var(--dim); text-align: right; }

@@ -59,7 +59,7 @@ def provider_of(session) -> str | None:
 
 
 def plan_labels(path=None) -> dict | None:
-    """{registry provider: account label} for the single-account plan families; None when unreadable."""
+    """{registry provider: account label} for the single-account plan families and enrolled Neon; None when unreadable."""
     try:
         from oc_subscriptions import load
         registry = load(path)
@@ -68,6 +68,14 @@ def plan_labels(path=None) -> dict | None:
     families = {spec[1] for spec in PROVIDER_POOLS.values() if spec[1]}
     labels = {account.provider: account.label for account in registry.accounts
               if account.provider in families and account.enabled}
+    neon_accounts = [a for a in registry.accounts
+                     if a.provider == "neon" and a.enabled and a.label not in ("host", "unattributed")]
+    if neon_accounts:
+        declared = [a for a in neon_accounts if (getattr(a, "settings", None) or {}).get("selected_at")]
+        chosen = (max(declared, key=lambda a: a.settings["selected_at"])
+                  if declared else (neon_accounts[0] if len(neon_accounts) == 1 else None))
+        if chosen is not None:
+            labels["neon"] = chosen.label
     return labels or None
 
 
@@ -96,16 +104,21 @@ def claude_login(sid, records_lookup) -> str | None:
 #   id=oc-running-accounts@session_pool,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=One session's pool and follows_active from evidence only: Claude logins from the host record, ChatGPT from the live active account, OpenCode plan families from model provider plus registry label; no Antigravity/Neon (agy-) pool mapping today (returns None).,
+#   comment=One session's pool and follows_active from evidence only across all three backends: Claude logins from the host record, Antigravity/Neon from configured neon plan_labels (else None, follows_active=False), ChatGPT from the live active account, and OpenCode plan families from model provider plus registry label.,
 # ]
 def session_pool(session, records_lookup, chatgpt_active=None, plan_labels=None) -> tuple[str | None, bool]:
     """(pool, follows_active) for one session; unknown pools are (None, …), never a guess."""
+    from engine.meta.rules import backend_of
     s = session if isinstance(session, dict) else {}
     sid = str(s.get("id") or "")
     md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-    if sid.startswith("cc-") or s.get("backend") == "claude" or md.get("backend") == "claude":
+    backend = s.get("backend") or md.get("backend") or (backend_of(sid) if sid else None)
+    if backend == "claude":
         label = claude_login(sid, records_lookup)
         return (f"claude:{label}" if label else None), False
+    if backend == "antigravity":
+        label = (plan_labels or {}).get("neon")
+        return (f"neon:{label}" if label else None), False
     provider = provider_of(s)
     if provider == "openai":
         label = chatgpt_active if isinstance(chatgpt_active, str) and chatgpt_active else None
@@ -216,7 +229,7 @@ def error_envelope(message: str, now_ms=None) -> dict:
 #   id=oc-running-accounts@build_running_json,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Projects collect_running into the view --running --json envelope with pool, usage-ledger fields, and accounts block; hardcodes backend as 'claude' if cc- else 'opencode' (L263), mislabeling any agy- session as opencode.,
+#   comment=Projects 3-backend collect_running into the view --running --json envelope with pool, usage-ledger fields, and accounts block; derives backend across Claude, Antigravity/Neon, and OpenCode via engine.meta.rules.backend_of.,
 # ]
 def build_running_json(inventory, active, notes=(), pools=None, context=None, db=None, records_lookup=None,
                        now_ms=None) -> dict:
@@ -228,6 +241,7 @@ def build_running_json(inventory, active, notes=(), pools=None, context=None, db
     view's omission and its count line are unchanged."""
     import time
 
+    from engine.meta.rules import backend_of
     from oc_claude_view import host_record
     from oc_running import session_role
 
@@ -260,7 +274,7 @@ def build_running_json(inventory, active, notes=(), pools=None, context=None, db
         managers += manager
         owner = owners.owner(sid)
         pool, follows_active = pools.get(sid, (None, False))
-        row = {"sid": sid, "backend": "claude" if sid.startswith("cc-") else "opencode", "status": status,
+        row = {"sid": sid, "backend": backend_of(sid), "status": status,
                "manager": manager, "owner_kind": owner.kind or None, "owner": owner.identity or None,
                "owner_evidence": owner.evidence or None,
                "role": "manager" if manager else session_role(inventory, sid, session),

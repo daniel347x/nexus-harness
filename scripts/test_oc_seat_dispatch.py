@@ -228,7 +228,7 @@ def test_a_claude_fresh_worker(host, opencode, monkeypatch):
     assert host.sent == [with_boundary(sid, "[ap:SOCK]", oc_seat.dispatch_prompt(sid=sid, socket="[ap:SOCK]",
                                                                                  program="[ap:PROG]", lead=False))]
     assert f"🚀 WORKER {sid} · opus55 (anthropic/claude-opus-5-5#high · Claude Code on Max) · fresh" in out
-    assert "acknowledged by Claude" in out and "🔋 Max quota" in out
+    assert "🔋 Max quota" in out and "acknowledged by Claude" not in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                              # hints restored after the start
 
 
@@ -284,7 +284,7 @@ def test_dispatch_then_wait_info_and_socket_on_a_claude_seat(host, monkeypatch):
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:JOB]", "--program", "[ap:PROG]",
                     "--no-wait")
     eid = next(e for e in host.records)
-    assert code == 0 and f"🛎️ No doorbell: nothing will wake you when {eid} stops" in out
+    assert code == 0 and "🛎️ No doorbell (" in out
     assert f"oc_seat.sh wait {eid} --max 3000`" in out                # its one background doorbell, id filled in
     done_receipt(host, eid, text="WORKER DONE")
     host.records[eid].update(state="ready", native_session_state="idle", pending_message_uuids=[],

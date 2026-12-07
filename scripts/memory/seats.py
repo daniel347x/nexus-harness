@@ -7,9 +7,9 @@ from typing import Callable
 
 # @beacon[
 #   id=memory-seats@start_seat,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start a memory or daily-engine background seat from its doctrine and native context with explicit model effort target and preallocated identity (and optional first-input message_uuid); refuse Neon before reading doctrine minting an identity or calling the backend.,
+#   comment=Start a memory or daily-engine background seat from agents/memory/<kind>.md (currently read under repo_root or startup-pinned Path(__file__).parents[2]) and native context with explicit model effort target and preallocated identity (and optional first-input message_uuid); refuse Neon before reading doctrine minting an identity or calling the backend.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str, effort: str, context_target: float, extra_labels: dict | None = None,

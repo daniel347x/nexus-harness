@@ -432,6 +432,97 @@ def test_pages_stop_before_one_mebibyte_and_one_large_record_is_whole(store):
     assert card['card']['card1']['labels'] == {}  # the large payload is not a launch label or a card1 field
 
 
+def test_decorated_multi_row_card1_pages_stay_within_one_mebibyte(tmp_path, monkeypatch):
+    """P1 §5.8 / §7 T3 regression: up to 200 ``card1``-carrying rows packed right up to ``PAGE_BYTES`` must still
+    serialize strictly ``<= 1 MiB`` after ``reader._Reads.with_writer`` appends outer and nested ``card1`` writer
+    fields (plus top-level ``writer`` on ``changes``), while a single >1 MiB row is still returned whole."""
+    root = tmp_path / 'state'
+    store = Store(root)
+    core_page = reader.CorePage()
+    core_page.write(tick_mono_ns=1)  # large real tick_age_ms with stalled=True
+    reads = None
+    try:
+        runtime = Runtime(SimpleNamespace(store=store))
+        probe = _put(store, socket='[ap:PROBE]', role='probe', fixture_payload='')
+        publish_cards(runtime, extra_fields=('fixture_payload',))
+        sample_ver, sample_at = agy_reads.version_of(store.db, probe['host_uuid'])
+        sample_row = agy_reads.card_row(store.db, probe, sample_ver, sample_at)
+        assert isinstance(sample_row.get('card1'), dict)
+        # Size 200 raw rows so they fit right below PAGE_BYTES before with_writer (and would exceed 1 MiB without
+        # per-row writer budgeting).
+        pad = (agy_reads.PAGE_BYTES // 200) - agy_reads._encoded(sample_row) - 24
+        assert pad > 0
+        packed = [_put(store, socket='[ap:PACK]', role='packed', fixture_payload='p' * pad) for _ in range(200)]
+        publish_cards(runtime, extra_fields=('fixture_payload',))
+        raw_total = sum(
+            agy_reads._encoded(agy_reads.card_row(store.db, rec, *agy_reads.version_of(store.db, rec['host_uuid']))) + 1
+            for rec in packed)
+        assert agy_reads.PAGE_BYTES - 8192 < raw_total <= agy_reads.PAGE_BYTES, raw_total
+
+        reads = reader._Reads(root, {'root': str(root), 'core_page_fd': core_page.fd})
+        expected_ids = sorted(rec['execution_id'] for rec in packed)
+
+        def walk_decorated(operation, params, *, writer_override=None):
+            if writer_override is not None:
+                monkeypatch.setattr(reads.core_page, 'writer', lambda kind, *, now_ns=None: dict(writer_override))
+            pages, cursor = [], {}
+            while True:
+                packet = {'method': 'antigravity', 'params': {'operation': operation, **params, **cursor}}
+                envelope = reads.answer(packet)
+                assert envelope['ok'], envelope
+                page = envelope['result']
+                payload = reader.reply_bytes(envelope)[8:]  # exact wire.write_packet payload bytes
+                assert page['rows']
+                assert len(payload) <= 1024 * 1024, (operation, len(page['rows']), len(payload))
+                for row in page['rows']:
+                    assert isinstance(row.get('writer'), dict) and isinstance(row['card1'].get('writer'), dict)
+                if operation == 'changes':
+                    assert isinstance(page.get('writer'), dict)
+                pages.append(page)
+                if not page['has_more']:
+                    return pages
+                cursor = ({'since': page['version']} if operation == 'changes' else {'after': page['next_after']})
+
+        # Real CorePage (stalled=True, large float tick_age_ms) and worst-case 23-char max float (stalled=False).
+        for override in (None, {'tick_age_ms': 1.7976931348623157e+308, 'stalled': False}):
+            for operation, params in (('changes', {'since': sample_ver, 'limit': 200}),
+                                      ('select', {'by': 'role', 'value': 'packed', 'limit': 200})):
+                pages = walk_decorated(operation, params, writer_override=override)
+                assert len(pages) >= 2 and pages[0]['has_more'] is True
+                got_ids = sorted(row['execution_id'] for page in pages for row in page['rows'])
+                assert got_ids == expected_ids, (operation, len(got_ids))
+
+        # A single oversized card1-carrying row still returns 1 row whole with has_more=True when another follows.
+        before_huge = store.agy_version()
+        huge_id = '00000000-0000-4000-8000-000000000001'
+        tail_id = '00000000-0000-4000-8000-000000000002'
+        huge = _put(store, host_uuid=huge_id, execution_id='agy-' + huge_id,
+                    socket='[ap:HUGE]', role='huge_card', fixture_payload='h' * MB2)
+        publish_cards(runtime, extra_fields=('fixture_payload',))
+        tail = _put(store, host_uuid=tail_id, execution_id='agy-' + tail_id,
+                    socket='[ap:HUGE]', role='huge_card', fixture_payload='t' * 128)
+        publish_cards(runtime, extra_fields=('fixture_payload',))
+        for operation, params in (('changes', {'since': before_huge, 'limit': 200}),
+                                  ('select', {'by': 'role', 'value': 'huge_card', 'limit': 200})):
+            first = reads.answer({'method': 'antigravity', 'params': {'operation': operation, **params}})
+            assert first['ok'] and len(first['result']['rows']) == 1 and first['result']['has_more'] is True
+            assert first['result']['rows'][0]['execution_id'] == huge['execution_id']
+            assert len(first['result']['rows'][0]['fixture_payload']) == MB2
+            assert isinstance(first['result']['rows'][0]['writer'], dict)
+            cursor = ({'since': first['result']['version']} if operation == 'changes'
+                      else {'after': first['result']['next_after']})
+            second = reads.answer({'method': 'antigravity', 'params': {'operation': operation, **params, **cursor}})
+            assert second['ok'] and [r['execution_id'] for r in second['result']['rows']] == [tail['execution_id']]
+            assert second['result']['has_more'] is False
+    finally:
+        if reads is not None:
+            reads.db.close()
+            if reads.core_page is not None:
+                reads.core_page.close()
+        core_page.close()
+        store.db.close()
+
+
 def test_limit_too_large(store):
     many = ['agy-' + str(uuid.uuid4()) for _ in range(201)]
     for operation, params in (('changes', {'limit': 201}), ('select', {'by': 'role', 'value': 'x', 'limit': 201}),

@@ -306,5 +306,5 @@ def test_missing_control_login_does_not_fail_other_usage_blocks(tmp_path, monkey
     monkeypatch.setattr(oc_usage.oc_usage_kimi, "kimi_usage", lambda **kwargs: kimi)
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out
-    assert "🎨 Open Design" in text and design.SIGN_IN in text
-    assert "🌙 Kimi Code subscription" in text
+    assert "opendesign:main" in text and design.SIGN_IN in text
+    assert "kimi:main" in text

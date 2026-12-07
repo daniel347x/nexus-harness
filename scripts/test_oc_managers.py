@@ -859,3 +859,39 @@ def test_app_launched_manager_without_host_label_resolves_via_typed_session_name
     store.set(uid, "Manager-Session-363")
     convs_unstamped, _, _ = oc_managers.read_conversations(records=[host_row])
     assert convs_unstamped[eid]["numbers"] == []
+
+
+def test_stores_health_returns_compact_summary_without_full_census_arrays(monkeypatch):
+    import oc_census
+    item = {
+        "key": ["workflowy", "P4-2.7-2-S6", "over_line"],
+        "reason": "over_line",
+        "raised_at": 1796630848.7,
+        "detail": {"owner": "the Manager on duty", "value": 239697711, "line": 50000000},
+        "disposed": None,
+    }
+    monkeypatch.setattr(oc_census, "status", lambda: {
+        "line": "Stores: 1 lines crossed · oldest item 1.0 hours",
+        "at": "2026-12-07T08:07:28Z",
+        "revision": "P4-2.7-2-S6",
+        "lines": [{"id": f"line-{i}", "value": i} for i in range(130)],
+        "entries": [{"path": f"/p/{i}", "bytes": i} for i in range(541)],
+        "roots": ["/a", "/b"],
+        "items": [item],
+        "raised": [item],
+        "cleared": [["old", "P4-2.7-2-S6", "over_line"]],
+        "intake": {"mode": "intake", "published_keys": [item["key"]], "error": None},
+        "source_errors": {},
+    })
+    got = oc_managers.stores_health()
+    assert "lines" not in got and "entries" not in got and "roots" not in got
+    assert got["line"] == "Stores: 1 lines crossed · oldest item 1.0 hours"
+    assert got["at"] == "2026-12-07T08:07:28Z" and got["revision"] == "P4-2.7-2-S6"
+    assert got["counts"] == {"lines": 130, "entries": 541, "crossed": 1, "items": 1, "raised": 1, "cleared": 1}
+    assert got["items"] == [{
+        "key": item["key"], "reason": "over_line", "raised_at": 1796630848.7,
+        "owner": "the Manager on duty", "disposed": None, "value": 239697711, "line": 50000000,
+    }]
+    assert got["raised"] == [item["key"]]
+    assert got["cleared"] == [["old", "P4-2.7-2-S6", "over_line"]]
+    assert "source_errors" not in got and "intake_error" not in got

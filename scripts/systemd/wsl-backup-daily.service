@@ -1,6 +1,7 @@
 [Unit]
-Description=WSL backup: the daily base, local Git data and the Library's daily set (opencode-companion oc.sh backup)
+Description=WSL backup: the daily base and local Git data into /mnt/e/WSL-Backup (opencode-companion oc.sh backup)
 After=local-fs.target
+OnSuccess=wsl-backup-library.service
 
 [Service]
 Type=oneshot
@@ -8,9 +9,9 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# The daily base and Git copies wait for a running 15-minute snapshot (up to 15 minutes). The Library follows under
-# the same lock and does not take Git data. It keeps off SyncBack's 08:45-09:15 window; the hourly unit catches up after.
-ExecStart=/bin/bash "@OC_SH@" backup run --tier daily --library
+# The daily base and Git copies wait for a running 15-minute snapshot (up to 15 minutes). On success, systemd
+# starts wsl-backup-library.service under its own 3-hour timeout.
+ExecStart=/bin/bash "@OC_SH@" backup run --tier daily
 TimeoutStartSec=3600
 Nice=10
 IOSchedulingClass=idle

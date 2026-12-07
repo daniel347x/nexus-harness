@@ -113,7 +113,8 @@ With the setting left at `null`, the other K repositories stay on E: and cannot 
 
 ## The Library copy (daily, best-effort credential scrub)
 
-`oc.sh backup library` runs after the daily base under the same lock (`run --tier daily --library`), and builds from
+`oc.sh backup library` runs in its own unit (`wsl-backup-library.service`, started by `wsl-backup-daily.service`'s
+`OnSuccess=wsl-backup-library.service`, `TimeoutStartSec=10800`) under the same single-flight lock, and builds from
 the newest good local snapshots into **`E:\__daniel347x\__Files\ManagerLibrary\system-backup\`** (marker
 `oc-backup:library`): `daily\YYYYMMDDTHHMMZ-library\` (A whole, B, C the files changed since the Library's newest C
 copy, G, H's settings, I), `exports\…-exports\` (each new pre-delete export once, never rotated: the only copies of
@@ -161,9 +162,10 @@ it failed or none has passed for 8 days.
 ## Schedules and alarms
 
 System units, not user units: `wsl-backup-15m.timer` (every 15 minutes), `wsl-backup-1h.timer` (:05, G, and the
-Library catch-up), `wsl-backup-6h.timer`, `wsl-backup-daily.timer` (05:15, including K, then the Library) and
-`wsl-backup-weekly.timer` (Sunday 05:45, `verify`), in `/etc/systemd/system`, running as `daniel347x` at idle I/O
-priority.
+Library catch-up), `wsl-backup-6h.timer`, `wsl-backup-daily.timer` (05:15, the daily base and K; its service triggers
+`wsl-backup-library.service` via `OnSuccess=wsl-backup-library.service`), `wsl-backup-library.service` (no timer of its
+own; runs `oc.sh backup library` with `TimeoutStartSec=10800`), and `wsl-backup-weekly.timer` (Sunday 05:45, `verify`),
+in `/etc/systemd/system`, running as `daniel347x` at idle I/O priority. No Library item moves to the weekly unit.
 `journalctl -u 'wsl-backup-*'` shows one line per run. A run exits 1 when it failed and 3 when an alarm is latched;
 systemd marks both failed. One lock: a 15-minute run that lands while an hourly, 6-hour, daily, Library or verify run
 works is an expected, recorded skip (it fails only past that holder's limit, `busy_fail_minutes`), and while such a
@@ -171,15 +173,16 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 The hourly, 6-hour, daily, Library and verify runs first wait up to 15 minutes for the lock
 (`daily_lock_wait_seconds`), then skip the same way. A skipped verify exits 0 and is not tried again until the next
 Sunday: `status` shows it as *last attempt … skipped* and turns red only once no verify has passed for 8 days.
-Each unit's `TimeoutStartSec` bounds its whole run, the Library step included (10 minutes for the 15-minute run,
-1 hour for the hourly and daily runs, 90 minutes for the 6-hour run and verify). systemd stops a run past it
+Each unit's `TimeoutStartSec` bounds its whole run (10 minutes for the 15-minute run, 1 hour for the hourly and daily
+runs, 90 minutes for the 6-hour run and verify, and 3 hours — `TimeoutStartSec=10800`, matching
+`busy_fail_minutes.library` of 180 minutes — for `wsl-backup-library.service`). systemd stops a run past it
 (*timeout*), and a Library set it was writing is left without its `receipt.json`.
-`status` reads each `wsl-backup-*` service's last `Result`, start, duration and `MemoryPeak` beside the receipts.
-A failed or timed-out unit turns it red that day, until receipts show a newer good run of that tier; a manual
-run can clear the older failure without `systemctl reset-failed`. A base published before its own unit failed
-in the Library step does not clear that failure. Missing `MemoryPeak` is unknown, not a failure.
-The census owns the 45-minute daily-run, 500 GB snapshot-set and 1 TiB free-disk lines. Sunday 2026-12-13's
-daily run decides whether the Library needs its own unit; no separate Library unit is installed yet.
+`status` reads each `wsl-backup-*` service's last `Result`, start, duration and `MemoryPeak` beside the receipts,
+including `wsl-backup-library.service`. A failed or timed-out unit turns it red that day, until receipts show a newer
+good run of that tier (a newer good Library receipt for `wsl-backup-library.service`); a manual run can clear the older
+failure without `systemctl reset-failed`. An earlier daily base does not clear a failed `wsl-backup-library.service`
+(or a combined daily failure). Missing `MemoryPeak` is unknown, not a failure.
+The census owns the 45-minute daily-run, 500 GB snapshot-set and 1 TiB free-disk lines.
 
 - **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.

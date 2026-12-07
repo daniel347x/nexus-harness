@@ -336,9 +336,8 @@ def test_default_cli_has_all_nine_in_order_and_reads_each_claude_once(tmp_path, 
     expected = ["claude:personal", "claude:work", "claude:third", "chatgpt:personal", "chatgpt:work",
                 "kimi:main", "zai:main", "grok:main", "openrouter:main"]
     assert [reading["id"] for reading in output["subscriptions"]["accounts"]] == expected
-    assert output["claude"] == rows[2]["reading"] and output["claude_accounts"] == rows
-    assert output["chatgpt"] == raws["chatgpt:work"]
-    assert all(output[provider] == raws[f"{provider}:main"] for provider in ("kimi", "zai", "grok", "openrouter"))
+    assert set(output) == {"subscriptions"}
+    assert not any(k in output for k in ("claude", "chatgpt", "claude_accounts", "kimi", "zai", "grok", "openrouter"))
     assert calls["claude"] == [("third", False, False), ("personal", False, False), ("work", False, False)]
     assert calls["census"].call_count == 1
     assert calls["api"] == 1 and calls["new"] == []  # active raw readings are reused, not repeated through the registry
@@ -349,22 +348,28 @@ def test_default_text_uses_registry_order_and_one_json_object_stays_clean(tmp_pa
     install_cli_fakes(tmp_path, monkeypatch)
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out
-    for label in ("personal", "work", "third", "main"):
-        assert label in text
-    assert text.index("account personal") < text.index("account work") < text.index("account third")
-    assert "Kimi Code" in text and "z.ai" in text and "Grok" in text and "OpenRouter" in text
-    claude_headers = [line for line in text.splitlines() if line.startswith("🔋 Claude Max")]
+    for ident in ("claude:personal", "claude:work", "claude:third *", "kimi:main", "zai:main", "grok:main", "openrouter:main"):
+        assert ident in text
+    assert text.index("claude:personal") < text.index("claude:work") < text.index("claude:third *")
+    assert oc_usage.main(["--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    claude_headers = [line for line in verbose.splitlines() if line.startswith("🔋 Claude Max")]
     assert len(claude_headers) == 3 and claude_headers[2].endswith(" · selected for new work")
-    assert text.count(" · selected for new work") == 1
+    assert verbose.count(" · selected for new work") == 1
 
 
 def test_provider_claude_text_marks_only_the_selected_account(tmp_path, monkeypatch, capsys):
     install_cli_fakes(tmp_path, monkeypatch)
     assert oc_usage.main(["--provider", "claude"]) == 0
     text = capsys.readouterr().out
-    claude_headers = [line for line in text.splitlines() if line.startswith("🔋 Claude Max")]
+    claude_rows = [line for line in text.splitlines() if line.startswith("claude:")]
+    assert len(claude_rows) == 3 and "claude:third *" in claude_rows[2]
+    assert sum(" *" in row for row in claude_rows) == 1
+    assert oc_usage.main(["--provider", "claude", "--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    claude_headers = [line for line in verbose.splitlines() if line.startswith("🔋 Claude Max")]
     assert len(claude_headers) == 3 and claude_headers[2].endswith(" · selected for new work")
-    assert text.count(" · selected for new work") == 1
+    assert verbose.count(" · selected for new work") == 1
 
 
 def test_provider_claude_reuses_census_for_snapshot_and_touches_no_other_provider(tmp_path, monkeypatch, capsys):
