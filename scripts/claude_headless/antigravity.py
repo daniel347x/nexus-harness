@@ -2192,7 +2192,7 @@ class Runtime:
                 'antigravity_native_resume': 1,
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
+                                          'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'close',
                                           'fork', 'resume', 'load', 'fork_call', 'card', 'resolve',
                                           'export_original'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
@@ -3262,10 +3262,10 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events and turn_reply are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed, no history sorted (the kept order's range reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
+    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events, tool_step and turn_reply are stored reads, answered by agy_reads.answer on the core (or by the Reader when on): no observation, no write, no card computed, no history sorted (the kept order's range/identity reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
     # ]
     async def dispatch(self, operation, **params):
-        """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
+        """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""
         if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
             return agy_reads.answer(self.store.db, operation, **params)
         if operation == 'launch':
