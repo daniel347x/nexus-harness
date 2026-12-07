@@ -155,7 +155,7 @@ def _neon_schedule(record, source):
     """Effective calls already retained by hooks, plus the unlatched per-generation transcript surplus (§4.5).
     H2.2 owns the scan and the denial facts; pre-H2.2 records have unknown coverage, never invented empty coverage.
     ``lost`` names generations whose committed captures are unavailable: a connected prefix alone cannot prove that
-    every generation was scanned."""
+    every generation was scanned. An absent lost list reads empty until H2.2 publishes it."""
     calls = []
     for row in record.get('native_schedules') or ():
         kind = ('cron' if row.get('CronExpression') else 'timer' if row.get('DurationSeconds') is not None
@@ -189,7 +189,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: map work and unfinished observation, the whole absence proof, effective schedule counts and scan coverage, and summarized current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
+#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: pending inputs read as an open episode; map work and unfinished observation, the whole absence proof, effective schedule counts and scan coverage, and summarized current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
@@ -201,8 +201,9 @@ def neon_card(record, *, source, delivery=None):
     omits it and lists ``delivery`` in ``unknown``.
     Schedule coverage also reads the scan's lost-generation list; the prefix must cover the live boundary with no
     lost capture.
-    Episodes use the execution's active response, pending input IDs and last input ID; a pending input reads open.
-    The exact receipt-response distinction is the outstanding contract pin in [ap:IDO1IF], not a second store read.
+    Episodes use the execution's active response, pending input IDs and last input ID; a pending input reads open,
+    as approved for this additive landing in [ap:IDO1IF]. Distinguishing an unanswered receipt from a responded but
+    unconsumed receipt needs a later stored receipt summary, not an extra input or store read in this writer.
     The constructors own the shape, list caps and defaults; this writer only maps the host's facts."""
     from .antigravity import _is_current_turn_result, terminal_error
 
