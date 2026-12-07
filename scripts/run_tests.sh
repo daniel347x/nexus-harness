@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run pytest with the MCP and allocator dependencies and private, short ext4 temp paths.
+# Run pytest at idle I/O priority with the MCP and allocator dependencies and private, short ext4 temp paths.
 # Paths and pytest selectors are relative to the caller's working directory.
 # --parallel N (opt-in): N pytest-xdist workers sharing tests by work stealing, then the exclusive group alone.
 set -euo pipefail
@@ -123,7 +123,7 @@ if [ -n "$quiet" ]; then
     echo "run_tests.sh: dropping caller -q/--quiet; the runner already passes -q to pytest" >&2
 fi
 if [ -z "$parallel" ]; then
-    "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" "${args[@]}"
+    ionice -c 3 "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" "${args[@]}"
     exit 0
 fi
 
@@ -177,13 +177,13 @@ if [ -n "$markexpr" ]; then
 fi
 started=$SECONDS
 first=0
-"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" -n "$parallel" --dist worksteal \
+ionice -c 3 "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" -n "$parallel" --dist worksteal \
     -m "$parallel_expr" "${rest[@]}" || first=$?
 first_s=$((SECONDS - started))
 echo "run_tests.sh --parallel $parallel: parallel pass exit $first in ${first_s} s; the exclusive group runs alone next" >&2
 started=$SECONDS
 second=0
-"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest-exclusive" -m "$exclusive_expr" "${rest[@]}" \
+ionice -c 3 "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest-exclusive" -m "$exclusive_expr" "${rest[@]}" \
     || second=$?
 second_s=$((SECONDS - started))
 code=0
