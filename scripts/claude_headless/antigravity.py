@@ -123,8 +123,8 @@ def _settled_clock(record, source, *, monotonic=None):
         else:
             span = {'mono': (monotonic or time.monotonic)(), 'boot_id': BOOT_ID, 'at': time.time()}
         record['settled_since'] = span
+        record['settled_observation'] = _clock_snapshot(record)
     record.pop('settled_restore', None)
-    record['settled_observation'] = _clock_snapshot(record)
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -738,13 +738,14 @@ class ReconcileView:
     ``store``; ``save`` persists ``record``; ``hook_reference`` names the transcript to observe."""
     __slots__ = ('sid', 'record', 'store', 'transcript', 'delivery', 'hook_reference', 'save')
 
-    def __init__(self, *, sid, record, store, transcript, delivery, hook_reference, save):
+    def __init__(self, *, sid, record, store, transcript, delivery, hook_reference, save, monotonic=None):
         self.sid, self.record, self.store = sid, record, store
         self.transcript, self.delivery = transcript, delivery
         self.hook_reference = hook_reference
+        clock = monotonic or getattr(transcript, 'monotonic', None)
 
         def save_record():
-            _settled_clock(record, transcript.source())
+            _settled_clock(record, transcript.source(), monotonic=clock)
             save()
 
         self.save = save_record
@@ -767,6 +768,7 @@ class Native:
         self.ready = asyncio.Event()
         self.changed = asyncio.Event()
         self.delivery, self.transcript = Delivery(self.store, record), LifecycleTranscript(self.store, record)
+        self.transcript.monotonic = getattr(self.host, 'monotonic', None)
         self.invocations = WorkflowyInvocations()
         self.capability, self.last_hook_reference = {}, None
         self.command_lock = asyncio.Lock()
@@ -815,11 +817,13 @@ class Native:
         """Stamp actual native activity, byte-only at most once a minute; M7 decides whether bytes reset the span."""
         now = getattr(self.host, 'monotonic', time.monotonic)()
         previous = self.record.get('boundary_at') or {}
+        restored = self.record.pop('settled_restore', None)
         if (output_bytes and previous.get('boot_id') == BOOT_ID and
                 type(previous.get('mono')) in (int, float) and now - previous['mono'] < 60):
-            return False
+            if restored is not None:
+                self.record['settled_since'] = None
+            return restored is not None  # Persist the invalidated adoption proof, even without another stamp.
         self.record['boundary_at'] = {'mono': now, 'boot_id': BOOT_ID, 'at': time.time()}
-        self.record.pop('settled_restore', None)
         if not output_bytes or OUTPUT_BYTES_RESTART_SETTLEMENT:
             self.record['settled_since'] = None
         from session_card import decider
@@ -834,8 +838,9 @@ class Native:
         """This live session as Runtime.reconcile_owned's view, observing ``hook_reference`` (default: the last
         hook's)."""
         return ReconcileView(sid=self.sid, record=self.record, store=self.store, transcript=self.transcript,
-                             delivery=self.delivery, save=self.save,
-                             hook_reference=self.last_hook_reference if hook_reference is None else hook_reference)
+                              delivery=self.delivery, save=self.save,
+                              monotonic=getattr(self.host, 'monotonic', None),
+                              hook_reference=self.last_hook_reference if hook_reference is None else hook_reference)
 
     def event(self, kind, body=None):
         return self.store.agy_event(self.sid, self.record['generation'], kind, body)
@@ -1082,6 +1087,12 @@ class Native:
                 self.writer_busy = False
                 self.writes.task_done()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.stdout,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Retain and project ACP stdout on the deferred write seam, stamp byte and frame activity, and bind a newly settled span to that frame's final committed offset in the same transaction.,
+    # ]
     async def stdout(self):
         buffer = bytearray()
         offset = self.record.get('acp_offsets', {}).get('stdout', 0)
@@ -1114,6 +1125,7 @@ class Native:
                     buffer[:] = remainder
                     length = len(line) + 1
                     with self.store.batch(defer_sync=True):  # the frame and its offset commit: deferred (R5)
+                        before_span = self.record.get('settled_since')
                         cursor = self.event('ACP frame', {'stream': 'stdout', 'offset': offset, 'bytes': length})
                         try:
                             frame = json.loads(line.decode('utf-8'))
@@ -1126,6 +1138,9 @@ class Native:
                             self.project(frame, cursor)
                         if self.on_channels:
                             self.record['acp_offsets']['stdout'] = offset + length
+                        if self.record.get('settled_since') is not None and self.record['settled_since'] is not before_span:
+                            # The settling frame's final offset belongs to the same atomic write as its new span.
+                            self.record['settled_observation'] = _clock_snapshot(self.record)
                         self.save()
                     offset += length
                     if self.on_channels:
@@ -1147,6 +1162,12 @@ class Native:
         finally:
             self.catchup['stdout'].set()
 
+    # @beacon[
+    #   id=opc-neon-host@Native.stderr,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Retain native stderr and its committed offset, stamping byte-only activity at most once a minute; a later committed byte does not rewrite the original settled-span restore proof.,
+    # ]
     async def stderr(self):
         retention_failed = False
         try:

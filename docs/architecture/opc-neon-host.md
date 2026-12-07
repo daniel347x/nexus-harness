@@ -179,6 +179,8 @@ frontend and unchanged channel and hook frontier. Its proved candidate survives
 R2's synthetic unfinished-source interval, but does not read settled while that
 interval stands. Actual activity or another unsettled fact ends the candidate.
 Changed boots, witnesses or unread bytes start a new span at the next settling write.
+The restore proof stays at that span's original frontier, including its settling
+frame's final atomic offset; later coalesced bytes never rewrite the proof.
 
 Protocol enums, hooks, process witnesses and strict transcript prefixes provide
 runtime-level evidence. The phase is their host projection, not a native single status
