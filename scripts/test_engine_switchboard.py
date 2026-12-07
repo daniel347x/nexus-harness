@@ -81,6 +81,12 @@ class Adapter:
 
 def board(**world):
     store, meta = Store.memory(), Meta()
+    # The scripted Meta below represents a readable indexed program. Leave genuinely unindexed attribution to the
+    # real cold-owner regressions; the count owner must not cold-load a program just because a double can answer it.
+    from engine.meta import index
+    index.ensure(store)
+    with store.write("meta") as tx:
+        index.put_program(tx, {"handle": P, "conductor": COND})
     seats = Seats(Door(store, {"claude": Adapter()}))
     quiet = {"look": lambda target: {"phase": "running"}, "settle": lambda now: {},   # unit 1's looks decide nothing
              "ring": lambda w, ring, now: pytest.fail(f"no Manager-on-duty ring here: {ring}"),

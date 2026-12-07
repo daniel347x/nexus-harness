@@ -17,6 +17,44 @@ header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .title { display: flex; flex-direction: column; align-items: flex-start; align-self: flex-start; gap: 1px; font-weight: 700; font-size: 15px; line-height: 1.1; }
 .neon-login-actions { display: flex; align-items: center; gap: 2px; }
 #neon-login-copy, #neon-open-check { padding: 1px 2px; font-size: 10px; line-height: 1.2; font-weight: 400; white-space: nowrap; }
+#neon-login-copy[data-neon-glow="true"] {
+  --g: var(--neon-glow, 0);
+  position: relative;
+  z-index: 2;
+  padding: 1px calc(2px + var(--g) * 1px);
+  font-size: calc(10px + var(--g) * 1.2px);
+  letter-spacing: calc(var(--g) * -0.02em);
+  line-height: 1.08;
+  font-weight: 650;
+  color: #fff6e8;
+  border-color: rgba(255, 152, 40, calc(0.55 + var(--g) * 0.45));
+  background: linear-gradient(135deg, rgba(255, 138, 28, calc(0.22 + var(--g) * 0.72)), rgba(255, 82, 0, calc(0.18 + var(--g) * 0.78)));
+  box-shadow: 0 0 calc(4px + var(--g) * 14px) rgba(255, 115, 0, calc(0.30 + var(--g) * 0.65)),
+              0 0 calc(2px + var(--g) * 6px) rgba(255, 195, 65, calc(0.20 + var(--g) * 0.50));
+  text-shadow: 0 0 calc(var(--g) * 6px) rgba(255, 232, 175, calc(var(--g) * 0.65));
+  transform-origin: left bottom;
+  transform: scale(calc(1 + var(--g) * 0.05));
+}
+#neon-login-copy[data-neon-glow="true"] .dim { color: rgba(255, 242, 218, 0.9); }
+#neon-login-copy[data-neon-pulse="true"] {
+  font-weight: 700;
+  animation: neon-login-pulse 1.3s ease-in-out infinite;
+}
+@keyframes neon-login-pulse {
+  0%, 100% {
+    filter: brightness(1);
+    border-color: #ff9c2a;
+    box-shadow: 0 0 14px rgba(255, 110, 0, 0.85), 0 0 6px rgba(255, 195, 65, 0.65);
+  }
+  50% {
+    filter: brightness(1.24);
+    border-color: #ffe39e;
+    box-shadow: 0 0 24px rgba(255, 125, 0, 1), 0 0 11px rgba(255, 224, 110, 0.9);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #neon-login-copy[data-neon-pulse="true"] { animation: none; border-color: #ffe39e; }
+}
 .neon-session-report { inset: 48px auto auto 12px; margin: 0; width: min(620px, calc(100vw - 24px)); max-height: 75vh; overflow: auto; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: 13px/1.4 system-ui, sans-serif; overflow-wrap: anywhere; }
 #neon-session-summary { display: block; margin-bottom: 8px; font-size: 22px; }
 #neon-session-list { padding-left: 20px; } #neon-session-list:empty { display: none; }
@@ -226,6 +264,32 @@ body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px
    off that frame goes, as does the editor with ✎ and ⚙ off. */
 /* All seven stay available in a narrow CodeNomad split too: wrap the buttons, never widen the page or hide an action. */
 .pane-toggles { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: 3px; }
+/* 💾 Desktop backup warning (backup-warning.js): compact amber item right of #pane-toggles, taking no extra
+   header height; clicking expands the full amber .claude-login-warning in a fixed overlay over the panes. */
+.backup-warning-bar { position: relative; display: inline-flex; align-items: center; flex: none; max-width: 100%; }
+.backup-warning-bar[hidden], .backup-warning-panel[hidden] { display: none; }
+.backup-warning-toggle {
+  display: inline-flex; align-items: center; max-width: 100%;
+  border: 1px solid #b3813d; background: #352713; color: #fff0cf;
+  font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.backup-warning-toggle:hover, .backup-warning-toggle[aria-expanded="true"] {
+  background: #593611; border-color: #eab35c; color: #fff7e6;
+}
+.backup-warning-toggle:focus-visible { outline: 2px solid #ffcc73; outline-offset: 1px; }
+.backup-warning-panel {
+  position: fixed; z-index: 55; top: 44px; left: 12px;
+  width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 60px); overflow-y: auto;
+  border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+}
+.backup-warning-panel .claude-login-warning {
+  width: 100%; align-items: flex-start; padding: 8px 10px; gap: 6px 12px;
+}
+.backup-warning-panel .claude-login-warning code {
+  padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(234, 179, 92, 0.45); color: #fff6e0;
+  font: 12px/1.35 ui-monospace, Consolas, monospace; user-select: text;
+}
 /* Pane titles, Claude mode only: each desktop pane opens with one small, bright, bold title and a thin rule across the pane
    under it, Dictation's and Tool's here, the sessions frame's four the same in sessions.css (.pane-title). */
 .pane-title { display: none; }

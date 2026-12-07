@@ -18,12 +18,10 @@ flowchart TD
         LANE["ClaudeList.lookup: exact-row lookup lane on the asking request"]
         FACADE["ClaudeFacade request readers and controls"]
         TELEMETRY_MEMO["PaneTelemetry: immediate memo answer and pure live marking; no source read"]
-        SWEEP["HistorySweep thread"]
         BROWSER --> LIST
         BROWSER --> LANE
         BROWSER --> FACADE
         BROWSER --> TELEMETRY_MEMO
-        SWEEP --> HISTORY
     end
 
     subgraph COMMANDS["Separate CLI processes"]
@@ -34,6 +32,7 @@ flowchart TD
         SOCKET["oc_socket_wait.watch: note and holder reads every 90 s"]
         BOOM["oc_socket_wait.boom_wait: local receipt every 5 s"]
         HISTORY["oc_history capture / sweep / archive"]
+        SWEEP["oc-history-sweep.timer: the daily sweep, without the App"]
         CHECK["oc_engine check: system timer every minute"]
         TELEMETRY["oc.sh telemetry --pane-batch --json: one niced batch child"]
         WAIT --> CW
@@ -41,6 +40,7 @@ flowchart TD
         WAIT --> OW
         WAIT --> SOCKET
         WAIT --> BOOM
+        SWEEP --> HISTORY
     end
 
     subgraph ENGINE["One keeper process"]
@@ -137,7 +137,7 @@ browser page, archive child or keeper has its own budget and cursor.
 | Unresolved Door intent, `Keeper._settle` / `Door.settle` | Exact receipt; absent trace additionally asks lifecycle | Each pass after the 60 s settlement threshold, per unresolved message | Up to 0.4 Neon requests/s per unresolved intent, not per seat |
 | Door delivery, `AgyAdapter.send` | Receipt, live state admission, send or same-execution resume | Due wake, nudge, batch, alert or direct Antigravity inbox arrival (`oc_steer.run_inbox`); unsent busy duty, batch, standing-role relay (`seats.batch._settle`) and inbox-arrival (`seats.clock.retry_arrivals` via `clock.nudge`) retries wait 30 s | No request without something due; retained retry work (including queued `arrival_retry` items) can persist while holders rest |
 | Switchboard watches and return lanes | Mainly Meta index/events; detached return children use fresh lifecycle snapshots; detached fork-lane children (`conductor_forks.ForkLane.step_action`) read Claude base `state` and fork `turn_end` | Ordinary watches do not unconditionally read each native session; hang/context checks run on their own five-minute eligibility; `reconcile_warmth` runs after `arm` and at route-child end, never in the keeper pass | No native Neon stall reader; the context watchdog currently lacks an `agy-` route and falls through to OpenCode |
-| History, `Sources` / `archive` / `reduce_antigravity` | Claude catalog questions, OpenCode API, Neon changes then stored events/inputs/receipts | Capture timer at minutes 10, 25, 40 and 55; delayed daily sweep and explicit/seal archive children; session and page fan-out | Scheduled capture runs without the App and includes open conversations |
+| History, `Sources` / `archive` / `reduce_antigravity` | Claude catalog questions, OpenCode API, Neon changes then stored events/inputs/receipts | Capture timer at minutes 10, 25, 40 and 55; daily sweep timer `oc-history-sweep` (00:00 local); explicit/seal archive children; session and page fan-out | Scheduled capture and the daily sweep run without the App (its sweep thread is gone); capture includes open conversations |
 | Engine external check, `oc_engine` | Host health, OpenCode info and other component health | System timer every minute; not the keeper's 5 s pass | Continues without active sessions; health is separate from native session state |
 | Neon native hooks, `agy_hooks.main` | `antigravity _hook` and, unless duplicate response owner, `_hook_emitted` | Native hook events; ordinarily two host calls per invocation, no polling interval | No model activity means no event traffic, except late native callbacks |
 | Neon context MCP, `agy_context_mcp.handle` | `antigravity context` | One host call per explicit bound `context_status` tool request | An idle MCP process is not a polling process |

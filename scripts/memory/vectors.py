@@ -191,7 +191,7 @@ def maintain(db, cfg, *, rebuild=False, retire=None):
 #   id=opc-memory@vector_source,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Search's vector leg: loads generation-matched named-space matrices from vectors/ and scores packed coordinates in float blocks; each level it scores whose matrix does not match (vec_generation bumped by upsert_doc replacing an existing document, by save_vectors saving any vector, or by compact; or a changed index identity, space, encoding or file stamp) is rebuilt inline first, SELECT-only on SQLite (level_matrix, build_matrix: every vector of the level streamed from the index), so a read can rewrite the cache. 200-candidate retrieval.,
+#   comment=Search's vector leg: loads generation-matched named-space matrices from vectors/ and scores packed normalized-q4-v1 coordinates via cached 256-entry byte-pair lookup tables (codec.score_packed, matching decode_rows matmul to float32 precision at ~50x higher throughput); each level it scores whose matrix does not match (vec_generation bumped by upsert_doc replacing an existing document, by save_vectors saving any vector, by retention.prune/prune_misfiled_l2, or by compact; or a changed index identity, space, encoding or file stamp) is rebuilt inline first, SELECT-only on SQLite (level_matrix, build_matrix: every vector of the level streamed from the index), so a read can rewrite the cache. 200-candidate retrieval.,
 # ]
 def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None = None) -> dict | None:
     """Score the named model space in either encoding without another full float cache."""
@@ -227,16 +227,12 @@ def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None =
             if not len(ids):
                 continue
             ranked = []
-            for query_vector in queries:
-                if matrix.dtype == np.dtype("uint8"):
-                    scores = np.empty(len(ids), dtype=np.float32)
-                    # A scoring block bounds working memory, never admitted search rows.
-                    for start in range(0, len(ids), 4096):
-                        block = codec.decode_rows(matrix[start:start + 4096], space.dimensions)
-                        scores[start:start + len(block)] = block @ query_vector.astype(np.float32)
-                else:
-                    scores = matrix @ query_vector.astype(np.float32)
-                count = min(200, len(ids))
+            if matrix.dtype == np.dtype("uint8"):
+                all_scores = codec.score_packed(matrix, queries, space.dimensions)
+            else:
+                all_scores = [matrix @ query_vector.astype(np.float32) for query_vector in queries]
+            count = min(200, len(ids))
+            for scores in all_scores:
                 selected = np.argpartition(-scores, count - 1)[:count]
                 selected = selected[np.lexsort((ids[selected], -scores[selected]))]
                 ranked.append([(int(ids[pos]), float(scores[pos])) for pos in selected])

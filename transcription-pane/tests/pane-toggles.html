@@ -72,7 +72,7 @@
       Object.defineProperty(vf,'src',{configurable:true,get:()=>src||'',set:go});
       const get=vf.getAttribute.bind(vf),set=vf.setAttribute.bind(vf);vf.getAttribute=n=>n==='src'?src:get(n);vf.setAttribute=(n,v)=>n==='src'?go(v):set(n,v);})();`;
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState,paintNeonLoginChip};wire();initializeTargetState();')}<\/script></body>`);
     const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(viewDouble('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(marksJs)}<\/script><script>${safe(itemStars)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('pane');
@@ -124,6 +124,16 @@
       shown(login)&&login.closest('.title')===group.previousElementSibling&&login.textContent.includes('agy acp --login')&&login.textContent.includes('(WSL)')&&el('account-usage').hidden&&!login.disabled);
     login.click();await sleep(0);
     check('one Neon sign-in click copies only the exact command without running a census',inert.clipboard.length===1&&inert.clipboard[0]==='agy acp --login'&&!inert.requests.some(([url])=>url==='/api/neon/sessions'));
+    const nowSec=Date.now()/1000;
+    w.fixture.api.paintNeonLoginChip(login,{accounts:[{id:'neon:second',ok:true,status:'ok',stale:false,observed_at:nowSec-60,account:{label:'second',active:true},
+      windows:[{id:'weekly',kind:'weekly',seconds:604800,unit:'percent',percent_used:95,remaining:5,resets_at:nowSec+24*3600,reset_semantics:'timestamp'}],
+      provider_data:{measurement:'native',observation_state:'current',expired_windows:[]}}]},nowSec);
+    login.click();await sleep(0);
+    check('a glowing pulsing Neon chip still copies exact agy acp --login with no gate and keeps # unaffected',
+      login.dataset.neonGlow==='true'&&login.dataset.neonPulse==='true'&&inert.clipboard.length===2&&inert.clipboard[1]==='agy acp --login'&&
+      !inert.requests.some(([url])=>url==='/api/neon/sessions')&&d.querySelector('header').getBoundingClientRect().height<40&&
+      el('neon-open-check').getBoundingClientRect().right<=login.getBoundingClientRect().left);
+    w.fixture.api.paintNeonLoginChip(login,null,nowSec,'Neon quota: waiting for cached reading · no glow');
     el('usage-toggle').click();
     check('expanding Usage leaves Neon sign-in visible outside the account group',shown(login)&&!el('account-usage').hidden&&!el('account-usage').contains(login));
     el('usage-toggle').click();

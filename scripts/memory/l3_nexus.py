@@ -11,7 +11,7 @@ import re
 import subprocess
 import time
 
-from memory import edges, labels, store
+from memory import edges, labels, retention, store
 from memory import l2_sessions as pages
 
 
@@ -335,16 +335,17 @@ def delete_path(db, path, retained=(), *, level=3):
 #   id=opc-memory@l3_stream_roots,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Indexes current Residue Field Notes Board and sub-session pages at their page or subtree modification date without per-line dates; unchanged pages skip rendering and verification.,
+#   comment=Indexes current Residue Field Notes Board and sub-session pages at their page or subtree modification date without per-line dates; expired and unchanged pages skip rendering and verification.,
 # ]
 async def stream_roots(args, cfg, *, wf=None):
-    """Read only the configured root pages, with modified-time skips."""
+    """Read only the configured root pages, with retention and modified-time skips."""
     if wf is None:
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as connection:
             return await stream_roots(args, cfg, wf=connection)
     source = pages.MemorySource(wf)
     db = args.store
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     counts = {"stream_documents": 0, "stream_pages": 0, "stream_unchanged": 0,
               "stream_deleted": 0, "missing_roots": 0}
 
@@ -358,6 +359,9 @@ async def stream_roots(args, cfg, *, wf=None):
             return
         counts["stream_pages"] += 1
         modified = pages.record_time(row) if alone else terrain.modified(row["id"])
+        if retention.is_expired(3, modified, modified, now, cfg, admission=True):
+            counts["stream_expired_skipped"] = counts.get("stream_expired_skipped", 0) + 1
+            return
         if pages.unchanged(db, {**row, "modifiedAt": modified}, full=getattr(args, "full", False)):
             counts["stream_unchanged"] += 1
             return
@@ -400,10 +404,11 @@ async def stream_roots(args, cfg, *, wf=None):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, replacing vanished records and verifying relays; partitions cache-only Manager stream exports and skips unchanged pages.,
+#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, skipping sources past L3's retention window, replacing vanished records and verifying relays; partitions cache-only Manager stream exports and skips unchanged pages.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
     db = args.store
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     reader = repo or GitRead(cfg["nexus_data"])
     previous = store.get_meta(db, "l3_commit")
     paths = reader.changed(previous, full=getattr(args, "full", False),
@@ -437,9 +442,13 @@ def ingest(args, cfg, *, wf=None, repo=None):
                 titles[program] = item["title"]
     for path, text in files.items():
         retained = []
+        file_mod = modified.get(path, 0)
         for item in parsed.get(path, []):
             program = program_of(path, item["frontmatter"])
-            built = document(db, path, item, modified.get(path, 0), titles.get(program))
+            built = document(db, path, item, file_mod, titles.get(program))
+            if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"), now, cfg, admission=True):
+                counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
+                continue
             retained.append(built[0]["key"])
             if pages.write_doc(db, built):
                 counts["documents"] += 1

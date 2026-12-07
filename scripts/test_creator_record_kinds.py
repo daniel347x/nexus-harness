@@ -32,7 +32,7 @@ class Daemon:
                            "detail": {"ap_id": "[ap:BORN01]", "uuid": "born-uuid",
                                       "root_node_ids": ["born-uuid"]}})
 
-    async def call(self, family, verb, params):
+    async def call(self, family, verb, params, **_extra):
         return self.reply(family, verb, params)
 
 
@@ -110,7 +110,6 @@ def test_quick_and_full_births_preserve_order_and_name_kinds(monkeypatch, full):
     import oc_quick
     daemon = Daemon()
     monkeypatch.setattr(oc_quick, "Workflowy", lambda: daemon)
-    monkeypatch.setattr(oc_quick, "star_new_program", lambda *args: None)
     events = []
 
     async def card(wf, root, **kwargs):
@@ -353,50 +352,247 @@ def test_boom_nudge_socket_creator_passes_socket_and_auto_id(monkeypatch, tmp_pa
     assert daemon.calls[1][2]["name"] == "🔬 Boom research · finish the deliverable"
 
 
-# These are concrete program-record creators, not a generic call router. The
-# census supplements the runtime checks and catches a newly added untyped door.
-# oc_view_answer.py and oc_view_find.py delegate socket capture to
-# oc_view_research._capture_socket, covered via oc_view_research.py here.
-CREATE_FILES = [
-    "oc_quick.py", "oc_steer.py", "oc_html.py", "oc_registry.py", "oc_relay.py", "oc_seal.py", "oc_seat.py",
-    "oc_archive_cut.py", "oc_optimizer.py", "oc_view_research.py",
-    "oc_view_run.py", "oc_runon_alert.py", "oc_inbox_agent.py",
-    "program_cards.py", "engine/seats/handover.py", "engine/switchboard/mirror.py",
-    "conductor_bookkeeping.py", "claude_headless/observer_recovery.py",
-]
+def test_switchboard_return_note_creator_passes_note_and_auto_id(monkeypatch):
+    from engine.switchboard import digest, return_lanes
+
+    daemon = Daemon()
+
+    async def read_note(handle):
+        return "[ap:BORN01] Note", "\n" + daemon.calls[0][2]["content"]
+
+    async def record_home(program):
+        return "[ap:WORK]", "Working notes"
+
+    async def find_note(wf, note, parents):
+        return None
+
+    async def freeze_note(wf, ap, note, **kwargs):
+        return None
+
+    daemon.read_note = read_note
+    monkeypatch.setattr(return_lanes, "_record_home", record_home)
+    monkeypatch.setattr(return_lanes, "_find_note", find_note)
+    monkeypatch.setattr(return_lanes, "_freeze_note", freeze_note)
+    monkeypatch.setattr(digest, "add", lambda store, program, text, **kwargs: 1)
+    note = {"program": "[ap:PROG01]", "core": "PROG01", "id": "n-1",
+            "session": "cc-1", "label": "Sender", "text": "The quiet note."}
+    got = asyncio.run(return_lanes._publish_note(None, daemon, note,
+                                                 key="u2:note:PROG01:n-1", by="cc-1", now=1_700_000_000.0))
+    assert got["note"] == "[ap:BORN01]"
+    captures = [p for f, v, p in daemon.calls if (f, v) == ("anchor", "point.capture")]
+    assert len(captures) == 1
+    assert captures[0]["record_kind"] == "note" and captures[0]["ap_id"] == "auto"
 
 
-@pytest.mark.parametrize("filename", CREATE_FILES)
-def test_every_concrete_create_payload_names_a_kind(filename):
-    tree = ast.parse((HERE / filename).read_text())
-    assignments = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    assignments.setdefault(target.id, []).append(node.value)
-    seen = 0
-    for call in ast.walk(tree):
-        if not isinstance(call, ast.Call) or len(call.args) < 3:
+CREATE_CALLS = frozenset({
+    ("anchor", "point.capture"),
+    ("anchor", "dock.create"),
+    ("node", "etch"),
+    ("anchor", "point.assign_id"),
+    ("anchor", "point.extract"),
+    ("anchor", "point.promote"),
+})
+
+# Creators that write outside programs (Manager Session Docks, carry-forward
+# archives, snapshot/export views), per RECON [ap:Z7QV0K].
+OUTSIDE_PROGRAM_CREATORS = frozenset({
+    "oc_session.py",
+    "oc_carry_forward.py",
+    "oc_sessions.py",
+})
+
+
+def _is_script_source(path: Path, root: Path = HERE) -> bool:
+    rel = path.relative_to(root)
+    return (
+        not path.name.startswith("test_")
+        and path.name != "conftest.py"
+        and "tests" not in rel.parts
+        and "__pycache__" not in rel.parts
+    )
+
+
+def _kw_value(call: ast.Call, *names: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg in names:
+            return kw.value
+    return None
+
+
+def _match_create_call(call: ast.Call) -> tuple[str, str, ast.expr | None] | None:
+    for idx in range(len(call.args) - 1):
+        fam, verb = call.args[idx], call.args[idx + 1]
+        if (isinstance(fam, ast.Constant) and isinstance(verb, ast.Constant)
+                and (fam.value, verb.value) in CREATE_CALLS):
+            payload = call.args[idx + 2] if len(call.args) > idx + 2 else _kw_value(call, "params", "payload")
+            return fam.value, verb.value, payload
+    fam_kw = _kw_value(call, "family")
+    verb_kw = _kw_value(call, "verb")
+    if isinstance(verb_kw, ast.Constant) and isinstance(verb_kw.value, str):
+        fam_expr = fam_kw
+        if fam_expr is None:
+            for arg in call.args:
+                if isinstance(arg, ast.Constant) and (arg.value, verb_kw.value) in CREATE_CALLS:
+                    fam_expr = arg
+                    break
+        if isinstance(fam_expr, ast.Constant) and (fam_expr.value, verb_kw.value) in CREATE_CALLS:
+            payload = _kw_value(call, "params", "payload")
+            return fam_expr.value, verb_kw.value, payload
+    if isinstance(call.func, ast.Attribute) and call.func.attr in ("anchor", "node"):
+        verb_expr = call.args[0] if call.args else verb_kw
+        if isinstance(verb_expr, ast.Constant) and (call.func.attr, verb_expr.value) in CREATE_CALLS:
+            payload = call.args[1] if len(call.args) > 1 else _kw_value(call, "params", "payload")
+            return call.func.attr, verb_expr.value, payload
+    return None
+
+
+def _dict_expr_has_record_kind(expr: ast.expr) -> bool:
+    for nested in ast.walk(expr):
+        if isinstance(nested, ast.Dict):
+            if any(isinstance(k, ast.Constant) and k.value == "record_kind" for k in nested.keys):
+                return True
+        elif isinstance(nested, ast.Call) and isinstance(nested.func, ast.Name) and nested.func.id == "dict":
+            if any(kw.arg == "record_kind" for kw in nested.keywords):
+                return True
+    return False
+
+
+def _is_dict_expr(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Dict) or (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict"
+    )
+
+
+def _iter_scope_body(scope: ast.AST):
+    """Yield every AST node in `scope` without descending into nested function or class defs."""
+    stack = list(getattr(scope, "body", ()))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        offset = 0 if isinstance(call.args[0], ast.Constant) else 1
-        if len(call.args) < offset + 3 or not (
-                isinstance(call.args[offset], ast.Constant) and isinstance(call.args[offset + 1], ast.Constant)):
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _name_payload_has_kind(name: str, scopes: list[ast.AST]) -> tuple[bool, bool]:
+    for scope in reversed(scopes):
+        dicts: list[ast.expr] = []
+        mutated_kind = False
+        for node in _iter_scope_body(scope):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == name and _is_dict_expr(node.value):
+                        dicts.append(node.value)
+                    elif (isinstance(target, ast.Subscript)
+                          and isinstance(target.value, ast.Name) and target.value.id == name
+                          and isinstance(target.slice, ast.Constant) and target.slice.value == "record_kind"):
+                        mutated_kind = True
+            elif isinstance(node, ast.AnnAssign):
+                if (isinstance(node.target, ast.Name) and node.target.id == name
+                        and node.value is not None and _is_dict_expr(node.value)):
+                    dicts.append(node.value)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == name):
+                if (node.func.attr == "setdefault" and node.args
+                        and isinstance(node.args[0], ast.Constant) and node.args[0].value == "record_kind"):
+                    mutated_kind = True
+                elif node.func.attr == "update":
+                    if any(kw.arg == "record_kind" for kw in node.keywords):
+                        mutated_kind = True
+                    elif node.args and _dict_expr_has_record_kind(node.args[0]):
+                        mutated_kind = True
+        if dicts or mutated_kind:
+            return True, mutated_kind or any(_dict_expr_has_record_kind(d) for d in dicts)
+    return False, False
+
+
+def _scan_tree_creates(tree: ast.AST) -> list[dict]:
+    found: list[dict] = []
+
+    def visit(node: ast.AST, scopes: list[ast.AST]):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scopes = [*scopes, node]
+        elif isinstance(node, ast.Call):
+            matched = _match_create_call(node)
+            if matched is not None:
+                family, verb, payload = matched
+                if payload is None:
+                    has_payload, has_kind = False, False
+                elif _is_dict_expr(payload):
+                    has_payload, has_kind = True, _dict_expr_has_record_kind(payload)
+                elif isinstance(payload, ast.Name):
+                    has_payload, has_kind = _name_payload_has_kind(payload.id, scopes)
+                else:
+                    has_payload, has_kind = False, False
+                found.append({
+                    "lineno": node.lineno,
+                    "family": family,
+                    "verb": verb,
+                    "has_payload": has_payload,
+                    "has_record_kind": has_kind,
+                })
+        for child in ast.iter_child_nodes(node):
+            visit(child, scopes)
+
+    visit(tree, [])
+    return found
+
+
+def _discover_script_creates(root: Path = HERE) -> dict[str, list[dict]]:
+    discovered: dict[str, list[dict]] = {}
+    for path in sorted(root.rglob("*.py")):
+        if not _is_script_source(path, root):
             continue
-        if (call.args[offset].value, call.args[offset + 1].value) not in {
-                ("anchor", "point.capture"), ("anchor", "dock.create"), ("anchor", "point.assign_id"), ("node", "etch")}:
-            continue
-        payload = call.args[offset + 2]
-        candidates = [payload] if isinstance(payload, ast.Dict) else assignments.get(getattr(payload, "id", None), [])
-        assert candidates, (filename, call.lineno, "No create payload found.")
-        assert any("record_kind" in [k.value for k in nested.keys if isinstance(k, ast.Constant)]
-                   for p in candidates for nested in ast.walk(p) if isinstance(nested, ast.Dict)), (
-            filename, call.lineno, "The creator omitted its record kind.")
-        seen += 1
-    # capture_artifact persists its params through keyed_effect, whose arguments
-    # are keywords; check that dictionary too, without inventing another writer.
-    if filename == "conductor_bookkeeping.py":
-        assert any("record_kind" in [k.value for k in p.keys if isinstance(k, ast.Constant)]
-                   for p in assignments["params"])
-    else:
-        assert seen, filename
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        creates = _scan_tree_creates(tree)
+        if creates:
+            discovered[path.relative_to(root).as_posix()] = creates
+    return discovered
+
+
+def test_outside_program_creator_allowlist_is_exact():
+    discovered = _discover_script_creates()
+    missing = sorted(OUTSIDE_PROGRAM_CREATORS - set(discovered))
+    assert not missing, f"Allowlisted outside-program creators no longer have discovered creates: {missing}"
+
+
+def test_every_discovered_script_create_names_a_kind():
+    discovered = _discover_script_creates()
+    in_program = {rel: calls for rel, calls in discovered.items() if rel not in OUTSIDE_PROGRAM_CREATORS}
+    assert in_program, "AST scan discovered no in-program Workflowy creators under scripts/."
+    untyped = [
+        (rel, call["lineno"], f"{call['family']}.{call['verb']}",
+         "No create payload found." if not call["has_payload"] else "The creator omitted its record kind.")
+        for rel, calls in sorted(in_program.items())
+        for call in calls
+        if not (call["has_payload"] and call["has_record_kind"])
+    ]
+    assert not untyped, f"Untyped Workflowy creates discovered under scripts/: {untyped}"
+
+
+def test_ast_create_scanner_catches_all_six_untyped_verbs_and_isolates_scopes():
+    samples = [
+        ("anchor", "point.capture", 'wf.call("anchor", "point.capture", {"parent_handle": p})'),
+        ("anchor", "dock.create", 'jcall(wf, "anchor", "dock.create", {"topic": "T"})'),
+        ("node", "etch", 'wf.call("node", "etch", {"parent_handle": p, "nodes": []})'),
+        ("anchor", "point.assign_id", 'wf.call("anchor", "point.assign_id", {"node_handle": p, "ap_id": "auto"})'),
+        ("anchor", "point.extract", 'wf.call("anchor", "point.extract", {"source_handle": p})'),
+        ("anchor", "point.promote", 'wf.call("anchor", "point.promote", {"items": []})'),
+        ("anchor", "point.capture", 'keyed(family="anchor", verb="point.capture", params={"parent_handle": p})'),
+    ]
+    for family, verb, snippet in samples:
+        hits = _scan_tree_creates(ast.parse(snippet))
+        assert len(hits) == 1, snippet
+        assert (hits[0]["family"], hits[0]["verb"], hits[0]["has_record_kind"]) == (family, verb, False), snippet
+
+    # A record_kind in one function's `params` must never mask an untyped `params` in another function.
+    scoped = (
+        "def ok(wf, p):\n"
+        '    params = {"parent_handle": p, "record_kind": "note"}\n'
+        '    wf.call("anchor", "point.capture", params)\n'
+        "def bad(wf, p):\n"
+        '    params = {"parent_handle": p}\n'
+        '    wf.call("anchor", "point.capture", params)\n'
+    )
+    hits = _scan_tree_creates(ast.parse(scoped))
+    assert [h["has_record_kind"] for h in hits] == [True, False]

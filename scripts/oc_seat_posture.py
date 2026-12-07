@@ -18,11 +18,13 @@ order breaking ties. A wall or a program closure skips that pool; the remaining 
 
 A program's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
 program's allocator line closes, and `step_down` gives the next open rung of a named ladder (`helpers` by default),
-enforcing `RULES['no_chinese']` for company-facing programs and skipping unnamed OpenRouter cash. The same `step_down`
+enforcing `RULES['no_chinese']` for company-facing programs, skipping unnamed OpenRouter cash, and skipping Neon on
+standing/background ladders (`background_seat_policy`) even when a cached ladder still names it. The same `step_down`
 owns the by-room choice for DeepSeek subscription pools when given posture bands. A worker start (`oc.sh seat quick`,
-oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and never suggest a closed
-or unnamed-cash seat; a closed DeepSeek pool takes that by-room choice (including relay step-down implementers), and an
-explicit non-DeepSeek worker on a closed family steps down its role's ladder from the allocator's `roles:` map.
+oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and never suggest a closed,
+unnamed-cash, or forbidden standing/background Neon seat; a closed DeepSeek pool takes that by-room choice (including
+relay step-down implementers), and an explicit non-DeepSeek worker on a closed family steps down its role's ladder from
+the allocator's `roles:` map.
 
 Each live read of a program's line and of the ladders page is kept as its last live reading (`last-read/` beside the
 allocator's state). A helper start whose read fails in time binds those copies, named with when they were read, so a
@@ -206,22 +208,37 @@ def _cash_allowed(seat: str, allowed_cash: frozenset[str]) -> bool:
     return bool(allowed_cash) and (seat in allowed_cash or seat.removeprefix("quick-") in allowed_cash)
 
 
+def _neon_forbidden_ladder(ladder_name: str | None) -> bool:
+    """Whether `ladder_name` names a standing or background role forbidden from Neon by background_seat_policy."""
+    from background_seat_policy import background_role
+    name = str(ladder_name or "").strip()
+    if not name:
+        return False
+    return bool(background_role(role=name, row=name)
+                or (name.lower().endswith("s") and background_role(role=name[:-1])))
+
+
 def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
               short_family: str, agents: Path = AGENTS, closed=frozenset(),
               cash_routes=frozenset(), company_facing: bool = False) -> tuple[str, str] | None:
     """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family, not hot or wall,
     not closed for the program (`closed`: closed_families' set), not excluded by company-facing RULES['no_chinese'],
-    and never OpenRouter cash unless named in `cash_routes`. Quick Conductors never suggest Kimi or a quick-only native
-    alias: their launch needs a Conductor backend. A seat without a registered model or known family is skipped.
+    never OpenRouter cash unless named in `cash_routes`, and never Neon on a standing or background ladder even if a
+    cached ladder still names it. Quick Conductors never suggest Kimi or a quick-only native alias: their launch needs
+    a Conductor backend. A seat without a registered model or known family is skipped.
     → (seat, its provider/model#level)."""
+    from background_seat_policy import is_neon
     from oc_allocator_compile import is_chinese_model
     from oc_backend import native_quick_worker
     allowed_cash = _normalize_cash(cash_routes)
+    skip_neon = _neon_forbidden_ladder(role)
     for seat in helper_rungs(ladders, company_facing=company_facing, ladder_name=role):
-        if role == "conductor" and native_quick_worker(
-                str(seat) if str(seat).startswith("quick-") else f"quick-{seat}"):
+        quick = str(seat) if str(seat).startswith("quick-") else f"quick-{seat}"
+        if role == "conductor" and native_quick_worker(quick):
             continue
         model = seat_model(str(seat), agents)
+        if skip_neon and is_neon(agent=quick, model=model):
+            continue
         family = family_of(model, families)
         if family is None or family == short_family or family in closed or bands.get(family) in SHORT:
             continue
@@ -331,7 +348,7 @@ def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AG
 #   id=oc-seat-posture@posture_lines,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Given the program's closures (closed_families), a closed seat family is named with where it was read whatever its band (even unread), and no alternative is ever a closed family, company-facing excluded model, or unnamed OpenRouter cash seat; none open says so. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
+#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Given the program's closures (closed_families), a closed seat family is named with where it was read whatever its band (even unread), and no alternative is ever a closed family, company-facing excluded model, unnamed OpenRouter cash seat, or Neon on a standing/background ladder (even from a cached ladder); none open says so. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
 # ]
 def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
                   ladders=None, families=None, agents: Path = AGENTS, closure: Closure | None = None,
@@ -339,10 +356,11 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
     """`seats` = [(role, label, provider/model[#level] or None)]. Returns the lines to print: one stamp line, then one
     ⚠️ line per seat whose family reads hot or wall, or is closed for the program (`closure`: its closed_families, each
     named with where it was read, whatever its band); nothing when disabled(). An alternative is never a family the
-    closure closes, never a Chinese model on a company-facing program, and never OpenRouter cash unless named in the
-    allocator's cash_routes (with standing cash open) or on the program's line in force; with none open, the line says
-    no open seat was found. Quick Conductor alternatives exclude Kimi and quick-only native aliases. An unreadable
-    posture is one line, plus each closed seat's. Never raises."""
+    closure closes, never a Chinese model on a company-facing program, never OpenRouter cash unless named in the
+    allocator's cash_routes (with standing cash open) or on the program's line in force, and never Neon on a standing
+    or background ladder even if a cached ladder still names it; with none open, the line says no open seat was found.
+    Quick Conductor alternatives exclude Kimi and quick-only native aliases. An unreadable posture is one line, plus each
+    closed seat's. Never raises."""
     if bands is None and disabled():
         return []
     try:
@@ -587,15 +605,18 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block) and skipping OpenRouter cash unless named in cash_routes. Unknown bands never become walls; no usable rung returns None.,
+#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]
 def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
               model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS,
-              cash_routes=frozenset()) -> Rung | None:
+              cash_routes=frozenset(), forbid_neon: bool = False) -> Rung | None:
     """A named ladder's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
     existing refusal order. Program closures always bind; company-facing programs use their company_facing order when
-    present and always exclude RULES['no_chinese'] models; OpenRouter cash is skipped unless named in `cash_routes`.
-    A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
+    present and always exclude RULES['no_chinese'] models; OpenRouter cash is skipped unless named in `cash_routes`;
+    standing and background ladders (`background_seat_policy`) and callers passing `forbid_neon=True` always skip Neon
+    even when an old cached ladder names it. A missing band is unknown, after measured room but before a wall, not an
+    invented cold reading."""
+    from background_seat_policy import is_neon
     from oc_allocator_compile import is_chinese_model
 
     def quick(seat: str) -> str:
@@ -615,6 +636,7 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
     program_closed = set(closed)
     blocked = set(program_closed)
     allowed_cash = _normalize_cash(cash_routes)
+    skip_neon = forbid_neon or _neon_forbidden_ladder(ladder_name)
     if bands is not None:
         blocked.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
         if own in DEEPSEEK_POOLS and not company_facing:
@@ -632,6 +654,9 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
         at = next((i for i, (_, _, fam) in enumerate(checked) if fam == own), None)
     passed = []
     for seat, found, fam in (checked[at + 1:] + checked[:at] if at is not None else checked):
+        if skip_neon and is_neon(agent=quick(seat), model=found):
+            passed.append(f"{seat} (Neon forbidden for standing or background work)")
+            continue
         if not found:
             passed.append(f"{seat} (no quick agent file)")
             continue

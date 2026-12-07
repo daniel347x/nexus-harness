@@ -54,7 +54,7 @@ def numbers(value):
 #   id=opc-memory@build_parser,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Declares current-memory reads and the explicit compact conversion or backup-copy proof; search keeps its event-since lower bound with no upper or as-of mode.,
+#   comment=Declares current-memory reads, explicit compact conversion or backup-copy proof, and the explicit one-off prune-misfiled-l2 cleanup; search keeps its event-since lower bound with no upper or as-of mode.,
 # ]
 def build_parser():
     """Declare memory commands; compact is explicit and never an ingest action."""
@@ -127,6 +127,12 @@ def build_parser():
     p.add_argument("--copy", metavar="INDEX", help="prove conversion on this backup copy, without timer actions")
     p.add_argument("--output", metavar="INDEX", help="destination for --copy")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("prune-misfiled-l2",
+                       help="explicit one-off removal of misfiled program-cut Docks from level 2")
+    p.add_argument("--copy", metavar="INDEX", help="run against this index copy without touching the live index")
+    p.add_argument("--cache-dir", metavar="DIR", help="override cache dir (for refreshing L2 vectors/ beside --copy)")
+    p.add_argument("--dry-run", action="store_true", help="report matching L2 program-cut Docks without deleting")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("selftest")
     p.add_argument("--l1-day")
     p.add_argument("--json", action="store_true")
@@ -190,7 +196,7 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates all sources and keywords under ingest.lock, taken non-blocking (a second ingest, such as the Desk's level-5 child while the 15-minute timer runs, prints skipped and exits 0), then applies immediate L1-L2 and hourly L3-L6 vectors across every needed level; records fresh and deferred pages, advances only covered source observations, and appends one line to ingest.log.,
+#   comment=Updates all sources and keywords under ingest.lock, taken non-blocking (a second ingest, such as the Desk's level-5 child while the 15-minute timer runs, prints skipped and exits 0), applies immediate L1-L2 and hourly L3-L6 vectors across every needed level, advances covered source observations, prunes whole aged-out documents above L1 with pruned-level vectors/ refresh, and appends one line to ingest.log.,
 # ]
 def cmd_ingest(args, cfg):
     """Index every change now; apply vector cadence before recording covered pages."""
@@ -264,9 +270,15 @@ def cmd_ingest(args, cfg):
                         record["tokens"] = embedded.get("tokens", 0)
                         record["dollars"] = embedded.get("dollars", 0)
             from memory.embed import observe_documents
+            from memory.retention import prune as prune_expired
             from memory.spaces import configured_space
             observed_args = argparse.Namespace(levels=sorted(covered_levels))
             observe_documents(args.store, observed_args, space=configured_space(cfg))
+            if "retention_days" in cfg:
+                pruned = prune_expired(args.store, cfg, levels=sorted(covered_levels))
+                record["prune"] = pruned
+                if pruned["documents"]:
+                    print("prune: " + json.dumps(pruned, ensure_ascii=False))
             record["missing_levels"] = missing
             record["exit_code"] = int(failed or explicit and bool(missing))
         except Exception as error:
@@ -340,7 +352,9 @@ def status_data(db, cfg):
             timers = result if isinstance(result, dict) else json.loads(buffer.getvalue())
         except ValueError:
             timers = {"text": buffer.getvalue().strip(), "exit_code": result}
+    from memory import retention
     return {"levels": levels, "watermarks": dict(db.execute("SELECT key,value FROM meta")),
+            "retention_days": retention.window_summary(cfg),
             "last_runs": last, "pending_intent": json.loads(intent.read_text()) if intent.is_file() else None,
             "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet"),
             "embed_space": space.name, "embed_dimensions": space.dimensions}
@@ -563,10 +577,10 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Dispatches memory reads and ingest without implicit conversion; every command but compact first opens the index read-write through store.open_index (search, show and walk included: 'index cannot be opened', exit 1, when its open fails); compact runs before that open so a backup-copy proof cannot write live data or start timers.,
+#   comment=Dispatches memory reads and ingest without implicit conversion; every command but compact and prune-misfiled-l2 first opens the index read-write through store.open_index (search, show and walk included: 'index cannot be opened', exit 1, when its open fails); compact and prune-misfiled-l2 run before that open so a copy proof cannot write live data or touch timers.,
 # ]
 def main(argv=None):
-    """Dispatch explicit conversion before ordinary index open; keep timer ingest unchanged."""
+    """Dispatch explicit conversion and cleanup before ordinary index open; keep timer ingest unchanged."""
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.command == "search" and args.top is not None and args.top < 1:
@@ -581,6 +595,15 @@ def main(argv=None):
             return 0
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
             print(f"index conversion failed: {error}", file=sys.stderr)
+            return 1
+    if args.command == "prune-misfiled-l2":
+        from memory.retention import prune_misfiled_l2
+        try:
+            result = prune_misfiled_l2(args, cfg)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+            print(f"misfiled L2 prune failed: {error}", file=sys.stderr)
             return 1
     try:
         db = store.open_index(cfg=cfg)

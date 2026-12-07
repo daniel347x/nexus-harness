@@ -1498,6 +1498,9 @@ engine check.
   `close_stuck`, `release_stuck`, `class_unknown`, `work_cut_by_close` and
   `envelope_unreviewed`, which have no term. A default is judged again when its
   program's state changes, so a job's item becomes `close` once its program is done.
+  Stale, pending or absent card evidence ends neither a cause nor a stay: only a
+  current card can prove removal or early hold release. Explicit `--until` expiry
+  still reopens a stay without a current card.
 - `oc.sh standing item raise|clear --json FILE|-`: the census's one JSON array of
   items or keys, with an opaque scalar generation. An unopenable store exits
   non-zero and writes nothing. Census reasons do not use the session catalogue.
@@ -2463,7 +2466,7 @@ OpenRouter start still runs as asked). It warns and never refuses; an unreadable
 `OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
 Kimi, but an explicit Kimi choice is allowed. A helper (`--helper` or `--parent-seat`) instead chooses among the four
 DeepSeek subscription pools by room left at start, even without a program: coldest posture band first, with ladder
-order breaking ties. Wall pools and the program's `closed:` families are skipped; its closed set is the allocator's
+order breaking ties. Wall pools and the program's `closed:` families are skipped (and helpers of a background parent or background helper stamp also skip Neon through `background_seat_policy`, while ordinary helpers keep Neon); its closed set is the allocator's
 look unioned with the line its Conductor records in ConductorState `allocator:` or `quick_state.allocator`.
 An agent name alone does not pin a pool: fixed-pool starts, including live proofs and tests, pass `--model`, or the
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at
@@ -2472,12 +2475,12 @@ closed. One `🎛️` line names the choice and why; unreadable posture starts a
 closures still bind. A line or ladders page that cannot be read in time (10 s and 8 s) binds as last read live on this
 machine (every live read is kept in `last-read/` beside the allocator's state), named with its time, and the by-room
 choice still runs; with no earlier reading the line closes nothing, named. Only a ladder with no open rung stops it. An `oc.sh seat quick` worker reads the same closed
-set once: its posture lines name a closed family and where it was read, and never suggest a closed family or unnamed
-OpenRouter cash; a DeepSeek pool its program closes moves by room as above, only to another open DeepSeek pool (none
+set once: its posture lines name a closed family and where it was read, and never suggest a closed family, unnamed
+OpenRouter cash, or Neon on a standing/background ladder (even from a cached ladder); a DeepSeek pool its program closes moves by room as above, only to another open DeepSeek pool (none
 open: nothing starts; relay step-down implementers reuse `worker_seat` and the same closure read). An explicit
 non-DeepSeek worker on a family its program closes steps down its role's ladder (socket `role:` / `session_role:`, else
-`--row`, through the allocator's `roles:` map, enforcing `RULES['no_chinese']` for company-facing programs and skipping
-unnamed OpenRouter cash); unmapped roles warn and start as asked, hot bands only warn, unreadable closures warn and
+`--row`, through the allocator's `roles:` map, enforcing `RULES['no_chinese']` for company-facing programs, skipping
+unnamed OpenRouter cash, and skipping Neon on standing/background ladders even from a cached ladder); unmapped roles warn and start as asked, hot bands only warn, unreadable closures warn and
 start as asked, and only a ladder with no open rung stops with nothing started.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
 `config/native-quick-workers.json` declares each native entry's eligible `launch` modes (`["quick", "conductor"]` for `quick-neon-xhigh`); `SeatCatalog` compiles Conductor selections to `launch: conductor` and non-Conductor quick selections to `launch: quick`, while dispatch and manifest bases remain unsupported.

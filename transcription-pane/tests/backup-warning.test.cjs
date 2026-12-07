@@ -73,33 +73,115 @@ test('the box says what is wrong in Dan\'s terms, with History\'s capture as its
 // ---- the mount, on a desktop-shaped and a phone-shaped page
 
 function element(tag) {
-  const node = { tagName: tag, attributes: {}, children: [], hidden: false, textContent: '', className: '', parent: null,
-    setAttribute(k, v) { this.attributes[k] = String(v); }, getAttribute(k) { return this.attributes[k] ?? null; },
+  const listeners = new Map();
+  const node = { tagName: tag, id: '', attributes: {}, children: [], hidden: false, textContent: '', className: '',
+    title: '', style: {}, parent: null, focused: false,
+    setAttribute(k, v) { const s = String(v); this.attributes[k] = s; if (k === 'id') this.id = s; },
+    getAttribute(k) { return k === 'id' ? (this.id || this.attributes[k] || null) : (this.attributes[k] ?? null); },
     append(...kids) { for (const k of kids) { k.parent = this; this.children.push(k); } },
     replaceChildren(...kids) { this.children = []; this.append(...kids); },
     after(other) { const list = this.parent.children; other.parent = this.parent; list.splice(list.indexOf(this) + 1, 0, other); },
+    contains(target) { if (target === this) return true; return this.children.some(c => c.contains(target)); },
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    dispatchEvent(event) { for (const fn of listeners.get(event.type) || []) fn(event); },
+    focus() { this.focused = true; },
     get text() { return [this.textContent, ...this.children.map(c => c.text)].join(' ').trim(); } };
   return node;
 }
 
 function page(shape) {
+  const listeners = new Map();
   const header = element('header');
   header.setAttribute('id', shape === 'phone' ? 'm-top' : 'top');
+  let toggles = null;
+  if (shape === 'desktop') {
+    toggles = element('span');
+    toggles.setAttribute('id', 'pane-toggles');
+    header.append(toggles);
+  }
   const claude = element('div');
   claude.setAttribute('data-claude-login-header', '');
   header.append(claude);
+  const outside = element('main');
   const all = () => { const out = []; const walk = n => { out.push(n); n.children.forEach(walk); }; walk(header); return out; };
   const doc = { createElement: element,
-    querySelector(selector) { const key = selector.slice(1, -1); return all().find(n => key in n.attributes) || null; } };
-  return { doc, header };
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    dispatchEvent(event) { for (const fn of listeners.get(event.type) || []) fn(event); },
+    querySelector(selector) {
+      if (selector.startsWith('#')) { const id = selector.slice(1); return all().find(n => n.id === id) || null; }
+      const key = selector.slice(1, -1); return all().find(n => key in n.attributes) || null;
+    } };
+  return { doc, header, toggles, claude, outside };
 }
 
-async function drive(shape) {
-  const { doc, header } = page(shape);
+async function driveDesktop() {
+  const { doc, header, toggles, outside } = page('desktop');
   let clock = 0, readings = [], timers = [];
   const mounted = box.mount(doc, { fetchJson: async () => { const next = readings.shift(); if (next instanceof Error) throw next; return next; },
     now: () => clock, every: () => 0, later: (fn, ms) => timers.push([clock + ms, fn]), cancel: () => {} });
-  assert.equal(header.children[1], mounted.box, 'the box sits right after the Claude header, in the same header');
+  assert.equal(header.children[0], toggles);
+  assert.equal(header.children[1], mounted.box, 'desktop item sits right after #pane-toggles in the title bar');
+  assert.equal(mounted.box.className, 'backup-warning backup-warning-bar');
+  assert.equal(mounted.panel.hidden, true, 'overlay starts closed');
+  const read = async (body, at) => { clock = at; readings.push(body); await mounted.poll(); };
+  await new Promise(r => setTimeout(r, 0));
+  await read(new Error('network down'), 0);
+  assert.equal(mounted.box.hidden, true, 'a failed read shows nothing');
+  const fiveProblems = ['p1', 'p2', 'p3', 'no good run for 52 min (limit 45 min)', 'p5'];
+  for (let m = 1; m <= 5; m++) {
+    await read(red(fiveProblems), m * MIN);
+    assert.equal(mounted.box.hidden, m < 6, `minute ${m}`);
+  }
+  await read(red(fiveProblems), 6 * MIN);
+  assert.equal(mounted.box.hidden, false);
+  assert.equal(mounted.trigger.textContent, '💾 Backup needs attention ▾');
+  assert.equal(mounted.trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(mounted.panel.hidden, true, 'starts collapsed to one compact title-bar button');
+  // Click trigger opens the amber overlay with all details, "and 1 more", and oc.sh backup status.
+  mounted.trigger.dispatchEvent({ type: 'click', target: mounted.trigger });
+  assert.equal(mounted.panel.hidden, false);
+  assert.equal(mounted.trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(mounted.trigger.textContent, '💾 Backup needs attention ▴');
+  const row = mounted.panel.children[0];
+  assert.equal(row.className, 'claude-login-warning');
+  assert.match(row.text, /WSL backup needs attention.*No good backup run.*and 1 more.*oc\.sh backup status/);
+  // Clicking inside the panel keeps it open; a live red refresh while open keeps it open and updates text.
+  doc.dispatchEvent({ type: 'pointerdown', target: row });
+  assert.equal(mounted.panel.hidden, false, 'clicking inside the overlay does not close it');
+  await read(red(['only one problem']), 6.5 * MIN);
+  assert.equal(mounted.panel.hidden, false, 'poll update preserves open state');
+  assert.match(mounted.panel.text, /only one problem/);
+  // Clicking trigger again closes it.
+  mounted.trigger.dispatchEvent({ type: 'click', target: mounted.trigger });
+  assert.equal(mounted.panel.hidden, true);
+  assert.equal(mounted.trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(mounted.trigger.textContent, '💾 Backup needs attention ▾');
+  // Reopen, then click away closes it.
+  mounted.trigger.dispatchEvent({ type: 'click', target: mounted.trigger });
+  assert.equal(mounted.panel.hidden, false);
+  doc.dispatchEvent({ type: 'pointerdown', target: outside });
+  assert.equal(mounted.panel.hidden, true, 'clicking away closes the overlay');
+  // Reopen, then Escape closes it and restores focus to trigger.
+  mounted.trigger.dispatchEvent({ type: 'click', target: mounted.trigger });
+  mounted.trigger.focused = false;
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(mounted.panel.hidden, true, 'Escape closes the overlay');
+  assert.equal(mounted.trigger.focused, true, 'Escape returns focus to trigger');
+  // Reopen, then a green reading closes the panel and hides the title-bar item.
+  mounted.trigger.dispatchEvent({ type: 'click', target: mounted.trigger });
+  assert.equal(mounted.panel.hidden, false);
+  await read(green(), 7 * MIN);
+  assert.equal(mounted.panel.hidden, true);
+  assert.equal(mounted.box.hidden, true, 'quiet as soon as the backup is fine');
+  assert.equal(box.mount(doc, {}), null, 'one box per page');
+}
+
+async function drivePhone() {
+  const { doc, header } = page('phone');
+  let clock = 0, readings = [], timers = [];
+  const mounted = box.mount(doc, { fetchJson: async () => { const next = readings.shift(); if (next instanceof Error) throw next; return next; },
+    now: () => clock, every: () => 0, later: (fn, ms) => timers.push([clock + ms, fn]), cancel: () => {} });
+  assert.equal(header.children[1], mounted.box, 'the phone box sits right after the Claude header, in the same header');
   assert.equal(mounted.box.className, 'claude-login-header backup-warning');
   const read = async (body, at) => { clock = at; readings.push(body); await mounted.poll(); };
   await new Promise(r => setTimeout(r, 0));
@@ -119,5 +201,5 @@ async function drive(shape) {
   assert.equal(box.mount(doc, {}), null, 'one box per page');
 }
 
-test('desktop: none before five minutes, one after, none from a failed read', () => drive('desktop'));
-test('phone /m: the same rule in the phone header', () => drive('phone'));
+test('desktop: compact title-bar item right of #pane-toggles, expandable overlay, five-minute rule', driveDesktop);
+test('phone /m: unchanged full amber box under the phone header', drivePhone);

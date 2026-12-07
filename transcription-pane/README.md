@@ -30,7 +30,12 @@ shows View, and View's Show in conversation shows a hidden conversation again. E
 nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **agy acp --login (WSL)**, under the desktop header's title and always visible, copies the Neon sign-in command
-in one click; paste it in a WSL terminal. The separate **#** button immediately to its left counts the machine's
+in one click; paste it in a WSL terminal. Reading the existing cached Neon account batch (no extra poll), it turns
+orange on a gradient—growing slightly larger and glowing brighter, and pulsing at ≥90% used with ≥50% shortfall—when
+the active Neon account's weekly use is ≥60% and its week-average pace would run out before the deterministic weekly
+reset; safe pace, brief spikes, unknown, stale and erroring readings stay quiet, and the hover text reports room left,
+reset, pace run-out, the 5h window, or why no warning is shown (browser-only; a page reload activates it). The separate
+**#** button immediately to its left counts the machine's
 live processes whose executable is exactly `agy` or a path ending `/agy`, through `oc.sh neon_close --open --json`.
 It shows **0 Neon sessions open: safe to sign in**, or the nonzero count and **not safe to sign in**, in large text,
 then names each process by program handle and phrase, a known standing role, or **quick session**. An unmatched
@@ -2744,14 +2749,19 @@ the Claude host 5 s for its running-account counts; a slower host reads as *Runn
 never as unknown sign-ins. Code: `GRACE_MS` in `static/claude-renewal.js`, `HOST_STATUS_BUDGET` in
 `scripts/oc_claude_accounts.py`.
 
-**💾 The backup box.** Under the same header, desktop and phone, an amber **WSL backup needs attention** box
-appears when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
-minutes without a break: no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`),
-a verify that failed or is overdue, a Library copy missing. It names the problem and the one command,
-`oc.sh backup status`, and goes at the first good reading. A failed or late reading shows nothing; the
-Windows watchdog covers WSL itself being down (`docs/backup.md`). The page reads `GET /api/backup/status`
-once a minute (`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a good reading reused 45 s);
-code: `static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
+**💾 The backup box.** On desktop, a compact one-line amber **💾 Backup needs attention ▾** item appears
+in the title bar to the right of the pane toggles—taking no vertical space and never pushing the panes
+down—when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
+minutes without a break; clicking it expands the full amber **WSL backup needs attention** details
+(the problem lines, "and N more", and `oc.sh backup status`) in a fixed overlay over the panes, and
+clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), the same amber box stays
+under the header (joining the phone warning stack's bell when other warnings are present). Either way it
+reports no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`), a verify
+that failed or is overdue, or a Library copy missing, names the one command `oc.sh backup status`, and
+goes at the first good reading. A failed or late reading shows nothing; the Windows watchdog covers WSL
+itself being down (`docs/backup.md`). The page reads `GET /api/backup/status` once a minute
+(`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a good reading reused 45 s); code:
+`static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
 browser `--suite backup-warning`, `tests/test_backup_status.py`.
 
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route

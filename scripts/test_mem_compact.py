@@ -23,7 +23,7 @@ def settings(root):
 
 def add(db, key="h:old#words", level=1, text="No shadow. Just bring it live.", **extra):
     db.upsert_doc({"key": key, "level": level, "author": "dan" if level == 1 else "manager",
-                   "kind": "turn" if level == 1 else "anchor-point", "event_ts": 1,
+                   "kind": "turn" if level == 1 else "anchor-point", "event_ts": NOW,
                    "title": "A searchable heading title", **extra},
                   [{"text": "The Manager's context", "class": "context", "retrievable": 0},
                    {"text": text, "heading": "Original heading",
@@ -213,9 +213,10 @@ def test_copy_conversion_preserves_every_level_and_fixed_l1_answers(tmp_path):
     old_fixture(source)
     fingerprint = hashlib.sha256(source.read_bytes()).hexdigest()
     cfg = settings(tmp_path)
-    result = compact.build_copy(source, destination, cfg)
+    result = compact.build_copy(source, destination, cfg, now_ms=NOW)
     assert hashlib.sha256(source.read_bytes()).hexdigest() == fingerprint
-    assert result["quick_check"] == ["ok"] and result["window"] == "none; Dan's answer is pending"
+    assert result["quick_check"] == ["ok"] and result["window"] == {
+        "1": None, "2": 730, "3": 180, "4": None, "5": 730, "6": None}
     assert result["level_1_searches"] and all(r["before"] == r["after"] for r in result["level_1_searches"])
     db = store.open_index(destination)
     assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2

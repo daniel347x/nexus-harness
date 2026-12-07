@@ -12,7 +12,7 @@ Your first message names the run folder: one digest per day of his turns in the 
 4. Use that launcher's `mem claims horizon --run ‹run›`, then `mem claims finish --run ‹run›`, then end your turn.
 
 ## Helpers
-1. Capture a socket under the working-pages node with `anchor.point.capture` (`ap_id: auto`), its note the filled extract prompt.
+1. Capture a socket under the working-pages node with `anchor.point.capture` (`ap_id: auto`, `record_kind: 'socket'`), its note the filled extract prompt.
 2. Start it: `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh quick --agent ‹agent› --socket "[ap:H]" --parent-seat ‹your own id› --no-wait`.
 3. Wait on each helper with `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh wait ‹helper id› --max 540`, in the background (exit 2 = still running: wait again).
 4. Never end the turn while a helper runs with no wait on it.
