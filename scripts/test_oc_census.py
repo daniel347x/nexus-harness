@@ -588,3 +588,62 @@ def test_backup_unit_discovery_includes_successful_inactive_units(census, monkey
     monkeypatch.setattr(census.subprocess, "run", run)
     assert {r["Id"] for r in census._unit_rows(NOW)} == set(names)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("arrival, included", [(None, False), (False, False), ("true", False), (1, False), (True, True)])
+def test_after_arrival_is_only_an_explicit_true_on_the_limits_line(census, arrival, included):
+    line = {**row(), "after_arrival": arrival}
+    report = census.judge(table(line), readings(census, line, 101), now=NOW)
+    detail = report["items"][0]["detail"]
+    assert ("after_arrival" in detail) == included
+    if included:
+        assert detail["after_arrival"] is True
+
+
+def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, monkeypatch):
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    import oc_standing
+    from engine.seats import Seats, queue
+    from engine.store import Store
+
+    seats = Seats(Store.memory())
+    monkeypatch.setattr(Seats, "open", classmethod(lambda cls: seats))
+    calls = []
+
+    def run(argv, **kwargs):
+        assert argv[:3] == ["/bin/bash", str(census.HERE / "oc.sh"), "standing"]
+        calls.append(argv[3:])
+        monkeypatch.setattr("sys.stdin", io.StringIO(kwargs.get("input", "")))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = oc_standing.main(argv[3:])
+            except SystemExit as exit:
+                code = exit.code
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    normal = row(id="store:normal")
+    arrived = {**row(id="store:arrived"), "after_arrival": True}
+    workflowy = row(id="workflowy:held")
+    config = table(normal, arrived, workflowy)
+    inputs = measured(*[{**line, "value": 101} for line in config["lines"]])
+    first = census.judge(config, inputs, now=NOW)
+    assert census.intake_available() is True
+    census.publish_items(first, available=True)
+    assert first["intake"]["error"] is None and len(first["intake"]["published_keys"]) == 3
+    opened = {r["item"]["key"][0]: r for r in queue.open_items(queue.read(seats.store, "watch"))}
+    assert opened["store:normal"]["default"] == {"how": "steer", "target": "[ap:2250HK]"}
+    assert opened["store:arrived"]["default"] == {"how": "dan"}
+    assert opened["workflowy:held"]["default"] == {"how": "dan"}
+    assert all(r["source"] == "census" for r in opened.values())
+    second = census.judge(config, inputs, previous=first, now=NOW + 60)
+    census.publish_items(second, available=True, previous=first)
+    assert len(calls) == 2  # capability probe and one batch, no duplicate intake
+    cleared_inputs = measured(*[{**line, "value": 0 if line["id"] == "store:normal" else 101}
+                                for line in config["lines"]])
+    cleared = census.judge(config, cleared_inputs, previous=second, now=NOW + 120)
+    census.publish_items(cleared, available=True, previous=second)
+    assert calls[-1] == ["item", "clear", "--json", "-"]
+    assert len(queue.open_items(queue.read(seats.store, "watch"))) == 2

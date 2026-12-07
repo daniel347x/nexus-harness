@@ -542,6 +542,8 @@ def _causes(line, now, baseline):
     found = []
     detail = {"owner": line["owner"], "value": value, "line": limit, "file_bytes": line.get("file_bytes"),
               "seven_days_earlier": baseline[1] if baseline else None, "projection": None}
+    if line.get("after_arrival") is True:
+        detail["after_arrival"] = True
     if line["kind"] == "sqlite":
         detail["tables_command"] = f"oc.sh census --tables {line['id']}"
     for key in ("rule", "record", "missing", "rule_missing", "duration_seconds", "memory_peak",
@@ -599,9 +601,10 @@ def _causes(line, now, baseline):
 #   id=oc-census@judge,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Judge every configured line by its way and activation clock, retaining once-per-subject/revision/reason causes in the census report. Windowed stores check their rule, slow stores alone check seven-day growth and the 90-day projection; unknown is never a claim that an open cause cleared.,
+#   comment=Judge every configured line by its way and activation clock, retaining once-per-subject/revision/reason causes in the census report. Windowed stores check their rule, slow stores alone check growth and projection; unknown never clears an open cause. A literal after_arrival true on the limits line is copied into item detail, with no arrival registry.,
 # ]
 def judge(config, measured, *, previous=None, history=(), now=None):
+    """Derive keyed causes and the intake detail, including only an explicitly declared arrival flag."""
     now = time.time() if now is None else now
     previous = previous or {}
     old_items = {tuple(item["key"]): item for item in previous.get("items", [])}
