@@ -7476,7 +7476,7 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   id=oc-seat@follow_up_text,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=P3 E1.3 for follow-ups (TELNDI ruling 1): the text cmd_resume sends, with the result boundary stamped on the follow-up's own input at send time as cmd_resume_agy does. The standard follow-up asks for the attribution line of oc_landing.result_boundary(session, socket, input id chosen before the send) when it names a socket and the seat owes a Result (no result_required false label); a caller's own message (BACK, a relay) is sent unchanged. No first-input record: a follow-up is not a first input.,
+#   comment=P3 E1.3 for follow-ups (TELNDI ruling 1): the text cmd_resume and cmd_resume_claude send, with the result boundary stamped on the follow-up's own input at send time as cmd_resume_agy does. The standard follow-up asks for the attribution line of oc_landing.result_boundary(session, socket, input id chosen before the send) when it names a socket and the seat owes a Result (no result_required false label); a caller's own message (BACK, a relay) is sent unchanged. No first-input record: a follow-up is not a first input.,
 # ]
 def follow_up_text(sid: str, socket: str | None, input_id: str, message: str | None, labels: dict | None) -> str:
     """A follow-up's text with the result boundary stamped on its own input at send time (P3 [ap:Y1I5DT] E1.3, the
@@ -7614,7 +7614,7 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…` retains native guards and its acknowledged follow-up wait with optional in-process message and sender inputs for BACK; a tombstone (trimmed into 📦 History) exits 3 with trimmed_refusal before any context read or send, --check-only included; exports the exact eid and prior input in resume_scope before sending without adding CLI flags.,
+#   comment=`oc_seat resume cc-…` retains native guards and its acknowledged follow-up wait with optional in-process message and sender inputs for BACK; a tombstone (trimmed into 📦 History) exits 3 with trimmed_refusal before any context read or send, --check-only included; exports the exact eid and prior input in resume_scope before sending without adding CLI flags. The follow-up goes under an input UUID chosen before the send, whose result boundary the standard text asks for (P3 E1.3, follow_up_text, as Neon's resume does).,
 # ]
 def cmd_resume_claude(a) -> int:
     """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
@@ -7663,12 +7663,14 @@ def cmd_resume_claude(a) -> int:
         seal_warning(status.get("program") or (status.get("labels") or {}).get("program"))
         a.resume_scope = {"backend": "claude", "sid": eid, "prior_input_uuid": status.get("last_input_uuid")}
         message, sender = getattr(a, "message", None), getattr(a, "sender", None)
-        oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket) if message is None else message,
+        mid = str(uuid.uuid4())                         # the input UUID, chosen before the send (P3 E1.3)
+        oc_claude.follow_up(eid, follow_up_text(eid, a.socket, mid, message, status.get("labels")),
                             force=a.force,   # prints its own 📨 line
                             switch=switch if (switch["model"] or switch["effort"]) else None,
                             stamp=follow_up_stamp(eid, a.socket, getattr(a, "row", None),
                                                   line=getattr(a, "line", None),
-                                                  **({"sender": sender} if sender is not None else {})))
+                                                  **({"sender": sender} if sender is not None else {})),
+                            message_uuid=mid)
         rec = getattr(a, "_receipt", None)
         if rec is not None:
             rec.update(session=eid, socket=a.socket, agent=(status.get("record") or {}).get("agent"),

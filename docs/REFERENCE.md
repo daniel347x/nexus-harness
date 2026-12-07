@@ -1713,8 +1713,7 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   [--why REF] [--decider dan|manager]` is the by-hand close: the calling session's decider, its private binding passed
   for the host to prove; with no calling session `--decider` is required. Every start that names a socket stamps
   `oc_landing.result_boundary` on the input it sends, its id chosen before the send (P3 E1.3): fresh starts,
-  dispatches and forks keep it with their first-input record, and an OpenCode follow-up (`resume`) stamps
-  its own input.
+  dispatches and forks keep it with their first-input record, and a follow-up (`resume`) stamps its own input.
 - **The files:** each program's diary (`events.jsonl`, its journal events, appended) and shape (`shape.json`) under
   `‹library_dir›/engine/programs/‹program›/`, written by the keeper's Program Core step. They are exports, rebuildable,
   never read to decide anything; backed up as group L ([backup](backup.md)).

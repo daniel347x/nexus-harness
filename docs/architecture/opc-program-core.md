@@ -324,9 +324,8 @@ and an armed watch (open Switchboard watches the session owns). An OpenCode wait
 and Meta's OpenCode turn end share one decision, `opencode.observe`, through
 `oc_seat.wait_phase`. Every runtime's start that names a socket stamps
 `oc_landing.result_boundary` on the input it sends, its id chosen before the send:
-fresh starts, dispatches and forks keep it with their first-input record, and an
-OpenCode follow-up stamps its own input; a Result carrying its line is attributed
-`named`.
+fresh starts, dispatches and forks keep it with their first-input record, and a
+follow-up stamps its own input; a Result carrying its line is attributed `named`.
 
 Not built yet, and so not drawn above as behaviour:
 

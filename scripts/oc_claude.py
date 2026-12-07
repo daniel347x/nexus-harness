@@ -1706,13 +1706,13 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow-up guards the live generation's actual credential or exact resume ticket, preserving fork affinity and defaults. Carry a report writer's RESEARCH.explain row so paid extra usage cannot admit a new support input. Other weekly-only warnings and exact input, context, recovery and uncertain reply handling stay in place.,
+#   comment=Follow-up guards the live generation's actual credential or exact resume ticket, preserving fork affinity and defaults. Carry a report writer's RESEARCH.explain row so paid extra usage cannot admit a new support input. Other weekly-only warnings and exact input, context, recovery and uncertain reply handling stay in place. An optional message_uuid sends the follow-up under an input id its caller chose before the send (P3 E1.3: the result boundary oc_seat stamps on it).,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
               switch: dict | None = None, switch_why: str = "oc_seat resume", out: Callable = print, ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
               sleep: Callable = time.sleep, clock: Callable = time.monotonic, stamp: dict | None = None,
-              only_if_idle: bool = False) -> dict:
+              only_if_idle: bool = False, message_uuid: str | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "resumed", "context", "superseded_recovery"}.
     A still-scheduled automatic recovery is superseded (the follow-up replaces its `continue`); one that is claimed or
     accepted is sending right now, so the follow-up waits for it (exit 2). Open escalations never refuse it: the
@@ -1846,7 +1846,8 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     if changes:
         ready = apply_switch(host, eid, ready, changes, why=switch_why, out=out)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
-                      clock=clock, stamp=stamp, **({"only_if_idle": True} if only_if_idle else {}))
+                      clock=clock, stamp=stamp, **({"only_if_idle": True} if only_if_idle else {}),
+                      message_uuid=message_uuid)   # the caller's chosen input id (P3 E1.3), else deliver's own
     out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''}"
         f"{', on ' + str(ready.get('requested_model')) + ' · ' + str(ready.get('requested_effort')) if changes else ''})"
         f" · process login: {account_text(process_account(ready))}")

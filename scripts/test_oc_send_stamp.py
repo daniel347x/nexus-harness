@@ -250,9 +250,8 @@ def test_relay_resume_inputs_preserve_absent_bytes_and_override_both_fields(monk
         text, stamp = seen["sent"][-1]
         # the standard follow-up asks for its own input's result boundary (P3 [ap:Y1I5DT] E1.3); a relay's text is its own
         assert text == (args.message if custom else oc_seat.follow_up_text(args.sid, args.socket, seen["ids"][-1], None,
-                                                                            {}) if backend == "opencode"
-                        else oc_seat.follow_up_prompt(args.sid, args.socket))
-        assert seen["ids"][-1] or backend == "claude"                    # its input id, chosen before the send
+                                                                            {}))
+        assert seen["ids"][-1]                                           # its input id, chosen before the send
         assert stamp == {"v": 1, "kind": "follow-up", "sender": "oc_relay" if custom else "cc-conductor",
                          "sender_kind": "script" if custom else "conductor", "leg": 4,
                          "socket": "[ap:SOCKET]", "row": "IMPL.primary"}

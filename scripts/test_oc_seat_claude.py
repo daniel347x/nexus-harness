@@ -449,7 +449,10 @@ def test_resume_a_claude_seat(host, monkeypatch):
     host.context["target"]["crossed"] = False
     code, out = cli(monkeypatch, "resume", eid[:16], "--socket", "[ap:SOCK]", "--no-wait")   # a unique prefix
     assert code == 0 and out.count("📨 FOLLOW-UP sent to") == 1
-    assert host.sent[-1] == oc_seat.follow_up_prompt(eid, "[ap:SOCK]")                    # names the exact id
+    marker = next(line for line in host.sent[-1].splitlines() if line.startswith("Result execution: "))
+    chosen = marker.rsplit(" ", 1)[1]                    # its own input's boundary (P3 [ap:Y1I5DT] E1.3)
+    assert host.sent[-1] == oc_seat.follow_up_text(eid, "[ap:SOCK]", chosen, None, {})     # names the exact id
+    assert chosen in host.receipts                       # sent under the input id it names
 
 
 def test_cancel_and_resolve_are_claude_only(host, monkeypatch):

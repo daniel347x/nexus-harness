@@ -187,7 +187,10 @@ def test_resume_refuses_a_pre_pass_unless_extend(host, tmp_path, monkeypatch):
     code, _ = cli(monkeypatch, "resume", base, "--socket", "[ap:BASE]", "--check-only")   # a read is fine
     assert code == 0
     code, out = cli(monkeypatch, "resume", base, "--socket", "[ap:BASE]", "--extend", "--no-wait")
-    assert code == 0 and host.sent[-1] == oc_seat.follow_up_prompt(base, "[ap:BASE]")
+    assert code == 0 and host.sent[-1].startswith(oc_seat.follow_up_prompt(base, "[ap:BASE]") + "\n\n")
+    marker = next(line for line in host.sent[-1].splitlines()            # its own input's boundary (P3 E1.3)
+                  if line.startswith(f"Result execution: {base} · first input "))
+    assert marker.rsplit(" ", 1)[1] in host.receipts                          # sent under the id it names
     plain = live(2, labels={"kind": "seat"})
     host.records[plain["execution_id"]] = plain
     done_receipt(host, plain["execution_id"])

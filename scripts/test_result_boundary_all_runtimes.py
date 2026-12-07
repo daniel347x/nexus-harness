@@ -157,7 +157,7 @@ def follow_up_fixture(monkeypatch, backend, labels=None):
     return sid, args, seen
 
 
-@pytest.mark.parametrize("backend", ["opencode"])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
 def test_follow_up_stamps_boundary_on_its_own_input(monkeypatch, backend):
     sid, args, seen = follow_up_fixture(monkeypatch, backend)
     oc_seat.cmd_resume(args)
@@ -170,7 +170,7 @@ def test_follow_up_stamps_boundary_on_its_own_input(monkeypatch, backend):
     assert not oc_seat.first_input_path(sid).exists()                       # a follow-up is not a first input
 
 
-@pytest.mark.parametrize("backend", ["opencode"])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
 def test_follow_up_without_a_result_or_with_its_own_text_is_unchanged(monkeypatch, backend):
     sid, args, seen = follow_up_fixture(monkeypatch, backend, labels={"result_required": "false"})
     oc_seat.cmd_resume(args)                                                # a seat that owes no Result
