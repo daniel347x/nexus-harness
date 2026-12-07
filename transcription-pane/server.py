@@ -4169,45 +4169,13 @@ class Handler(BaseHTTPRequestHandler):
         return answer
 
     def _seal_block(self):
-        """The ten-second answer's seal facts: every sealed program (the index), the reopened ones (Seal again),
-        and the queue. Never a Workflowy read."""
-        latest = oc_seal_ledger.latest()
-        queue = getattr(self.server, 'seal_queue', None) or _seal_queue
-        sealed = {core: {key: entry.get(key) for key in ('sealed_at', 'seal', 'via')}
-                  | {'outcome': oc_seal_ledger.outcome(entry)}
-                  for core, entry in latest.items() if entry.get('state') != 'reopened'}
-        scan = getattr(self.server, 'seal_scan', None) or _seal_scan
-        return {'sealed': sealed, 'reopened': sorted(core for core, entry in latest.items()
-                                                      if entry.get('state') == 'reopened'),
-                'queue': queue.status() if queue else None,
-                'scan_as_of': scan.status()['as_of'] if scan else None}
+        """Delegate the unchanged seal block to its owner, shared with the snapshot builder."""
+        return pane_program_cards.seal_block(self.server, default_queue=_seal_queue, default_scan=_seal_scan)
 
     def _pauses(self, cards, pins, evidence, core=None):
-        """Program Core's pauses in force (U03 [ap:2UPBBM] §5.4: program_cards.pauses, one read of Meta's index, never
-        a root note) for one program, or for every program the cards answer and the rows can show: the local cards'
-        (their file names only, no card read), the starred programs, the session universe's and the status scan's (an
-        unsealed program outside the live list). {} when no reader is wired or Program Core cannot answer: no pause is
-        shown, never one guessed (§7)."""
-        reader = getattr(self.server, 'pause_reader', None) or _pause_reader
-        if reader is None:
-            return {}
-        cores = {core} if core else set()
-        if not core:
-            try:
-                with os.scandir(cards.folder) as names:
-                    cores.update(entry.name[:-5] for entry in names if re.fullmatch(r'[A-Z0-9]{6}\.json', entry.name))
-            except (AttributeError, OSError):
-                pass  # no local cards folder: the other sources still name every program the rows can show
-            cores.update(key[len('program:'):] for key in pins.all() if key.startswith('program:'))
-            cores.update(row['program'] for side in evidence.snapshot() for row in side
-                         if isinstance(row.get('program'), str))
-            scan = getattr(self.server, 'seal_scan', None) or _seal_scan
-            cores.update(row['core'] for row in (scan.status()['programs'] if scan else ())
-                         if isinstance(row, dict) and isinstance(row.get('core'), str))
-        try:
-            return reader(sorted(cores)) or {}
-        except Exception:  # noqa: BLE001 — Program Core unreadable: the cards answer still comes, without pauses
-            return {}
+        """Delegate the unchanged Program Core pause read to the builder's shared input owner."""
+        return pane_program_cards.pauses(self.server, cards, pins, evidence, core,
+                                         default_reader=_pause_reader, default_scan=_seal_scan)
 
     # @beacon[
     #   id=opc-pane@Handler._program_seal_route,
@@ -4277,10 +4245,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,opc-marks,opc-programs,
     #   kind=ast,
-    #   comment=The guarded local card API joins active stars with universe/seal evidence and Program Core pauses; Clear all never clears a paused program. Deliberate fresh alone heals through Workflowy within two seconds; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a card or pin store failure.,
+    #   comment=The guarded local card API reads the one builder publication by revision and at most 100 cores per page; its seals share that revision and no request joins evidence. Clear all uses the published group and never clears a paused program. Deliberate fresh alone heals through Workflowy and wakes the same builder; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a store failure.,
     # ]
     def _program_cards_route(self, path, query):
-        """Active favorite cards, local progress, one bounded fresh read, and lossless program Clear/Undo."""
+        """Revisioned card pages, local progress, one bounded fresh read, and lossless Clear/Undo."""
         try:
             self._claude_origin()
             evidence = getattr(self.server, 'session_universe', _session_universe)
@@ -4291,22 +4259,33 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(405, 'method', 'program cards is GET only')
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
-                    if q and (set(q) not in ({'core'}, {'core', 'fresh'}) or any(len(v) != 1 for v in q.values())):
-                        raise ValueError('one core and optional fresh=1')
-                    core = program_card_core(q['core'][0]) if q else None
+                    if any(len(v) != 1 or not v[0] for v in q.values()):
+                        raise ValueError('card query fields must have one nonempty value')
+                    if 'core' in q:
+                        if set(q) - {'core', 'fresh'}:
+                            raise ValueError('one core and optional fresh=1')
+                        core = program_card_core(q['core'][0])
+                    else:
+                        if set(q) - {'rev', 'after', 'limit'}:
+                            raise ValueError('cards take rev=, after= and limit=, or one core and optional fresh=1')
+                        core = None
                     if 'fresh' in q and q['fresh'] != ['1']:
                         raise ValueError('fresh must be 1')
+                    builder = self.server.program_card_snapshot
+                    page = {name: q[name][0] for name in ('rev', 'after', 'limit') if name in q}
+                    if 'limit' in page and (not page['limit'].isascii() or not page['limit'].isdigit() or int(page['limit']) < 1):
+                        raise ValueError('limit must be a positive integer')
                 except ValueError as error:
                     raise ReaderError(400, 'schema', str(error)) from error
                 checked = None
                 if 'fresh' in q:
                     checked = pane_program_cards.fresh(cards, core,
                                 getattr(self.server, 'glimpse_client_factory', GlimpseClient))
-                answer = pane_program_cards.snapshot(cards, pins, evidence, core,
-                                                     pauses=self._pauses(cards, pins, evidence, core))
+                    if checked == 'checked':
+                        builder.refresh(wait=True)
+                answer = builder.read(core=core, **page)
                 if checked is not None:
                     answer['fresh_status'] = checked
-                answer['seals'] = self._seal_block()
                 return self._json(200, answer)
             if path == '/api/program-cards/progress':
                 if self.command != 'GET':
@@ -4337,11 +4316,8 @@ class Handler(BaseHTTPRequestHandler):
                 operation = given or uuid.uuid4().hex
                 if path.endswith('/clear'):
                     if set(args) == {'schemaVersion', 'group'} and args['group'] == 'forgettable':
-                        # the same grouping as the cards answer, its pauses included: a paused program is never cleared
-                        groups = pane_program_cards.snapshot(cards, pins, evidence,
-                                                             pauses=self._pauses(cards, pins, evidence))['groups']
-                        cores = next(g['programs'] for g in groups if g['key'] == 'forgettable')
-                        cores = [program['core'] for program in cores]
+                        # The same publication as the cards answer, its pauses included; no second join.
+                        cores = self.server.program_card_snapshot.forgettable()
                     elif set(args) == {'schemaVersion', 'cores'} and isinstance(args['cores'], list):
                         cores = [program_card_core(core) for core in args['cores']]
                     else:
@@ -4367,6 +4343,7 @@ class Handler(BaseHTTPRequestHandler):
                     restored = pins.restore(entries)
                     result = {'operationId': operation,
                               'restored': [{'core': key[len('program:'):], **entry} for key, entry in restored.items()]}
+                self.server.program_card_snapshot.refresh()
                 return self._json(200, {'schemaVersion': 1, **result, 'pins': pins.all()})
             except (ValueError, TypeError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
@@ -5899,7 +5876,7 @@ class Handler(BaseHTTPRequestHandler):
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts ThreadingHTTPServer, resident readers and the pane-sampler thread (PaneSampler, P3 W2.0) from the bound companion snapshot; each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup (honoring --nexus-commit) and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
+#   comment=Starts ThreadingHTTPServer resident readers the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup honoring --nexus-commit and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
@@ -5947,12 +5924,19 @@ def main(argv: list[str] | None = None) -> int:
     _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
+    httpd.program_card_snapshot = pane_program_cards.SnapshotBuilder(
+        _program_cards, _session_universe.pins, _session_universe,
+        pauses=lambda cores: pane_program_cards.pauses(httpd, _program_cards, _session_universe.pins,
+            _session_universe, default_reader=_pause_reader, default_scan=_seal_scan),
+        seals=lambda: pane_program_cards.seal_block(httpd, default_queue=_seal_queue, default_scan=_seal_scan)).start()
     httpd.pane_sampler = PaneSampler().start()  # the pane-sampler thread: every route timed, stacks past one core
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        httpd.program_card_snapshot.close()
     return 0
 
 

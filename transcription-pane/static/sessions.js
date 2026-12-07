@@ -1185,31 +1185,73 @@
       inventory();void loadProgramCards(true);
     }
     const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',paused:'Paused',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
-    // Every periodic card read is local-only; a fresh Workflowy read exists only in openProgramCards(core).
+    // @beacon[
+    //   id=opc-pane@loadProgramCards,
+    //   slice_labels=opc-programs,opc-host-callers,
+    //   kind=ast,
+    //   comment=The one ten-second local card reader sends its held revision and walks 100-core pages into one same-revision document before painting. An unchanged answer retains the existing cards seals and pauses; a changed revision restarts the walk. Star writes still fence card adoption and the open single card keeps its local refresh.,
+    // ]
     async function loadProgramCards(afterWrite=false) {
       const cards=state.cards;if(cards.available===false)return;
       if(cards.busy){if(afterWrite)cards.again=true;return;}
       cards.busy=true;cards.nextPoll=Date.now()+10000;const revision=state.starRevision;
       try {
-        const data=await json('/api/program-cards',{},Infinity);
-        if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
-        cards.available=true;sealUpdate(data.seals); // the seal facts and queue ride this same answer; stars don't gate them
-        pauseUpdate(data.pauses); // so do Program Core's pauses (U03): rows, the Running strip and the phone read them
+        let data=null,after=null,held=afterWrite?null:cards.revision;
+        do {
+          const params=new URLSearchParams();
+          if(held)params.set('rev',held);
+          if(after)params.set('after',after);
+          const page=await json('/api/program-cards'+(params.size?'?'+params:''),{},Infinity);
+          if(page?.schemaVersion!==1)throw Error('invalid cards schema');
+          if(page.unchanged) {
+            if(after || !cards.data || page.revision!==cards.revision)throw Error('invalid cards revision');
+            data=null;break;
+          }
+          if(!Array.isArray(page.groups))throw Error('invalid cards schema');
+          // A changed publication answers its first page: discard the incomplete earlier walk.
+          if(!data || page.revision!==data.revision) {
+            data={...page,groups:page.groups.map(group=>({...group,programs:[...group.programs]})),
+              card_cores:[...(page.card_cores || [])],reports:{...(page.reports || {})},pauses:{...(page.pauses || {})},
+              seals:page.seals?{...page.seals,sealed:{...(page.seals.sealed || {})},reopened:[...(page.seals.reopened || [])],
+                queue:page.seals.queue?{...page.seals.queue,entries:[...(page.seals.queue.entries || [])]}:null}:null};
+          } else {
+            for(const group of page.groups) {
+              let target=data.groups.find(value=>value.key===group.key);
+              if(!target){target={key:group.key,programs:[]};data.groups.push(target);}
+              target.programs.push(...group.programs);
+            }
+            data.card_cores.push(...(page.card_cores || []));
+            Object.assign(data.reports,page.reports || {});Object.assign(data.pauses,page.pauses || {});
+            if(page.seals) {
+              Object.assign(data.seals.sealed,page.seals.sealed || {});
+              data.seals.reopened.push(...(page.seals.reopened || []));
+              if(page.seals.queue) {
+                data.seals.queue ??={...page.seals.queue,entries:[]};
+                data.seals.queue.entries.push(...(page.seals.queue.entries || []));
+              }
+            }
+          }
+          held=page.revision;after=page.nextAfter || null;
+        } while(after);
+        cards.available=true;
+        if(data){sealUpdate(data.seals);pauseUpdate(data.pauses);}
         if(revision!==state.starRevision || state.starWrites)return;
-        cards.data=data;cards.cores=new Set(data.card_cores || []);
-        for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
-        // This index rides the already loaded snapshot, including unstarred and History programs.
-        if(data.reports && typeof data.reports==='object' && !Array.isArray(data.reports))cards.reports=new Map(Object.entries(data.reports));
-        else {
-          cards.reports ??=new Map();
-          for(const group of data.groups)for(const program of group.programs)cards.reports.set(program.core,program.reports?.items || null);
+        if(data) {
+          cards.data=data;cards.revision=data.revision;cards.cores=new Set(data.card_cores || []);
+          for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
+          // This index rides the pages, including unstarred and History programs.
+          if(data.reports && typeof data.reports==='object' && !Array.isArray(data.reports))cards.reports=new Map(Object.entries(data.reports));
+          else {
+            cards.reports ??=new Map();
+            for(const group of data.groups)for(const program of group.programs)cards.reports.set(program.core,program.reports?.items || null);
+          }
         }
         // A single open card may not be a favorite, but follows the same ten-second LOCAL cycle.
         if(cards.popup?.core) {
           const core=cards.popup.core,one=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
           if(revision===state.starRevision && one.program?.core===core){cards.byCore.set(core,one.program);cards.reports.set(core,one.program.reports?.items || null);}
         }
-        paintProgramCards();inventory();
+        if(data || cards.popup?.core){paintProgramCards();inventory();}
       } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
       finally {cards.busy=false;if(cards.again){cards.again=false;void loadProgramCards();}}
     }
